@@ -1,17 +1,11 @@
-# Python
+# Monorepo root gitignore (merged backend + frontend)
+
+# Python / Django
 __pycache__/
 *.py[cod]
 *.egg-info/
-.eggs/
-build/
-dist/
-
-# Virtual environments
 venv/
 .venv/
-env/
-
-# Django
 db.sqlite3
 db.sqlite3-journal
 media/
@@ -21,13 +15,23 @@ staticfiles/
 .env
 .env.*
 !.env.example
+!.env.local.example
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+next-env.d.ts
 
 # Testing / coverage
 .coverage
 .coverage.*
 htmlcov/
 .pytest_cache/
-.tox/
+test-results/
+playwright-report/
+e2e/artifacts/
 
 # Editors / OS
 .vscode/
@@ -36,5 +40,6 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-# Git
-*.orig
+# Tooling / local
+.opencode/
+.git-frontend-backup/
