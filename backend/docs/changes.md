@@ -2,6 +2,25 @@
 
 Running log of repo-level changes. Keep updated with every commit that matters. (Source-code behavior is unchanged as of this entry — audit only.)
 
+## 2026-09-18 — Phase 5 test suite (39 unit + 12 e2e implemented, coverage gate live)
+
+Per `docs/test-gaps.md` and `docs/fix-plan.md` Phase 5. Final state: **178 tests, all passing, 100.00% coverage** (`coverage report` gate at `fail_under = 90`).
+- `common/testing.py` — shared test base (`ApiTestCase`): locmem email, dummy Razorpay keys (`rzp_test_TESTINGONLY…`), MD5 hasher, temp `MEDIA_ROOT` (test uploads never touch the real `media/`), JSON-capable DRF client, factories + a `razorpay_mock` helper. **No test can hit the network or the real keys from `.env`** (V-01 containment).
+- `accounts/tests.py` (35), `products/tests.py` (35), `cart/tests.py` (18), `orders/tests.py` (45), `ops/tests.py` (17) — the enumerated unit tests plus security extras (cross-user token reuse, ownership scoping, ordering-whitelist injection probes).
+- `tests/` package (28) — the 12 e2e scenarios (happy path, verification gate, reset-via-outbox, multi-user isolation, oversell & coupon races, product lifecycle snapshots, cart persistence, pagination stability, admin status machine) + V-02 settings subprocess tests + admin-surface smoke.
+- Razorpay is always mocked (`unittest.mock.patch('orders.views.razorpay.Client')`); race tests resolve through the verify-time row locks deterministically.
+- 8 flip tests marked `@expectedFailure` pin the *fixed* behaviour for open findings (V-05 password policy ×2, V-02 DEBUG fail-open, missing-email validation gap, F-11 rounding parity, F-12 default ordering, F-18 cart ownership, first-save slug overflow) — they turn green automatically when the fixes land.
+- `.coveragerc` + `coverage==7.16.1` in requirements + `.github/workflows/backend-tests.yml` (check → makemigrations --check → coverage-gated test run).
+
+Bugs found and fixed while writing the tests (all behaviour, no API changes):
+
+- `accounts/views.py` `_get_user(None)` → 500 on missing `uid` (verify-email / password-reset confirm); now 400 per the documented contract.
+- `cart/views.py` non-numeric `product_id` → 500 (`ValueError` uncaught); now 404 like an unknown product.
+- `accounts/admin.py` double-registered `User` (suite could not even boot); added the standard `admin.site.unregister(User)` swap.
+- `products/admin.py` `format_html` without args crashed the changelist whenever a product had stock 0 (`TypeError`); now `mark_safe`.
+- `products/admin.py` `prepopulated_fields` on a readonly `slug` crashed every product change page (`KeyError`); removed (the model generates slugs).
+- `templates/admin/adjust_stock.html` dropped the `_selected_action` selection on apply — the stock-adjustment action silently did nothing from the UI; selection is now preserved.
+
 ## 2026-09-17 / 2026-09-18 — Audit & repo bootstrap
 
 - Created git repo; pushed base to `github.com/boredompeaks/cartwright` (private).
