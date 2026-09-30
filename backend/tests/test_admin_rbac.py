@@ -361,6 +361,80 @@ class RoleAwareAdminSurfaceTests(ApiTestCase):
         self.pending.refresh_from_db()
         self.assertEqual(self.pending.status, "cancelled")
 
+    # ——— SPEC-20-1 [R-20.20]: the interstitial states the consequences ———
+
+    def test_cancel_confirmation_names_amount_currency_items_and_state(self):
+        # The delivered interstitial only rendered description + count +
+        # str(obj); a financially significant confirmation has to name the
+        # money, the lines and the state each row lands in. Values are
+        # pinned, not just the presence of a section.
+        OrderItem.objects.create(
+            order=self.pending,
+            product_name="Oud Nocturne",
+            price=self.pending.total_amount,
+            quantity=2,
+            subtotal=self.pending.total_amount,
+        )
+        self.client.force_login(make_role_user("support", "surf-detail"))
+        res = self.client.post(
+            "/admin/orders/order/",
+            {
+                "action": "cancel_pending",
+                "_selected_action": [str(self.pending.id), str(self.confirmed.id)],
+            },
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertTemplateUsed(res, "admin/action_confirmation.html")
+        details = res.context["details"]
+        # One pending row of 2 is cancellable; the roll-up names both facts.
+        self.assertEqual(
+            details["summary"],
+            f"1 of 2 selected order(s) will be cancelled, totalling 100.00 "
+            f"{self.pending.currency}",
+        )
+        rows = {row["label"]: row for row in details["rows"]}
+        pending_row = rows[f"Order #{self.pending.id} - {self.buyer.username}"]
+        confirmed_row = rows[f"Order #{self.confirmed.id} - {self.buyer.username}"]
+        self.assertEqual(
+            pending_row["fields"],
+            [
+                ("Amount", self.pending.total_amount),
+                ("Currency", self.pending.currency),
+                ("Resulting state", "pending → cancelled"),
+            ],
+        )
+        self.assertEqual(pending_row["items"], ["Oud Nocturne x 2"])
+        self.assertEqual(
+            confirmed_row["fields"][2],
+            ("Resulting state", "confirmed → unchanged (paid, never cancelled here)"),
+        )
+        self.assertEqual(confirmed_row["items"], ["Fixture cartwright x 1"])
+        # ...and the payload actually reaches the page, not just the context.
+        self.assertContains(res, "100.00")
+        self.assertContains(res, self.pending.currency)
+        self.assertContains(res, "Oud Nocturne x 2")
+        self.assertContains(res, "pending → cancelled")
+        # The delivered description/count/object list still renders.
+        self.assertContains(res, "Affected (2)")
+        self.assertContains(res, "Yes, proceed")
+        # Nothing committed on the interstitial.
+        self.pending.refresh_from_db()
+        self.assertEqual(self.pending.status, "pending")
+
+    def test_confirmation_details_are_empty_without_a_declared_payload(self):
+        # Only a declared financial action spells out its consequences; the
+        # generic default must stay empty so no other confirmation grows an
+        # invented payload.
+        request = request_for(make_role_user("support", "surf-nodefault"))
+        order_admin = admin.site._registry[Order]
+        self.assertEqual(
+            order_admin.confirmation_details(request, "mark_shipped", []), {}
+        )
+        # An admin that declares no payload at all — the base default —
+        # renders the delivered interstitial unchanged.
+        coupon_admin = admin.site._registry[Coupon]
+        self.assertEqual(coupon_admin.confirmation_details(request, "export", []), {})
+
     def test_bulk_status_change_leaves_a_log_entry(self):
         # [6.12.5]: bulk actions bypass save_model, so the base must log the
         # privileged mutation itself.
