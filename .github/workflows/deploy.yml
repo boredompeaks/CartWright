@@ -1,0 +1,216 @@
+# SPEC-22-07: release-time deploy of the SPEC-2-10b unit.
+#
+# This workflow runs no tests of its own. It runs the EXISTING gates and reads
+# their verdicts:
+#   * it is TRIGGERED by the completion of backend-tests.yml, so a red backend
+#     suite never reaches the deploy job at all, and
+#   * it additionally refuses unless secret-scan.yml has also succeeded on the
+#     very same commit (gitleaks blocking a release is the point of having it).
+# Inventing a second test run here would only add a gate that can disagree with
+# the first one.
+#
+# BRANCHES: master is deliberately absent from RELEASE_BRANCHES below. Master
+# stays deployable and is released by promotion (the release-engineer's merge),
+# never by a push-triggered deploy, so the list below is the only place a deploy
+# can originate. It also filters pushes that never ran backend-tests (a
+# frontend-only push does not touch the backend image).
+#
+# NOT A RELEASE IS NOT A FAILURE. `workflow_run` fires for EVERY completion of
+# backend-tests, including the `pull_request` run that each promotion PR
+# produces, and including pushes to branches that are not release branches
+# (master, most obviously). None of those is a release that this workflow was
+# asked to perform, so the gate reports NEUTRAL (exit 0, allow=false) and the
+# release job is skipped. Reporting a designed refusal as a red check would
+# leave a red check on every promotion PR head, and a gate that can never be
+# all-green is a gate nobody reads. What still HARD FAILS is everything about
+# an actual release attempt on a release branch: a red backend suite, a red or
+# missing secret scan, a timed-out scan.
+#
+# DORMANT BY DEFAULT. The release job additionally requires the repository
+# variable DEPLOY_ENABLED == 'true'. This repository has no production deploy
+# host and no DEPLOY_* secrets, so an unguarded release job would ssh at an
+# empty host on every green push to spec-comp and fail forever - a guaranteed
+# red check on the release branch, which is the same defect wearing a
+# different hat. An operator configures DEPLOY_ENABLED (and the production
+# environment's secrets and reviewers) when there is a real host to release to.
+#
+# The deploy itself is one ssh call that runs scripts/release.sh on the deploy
+# host - the same script an operator runs by hand, so the rehearsed release and
+# the real one are the same commands. That host keeps a git clone of this
+# repository at DEPLOY_DIR (a repository variable) together with the untracked
+# .env holding the deploy secrets; nothing is synced from Actions, so no
+# credential crosses this job.
+#
+# Repository secrets required: DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY.
+# Optional: DEPLOY_KNOWN_HOSTS (pinned host key; without it the first contact
+# is trusted via accept-new, which still refuses a CHANGED key).
+# Repository variables optional: DEPLOY_BRANCHES, DEPLOY_DIR, DEPLOY_URL.
+
+name: deploy
+
+on:
+  workflow_run:
+    workflows: [backend-tests]
+    types: [completed]
+
+# One release at a time, per commit, and never cancel a release mid-flight.
+concurrency:
+  group: deploy-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: release gate
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.allow.outputs.sha }}
+      ref: ${{ steps.allow.outputs.ref }}
+      allow: ${{ steps.allow.outputs.allow }}
+    # Job-level permissions REPLACE the top-level block, so contents: read is
+    # restated here. actions: read is what the secret-scan step below needs: it
+    # lists that workflow's runs via `gh api repos/.../actions/...`, and every
+    # unlisted scope is `none`, so without it that call 403s, `set -euo pipefail`
+    # aborts the step, and the gate fails on every push — the gated deploy would
+    # never run at all. The release job below keeps contents: read alone; it only
+    # ssh's out to the deploy host.
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      # Fail here, before any credential is touched, with a sentence naming
+      # the reason. The branch list lives HERE and nowhere else.
+      - name: Allow a green push run on a release branch only
+        id: allow
+        env:
+          RELEASE_BRANCHES: ${{ vars.DEPLOY_BRANCHES || 'spec-comp,feat/add-frontend' }}
+          RUN_WORKFLOW: ${{ github.event.workflow_run.name }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          # Neutral, not red: this trigger is not a release request. See the
+          # NOT A RELEASE IS NOT A FAILURE note at the top of this file.
+          if [ "$RUN_EVENT" != "push" ]; then
+            echo "no release: $RUN_WORKFLOW ran on '$RUN_EVENT', not a push."
+            echo "allow=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case ",$RELEASE_BRANCHES," in
+            *",$RUN_BRANCH,"*) ;;
+            *)
+              echo "no release: '$RUN_BRANCH' is not a release branch ($RELEASE_BRANCHES)."
+              echo "allow=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+          # Past this point a release IS being requested, so every remaining
+          # condition is a real gate and fails hard.
+          if [ "$RUN_CONCLUSION" != "success" ]; then
+            echo "refusing: $RUN_WORKFLOW concluded '$RUN_CONCLUSION' on $RUN_SHA."
+            exit 1
+          fi
+          echo "sha=$RUN_SHA" >> "$GITHUB_OUTPUT"
+          echo "ref=$RUN_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "allow=true" >> "$GITHUB_OUTPUT"
+
+      # The secret scan runs in parallel with the backend suite, so it may
+      # still be running when this gate starts: poll it rather than racing it.
+      # Any terminal verdict other than success (or no run at all) refuses.
+      # Skipped entirely when no release was requested - otherwise this step
+      # would spend its 300s budget waiting for a push-event scan that will
+      # never exist on a pull_request run and then fail the step.
+      - name: Require the secret scan to have passed on this commit
+        if: steps.allow.outputs.allow == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SCAN_WORKFLOW: secret-scan.yml
+          SCAN_WAIT_SECONDS: 300
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          deadline=$(( $(date +%s) + SCAN_WAIT_SECONDS ))
+          while :; do
+            conclusion=$(gh api "repos/$REPO/actions/workflows/$SCAN_WORKFLOW/runs?head_sha=$RUN_SHA&per_page=20" \
+              --jq '[.workflow_runs[] | select(.event == "push")] | first | .conclusion // "none"')
+            case "$conclusion" in
+              success)
+                echo "$SCAN_WORKFLOW passed on $RUN_SHA."
+                break
+                ;;
+              none)
+                ;;
+              *)
+                echo "refusing: $SCAN_WORKFLOW concluded '$conclusion' on $RUN_SHA."
+                exit 1
+                ;;
+            esac
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "refusing: no $SCAN_WORKFLOW run on $RUN_SHA succeeded within ${SCAN_WAIT_SECONDS}s."
+              exit 1
+            fi
+            echo "waiting for $SCAN_WORKFLOW on $RUN_SHA (last verdict: $conclusion)"
+            sleep 15
+          done
+
+  deploy:
+    name: release
+    needs: gate
+    # Two conditions, both required. The first is the gate's own verdict: no
+    # release requested (a pull_request run, or a push to a non-release branch
+    # such as master) means no release attempt. The second is the operator's
+    # opt-in: this repo has no production host and no DEPLOY_* secrets, so
+    # until DEPLOY_ENABLED is set the job never starts instead of failing an
+    # ssh at an empty host on every green push. Every real security gate is
+    # unchanged and still runs in `gate`.
+    if: needs.gate.outputs.allow == 'true' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    # Lets the repository require review/approval for releases and scope the
+    # secrets below to the production environment.
+    environment:
+      name: production
+      url: ${{ vars.DEPLOY_URL }}
+    permissions:
+      contents: read
+    steps:
+      # Secrets arrive through the step environment, are written to a 0600
+      # temp file and deleted by the trap; nothing here echoes them and no
+      # `set -x`, so the run log cannot leak a key or a host key. The remote
+      # command is an `&&` chain rather than a `;` list with a remote
+      # `set -e`: ssh reports the last status either way, the chain stops at
+      # the first failure on any POSIX shell (the login shell is not ours to
+      # assume), and release.sh carries its own `set -euo pipefail`.
+      - name: Run the release sequence on the deploy host
+        env:
+          RELEASED_SHA: ${{ needs.gate.outputs.sha }}
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/srv/cartwright-store' }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$(mktemp)"
+          known_hosts="$(mktemp)"
+          trap 'rm -f "$key" "$known_hosts"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$key"
+          if [ -n "${DEPLOY_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$known_hosts"
+            host_key_check=yes
+          else
+            : > "$known_hosts"
+            host_key_check=accept-new
+          fi
+          ssh -i "$key" \
+            -o IdentitiesOnly=yes \
+            -o "StrictHostKeyChecking=$host_key_check" \
+            -o "UserKnownHostsFile=$known_hosts" \
+            -o BatchMode=yes \
+            "$DEPLOY_USER@$DEPLOY_HOST" \
+            "cd '$DEPLOY_DIR' && git fetch --quiet --prune origin && git -c advice.detachedHead=false checkout --quiet --detach '$RELEASED_SHA' && exec ./scripts/release.sh"
