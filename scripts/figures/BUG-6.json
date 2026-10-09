@@ -2,15 +2,15 @@
   "kind": "floor",
   "task": "BUG-6",
   "tool": "scripts/changelog_figures.py",
-  "measured_at": "2026-10-09T03:52:34+05:30",
+  "measured_at": "2026-10-09T05:27:09+05:30",
   "pair_complete": true,
   "engines": [
     {
       "engine": "sqlite",
       "database_url": "sqlite:///db.sqlite3",
       "commands": [
-        "C:\\Users\\Admin\\AppData\\Local\\Temp\\opencode\\spec-comp-wt\\backend\\venv\\Scripts\\python.exe -m coverage run manage.py test --verbosity 0",
-        "C:\\Users\\Admin\\AppData\\Local\\Temp\\opencode\\spec-comp-wt\\backend\\venv\\Scripts\\python.exe -m coverage report"
+        "C:\\Users\\Admin\\AppData\\Local\\Temp\\opencode\\comp-wt\\backend\\venv\\Scripts\\python.exe -m coverage run manage.py test --verbosity 0",
+        "C:\\Users\\Admin\\AppData\\Local\\Temp\\opencode\\comp-wt\\backend\\venv\\Scripts\\python.exe -m coverage report"
       ],
       "run": {
         "verdict": "OK",
@@ -22,9 +22,9 @@
       "coverage": {
         "statements": 9358,
         "missed": 0,
-        "coverage_percent": "99.80",
+        "coverage_percent": "99.79",
         "branches": 1358,
-        "partial_branches": 21
+        "partial_branches": 22
       },
       "test_exit": 0,
       "coverage_exit": 0
@@ -33,8 +33,8 @@
       "engine": "postgresql",
       "database_url": "postgres://cartwright:***@localhost:5432/cartwright_store?sslmode=disable",
       "commands": [
-        "C:\\Users\\Admin\\AppData\\Local\\Temp\\opencode\\spec-comp-wt\\backend\\venv\\Scripts\\python.exe -m coverage run manage.py test --verbosity 0",
-        "C:\\Users\\Admin\\AppData\\Local\\Temp\\opencode\\spec-comp-wt\\backend\\venv\\Scripts\\python.exe -m coverage report"
+        "C:\\Users\\Admin\\AppData\\Local\\Temp\\opencode\\comp-wt\\backend\\venv\\Scripts\\python.exe -m coverage run manage.py test --verbosity 0",
+        "C:\\Users\\Admin\\AppData\\Local\\Temp\\opencode\\comp-wt\\backend\\venv\\Scripts\\python.exe -m coverage report"
       ],
       "run": {
         "verdict": "OK",
@@ -46,9 +46,9 @@
       "coverage": {
         "statements": 9358,
         "missed": 0,
-        "coverage_percent": "99.80",
+        "coverage_percent": "99.79",
         "branches": 1358,
-        "partial_branches": 21
+        "partial_branches": 22
       },
       "test_exit": 0,
       "coverage_exit": 0
