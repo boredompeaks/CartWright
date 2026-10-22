@@ -1,0 +1,57 @@
+{
+  "kind": "floor",
+  "task": "D-02",
+  "tool": "scripts/changelog_figures.py",
+  "measured_at": "2026-10-21T01:57:02+05:30",
+  "pair_complete": true,
+  "engines": [
+    {
+      "engine": "sqlite",
+      "database_url": "sqlite:///db.sqlite3",
+      "commands": [
+        "C:\\Users\\Admin\\AppData\\Local\\Temp\\opencode\\spec-comp-wt\\backend\\venv\\Scripts\\python.exe -m coverage run manage.py test --verbosity 0",
+        "C:\\Users\\Admin\\AppData\\Local\\Temp\\opencode\\spec-comp-wt\\backend\\venv\\Scripts\\python.exe -m coverage report"
+      ],
+      "run": {
+        "verdict": "OK",
+        "tests": 2310,
+        "failures": null,
+        "errors": null,
+        "expected_failures": 2
+      },
+      "coverage": {
+        "statements": 12354,
+        "missed": 0,
+        "coverage_percent": "99.82",
+        "branches": 1612,
+        "partial_branches": 25
+      },
+      "test_exit": 0,
+      "coverage_exit": 0
+    },
+    {
+      "engine": "postgresql",
+      "database_url": "postgres://cartwright:***@localhost:5432/cartwright_store_a",
+      "commands": [
+        "C:\\Users\\Admin\\AppData\\Local\\Temp\\opencode\\spec-comp-wt\\backend\\venv\\Scripts\\python.exe -m coverage run manage.py test --verbosity 0",
+        "C:\\Users\\Admin\\AppData\\Local\\Temp\\opencode\\spec-comp-wt\\backend\\venv\\Scripts\\python.exe -m coverage report"
+      ],
+      "run": {
+        "verdict": "OK",
+        "tests": 2310,
+        "failures": null,
+        "errors": null,
+        "expected_failures": 2
+      },
+      "coverage": {
+        "statements": 12354,
+        "missed": 0,
+        "coverage_percent": "99.82",
+        "branches": 1612,
+        "partial_branches": 25
+      },
+      "test_exit": 0,
+      "coverage_exit": 0
+    }
+  ]
+}
