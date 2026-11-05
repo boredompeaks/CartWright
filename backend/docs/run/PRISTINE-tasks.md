@@ -12,7 +12,8 @@ Separate from the spec-compliance run (`spec-run-state.md`). Every task here is 
 | PRISTINE-05 | Ruff S,B,C90,DJ with corrected globs | n/a | PENDING | 0 | config draft only |
 | PRISTINE-06 | Mypy phase 1 (common+orders+accounts+cart strict) | n/a | PENDING | 0 | config draft only |
 | PRISTINE-07 | SCOPE check wired into CI | n/a | PENDING | 0 | script drafted |
-| PRISTINE-08 | Package-marker guard (fail if a package dir lacks its marker) | n/a | IN-AUDIT | 2 | b35e2de+a41cbb5; pushed origin/lane/b; verdict re-dispatch (prior auditor died) |
+| PRISTINE-08 | Package-marker guard (fail if a package dir lacks its marker) | n/a | SHIPPED | 2 | b35e2de+a41cbb5; 2538 OK both engines; pushed origin/lane/b |
+| PRISTINE-08b | Record discovery_floor.json from the merged tree | n/a | PENDING | 0 | after lane merge; auditor-measured, never hand-typed |
 | PRISTINE-09 | ErrorEnvelope: inventory wrapped sites, classify view-fix vs cross-cutting | n/a | BUILDING(partial) | 1 | return view + envelope test modified; temp inventory script in wt-d; quota aborted |
 | PRISTINE-10 | create_order CCN 48 -> <=10 decomposition | n/a | PENDING | 1 | quota aborted clean; no files changed |
 | PRISTINE-11 | Split config/settings.py 1720 LOC | n/a | PENDING | 0 | audit §5 |
@@ -108,3 +109,4 @@ Duplicates mapped (not rebuilt): #52/#62 -> PRISTINE-13, #58 -> PRISTINE-08, F-0
 - PRISTINE-08b: `scripts/figures/discovery_floor.json` is not committed, so the discovery guard fails closed with exit 2 until the auditor records the measured count after the lanes merge. Record it at the first integration; do not hand-type it.
 - `backend/orders/views/refund.py:159-163`: a replay collapsing onto an unconfirmed PENDING row answers 200 "Refund already issued"; the body does carry `status: "pending"`, so it is prose-only. Fold into the next view touch.
 - Lane DB name is not enforced: the PRISTINE-02 audit probed `cartwright_store_a`, the NEW-P0-1 audit probed `cartwright_store` on the same pg2a server. Isolation held only because the runs were alone; every future handoff must assert the exact database name.
+- PRISTINE-08 row prose: "`scripts/figures/` holds none yet" is false (89 artifacts); the intended claim is "no `discovery_floor.json`". Fold into the next changes.md touch.
