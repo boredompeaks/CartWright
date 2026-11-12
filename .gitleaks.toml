@@ -1,10 +1,5 @@
-# Secret-scan configuration (gitleaks) for the cartwright-store repo.
-# Extends the default gitleaks rule set. The allowlist below covers ONLY the
-# documented, intentional dummy credentials used by the hermetic test suite
-# and CI (see backend/common/testing.py, backend/.env.example,
-# .github/workflows/backend-tests.yml, frontend/e2e/helpers.ts). This file is
-# NOT an escape hatch for real secrets -- any new credential-looking value
-# must be investigated, never allowlisted.
+# gitleaks: allowlists ONLY documented dummy/test credentials. Never an
+# escape hatch for real secrets -- investigate new credential-shaped values.
 [extend]
 useDefault = true
 
@@ -18,13 +13,12 @@ useDefault = true
     '''\bchange-me-to-a-long-random-string\b''',
     '''\bboss-pass-123\b''',
     '''\be2e-(Customer|Staff)-9\b''',
-    # Legacy (pre-run) test-fixture passwords in backend tests; they exist
-    # only to create throwaway users inside the isolated test DB.
+    # Test-fixture passwords, used only for throwaway users in the test DB.
     '''Ev1l-Passphrase-9\b''',
     '''S3cure-Passphrase!''',
     '''N3w-Passphrase-99\b''',
     '''An0ther-Pass-77\b''',
-    '''\bGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\b''', # 2026-09-23 RFC 6238 App-B SHA-1 test vector; SPEC-17-05 TOTP fixtures (common/testing.py, tests/test_mfa.py) - not a credential
-    '''\bGEZDGNBV234567\b''', # 2026-09-23 synthetic base32 fragment in tests/test_mfa.py otpauth-URI shape assertion - not a credential
-    '''\brzp_live_x\b''', # 2026-09-30 SPEC-20-4 audit-source fixture in tests/test_audit_structured.py - a deliberately truncated, non-functional Razorpay key id used only to prove the secret-filter strips key-shaped values. NOT a credential (no real key ever matches "rzp_live_x").
+    '''\bGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\b''', # published RFC 6238 test vector, not a credential
+    '''\bGEZDGNBV234567\b''', # synthetic base32 fragment for an otpauth-URI shape assertion
+    '''\brzp_live_x\b''', # deliberately truncated, non-functional key id: proves the secret filter strips key-shaped values
   ]
