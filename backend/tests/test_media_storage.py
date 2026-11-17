@@ -22,6 +22,8 @@ _NON_DEBUG_ENV = {
     "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
     "DJANGO_ALLOWED_HOSTS": "example.test",
     "CSRF_TRUSTED_ORIGINS": "https://example.test",
+    # PRISTINE-13d2a: required by every non-debug boot (at-rest encryption).
+    "TOTP_ENCRYPTION_KEY": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=",
 }
 
 # Every S3 env var is declared EMPTY: load_dotenv() may have injected real values, and the builder treats empty like unset.

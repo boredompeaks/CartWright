@@ -23,12 +23,25 @@ import config.settings as config_settings
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 
+# PRISTINE-13d2a: the fixed at-rest Fernet key a non-debug boot must carry
+# (urlsafe base64 of 32 "A" bytes), spread into the boot shapes below.
+_TOTP_ENV = {"TOTP_ENCRYPTION_KEY": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="}
+
+# A complete non-debug boot - the production shape. config.settings refuses to
+# import an incomplete one (SPEC-22-03 [R-22.3]): the secret key, a declared
+# DJANGO_ENV, a usable DATABASE_URL and explicit hosts/origins are all
+# required. Every subprocess test that boots that shape starts from here, so
+# each missing key stays visible instead of hiding behind a harness default.
 _NON_DEBUG_ENV = {
     "DJANGO_SECRET_KEY": "x" * 50,
     "DJANGO_ENV": "production",
     "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
     "DJANGO_ALLOWED_HOSTS": "example.test",
+    # PRISTINE-13d2a: a non-debug boot must also carry the Fernet key that
+    # encrypts secrets at rest; the settings module refuses to import without
+    # it. A fixed test key, never a deployment's key.
     "CSRF_TRUSTED_ORIGINS": "https://example.test",
+    **_TOTP_ENV,
 }
 
 _STAGING_ENV = {**_NON_DEBUG_ENV, "DJANGO_ENV": "staging"}
@@ -66,6 +79,10 @@ _LEAKED_ENV_NAMES = frozenset(
         "SESSION_COOKIE_SECURE",
         "TIME_ZONE",
         "USE_X_FORWARDED_HOST",
+        # PRISTINE-13d2a: the boot-time at-rest key. A developer's .env must
+        # not decide a subprocess pin's key resolution any more than it decides
+        # their DEBUG defaults.
+        "TOTP_ENCRYPTION_KEY",
     }
 )
 
@@ -641,7 +658,9 @@ class NonDebugFailClosedTests(SimpleTestCase):
         "DJANGO_ENV": "production",
         "DATABASE_URL": "postgres://u:p@h:5432/db",
         "DJANGO_ALLOWED_HOSTS": "example.test",
+        # PRISTINE-13d2a: the at-rest key is part of a complete non-debug boot.
         "CSRF_TRUSTED_ORIGINS": "https://example.test",
+        **_TOTP_ENV,
     }
 
     def test_missing_database_url_refuses_to_boot(self):
