@@ -53,6 +53,10 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 # endpoint even if a test did try.
 FAKE_DSN = "https://not-a-real-key@o0.ingest.us.example.invalid/0"
 
+# PRISTINE-13d2a: the fixed at-rest Fernet key a non-debug boot must carry
+# (urlsafe base64 of 32 "A" bytes), spread into the env shapes below.
+TOTP_ENV = {"TOTP_ENCRYPTION_KEY": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="}
+
 # The stub the "with a DSN" path is given instead of the real SDK. `init` is
 # recorded, never called through to a transport.
 STUB_INIT_CALLS = []
@@ -68,6 +72,8 @@ PROD_BOOT_ENV = {
     "DJANGO_ALLOWED_HOSTS": "shop.example.test",
     "CSRF_TRUSTED_ORIGINS": "https://shop.example.test",
     "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
+    # PRISTINE-13d2a: the at-rest encryption key every non-debug boot needs.
+    **TOTP_ENV,
 }
 
 # Run in the child before importing settings, so a socket call made during
@@ -213,6 +219,7 @@ class ErrorTrackingInertWithoutADsnTests(SimpleTestCase):
                     "DJANGO_ENV": "production",
                     "DJANGO_ALLOWED_HOSTS": "shop.example.test",
                     "CSRF_TRUSTED_ORIGINS": "https://shop.example.test",
+                    **TOTP_ENV,
                     "DATABASE_URL": (
                         "postgres://u:p@db.example.com:5432/cartwright_store"
                     ),
@@ -265,6 +272,7 @@ class ErrorTrackingInertWithoutADsnTests(SimpleTestCase):
                 "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
                 "DJANGO_ALLOWED_HOSTS": "example.test",
                 "CSRF_TRUSTED_ORIGINS": "https://example.test",
+                **TOTP_ENV,
                 "SENTRY_DSN": FAKE_DSN,
                 # Spelled out rather than inherited: the helper scrubs the
                 # DJANGO_/RAZORPAY_/EMAIL_ families, so a SENTRY_* value in a
