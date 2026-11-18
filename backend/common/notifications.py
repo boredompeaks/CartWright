@@ -28,12 +28,8 @@ logger = logging.getLogger("common.notifications")
 def send_email(template_name, context, subject, recipient, *, reference=None):
     """Render ``emails/<template_name>.txt`` and send it to one recipient.
 
-    The single send path, with the sender always from settings. Raises on failure;
-    ``dispatch`` wraps it for sends that must never break a transaction.
-
-    # task: T-20261118-009
-    ``reference`` is a non-PII correlation token (the order pk for order mail);
-    the recipient address itself must never reach the log.
+    The single send path (task: T-20261118-009), with the sender always from settings.
+    Raises on failure; ``dispatch`` wraps it for sends that must never break a transaction.
     """
     message = render_to_string(f"emails/{template_name}.txt", context)
     send_mail(
@@ -47,7 +43,7 @@ def send_email(template_name, context, subject, recipient, *, reference=None):
 
 
 def _notify_order_paid(context):
-    """order.paid -> order-confirmation email."""
+    """order.paid -> order-confirmation email (task: T-20261118-009)."""
     order = context.get("order")
     if order is None:
         # A call-site bug, not a send failure: warn and keep the caller alive.
@@ -60,10 +56,8 @@ def _notify_order_paid(context):
             "frontend_url": settings.FRONTEND_URL,
         },
         f"Your Cartwright order #{order.id} is confirmed",
-        # The account email or the guest address captured at checkout; reading
-        # ``order.user.email`` would raise on guest orders.
+        # Account email or guest address; ``order.user.email`` raises on guests.
         order.recipient,
-        # task: T-20261118-009
         reference=order.pk,
     )
 
