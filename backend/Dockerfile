@@ -1,23 +1,7 @@
-# SPEC-2-10a: production image for the Django backend.
-#
-# MULTI-STAGE (owner choice for the GHCR publish path, 2026-10): the pip
-# install happens in a discarded builder stage, so the runtime image carries
-# only the installed packages -- no upgraded pip, no build residue -- on the
-# same python:3.14-slim base. Both stages are wheels-only (psycopg[binary] and
-# Pillow ship prebuilt libpq/imaging wheels), so neither stage needs a
-# compiler and the slim base stays enough.
-#
-# Build with backend/ as the build context (the sibling .dockerignore is
-# honoured exactly when the context is backend/):
-#   docker build -t cartwright-backend backend
-# Run (all configuration is environment-driven; no secret is baked in):
-#   docker run -p 8000:8000 -e DJANGO_SECRET_KEY=... -e DATABASE_URL=... \
-#     -e DJANGO_ALLOWED_HOSTS=... cartwright-backend
-#
-# Orchestration (compose/Procfile/deploy workflow) is SPEC-2-10b. The
-# publish automation that pushes this image to GHCR is
-# .github/workflows/ghcr-publish.yml; deploy.yml (ssh + scripts/release.sh)
-# remains the documented backup release path.
+# Production image for the Django backend; build with backend/ as the context
+# so the sibling .dockerignore applies: docker build -t cartwright-backend backend
+# Multi-stage so the runtime image carries installed packages only, no build
+# residue. All configuration is environment-driven; no secret is baked in.
 
 FROM python:3.14-slim AS builder
 
@@ -26,16 +10,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /build
 
-# Dependencies first: this layer is cached until requirements change, so
-# ordinary source edits do not re-run pip. Installed with --prefix into a
-# private tree that the runtime stage copies over /usr/local, which is where
-# this base image's interpreter lives -- so console-script shebangs and
-# site-packages paths stay valid in the copy.
-#
-# requirements.txt is a POINTER (`-r requirements.lock`), and pip resolves
-# that include relative to the file, so the lock has to be in the image too.
-# Copying only the pointer produces a build error rather than an unpinned
-# install, which is the intended failure: it cannot be quiet.
+# Dependencies first, so ordinary source edits do not re-run pip. --prefix
+# installs into a private tree copied over /usr/local (where the base image's
+# interpreter lives), keeping shebangs and site-packages paths valid.
+# requirements.txt only points at requirements.lock (resolved relative to the
+# file), so the lock must be copied too; omitting it fails the build loudly
+# rather than installing unpinned.
 COPY requirements.txt requirements.lock ./
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir --prefix=/install -r requirements.txt
@@ -47,16 +27,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# The dependency tree from the builder, dropped onto the same interpreter
-# location it was installed for. Nothing else crosses the stage boundary:
-# pip's own upgrade and any build tooling stay behind in the builder.
+# Dependency tree from the builder, on the interpreter location it was
+# installed for; pip's upgrade and any build tooling stay behind.
 COPY --from=builder /install /usr/local
 
 COPY . ./
 
-# Assets are gathered once at build time and shipped inside the image, where
-# whitenoise serves them from the app process (SPEC-22-01) - so the image
-# needs no separate web server or object store.
+# Assets are gathered at build time and served by whitenoise from the app
+# process, so the image needs no separate web server or object store.
 #
 # The env below is BUILD-TIME ONLY, and it exists because this layer is a
 # non-debug boot like any other: the SPEC-22-03 [R-22.3] guards refuse to
@@ -97,45 +75,28 @@ RUN DJANGO_DEBUG=false \
     DJANGO_STATIC_ROOT=/app/staticfiles \
     python manage.py collectstatic --noinput
 
-# Non-root runtime: the app never needs write access to the code or the
-# collected assets, and an upload volume can be mounted at /app/media owned
-# by this user.
+# Non-root runtime; only /app/media needs write access (upload volume).
 RUN useradd --create-home --uid 10001 appuser \
     && mkdir -p /app/media \
     && chown -R appuser:appuser /app/media /app/staticfiles
 USER appuser
 
-# Default port 8000 for local runs; platforms that inject $PORT (Render,
-# Heroku-style) are served on the port they ask for because the CMD expands
-# it at runtime.
+# Default port; platforms that inject $PORT are served on it via the CMD.
 ENV PORT=8000
 EXPOSE 8000
 
-# SPEC-22-04 [R-22.12]: the image probes its OWN /health/ endpoint
-# (config/urls.py -> ops.views.health), which queries the database and probes
-# the media mount and answers 503 while degraded. `status == 200` below is
-# what turns a degraded storefront into an unhealthy container: urlopen()
-# raises on 503, and the comparison catches any other non-200, so a failure
-# here is a real signal rather than just "the process is up".
-#
-# The probe identifies itself the way the TLS front door does, because a
-# hardened deployment (SPEC-22-08) would otherwise refuse it: Host is the
-# first entry of DJANGO_ALLOWED_HOSTS (a Host the app answers for - an
-# unlisted one is a 400), and X-Forwarded-Proto is the scheme header the
-# trusted-proxy pair reads, so SECURE_SSL_REDIRECT does not bounce the probe
-# to an https:// the container itself does not serve. Plain HTTP on loopback
-# from inside the container, so it needs no token and no external service.
-# ${PORT} is the variable the CMD binds, so a platform that injects a
-# different port is probed on the port it is actually served on.
-# docker-compose.yml carries its own healthcheck with its own timings; a
-# plain `docker run` gets this one.
+# Probe the app's own /health/ (DB + media mount; 503 while degraded), so a
+# degraded storefront reports unhealthy, not merely "process is up".
+# Host is the first ALLOWED_HOSTS entry (an unlisted Host is a 400) and
+# X-Forwarded-Proto keeps SECURE_SSL_REDIRECT from bouncing the loopback probe
+# to an https:// the container does not serve. docker-compose.yml defines its
+# own healthcheck with its own timings.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
     CMD python -c "import os, sys, urllib.request; \
 host = (os.environ.get('DJANGO_ALLOWED_HOSTS') or '127.0.0.1').split(',')[0].strip(); \
 req = urllib.request.Request('http://127.0.0.1:' + os.environ.get('PORT', '8000') + '/health/', headers={'Host': host, 'X-Forwarded-Proto': 'https'}); \
 sys.exit(0 if urllib.request.urlopen(req, timeout=5).status == 200 else 1)"
 
-# Shell form so $PORT is expanded by the shell at container start. --bind
-# 0.0.0.0 is what makes the port reachable from outside the container;
-# --access-logfile - keeps access logs on stdout with the app logs.
+# Shell form so $PORT expands at container start; --bind 0.0.0.0 makes the
+# port reachable outside, and --access-logfile - keeps logs on stdout.
 CMD ["sh", "-c", "exec gunicorn config.wsgi:application --bind 0.0.0.0:${PORT:-8000} --workers 3 --access-logfile - --error-logfile -"]
