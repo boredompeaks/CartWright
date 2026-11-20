@@ -411,6 +411,53 @@ class GuestIdempotencyReplayTests(GuestIdempotencyTestBase):
 
 
 @tag("orders")
+class GuestKeyAdoptionTests(GuestIdempotencyTestBase):
+    def test_a_keyless_guest_order_adopts_a_key_and_keeps_it(self):
+        # task: T-20261120-006
+        first = self.guest_post()
+        self.assertEqual(first.status_code, 201, first.data)
+        order = Order.objects.get()
+        self.assertIsNone(order.idempotency_key)
+
+        # The keyless order is the pending duplicate this key adopts. The guest
+        # branch must never take the account's User-row lock.
+        adopted = self.guest_post(key="guest-key-001")
+        self.assertEqual(adopted.status_code, 200, adopted.data)
+        self.assertEqual(adopted.data["id"], order.id)
+        self.assertNotIn("guest_token", adopted.data)
+        order.refresh_from_db()
+        self.assertEqual(order.idempotency_key, "guest-key-001")
+        self.assertEqual(Order.objects.count(), 1)
+
+        # A different key is a separate submission: it mints its own order and
+        # can never overwrite the first key's binding.
+        second = self.guest_post(key="guest-key-002")
+        self.assertEqual(second.status_code, 201, second.data)
+        self.assertNotEqual(second.data["id"], order.id)
+        order.refresh_from_db()
+        self.assertEqual(order.idempotency_key, "guest-key-001")
+        other = Order.objects.get(id=second.data["id"])
+        self.assertEqual(other.idempotency_key, "guest-key-002")
+        self.assertEqual(Order.objects.count(), 2)
+
+        # Settle both keyed orders so the dedup window leaves a fresh keyless
+        # candidate. Replaying the first key must resolve to its own order,
+        # not adopt the candidate (the existing-key probe).
+        Order.objects.filter(pk__in=[order.pk, other.pk]).update(status="confirmed")
+        candidate = self.guest_post()
+        self.assertEqual(candidate.status_code, 201, candidate.data)
+        candidate_order = Order.objects.get(id=candidate.data["id"])
+        self.assertIsNone(candidate_order.idempotency_key)
+
+        replay = self.guest_post(key="guest-key-001")
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.data["id"], order.id)
+        candidate_order.refresh_from_db()
+        self.assertIsNone(candidate_order.idempotency_key)
+        self.assertEqual(Order.objects.count(), 3)
+
+
+@tag("orders")
 class AccountGuestEmailIgnoredTests(IdempotencyTestBase):
     def test_account_keyed_replay_ignores_a_body_guest_email(self):
         first = self.keyed_checkout(

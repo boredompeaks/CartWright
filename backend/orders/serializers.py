@@ -132,7 +132,6 @@ class OrderSerializer(serializers.ModelSerializer):
             "order_number",
             "user",
             "guest_email",
-            "guest_token",
             "status",
             "payment_status",
             "fulfilment_status",

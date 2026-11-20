@@ -242,6 +242,16 @@ class GuestTokenDisclosureTests(GuestCheckoutCreationTestBase):
             self.assertNotIn("guest_token", response.data)
         self.assertNotIn(token, response.content.decode())
 
+    def test_the_guest_token_field_is_read_only_and_hidden_by_default(self):
+        serializer = OrderSerializer()
+        self.assertIn("guest_token", serializer.fields)
+        self.assertIs(serializer.fields["guest_token"].read_only, True)
+
+        created = self.guest_post()
+        self.assertEqual(created.status_code, 201, created.data)
+        order = Order.objects.get(id=created.data["id"])
+        self.assertNotIn("guest_token", OrderSerializer(order).data)
+
     def test_the_guest_token_is_not_disclosed_by_any_read_surface(self):
         res = self.guest_post()
         self.assertEqual(res.status_code, 201, res.data)
