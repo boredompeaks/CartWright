@@ -79,3 +79,49 @@ class VariantMigrationTests(TransactionTestCase):
                 migration.dependencies,
                 f"{module_name} must run after the product variant fields",
             )
+
+    def test_migration_states_pin_the_additive_field_contract(self):
+        # task: T-20261120-005 — the migration files are the schema a deploy
+        # applies; the live model cannot catch a migration-only default/null/
+        # blank edit, so read each AddField state back from the executor.
+        expectations = {
+            ("products", "0016_variant_authority_fields"): (
+                ("products", "ProductVariant", "is_active", {"default": True}),
+                (
+                    "products",
+                    "ProductVariant",
+                    "position",
+                    {"default": 0, "blank": True},
+                ),
+                ("products", "ProductVariant", "size_unit", {"blank": True}),
+                (
+                    "products",
+                    "ProductVariant",
+                    "size_value",
+                    {"null": True, "blank": True},
+                ),
+            ),
+            ("cart", "0006_cartitem_variant"): (
+                ("cart", "CartItem", "variant", {"null": True, "blank": True}),
+            ),
+            ("orders", "0025_orderitem_variant"): (
+                ("orders", "OrderItem", "variant", {"null": True, "blank": True}),
+            ),
+        }
+        try:
+            for target, rows in expectations.items():
+                MigrationExecutor(connection).migrate([target])
+                apps = MigrationExecutor(connection).loader.project_state([target]).apps
+                for app_label, model_name, field_name, attrs in rows:
+                    field = apps.get_model(app_label, model_name)._meta.get_field(
+                        field_name
+                    )
+                    for attr, expected in attrs.items():
+                        self.assertEqual(
+                            getattr(field, attr),
+                            expected,
+                            f"{target[0]}.{target[1]}: "
+                            f"{model_name}.{field_name}.{attr}",
+                        )
+        finally:
+            self._migrate(self._leaves())

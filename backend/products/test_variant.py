@@ -156,13 +156,19 @@ class ProductVariantAdditiveFieldTests(ApiTestCase):
         self.assertEqual(variant.size_unit, "")
 
         is_active = ProductVariant._meta.get_field("is_active")
+        sku = ProductVariant._meta.get_field("sku")
         position = ProductVariant._meta.get_field("position")
         size_value = ProductVariant._meta.get_field("size_value")
         size_unit = ProductVariant._meta.get_field("size_unit")
         self.assertIsInstance(is_active, models.BooleanField)
         self.assertTrue(is_active.default)
+        # task: T-20261120-005 — blank is part of the contract, not a form
+        # detail: a blank SKU is the save-time generation trigger and a blank
+        # position is the legal "unordered" value.
+        self.assertTrue(sku.blank)
         self.assertIsInstance(position, models.PositiveSmallIntegerField)
         self.assertEqual(position.default, 0)
+        self.assertTrue(position.blank)
         self.assertIsInstance(size_value, DecimalField)
         self.assertEqual((size_value.max_digits, size_value.decimal_places), (8, 2))
         self.assertTrue(size_value.null)
@@ -189,11 +195,19 @@ class ProductVariantAdditiveFieldTests(ApiTestCase):
 
     def test_make_product_fixture_creates_a_default_variant(self):
         product = self.make_product(name="Bridge Rose", price="10.00", stock=3)
+        # task: T-20261120-005 — getattr keeps the base run red as an
+        # assertion (the fields do not exist there) instead of an
+        # AttributeError that the falsifiability checker cannot classify.
+        self.assertEqual(product.variants.count(), 1)
         variant = product.variants.get()
         self.assertEqual(variant.name, "Default")
         self.assertEqual(variant.sku, f"LEGACY-{product.pk:06d}")
         self.assertEqual(variant.price, Decimal("10.00"))
         self.assertEqual(variant.stock, 3)
+        self.assertIs(getattr(variant, "is_active", None), True)
+        self.assertEqual(getattr(variant, "position", None), 0)
+        self.assertIsNone(getattr(variant, "size_value", "missing"))
+        self.assertEqual(getattr(variant, "size_unit", "missing"), "")
 
 
 @tag("products")
@@ -242,8 +256,17 @@ class ProductVariantNameUniquenessTests(ApiTestCase):
             self.make_variant(product=self.product, name="50 ML", sku="RA-50-CAPS")
 
     def test_same_name_is_allowed_across_products(self):
+        # task: T-20261120-005 — pin both halves of the per-product key: the
+        # same name must be rejected inside one product before the cross-
+        # product case proves the key is scoped, not global.
+        self.make_variant(product=self.product, name="Intra 50 ml", sku="RA-50")
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            self.make_variant(
+                product=self.product, name="INTRA 50 ML", sku="RA-50-CAPS"
+            )
+
         other = self.make_product(name="Oud Royale")
-        first = self.make_variant(product=self.product, name="50 ml", sku="RA-50")
+        first = self.make_variant(product=self.product, name="50 ml", sku="RA-50-X")
         second = self.make_variant(product=other, name="50 ml", sku="OR-50")
         self.assertEqual((first.name, second.name), ("50 ml", "50 ml"))
 
@@ -266,8 +289,14 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         self.assertEqual(variant.sku, "rose-aurum-50-ml")
 
     def test_explicit_sku_always_wins(self):
+        # task: T-20261120-005 — prove the generation branch exists before
+        # proving it leaves an explicit merchant SKU alone; on base the blank
+        # row stores "" and this assertion is the red one.
+        generated = self.make_variant(product=self.product, name="50 ml", sku="")
+        self.assertEqual(generated.sku, "rose-aurum-50-ml")
+
         variant = self.make_variant(
-            product=self.product, name="50 ml", sku="MERCHANT-SKU-1"
+            product=self.product, name="Explicit 100 ml", sku="MERCHANT-SKU-1"
         )
         self.assertEqual(variant.sku, "MERCHANT-SKU-1")
 
@@ -282,7 +311,30 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         variant = self.make_variant(product=product, name="y" * 100, sku="")
         self.assertEqual(len(variant.sku), 64)
 
+    def test_long_generated_collision_keeps_the_suffix_inside_the_bound(self):
+        # task: T-20261120-005 — the suffix branch, not just the first
+        # candidate, must truncate against the column bound: a long product
+        # slug plus two names that share their first 64 generated characters
+        # forces the "-2" walk with a base longer than the column.
+        product = self.make_product(name="x" * 100)
+        first = self.make_variant(product=product, name="variant-" + "a" * 100, sku="")
+        second = self.make_variant(
+            product=product, name="variant-" + "a" * 99 + "b", sku=""
+        )
+        self.assertEqual(len(first.sku), 64)
+        self.assertTrue(second.sku.endswith("-2"))
+        self.assertEqual(len(second.sku), 64)
+        self.assertNotEqual(first.sku, second.sku)
+
     def test_non_sku_integrity_error_is_not_retried(self):
+        # task: T-20261120-005 — anchor on the generation branch first, so a
+        # base tree without it fails this assertion instead of passing the
+        # "no retry" half trivially.
+        generated = self.make_variant(
+            product=self.product, name="Generated First", sku=""
+        )
+        self.assertEqual(generated.sku, "rose-aurum-generated-first")
+
         with patch(
             "django.db.models.Model.save",
             side_effect=IntegrityError("some other constraint"),
