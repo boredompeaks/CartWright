@@ -103,6 +103,25 @@ class VariantMigrationTests(TransactionTestCase):
                     "size_value",
                     {"null": True, "blank": True},
                 ),
+                ("products", "ProductVariant", "sku", {"blank": True}),
+                (
+                    "products",
+                    "RestockNotification",
+                    "variant",
+                    {"null": True, "blank": True},
+                ),
+                (
+                    "products",
+                    "StockMovement",
+                    "variant",
+                    {"null": True, "blank": True},
+                ),
+                (
+                    "products",
+                    "StockReservation",
+                    "variant",
+                    {"null": True, "blank": True},
+                ),
             ),
             ("cart", "0006_cartitem_variant"): (
                 ("cart", "CartItem", "variant", {"null": True, "blank": True}),

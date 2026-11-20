@@ -401,6 +401,24 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
                 )
         self.assertEqual(save_mock.call_count, 1)
 
+    def test_sku_integrity_error_is_retried_once(self):
+        # task: T-20261120-005 — the retry half of the guard: a SKU collision
+        # advances to the next candidate. Finite side effects keep the mutant
+        # that flips this branch from looping forever on the mock.
+        self.assertTrue(ProductVariant._meta.get_field("sku").blank)
+        with patch(
+            "django.db.models.Model.save",
+            side_effect=[
+                IntegrityError("UNIQUE constraint failed: products_productvariant.sku"),
+                None,
+            ],
+        ) as save_mock:
+            variant = ProductVariant.objects.create(
+                product=self.product, name="Retry Once", sku=""
+            )
+        self.assertEqual(save_mock.call_count, 2)
+        self.assertTrue(variant.sku.endswith("-2"))
+
 
 @tag("products")
 class ProductVariantSkuGenerationRaceTests(TransactionTestCase):
