@@ -33,6 +33,15 @@ from products.models import StockReservation
 # cost stays out of the client's hands.
 from shipping.pricing import ShippingUnavailable, quote_shipping
 
+from ..access import (
+    GUEST_TOKEN_HEADER as GUEST_TOKEN_HEADER,
+)
+from ..access import (
+    GUEST_TOKEN_MAX_LENGTH,
+    guest_token,
+    order_not_found,
+    resolve_owned_order,
+)
 from ..models import Coupon, Order, OrderItem, OrderStatusEvent
 from ..serializers import CouponPreviewSerializer, OrderSerializer, money_string
 
@@ -54,12 +63,9 @@ def _object_body(data):
     return data if isinstance(data, dict) else {}
 
 
-# The guest read credential is a header, never a query param: URLs leak into
-# access logs, history and Referer.
-GUEST_TOKEN_HEADER = "X-Guest-Order-Token"
-
-# Anything wider than the matched column (64) is refused before the index.
-GUEST_TOKEN_MAX_LENGTH = 64
+# The guest read credential lives in ``orders.access`` beside the ownership
+# rule; the header name and width are re-exported from this module because the
+# rest of the suite imports them here.
 
 
 def _guest_checkout_refused():
@@ -98,10 +104,7 @@ def _guest_lookup_miss():
     """The one answer every guest lookup failure gets: identical for a bad
     token, an unknown number and somebody else's order, so the endpoint is not
     an order-existence oracle."""
-    return Response(
-        {"error": "Order not found"},
-        status=status.HTTP_404_NOT_FOUND,
-    )
+    return order_not_found()
 
 
 def _checkout_response(order, status_code, include_guest_token=False):
@@ -1071,26 +1074,26 @@ def _create_order_atomically(
 
 @api_view(["GET"])
 # Opened deliberately: a guest has no session, so the 256-bit token is the
-# credential and the lookup below is a guard by possession.
+# credential and the lookup below only finds the candidate row.
 @permission_classes([AllowAny])
 def guest_order_detail(request, order_number=None):
-    """GET /api/orders/guest/[<order_number>/] — a guest's OWN order. A unique
-    token alone identifies one order; every miss gets the one uniform answer."""
-    token = (request.headers.get(GUEST_TOKEN_HEADER) or "").strip()
+    """GET /api/orders/guest/[<order_number>/] — a guest's OWN order. The token
+    is the credential, and ``resolve_owned_order`` is the same ownership rule
+    the payment seams use; every miss gets the one uniform answer."""
+    token = guest_token(request)
 
     if not token or len(token) > GUEST_TOKEN_MAX_LENGTH:
         return _guest_lookup_miss()
 
-    lookup = Order.objects.filter(guest_token=token)
-    if order_number is not None:
-        lookup = lookup.filter(order_number=order_number)
+    order = Order.objects.filter(guest_token=token).first()
+    resolved = order and resolve_owned_order(request, order.pk)
 
-    order = lookup.first()
-    if order is None:
+    if not resolved or (
+        order_number is not None and resolved.order_number != order_number
+    ):
         return _guest_lookup_miss()
 
-    # The token is NULL on non-guest rows, so the filter IS the authorization.
-    return Response(OrderSerializer(order).data)
+    return Response(OrderSerializer(resolved).data)
 
 
 def _uniform_coupon_rejection():

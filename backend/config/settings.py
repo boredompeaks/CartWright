@@ -850,6 +850,9 @@ REST_FRAMEWORK = {
         "recovery": os.getenv("THROTTLE_RECOVERY_RATE", "5/min"),
         # Bounds gateway spend and order-id guessing.
         "payment": os.getenv("PAYMENT_THROTTLE_RATE", "10/min"),
+        # Guest payment is keyed by client IP plus the presented token, so one
+        # credential cannot spend another caller's budget (task: T-20261120-008).
+        "guest_payment": os.getenv("THROTTLE_GUEST_PAYMENT_RATE", "10/min"),
         # Same outbound-mail shape as the recovery bound.
         "restock": os.getenv("THROTTLE_RESTOCK_RATE", "5/min"),
         # Per-(IP + email) budget for anonymous opt-ins; separate from
