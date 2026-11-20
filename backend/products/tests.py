@@ -1337,13 +1337,13 @@ class ProductSerializerFieldsTests(ApiTestCase):
 
     def test_stock_writable_on_create_read_only_on_update(self):
         """A REST stock write on an existing row is a ledger-free inventory mutation, so updates expose stock read-only while creation keeps it writable as the opening balance."""
-        from products.serializers import ProductWriteSerializer
+        from products.serializers import _ProductWriteSerializer
 
-        self.assertFalse(ProductWriteSerializer().fields["stock"].read_only)
+        self.assertFalse(_ProductWriteSerializer().fields["stock"].read_only)
         product = self.make_product()
-        self.assertTrue(ProductWriteSerializer(product).fields["stock"].read_only)
+        self.assertTrue(_ProductWriteSerializer(product).fields["stock"].read_only)
         self.assertTrue(
-            ProductWriteSerializer(product, data={"name": "Renamed"}, partial=True)
+            _ProductWriteSerializer(product, data={"name": "Renamed"}, partial=True)
             .fields["stock"]
             .read_only
         )

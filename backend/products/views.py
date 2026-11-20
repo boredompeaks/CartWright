@@ -22,7 +22,7 @@ from common.permissions import (
 )
 
 from .models import ProductVariant, StockMovement, products
-from .serializers import ProductSerializer, ProductWriteSerializer
+from .serializers import ProductSerializer, _ProductWriteSerializer
 
 
 # Writes are staff/capability-gated via permission_classes (never inline
@@ -136,7 +136,7 @@ def product_list(request):
         )
 
     elif request.method == "POST":
-        serializer = ProductWriteSerializer(data=request.data)
+        serializer = _ProductWriteSerializer(data=request.data)
 
         if serializer.is_valid():
             # [6.12.6] Write and LogEntry commit together, so the audit trail
@@ -228,7 +228,7 @@ def product_detail(request, slug):
         return Response(serializer.data)
 
     elif request.method == "PUT":
-        serializer = ProductWriteSerializer(product, data=request.data)
+        serializer = _ProductWriteSerializer(product, data=request.data)
 
         if serializer.is_valid():
             # [6.12.6] write + audit record commit together (see POST).
@@ -240,7 +240,7 @@ def product_detail(request, slug):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     elif request.method == "PATCH":
-        serializer = ProductWriteSerializer(product, data=request.data, partial=True)
+        serializer = _ProductWriteSerializer(product, data=request.data, partial=True)
 
         if serializer.is_valid():
             # [6.12.6] write + audit record commit together (see POST).

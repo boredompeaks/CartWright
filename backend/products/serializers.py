@@ -12,7 +12,7 @@ def _money_string(value):
     return f"{quantize_money(value):f}"
 
 
-class ProductVariantSerializer(serializers.ModelSerializer):
+class _ProductVariantSerializer(serializers.ModelSerializer):
     class Meta:
         model = ProductVariant
         fields = [
@@ -92,10 +92,10 @@ class ProductSerializer(serializers.ModelSerializer):
         return len(self._visible_variants(obj))
 
     def get_variants(self, obj):
-        return ProductVariantSerializer(self._visible_variants(obj), many=True).data
+        return _ProductVariantSerializer(self._visible_variants(obj), many=True).data
 
 
-class ProductWriteSerializer(serializers.ModelSerializer):
+class _ProductWriteSerializer(serializers.ModelSerializer):
     """Staff write surface: the same product fields plus nested ``variants``.
 
     A create or update that names ``variants`` replaces the set and must name
@@ -104,7 +104,7 @@ class ProductWriteSerializer(serializers.ModelSerializer):
     """
 
     # task: T-20261120-009
-    variants = ProductVariantSerializer(many=True, required=False, allow_empty=False)
+    variants = _ProductVariantSerializer(many=True, required=False, allow_empty=False)
 
     class Meta:
         model = products
