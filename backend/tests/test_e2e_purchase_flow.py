@@ -4,6 +4,9 @@ from django.test import tag
 
 from common.testing import ApiTestCase
 from orders.models import Order
+from orders.views import GUEST_TOKEN_HEADER
+
+TOKEN_HEADER = "HTTP_" + GUEST_TOKEN_HEADER.upper().replace("-", "_")
 
 
 @tag("e2e")
@@ -127,7 +130,7 @@ class CartPersistenceTests(ApiTestCase):
 
 @tag("e2e")
 class UnverifiedUserChainTests(ApiTestCase):
-    def test_unverified_user_cannot_login_and_cannot_checkout(self):
+    def test_unverified_user_cannot_login_but_can_check_out_as_a_guest(self):
         res = self.client.post(
             "/api/accounts/register/",
             {
@@ -143,31 +146,38 @@ class UnverifiedUserChainTests(ApiTestCase):
         self.assertEqual(res.status_code, 401, res.data)
         self.assertIsNone(token)
 
-        res = self.client.post(
+        product = self.make_product(name="Ghost Rose", price="500.00", stock=5)
+        guest = self.fresh_client()
+        self.seed_session_cart([(product, 1)], client=guest)
+
+        res = guest.post(
             "/api/orders/checkout/", self.checkout_payload(), format="json"
         )
-        self.assertEqual(res.status_code, 403, res.data)
-        self.assertEqual(
-            res.data["error"],
-            "Guest checkout is not available. "
-            "Sign in or create an account to place an order.",
-        )
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(Order.objects.count(), 0)
 
-        res = self.client.post(
+        res = guest.post(
             "/api/orders/checkout/",
             self.checkout_payload(guest_email="ghost@example.com"),
             format="json",
         )
-        self.assertEqual(res.status_code, 403, res.data)
-        self.assertEqual(
-            res.data["error"],
-            "Guest checkout is not available. "
-            "Sign in or create an account to place an order.",
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertIn("guest_token", res.data)
+        order = Order.objects.get()
+        self.assertIsNone(order.user_id)
+        self.assertEqual(order.guest_email, "ghost@example.com")
+        self.assertEqual(len(res.data["guest_token"]), 43)
+
+        read = guest.get(
+            f"/api/orders/guest/{order.order_number}/",
+            **{TOKEN_HEADER: res.data["guest_token"]},
         )
+        self.assertEqual(read.status_code, 200, read.data)
+        self.assertEqual(read.data["id"], order.id)
+        self.assertNotIn("guest_token", read.data)
 
         res = self.client.get("/api/orders/")
         self.assertEqual(res.status_code, 401, res.data)
-        self.assertEqual(Order.objects.count(), 0)
         self.assertFalse(Order.objects.filter(user__username="ghostbuyer").exists())
 
 

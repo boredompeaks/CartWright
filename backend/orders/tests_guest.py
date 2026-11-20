@@ -2,42 +2,30 @@ import hashlib
 import hmac
 import json
 from decimal import Decimal
-from unittest import mock
 
 from django.contrib.auth.models import Group, User
 from django.core import mail
-from django.core.cache import cache
 from django.db import IntegrityError, transaction
 from django.test import override_settings, tag
 from django.utils import timezone
-from rest_framework.settings import api_settings
-from rest_framework.throttling import ScopedRateThrottle
 
-from cart.models import Cart, CartItem
 from common import notifications
-from common.models import AuditEvent
 from common.roles import ROLE_FINANCE, ROLE_INVENTORY, ROLE_SUPPORT
 from common.testing import ApiTestCase
 from orders.models import Order, OrderItem, OrderStatusEvent, PaymentEvent, Refund
 from orders.serializers import OrderSerializer
 from orders.state import TRIGGER_ORDER_CREATE
-from orders.views import GUEST_TOKEN_HEADER, create_order
+from orders.views import GUEST_TOKEN_HEADER
 from products.models import StockMovement, StockReservation
 
 GUEST_EMAIL = "guest@example.com"
 TOKEN_HEADER = "HTTP_" + GUEST_TOKEN_HEADER.upper().replace("-", "_")
 
-# Hand-written literal, deliberately not imported: a pin whose expected value is read
-# off the constant under test agrees with a wrong constant from both sides.
-REFUSAL_MESSAGE = (
-    "Guest checkout is not available. Sign in or create an account to place an order."
-)
-
 WEBHOOK_SECRET = "TESTINGONLY-WEBHOOK-SECRET-DO-NOT-USE"
 WEBHOOK_URL = "/api/v1/webhooks/razorpay/"
 
 
-class GuestRefusalTestBase(ApiTestCase):
+class GuestCheckoutTestBase(ApiTestCase):
     def setUp(self):
         self.product = self.make_product(
             name="Rose Aurum", price="500.00", stock=10, category="Floral"
@@ -68,249 +56,7 @@ class GuestRefusalTestBase(ApiTestCase):
 
 
 @tag("orders")
-class GuestCheckoutRefusalTests(GuestRefusalTestBase):
-    def test_anonymous_checkout_is_refused_with_one_clear_error(self):
-        res = self.guest_post()
-
-        self.assertEqual(res.status_code, 403, res.data)
-        self.assertEqual(res.data["error"], REFUSAL_MESSAGE)
-        self.assertEqual(res.data["code"], "permission_denied")
-        self.assertEqual(res.data["details"], {})
-
-    def test_the_refusal_creates_no_order_row_reservation_or_trail(self):
-        coupon = self.make_coupon(code="SAVE10", discount_value="10")
-
-        res = self.guest_post(coupon_code=coupon.code)
-
-        self.assertEqual(res.status_code, 403, res.data)
-        self.assertEqual(Order.objects.count(), 0)
-        self.assertEqual(OrderItem.objects.count(), 0)
-        self.assertEqual(OrderStatusEvent.objects.count(), 0)
-        self.assertFalse(StockReservation.objects.exists())
-        self.assertFalse(StockMovement.objects.exists())
-        self.assertEqual(
-            AuditEvent.objects.filter(
-                event_type=AuditEvent.EventType.ORDER_CREATED
-            ).count(),
-            0,
-        )
-
-    def test_stock_is_unchanged_by_a_refused_submission(self):
-        stock_before = type(self.product).objects.get(pk=self.product.pk).stock
-
-        res = self.guest_post()
-
-        self.assertEqual(res.status_code, 403, res.data)
-        stock_after = type(self.product).objects.get(pk=self.product.pk).stock
-        self.assertEqual(stock_after, stock_before)
-        self.assertEqual(stock_after, 10)
-
-    def test_coupon_usage_is_unchanged_by_a_refused_submission(self):
-        coupon = self.make_coupon(code="SAVE10", discount_value="10", usage_limit=5)
-        self.assertEqual(coupon.used_count, 0)
-
-        res = self.guest_post(coupon_code=coupon.code)
-
-        self.assertEqual(res.status_code, 403, res.data)
-        coupon.refresh_from_db()
-        self.assertEqual(coupon.used_count, 0)
-        self.assertFalse(Order.objects.filter(coupon=coupon).exists())
-
-    def test_every_guest_reason_gets_the_byte_identical_refusal(self):
-        coupon = self.make_coupon(code="SAVE10", discount_value="10")
-        too_long_email = "a" * 255
-        reasons = {
-            "no guest_email": {},
-            "valid guest_email": {"guest_email": GUEST_EMAIL},
-            "invalid guest_email": {"guest_email": "not-an-email"},
-            "over-length guest_email": {"guest_email": too_long_email},
-            "whitespace casefold guest_email": {
-                "guest_email": "  Victim@Corp.Example  "
-            },
-            "over-length full_name": {"full_name": "x" * 151},
-            "over-length phone": {"phone": "1" * 16},
-            "unknown coupon": {"coupon_code": "NOSUCHCODE"},
-            "valid coupon": {"coupon_code": coupon.code},
-            "named shipping_method": {"shipping_method": "express"},
-            "keyed": {"__idempotency_key__": "uniform-key-001"},
-            "over-long key": {"__idempotency_key__": "k" * 129},
-        }
-
-        bodies = {}
-        for label, kwargs in reasons.items():
-            kwargs = dict(kwargs)
-            key = kwargs.pop("__idempotency_key__", None)
-            with self.subTest(reason=label):
-                res = self.guest_post(idempotency_key=key, **kwargs)
-                self.assertEqual(res.status_code, 403, res.data)
-                self.assertEqual(res.data["error"], REFUSAL_MESSAGE)
-                bodies[label] = res.content
-
-        self.assertEqual(len(set(bodies.values())), 1, bodies)
-        self.assertEqual(Order.objects.count(), 0)
-        self.assertFalse(StockReservation.objects.exists())
-
-    def test_an_oversell_attempt_gets_the_same_refusal_not_a_stock_error(self):
-        type(self.product).objects.filter(pk=self.product.pk).update(stock=1)
-        baseline = self.guest_post()
-        oversell = self.guest_post()
-
-        self.assertEqual(oversell.status_code, 403, oversell.data)
-        self.assertEqual(oversell.content, baseline.content)
-        self.assertEqual(Order.objects.count(), 0)
-
-    def test_a_sessionless_caller_gets_the_same_refusal(self):
-        res = self.guest_post(client=self.fresh_client())
-
-        self.assertEqual(res.status_code, 403, res.data)
-        self.assertEqual(res.data["error"], REFUSAL_MESSAGE)
-
-    def test_an_empty_cart_does_not_change_the_answer(self):
-        CartItem.objects.filter(
-            cart__session_id=self.guest.session.session_key
-        ).delete()
-
-        res = self.guest_post()
-
-        self.assertEqual(res.status_code, 403, res.data)
-        self.assertEqual(res.data["error"], REFUSAL_MESSAGE)
-
-    def test_the_refusal_answers_the_v1_mirror_byte_identically(self):
-        main = self.guest_post()
-        mirrored = self.guest_post(path="/api/v1/store/orders/checkout/")
-
-        self.assertEqual(mirrored.status_code, 403, mirrored.data)
-        self.assertEqual(mirrored.content, main.content)
-        self.assertEqual(Order.objects.count(), 0)
-
-    def test_an_invalid_guest_email_is_refused_and_writes_nothing(self):
-        for bad in ("not-an-email", "guest@", "@example.com", "a b@example.com"):
-            with self.subTest(guest_email=bad):
-                res = self.guest_post(guest_email=bad)
-
-                self.assertEqual(res.status_code, 403, res.data)
-                self.assertEqual(res.data["error"], REFUSAL_MESSAGE)
-                self.assertEqual(Order.objects.count(), 0)
-
-    def test_an_empty_payload_gets_the_same_refusal(self):
-        res = self.guest.post("/api/orders/checkout/", {}, format="json")
-
-        self.assertEqual(res.status_code, 403, res.data)
-        self.assertEqual(res.data["error"], REFUSAL_MESSAGE)
-
-    def test_the_refusal_response_carries_no_order_fields(self):
-        res = self.guest_post()
-
-        self.assertEqual(res.status_code, 403, res.data)
-        for field in ("id", "order_number", "total_amount", "guest_token", "items"):
-            self.assertNotIn(field, res.data)
-
-    def test_the_refusal_leaves_the_callers_cart_intact(self):
-        res = self.guest_post()
-
-        self.assertEqual(res.status_code, 403, res.data)
-        lines = list(
-            CartItem.objects.filter(
-                cart__session_id=self.guest.session.session_key
-            ).values_list("product_id", "quantity")
-        )
-        self.assertEqual(lines, [(self.product.id, 2)])
-
-    def test_the_cart_coupon_state_is_untouched_by_a_refused_checkout(self):
-        coupon = self.make_coupon(code="SAVE10", discount_value="10")
-        applied = self.guest.post(
-            "/api/cart/coupon/", {"code": coupon.code}, format="json"
-        )
-        self.assertEqual(applied.status_code, 200, applied.data)
-
-        res = self.guest_post()
-
-        self.assertEqual(res.status_code, 403, res.data)
-        cart = Cart.objects.get(session_id=self.guest.session.session_key)
-        self.assertEqual(cart.coupon_id, coupon.pk)
-        coupon.refresh_from_db()
-        self.assertEqual(coupon.used_count, 0)
-
-    def test_an_anonymous_caller_can_still_cart_and_apply_a_coupon(self):
-        self.make_coupon(code="SAVE10", discount_value="10")
-
-        add = self.guest.post(
-            "/api/cart/", {"product_id": self.product.id, "quantity": 1}, format="json"
-        )
-        applied = self.guest.post(
-            "/api/cart/coupon/", {"code": "SAVE10"}, format="json"
-        )
-
-        self.assertEqual(add.status_code, 201, add.data)
-        self.assertEqual(applied.status_code, 200, applied.data)
-        self.assertEqual(applied.data["coupon_code"], "SAVE10")
-
-    def test_an_invalid_bearer_token_gets_the_auth_stack_answer_not_the_refusal(
-        self,
-    ):
-        res = self.guest.post(
-            "/api/orders/checkout/",
-            self.checkout_payload(),
-            format="json",
-            HTTP_AUTHORIZATION="Bearer not-a-real-token",
-        )
-
-        self.assertEqual(res.status_code, 401, res.data)
-        self.assertEqual(res.data["code"], "not_authenticated")
-
-    def test_an_anonymous_keyed_replay_never_reaches_an_account_order(self):
-        self.make_user("buyer")
-        self.api_login("buyer")
-        self.seed_session_cart([(self.product, 1)])
-        key = "account-key-live-001"
-        first = self.client.post(
-            "/api/orders/checkout/",
-            self.checkout_payload(),
-            format="json",
-            HTTP_IDEMPOTENCY_KEY=key,
-        )
-        self.assertEqual(first.status_code, 201, first.data)
-        self.assertEqual(Order.objects.count(), 1)
-        self.auth(None)
-
-        stolen = self.guest_post(idempotency_key=key)
-
-        self.assertEqual(stolen.status_code, 403, stolen.data)
-        self.assertEqual(stolen.data["error"], REFUSAL_MESSAGE)
-        self.assertNotIn("id", stolen.data)
-        self.assertEqual(Order.objects.count(), 1)
-
-    def test_checkout_is_still_throttled_for_anonymous_callers(self):
-        self.assertEqual(create_order.view_class.throttle_scope, "cart")
-        self.assertIn("cart", api_settings.DEFAULT_THROTTLE_RATES)
-
-        rates = dict(api_settings.DEFAULT_THROTTLE_RATES)
-        rates["cart"] = "2/min"
-        with mock.patch.object(ScopedRateThrottle, "THROTTLE_RATES", rates):
-            cache.clear()
-            self.assertEqual(
-                self.guest.post(
-                    "/api/cart/",
-                    {"product_id": self.product.id, "quantity": 1},
-                    format="json",
-                ).status_code,
-                201,
-            )
-            self.assertEqual(
-                self.guest.post(
-                    "/api/cart/",
-                    {"product_id": self.product.id, "quantity": 1},
-                    format="json",
-                ).status_code,
-                201,
-            )
-            throttled = self.guest_post()
-        self.assertEqual(throttled.status_code, 429)
-        self.assertEqual(Order.objects.count(), 0)
-
-
-@tag("orders")
-class AuthenticatedCheckoutRegressionTests(GuestRefusalTestBase):
+class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
     def test_authenticated_checkout_still_works_end_to_end(self):
         coupon = self.make_coupon(code="SAVE10", discount_value="10", usage_limit=5)
         self.make_user("buyer")
@@ -364,14 +110,10 @@ class AuthenticatedCheckoutRegressionTests(GuestRefusalTestBase):
         )
 
     def test_the_same_client_can_log_in_and_check_out(self):
-        refused = self.guest_post()
-        self.assertEqual(refused.status_code, 403, refused.data)
-
         self.make_user("buyer")
         res, token = self.api_login("buyer", client=self.guest)
         self.assertEqual(res.status_code, 200, res.data)
         self.guest.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
-        self.seed_session_cart([(self.product, 2)], client=self.guest)
 
         ok = self.guest.post(
             "/api/orders/checkout/", self.checkout_payload(), format="json"
@@ -382,9 +124,9 @@ class AuthenticatedCheckoutRegressionTests(GuestRefusalTestBase):
         self.assertEqual(order.user.username, "buyer")
         self.assertEqual(order.guest_email, "")
 
-    def test_the_refusal_does_not_burn_an_order_number(self):
+    def test_a_refused_guest_submission_does_not_burn_an_order_number(self):
         for _ in range(3):
-            self.assertEqual(self.guest_post().status_code, 403)
+            self.assertEqual(self.guest_post().status_code, 400)
 
         self.make_user("buyer")
         self.api_login("buyer")
@@ -419,6 +161,20 @@ class AuthenticatedCheckoutRegressionTests(GuestRefusalTestBase):
         # must not carry one.
         self.assertNotIn("guest_token", res.data)
 
+    def test_an_invalid_bearer_token_gets_the_auth_stack_answer_not_the_guest_gate(
+        self,
+    ):
+        res = self.guest.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(guest_email="guest@example.com"),
+            format="json",
+            HTTP_AUTHORIZATION="Bearer not-a-real-token",
+        )
+
+        self.assertEqual(res.status_code, 401, res.data)
+        self.assertEqual(res.data["code"], "not_authenticated")
+        self.assertEqual(Order.objects.count(), 0)
+
     def test_an_over_length_shipping_field_is_still_refused_for_an_account(self):
         self.make_user("buyer")
         _, token = self.api_login("buyer")
@@ -444,24 +200,31 @@ class AuthenticatedCheckoutRegressionTests(GuestRefusalTestBase):
         key = {"HTTP_IDEMPOTENCY_KEY": "account-drift-001"}
 
         first = self.client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json", **key
+            "/api/orders/checkout/",
+            self.checkout_payload(guest_email="impostor@example.com"),
+            format="json",
+            **key,
         )
         self.assertEqual(first.status_code, 201, first.data)
 
         replay = self.client.post(
             "/api/orders/checkout/",
-            self.checkout_payload(city="Pune"),
+            self.checkout_payload(city="Pune", guest_email="another@example.com"),
             format="json",
             **key,
         )
 
         self.assertEqual(replay.status_code, 200, replay.data)
         self.assertEqual(replay.data["id"], first.data["id"])
+        self.assertNotIn("guest_token", replay.data)
         self.assertEqual(Order.objects.count(), 1)
+        order = Order.objects.get(id=first.data["id"])
+        self.assertEqual(order.guest_email, "")
+        self.assertIsNone(order.guest_token)
 
 
-class GuestOrderRowTestBase(GuestRefusalTestBase):
-    """A legacy guest order row: user NULL, guest_email + guest_token set, one OrderItem and an ACTIVE hold with a NULL owner -- the pre-refusal shape staff and payment paths still handle."""
+class GuestOrderRowTestBase(GuestCheckoutTestBase):
+    """A legacy guest order row: user NULL, guest_email + guest_token set, one OrderItem and an ACTIVE hold with a NULL owner -- the legacy shape staff and payment paths still handle."""
 
     def setUp(self):
         super().setUp()
