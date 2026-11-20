@@ -110,6 +110,10 @@ class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
         )
 
     def test_the_same_client_can_log_in_and_check_out(self):
+        # task: T-20261120-007
+        guest = self.guest_post(guest_email=GUEST_EMAIL)
+        self.assertEqual(guest.status_code, 201, guest.data)
+
         self.make_user("buyer")
         res, token = self.api_login("buyer", client=self.guest)
         self.assertEqual(res.status_code, 200, res.data)
