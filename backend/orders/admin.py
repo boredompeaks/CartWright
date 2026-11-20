@@ -254,6 +254,8 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
     # destination, never use it as a customer probe.
     search_fields = (
         "id",
+        # task: T-20261120-006
+        "order_number",
         "user__username",
         "user__email",
         "guest_email",

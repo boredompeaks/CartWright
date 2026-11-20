@@ -838,6 +838,9 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_RATES": {
         "coupon": os.getenv("THROTTLE_COUPON_RATE", "10/min"),
         "cart": os.getenv("THROTTLE_CART_RATE", "60/min"),
+        # The guest checkout door gets its own budget, independent of the
+        # session-cart funnel it terminates (task: T-20261120-006).
+        "checkout_guest": os.getenv("THROTTLE_CHECKOUT_GUEST_RATE", "60/min"),
         "auth": os.getenv("THROTTLE_AUTH_RATE", "10/min"),
         # Dedicated scopes, each default tighter than the shared auth budget:
         # separate counters and knobs.
