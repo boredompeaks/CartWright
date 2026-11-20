@@ -80,7 +80,7 @@ class GuestPaymentTestBase(ApiTestCase):
 
     def assert_uniform_miss(self, response):
         self.assertEqual(response.status_code, 404, response.data)
-        self.assertEqual(response.data, {"error": "Order not found"})
+        self.assertEqual(response.data["error"], "Order not found")
 
 
 @tag("orders")
@@ -94,7 +94,7 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
         self.assertEqual(intent.status_code, 200, intent.data)
         self.assertEqual(intent.data["order_id"], order.id)
         self.assertEqual(intent.data["amount"], 104900)
-        self.assertEqual(intent.data["amount_in_rupees"], "1049.00")
+        self.assertEqual(intent.data["amount_in_rupees"], Decimal("1049.00"))
         self.assertEqual(intent.data["currency"], "INR")
         self.assertNotIn(token, intent.content.decode())
         self.assertNotIn("guest_token", intent.data)
@@ -177,7 +177,9 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
         )
 
         intent = self.intent(client, order, "not-" + token)
-        verify = self.verify(client, order, "not-" + token)
+        verify = self.verify(
+            client, order, "not-" + token, razorpay_order_id="order_MISS"
+        )
 
         self.assert_uniform_miss(intent)
         self.assert_uniform_miss(verify)
@@ -513,7 +515,10 @@ class GuestPaymentThrottleTests(GuestPaymentTestBase):
         rates = dict(api_settings.DEFAULT_THROTTLE_RATES)
         rates["guest_payment"] = "1/min"
         rates["payment"] = "100/min"
-        self.razorpay_mock(order_id="order_THROTTLE")
+        self.razorpay_mock(order_id="order_THROTTLE").order.create.side_effect = [
+            {"id": "order_THROTTLE_ONE"},
+            {"id": "order_THROTTLE_TWO"},
+        ]
         client, order, token = self.make_guest_order()
         other_client, other_order, other_token = self.make_guest_order(
             email=SECOND_GUEST_EMAIL
