@@ -98,6 +98,7 @@ class products(models.Model):
 
         if self.slug:
             super().save(*args, **kwargs)
+            self._sync_single_variant()
             return
 
         for candidate in self._slug_candidates():
@@ -116,6 +117,23 @@ class products(models.Model):
                 continue
 
         raise AssertionError("slug candidate walk exhausted")  # pragma: no cover
+
+    # task: T-20261120-009
+    def _sync_single_variant(self):
+        """Carry the legacy price/stock columns into a sole variant.
+
+        Until V8 moves the cart, checkout and admin stock writers onto
+        variants, ``products.stock`` is still written directly; a
+        single-variant product must take that value into its variant or the
+        variant-derived read model would go stale. Multi-variant products have
+        no unambiguous target and stay variant-authoritative.
+        """
+        if self.variants.count() != 1:
+            return
+        variant = self.variants.get()
+        variant.price = self.price
+        variant.stock = self.stock
+        variant.save(update_fields=["price", "stock"])
 
     def adjust_stock(self, user, delta: int, reason: str, note: str = "") -> None:
         """Admin-side manual inventory adjustment; raises ValueError below zero.
