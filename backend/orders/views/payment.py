@@ -57,7 +57,7 @@ def _object_body(data):
     return data if isinstance(data, dict) else {}
 
 
-class GuestPaymentThrottle(SimpleRateThrottle):
+class _GuestPaymentThrottle(SimpleRateThrottle):
     """Guest payment budget keyed by client IP plus the presented token.
 
     The account budget stays the ``payment`` scope; this scope only bounds
@@ -79,7 +79,7 @@ class GuestPaymentThrottle(SimpleRateThrottle):
 
 @api_view(["POST"])
 @permission_classes([AllowAny])
-@throttle_classes([ScopedRateThrottle, GuestPaymentThrottle])
+@throttle_classes([ScopedRateThrottle, _GuestPaymentThrottle])
 @throttle_scope("payment")
 def create_payment(request):
 
@@ -169,7 +169,7 @@ def create_payment(request):
 
 @api_view(["POST"])
 @permission_classes([AllowAny])
-@throttle_classes([GuestPaymentThrottle])
+@throttle_classes([_GuestPaymentThrottle])
 def verify_payment(request):
 
     body = _object_body(request.data)
