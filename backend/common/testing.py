@@ -145,10 +145,21 @@ class ApiTestCase(TestCase):
         **overrides,
     ):
         """Create a ProductVariant; a blank sku exercises save-time generation."""
-        from products.models import ProductVariant
+        from products.models import ProductVariant, products
 
         if product is None:
-            product = self.make_product()
+            # task: T-20261120-005 — a bare product, not self.make_product():
+            # make_product routes its default variant through this helper, so
+            # calling back into it here would make the two fixtures recurse if
+            # ever the product guard is wrong.
+            product = products.objects.create(
+                name="Variant Product",
+                description="A fragrance with rose and musk notes.",
+                price=Decimal("0.00"),
+                size=50,
+                stock=0,
+                category="Floral",
+            )
         fields = dict(
             product=product,
             name=name,

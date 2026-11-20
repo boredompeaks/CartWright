@@ -162,6 +162,7 @@ class ProductVariantAdditiveFieldTests(ApiTestCase):
             )
         )
         variant = self.make_variant(product=self.product, name="50 ml", sku="RA-50")
+        self.assertEqual(variant.product_id, self.product.pk)
         variant.refresh_from_db()
         self.assertTrue(variant.is_active)
         self.assertEqual(variant.position, 0)
@@ -207,6 +208,7 @@ class ProductVariantAdditiveFieldTests(ApiTestCase):
             size_value=Decimal("100.00"),
             size_unit="ml",
         )
+        self.assertEqual(variant.product_id, self.product.pk)
         variant.refresh_from_db()
         self.assertFalse(variant.is_active)
         self.assertEqual(variant.position, 3)
@@ -391,9 +393,12 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         )
         self.assertEqual(generated.sku, "rose-aurum-generated-first")
 
+        # Finite side effects: the mutant that flips the retry guard would
+        # otherwise loop forever on a always-raising mock and time out
+        # instead of failing the assertion.
         with patch(
             "django.db.models.Model.save",
-            side_effect=IntegrityError("some other constraint"),
+            side_effect=[IntegrityError("some other constraint"), None],
         ) as save_mock:
             with self.assertRaises(IntegrityError):
                 ProductVariant.objects.create(
