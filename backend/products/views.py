@@ -25,6 +25,72 @@ from .models import ProductVariant, StockMovement, products
 from .serializers import ProductSerializer, _ProductWriteSerializer
 
 
+# task: T-20261120-009 — the catalogue is the on-sale products that have an
+# active variant to sell; the minimum active variant price is the list price.
+def _catalogue_queryset():
+    return (
+        products.objects.filter(is_active=True)
+        .filter(
+            Exists(
+                ProductVariant.objects.filter(product=OuterRef("pk"), is_active=True)
+            )
+        )
+        .annotate(from_price=Min("variants__price", filter=Q(variants__is_active=True)))
+    )
+
+
+def _filter_catalogue(products_data, search, category, min_price, max_price):
+    if search:
+        products_data = products_data.filter(
+            Q(name__icontains=search)
+            | Q(description__icontains=search)
+            | Q(category__icontains=search)
+            | Exists(
+                ProductVariant.objects.filter(
+                    product=OuterRef("pk"),
+                    is_active=True,
+                    sku__icontains=search,
+                )
+            )
+        )
+
+    if category:
+        products_data = products_data.filter(category__iexact=category)
+
+    # Tested against None, not truthiness: "0" is a valid floor and is falsy.
+    if min_price is not None:
+        products_data = products_data.filter(from_price__gte=min_price)
+
+    if max_price is not None:
+        products_data = products_data.filter(from_price__lte=max_price)
+
+    return products_data
+
+
+def _ordered_catalogue(products_data, ordering):
+    price_ordering = {"price": "from_price", "-price": "-from_price"}
+    allowed_ordering = [
+        "name",
+        "-name",
+        "created_at",
+        "-created_at",
+    ]
+
+    if ordering in price_ordering:
+        return products_data.order_by(price_ordering[ordering], "-id")
+    if ordering in allowed_ordering:
+        return products_data.order_by(ordering)
+    # Paginator needs ordering: newest-first, with ``-id`` as the tiebreaker so
+    # identical requests partition identically.
+    return products_data.order_by("-created_at", "-id")
+
+
+# task: T-20261120-009 — a public product with no active variant is not
+# sellable, so it gets the same 404 as a delisted one; staff see the row.
+def _variants_visible_to(product, staff):
+    return staff or any(variant.is_active for variant in product.variants.all())
+
+
 # Writes are staff/capability-gated via permission_classes (never inline
 # is_staff); catalogue reads stay public.
 @api_view(["GET", "POST"])
@@ -38,36 +104,6 @@ def product_list(request):
         max_price = request.query_params.get("max_price")
         ordering = request.query_params.get("ordering")
 
-        # Base queryset is the on-sale catalogue, so no downstream filter or
-        # search can reintroduce a delisted row; staff surfaces keep every row.
-        # A public product with no active variant is not sellable, so it is not
-        # in the catalogue either. task: T-20261120-009
-        products_data = products.objects.filter(is_active=True).filter(
-            Exists(
-                ProductVariant.objects.filter(product=OuterRef("pk"), is_active=True)
-            )
-        )
-        products_data = products_data.annotate(
-            from_price=Min("variants__price", filter=Q(variants__is_active=True))
-        )
-
-        if search:
-            products_data = products_data.filter(
-                Q(name__icontains=search)
-                | Q(description__icontains=search)
-                | Q(category__icontains=search)
-                | Exists(
-                    ProductVariant.objects.filter(
-                        product=OuterRef("pk"),
-                        is_active=True,
-                        sku__icontains=search,
-                    )
-                )
-            )
-
-        if category:
-            products_data = products_data.filter(category__iexact=category)
-
         try:
             if min_price is not None:
                 min_price = Decimal(min_price)
@@ -79,32 +115,10 @@ def product_list(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Tested against None, not truthiness: "0" is a valid floor and is falsy.
-        # Both bounds read the active-variant minimum, not the legacy column.
-        if min_price is not None:
-            products_data = products_data.filter(from_price__gte=min_price)
-
-        if max_price is not None:
-            products_data = products_data.filter(from_price__lte=max_price)
-
-        allowed_ordering = [
-            "name",
-            "-name",
-            "created_at",
-            "-created_at",
-        ]
-        price_ordering = {"price": "from_price", "-price": "-from_price"}
-
-        if ordering in price_ordering:
-            products_data = products_data.order_by(price_ordering[ordering], "-id")
-        elif ordering in allowed_ordering:
-            products_data = products_data.order_by(ordering)
-        else:
-            # Paginator needs ordering: newest-first, with ``-id`` as the
-            # tiebreaker so identical requests partition identically.
-            products_data = products_data.order_by("-created_at", "-id")
-
-        page_number = request.query_params.get("page", 1)
+        products_data = _filter_catalogue(
+            _catalogue_queryset(), search, category, min_price, max_price
+        )
+        products_data = _ordered_catalogue(products_data, ordering)
 
         paginator = Paginator(
             products_data.prefetch_related(
@@ -116,7 +130,7 @@ def product_list(request):
             settings.PRODUCTS_PAGE_SIZE,
         )
 
-        page = paginator.get_page(page_number)
+        page = paginator.get_page(request.query_params.get("page", 1))
 
         serializer = ProductSerializer(
             page.object_list,
@@ -213,12 +227,8 @@ def product_detail(request, slug):
                 {"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND
             )
 
-        # task: T-20261120-009 — a public product with no active variant is not
-        # sellable and gets the same 404 as a delisted one; staff see the row.
         staff = user_has_capability(request.user, "products.read")
-        if not staff and not any(
-            variant.is_active for variant in product.variants.all()
-        ):
+        if not _variants_visible_to(product, staff):
             return Response(
                 {"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND
             )

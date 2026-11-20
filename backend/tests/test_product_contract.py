@@ -126,6 +126,19 @@ class ProductVariantReadContractTests(ApiTestCase):
             [pricey.slug, cheap.slug],
         )
 
+    def test_name_ordering_keeps_serving_the_variant_derived_payload(self):
+        alpha = self.make_product(name="Alpha Rose", price="10.00")
+        beta = self.make_product(name="Beta Rose", price="20.00")
+
+        res = self.client.get("/api/products/", {"ordering": "name"})
+
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(
+            [row.get("slug") for row in res.data["results"]],
+            [alpha.slug, beta.slug],
+        )
+        self.assertEqual(res.data["results"][0].get("variant_count"), 1)
+
     def test_search_matches_an_active_variant_sku(self):
         product = self.make_product(name="Cedar Noir", price="50.00")
         self.make_variant(
