@@ -474,6 +474,18 @@ class GuestPaymentTokenBoundaryTests(GuestPaymentTestBase):
         self.assertEqual(intent.status_code, 404, intent.data)
         self.check_uniform_miss(intent)
 
+    def test_a_token_at_the_column_width_is_still_accepted(self):
+        self.razorpay_mock(order_id="order_WIDTH")
+        client, order, _token = self.make_guest_order()
+        order.guest_token = "w" * 64
+        order.save(update_fields=["guest_token"])
+
+        accepted = self.intent(client, order, "w" * 64)
+        rejected = self.intent(client, order, "w" * 65)
+
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        self.check_uniform_miss(rejected)
+
     def test_an_account_order_is_not_payable_through_the_guest_token_branch(self):
         self.razorpay_mock(order_id="order_ACCOUNTONLY")
         self.make_user("buyer")
