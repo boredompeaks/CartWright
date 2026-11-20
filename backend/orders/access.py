@@ -22,36 +22,44 @@ GUEST_TOKEN_MAX_LENGTH = 64
 
 
 def guest_token(request):
-    """The presented guest credential, stripped, or ``""`` when absent."""
-    return (request.headers.get(GUEST_TOKEN_HEADER) or "").strip()
+    """The presented guest credential, stripped, or ``""`` when absent.
+
+    An over-width value can never match a stored token, so it is normalized to
+    ``""`` before any comparison or index lookup.
+    """
+    token = (request.headers.get(GUEST_TOKEN_HEADER) or "").strip()
+    if len(token) > GUEST_TOKEN_MAX_LENGTH:
+        return ""
+    return token
 
 
 def owns_order(request, order):
     """Whether ``request`` is the account or the token-holding guest on ``order``."""
+    if order is None:
+        return False
     user = getattr(request, "user", None)
     if user is not None and user.is_authenticated and order.user_id == user.id:
         return True
-    token = guest_token(request)
     return (
         order.user_id is None
         and order.guest_token is not None
-        and secrets.compare_digest(order.guest_token, token)
+        and secrets.compare_digest(order.guest_token, guest_token(request))
     )
 
 
 def resolve_owned_order(request, order_id):
-    """The order ``request`` may act on, or ``None`` on every ownership miss.
+    """The order ``request`` may act on; every miss raises ``Order.DoesNotExist``.
 
-    ``order_id`` is client input, so a non-numeric value is a miss rather than
-    an error; the row is fetched by primary key and ownership is decided here,
-    never by the queryset that fetched it.
+    A non-numeric id is a miss, not an error, so the caller's not-found branch
+    keeps one uniform answer. The row is fetched by primary key and ownership
+    is decided here, never by the queryset that fetched it.
     """
     try:
         order = Order.objects.get(pk=order_id)
-    except (Order.DoesNotExist, TypeError, ValueError):
-        return None
+    except (TypeError, ValueError) as exc:
+        raise Order.DoesNotExist("Order not found") from exc
     if not owns_order(request, order):
-        return None
+        raise Order.DoesNotExist("Order not found")
     return order
 
 

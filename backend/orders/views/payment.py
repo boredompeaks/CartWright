@@ -77,6 +77,20 @@ class _GuestPaymentThrottle(SimpleRateThrottle):
         }
 
 
+def _owned_order_by_gateway(request, razorpay_order_id):
+    """The caller's own order bound to this gateway id, or ``None``.
+
+    A gateway id alone proves nothing: the same ownership rule as the payment
+    seams decides before the failed-attempt write can touch a row.
+    """
+    order = (
+        Order.objects.select_for_update()
+        .filter(razorpay_order_id=razorpay_order_id)
+        .first()
+    )
+    return order if owns_order(request, order) else None
+
+
 @api_view(["POST"])
 @permission_classes([AllowAny])
 @throttle_classes([ScopedRateThrottle, _GuestPaymentThrottle])
@@ -92,9 +106,10 @@ def create_payment(request):
             {"error": "order_id is required"}, status=status.HTTP_400_BAD_REQUEST
         )
 
-    order = resolve_owned_order(request, order_id)
+    try:
+        order = resolve_owned_order(request, order_id)
 
-    if order is None:
+    except Order.DoesNotExist:
         return order_not_found()
 
     if order.status != "pending":
@@ -224,13 +239,7 @@ def verify_payment(request):
         # gateway id alone is not ownership: only the row this caller owns may
         # be moved, so an account or guest token decides before the write.
         with transaction.atomic():
-            failed_order = (
-                Order.objects.select_for_update()
-                .filter(razorpay_order_id=razorpay_order_id)
-                .first()
-            )
-            if failed_order is not None and not owns_order(request, failed_order):
-                failed_order = None
+            failed_order = _owned_order_by_gateway(request, razorpay_order_id)
             if (
                 failed_order
                 and failed_order.status == "pending"
@@ -265,25 +274,25 @@ def verify_payment(request):
             {"error": "order_id is required"}, status=status.HTTP_400_BAD_REQUEST
         )
 
-    resolved = resolve_owned_order(request, order_id)
-    if resolved is None:
-        # No FK target (the caller does not own it), so the claimed id rides
-        # in detail.
-        AuditEvent.record(
-            AuditEvent.EventType.PAYMENT_ORDER_NOT_FOUND,
-            actor=request.user,
-            detail={"order_id": order_id},
-        )
-
-        logger.warning(
-            "Payment verify failed: order %s not found for this caller",
-            order_id,
-        )
-
-        return order_not_found()
-
     with transaction.atomic():
-        order = Order.objects.select_for_update().get(pk=resolved.pk)
+        try:
+            resolved = resolve_owned_order(request, order_id)
+            order = Order.objects.select_for_update().get(pk=resolved.pk)
+        except Order.DoesNotExist:
+            # No FK target (the caller does not own it), so the claimed id
+            # rides in detail.
+            AuditEvent.record(
+                AuditEvent.EventType.PAYMENT_ORDER_NOT_FOUND,
+                actor=request.user,
+                detail={"order_id": order_id},
+            )
+
+            logger.warning(
+                "Payment verify failed: order %s not found for this caller",
+                order_id,
+            )
+
+            return order_not_found()
 
         if order.status != "pending" or order.razorpay_payment_id:
             AuditEvent.record(

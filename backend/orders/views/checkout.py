@@ -1077,22 +1077,20 @@ def _create_order_atomically(
 # credential and the lookup below only finds the candidate row.
 @permission_classes([AllowAny])
 def guest_order_detail(request, order_number=None):
-    """GET /api/orders/guest/[<order_number>/] — a guest's OWN order. The token
-    is the credential, and ``resolve_owned_order`` is the same ownership rule
-    the payment seams use; every miss gets the one uniform answer."""
+    """GET /api/orders/guest/[<order_number>/] — a guest's own order."""
     token = guest_token(request)
-
     if not token or len(token) > GUEST_TOKEN_MAX_LENGTH:
         return _guest_lookup_miss()
-
-    order = Order.objects.filter(guest_token=token).first()
-    resolved = order and resolve_owned_order(request, order.pk)
-
-    if not resolved or (
-        order_number is not None and resolved.order_number != order_number
-    ):
+    lookup = Order.objects.filter(guest_token=token)
+    if order_number is not None:
+        lookup = lookup.filter(order_number=order_number)
+    order = lookup.first()
+    if order is None:
         return _guest_lookup_miss()
-
+    try:
+        resolved = resolve_owned_order(request, order.pk)
+    except Order.DoesNotExist:
+        return _guest_lookup_miss()
     return Response(OrderSerializer(resolved).data)
 
 
