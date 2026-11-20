@@ -88,6 +88,8 @@ def _owned_order_by_gateway(request, razorpay_order_id):
         .filter(razorpay_order_id=razorpay_order_id)
         .first()
     )
+    if order is None:
+        return None
     return order if owns_order(request, order) else None
 
 

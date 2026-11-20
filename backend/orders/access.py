@@ -35,8 +35,6 @@ def guest_token(request):
 
 def owns_order(request, order):
     """Whether ``request`` is the account or the token-holding guest on ``order``."""
-    if order is None:
-        return False
     user = getattr(request, "user", None)
     if user is not None and user.is_authenticated and order.user_id == user.id:
         return True
