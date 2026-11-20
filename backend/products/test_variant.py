@@ -20,6 +20,11 @@ from products.models import (
 )
 
 
+def _field_names(model):
+    """Field names on the model, including relations; test-only probe."""
+    return {field.name for field in model._meta.get_fields()}
+
+
 @tag("products")
 class ProductVariantSchemaTests(ApiTestCase):
     def setUp(self):
@@ -148,6 +153,14 @@ class ProductVariantAdditiveFieldTests(ApiTestCase):
         self.product = self.make_product(name="Rose Aurum")
 
     def test_new_fields_carry_the_additive_defaults(self):
+        # task: T-20261120-005 — keep the base run an assertion: on base the
+        # fields are absent, so this fails here instead of at the first
+        # AttributeError below.
+        self.assertTrue(
+            {"is_active", "position", "size_value", "size_unit"}.issubset(
+                _field_names(ProductVariant)
+            )
+        )
         variant = self.make_variant(product=self.product, name="50 ml", sku="RA-50")
         variant.refresh_from_db()
         self.assertTrue(variant.is_active)
@@ -178,6 +191,13 @@ class ProductVariantAdditiveFieldTests(ApiTestCase):
         self.assertTrue(size_unit.blank)
 
     def test_explicit_values_persist(self):
+        # task: T-20261120-005 — same base-falsifiability guard: the base model
+        # rejects the new keyword arguments, so assert their presence first.
+        self.assertTrue(
+            {"is_active", "position", "size_value"}.issubset(
+                _field_names(ProductVariant)
+            )
+        )
         variant = self.make_variant(
             product=self.product,
             name="100 ml",
@@ -226,6 +246,10 @@ class VariantForeignKeyTests(ApiTestCase):
             StockReservation: (models.CASCADE, "stock_reservations"),
             RestockNotification: (models.CASCADE, "restock_notifications"),
         }
+        # task: T-20261120-005 — assert the column exists before get_field,
+        # so the base run fails by assertion rather than FieldDoesNotExist.
+        for model in expectations:
+            self.assertIn("variant", _field_names(model))
         for model, (on_delete, related_name) in expectations.items():
             field = model._meta.get_field("variant")
             self.assertIs(field.remote_field.model, ProductVariant)
@@ -235,6 +259,9 @@ class VariantForeignKeyTests(ApiTestCase):
             self.assertEqual(field.remote_field.related_name, related_name)
 
     def test_cart_item_keeps_working_with_a_null_variant_and_accepts_one(self):
+        # task: T-20261120-005 — base has no variant pointer, so fail on the
+        # contract before the AttributeError on item.variant would fire.
+        self.assertIn("variant", _field_names(CartItem))
         cart = Cart.objects.create(session_id="variant-fk-cart")
         item = CartItem.objects.create(cart=cart, product=self.product)
         self.assertIsNone(item.variant)
@@ -251,6 +278,12 @@ class ProductVariantNameUniquenessTests(ApiTestCase):
         self.product = self.make_product(name="Rose Aurum")
 
     def test_case_insensitive_duplicate_name_on_one_product_is_rejected(self):
+        # task: T-20261120-005 — the constraint is the invariant; asserting it
+        # first makes base red by assertion instead of a missing test helper.
+        self.assertIn(
+            "uniq_product_variant_name_ci",
+            {constraint.name for constraint in ProductVariant._meta.constraints},
+        )
         self.make_variant(product=self.product, name="50 ml", sku="RA-50")
         with self.assertRaises(IntegrityError), transaction.atomic():
             self.make_variant(product=self.product, name="50 ML", sku="RA-50-CAPS")
@@ -287,7 +320,11 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         self.product = self.make_product(name="Rose Aurum")
 
     def test_blank_sku_is_generated_from_product_slug_and_name(self):
-        variant = self.make_variant(product=self.product, name="50 ml", sku="")
+        # task: T-20261120-005 — create through the model directly so the
+        # base run reaches the SKU assertion, not a missing test helper.
+        variant = ProductVariant.objects.create(
+            product=self.product, name="50 ml", sku=""
+        )
         self.assertEqual(variant.sku, "rose-aurum-50-ml")
         variant.refresh_from_db()
         self.assertEqual(variant.sku, "rose-aurum-50-ml")
@@ -307,14 +344,18 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         self.assertEqual(variant.sku, "MERCHANT-SKU-1")
 
     def test_generated_collision_gets_a_suffix_outside_the_existing_row(self):
-        self.make_variant(product=self.product, name="50 ml", sku="rose-aurum-50-ml")
-        variant = self.make_variant(product=self.product, name="50-ml", sku="")
+        ProductVariant.objects.create(
+            product=self.product, name="50 ml", sku="rose-aurum-50-ml"
+        )
+        variant = ProductVariant.objects.create(
+            product=self.product, name="50-ml", sku=""
+        )
         self.assertEqual(variant.sku, "rose-aurum-50-ml-2")
         self.assertEqual(ProductVariant.objects.filter(product=self.product).count(), 3)
 
     def test_generated_sku_stays_inside_the_column_bound(self):
         product = self.make_product(name="x" * 100)
-        variant = self.make_variant(product=product, name="y" * 100, sku="")
+        variant = ProductVariant.objects.create(product=product, name="y" * 100, sku="")
         self.assertEqual(len(variant.sku), 64)
 
     def test_long_generated_collision_keeps_the_suffix_inside_the_bound(self):
@@ -323,8 +364,10 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         # slug plus two names that share their first 64 generated characters
         # forces the "-2" walk with a base longer than the column.
         product = self.make_product(name="x" * 100)
-        first = self.make_variant(product=product, name="variant-" + "a" * 100, sku="")
-        second = self.make_variant(
+        first = ProductVariant.objects.create(
+            product=product, name="variant-" + "a" * 100, sku=""
+        )
+        second = ProductVariant.objects.create(
             product=product, name="variant-" + "a" * 99 + "b", sku=""
         )
         self.assertEqual(len(first.sku), 64)
