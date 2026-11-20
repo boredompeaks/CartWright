@@ -78,7 +78,7 @@ class GuestPaymentTestBase(ApiTestCase):
             **self.token_header(token),
         )
 
-    def assert_uniform_miss(self, response):
+    def check_uniform_miss(self, response):
         self.assertEqual(response.status_code, 404, response.data)
         self.assertEqual(response.data["error"], "Order not found")
 
@@ -132,9 +132,9 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
             "/api/orders/payment/", {"order_id": 999999}, format="json"
         )
 
-        self.assert_uniform_miss(intent)
-        self.assert_uniform_miss(verify)
-        self.assert_uniform_miss(unknown)
+        self.check_uniform_miss(intent)
+        self.check_uniform_miss(verify)
+        self.check_uniform_miss(unknown)
         # The same bytes for "no credential" and "no such row": the answer is
         # not an order-existence oracle.
         self.assertEqual(intent.content, unknown.content)
@@ -154,8 +154,8 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
         stolen_intent = self.intent(theirs_client, mine, theirs_token)
         stolen_verify = self.verify(theirs_client, mine, theirs_token)
 
-        self.assert_uniform_miss(stolen_intent)
-        self.assert_uniform_miss(stolen_verify)
+        self.check_uniform_miss(stolen_intent)
+        self.check_uniform_miss(stolen_verify)
         self.assertEqual(stolen_intent.content, stolen_verify.content)
         mine.refresh_from_db()
         self.assertEqual(mine.status, "pending")
@@ -167,7 +167,6 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
         client, order, token = self.make_guest_order()
         reservation = order.stock_reservations.get()
         cart = self.current_cart(client)
-        cart_lines = cart.items.count()
         before = (
             order.status,
             order.payment_status,
@@ -181,8 +180,8 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
             client, order, "not-" + token, razorpay_order_id="order_MISS"
         )
 
-        self.assert_uniform_miss(intent)
-        self.assert_uniform_miss(verify)
+        self.check_uniform_miss(intent)
+        self.check_uniform_miss(verify)
         order.refresh_from_db()
         self.assertEqual(
             (
@@ -209,7 +208,10 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
                 ],
             ).exists()
         )
-        self.assertEqual(cart.items.count(), cart_lines)
+        self.assertEqual(
+            list(cart.items.values_list("product_id", "quantity")),
+            [(self.product.id, 2)],
+        )
 
     def test_account_payment_path_is_unchanged(self):
         self.razorpay_mock(order_id="order_ACCOUNT")
@@ -269,8 +271,8 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
             },
             format="json",
         )
-        self.assert_uniform_miss(account_intent)
-        self.assert_uniform_miss(account_verify)
+        self.check_uniform_miss(account_intent)
+        self.check_uniform_miss(account_verify)
         guest_order.refresh_from_db()
         self.assertIsNone(guest_order.razorpay_payment_id)
         self.assertEqual(guest_order.payment_status, "pending")
@@ -288,7 +290,7 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
         wrong_number = guest_client.get(
             "/api/orders/guest/ORD-1999-999999/", **self.token_header(token)
         )
-        self.assert_uniform_miss(wrong_number)
+        self.check_uniform_miss(wrong_number)
 
     def test_signature_rejected_request_writes_no_capture_and_touches_no_other_order(
         self,
@@ -400,7 +402,7 @@ class GuestPaymentTokenBoundaryTests(GuestPaymentTestBase):
             format="json",
         )
 
-        self.assert_uniform_miss(verify)
+        self.check_uniform_miss(verify)
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
         self.assertEqual(order.payment_status, "pending")
@@ -427,8 +429,10 @@ class GuestPaymentTokenBoundaryTests(GuestPaymentTestBase):
             **self.token_header(token),
         )
 
-        self.assert_uniform_miss(intent)
-        self.assert_uniform_miss(verify)
+        self.assertEqual(intent.status_code, 404, intent.data)
+        self.assertEqual(verify.status_code, 404, verify.data)
+        self.check_uniform_miss(intent)
+        self.check_uniform_miss(verify)
 
     def test_non_numeric_order_id_with_a_guest_token_is_the_uniform_miss(self):
         self.razorpay_mock(order_id="order_NAN")
@@ -452,8 +456,10 @@ class GuestPaymentTokenBoundaryTests(GuestPaymentTestBase):
             **self.token_header(token),
         )
 
-        self.assert_uniform_miss(intent)
-        self.assert_uniform_miss(verify)
+        self.assertEqual(intent.status_code, 404, intent.data)
+        self.assertEqual(verify.status_code, 404, verify.data)
+        self.check_uniform_miss(intent)
+        self.check_uniform_miss(verify)
 
     def test_a_blank_token_is_the_uniform_miss(self):
         client, order, _token = self.make_guest_order()
@@ -465,7 +471,8 @@ class GuestPaymentTokenBoundaryTests(GuestPaymentTestBase):
             **self.token_header("   "),
         )
 
-        self.assert_uniform_miss(intent)
+        self.assertEqual(intent.status_code, 404, intent.data)
+        self.check_uniform_miss(intent)
 
     def test_an_account_order_is_not_payable_through_the_guest_token_branch(self):
         self.razorpay_mock(order_id="order_ACCOUNTONLY")
@@ -484,7 +491,7 @@ class GuestPaymentTokenBoundaryTests(GuestPaymentTestBase):
             **self.token_header("g" * 43),
         )
 
-        self.assert_uniform_miss(intent)
+        self.check_uniform_miss(intent)
 
     def test_the_guest_token_is_absent_from_payment_output_audit_and_logs(self):
         self.razorpay_mock(order_id="order_SECRET")
