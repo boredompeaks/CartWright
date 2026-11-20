@@ -1,7 +1,6 @@
-import importlib
-
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
+from django.db.migrations.loader import MigrationLoader
 from django.test import TransactionTestCase, tag
 
 # task: T-20261120-003
@@ -69,15 +68,19 @@ class VariantMigrationTests(TransactionTestCase):
                     )
 
     def test_cross_app_migrations_depend_on_the_products_leaf(self):
-        for module_name in (
-            "cart.migrations.0006_cartitem_variant",
-            "orders.migrations.0025_orderitem_variant",
+        # task: T-20261120-005 — parents from the loader graph, not from a
+        # direct module import: the test then fails on the base tree with an
+        # assertion (the node is absent) instead of an import error.
+        graph = MigrationLoader(connection).graph
+        for key in (
+            ("cart", "0006_cartitem_variant"),
+            ("orders", "0025_orderitem_variant"),
         ):
-            migration = importlib.import_module(module_name).Migration
+            self.assertIn(key, graph.nodes, f"{key} must exist at head")
             self.assertIn(
                 ("products", "0016_variant_authority_fields"),
-                migration.dependencies,
-                f"{module_name} must run after the product variant fields",
+                graph.node_map[key].parents,
+                f"{key[0]}.{key[1]} must run after the product variant fields",
             )
 
     def test_migration_states_pin_the_additive_field_contract(self):
@@ -108,6 +111,9 @@ class VariantMigrationTests(TransactionTestCase):
                 ("orders", "OrderItem", "variant", {"null": True, "blank": True}),
             ),
         }
+        graph = MigrationLoader(connection).graph
+        for target in expectations:
+            self.assertIn(target, graph.nodes, f"{target} must exist at head")
         try:
             for target, rows in expectations.items():
                 MigrationExecutor(connection).migrate([target])

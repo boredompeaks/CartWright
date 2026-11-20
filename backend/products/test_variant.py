@@ -259,15 +259,19 @@ class ProductVariantNameUniquenessTests(ApiTestCase):
         # task: T-20261120-005 — pin both halves of the per-product key: the
         # same name must be rejected inside one product before the cross-
         # product case proves the key is scoped, not global.
-        self.make_variant(product=self.product, name="Intra 50 ml", sku="RA-50")
+        ProductVariant.objects.create(
+            product=self.product, name="Intra 50 ml", sku="RA-50"
+        )
         with self.assertRaises(IntegrityError), transaction.atomic():
-            self.make_variant(
+            ProductVariant.objects.create(
                 product=self.product, name="INTRA 50 ML", sku="RA-50-CAPS"
             )
 
         other = self.make_product(name="Oud Royale")
-        first = self.make_variant(product=self.product, name="50 ml", sku="RA-50-X")
-        second = self.make_variant(product=other, name="50 ml", sku="OR-50")
+        first = ProductVariant.objects.create(
+            product=self.product, name="50 ml", sku="RA-50-X"
+        )
+        second = ProductVariant.objects.create(product=other, name="50 ml", sku="OR-50")
         self.assertEqual((first.name, second.name), ("50 ml", "50 ml"))
 
     def test_constraint_is_declared_under_the_pinned_name(self):
@@ -292,10 +296,12 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         # task: T-20261120-005 — prove the generation branch exists before
         # proving it leaves an explicit merchant SKU alone; on base the blank
         # row stores "" and this assertion is the red one.
-        generated = self.make_variant(product=self.product, name="50 ml", sku="")
+        generated = ProductVariant.objects.create(
+            product=self.product, name="50 ml", sku=""
+        )
         self.assertEqual(generated.sku, "rose-aurum-50-ml")
 
-        variant = self.make_variant(
+        variant = ProductVariant.objects.create(
             product=self.product, name="Explicit 100 ml", sku="MERCHANT-SKU-1"
         )
         self.assertEqual(variant.sku, "MERCHANT-SKU-1")
@@ -330,7 +336,7 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         # task: T-20261120-005 — anchor on the generation branch first, so a
         # base tree without it fails this assertion instead of passing the
         # "no retry" half trivially.
-        generated = self.make_variant(
+        generated = ProductVariant.objects.create(
             product=self.product, name="Generated First", sku=""
         )
         self.assertEqual(generated.sku, "rose-aurum-generated-first")
