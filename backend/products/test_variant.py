@@ -1,14 +1,23 @@
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.contrib import admin
 from django.contrib.auth.models import User
-from django.db import IntegrityError, connection, models
+from django.db import IntegrityError, connection, models, transaction
 from django.db.models import DecimalField
-from django.test import tag
+from django.test import TransactionTestCase, tag
 
+from cart.models import Cart, CartItem
 from common.admin import RoleAwareModelAdmin
 from common.testing import ApiTestCase
-from products.models import ProductVariant, products
+from orders.models import OrderItem
+from products.models import (
+    ProductVariant,
+    RestockNotification,
+    StockMovement,
+    StockReservation,
+    products,
+)
 
 
 @tag("products")
@@ -39,6 +48,10 @@ class ProductVariantSchemaTests(ApiTestCase):
                 "sku",
                 "price",
                 "stock",
+                "is_active",
+                "position",
+                "size_value",
+                "size_unit",
                 "created_at",
                 "updated_at",
             },
@@ -54,8 +67,9 @@ class ProductVariantSchemaTests(ApiTestCase):
 
         # Explicit deletion policy: the catalogue child goes with the parent; what orders keep is the
         # OrderItem snapshot, not a live FK row.
+        product_id = self.product.pk
         self.product.delete()
-        self.assertEqual(ProductVariant.objects.count(), 0)
+        self.assertFalse(ProductVariant.objects.filter(product_id=product_id).exists())
 
     def test_price_is_exact_decimal_money_and_optional(self):
         field = ProductVariant._meta.get_field("price")
@@ -63,11 +77,11 @@ class ProductVariantSchemaTests(ApiTestCase):
         self.assertEqual((field.max_digits, field.decimal_places), (10, 2))
         self.assertTrue(field.null)
 
-        priced = self.make_variant(sku="RA-DELUXE-002")
+        priced = self.make_variant(sku="RA-DELUXE-002", name="Deluxe 100ml")
         priced.refresh_from_db()
         self.assertEqual(priced.price, Decimal("449.00"))
 
-        bare = self.make_variant(sku="RA-PLAIN-003", price=None)
+        bare = self.make_variant(sku="RA-PLAIN-003", name="Plain", price=None)
         bare.refresh_from_db()
         self.assertIsNone(bare.price)
 
@@ -107,9 +121,9 @@ class ProductVariantSkuUniquenessTests(ApiTestCase):
     def test_sku_is_globally_unique_across_products(self):
         self.assertTrue(ProductVariant._meta.get_field("sku").unique)
         self.make_variant(sku="SHARED-001")
-        self.assertEqual(ProductVariant.objects.count(), 1)
+        self.assertEqual(ProductVariant.objects.filter(sku="SHARED-001").count(), 1)
 
-        with self.assertRaises(IntegrityError):
+        with self.assertRaises(IntegrityError), transaction.atomic():
             self.make_variant(product=self.other_product, sku="SHARED-001")
 
     def test_sku_unique_constraint_lands_at_the_db_level(self):
@@ -124,6 +138,211 @@ class ProductVariantSkuUniquenessTests(ApiTestCase):
             any(info["unique"] for info in sku_constraints),
             f"no unique constraint on sku: {sku_constraints}",
         )
+
+
+@tag("products")
+class ProductVariantAdditiveFieldTests(ApiTestCase):
+    """V1 fields are additive: they describe a variant but do not move the product-level authority yet."""
+
+    def setUp(self):
+        self.product = self.make_product(name="Rose Aurum")
+
+    def test_new_fields_carry_the_additive_defaults(self):
+        variant = self.make_variant(product=self.product, name="50 ml", sku="RA-50")
+        variant.refresh_from_db()
+        self.assertTrue(variant.is_active)
+        self.assertEqual(variant.position, 0)
+        self.assertIsNone(variant.size_value)
+        self.assertEqual(variant.size_unit, "")
+
+        is_active = ProductVariant._meta.get_field("is_active")
+        position = ProductVariant._meta.get_field("position")
+        size_value = ProductVariant._meta.get_field("size_value")
+        size_unit = ProductVariant._meta.get_field("size_unit")
+        self.assertIsInstance(is_active, models.BooleanField)
+        self.assertTrue(is_active.default)
+        self.assertIsInstance(position, models.PositiveSmallIntegerField)
+        self.assertEqual(position.default, 0)
+        self.assertIsInstance(size_value, DecimalField)
+        self.assertEqual((size_value.max_digits, size_value.decimal_places), (8, 2))
+        self.assertTrue(size_value.null)
+        self.assertTrue(size_value.blank)
+        self.assertIsInstance(size_unit, models.CharField)
+        self.assertEqual(size_unit.max_length, 8)
+        self.assertTrue(size_unit.blank)
+
+    def test_explicit_values_persist(self):
+        variant = self.make_variant(
+            product=self.product,
+            name="100 ml",
+            sku="RA-100",
+            is_active=False,
+            position=3,
+            size_value=Decimal("100.00"),
+            size_unit="ml",
+        )
+        variant.refresh_from_db()
+        self.assertFalse(variant.is_active)
+        self.assertEqual(variant.position, 3)
+        self.assertEqual(variant.size_value, Decimal("100.00"))
+        self.assertEqual(variant.size_unit, "ml")
+
+    def test_make_product_fixture_creates_a_default_variant(self):
+        product = self.make_product(name="Bridge Rose", price="10.00", stock=3)
+        variant = product.variants.get()
+        self.assertEqual(variant.name, "Default")
+        self.assertEqual(variant.sku, f"LEGACY-{product.pk:06d}")
+        self.assertEqual(variant.price, Decimal("10.00"))
+        self.assertEqual(variant.stock, 3)
+
+
+@tag("products")
+class VariantForeignKeyTests(ApiTestCase):
+    """V1 adds nullable variant pointers only; no existing reader or writer moves."""
+
+    def setUp(self):
+        self.product = self.make_product(name="Rose Aurum")
+        self.variant = self.product.variants.get(name="Default")
+
+    def test_every_new_fk_is_nullable_and_targets_the_variant(self):
+        expectations = {
+            CartItem: (models.CASCADE, "cart_items"),
+            OrderItem: (models.PROTECT, "order_items"),
+            StockMovement: (models.PROTECT, "stock_movements"),
+            StockReservation: (models.CASCADE, "stock_reservations"),
+            RestockNotification: (models.CASCADE, "restock_notifications"),
+        }
+        for model, (on_delete, related_name) in expectations.items():
+            field = model._meta.get_field("variant")
+            self.assertIs(field.remote_field.model, ProductVariant)
+            self.assertIs(field.remote_field.on_delete, on_delete)
+            self.assertTrue(field.null)
+            self.assertTrue(field.blank)
+            self.assertEqual(field.remote_field.related_name, related_name)
+
+    def test_cart_item_keeps_working_with_a_null_variant_and_accepts_one(self):
+        cart = Cart.objects.create(session_id="variant-fk-cart")
+        item = CartItem.objects.create(cart=cart, product=self.product)
+        self.assertIsNone(item.variant)
+
+        item.variant = self.variant
+        item.save(update_fields=["variant"])
+        item.refresh_from_db()
+        self.assertEqual(item.variant, self.variant)
+
+
+@tag("products")
+class ProductVariantNameUniquenessTests(ApiTestCase):
+    def setUp(self):
+        self.product = self.make_product(name="Rose Aurum")
+
+    def test_case_insensitive_duplicate_name_on_one_product_is_rejected(self):
+        self.make_variant(product=self.product, name="50 ml", sku="RA-50")
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            self.make_variant(product=self.product, name="50 ML", sku="RA-50-CAPS")
+
+    def test_same_name_is_allowed_across_products(self):
+        other = self.make_product(name="Oud Royale")
+        first = self.make_variant(product=self.product, name="50 ml", sku="RA-50")
+        second = self.make_variant(product=other, name="50 ml", sku="OR-50")
+        self.assertEqual((first.name, second.name), ("50 ml", "50 ml"))
+
+    def test_constraint_is_declared_under_the_pinned_name(self):
+        self.assertIn(
+            "uniq_product_variant_name_ci",
+            {constraint.name for constraint in ProductVariant._meta.constraints},
+        )
+
+
+@tag("products")
+class ProductVariantSkuGenerationTests(ApiTestCase):
+    def setUp(self):
+        self.product = self.make_product(name="Rose Aurum")
+
+    def test_blank_sku_is_generated_from_product_slug_and_name(self):
+        variant = self.make_variant(product=self.product, name="50 ml", sku="")
+        self.assertEqual(variant.sku, "rose-aurum-50-ml")
+        variant.refresh_from_db()
+        self.assertEqual(variant.sku, "rose-aurum-50-ml")
+
+    def test_explicit_sku_always_wins(self):
+        variant = self.make_variant(
+            product=self.product, name="50 ml", sku="MERCHANT-SKU-1"
+        )
+        self.assertEqual(variant.sku, "MERCHANT-SKU-1")
+
+    def test_generated_collision_gets_a_suffix_outside_the_existing_row(self):
+        self.make_variant(product=self.product, name="50 ml", sku="rose-aurum-50-ml")
+        variant = self.make_variant(product=self.product, name="50-ml", sku="")
+        self.assertEqual(variant.sku, "rose-aurum-50-ml-2")
+        self.assertEqual(ProductVariant.objects.filter(product=self.product).count(), 3)
+
+    def test_generated_sku_stays_inside_the_column_bound(self):
+        product = self.make_product(name="x" * 100)
+        variant = self.make_variant(product=product, name="y" * 100, sku="")
+        self.assertEqual(len(variant.sku), 64)
+
+    def test_non_sku_integrity_error_is_not_retried(self):
+        with patch(
+            "django.db.models.Model.save",
+            side_effect=IntegrityError("some other constraint"),
+        ) as save_mock:
+            with self.assertRaises(IntegrityError):
+                ProductVariant.objects.create(
+                    product=self.product, name="Broken", sku=""
+                )
+        self.assertEqual(save_mock.call_count, 1)
+
+
+@tag("products")
+class ProductVariantSkuGenerationRaceTests(TransactionTestCase):
+    """Two separate connections, blank SKUs, one product: the retry walk must keep both rows distinct."""
+
+    def test_two_threads_with_blank_skus_generate_distinct_skus(self):
+        import threading
+
+        from django.db import OperationalError, close_old_connections
+
+        product = products.objects.create(
+            name="Contended Variant Product",
+            description="d",
+            price=Decimal("10.00"),
+            size=50,
+            stock=1,
+            category="Floral",
+        )
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def worker(name):
+            close_old_connections()
+            try:
+                barrier.wait()
+                ProductVariant.objects.create(product=product, name=name)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                close_old_connections()
+
+        threads = [
+            threading.Thread(target=worker, args=(name,))
+            for name in ("Thread Alpha", "Thread Beta")
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+
+        if connection.vendor == "postgresql":
+            self.assertEqual(errors, [])
+            rows = ProductVariant.objects.filter(product=product)
+            self.assertEqual(rows.count(), 2)
+            self.assertEqual(len(set(rows.values_list("sku", flat=True))), 2)
+        else:
+            # SQLite serialises writes; an engine-level OperationalError is
+            # acceptable, a retry-path IntegrityError is not.
+            for exc in errors:
+                self.assertIsInstance(exc, OperationalError)
 
 
 @tag("products")

@@ -1493,6 +1493,7 @@ class StockReservationModelTests(ApiTestCase):
             {
                 "id",
                 "product",
+                "variant",
                 "order",
                 "owner",
                 "quantity",
