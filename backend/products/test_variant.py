@@ -236,7 +236,11 @@ class VariantForeignKeyTests(ApiTestCase):
 
     def setUp(self):
         self.product = self.make_product(name="Rose Aurum")
-        self.variant = self.product.variants.get(name="Default")
+        # task: T-20261120-005 — create the pointer target directly so setUp
+        # also succeeds on a base tree without the fixture-side variant bridge.
+        self.variant = ProductVariant.objects.create(
+            product=self.product, name="Standard 50ml", sku="RA-STD-001"
+        )
 
     def test_every_new_fk_is_nullable_and_targets_the_variant(self):
         expectations = {
@@ -367,10 +371,13 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         first = ProductVariant.objects.create(
             product=product, name="variant-" + "a" * 100, sku=""
         )
+        # Assert the first candidate before the second insert: on base the
+        # blank stays "" and this fails by assertion instead of a unique-SKU
+        # IntegrityError on the second row.
+        self.assertEqual(len(first.sku), 64)
         second = ProductVariant.objects.create(
             product=product, name="variant-" + "a" * 99 + "b", sku=""
         )
-        self.assertEqual(len(first.sku), 64)
         self.assertTrue(second.sku.endswith("-2"))
         self.assertEqual(len(second.sku), 64)
         self.assertNotEqual(first.sku, second.sku)
