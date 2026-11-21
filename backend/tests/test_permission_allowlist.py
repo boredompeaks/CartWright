@@ -59,6 +59,13 @@ def _aliases(legacy, v1, reason):
     }
 
 
+# The guest order token is the credential; an account order needs its bearer.
+_GUEST_ORDER_REASON = (
+    "Public: the guest order token is the credential; an account order needs "
+    "its bearer."
+)
+
+
 # Every path below admits an anonymous caller on purpose. Each entry names the
 # reason in one line; the v1 entries are the same view objects included a
 # second time by config/urls.py, not a second decision to be public.
@@ -188,34 +195,27 @@ ALLOWLIST.update(
     _aliases(
         "/api/orders/guest/",
         "/api/v1/store/orders/guest/",
-        "Public: the guest order token is the credential; an account order "
-        "needs its bearer.",
+        _GUEST_ORDER_REASON,
     )
 )
 ALLOWLIST.update(
     _aliases(
         "/api/orders/guest/<str:order_number>/",
         "/api/v1/store/orders/guest/<str:order_number>/",
-        "Public: the guest order token is the credential; an account order "
-        "needs its bearer.",
+        _GUEST_ORDER_REASON,
     )
 )
-ALLOWLIST.update(
-    _aliases(
-        "/api/orders/payment/",
-        "/api/v1/store/orders/payment/",
-        "Public: the guest order token is the credential; an account order "
-        "needs its bearer.",
+for _legacy_payment, _v1_payment in (
+    ("/api/orders/payment/", "/api/v1/store/orders/payment/"),
+    ("/api/orders/payment/verify/", "/api/v1/store/orders/payment/verify/"),
+):
+    ALLOWLIST.update(
+        _aliases(
+            _legacy_payment,
+            _v1_payment,
+            _GUEST_ORDER_REASON,
+        )
     )
-)
-ALLOWLIST.update(
-    _aliases(
-        "/api/orders/payment/verify/",
-        "/api/v1/store/orders/payment/verify/",
-        "Public: the guest order token is the credential; an account order "
-        "needs its bearer.",
-    )
-)
 ALLOWLIST.update(
     _aliases(
         "/api/orders/apply-coupon/",
