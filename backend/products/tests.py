@@ -1326,9 +1326,14 @@ class ProductSerializerFieldsTests(ApiTestCase):
     def test_whitelist_covers_every_field_or_declares_its_exclusion(self):
         """The explicit list must equal what __all__ exposed minus the columns a written decision excludes; a new model column must force a conscious decision, never auto-leak."""
         concrete = {field.name for field in products._meta.concrete_fields}
+        expected = {
+            field.name
+            for field in products._meta.concrete_fields
+            if field.name not in SERIALIZER_EXCLUDED_FIELDS
+        }
         self.assertEqual(
-            set(ProductSerializer.Meta.fields) - SERIALIZER_DERIVED_FIELDS,
-            concrete - SERIALIZER_EXCLUDED_FIELDS - SERIALIZER_DERIVED_FIELDS,
+            set(ProductSerializer.Meta.fields),
+            expected | SERIALIZER_DERIVED_FIELDS,
         )
         self.assertLessEqual(SERIALIZER_EXCLUDED_FIELDS, concrete)
         self.assertLessEqual(
@@ -1343,7 +1348,7 @@ class ProductSerializerFieldsTests(ApiTestCase):
         product = self.make_product()
         self.assertTrue(_ProductWriteSerializer(product).fields["stock"].read_only)
         self.assertTrue(
-            _ProductWriteSerializer(product, data={"name": "Renamed"}, partial=True)
+            _ProductWriteSerializer(product, data={"name": "Renamed"})
             .fields["stock"]
             .read_only
         )

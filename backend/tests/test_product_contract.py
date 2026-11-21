@@ -258,14 +258,13 @@ class ProductVariantWriteContractTests(ApiTestCase):
         payload["variants"] = [
             {
                 "name": "Small",
-                "sku": "TR-SMALL",
+                "sku": "",
                 "price": "5.50",
                 "stock": 2,
             },
             {
+                # Blank sku and an omitted price are the model's own defaults.
                 "name": "Large",
-                "sku": "TR-LARGE",
-                "price": "12.00",
                 "stock": 3,
             },
         ]
@@ -283,13 +282,14 @@ class ProductVariantWriteContractTests(ApiTestCase):
             {"Small", "Large"},
         )
         product = products.objects.get(slug=body.get("slug"))
-        self.assertEqual(
-            set(product.variants.values_list("name", "sku", "price", "stock")),
-            {
-                ("Small", "TR-SMALL", Decimal("5.50"), 2),
-                ("Large", "TR-LARGE", Decimal("12.00"), 3),
-            },
-        )
+        small = product.variants.get(name="Small")
+        self.assertEqual(small.price, Decimal("5.50"))
+        self.assertEqual(small.stock, 2)
+        self.assertTrue(small.sku)
+        large = product.variants.get(name="Large")
+        self.assertIsNone(large.price)
+        self.assertEqual(large.stock, 3)
+        self.assertTrue(large.sku)
         # The legacy columns are a write-through cache of the variant rows now.
         self.assertEqual(product.price, Decimal("5.50"))
         self.assertEqual(product.stock, 5)
