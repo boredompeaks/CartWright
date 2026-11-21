@@ -72,6 +72,12 @@ class ProductVariantReadContractTests(ApiTestCase):
             ["Default", "Petite", "Grande"],
         )
 
+        filtered = self.client.get("/api/products/", {"category": "FLORAL"})
+        self.assertEqual(filtered.status_code, 200, filtered.data)
+        self.assertIn(
+            product.slug, [item.get("slug") for item in filtered.data["results"]]
+        )
+
     def test_price_filters_use_the_minimum_active_variant_price(self):
         cheap = self.make_product(name="Cheap Oud", price="900.00", stock=0)
         self.make_variant(product=cheap, name="Cheap Small", price="100.00", stock=0)
@@ -138,6 +144,13 @@ class ProductVariantReadContractTests(ApiTestCase):
             [alpha.slug, beta.slug],
         )
         self.assertEqual(res.data["results"][0].get("variant_count"), 1)
+
+        fallback = self.client.get("/api/products/", {"ordering": "stock"})
+        self.assertEqual(fallback.status_code, 200, fallback.data)
+        self.assertEqual(
+            [row.get("slug") for row in fallback.data["results"]],
+            [beta.slug, alpha.slug],
+        )
 
     def test_search_matches_an_active_variant_sku(self):
         product = self.make_product(name="Cedar Noir", price="50.00")
