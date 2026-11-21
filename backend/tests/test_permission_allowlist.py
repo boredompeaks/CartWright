@@ -202,6 +202,22 @@ ALLOWLIST.update(
 )
 ALLOWLIST.update(
     _aliases(
+        "/api/orders/payment/",
+        "/api/v1/store/orders/payment/",
+        "Public: the guest order token is the credential; an account order "
+        "needs its bearer.",
+    )
+)
+ALLOWLIST.update(
+    _aliases(
+        "/api/orders/payment/verify/",
+        "/api/v1/store/orders/payment/verify/",
+        "Public: the guest order token is the credential; an account order "
+        "needs its bearer.",
+    )
+)
+ALLOWLIST.update(
+    _aliases(
         "/api/orders/apply-coupon/",
         "/api/v1/store/orders/apply-coupon/",
         "Public: the coupon is validated against the guest's session cart.",
