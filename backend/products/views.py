@@ -39,52 +39,6 @@ def _catalogue_queryset():
     )
 
 
-def _filter_catalogue(products_data, search, category, min_price, max_price):
-    if search:
-        products_data = products_data.filter(
-            Q(name__icontains=search)
-            | Q(description__icontains=search)
-            | Q(category__icontains=search)
-            | Exists(
-                ProductVariant.objects.filter(
-                    product=OuterRef("pk"),
-                    is_active=True,
-                    sku__icontains=search,
-                )
-            )
-        )
-
-    if category:
-        products_data = products_data.filter(category__iexact=category)
-
-    # Tested against None, not truthiness: "0" is a valid floor and is falsy.
-    if min_price is not None:
-        products_data = products_data.filter(from_price__gte=min_price)
-
-    if max_price is not None:
-        products_data = products_data.filter(from_price__lte=max_price)
-
-    return products_data
-
-
-def _ordered_catalogue(products_data, ordering):
-    price_ordering = {"price": "from_price", "-price": "-from_price"}
-    allowed_ordering = [
-        "name",
-        "-name",
-        "created_at",
-        "-created_at",
-    ]
-
-    if ordering in price_ordering:
-        return products_data.order_by(price_ordering[ordering], "-id")
-    if ordering in allowed_ordering:
-        return products_data.order_by(ordering)
-    # Paginator needs ordering: newest-first, with ``-id`` as the tiebreaker so
-    # identical requests partition identically.
-    return products_data.order_by("-created_at", "-id")
-
-
 # task: T-20261120-009 — a public product with no active variant is not
 # sellable, so it gets the same 404 as a delisted one; staff see the row.
 def _variants_visible_to(product, staff):
@@ -104,6 +58,27 @@ def product_list(request):
         max_price = request.query_params.get("max_price")
         ordering = request.query_params.get("ordering")
 
+        # A public product with no active variant is not sellable, so it is not
+        # in the catalogue either.
+        products_data = _catalogue_queryset()
+
+        if search:
+            products_data = products_data.filter(
+                Q(name__icontains=search)
+                | Q(description__icontains=search)
+                | Q(category__icontains=search)
+                | Exists(
+                    ProductVariant.objects.filter(
+                        product=OuterRef("pk"),
+                        is_active=True,
+                        sku__icontains=search,
+                    )
+                )
+            )
+
+        if category:
+            products_data = products_data.filter(category__iexact=category)
+
         try:
             if min_price is not None:
                 min_price = Decimal(min_price)
@@ -115,10 +90,32 @@ def product_list(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        products_data = _filter_catalogue(
-            _catalogue_queryset(), search, category, min_price, max_price
-        )
-        products_data = _ordered_catalogue(products_data, ordering)
+        # Tested against None, not truthiness: "0" is a valid floor and is falsy.
+        # Both bounds read the active-variant minimum, not the legacy column.
+        if min_price is not None:
+            products_data = products_data.filter(from_price__gte=min_price)
+
+        if max_price is not None:
+            products_data = products_data.filter(from_price__lte=max_price)
+
+        allowed_ordering = [
+            "price",
+            "-price",
+            "name",
+            "-name",
+            "created_at",
+            "-created_at",
+        ]
+        price_ordering = {"price": "from_price", "-price": "-from_price"}
+
+        if ordering in allowed_ordering:
+            products_data = products_data.order_by(
+                price_ordering.get(ordering, ordering)
+            )
+        else:
+            # Paginator needs ordering: newest-first, with ``-id`` as the
+            # tiebreaker so identical requests partition identically.
+            products_data = products_data.order_by("-created_at", "-id")
 
         paginator = Paginator(
             products_data.prefetch_related(
