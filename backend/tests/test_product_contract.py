@@ -346,6 +346,25 @@ class ProductVariantWriteContractTests(ApiTestCase):
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(ProductVariant.objects.filter(product=product).count(), 1)
 
+    def test_staff_patch_with_an_incomplete_variant_row_is_400(self):
+        product = self.make_product(name="Incomplete Rose", price="30.00", stock=10)
+        # Observe a 5xx as a response instead of letting the client re-raise it:
+        # the pre-fix head must fail this test by assertion, not by exception.
+        self.client.raise_request_exception = False
+
+        res = self.client.patch(
+            f"/api/products/{product.slug}/",
+            {"variants": [{"price": "4.00", "stock": 1}]},
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("variants", res.data.get("details", {}))
+        product.refresh_from_db()
+        self.assertEqual(product.price, Decimal("30.00"))
+        self.assertEqual(product.stock, 10)
+        self.assertEqual(ProductVariant.objects.filter(product=product).count(), 1)
+
     def test_staff_write_responses_include_inactive_variants(self):
         payload = write_payload("Dormant Created")
         payload["variants"] = [

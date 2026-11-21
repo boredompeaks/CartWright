@@ -132,7 +132,15 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
     def validate_variants(self, variants):
         names = set()
         for variant in variants:
-            key = variant["name"].strip().lower()
+            # A partial PATCH still replaces the set, so every row must carry
+            # the one required column; a missing key here would 500 on the
+            # dictionary access below. task: T-20261120-009
+            name = variant.get("name")
+            if not name:
+                raise serializers.ValidationError(
+                    "Every variant row must include a name."
+                )
+            key = name.strip().lower()
             if key in names:
                 raise serializers.ValidationError(
                     "Variant names must be unique within a product."
