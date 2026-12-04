@@ -60,7 +60,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from common.audit import log_api_action
-from common.money import quantize_money
+from common.money import quantize_money, to_minor_units
 
 from .models import Order, Refund
 from .state import payment_transition_allowed
@@ -103,25 +103,29 @@ class RefundGatewayRefused(RefundGatewayError):
     """
 
 
-def _minor_units(amount):
+def _minor_units(amount, currency):
     """``Decimal('10.00') -> 1000``: the provider counts in the currency's
     smallest unit, quantized once here so the provider never rounds again."""
-    return int(quantize_money(amount) * 100)
+    return to_minor_units(amount, currency)
 
 
-def refund_payment(*, payment_id, amount, idempotency_key):
+def refund_payment(*, payment_id, amount, idempotency_key, currency=None):
     """Refund ``amount`` of a captured Razorpay payment; return the refund id.
 
     ``amount`` is the store's Decimal money, not provider units - the scaling
-    is this function's job. ``idempotency_key`` is required and rides the
-    request as the provider's ``Idempotency-Key`` header, so a retry after a
-    lost response cannot move the same money twice. A provider business
-    rejection raises :class:`RefundGatewayRefused` (definitive, no money
-    moved); every other failure and a 2xx response without an id raise
-    :class:`RefundGatewayError` (ambiguous, money state unknown).
+    is this function's job, using ``currency`` (the order's own currency; the
+    store default when a direct caller omits it). ``idempotency_key`` is
+    required and rides the request as the provider's ``Idempotency-Key``
+    header, so a retry after a lost response cannot move the same money twice.
+    A provider business rejection raises :class:`RefundGatewayRefused`
+    (definitive, no money moved); every other failure and a 2xx response
+    without an id raise :class:`RefundGatewayError` (ambiguous, money state
+    unknown).
     """
     if not payment_id:
         raise RefundGatewayError("no captured payment reference to refund")
+    if currency is None:
+        currency = settings.DEFAULT_CURRENCY
 
     # Keyword form, never positional: the SDK's __init__(session, auth,
     # **options) would bind the KEY ID to session and the SECRET to auth, and
@@ -145,7 +149,7 @@ def refund_payment(*, payment_id, amount, idempotency_key):
         # preserves an existing headers dict and only adds Content-type, so
         # the idempotency key reaches ``requests`` intact.
         response = client.refund.create(
-            {"payment_id": payment_id, "amount": _minor_units(amount)},
+            {"payment_id": payment_id, "amount": _minor_units(amount, currency)},
             headers={"Idempotency-Key": idempotency_key},
             timeout=settings.RAZORPAY_TIMEOUT,
         )
@@ -547,6 +551,7 @@ def issue_refund(
             payment_id=order.razorpay_payment_id,
             amount=amount,
             idempotency_key=f"refund-{refund.pk}-order-{refund.order_id}",
+            currency=order.currency,
         )
     except RefundGatewayRefused as exc:
         # Definitive provider refusal: no money moved, so release the

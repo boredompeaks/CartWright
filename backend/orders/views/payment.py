@@ -5,7 +5,6 @@ coupon usage) belongs to ``orders.inventory.commit_order_sale``, shared with
 the gateway webhook."""
 
 import logging
-from decimal import Decimal
 
 import razorpay
 from django.conf import settings
@@ -19,6 +18,7 @@ from rest_framework.response import Response
 from cart.models import Cart
 from common import notifications
 from common.models import AuditEvent
+from common.money import to_minor_units
 
 # verify_payment releases the holds create_order minted; the sale itself is
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
@@ -82,8 +82,10 @@ def create_payment(request):
         auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET)
     )
 
-    # Amount must be in paise
-    amount = int(order.total_amount * Decimal("100"))
+    # The provider counts in the order currency's minor unit; the order row
+    # carries the currency it was minted with, so a historical row is scaled
+    # by its own exponent rather than an assumed two decimals.
+    amount = to_minor_units(order.total_amount, order.currency)
 
     if order.razorpay_order_id:
         razorpay_order_id = order.razorpay_order_id

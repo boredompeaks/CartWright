@@ -846,6 +846,25 @@ class CreatePaymentTests(OrderTestBase):
         order.refresh_from_db()
         self.assertEqual(order.razorpay_order_id, "order_TEST001")
 
+    def test_payment_amount_uses_the_order_currency_minor_unit(self):
+        client_mock = self.razorpay_mock(order_id="order_JPY001")
+        order = self.create_order()
+        # A historical row can carry a currency the store no longer accepts
+        # at boot; its conversion must still use that currency's exponent.
+        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        order.refresh_from_db()
+
+        res = self.client.post(
+            "/api/orders/payment/", {"order_id": order.id}, format="json"
+        )
+
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["amount"], 1000)
+        self.assertEqual(res.data["currency"], "JPY")
+        client_mock.order.create.assert_called_once_with(
+            {"amount": 1000, "currency": "JPY", "receipt": f"order_{order.id}"}
+        )
+
     def test_payment_creation_reuses_existing_razorpay_order_id(self):
         client_mock = self.razorpay_mock()
         order = self.create_order()

@@ -10,7 +10,6 @@ import hashlib
 import hmac
 import json
 import logging
-from decimal import Decimal
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
@@ -27,7 +26,11 @@ from rest_framework.response import Response
 
 from common import notifications
 from common.models import AuditEvent
-from common.money import quantize_money
+from common.money import (
+    UnsupportedCurrencyError,
+    from_minor_units,
+    quantize_money,
+)
 from products.models import StockReservation
 
 from .inventory import StockUnavailable, commit_order_sale
@@ -55,10 +58,6 @@ WEBHOOK_SIGNATURE_HEADER = "X-Razorpay-Signature"
 # substitute for it.
 PAYMENT_EVENT_INSERT_ATTEMPTS = 3
 
-# The provider counts money in the currency's smallest unit; Decimal
-# arithmetic, never float.
-MINOR_UNITS_PER_MAJOR = Decimal(100)
-
 # A hex-encoded SHA-256 digest has a fixed length; anything else is refused
 # before the comparison.
 WEBHOOK_SIGNATURE_HEX_LENGTH = hashlib.sha256().digest_size * 2
@@ -68,18 +67,26 @@ WEBHOOK_SIGNATURE_HEX_LENGTH = hashlib.sha256().digest_size * 2
 CAPTURED_PAYMENT_STATES = ("captured", "partially_refunded", "refunded")
 
 
-def _store_money(amount_minor_units):
+def _store_money(amount_minor_units, currency=None):
     """Provider minor units -> the store's Decimal money, or ``None``.
 
     Deliberately strict: only a non-negative int is money, because guessing a
     Decimal out of a malformed provider value is how float money starts; a
     refused value still leaves the delivery recorded, just without an amount.
+    The provider's own currency decides the scale; a missing currency falls
+    back to the store default, and a currency with no minor unit is refused
+    rather than scaled.
     """
     if isinstance(amount_minor_units, bool) or not isinstance(amount_minor_units, int):
         return None
     if amount_minor_units < 0:
         return None
-    return quantize_money(Decimal(amount_minor_units) / MINOR_UNITS_PER_MAJOR)
+    if not isinstance(currency, str) or not currency:
+        currency = settings.DEFAULT_CURRENCY
+    try:
+        return from_minor_units(amount_minor_units, currency)
+    except UnsupportedCurrencyError:
+        return None
 
 
 def _entity(body, name):
@@ -196,9 +203,9 @@ def _apply_captured(event, body):
     payment = _entity(body, "payment")
     gateway_payment_id = str(payment.get("id") or "")
     gateway_order_id = str(payment.get("order_id") or "")
-    amount = _store_money(payment.get("amount"))
     currency = payment.get("currency")
     captured_currency = currency if isinstance(currency, str) else ""
+    amount = _store_money(payment.get("amount"), captured_currency)
     target_status = status_for_payment(PAYMENT_CAPTURED)
     # An oversized reference is refused like any other unbindable one, keeping
     # no reference rather than a truncated one.
@@ -474,7 +481,11 @@ def _apply_refunded(event, body):
     gateway_payment_id = str(refund.get("payment_id") or "")
 
     event.gateway_payment_id = _stored_reference(gateway_payment_id)
-    event.amount = _store_money(refund.get("amount"))
+    refund_currency = refund.get("currency")
+    event.amount = _store_money(
+        refund.get("amount"),
+        refund_currency if isinstance(refund_currency, str) else "",
+    )
 
     if not event.gateway_payment_id:
         # Nothing to bind the refund to; recorded, moved nothing.

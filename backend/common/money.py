@@ -1,15 +1,137 @@
 """Shared money helpers.
 
 Every money column is a 2-dp ``DecimalField``, so values are quantized before they
-are compared or serialized.
+are compared or serialized. The store currency is configurable, but only
+currencies whose ISO 4217 minor-unit exponent is two can be represented exactly;
+``config.settings`` refuses the others at boot.
 """
 
 from decimal import ROUND_HALF_EVEN, Decimal
 
 TWO_PLACES = Decimal("0.01")
 
+# ISO 4217 minor-unit exponents for the currencies that are not the usual two.
+# The conversion helpers still honour these for historical rows: a currency
+# that is no longer configurable must not be silently scaled by one hundred.
+CURRENCY_EXPONENTS = {
+    # zero-decimal
+    "BIF": 0,
+    "CLP": 0,
+    "DJF": 0,
+    "GNF": 0,
+    "ISK": 0,
+    "JPY": 0,
+    "KMF": 0,
+    "KRW": 0,
+    "PYG": 0,
+    "RWF": 0,
+    "UGX": 0,
+    "UYI": 0,
+    "VND": 0,
+    "VUV": 0,
+    "XAF": 0,
+    "XOF": 0,
+    "XPF": 0,
+    # three-decimal
+    "BHD": 3,
+    "IQD": 3,
+    "JOD": 3,
+    "KWD": 3,
+    "LYD": 3,
+    "OMR": 3,
+    "TND": 3,
+    # four-decimal
+    "CLF": 4,
+    "UYW": 4,
+}
+
+# ISO 4217 codes for non-currency units (precious metals, testing codes, fund
+# units): they have no minor unit, so no money amount can be expressed in them.
+NO_MINOR_UNIT_CURRENCIES = frozenset(
+    {
+        "XAU",
+        "XAG",
+        "XPT",
+        "XPD",
+        "XDR",
+        "XTS",
+        "XXX",
+        "XSU",
+        "XUA",
+        "XBA",
+        "XBB",
+        "XBC",
+        "XBD",
+        "XFO",
+        "XFU",
+    }
+)
+
+DEFAULT_CURRENCY_EXPONENT = 2
+
+
+class UnsupportedCurrencyError(ValueError):
+    """The currency has no minor unit, so an amount cannot be scaled in it."""
+
+
+def _currency_code(currency):
+    return str(currency or "").strip().upper()
+
+
+def currency_exponent(currency):
+    """Return the ISO 4217 minor-unit exponent for ``currency``.
+
+    Unlisted codes use the ISO default of two; a code with no minor unit
+    returns ``None``.
+    """
+    code = _currency_code(currency)
+    if code in NO_MINOR_UNIT_CURRENCIES:
+        return None
+    return CURRENCY_EXPONENTS.get(code, DEFAULT_CURRENCY_EXPONENT)
+
+
+def is_supported_currency(currency):
+    """True when the 2-dp money columns can represent ``currency`` exactly."""
+    code = _currency_code(currency)
+    return (
+        len(code) == 3
+        and code.isascii()
+        and code.isalpha()
+        and currency_exponent(code) == DEFAULT_CURRENCY_EXPONENT
+    )
+
 
 def quantize_money(value):
     """Quantize to the 2-dp money precision with HALF_EVEN (the database
     adapter's own rounding), so in-memory and stored values agree."""
     return value.quantize(TWO_PLACES, rounding=ROUND_HALF_EVEN)
+
+
+def to_minor_units(amount, currency):
+    """Convert major-unit ``amount`` to integer minor units for ``currency``.
+
+    The amount is quantized with the shared HALF_EVEN rule before scaling, so
+    the provider is never asked to round. A zero-decimal currency therefore
+    sends ``Decimal('1000.00')`` as 1000, and a three-decimal currency sends
+    ``Decimal('1.000')`` as 1000.
+    """
+    exponent = currency_exponent(currency)
+    if exponent is None:
+        raise UnsupportedCurrencyError(f"{_currency_code(currency)} has no minor unit")
+    quantum = Decimal(1).scaleb(-exponent)
+    quantized = amount.quantize(quantum, rounding=ROUND_HALF_EVEN)
+    return int(quantized.scaleb(exponent))
+
+
+def from_minor_units(amount_minor_units, currency):
+    """Convert integer minor units for ``currency`` to 2-dp Decimal money.
+
+    Money columns are 2-dp, so the result is quantized with the shared rule;
+    a three-decimal provider amount is stored at the precision the schema
+    can hold rather than carrying hidden extra places into comparisons.
+    """
+    exponent = currency_exponent(currency)
+    if exponent is None:
+        raise UnsupportedCurrencyError(f"{_currency_code(currency)} has no minor unit")
+    value = Decimal(amount_minor_units).scaleb(-exponent)
+    return quantize_money(value)

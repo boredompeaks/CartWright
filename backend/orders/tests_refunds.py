@@ -135,6 +135,23 @@ class RefundGatewaySeamTests(SimpleTestCase):
             timeout=10,
         )
 
+    def test_the_gateway_amount_uses_the_supplied_currency_exponent(self):
+        patcher, _, client = self._patched_client()
+        self.addCleanup(patcher.stop)
+
+        refund_payment(
+            payment_id="pay_1",
+            amount=Decimal("1000.00"),
+            idempotency_key="k-seam-test",
+            currency="JPY",
+        )
+
+        client.refund.create.assert_called_once_with(
+            {"payment_id": "pay_1", "amount": 1000},
+            headers={"Idempotency-Key": "k-seam-test"},
+            timeout=10,
+        )
+
     def test_a_half_paise_amount_is_quantized_before_it_is_scaled(self):
         patcher, _, client = self._patched_client()
         self.addCleanup(patcher.stop)
@@ -321,6 +338,23 @@ class FullRefundTests(RefundTestBase):
             {"payment_id": "pay_CAPTURED1", "amount": 90000},
             headers={"Idempotency-Key": f"refund-{refund.pk}-order-{refund.order_id}"},
             timeout=10,
+        )
+
+    def test_a_full_refund_uses_the_order_currency_minor_unit(self):
+        order = self.captured_order(total="1000.00")
+        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        order.refresh_from_db()
+        client = self.gateway()
+
+        res = self.refund(order)
+
+        self.assertEqual(res.status_code, 201, res.data)
+        refund = Refund.objects.get(order=order)
+        self.assert_gateway_call(
+            client,
+            payment_id="pay_CAPTURED1",
+            minor_units=1000,
+            refund=refund,
         )
 
     def test_the_privileged_action_is_audited_against_the_refund(self):
@@ -944,7 +978,7 @@ class TwoPhaseGatewayIsolationTests(TransactionTestCase):
     def test_the_gateway_is_called_with_no_transaction_and_no_order_lock(self):
         seen = {}
 
-        def fake_refund_payment(*, payment_id, amount, idempotency_key):
+        def fake_refund_payment(*, payment_id, amount, idempotency_key, currency=None):
             # A row lock cannot outlive its transaction, so an open block here
             # would BE the parked-order defect. This connection is in
             # autocommit, so the PENDING row being visible proves phase 1

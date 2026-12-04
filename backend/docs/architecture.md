@@ -30,7 +30,8 @@ Consequence: the cart lives in the anonymous session while orders attach to the 
 2. POST /api/orders/checkout/ server-side pricing, coupon validation,
                               Order + OrderItems snapshot created (status=pending)
 3. POST /api/orders/payment/  Razorpay order created (idempotent via
-                              order.razorpay_order_id), amount in paise
+                              order.razorpay_order_id), amount in the order
+                              currency's minor units
 4. Client pays via Razorpay Checkout
 5. POST /api/orders/payment/verify/
       HMAC signature verified  (razorpay.utility.verify_payment_signature)
@@ -47,7 +48,9 @@ Inventory, coupon usage, and cart cleanup happen **only** after payment verifica
 - `Decimal` everywhere; `OrderItem.price` snapshots the product price at checkout.
 - Discount: percentage (with optional `maximum_discount` cap) or fixed; clamped to subtotal.
 - `Order.total_amount` is computed server-side; the client never sends amounts.
-- Razorpay amount = `total_amount * 100` (paise).
+- Razorpay amount = `total_amount` converted to the order currency's minor
+  units by `common.money.to_minor_units`; the store's money columns are 2-dp,
+  so `DEFAULT_CURRENCY` must be a two-decimal ISO 4217 currency.
 
 ## Settings profile
 

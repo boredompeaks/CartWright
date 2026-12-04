@@ -1,0 +1,33 @@
+{
+  "kind": "floor",
+  "task": "GH-114",
+  "tool": "scripts/changelog_figures.py",
+  "measured_at": "2026-12-04T06:29:43+00:00",
+  "pair_complete": false,
+  "engines": [
+    {
+      "engine": "sqlite",
+      "database_url": "sqlite:///db.sqlite3",
+      "commands": [
+        "/usr/bin/python3 -m coverage run manage.py test --verbosity 0",
+        "/usr/bin/python3 -m coverage report"
+      ],
+      "run": {
+        "verdict": "OK",
+        "tests": 2798,
+        "failures": null,
+        "errors": null,
+        "expected_failures": 2
+      },
+      "coverage": {
+        "statements": 16864,
+        "missed": 35,
+        "coverage_percent": "99.58",
+        "branches": 2102,
+        "partial_branches": 44
+      },
+      "test_exit": 0,
+      "coverage_exit": 0
+    }
+  ]
+}
