@@ -1,0 +1,57 @@
+{
+  "kind": "floor",
+  "task": "GH-117",
+  "tool": "scripts/changelog_figures.py",
+  "measured_at": "2026-12-04T06:34:34+00:00",
+  "pair_complete": true,
+  "engines": [
+    {
+      "engine": "sqlite",
+      "database_url": "sqlite:///db.sqlite3",
+      "commands": [
+        "/usr/bin/python3 -m coverage run manage.py test --verbosity 0",
+        "/usr/bin/python3 -m coverage report"
+      ],
+      "run": {
+        "verdict": "OK",
+        "tests": 2838,
+        "failures": null,
+        "errors": null,
+        "expected_failures": 2
+      },
+      "coverage": {
+        "statements": 17147,
+        "missed": 43,
+        "coverage_percent": "99.53",
+        "branches": 2148,
+        "partial_branches": 48
+      },
+      "test_exit": 0,
+      "coverage_exit": 0
+    },
+    {
+      "engine": "postgresql",
+      "database_url": "postgres://cartwright:***@127.0.0.1:55432/cartwright_test",
+      "commands": [
+        "/usr/bin/python3 -m coverage run manage.py test --verbosity 0",
+        "/usr/bin/python3 -m coverage report"
+      ],
+      "run": {
+        "verdict": "OK",
+        "tests": 2838,
+        "failures": null,
+        "errors": null,
+        "expected_failures": 2
+      },
+      "coverage": {
+        "statements": 17147,
+        "missed": 40,
+        "coverage_percent": "99.54",
+        "branches": 2148,
+        "partial_branches": 47
+      },
+      "test_exit": 0,
+      "coverage_exit": 0
+    }
+  ]
+}
