@@ -34,7 +34,7 @@ from config.settings import _env_currency
 from orders import events as order_events
 from orders import state as order_state
 from orders.admin import OrderAdmin
-from orders.inventory import commit_order_sale
+from orders.inventory import CouponUsageExceeded, commit_order_sale
 from orders.models import Coupon, Order, OrderItem, OrderStatusEvent, PaymentEvent
 from orders.serializers import OrderItemSerializer, OrderSerializer
 from orders.views import _mint_order_reservations, apply_coupon, create_payment
@@ -1351,6 +1351,40 @@ class VerifyPaymentTests(OrderTestBase):
         self.assertEqual(order.status, "pending")
         self.product.refresh_from_db()
         self.assertEqual(self.product.stock, 10)
+
+    def test_commit_time_coupon_limit_refusal_returns_409(self):
+        """Defence in depth: if the sale writer refuses a coupon that the
+        pre-check just passed, the callback answers the same 409 rather than
+        surfacing a 500."""
+        coupon = self.make_coupon(code="RACED", discount_value="10", usage_limit=1)
+        order = self.create_order(coupon=coupon)
+        self.razorpay_mock(order_id="order_RACED")
+        self.client.post("/api/orders/payment/", {"order_id": order.id}, format="json")
+        order.refresh_from_db()
+
+        payload = {
+            "order_id": order.id,
+            "razorpay_order_id": order.razorpay_order_id,
+            "razorpay_payment_id": "pay_RACED",
+            "razorpay_signature": "sig",
+        }
+        with mock.patch(
+            "orders.views.payment.commit_order_sale",
+            side_effect=CouponUsageExceeded(coupon.pk, 1, 1),
+        ):
+            res = self.client.post(
+                "/api/orders/payment/verify/", payload, format="json"
+            )
+
+        self.assertEqual(res.status_code, 409, res.data)
+        self.assertEqual(res.data["error"], "The coupon is no longer valid")
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(order.payment_status, "pending")
+        self.assertEqual(
+            order.stock_reservations.get().status,
+            StockReservation.Status.RELEASED,
+        )
 
     def test_verify_rejects_mismatched_razorpay_order_id(self):
         _, order, payload = self._prepare_paid_setup()
@@ -4403,6 +4437,48 @@ class CouponUsageReservationTests(OrderTestBase):
         self.assertEqual(Order.objects.filter(coupon=coupon).count(), 1)
         self.assertEqual(coupon.used_count, 1)
         self.assertLessEqual(coupon.used_count, coupon.usage_limit)
+
+    def test_an_abandoned_pending_hold_frees_the_slot_after_the_ttl(self):
+        """A pending order holds its coupon slot only for the reservation
+        window; once it lapses the slot is available without admin action."""
+        coupon = self.make_coupon(code="STALE", discount_value="10", usage_limit=1)
+        abandoned = self.create_order(coupon=coupon)
+        Order.objects.filter(pk=abandoned.pk).update(
+            created_at=timezone.now() - timedelta(seconds=settings.RESERVATION_TTL + 1)
+        )
+
+        _buyer, client = self._separate_buyer("coupon-after-ttl")
+        res = client.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(coupon_code="STALE"),
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertEqual(Order.objects.filter(coupon=coupon).count(), 2)
+
+    def test_a_captured_order_keeps_the_coupon_used_after_the_hold_window(self):
+        """The hold is a pending-order concept: used_count is the capture
+        record, so an old captured order still exhausts a limit of one."""
+        coupon = self.make_coupon(code="OLDCAP", discount_value="10", usage_limit=1)
+        order = self.create_order(coupon=coupon)
+        self.razorpay_mock(order_id="order_OLDCAP")
+        self._capture(self.client, order, "pay_OLDCAP")
+        Order.objects.filter(pk=order.pk).update(
+            created_at=timezone.now() - timedelta(seconds=settings.RESERVATION_TTL + 1)
+        )
+
+        _buyer, client = self._separate_buyer("coupon-old-capture")
+        res = client.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(coupon_code="OLDCAP"),
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(res.data["error"], "This coupon has reached its usage limit")
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 1)
 
     def test_the_loser_is_refused_before_any_provider_intent(self):
         coupon = self.make_coupon(code="ONCE2", discount_value="10", usage_limit=1)

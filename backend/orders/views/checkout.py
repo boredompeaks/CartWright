@@ -35,8 +35,9 @@ from shipping.pricing import ShippingUnavailable, quote_shipping
 from ..models import Coupon, Order, OrderItem, OrderStatusEvent
 from ..serializers import CouponPreviewSerializer, OrderSerializer, money_string
 
-# Order-creation transition audit trigger.
-from ..state import TRIGGER_ORDER_CREATE
+# Order-creation transition audit trigger, plus the payment values that prove
+# a capture already happened (used_count is their record, not the hold count).
+from ..state import CAPTURED_SALE_PAYMENT_STATUSES, TRIGGER_ORDER_CREATE
 
 logger = logging.getLogger(__name__)
 
@@ -571,6 +572,10 @@ def _reserve_coupon(coupon, order):
     still hold the coupon. Those rows ARE the reservations, so a rollback
     releases the slot without restoring a counter, and ``used_count`` stays
     the capture-time record of redemptions that the audit path reads.
+
+    A hold is bounded by the stock-reservation window and counts only orders
+    that can still capture: a captured order is already in ``used_count``,
+    and an abandoned pending one stops holding once its window lapses.
     """
     if coupon is None:
         return
@@ -581,16 +586,25 @@ def _reserve_coupon(coupon, order):
     if locked_coupon.usage_limit is None:
         return
 
+    # A hold is an order that can still capture, so it has the same bounded
+    # life as the stock reservation minted beside it: an abandoned pending
+    # order stops consuming a slot once the window lapses, with no admin
+    # action. Captured orders are not holds -- used_count is their record --
+    # and a cancelled checkout holds nothing. The capture-time gate in
+    # commit_order_sale is what stops an aged order that later pays from
+    # pushing the counter past the limit.
+    hold_cutoff = timezone.now() - timedelta(seconds=settings.RESERVATION_TTL)
     held_by_other_orders = (
-        Order.objects.filter(coupon_id=locked_coupon.pk)
+        Order.objects.filter(
+            coupon_id=locked_coupon.pk,
+            created_at__gte=hold_cutoff,
+        )
         .exclude(pk=order.pk)
         .exclude(status="cancelled")
+        .exclude(payment_status__in=CAPTURED_SALE_PAYMENT_STATUSES)
         .count()
     )
-    if (
-        held_by_other_orders >= locked_coupon.usage_limit
-        or locked_coupon.used_count >= locked_coupon.usage_limit
-    ):
+    if locked_coupon.used_count + held_by_other_orders >= locked_coupon.usage_limit:
         raise _CouponUsageUnavailable
 
 

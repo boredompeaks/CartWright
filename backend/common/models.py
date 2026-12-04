@@ -92,8 +92,9 @@ class AuditEvent(models.Model):
             "payment.coupon_invalid",
             "Payment coupon invalid",
         )
-        # A confirmed sale whose coupon increment passed usage_limit: a RECORD,
-        # never a gate (see orders.inventory.commit_order_sale).
+        # Historical: captures are now refused at the limit by
+        # orders.inventory.commit_order_sale before the increment, so no
+        # writer emits this. Kept so existing rows keep a valid event type.
         PAYMENT_COUPON_OVER_LIMIT = (
             "payment.coupon_over_limit",
             "Payment coupon over limit",
