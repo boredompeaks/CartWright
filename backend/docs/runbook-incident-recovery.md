@@ -30,6 +30,10 @@ venv\Scripts\python manage.py restore_drill --simulate-failure   # exits 1
 #    the manifest backup_db wrote beside it (row counts per table + every
 #    foreign key). exit 0 = this file is a usable backup.
 venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/cartwright-<stamp>.dump
+
+# 4b. the same plan without creating a database: reads the dump header and
+#     manifest, writes nothing.
+venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/cartwright-<stamp>.dump --dry-run
 ```
 
 Steps 1-3 rehearse Django's *serialisation* round-trip: they load a `dumpdata`
@@ -41,7 +45,11 @@ foreign keys recorded in `<dump>.manifest.json` at backup time. A truncated
 archive, a dump taken from the wrong database, or a restore that silently
 dropped rows all fail it with a non-zero exit. `--keep-target` leaves the
 ephemeral database in place after a failure for inspection; the name is
-printed and it is always dropped after a pass.
+printed and it is always dropped after a pass. The manifest is read from the
+dump's own snapshot (`pg_dump --snapshot` on PostgreSQL, the copied file on
+sqlite), so a write committed while the dump runs cannot make a good backup
+look short, and the manifest names the artifact it describes so a stale
+manifest from another dump cannot supply the expectations.
 
 Safety contract (`ops/management/commands/restore_drill.py`, pinned by
 `tests/test_restore_drill.py` and `tests/test_restore_drill_backup.py`):

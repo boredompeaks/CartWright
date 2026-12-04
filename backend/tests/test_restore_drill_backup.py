@@ -11,6 +11,7 @@ import io
 import json
 from pathlib import Path
 from tempfile import mkdtemp
+from unittest.mock import patch
 
 from django.core.management import CommandError
 from django.test import SimpleTestCase, tag
@@ -87,6 +88,7 @@ class ManifestTests(SimpleTestCase):
         path.write_text(
             json.dumps(
                 {
+                    "artifact": "cartwright-a.dump",
                     "tables": {"auth_user": 3, "orders_order": 7},
                     "foreign_keys": [
                         {
@@ -102,8 +104,90 @@ class ManifestTests(SimpleTestCase):
         )
         manifest = artifact.Manifest.load(path)
         self.assertEqual(manifest.tables, {"auth_user": 3, "orders_order": 7})
+        self.assertEqual(manifest.artifact, "cartwright-a.dump")
         self.assertEqual(len(manifest.fks), 1)
         self.assertEqual(manifest.fks[0].name, "fk_coupon")
+
+    def test_a_manifest_that_names_no_artifact_is_refused(self):
+        """A manifest is only valid for the dump it was written beside."""
+        path = self.dir / "m.manifest.json"
+        path.write_text(json.dumps({"tables": {"auth_user": 3}}), encoding="utf-8")
+        with self.assertRaises(artifact.ArtifactError) as caught:
+            artifact.Manifest.load(path)
+        self.assertIn("does not name the artifact", str(caught.exception))
+
+    def test_a_manifest_with_a_non_integer_count_is_refused(self):
+        path = self.dir / "m.manifest.json"
+        path.write_text(
+            json.dumps({"artifact": "d.dump", "tables": {"auth_user": "many"}}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(artifact.ArtifactError) as caught:
+            artifact.Manifest.load(path)
+        self.assertIn("not an integer", str(caught.exception))
+
+    def test_a_manifest_whose_top_level_is_not_an_object_is_refused(self):
+        path = self.dir / "m.manifest.json"
+        path.write_text(json.dumps([{"tables": {"a": 1}}]), encoding="utf-8")
+        with self.assertRaises(artifact.ArtifactError) as caught:
+            artifact.Manifest.load(path)
+        self.assertIn("not a JSON object", str(caught.exception))
+
+    def test_a_malformed_foreign_key_row_is_refused_not_skipped(self):
+        """A manifest whose FK rows cannot be read must not silently verify zero."""
+        path = self.dir / "m.manifest.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "artifact": "d.dump",
+                    "tables": {"auth_user": 3},
+                    "foreign_keys": [{"name": "fk_missing_columns"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaises(artifact.ArtifactError) as caught:
+            artifact.Manifest.load(path)
+        self.assertIn("malformed", str(caught.exception))
+
+    def test_an_unparseable_foreign_key_definition_is_refused(self):
+        path = self.dir / "m.manifest.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "artifact": "d.dump",
+                    "tables": {"auth_user": 3},
+                    "foreign_keys": [
+                        {
+                            "name": "fk",
+                            "child": "auth_user",
+                            "parent": "other",
+                            "definition": "something else",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaises(artifact.ArtifactError) as caught:
+            artifact.Manifest.load(path)
+        self.assertIn("cannot be checked", str(caught.exception))
+
+    def test_foreign_keys_must_be_a_list(self):
+        path = self.dir / "m.manifest.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "artifact": "d.dump",
+                    "tables": {"auth_user": 3},
+                    "foreign_keys": {"name": "fk"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaises(artifact.ArtifactError) as caught:
+            artifact.Manifest.load(path)
+        self.assertIn("not a list", str(caught.exception))
 
     def test_default_manifest_sits_beside_the_dump(self):
         self.assertEqual(
@@ -156,6 +240,86 @@ class CompareTests(SimpleTestCase):
             self.manifest({"auth_user": 3}), {"auth_user": 4}, missing=set()
         )
         self.assertEqual(len(problems), 1)
+
+
+class VerifyTests(SimpleTestCase):
+    def test_an_fk_check_that_cannot_run_fails_the_drill(self):
+        check = artifact.FkCheck(
+            name="fk",
+            child_table="child",
+            parent_table="parent",
+            definition="FOREIGN KEY (parent_id) REFERENCES parent(id)",
+        )
+        manifest = artifact.Manifest(tables={"child": 1, "parent": 1}, fks=[check])
+
+        def fake_psql(config, database, sql):
+            if "UNION ALL" in sql:
+                return "child|1\nparent|1"
+            if "NOT EXISTS" in sql:
+                raise artifact.ArtifactError("connection lost")
+            raise AssertionError("unexpected query: " + sql[:80])
+
+        with patch.object(artifact, "psql_scalar", side_effect=fake_psql):
+            with self.assertRaises(artifact.ArtifactError) as caught:
+                artifact.verify(None, "target", manifest)
+        self.assertIn("connection lost", str(caught.exception))
+
+    def test_a_connection_failure_is_not_reported_as_missing_tables(self):
+        manifest = artifact.Manifest(tables={"a": 1, "b": 2})
+
+        def fake_psql(config, database, sql):
+            raise artifact.ArtifactError("connection refused")
+
+        with patch.object(artifact, "psql_scalar", side_effect=fake_psql):
+            with self.assertRaises(artifact.ArtifactError) as caught:
+                artifact.verify(None, "target", manifest)
+        self.assertIn("connection refused", str(caught.exception))
+
+    def test_a_missing_table_is_still_reported_by_name(self):
+        manifest = artifact.Manifest(tables={"a": 1, "b": 2})
+
+        def fake_psql(config, database, sql):
+            if "UNION ALL" in sql:
+                raise artifact.ArtifactError("missing table")
+            if "pg_tables" in sql:
+                return "b"
+            if 'FROM "b"' in sql:
+                return "2"
+            if 'FROM "a"' in sql:
+                raise artifact.ArtifactError("missing table")
+            raise AssertionError("unexpected query: " + sql[:80])
+
+        with patch.object(artifact, "psql_scalar", side_effect=fake_psql):
+            problems, counts, _, _ = artifact.verify(None, "target", manifest)
+        self.assertEqual(problems, ["a: in the manifest but absent from the restore"])
+        self.assertEqual(counts, {"b": 2})
+
+    def test_an_fk_whose_table_is_absent_is_not_counted_as_checked(self):
+        check = artifact.FkCheck(
+            name="fk",
+            child_table="a",
+            parent_table="b",
+            definition="FOREIGN KEY (b_id) REFERENCES b(id)",
+        )
+        manifest = artifact.Manifest(tables={"a": 1, "b": 2}, fks=[check])
+
+        def fake_psql(config, database, sql):
+            if "UNION ALL" in sql:
+                raise artifact.ArtifactError("missing table")
+            if "pg_tables" in sql:
+                return "b"
+            if 'FROM "b"' in sql:
+                return "2"
+            if 'FROM "a"' in sql:
+                raise artifact.ArtifactError("missing table")
+            if "NOT EXISTS" in sql:
+                raise artifact.ArtifactError("missing child")
+            raise AssertionError("unexpected query: " + sql[:80])
+
+        with patch.object(artifact, "psql_scalar", side_effect=fake_psql):
+            problems, _, checked, _ = artifact.verify(None, "target", manifest)
+        self.assertEqual(checked, 0)
+        self.assertIn("a: in the manifest but absent from the restore", problems)
 
 
 class ForeignKeySqlTests(SimpleTestCase):
@@ -254,7 +418,8 @@ class FromBackupCommandTests(SimpleTestCase):
         self.dump.write_bytes(b"PGDMP" + bytes([1, 16, 0]) + b"\x00" * 32)
         self.manifest = self.dir / "cartwright-x.dump.manifest.json"
         self.manifest.write_text(
-            json.dumps({"tables": {"auth_user": 1}}), encoding="utf-8"
+            json.dumps({"artifact": self.dump.name, "tables": {"auth_user": 1}}),
+            encoding="utf-8",
         )
 
     def run_command(self, **options):
@@ -302,10 +467,16 @@ class FromBackupCommandTests(SimpleTestCase):
                 dry_run=True,
             )
         self.assertIn("DRY RUN", out.getvalue())
-        self.assertIn("Nothing was read or written", out.getvalue())
+        self.assertIn("Nothing was written", out.getvalue())
+        self.assertIn("dump header and manifest were read", out.getvalue())
 
-    def test_a_manifest_the_archive_cannot_satisfy_fails_the_run(self):
-        """The end-to-end verdict, with the pg clients faked."""
+    def test_a_failed_verification_drops_the_target_it_created(self):
+        """The end-to-end verdict, with the pg clients faked.
+
+        The fakes are the ones the command actually calls; the old test patched
+        lambdas that never touched its counters, so its 0 == 0 assertion pinned
+        nothing.
+        """
         calls = {"created": 0, "dropped": 0}
 
         def fake_createdb(config, stamp):
@@ -325,44 +496,50 @@ class FromBackupCommandTests(SimpleTestCase):
                     }
                 }
             ),
-            self.subTest_case(),
+            patch.object(artifact, "restorable_target", side_effect=fake_createdb),
+            patch.object(artifact, "pg_restore_into"),
+            patch.object(
+                artifact,
+                "verify",
+                return_value=(
+                    ["auth_user: backup had 1 row(s), restore has 0"],
+                    {},
+                    0,
+                    {},
+                ),
+            ),
+            patch.object(artifact, "drop_target", side_effect=fake_drop),
         ):
             with self.assertRaises(CommandError) as caught:
                 self.run_command()
         self.assertIn("did not restore into a copy that matches", str(caught.exception))
-        self.assertEqual(calls["created"], calls["dropped"])
+        self.assertEqual(calls, {"created": 1, "dropped": 1})
 
-    def subTest_case(self):
-        from unittest.mock import patch
-
-        class _Ctx:
-            def __enter__(inner):
-                inner.stack = [
-                    patch.object(
-                        artifact,
-                        "restorable_target",
-                        side_effect=lambda c, s: (artifact.target_name(s), True),
-                    ),
-                    patch.object(artifact, "pg_restore_into"),
-                    patch.object(
-                        artifact,
-                        "verify",
-                        return_value=(
-                            ["auth_user: backup had 1 row(s), restore has 0"],
-                            {},
-                            0,
-                            {},
-                        ),
-                    ),
-                    patch.object(artifact, "drop_target", return_value=True),
-                ]
-                for p in inner.stack:
-                    p.start()
-                return inner
-
-            def __exit__(inner, *exc):
-                for p in inner.stack:
-                    p.stop()
-                return False
-
-        return _Ctx()
+    def test_a_manifest_for_a_different_dump_is_refused(self):
+        self.manifest.write_text(
+            json.dumps({"artifact": "cartwright-other.dump", "tables": {"auth_user": 1}}),
+            encoding="utf-8",
+        )
+        with (
+            self.settings(
+                DATABASES={
+                    "default": {
+                        "ENGINE": "django.db.backends.postgresql",
+                        "NAME": "store",
+                    }
+                }
+            ),
+            patch.object(artifact, "restorable_target") as createdb,
+            patch.object(artifact, "pg_restore_into"),
+            patch.object(
+                artifact,
+                "verify",
+                return_value=([], {"auth_user": 1}, 0, {}),
+            ),
+            patch.object(artifact, "drop_target", return_value=True),
+        ):
+            with self.assertRaises(CommandError) as caught:
+                self.run_command()
+        self.assertIn("describes 'cartwright-other.dump'", str(caught.exception))
+        self.assertIn(self.dump.name, str(caught.exception))
+        createdb.assert_not_called()

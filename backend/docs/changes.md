@@ -2,6 +2,41 @@
 
 Running log of repo-level changes. Keep updated with every commit that matters. (Source-code behavior is unchanged as of this entry — audit only.)
 
+## 2026-12-04 — NEW-P1-12 follow-up: the manifest belongs to the dump (#55)
+
+Review of the real-artifact drill found correctness and operational gaps in
+the first version. Each is fixed with a test that fails on the unfixed head
+and passes here.
+
+- `backup_db` now holds a repeatable-read transaction, exports
+  `pg_export_snapshot()`, and passes `--snapshot` to `pg_dump`; the manifest's
+  table counts and foreign keys are read on that same transaction. sqlite
+  counts come from the copy the backup just wrote. A write committed while the
+  dump runs is now in neither half, so a live store cannot make a good backup
+  look short.
+- `prune` removes `<dump>.manifest.json` with its dump and sweeps manifests
+  whose dump is already gone, including through `--prune-only`. The tests now
+  list manifests explicitly instead of filtering them out of the directory.
+- `Manifest.load` records the `artifact` field and `restore_drill
+  --from-backup` refuses a manifest that does not name the dump it was given,
+  so a stale manifest cannot supply the expectations.
+- Malformed manifests (non-object JSON, non-integer counts, malformed or
+  unparseable foreign-key rows) raise `ArtifactError` instead of silently
+  yielding zero checks. `verify` no longer swallows a foreign-key query
+  failure or counts a check that did not run, and its count fallback asks
+  `pg_tables` what exists so a connection failure is not reported as "tables
+  missing from the restore".
+- A manifest write failure removes the dump, preserving
+  `scripts/backup.sh`'s "non-zero exit means no dump was kept" contract. The
+  runbook's manual-`pg_dump` workaround now states that it writes no manifest
+  and therefore cannot be verified by `--from-backup`.
+- The no-op cleanup test now patches the functions the command actually calls
+  and asserts one create and one drop.
+
+Verified: 109 targeted tests pass; the full backend suite runs 2883 tests
+`OK (skipped=3, expected failures=2)`. On the unfixed PR head the same test
+files produce 15 failures and 5 errors.
+
 ## 2026-12-04 — NEW-P1-12: the restore drill finally opens the backup (#55)
 
 `restore_drill` rehearsed Django's serialisation round-trip — `dumpdata` into a

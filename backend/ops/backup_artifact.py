@@ -21,6 +21,7 @@ import json
 import os
 import shutil
 import subprocess
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -101,6 +102,7 @@ class Manifest:
     fks: list = field(default_factory=list)
     source_engine: str = ""
     stamp: str = ""
+    artifact: str = ""
 
     @classmethod
     def load(cls, path):
@@ -117,30 +119,71 @@ class Manifest:
             ) from exc
         except (OSError, ValueError) as exc:
             raise ArtifactError(f"cannot read manifest '{path}': {exc}") from exc
+        if not isinstance(raw, dict):
+            raise ArtifactError(
+                f"manifest '{path}' is not a JSON object, so it names neither "
+                f"an artifact nor tables; a manifest must be the object "
+                f"`manage.py backup_db` writes."
+            )
         tables = raw.get("tables")
         if not isinstance(tables, dict) or not tables:
             raise ArtifactError(
                 f"manifest '{path}' names no tables, so there is nothing to "
                 f"compare; a manifest with an empty table set verifies nothing."
             )
+        try:
+            counts = {str(k): int(v) for k, v in tables.items()}
+        except (TypeError, ValueError) as exc:
+            raise ArtifactError(
+                f"manifest '{path}' has a table row count that is not an integer: {exc}"
+            ) from exc
+        artifact_name = raw.get("artifact")
+        if not isinstance(artifact_name, str) or not artifact_name.strip():
+            raise ArtifactError(
+                f"manifest '{path}' does not name the artifact it describes. "
+                f"A manifest is only valid for the dump it was written beside; "
+                f"take the backup with `manage.py backup_db` (it records "
+                f"'artifact'), or pass the manifest written for this dump."
+            )
+        raw_fks = raw.get("foreign_keys", [])
+        if not isinstance(raw_fks, list):
+            raise ArtifactError(
+                f"manifest '{path}' has a foreign_keys value that is not a "
+                f"list; a manifest whose checks cannot be read verifies nothing."
+            )
         fks = []
-        for row in raw.get("foreign_keys") or []:
-            try:
-                fks.append(
-                    FkCheck(
-                        *[
-                            str(row[k])
-                            for k in ("name", "child", "parent", "definition")
-                        ]
-                    )
+        for index, row in enumerate(raw_fks):
+            if not isinstance(row, dict):
+                raise ArtifactError(
+                    f"manifest '{path}' foreign key row {index} is not an "
+                    f"object; a check that cannot be read must not be skipped."
                 )
-            except (KeyError, TypeError):
-                continue
+            try:
+                values = [row[k] for k in ("name", "child", "parent", "definition")]
+            except KeyError as exc:
+                raise ArtifactError(
+                    f"manifest '{path}' foreign key row {index} is malformed "
+                    f"({exc}); a check that cannot be read must not be skipped."
+                ) from exc
+            if any(not isinstance(value, str) or not value.strip() for value in values):
+                raise ArtifactError(
+                    f"manifest '{path}' foreign key row {index} is malformed: "
+                    f"name, child, parent and definition must be non-empty "
+                    f"strings."
+                )
+            check = FkCheck(*values)
+            if check.violation_sql() is None:
+                raise ArtifactError(
+                    f"manifest '{path}' foreign key row {index} has a definition "
+                    f"that cannot be checked: {check.definition!r}."
+                )
+            fks.append(check)
         return cls(
-            tables={str(k): int(v) for k, v in tables.items()},
+            tables=counts,
             fks=fks,
             source_engine=str(raw.get("source_engine") or ""),
             stamp=str(raw.get("stamp") or ""),
+            artifact=artifact_name.strip(),
         )
 
 
@@ -363,6 +406,23 @@ def fk_rows(alias_config, database):
     return rows
 
 
+def fk_rows_from_cursor(cursor):
+    """Every foreign key in the public schema, read on the snapshot's cursor."""
+    cursor.execute(FK_SQL)
+    rows = []
+    for row in cursor.fetchall():
+        if len(row) >= 4:
+            rows.append(
+                {
+                    "name": str(row[0]),
+                    "child": str(row[1]),
+                    "parent": str(row[2]),
+                    "definition": str(row[3]),
+                }
+            )
+    return rows
+
+
 @dataclass
 class RestoreResult:
     target: str
@@ -376,9 +436,10 @@ class RestoreResult:
 def restorable_target(alias_config, stamp):
     """Create the ephemeral database the restore lands in.
 
-    Returns ``(name, created)``. ``created`` is False when the name already
-    existed, which is refused rather than reused: a drill that silently
-    restores over an earlier run's leftovers can verify the wrong data.
+    Returns ``(name, True)`` on success. A name that already exists is refused,
+    not reused: ``createdb`` fails and the error is raised as ``ArtifactError``,
+    because a drill that silently restores over an earlier run's leftovers can
+    verify the wrong data.
     """
     createdb = binary("createdb", PG_CREATEDB_HINT)
     name = target_name(stamp)
@@ -439,13 +500,56 @@ def psql_scalar(alias_config, database, sql):
     return out.strip()
 
 
+def cursor_scalar(cursor, sql):
+    """Run one statement on an open DB-API cursor and return its first column.
+
+    The caller owns the transaction, which is how the manifest reads the same
+    snapshot ``pg_dump --snapshot`` exports instead of a later one.
+    """
+    cursor.execute(sql)
+    return "\n".join(
+        "" if row[0] is None else str(row[0]) for row in cursor.fetchall()
+    ).strip()
+
+
+@contextmanager
+def pg_snapshot(alias):
+    """Hold a repeatable-read transaction open and export its snapshot.
+
+    Yields ``(snapshot_id, cursor)``. ``pg_dump --snapshot=<snapshot_id>``
+    exports exactly this snapshot, and every read on ``cursor`` sees the same
+    one, so the dump and the manifest describe a single instant even while
+    the live database keeps taking writes.
+    """
+    from django.db import connections, transaction
+
+    connection = connections[alias]
+    with transaction.atomic(using=alias):
+        cursor = connection.cursor()
+        try:
+            # SET TRANSACTION must be the transaction's first statement;
+            # atomic() has only issued BEGIN at this point.
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cursor.execute("SELECT pg_export_snapshot()")
+            row = cursor.fetchone()
+            if not row or not row[0]:
+                raise ArtifactError(
+                    f"connection '{alias}' exported no snapshot, so the dump "
+                    f"and its manifest cannot be taken at one instant."
+                )
+            yield str(row[0]), cursor
+        finally:
+            cursor.close()
+
+
 def verify(alias_config, target, manifest):
     """Compare the restored copy against the manifest and check every FK.
 
     Returns ``(problems, counts, fk_checked, violations)``. A table the
     manifest names but the restore lacks is a problem, and so is an FK the
     restore left dangling: both are what a truncated or partially applied
-    archive produces.
+    archive produces. A check that cannot be computed raises rather than
+    being skipped, because a skipped check reads exactly like a pass.
     """
     labels = sorted(manifest.tables)
     counts = {}
@@ -453,24 +557,32 @@ def verify(alias_config, target, manifest):
     try:
         raw = psql_scalar(alias_config, target, table_counts_sql(labels))
         counts = parse_counts(raw)
-    except ArtifactError as exc:
-        # A single missing table aborts the UNION, so fall back to one query
-        # per table: the individual names are what the operator needs.
-        absent = set()
+    except ArtifactError:
+        # A single missing table aborts the UNION. Ask the catalog which tables
+        # actually exist instead of treating every failed count as an absence:
+        # a connection or permission error must not be reported as "tables
+        # missing from the restore".
+        existing = {
+            line.strip()
+            for line in psql_scalar(
+                alias_config,
+                target,
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
+            ).splitlines()
+            if line.strip()
+        }
+        absent = set(labels) - existing
         counts = {}
         for label in labels:
-            try:
-                counts[label] = int(
-                    psql_scalar(
-                        alias_config,
-                        target,
-                        "SELECT count(*) FROM " + quote_ident(label),
-                    )
+            if label in absent:
+                continue
+            counts[label] = int(
+                psql_scalar(
+                    alias_config,
+                    target,
+                    "SELECT count(*) FROM " + quote_ident(label),
                 )
-            except ArtifactError:
-                absent.add(label)
-        if not absent:
-            raise exc
+            )
 
     # The constraint list comes from the manifest, not from the restored
     # database: an archive that lost a constraint (a partial restore, or a
@@ -482,14 +594,14 @@ def verify(alias_config, target, manifest):
         sql = check.violation_sql()
         if not sql:
             continue
-        checked += 1
-        try:
-            bad = int(psql_scalar(alias_config, target, sql) or 0)
-        except ArtifactError:
-            # The child or parent table the constraint names is not in the
-            # restore at all; compare() already reports that as a missing table,
-            # and a second complaint about the same absence adds nothing.
+        if check.child_table in absent or check.parent_table in absent:
+            # compare() already reports the missing table; a second complaint
+            # about the same absence adds nothing, and the check did not run.
             continue
+        # Any other failure (connection, permission, bad SQL) means the check
+        # could not be computed, which is a failure, not a pass.
+        bad = int(psql_scalar(alias_config, target, sql) or 0)
+        checked += 1
         if bad:
             violations[check.name] = bad
 

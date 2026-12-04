@@ -699,6 +699,13 @@ What it does, per engine:
 | PostgreSQL (production) | `pg_dump --format=custom --no-owner --no-privileges --no-password`, stdout written straight to the dump file | the dump never passes through the app process's memory; `--no-password` makes a wrong password a fast failure instead of a prompt that hangs the scheduler |
 | sqlite (local/dev) | the stdlib **online backup** API | consistent page-by-page copy even while the app is writing; a file copy of a live sqlite database is not |
 
+The manifest is taken from the dump's own snapshot, not from a later read of a
+live database. On PostgreSQL the counts and foreign keys are read on the
+transaction that exports `pg_dump --snapshot`, so a write committed while
+`pg_dump` runs is in neither half. On sqlite the counts are read from the copy
+the backup just wrote, which is exactly the file the dump contains. This is
+what makes `restore_drill --from-backup` compare like with like.
+
 The connection identity (host, port, user, password, database, `sslmode`)
 travels to `pg_dump` in the child's environment as the libpq `PG*` variables and
 **never in argv**, which is world-readable through `ps`. `sslmode` comes from
@@ -708,7 +715,9 @@ password**: the command names the alias, the engine and the file, and anything
 `pg_dump` itself printed is redacted before it reaches the terminal, a cron mail
 or a ticket. A failed dump exits non-zero, keeps no dump, and removes the
 partial file - a backup that failed is loud, or the cadence silently produces
-nothing.
+nothing. A manifest that cannot be written is treated the same way: the dump
+and any partial manifest are removed, because an artifact the drill cannot
+verify is not a backup.
 
 The database is only ever **read** (the sqlite database is opened `mode=ro`;
 `pg_dump` is a client-side dump), the dump always lands on a fresh filename,
@@ -745,6 +754,11 @@ candidate, and a `BACKUP_RETENTION` below 1 is refused rather than quietly
 deleting every backup the moment it finishes making one. Anything the rules
 cannot vouch for is left in place for a human to judge; that is the safe
 direction for a deletion loop.
+
+Manifests follow their dump. Pruning a dump also removes
+`<dump>.manifest.json`, and a manifest whose dump is already gone is swept on
+the same run, so `--prune-only` cannot leave a growing pile of orphaned
+manifests behind. A manifest is only valid beside the dump it describes.
 
 Retention is a **count, not an age**. With the daily cadence below and the
 default of 7, that is seven daily dumps on the host. Dumps accumulate at the
@@ -810,7 +824,17 @@ producing nothing quietly. Either remedy, in order of preference:
 
    `--prune-only` is why it exists: the retention policy is the command's, so
    both routes keep exactly the newest `BACKUP_RETENTION` dumps and cannot
-   disagree about the filename scheme.
+   disagree about the filename scheme. It also removes the manifests of the
+   dumps it prunes, and any manifest whose dump is already gone.
+
+   **This route writes no manifest.** The manifest must be read from the same
+   snapshot `pg_dump` exports, and that snapshot belongs to the process that
+   takes the dump; `backup_db --prune-only` only applies retention. A dump taken
+   this way has no `<dump>.manifest.json`, so `restore_drill --from-backup`
+   refuses it rather than passing an unverified artifact. Use option 1 for
+   backups you intend to verify with the drill. Until then, restore these dumps
+   manually per `runbook-incident-recovery.md` §3a and verify the row counts
+   yourself; do not treat them as drill-verified.
 
 ### What this does and does not cover
 
@@ -825,7 +849,9 @@ producing nothing quietly. Either remedy, in order of preference:
   with `pg_restore` into an ephemeral database and verifies every table and
   foreign key against the manifest `backup_db` writes beside it; it is cheap
   enough to run on every release and after any change to the dump command.
-  The bare `restore_drill` (no `--from-backup`) still rehearses Django's own
+  The manifest names the artifact it describes, and the drill refuses one
+  written for a different dump. The bare `restore_drill` (no `--from-backup`)
+  still rehearses Django's own
   serialisation round-trip, but it never opens the dump, so it says nothing
   about whether this file is usable.
 - **Media is not in the dump.** Uploads live on the `media_data` volume

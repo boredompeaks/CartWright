@@ -311,6 +311,13 @@ class Command(BaseCommand):
             # a refused run is clutter an operator has to clean up by hand.
             artifact.sniff(dump)
             manifest = artifact.Manifest.load(manifest_path)
+            if manifest.artifact != dump.name:
+                raise artifact.ArtifactError(
+                    f"manifest '{manifest_path}' describes "
+                    f"'{manifest.artifact}', not '{dump.name}'. A manifest "
+                    f"verifies only the dump it was written beside; pass the "
+                    f"manifest written for '{dump.name}' (or take a new backup)."
+                )
         except artifact.ArtifactError as exc:
             raise CommandError(str(exc)) from exc
 
@@ -320,7 +327,8 @@ class Command(BaseCommand):
                 f"({dump.stat().st_size} bytes) into an ephemeral database named "
                 f"'{artifact.target_name('*')}', compare {len(manifest.tables)} "
                 f"table(s) against '{manifest_path.name}', check every foreign "
-                f"key, then drop the database. Nothing was read or written."
+                f"key, then drop the database. Nothing was written; the dump "
+                f"header and manifest were read to build this plan."
             )
             return
 
