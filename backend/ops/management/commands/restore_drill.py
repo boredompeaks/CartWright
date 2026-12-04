@@ -1,6 +1,15 @@
-"""A hermetic database-restore rehearsal: snapshot, restore into a freshly migrated database, and verify per-model row counts.
+"""A database-restore rehearsal in two modes, both exiting non-zero on failure.
 
-Refuses to read a real database (only in-memory, temp-dir, non-configured, or test databases) and exits non-zero on failure.
+Default (hermetic fixture rehearsal): snapshot with ``dumpdata``, restore into a
+freshly migrated throwaway database, and compare per-model row counts. Refuses
+to read a real database (only in-memory, temp-dir, non-configured, or test
+databases). It proves Django's ORM round-trip, not that a backup file is usable.
+
+``--from-backup`` (the real drill): take the ``pg_dump`` artifact ``backup_db``
+wrote, restore it with ``pg_restore`` into an ephemeral database this command
+creates, compare every table against the manifest written beside the dump, and
+check every foreign key for dangling rows. This is the mode that fails when an
+archive is truncated, and it is the one the issue asks for.
 """
 
 import os
@@ -13,6 +22,8 @@ from django.core.management import BaseCommand, CommandError, call_command
 from django.db import connections
 from django.db.backends.base.creation import TEST_DATABASE_PREFIX
 from django.db.utils import ConnectionDoesNotExist, DatabaseError, load_backend
+
+from ops import backup_artifact as artifact
 
 # The scratch connection the restore lands in; the drill owns it and removes
 # it again.
@@ -81,6 +92,34 @@ class Command(BaseCommand):
             help="Report the plan and exit without reading or writing.",
         )
         parser.add_argument(
+            "--from-backup",
+            metavar="DUMP",
+            help=(
+                "Verify a real pg_dump custom-format artifact instead of the "
+                "hermetic fixture rehearsal: restore it into an ephemeral "
+                "database this command creates and drops, compare every table "
+                "against the manifest taken at backup time, and check foreign "
+                "keys. Refuses a missing manifest, a non-custom-format file and "
+                "any target that is not one of its own."
+            ),
+        )
+        parser.add_argument(
+            "--manifest",
+            help=(
+                "Manifest to compare a --from-backup restore against. Defaults "
+                "to <DUMP>.manifest.json, which backup_db writes beside the dump."
+            ),
+        )
+        parser.add_argument(
+            "--keep-target",
+            action="store_true",
+            help=(
+                "Leave the ephemeral restore database in place after a failed "
+                "verification so it can be inspected; the name is printed. It "
+                "is always dropped after a pass."
+            ),
+        )
+        parser.add_argument(
             "--simulate-failure",
             action="store_true",
             help=(
@@ -91,6 +130,9 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        if options.get("from_backup"):
+            self._from_backup(options)
+            return
         alias = options["database"]
         configured = str((settings.DATABASES.get(alias) or {}).get("NAME") or "")
         origin = CONFIGURED_AT_IMPORT.get(alias) or {}
@@ -246,3 +288,119 @@ class Command(BaseCommand):
         for leftover in sorted(workdir.glob("*")):
             leftover.unlink()
         workdir.rmdir()
+
+    # -- real-artifact drill ------------------------------------------------
+
+    def _from_backup(self, options):
+        """Restore a real pg_dump artifact into an ephemeral database and verify it."""
+        dump = Path(options["from_backup"]).expanduser()
+        if not dump.exists():
+            raise CommandError(
+                f"restore_drill --from-backup: no artifact at '{dump}'. Point it "
+                f"at a dump in BACKUP_DIR (ls -1t <BACKUP_DIR>/cartwright-*.dump)."
+            )
+        config = self._pg_connection(options["database"])
+        manifest_path = (
+            Path(options["manifest"]).expanduser()
+            if options.get("manifest")
+            else artifact.default_manifest_path(dump)
+        )
+        try:
+            # Refuse a non-custom-format or truncated file before anything
+            # else, then require the manifest: a target database left behind by
+            # a refused run is clutter an operator has to clean up by hand.
+            artifact.sniff(dump)
+            manifest = artifact.Manifest.load(manifest_path)
+        except artifact.ArtifactError as exc:
+            raise CommandError(str(exc)) from exc
+
+        if options.get("dry_run"):
+            self.stdout.write(
+                f"DRY RUN: would restore '{dump.name}' "
+                f"({dump.stat().st_size} bytes) into an ephemeral database named "
+                f"'{artifact.target_name('*')}', compare {len(manifest.tables)} "
+                f"table(s) against '{manifest_path.name}', check every foreign "
+                f"key, then drop the database. Nothing was read or written."
+            )
+            return
+
+        stamp = self._drill_stamp(dump)
+        target = None
+        try:
+            target, _ = artifact.restorable_target(config, stamp)
+            self.stdout.write(f"Created ephemeral database '{target}'.")
+            artifact.pg_restore_into(config, target, dump)
+            self.stdout.write(f"Restored '{dump.name}' with pg_restore.")
+            problems, counts, checked, _ = artifact.verify(config, target, manifest)
+        except (artifact.ArtifactError, OSError) as exc:
+            # A restore that failed left the target in an unknown state; drop it
+            # unless the operator asked to inspect it.
+            if target and not options.get("keep_target"):
+                artifact.drop_target(config, target)
+            elif target:
+                self.stdout.write(f"Left '{target}' in place for inspection.")
+            raise CommandError(str(exc)) from exc
+
+        total = sum(counts.values())
+        if problems:
+            self.stdout.write(
+                self.style.ERROR(
+                    f"Backup verification FAILED for {len(problems)} item(s) in "
+                    f"'{dump.name}':"
+                )
+            )
+            for problem in problems:
+                self.stdout.write("  - " + problem)
+            if options.get("keep_target"):
+                self.stdout.write(f"Left '{target}' in place for inspection.")
+            else:
+                artifact.drop_target(config, target)
+            raise CommandError(
+                f"'{dump.name}' did not restore into a copy that matches the "
+                f"manifest; treat this backup as unusable and take a new one."
+            )
+
+        dropped = artifact.drop_target(config, target)
+        self.stdout.write(
+            self.style.SUCCESS(
+                f"Backup drill PASSED: {total} row(s) across {len(counts)} "
+                f"table(s) restored from '{dump.name}' match the manifest, and "
+                f"{checked} foreign key(s) have no dangling row."
+                + ("" if dropped else f" NOTE: '{target}' could not be dropped.")
+            )
+        )
+
+    def _pg_connection(self, alias):
+        """The PostgreSQL ``DATABASES`` entry the drill may create a target from."""
+        config = (getattr(settings, "DATABASES", {}) or {}).get(alias)
+        if not config:
+            raise CommandError(
+                f"restore_drill --from-backup: unknown connection alias "
+                f"'{alias}'. Configured aliases: "
+                + (
+                    ", ".join(sorted(getattr(settings, "DATABASES", {}) or {}))
+                    or "none"
+                )
+                + "."
+            )
+        engine = config.get("ENGINE") or ""
+        if engine != "django.db.backends.postgresql":
+            raise CommandError(
+                f"restore_drill --from-backup needs a PostgreSQL connection: "
+                f"alias '{alias}' uses {engine!r}, and a pg_dump custom-format "
+                f"archive can only be restored by a Postgres server. A sqlite "
+                f"dump from the same backup command is a complete database file: "
+                f"verify it by copying it into place on a stopped app (runbook "
+                f"section 3a)."
+            )
+        return config
+
+    @staticmethod
+    def _drill_stamp(dump):
+        """A filesystem-safe, collision-free stamp for this run's target name."""
+        import secrets
+        import time
+
+        return (
+            f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{secrets.token_hex(3)}"
+        )

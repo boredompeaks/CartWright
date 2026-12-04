@@ -2,6 +2,63 @@
 
 Running log of repo-level changes. Keep updated with every commit that matters. (Source-code behavior is unchanged as of this entry — audit only.)
 
+## 2026-12-04 — NEW-P1-12: the restore drill finally opens the backup (#55)
+
+`restore_drill` rehearsed Django's serialisation round-trip — `dumpdata` into a
+freshly migrated throwaway database — so it could not detect a truncated or
+corrupt `pg_dump` artifact. Its own docstring claimed it did. The maintainer's
+re-verification narrowed the gap to exactly that: *"the remaining gap is that
+the rehearsal does not exercise the real backup file."*
+
+- `backend/ops/backup_artifact.py` (new) — the artifact half: `sniff` (refuses
+  a non-`PGDMP` or zero-byte file before any subprocess runs), `Manifest`
+  (refuses a missing or table-less manifest), `check_target_name` (a restore
+  target must start with `restore_drill_verify_`), `pg_restore_into`,
+  `verify`, and libpq `PG*` environment plumbing so the connection never
+  reaches an argv or a log line.
+- `backend/ops/management/commands/backup_db.py` — writes
+  `<dump>.manifest.json` beside every dump: exact `count(*)` per public table
+  from the same database at the moment the dump finished, plus every foreign
+  key with its `pg_get_constraintdef` text. Postgres counts come from `psql`;
+  the sqlite path counts through `sqlite3`.
+- `backend/ops/management/commands/restore_drill.py` — new `--from-backup`,
+  `--manifest` and `--keep-target`. It `pg_restore`s the real artifact into an
+  ephemeral database it creates and drops, then compares every table against
+  the manifest and checks every foreign key **from the manifest, not from the
+  restored copy** — an archive that lost a constraint would otherwise have that
+  check silently skipped, and a skipped check reads exactly like a pass.
+- `backend/tests/test_restore_drill_backup.py` (new, 28 tests) +
+  `tests/test_backup_db.py` harness updated for the manifest's three reads.
+
+Two defects this found in itself, both fixed and pinned:
+
+1. Counting NULL foreign keys as dangling. `MATCH SIMPLE` means a NULL FK is
+   satisfied; every guest order has a NULL `user_id` and most orders have no
+   coupon, so the first version failed almost every real archive. The SQL now
+   requires every child column to be non-NULL.
+2. Reading the constraint list from the restored database. A dump taken from a
+   schema missing a constraint, or a partial restore, then skipped the FK check
+   entirely. The list now comes from the manifest, which is where the
+   expectation belongs.
+
+Verified on PostgreSQL 18.6 against a real 288 KB custom-format dump of a
+seeded database (4 orders, 4 items, 1 product, 1 variant, 275-287 rows across
+38 tables, 49 foreign keys):
+
+| Case | Result |
+|:--|:--|
+| intact archive + its manifest | PASS, exit 0 |
+| truncated archive | FAIL, exit 1 — `pg_restore: end of file` |
+| zero-byte file | refused before any subprocess, exit 1 |
+| non-custom-format file | refused by the magic sniff |
+| missing manifest | refused, and it names `backup_db` |
+| manifest claiming 3 more orders | FAIL naming `orders_order: backup had 7, restore has 4` |
+| archive with a dangling coupon reference | FAIL naming the FK and the row count |
+
+No `restore_drill_verify_*` database survived any path, including the failures.
+API and runtime behaviour are unchanged; nothing in the request path was touched.
+
+
 ## 2026-09-18 — Phase 5 test suite (39 unit + 12 e2e implemented, coverage gate live)
 
 Per `docs/test-gaps.md` and `docs/fix-plan.md` Phase 5. Final state: **178 tests, all passing, 100.00% coverage** (`coverage report` gate at `fail_under = 90`).

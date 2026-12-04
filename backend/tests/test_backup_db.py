@@ -29,6 +29,15 @@ from ops.management.commands.backup_db import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+# The manifest's three reads, as the server would answer them for this probe
+# database: one table list, the matching counts, and one foreign key.
+MANIFEST_TABLES = "auth_user\nproducts_products"
+MANIFEST_COUNTS = "auth_user|1\nproducts_products|2"
+MANIFEST_FKS = (
+    "fk_variant_product|products_productvariant|products_products|"
+    "FOREIGN KEY (product_id) REFERENCES products_products(id) DEFERRABLE INITIALLY DEFERRED"
+)
+
 # A deliberately self-describing, low-entropy probe credential, assembled into the URL at runtime: no password-shaped literal is committed and no complete DSN is written out.
 PROBE_PASSWORD = "probe-fixture-only"
 PROBE_USER = "probe-user"
@@ -89,6 +98,16 @@ class BackupTestCase(SimpleTestCase):
         with patch.dict(backup_module.settings.DATABASES, aliases, clear=True):
             yield
 
+    @staticmethod
+    def fake_psql(config, database, sql):
+        if "FROM pg_tables" in sql:
+            return MANIFEST_TABLES
+        if "|" in sql and "count(*)" in sql:
+            return MANIFEST_COUNTS
+        if "pg_constraint" in sql:
+            return MANIFEST_FKS
+        raise AssertionError("unexpected manifest query: " + sql[:80])
+
     @contextmanager
     def pg_dump(self, returncode=0, stderr=b"", binary="/usr/bin/pg_dump"):
         calls = self.pg_calls
@@ -101,6 +120,13 @@ class BackupTestCase(SimpleTestCase):
         with (
             patch.object(backup_module.subprocess, "run", fake_run),
             patch.object(backup_module, "pg_dump_binary", return_value=binary),
+            # The manifest is taken by asking the server for its table list,
+            # exact counts and foreign keys. Those are reads the dump path never
+            # made before, so they are faked here rather than left to reach a
+            # real psql; each answer is the shape the SQL asks for.
+            patch.object(
+                backup_module.artifact, "psql_scalar", side_effect=self.fake_psql
+            ),
         ):
             yield
 

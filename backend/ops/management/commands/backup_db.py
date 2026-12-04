@@ -3,6 +3,7 @@
 Reads the source only, writes into BACKUP_DIR, never echoes the connection identity, and exits non-zero on a failed dump.
 """
 
+import json
 import os
 import re
 import shutil
@@ -14,6 +15,8 @@ from pathlib import Path
 
 from django.conf import settings
 from django.core.management import BaseCommand, CommandError
+
+from ops import backup_artifact as artifact
 
 # Fixed-width UTC stamps sort lexicographically, which is what makes "keep the
 # newest N" a name sort rather than a filesystem-metadata sort.
@@ -233,11 +236,16 @@ class Command(BaseCommand):
         directory.mkdir(parents=True, exist_ok=True)
         destination = self._dump(alias, config, engine, directory)
         size = destination.stat().st_size
+        manifest_path = self._write_manifest(alias, destination, engine)
         removed = prune(directory, keep)
         self.stdout.write(
             f"Backup written: {destination.name} ({size} bytes, "
             f"{self._engine_label(engine)} connection '{alias}') in "
             f"'{directory}'."
+        )
+        self.stdout.write(
+            f"Manifest written: {manifest_path.name} "
+            f"(row counts the restore drill verifies against)."
         )
         if removed:
             self.stdout.write(
@@ -430,3 +438,92 @@ class Command(BaseCommand):
             if partial.exists():
                 partial.unlink()
         return destination
+
+    def _write_manifest(self, alias, destination, engine):
+        """Write the row counts the restore drill verifies the artifact against.
+
+        Taken from the same database the dump came from, at the moment the dump
+        finished: a manifest computed later cannot describe this file. Both
+        halves are exact ``count(*)``, never a planner estimate, because the
+        drill compares them to a real count on the restored copy.
+        """
+        manifest = {
+            "schema": 1,
+            "stamp": utc_stamp(),
+            "artifact": Path(destination).name,
+            "source_engine": self._engine_label(engine),
+            "database_alias": alias,
+            "tables": self._count_tables(alias, engine),
+            "foreign_keys": (
+                artifact.fk_rows(
+                    settings.DATABASES[alias], settings.DATABASES[alias].get("NAME")
+                )
+                if engine == POSTGRES_ENGINE
+                else []
+            ),
+        }
+        path = artifact.default_manifest_path(destination)
+        partial = Path(f"{path}{PARTIAL_SUFFIX}")
+        partial.write_text(
+            json.dumps(manifest, indent=1, sort_keys=True), encoding="utf-8"
+        )
+        os.replace(partial, path)
+        return path
+
+    def _count_tables(self, alias, engine):
+        if engine == POSTGRES_ENGINE:
+            return self._count_tables_postgres(alias)
+        return self._count_tables_sqlite(alias)
+
+    def _count_tables_postgres(self, alias):
+        """Exact counts for every ordinary table in the public schema."""
+        try:
+            names = artifact.psql_scalar(
+                settings.DATABASES[alias],
+                settings.DATABASES[alias].get("NAME"),
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
+                "ORDER BY tablename",
+            )
+        except artifact.ArtifactError as exc:
+            raise CommandError(
+                f"backup_db wrote no manifest: it cannot list the tables to count. {exc}"
+            ) from exc
+        tables = [line.strip() for line in names.splitlines() if line.strip()]
+        if not tables:
+            raise CommandError(
+                f"backup_db wrote no manifest: connection '{alias}' has no table "
+                f"in the public schema, so the drill would have nothing to verify."
+            )
+        try:
+            raw = artifact.psql_scalar(
+                settings.DATABASES[alias],
+                settings.DATABASES[alias].get("NAME"),
+                artifact.table_counts_sql(tables),
+            )
+        except artifact.ArtifactError as exc:
+            raise CommandError(
+                f"backup_db wrote no manifest: counting the tables failed. {exc}"
+            ) from exc
+        return artifact.parse_counts(raw)
+
+    def _count_tables_sqlite(self, alias):
+        name = str((settings.DATABASES[alias] or {}).get("NAME") or "")
+        try:
+            with closing(sqlite3.connect(name)) as handle:
+                tables = [
+                    row[0]
+                    for row in handle.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' "
+                        "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                    )
+                ]
+                return {
+                    table: handle.execute(
+                        'SELECT count(*) FROM "%s"' % table.replace('"', '""')
+                    ).fetchone()[0]
+                    for table in tables
+                }
+        except sqlite3.Error as exc:
+            raise CommandError(
+                f"backup_db wrote no manifest: counting sqlite tables failed: {exc}"
+            ) from exc

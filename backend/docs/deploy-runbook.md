@@ -680,10 +680,10 @@ repository owes is the configuration contract, and `DEFAULT_FROM_EMAIL` /
 
 ## Backups (SPEC-22-02, closes R-22.9)
 
-`manage.py backup_db` takes the backup and applies the retention policy in the
-same run. `manage.py restore_drill` only *rehearses* a restore; the dump it
-rehearses is this command's output, and before SPEC-22-02 nothing in this
-repository produced one.
+`manage.py backup_db` takes the backup, writes the manifest that verifies it,
+and applies the retention policy in the same run. `manage.py restore_drill
+--from-backup` is what consumes that artifact: it restores the real dump and
+compares it against the manifest.
 
 ```bash
 # inside the app environment (never a bare `docker compose run` - see below)
@@ -821,8 +821,13 @@ producing nothing quietly. Either remedy, in order of preference:
   bucket name and credentials are deployment facts; this section does not
   claim otherwise.
 - **Verification.** A backup that has never been restored is an assumption.
-  `manage.py restore_drill` proves the *format* round-trips, and it is cheap -
-  run it on every release and after any change to the dump command.
+  `manage.py restore_drill --from-backup <dump>` restores the actual artifact
+  with `pg_restore` into an ephemeral database and verifies every table and
+  foreign key against the manifest `backup_db` writes beside it; it is cheap
+  enough to run on every release and after any change to the dump command.
+  The bare `restore_drill` (no `--from-backup`) still rehearses Django's own
+  serialisation round-trip, but it never opens the dump, so it says nothing
+  about whether this file is usable.
 - **Media is not in the dump.** Uploads live on the `media_data` volume
   (`DJANGO_MEDIA_ROOT`, above). Back up that volume too, or a restore returns
   a store with every product image missing.

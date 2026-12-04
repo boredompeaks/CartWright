@@ -25,10 +25,26 @@ venv\Scripts\python manage.py restore_drill
 
 # 3. the failure path, for CI (proves a bad restore is reported, not passed)
 venv\Scripts\python manage.py restore_drill --simulate-failure   # exits 1
+
+# 4. THE REAL DRILL: restore an actual backup artifact and verify it against
+#    the manifest backup_db wrote beside it (row counts per table + every
+#    foreign key). exit 0 = this file is a usable backup.
+venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/cartwright-<stamp>.dump
 ```
 
+Steps 1-3 rehearse Django's *serialisation* round-trip: they load a `dumpdata`
+snapshot into a throwaway database. They cannot tell you whether the file
+`backup_db` wrote is intact, because they never open it. Step 4 does: it runs
+`pg_restore` on the real artifact into an ephemeral database the command
+**creates and drops**, then compares every table against the row counts and
+foreign keys recorded in `<dump>.manifest.json` at backup time. A truncated
+archive, a dump taken from the wrong database, or a restore that silently
+dropped rows all fail it with a non-zero exit. `--keep-target` leaves the
+ephemeral database in place after a failure for inspection; the name is
+printed and it is always dropped after a pass.
+
 Safety contract (`ops/management/commands/restore_drill.py`, pinned by
-`tests/test_restore_drill.py`):
+`tests/test_restore_drill.py` and `tests/test_restore_drill_backup.py`):
 
 - it **refuses** any target that is not an in-memory database, not a file
   under the OS temp directory, and not the configured production database;
@@ -39,7 +55,15 @@ Safety contract (`ops/management/commands/restore_drill.py`, pinned by
   including on the failure path;
 - the restored database is reached through a scratch connection alias that is
   registered on the connection handler's thread-local store only, so it
-  cannot outlive the command or be resolved by anything else.
+  cannot outlive the command or be resolved by anything else;
+- `--from-backup` restores only into a database whose name starts with
+  `restore_drill_verify_`, which it creates itself, so it cannot overwrite a
+  real one; the connection travels in libpq `PG*` variables, never on a
+  command line or in a log;
+- a verification that cannot be computed — a missing manifest, a table the
+  manifest names but the restore lacks, an archive that is not pg_dump custom
+  format — fails the drill instead of being skipped, because a skipped check
+  reads exactly like a pass.
 
 A passing drill does **not** prove your backups are complete — it proves the
 mechanism round-trips. Taking an actual backup is `manage.py backup_db`
