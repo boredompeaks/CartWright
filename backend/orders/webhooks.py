@@ -30,6 +30,7 @@ from common.money import (
     UnsupportedCurrencyError,
     from_minor_units,
     quantize_money,
+    to_minor_units,
 )
 from products.models import StockReservation
 
@@ -316,7 +317,17 @@ def _apply_captured(event, body):
             )
             return PaymentEvent.Outcome.REFUSED
 
-        if amount != quantize_money(order.total_amount):
+        # Compare the raw provider integer, not the 2-dp stored amount: a
+        # three-decimal capture of 1015 rounds to 1.02 and would otherwise
+        # pass for an order totaling 1.02.
+        try:
+            expected_minor_units = to_minor_units(order.total_amount, order.currency)
+        except UnsupportedCurrencyError:
+            expected_minor_units = None
+        if (
+            expected_minor_units is None
+            or payment.get("amount") != expected_minor_units
+        ):
             # Captured money that is not this order's money is the one number
             # this endpoint must never reconcile: the amount is the tie.
             logger.warning(

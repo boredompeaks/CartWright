@@ -357,6 +357,18 @@ class FullRefundTests(RefundTestBase):
             refund=refund,
         )
 
+    def test_a_fractional_zero_decimal_refund_is_refused_before_money_moves(self):
+        order = self.captured_order(total="1000.00")
+        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        order.refresh_from_db()
+        client = self.gateway()
+
+        res = self.refund(order, amount="0.60")
+
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(Refund.objects.count(), 0)
+        client.refund.create.assert_not_called()
+
     def test_the_privileged_action_is_audited_against_the_refund(self):
         order = self.captured_order()
         self.gateway()

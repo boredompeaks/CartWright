@@ -60,7 +60,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from common.audit import log_api_action
-from common.money import quantize_money, to_minor_units
+from common.money import is_exact_minor_units, quantize_money, to_minor_units
 
 from .models import Order, Refund
 from .state import payment_transition_allowed
@@ -371,6 +371,16 @@ def reserve_refund(
             amount = remaining
         else:
             amount = _parse_amount(amount)
+
+        # The provider moves whole minor units, so an amount that would be
+        # rounded (0.60 JPY -> 1 JPY) must be refused: the row would record
+        # 0.60 while the provider paid 1, leaving the balance wrong.
+        if not is_exact_minor_units(amount, order.currency):
+            raise RefundRefused(
+                f"Refund of {amount} {order.currency} is not an exact number "
+                f"of {order.currency} minor units",
+                code="invalid",
+            )
 
         # A retry still has to fit the CURRENT balance: another refund may
         # have consumed money since the failed attempt was written.

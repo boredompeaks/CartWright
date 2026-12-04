@@ -61,6 +61,13 @@ class MinorUnitConversionTests(SimpleTestCase):
     def test_four_decimal_amount_scales_by_ten_thousand(self):
         self.assertEqual(money.to_minor_units(Decimal("1.2345"), "CLF"), 12345)
 
+    def test_exact_minor_unit_amounts_are_recognised(self):
+        self.assertTrue(money.is_exact_minor_units(Decimal("1000.00"), "JPY"))
+        self.assertFalse(money.is_exact_minor_units(Decimal("0.60"), "JPY"))
+        self.assertTrue(money.is_exact_minor_units(Decimal("1.02"), "KWD"))
+        self.assertTrue(money.is_exact_minor_units(Decimal("10.00"), "USD"))
+        self.assertFalse(money.is_exact_minor_units(Decimal("1.00"), "XAU"))
+
     def test_a_currency_without_a_minor_unit_cannot_be_scaled(self):
         with self.assertRaises(money.UnsupportedCurrencyError):
             money.to_minor_units(Decimal("1.00"), "XAU")

@@ -135,3 +135,17 @@ def from_minor_units(amount_minor_units, currency):
         raise UnsupportedCurrencyError(f"{_currency_code(currency)} has no minor unit")
     value = Decimal(amount_minor_units).scaleb(-exponent)
     return quantize_money(value)
+
+
+def is_exact_minor_units(amount, currency):
+    """True when ``amount`` is exactly a whole number of minor units.
+
+    A 2-dp money value can be fractional in a zero-decimal currency (0.60
+    JPY). Scaling it would round, so a caller that must move the exact amount
+    refuses it first.
+    """
+    exponent = currency_exponent(currency)
+    if exponent is None:
+        return False
+    scaled = amount.scaleb(exponent)
+    return scaled == scaled.to_integral_value()

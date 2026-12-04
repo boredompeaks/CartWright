@@ -865,6 +865,27 @@ class CreatePaymentTests(OrderTestBase):
             {"amount": 1000, "currency": "JPY", "receipt": f"order_{order.id}"}
         )
 
+    def test_a_legacy_intent_in_a_non_two_decimal_currency_is_replaced(self):
+        client_mock = self.razorpay_mock(order_id="order_JPY_NEW")
+        order = self.create_order()
+        Order.objects.filter(pk=order.pk).update(
+            currency="JPY", razorpay_order_id="order_LEGACY"
+        )
+        order.refresh_from_db()
+
+        res = self.client.post(
+            "/api/orders/payment/", {"order_id": order.id}, format="json"
+        )
+
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["amount"], 1000)
+        self.assertEqual(res.data["razorpay_order_id"], "order_JPY_NEW")
+        client_mock.order.create.assert_called_once_with(
+            {"amount": 1000, "currency": "JPY", "receipt": f"order_{order.id}"}
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.razorpay_order_id, "order_JPY_NEW")
+
     def test_payment_creation_reuses_existing_razorpay_order_id(self):
         client_mock = self.razorpay_mock()
         order = self.create_order()

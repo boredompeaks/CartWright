@@ -241,6 +241,38 @@ class SignatureVerificationTests(WebhookTestCase):
         self.assertEqual(event.outcome, PaymentEvent.Outcome.APPLIED)
         self.assertEqual(event.amount, Decimal("1.00"))
 
+    def test_three_decimal_capture_with_inexact_minor_units_is_refused(self):
+        order = self.make_pending_order(total="1.02")
+        Order.objects.filter(pk=order.pk).update(currency="KWD")
+        order.refresh_from_db()
+        body = self.capture_event(order, amount_minor=1015)
+        body["payload"]["payment"]["entity"]["currency"] = "KWD"
+
+        response = self.deliver(body)
+
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+        event = PaymentEvent.objects.get(event_id="evt_TEST0001")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
+        self.assertEqual(event.amount, Decimal("1.02"))
+
+    def test_three_decimal_capture_accepts_exact_minor_units(self):
+        order = self.make_pending_order(total="1.02")
+        Order.objects.filter(pk=order.pk).update(currency="KWD")
+        order.refresh_from_db()
+        body = self.capture_event(order, amount_minor=1020)
+        body["payload"]["payment"]["entity"]["currency"] = "KWD"
+
+        response = self.deliver(body)
+
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        event = PaymentEvent.objects.get(event_id="evt_TEST0001")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.APPLIED)
+        self.assertEqual(event.amount, Decimal("1.02"))
+
     def test_invalid_signature_is_refused_and_moves_no_money(self):
         order = self.make_pending_order()
 
