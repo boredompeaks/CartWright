@@ -268,7 +268,9 @@ class NoSecretsInLogTests(ApiTestCase):
             guest_token="logs-baseline-guest-token",
         )
         with self.assertLogs("orders.views.checkout", level="INFO") as logs:
-            response = checkout_views._collapse_onto_duplicate(guest_order, None, user)
+            response = checkout_views._collapse_onto_duplicate(
+                guest_order, None, user, {"user": user}
+            )
 
         self.assertEqual(response.status_code, 200)
         output = "\n".join(logs.output)

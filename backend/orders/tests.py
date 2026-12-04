@@ -606,17 +606,16 @@ class CheckoutTests(OrderTestBase):
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Cart not found")
 
+        # [T-20261120-004] The anonymous caller is no longer refused at the
+        # door: the guest identity is now required input, and a submission
+        # without it is a validation 400 before any row exists.
         guest = self.fresh_client()
         self.seed_session_cart([(self.product, 1)], client=guest)
         res = guest.post(
             "/api/orders/checkout/", self.checkout_payload(), format="json"
         )
-        self.assertEqual(res.status_code, 403, res.data)
-        self.assertEqual(
-            res.data["error"],
-            "Guest checkout is not available. "
-            "Sign in or create an account to place an order.",
-        )
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(res.data["error"], "guest_email is required")
         self.assertEqual(Order.objects.count(), 0)
 
     def test_checkout_with_empty_cart_rejected(self):
@@ -4246,19 +4245,37 @@ class CartOrderCaptureClearTests(OrderTestBase):
             PaymentEvent.Outcome.APPLIED,
         )
 
-    def test_guest_checkout_is_still_refused_and_links_nothing(self):
+    def test_guest_checkout_links_the_cart_to_the_guest_order_and_capture_clears_it(
+        self,
+    ):
+        # [T-20261120-004] Same link-and-clear contract as the account path,
+        # with a guest order as the owner instead of a user row.
         guest = self.fresh_client()
         self.seed_session_cart([(self.product, 1)], client=guest)
 
         res = guest.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(guest_email="guest@example.com"),
+            format="json",
         )
 
-        self.assertEqual(res.status_code, 403, res.data)
-        self.assertEqual(Order.objects.count(), 0)
+        self.assertEqual(res.status_code, 201, res.data)
+        order = Order.objects.get(id=res.data["id"])
+        self.assertIsNone(order.user_id)
+        self.assertEqual(order.guest_email, "guest@example.com")
         cart = Cart.objects.get(session_id=guest.session.session_key)
-        self.assertIsNone(cart.order)
+        self.assertEqual(cart.order, order)
+        self.assertEqual(order.cart, cart)
+        # Checkout still does not clear: cleanup is capture's job.
         self.assertEqual(cart.items.count(), 1)
+
+        commit_order_sale(order)
+
+        cart.refresh_from_db()
+        self.assertEqual(cart.items.count(), 0)
+        self.assertEqual(cart.order, order)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 9)
 
 
 @tag("orders")
