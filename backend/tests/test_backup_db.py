@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -274,6 +275,9 @@ class PostgresBackupTests(BackupTestCase):
             (self.backup_dir / f"{dump_name}.manifest.json").read_text(encoding="utf-8")
         )
         self.assertEqual(manifest["artifact"], dump_name)
+        self.assertEqual(
+            manifest["artifact_sha256"], hashlib.sha256(DUMP_BODY).hexdigest()
+        )
         self.assertEqual(manifest["tables"], {"auth_user": 1, "products_products": 2})
 
     def test_manifest_counts_come_from_the_snapshot_not_a_later_read(self):

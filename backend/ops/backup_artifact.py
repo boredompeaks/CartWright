@@ -17,6 +17,7 @@ Two rules shape the design:
   complete".
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -70,6 +71,18 @@ def sniff(path):
     return head[5] if len(head) > 5 else None
 
 
+def file_sha256(path):
+    """SHA-256 of a file's bytes, for binding a manifest to its artifact."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        raise ArtifactError(f"cannot read backup artifact '{path}': {exc}") from exc
+    return digest.hexdigest()
+
+
 def binary(name, hint):
     found = shutil.which(name)
     if not found:
@@ -103,6 +116,7 @@ class Manifest:
     source_engine: str = ""
     stamp: str = ""
     artifact: str = ""
+    artifact_sha256: str = ""
 
     @classmethod
     def load(cls, path):
@@ -145,6 +159,18 @@ class Manifest:
                 f"take the backup with `manage.py backup_db` (it records "
                 f"'artifact'), or pass the manifest written for this dump."
             )
+        artifact_sha256 = raw.get("artifact_sha256", "")
+        if not isinstance(artifact_sha256, str) or (
+            artifact_sha256
+            and (
+                len(artifact_sha256) != 64
+                or any(ch not in "0123456789abcdef" for ch in artifact_sha256)
+            )
+        ):
+            raise ArtifactError(
+                f"manifest '{path}' has an artifact_sha256 that is not a "
+                f"lowercase sha256 hex digest."
+            )
         raw_fks = raw.get("foreign_keys", [])
         if not isinstance(raw_fks, list):
             raise ArtifactError(
@@ -184,6 +210,7 @@ class Manifest:
             source_engine=str(raw.get("source_engine") or ""),
             stamp=str(raw.get("stamp") or ""),
             artifact=artifact_name.strip(),
+            artifact_sha256=artifact_sha256,
         )
 
 

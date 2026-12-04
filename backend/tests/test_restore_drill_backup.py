@@ -7,6 +7,7 @@ argv the drill *would* run plus the verdict it returns — the two places where 
 wrong drill is dangerous.
 """
 
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -115,6 +116,37 @@ class ManifestTests(SimpleTestCase):
         with self.assertRaises(artifact.ArtifactError) as caught:
             artifact.Manifest.load(path)
         self.assertIn("does not name the artifact", str(caught.exception))
+
+    def test_reads_the_artifact_sha256(self):
+        path = self.dir / "m.manifest.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "artifact": "d.dump",
+                    "artifact_sha256": "a" * 64,
+                    "tables": {"auth_user": 3},
+                }
+            ),
+            encoding="utf-8",
+        )
+        manifest = artifact.Manifest.load(path)
+        self.assertEqual(manifest.artifact_sha256, "a" * 64)
+
+    def test_a_malformed_artifact_sha256_is_refused(self):
+        path = self.dir / "m.manifest.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "artifact": "d.dump",
+                    "artifact_sha256": "not-a-digest",
+                    "tables": {"auth_user": 3},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaises(artifact.ArtifactError) as caught:
+            artifact.Manifest.load(path)
+        self.assertIn("artifact_sha256", str(caught.exception))
 
     def test_a_manifest_with_a_non_integer_count_is_refused(self):
         path = self.dir / "m.manifest.json"
@@ -427,6 +459,12 @@ class FromBackupCommandTests(SimpleTestCase):
             database="default", from_backup=str(self.dump), keep_target=False, **options
         )
 
+    def write_manifest(self, *, artifact_name, sha256=None, path=None):
+        payload = {"artifact": artifact_name, "tables": {"auth_user": 1}}
+        if sha256 is not None:
+            payload["artifact_sha256"] = sha256
+        (path or self.manifest).write_text(json.dumps(payload), encoding="utf-8")
+
     def test_missing_artifact_is_named(self):
         with self.assertRaises(CommandError) as caught:
             Command().handle(
@@ -468,7 +506,7 @@ class FromBackupCommandTests(SimpleTestCase):
             )
         self.assertIn("DRY RUN", out.getvalue())
         self.assertIn("Nothing was written", out.getvalue())
-        self.assertIn("dump header and manifest were read", out.getvalue())
+        self.assertIn("dump and its manifest were read", out.getvalue())
 
     def test_a_failed_verification_drops_the_target_it_created(self):
         """The end-to-end verdict, with the pg clients faked.
@@ -543,3 +581,121 @@ class FromBackupCommandTests(SimpleTestCase):
         self.assertIn("describes 'cartwright-other.dump'", str(caught.exception))
         self.assertIn(self.dump.name, str(caught.exception))
         createdb.assert_not_called()
+
+    def test_a_manifest_with_a_mismatched_content_hash_is_refused(self):
+        self.write_manifest(artifact_name=self.dump.name, sha256="0" * 64)
+        with (
+            self.settings(
+                DATABASES={
+                    "default": {
+                        "ENGINE": "django.db.backends.postgresql",
+                        "NAME": "store",
+                    }
+                }
+            ),
+            patch.object(artifact, "restorable_target") as createdb,
+            patch.object(artifact, "pg_restore_into"),
+            patch.object(
+                artifact,
+                "verify",
+                return_value=([], {"auth_user": 1}, 0, {}),
+            ),
+            patch.object(artifact, "drop_target", return_value=True),
+        ):
+            with self.assertRaises(CommandError) as caught:
+                self.run_command()
+        self.assertIn("hashes to", str(caught.exception))
+        createdb.assert_not_called()
+
+    def test_a_renamed_dump_verifies_when_its_bytes_match_the_manifest(self):
+        renamed = self.dir / "renamed.dump"
+        renamed.write_bytes(self.dump.read_bytes())
+        self.write_manifest(
+            artifact_name=self.dump.name,
+            sha256=hashlib.sha256(self.dump.read_bytes()).hexdigest(),
+            path=self.dir / "renamed.dump.manifest.json",
+        )
+        calls = {"dropped": 0}
+
+        def fake_drop(config, name):
+            calls["dropped"] += 1
+            return True
+
+        with (
+            self.settings(
+                DATABASES={
+                    "default": {
+                        "ENGINE": "django.db.backends.postgresql",
+                        "NAME": "store",
+                    }
+                }
+            ),
+            patch.object(
+                artifact,
+                "restorable_target",
+                side_effect=lambda c, s: (artifact.target_name(s), True),
+            ),
+            patch.object(artifact, "pg_restore_into"),
+            patch.object(
+                artifact,
+                "verify",
+                return_value=([], {"auth_user": 1}, 0, {}),
+            ),
+            patch.object(artifact, "drop_target", side_effect=fake_drop),
+        ):
+            Command().handle(
+                database="default",
+                from_backup=str(renamed),
+                keep_target=False,
+            )
+        self.assertEqual(calls["dropped"], 1)
+
+    def test_simulate_failure_corrupts_the_real_restore(self):
+        calls = {"verify": 0, "deleted": False, "dropped": 0}
+
+        def fake_verify(config, target, manifest):
+            calls["verify"] += 1
+            if calls["verify"] == 1:
+                return [], {"auth_user": 1}, 0, {}
+            return (
+                ["auth_user: backup had 1 row(s), restore has 0"],
+                {"auth_user": 0},
+                0,
+                {},
+            )
+
+        def fake_psql(config, database, sql):
+            if sql.startswith("DELETE FROM"):
+                calls["deleted"] = True
+                return "1"
+            raise AssertionError("unexpected SQL: " + sql[:80])
+
+        def fake_drop(config, name):
+            calls["dropped"] += 1
+            return True
+
+        with (
+            self.settings(
+                DATABASES={
+                    "default": {
+                        "ENGINE": "django.db.backends.postgresql",
+                        "NAME": "store",
+                    }
+                }
+            ),
+            patch.object(
+                artifact,
+                "restorable_target",
+                side_effect=lambda c, s: (artifact.target_name(s), True),
+            ),
+            patch.object(artifact, "pg_restore_into"),
+            patch.object(artifact, "verify", side_effect=fake_verify),
+            patch.object(artifact, "psql_scalar", side_effect=fake_psql),
+            patch.object(artifact, "drop_target", side_effect=fake_drop),
+        ):
+            with self.assertRaises(CommandError) as caught:
+                self.run_command(simulate_failure=True)
+        self.assertTrue(calls["deleted"])
+        self.assertEqual(calls["verify"], 2)
+        self.assertEqual(calls["dropped"], 1)
+        self.assertIn("did not restore into a copy that matches", str(caught.exception))

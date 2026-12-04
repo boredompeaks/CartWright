@@ -123,9 +123,10 @@ class Command(BaseCommand):
             "--simulate-failure",
             action="store_true",
             help=(
-                "Corrupt the restored copy after loading it, so the "
-                "verification fails and the drill exits non-zero. This is how "
-                "the failure path is exercised in CI."
+                "Corrupt the restored copy after loading it (the fixture copy "
+                "in the default mode, the pg_restore target with "
+                "--from-backup), so the verification fails and the drill exits "
+                "non-zero. This is how the failure path is exercised in CI."
             ),
         )
 
@@ -311,13 +312,7 @@ class Command(BaseCommand):
             # a refused run is clutter an operator has to clean up by hand.
             artifact.sniff(dump)
             manifest = artifact.Manifest.load(manifest_path)
-            if manifest.artifact != dump.name:
-                raise artifact.ArtifactError(
-                    f"manifest '{manifest_path}' describes "
-                    f"'{manifest.artifact}', not '{dump.name}'. A manifest "
-                    f"verifies only the dump it was written beside; pass the "
-                    f"manifest written for '{dump.name}' (or take a new backup)."
-                )
+            self._check_manifest_binding(dump, manifest_path, manifest)
         except artifact.ArtifactError as exc:
             raise CommandError(str(exc)) from exc
 
@@ -328,7 +323,7 @@ class Command(BaseCommand):
                 f"'{artifact.target_name('*')}', compare {len(manifest.tables)} "
                 f"table(s) against '{manifest_path.name}', check every foreign "
                 f"key, then drop the database. Nothing was written; the dump "
-                f"header and manifest were read to build this plan."
+                f"and its manifest were read to build this plan."
             )
             return
 
@@ -340,6 +335,18 @@ class Command(BaseCommand):
             artifact.pg_restore_into(config, target, dump)
             self.stdout.write(f"Restored '{dump.name}' with pg_restore.")
             problems, counts, checked, _ = artifact.verify(config, target, manifest)
+            if options.get("simulate_failure"):
+                if problems:
+                    self.stdout.write(
+                        "Simulated failure: the restored copy already fails "
+                        "verification, so no corruption was needed."
+                    )
+                elif self._remove_one_row(config, target, counts):
+                    # Re-read the counts: the corruption must be visible to
+                    # the comparison, exactly as it is for the fixture drill.
+                    problems, counts, checked, _ = artifact.verify(
+                        config, target, manifest
+                    )
         except (artifact.ArtifactError, OSError) as exc:
             # A restore that failed left the target in an unknown state; drop it
             # unless the operator asked to inspect it.
@@ -377,6 +384,61 @@ class Command(BaseCommand):
                 + ("" if dropped else f" NOTE: '{target}' could not be dropped.")
             )
         )
+
+    @staticmethod
+    def _check_manifest_binding(dump, manifest_path, manifest):
+        """Refuse a manifest that does not describe this artifact's bytes.
+
+        New manifests carry the dump's SHA-256, so a dump renamed together
+        with its manifest still verifies, while a manifest from different
+        bytes is refused even when the filename matches. Older manifests have
+        no hash and fall back to the artifact name.
+        """
+        if manifest.artifact_sha256:
+            actual = artifact.file_sha256(dump)
+            if actual != manifest.artifact_sha256:
+                raise artifact.ArtifactError(
+                    f"manifest '{manifest_path}' describes "
+                    f"'{manifest.artifact}' with sha256 "
+                    f"{manifest.artifact_sha256}, but '{dump.name}' hashes to "
+                    f"{actual}. The artifact is not the file this manifest "
+                    f"was written for."
+                )
+            return
+        if manifest.artifact != dump.name:
+            raise artifact.ArtifactError(
+                f"manifest '{manifest_path}' describes "
+                f"'{manifest.artifact}', not '{dump.name}'. A manifest "
+                f"verifies only the dump it was written beside; pass the "
+                f"manifest written for '{dump.name}' (or take a new backup)."
+            )
+
+    def _remove_one_row(self, config, target, counts):
+        """Delete one row from the restored copy so the next verify fails."""
+        for table in sorted(counts):
+            if counts[table] <= 0:
+                continue
+            relation = artifact.quote_ident(table)
+            deleted = artifact.psql_scalar(
+                config,
+                target,
+                f"DELETE FROM {relation} WHERE (tableoid, ctid) IN "
+                f"(SELECT tableoid, ctid FROM {relation} LIMIT 1) RETURNING 1",
+            )
+            if deleted.strip() != "1":
+                raise artifact.ArtifactError(
+                    f"simulated failure could not delete a row from '{table}'."
+                )
+            self.stdout.write(
+                f"Simulated failure: removed one row from '{table}' in the "
+                f"restored copy"
+            )
+            return True
+        self.stdout.write(
+            "Simulated failure: the restored copy holds no rows, so there was "
+            "nothing to remove; the comparison below is the real result"
+        )
+        return False
 
     def _pg_connection(self, alias):
         """The PostgreSQL ``DATABASES`` entry the drill may create a target from."""

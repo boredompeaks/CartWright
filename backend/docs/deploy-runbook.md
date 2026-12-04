@@ -704,7 +704,10 @@ live database. On PostgreSQL the counts and foreign keys are read on the
 transaction that exports `pg_dump --snapshot`, so a write committed while
 `pg_dump` runs is in neither half. On sqlite the counts are read from the copy
 the backup just wrote, which is exactly the file the dump contains. This is
-what makes `restore_drill --from-backup` compare like with like.
+what makes `restore_drill --from-backup` compare like with like. The
+manifest also records the dump's SHA-256, so a dump renamed together with its
+manifest still verifies, while a different file wearing the same name is
+refused.
 
 The connection identity (host, port, user, password, database, `sslmode`)
 travels to `pg_dump` in the child's environment as the libpq `PG*` variables and
@@ -849,8 +852,11 @@ producing nothing quietly. Either remedy, in order of preference:
   with `pg_restore` into an ephemeral database and verifies every table and
   foreign key against the manifest `backup_db` writes beside it; it is cheap
   enough to run on every release and after any change to the dump command.
-  The manifest names the artifact it describes, and the drill refuses one
-  written for a different dump. The bare `restore_drill` (no `--from-backup`)
+  The manifest names the artifact it describes and records its SHA-256, so
+  the drill refuses a manifest written for different bytes; renaming a dump is
+  safe when its manifest is renamed with it. `--from-backup ... --simulate-failure`
+  deletes one restored row so the failure path is exercised against the real
+  artifact. The bare `restore_drill` (no `--from-backup`)
   still rehearses Django's own
   serialisation round-trip, but it never opens the dump, so it says nothing
   about whether this file is usable.

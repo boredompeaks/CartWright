@@ -23,7 +23,8 @@ venv\Scripts\python manage.py restore_drill --dry-run
 #    compare per-model row counts. exit 0 = the backup format round-trips.
 venv\Scripts\python manage.py restore_drill
 
-# 3. the failure path, for CI (proves a bad restore is reported, not passed)
+# 3. the fixture rehearsal's failure path, for CI (proves a bad restore is
+#    reported, not passed)
 venv\Scripts\python manage.py restore_drill --simulate-failure   # exits 1
 
 # 4. THE REAL DRILL: restore an actual backup artifact and verify it against
@@ -31,9 +32,13 @@ venv\Scripts\python manage.py restore_drill --simulate-failure   # exits 1
 #    foreign key). exit 0 = this file is a usable backup.
 venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/cartwright-<stamp>.dump
 
-# 4b. the same plan without creating a database: reads the dump header and
-#     manifest, writes nothing.
+# 4b. the same plan without creating a database: reads the dump and its
+#     manifest (including the content hash), writes nothing.
 venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/cartwright-<stamp>.dump --dry-run
+
+# 4c. the real drill's failure path: delete one row from the restored copy
+#     after pg_restore, so the comparison must fail. exit 1.
+venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/cartwright-<stamp>.dump --simulate-failure
 ```
 
 Steps 1-3 rehearse Django's *serialisation* round-trip: they load a `dumpdata`
@@ -48,8 +53,10 @@ ephemeral database in place after a failure for inspection; the name is
 printed and it is always dropped after a pass. The manifest is read from the
 dump's own snapshot (`pg_dump --snapshot` on PostgreSQL, the copied file on
 sqlite), so a write committed while the dump runs cannot make a good backup
-look short, and the manifest names the artifact it describes so a stale
-manifest from another dump cannot supply the expectations.
+look short. The manifest names the artifact it describes and records its
+SHA-256, so a stale manifest cannot supply the expectations; renaming a dump
+is safe when its manifest is renamed with it, because the content hash still
+matches.
 
 Safety contract (`ops/management/commands/restore_drill.py`, pinned by
 `tests/test_restore_drill.py` and `tests/test_restore_drill_backup.py`):

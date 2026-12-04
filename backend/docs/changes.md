@@ -2,6 +2,25 @@
 
 Running log of repo-level changes. Keep updated with every commit that matters. (Source-code behavior is unchanged as of this entry — audit only.)
 
+## 2026-12-04 — NEW-P1-12 follow-up: the real failure path and renamed artifacts (#55)
+
+Two gaps reported after the first follow-up:
+
+- `restore_drill --from-backup --simulate-failure` passed unchanged because
+  `_from_backup` never read the flag. It now deletes one row from the restored
+  copy (using the counts the first verification read) and re-verifies, so the
+  documented failure path exercises the real artifact and exits non-zero.
+- A dump renamed away from the name in its manifest became unverifiable even
+  though the bytes were intact. Manifests now record `artifact_sha256`; the
+  drill verifies the content hash when present, so a dump renamed together
+  with its manifest still verifies, while a manifest from different bytes is
+  refused even if the filename matches. Manifests written before the hash
+  existed still fall back to the artifact name.
+
+Verified: 114 targeted tests pass; the full backend suite runs 2888 tests
+`OK (skipped=3, expected failures=2)`. On the unfixed PR head the same test
+files produce 17 failures and 7 errors.
+
 ## 2026-12-04 — NEW-P1-12 follow-up: the manifest belongs to the dump (#55)
 
 Review of the real-artifact drill found correctness and operational gaps in

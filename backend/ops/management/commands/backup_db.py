@@ -550,6 +550,7 @@ class Command(BaseCommand):
             "schema": 1,
             "stamp": utc_stamp(),
             "artifact": Path(destination).name,
+            "artifact_sha256": artifact.file_sha256(destination),
             "source_engine": self._engine_label(engine),
             "database_alias": alias,
             "tables": tables,
