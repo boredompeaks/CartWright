@@ -370,9 +370,7 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         # slug plus two names that share their first 64 generated characters
         # forces the "-2" walk with a base longer than the column.
         product = self.make_product(name="x" * 100)
-        first = ProductVariant.objects.create(
-            product=product, name="a" * 100, sku=""
-        )
+        first = ProductVariant.objects.create(product=product, name="a" * 100, sku="")
         # Assert the first candidate before the second insert: on base the
         # blank stays "" and this fails by assertion instead of a unique-SKU
         # IntegrityError on the second row.
