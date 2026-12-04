@@ -635,12 +635,17 @@ def _reserve_coupon(coupon, order):
         raise _CouponUsageUnavailable
 
 
-def _collapse_onto_duplicate(duplicate, idempotency_key, user, owner):
+def _collapse_onto_duplicate(duplicate, idempotency_key, user, owner=None):
     """The 200 collapse for a duplicate, and the key adoption it may need.
 
     Returns None when the submission must continue to the keyed probe and
     creation.
     """
+    if owner is None:
+        # Compatibility for a direct account-path caller (the train-2 log pin
+        # drives this helper with the account user); production callers pass
+        # the owner scope explicitly.
+        owner = {"user": user}
     if idempotency_key is None:
         # Benign double-submit retry, so INFO: a WARNING here would
         # spam the log on every impatient re-click (same judgement
