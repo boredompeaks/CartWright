@@ -60,7 +60,12 @@ from django.db import transaction
 from django.utils import timezone
 
 from common.audit import log_api_action
-from common.money import is_exact_minor_units, quantize_money, to_minor_units
+from common.money import (
+    currency_exponent,
+    is_exact_minor_units,
+    quantize_money,
+    to_minor_units,
+)
 
 from .models import Order, Refund
 from .state import payment_transition_allowed
@@ -232,6 +237,23 @@ def _parse_amount(value):
     return amount
 
 
+def _has_legacy_capture_scale(order):
+    """True when a non-2-decimal order was captured under the old x100 scale.
+
+    Such a payment's provider amount is not the amount the current exponent
+    would produce, so a refund computed from the local balance would move
+    the wrong money. It must be reconciled against the gateway first.
+    """
+    exponent = currency_exponent(order.currency)
+    if exponent in (None, 2):
+        return False
+    if order.razorpay_order_minor_units is None:
+        return True
+    return order.razorpay_order_minor_units != to_minor_units(
+        order.total_amount, order.currency
+    )
+
+
 def reserve_refund(
     request,
     *,
@@ -355,6 +377,13 @@ def reserve_refund(
             # write a refund row no money moved behind.
             raise RefundRefused(
                 "Order has no captured payment to refund at the gateway"
+            )
+
+        if _has_legacy_capture_scale(order):
+            raise RefundRefused(
+                "This order was captured at the legacy currency scale; "
+                "reconcile it with the gateway before refunding.",
+                code="conflict",
             )
 
         if reservation is not None:

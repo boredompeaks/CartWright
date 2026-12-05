@@ -29,6 +29,7 @@ from common.models import AuditEvent
 from common.money import (
     UnsupportedCurrencyError,
     from_minor_units,
+    is_exact_minor_units,
     quantize_money,
     to_minor_units,
 )
@@ -319,11 +320,11 @@ def _apply_captured(event, body):
 
         # Compare the raw provider integer, not the 2-dp stored amount: a
         # three-decimal capture of 1015 rounds to 1.02 and would otherwise
-        # pass for an order totaling 1.02.
-        try:
+        # pass for an order totaling 1.02. A fractional zero-decimal total
+        # has no exact provider amount at all, so it cannot be captured.
+        expected_minor_units = None
+        if is_exact_minor_units(order.total_amount, order.currency):
             expected_minor_units = to_minor_units(order.total_amount, order.currency)
-        except UnsupportedCurrencyError:
-            expected_minor_units = None
         if (
             expected_minor_units is None
             or payment.get("amount") != expected_minor_units
@@ -428,6 +429,7 @@ def _apply_captured(event, body):
         # reconcile against this same payment.
         order.razorpay_payment_id = gateway_payment_id
         order.paid_at = order.paid_at or timezone.now()
+        order.razorpay_order_minor_units = payment.get("amount")
         order.save(
             update_fields=[
                 "status",
@@ -435,6 +437,7 @@ def _apply_captured(event, body):
                 "payment_status",
                 "razorpay_payment_id",
                 "paid_at",
+                "razorpay_order_minor_units",
             ]
         )
 

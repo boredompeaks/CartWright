@@ -893,6 +893,23 @@ class CreatePaymentTests(OrderTestBase):
         self.assertEqual(order.razorpay_order_id, "order_JPY_NEW")
         self.assertEqual(order.razorpay_order_minor_units, 1000)
 
+    def test_a_fractional_zero_decimal_total_cannot_be_paid(self):
+        client_mock = self.razorpay_mock()
+        order = self.create_order()
+        Order.objects.filter(pk=order.pk).update(
+            currency="JPY", total_amount=Decimal("1000.49")
+        )
+        order.refresh_from_db()
+
+        res = self.client.post(
+            "/api/orders/payment/", {"order_id": order.id}, format="json"
+        )
+
+        self.assertEqual(res.status_code, 400, res.data)
+        client_mock.order.create.assert_not_called()
+        order.refresh_from_db()
+        self.assertIsNone(order.razorpay_order_id)
+
     def test_a_two_decimal_legacy_intent_without_a_marker_is_reused(self):
         client_mock = self.razorpay_mock()
         order = self.create_order()

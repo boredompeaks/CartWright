@@ -342,7 +342,9 @@ class FullRefundTests(RefundTestBase):
 
     def test_a_full_refund_uses_the_order_currency_minor_unit(self):
         order = self.captured_order(total="1000.00")
-        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        Order.objects.filter(pk=order.pk).update(
+            currency="JPY", razorpay_order_minor_units=1000
+        )
         order.refresh_from_db()
         client = self.gateway()
 
@@ -357,9 +359,23 @@ class FullRefundTests(RefundTestBase):
             refund=refund,
         )
 
-    def test_a_fractional_zero_decimal_refund_is_refused_before_money_moves(self):
+    def test_a_legacy_non_two_decimal_capture_is_refused_for_reconciliation(self):
         order = self.captured_order(total="1000.00")
         Order.objects.filter(pk=order.pk).update(currency="JPY")
+        order.refresh_from_db()
+        client = self.gateway()
+
+        res = self.refund(order)
+
+        self.assertEqual(res.status_code, 409, res.data)
+        self.assertEqual(Refund.objects.count(), 0)
+        client.refund.create.assert_not_called()
+
+    def test_a_fractional_zero_decimal_refund_is_refused_before_money_moves(self):
+        order = self.captured_order(total="1000.00")
+        Order.objects.filter(pk=order.pk).update(
+            currency="JPY", razorpay_order_minor_units=1000
+        )
         order.refresh_from_db()
         client = self.gateway()
 

@@ -224,6 +224,23 @@ class SignatureVerificationTests(WebhookTestCase):
         event = PaymentEvent.objects.get(event_id="evt_TEST0001")
         self.assertEqual(event.outcome, PaymentEvent.Outcome.APPLIED)
         self.assertEqual(event.amount, Decimal("1000.00"))
+        self.assertEqual(order.razorpay_order_minor_units, 1000)
+
+    def test_fractional_zero_decimal_total_cannot_be_captured(self):
+        order = self.make_pending_order(total="1000.49")
+        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        order.refresh_from_db()
+        body = self.capture_event(order, amount_minor=1000)
+        body["payload"]["payment"]["entity"]["currency"] = "JPY"
+
+        response = self.deliver(body)
+
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+        event = PaymentEvent.objects.get(event_id="evt_TEST0001")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
+        self.assertEqual(event.amount, Decimal("1000.00"))
 
     def test_three_decimal_capture_uses_the_currency_minor_unit(self):
         order = self.make_pending_order(total="1.00")

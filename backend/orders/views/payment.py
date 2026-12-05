@@ -18,7 +18,7 @@ from rest_framework.response import Response
 from cart.models import Cart
 from common import notifications
 from common.models import AuditEvent
-from common.money import quantize_money, to_minor_units
+from common.money import is_exact_minor_units, quantize_money, to_minor_units
 
 # verify_payment releases the holds create_order minted; the sale itself is
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
@@ -76,6 +76,18 @@ def create_payment(request):
     if order.status != "pending":
         return Response(
             {"error": "This order cannot be paid"}, status=status.HTTP_400_BAD_REQUEST
+        )
+
+    # A zero-decimal currency cannot charge a fractional total. Rounding it
+    # would take a different amount than the order records and leave the
+    # payment impossible to refund exactly, so the order needs repricing.
+    if not is_exact_minor_units(order.total_amount, order.currency):
+        return Response(
+            {
+                "error": "Order total is not a whole number of minor units; "
+                "reprice it before payment"
+            },
+            status=status.HTTP_400_BAD_REQUEST,
         )
 
     client = razorpay.Client(
