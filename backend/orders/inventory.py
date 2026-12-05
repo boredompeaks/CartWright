@@ -84,10 +84,11 @@ def valid_coupon_hold_count(coupon, *, exclude_order=None):
 def coupon_holds_ahead(coupon, order):
     """How many pending holds rank ahead of ``order`` for a capture slot.
 
-    Live holds rank ahead of lapsed ones; within each class the earlier order
-    wins. That lets an order whose hold lapsed capture only when capacity
-    remains after every live hold, and gives a deterministic winner if
-    legacy/direct rows ever over-subscribe the limit.
+    Live holds rank ahead of lapsed ones, and within live holds the earlier
+    order wins (a deterministic winner if legacy/direct rows ever
+    over-subscribe the limit). A lapsed order has no reservation left to
+    defend, so other lapsed orders do not count against it: once the live
+    holds are gone, the first lapsed order to capture takes the slot.
     """
     holds = _pending_coupon_holds(coupon).exclude(pk=order.pk)
     cutoff = coupon_hold_cutoff()
@@ -100,16 +101,7 @@ def coupon_holds_ahead(coupon, order):
             )
             .count()
         )
-    live = holds.filter(created_at__gte=cutoff).count()
-    lapsed_before = (
-        holds.filter(created_at__lt=cutoff)
-        .filter(
-            Q(created_at__lt=order.created_at)
-            | Q(created_at=order.created_at, pk__lt=order.pk)
-        )
-        .count()
-    )
-    return live + lapsed_before
+    return holds.filter(created_at__gte=cutoff).count()
 
 
 def coupon_capture_available(coupon, order):
@@ -122,6 +114,22 @@ def coupon_capture_available(coupon, order):
     if coupon.usage_limit is None:
         return True
     return coupon.used_count + coupon_holds_ahead(coupon, order) < coupon.usage_limit
+
+
+def coupon_capture_eligible(coupon, order, *, now=None):
+    """True when ``coupon`` can be captured for ``order`` right now.
+
+    Combines the coupon's own validity window with the capture-slot rule, so
+    payment initiation and the capture writers refuse the same coupons.
+    """
+    if coupon is None:
+        return True
+    now = now or timezone.now()
+    return (
+        coupon.active
+        and coupon.valid_from <= now <= coupon.valid_until
+        and coupon_capture_available(coupon, order)
+    )
 
 
 def commit_order_sale(order, *, actor=None):

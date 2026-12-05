@@ -28,7 +28,7 @@ from ..inventory import (
     CouponUsageExceeded,
     StockUnavailable,
     commit_order_sale,
-    coupon_capture_available,
+    coupon_capture_eligible,
 )
 from ..models import Coupon, Order, OrderStatusEvent
 
@@ -82,6 +82,19 @@ def create_payment(request):
         return Response(
             {"error": "This order cannot be paid"}, status=status.HTTP_400_BAD_REQUEST
         )
+
+    # Do not let a buyer pay an order whose coupon can no longer be captured
+    # (a lapsed hold whose slot another checkout took, an exhausted limit, or
+    # a coupon that is no longer valid). The capture gate remains the
+    # authority; this keeps the gateway from taking money the store would
+    # have to refuse and reconcile.
+    if order.coupon_id is not None:
+        coupon = order.coupon
+        if coupon is not None and not coupon_capture_eligible(coupon, order):
+            return Response(
+                {"error": "The coupon is no longer valid"},
+                status=status.HTTP_409_CONFLICT,
+            )
 
     client = razorpay.Client(
         auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET)
@@ -369,12 +382,7 @@ def verify_payment(request):
         if order.coupon_id is not None:
             coupon = Coupon.objects.select_for_update().get(pk=order.coupon_id)
             now = timezone.now()
-            if (
-                not coupon.active
-                or now < coupon.valid_from
-                or now > coupon.valid_until
-                or not coupon_capture_available(coupon, order)
-            ):
+            if not coupon_capture_eligible(coupon, order, now=now):
                 AuditEvent.record(
                     AuditEvent.EventType.PAYMENT_COUPON_INVALID,
                     actor=request.user,
