@@ -5,6 +5,7 @@ from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
+from django.conf import settings
 from django.core import mail
 from django.db import IntegrityError, transaction
 from django.db.models.query import QuerySet
@@ -1569,6 +1570,61 @@ class CouponCaptureLimitTests(WebhookTestCase):
         self.assertEqual(event.detail["used_count"], 1)
         self.assertEqual(event.detail["usage_limit"], 1)
         self.assertEqual(self.over_limit_events().count(), 0)
+
+    def test_an_expired_hold_yields_the_slot_to_a_valid_hold(self):
+        """A lapsed hold is best-effort: the order admitted after it has
+        priority, so the late payment cannot take the freed slot."""
+        coupon = self.make_coupon(code="PRIORITY", usage_limit=1)
+        expired = self.make_pending_order(username="expired-buyer")
+        self.add_item(expired, quantity=1)
+        self.attach_coupon(expired, coupon)
+        Order.objects.filter(pk=expired.pk).update(
+            created_at=timezone.now() - timedelta(seconds=settings.RESERVATION_TTL + 1)
+        )
+        valid = self.make_pending_order(
+            gateway_order="order_TEST10", username="valid-buyer"
+        )
+        self.add_item(valid, quantity=1)
+        self.attach_coupon(valid, coupon)
+
+        self.deliver(self.capture_event(expired))
+        self.deliver(
+            self.capture_event(valid, payment_id="pay_TEST10"),
+            event_id="evt_SECOND",
+        )
+
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 1)
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_TEST0001").outcome,
+            PaymentEvent.Outcome.REFUSED,
+        )
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_SECOND").outcome,
+            PaymentEvent.Outcome.APPLIED,
+        )
+        expired.refresh_from_db()
+        self.assertEqual(expired.payment_status, "pending")
+        valid.refresh_from_db()
+        self.assertEqual(valid.payment_status, "captured")
+
+    def test_an_expired_hold_can_capture_when_no_valid_hold_took_the_slot(self):
+        coupon = self.make_coupon(code="LATEOK", usage_limit=1)
+        order = self.make_pending_order()
+        self.add_item(order, quantity=1)
+        self.attach_coupon(order, coupon)
+        Order.objects.filter(pk=order.pk).update(
+            created_at=timezone.now() - timedelta(seconds=settings.RESERVATION_TTL + 1)
+        )
+
+        self.deliver(self.capture_event(order))
+
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 1)
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_TEST0001").outcome,
+            PaymentEvent.Outcome.APPLIED,
+        )
 
     def test_the_refused_capture_releases_the_stock_hold(self):
         order = self.make_pending_order()

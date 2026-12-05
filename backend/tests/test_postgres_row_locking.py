@@ -7,6 +7,7 @@ from django.db import connection
 from django.test import RequestFactory, tag
 from django.test.utils import CaptureQueriesContext
 
+from cart.models import Cart
 from common.testing import ApiTestCase
 from orders.admin import OrderAdmin
 from orders.models import Coupon, Order
@@ -229,6 +230,23 @@ class VerifyLocksWhatItMutatesTests(ApiTestCase):
 
         coupon.refresh_from_db()
         self.assertEqual(coupon.used_count, 1)
+
+    def test_verify_does_not_lock_the_cart_row_it_clears(self):
+        """Checkout holds cart -> coupon; capture must not hold coupon -> cart.
+
+        Locking the linked cart here is the ABBA deadlock against a concurrent
+        checkout, so the cleanup must not take the cart row lock.
+        """
+        order, _product = self._buy()
+        with recording_locks() as locked_models:
+            res, _sqls = self._pay_then_verify(order, "order_CARTLOCK", "pay_CARTLOCK")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertNotIn(
+            Cart,
+            locked_models,
+            "verify locked the cart row: checkout holds cart -> coupon, so "
+            "capture's coupon -> cart is the ABBA deadlock",
+        )
 
     def test_verify_succeeds_with_a_null_coupon(self):
         order, product = self._buy(stock=3, quantity=2)

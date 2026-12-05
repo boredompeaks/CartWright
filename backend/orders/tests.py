@@ -4480,6 +4480,48 @@ class CouponUsageReservationTests(OrderTestBase):
         coupon.refresh_from_db()
         self.assertEqual(coupon.used_count, 1)
 
+    def test_an_expired_hold_cannot_take_a_valid_holds_slot_via_the_callback(self):
+        coupon = self.make_coupon(code="CBEXP", discount_value="10", usage_limit=1)
+        expired = self.create_order(coupon=coupon)
+        Order.objects.filter(pk=expired.pk).update(
+            created_at=timezone.now() - timedelta(seconds=settings.RESERVATION_TTL + 1)
+        )
+        _buyer, client = self._separate_buyer("callback-valid")
+        admitted = client.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(coupon_code="CBEXP"),
+            format="json",
+        )
+        self.assertEqual(admitted.status_code, 201, admitted.data)
+
+        self.razorpay_mock(order_id="order_CBEXP")
+        paid = self.client.post(
+            "/api/orders/payment/", {"order_id": expired.id}, format="json"
+        )
+        self.assertEqual(paid.status_code, 200, paid.data)
+        expired.refresh_from_db()
+        verified = self.client.post(
+            "/api/orders/payment/verify/",
+            {
+                "order_id": expired.id,
+                "razorpay_order_id": expired.razorpay_order_id,
+                "razorpay_payment_id": "pay_CBEXP",
+                "razorpay_signature": "sig",
+            },
+            format="json",
+        )
+
+        self.assertEqual(verified.status_code, 409, verified.data)
+        self.assertEqual(verified.data["error"], "The coupon is no longer valid")
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 0)
+        expired.refresh_from_db()
+        self.assertEqual(expired.payment_status, "pending")
+        self.assertEqual(
+            expired.stock_reservations.get().status,
+            StockReservation.Status.RELEASED,
+        )
+
     def test_the_loser_is_refused_before_any_provider_intent(self):
         coupon = self.make_coupon(code="ONCE2", discount_value="10", usage_limit=1)
         self.create_order(coupon=coupon)

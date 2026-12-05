@@ -32,12 +32,12 @@ from products.models import StockReservation
 # cost stays out of the client's hands.
 from shipping.pricing import ShippingUnavailable, quote_shipping
 
+from ..inventory import valid_coupon_hold_count
 from ..models import Coupon, Order, OrderItem, OrderStatusEvent
 from ..serializers import CouponPreviewSerializer, OrderSerializer, money_string
 
-# Order-creation transition audit trigger, plus the payment values that prove
-# a capture already happened (used_count is their record, not the hold count).
-from ..state import CAPTURED_SALE_PAYMENT_STATUSES, TRIGGER_ORDER_CREATE
+# Order-creation transition audit trigger.
+from ..state import TRIGGER_ORDER_CREATE
 
 logger = logging.getLogger(__name__)
 
@@ -591,19 +591,10 @@ def _reserve_coupon(coupon, order):
     # order stops consuming a slot once the window lapses, with no admin
     # action. Captured orders are not holds -- used_count is their record --
     # and a cancelled checkout holds nothing. The capture-time gate in
-    # commit_order_sale is what stops an aged order that later pays from
-    # pushing the counter past the limit.
-    hold_cutoff = timezone.now() - timedelta(seconds=settings.RESERVATION_TTL)
-    held_by_other_orders = (
-        Order.objects.filter(
-            coupon_id=locked_coupon.pk,
-            created_at__gte=hold_cutoff,
-        )
-        .exclude(pk=order.pk)
-        .exclude(status="cancelled")
-        .exclude(payment_status__in=CAPTURED_SALE_PAYMENT_STATUSES)
-        .count()
-    )
+    # commit_order_sale gives live holds priority over a lapsed one, so an
+    # aged order that later pays cannot take a slot a later checkout was
+    # admitted for.
+    held_by_other_orders = valid_coupon_hold_count(locked_coupon, exclude_order=order)
     if locked_coupon.used_count + held_by_other_orders >= locked_coupon.usage_limit:
         raise _CouponUsageUnavailable
 

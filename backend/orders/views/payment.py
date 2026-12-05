@@ -28,7 +28,7 @@ from ..inventory import (
     CouponUsageExceeded,
     StockUnavailable,
     commit_order_sale,
-    coupon_usage_exhausted,
+    coupon_capture_available,
 )
 from ..models import Coupon, Order, OrderStatusEvent
 
@@ -373,7 +373,7 @@ def verify_payment(request):
                 not coupon.active
                 or now < coupon.valid_from
                 or now > coupon.valid_until
-                or coupon_usage_exhausted(coupon)
+                or not coupon_capture_available(coupon, order)
             ):
                 AuditEvent.record(
                     AuditEvent.EventType.PAYMENT_COUPON_INVALID,
