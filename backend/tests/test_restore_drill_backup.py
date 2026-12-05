@@ -90,6 +90,7 @@ class ManifestTests(SimpleTestCase):
             json.dumps(
                 {
                     "artifact": "cartwright-a.dump",
+                    "artifact_sha256": "a" * 64,
                     "tables": {"auth_user": 3, "orders_order": 7},
                     "foreign_keys": [
                         {
@@ -148,6 +149,16 @@ class ManifestTests(SimpleTestCase):
             artifact.Manifest.load(path)
         self.assertIn("artifact_sha256", str(caught.exception))
 
+    def test_a_manifest_without_a_content_hash_is_refused(self):
+        path = self.dir / "m.manifest.json"
+        path.write_text(
+            json.dumps({"artifact": "d.dump", "tables": {"auth_user": 3}}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(artifact.ArtifactError) as caught:
+            artifact.Manifest.load(path)
+        self.assertIn("no content hash", str(caught.exception))
+
     def test_a_manifest_with_a_non_integer_count_is_refused(self):
         path = self.dir / "m.manifest.json"
         path.write_text(
@@ -172,6 +183,7 @@ class ManifestTests(SimpleTestCase):
             json.dumps(
                 {
                     "artifact": "d.dump",
+                    "artifact_sha256": "a" * 64,
                     "tables": {"auth_user": 3},
                     "foreign_keys": [{"name": "fk_missing_columns"}],
                 }
@@ -188,6 +200,7 @@ class ManifestTests(SimpleTestCase):
             json.dumps(
                 {
                     "artifact": "d.dump",
+                    "artifact_sha256": "a" * 64,
                     "tables": {"auth_user": 3},
                     "foreign_keys": [
                         {
@@ -211,6 +224,7 @@ class ManifestTests(SimpleTestCase):
             json.dumps(
                 {
                     "artifact": "d.dump",
+                    "artifact_sha256": "a" * 64,
                     "tables": {"auth_user": 3},
                     "foreign_keys": {"name": "fk"},
                 }
@@ -274,6 +288,26 @@ class CompareTests(SimpleTestCase):
         self.assertEqual(len(problems), 1)
 
 
+class DropTargetTests(SimpleTestCase):
+    def test_a_failed_dropdb_raises(self):
+        with (
+            patch.object(artifact, "binary", return_value="/usr/bin/dropdb"),
+            patch.object(artifact, "run_pg", return_value=(1, "", "boom")),
+        ):
+            with self.assertRaises(artifact.ArtifactError) as caught:
+                artifact.drop_target({"NAME": "store"}, "restore_drill_verify_x")
+        self.assertIn("could not drop", str(caught.exception))
+
+    def test_a_successful_dropdb_returns_true(self):
+        with (
+            patch.object(artifact, "binary", return_value="/usr/bin/dropdb"),
+            patch.object(artifact, "run_pg", return_value=(0, "", "")),
+        ):
+            self.assertTrue(
+                artifact.drop_target({"NAME": "store"}, "restore_drill_verify_x")
+            )
+
+
 class VerifyTests(SimpleTestCase):
     def test_an_fk_check_that_cannot_run_fails_the_drill(self):
         check = artifact.FkCheck(
@@ -287,6 +321,8 @@ class VerifyTests(SimpleTestCase):
         def fake_psql(config, database, sql):
             if "UNION ALL" in sql:
                 return "child|1\nparent|1"
+            if "pg_constraint" in sql:
+                return "fk|child|parent|FOREIGN KEY (parent_id) REFERENCES parent(id)"
             if "NOT EXISTS" in sql:
                 raise artifact.ArtifactError("connection lost")
             raise AssertionError("unexpected query: " + sql[:80])
@@ -344,6 +380,8 @@ class VerifyTests(SimpleTestCase):
                 return "2"
             if 'FROM "a"' in sql:
                 raise artifact.ArtifactError("missing table")
+            if "pg_constraint" in sql:
+                return ""
             if "NOT EXISTS" in sql:
                 raise artifact.ArtifactError("missing child")
             raise AssertionError("unexpected query: " + sql[:80])
@@ -352,6 +390,76 @@ class VerifyTests(SimpleTestCase):
             problems, _, checked, _ = artifact.verify(None, "target", manifest)
         self.assertEqual(checked, 0)
         self.assertIn("a: in the manifest but absent from the restore", problems)
+
+    def test_an_fk_missing_from_the_restore_is_a_problem(self):
+        check = artifact.FkCheck(
+            name="fk",
+            child_table="child",
+            parent_table="parent",
+            definition="FOREIGN KEY (parent_id) REFERENCES parent(id)",
+        )
+        manifest = artifact.Manifest(tables={"child": 1, "parent": 1}, fks=[check])
+
+        def fake_psql(config, database, sql):
+            if "UNION ALL" in sql:
+                return "child|1\nparent|1"
+            if "pg_constraint" in sql:
+                return ""
+            if "NOT EXISTS" in sql:
+                return "0"
+            raise AssertionError("unexpected query: " + sql[:80])
+
+        with patch.object(artifact, "psql_scalar", side_effect=fake_psql):
+            problems, _, _, _ = artifact.verify(None, "target", manifest)
+        self.assertTrue(
+            any("missing from the restore" in problem for problem in problems)
+        )
+
+    def test_an_fk_with_a_different_definition_is_a_problem(self):
+        check = artifact.FkCheck(
+            name="fk",
+            child_table="child",
+            parent_table="parent",
+            definition="FOREIGN KEY (parent_id) REFERENCES parent(id)",
+        )
+        manifest = artifact.Manifest(tables={"child": 1, "parent": 1}, fks=[check])
+
+        def fake_psql(config, database, sql):
+            if "UNION ALL" in sql:
+                return "child|1\nparent|1"
+            if "pg_constraint" in sql:
+                return "fk|child|parent|FOREIGN KEY (other_id) REFERENCES parent(id)"
+            if "NOT EXISTS" in sql:
+                return "0"
+            raise AssertionError("unexpected query: " + sql[:80])
+
+        with patch.object(artifact, "psql_scalar", side_effect=fake_psql):
+            problems, _, _, _ = artifact.verify(None, "target", manifest)
+        self.assertTrue(any("different definition" in problem for problem in problems))
+
+    def test_an_fk_present_with_the_manifest_definition_is_clean(self):
+        definition = "FOREIGN KEY (parent_id) REFERENCES parent(id)"
+        check = artifact.FkCheck(
+            name="fk",
+            child_table="child",
+            parent_table="parent",
+            definition=definition,
+        )
+        manifest = artifact.Manifest(tables={"child": 1, "parent": 1}, fks=[check])
+
+        def fake_psql(config, database, sql):
+            if "UNION ALL" in sql:
+                return "child|1\nparent|1"
+            if "pg_constraint" in sql:
+                return f"fk|child|parent|{definition}"
+            if "NOT EXISTS" in sql:
+                return "0"
+            raise AssertionError("unexpected query: " + sql[:80])
+
+        with patch.object(artifact, "psql_scalar", side_effect=fake_psql):
+            problems, _, checked, _ = artifact.verify(None, "target", manifest)
+        self.assertEqual(problems, [])
+        self.assertEqual(checked, 1)
 
 
 class ForeignKeySqlTests(SimpleTestCase):
@@ -450,7 +558,15 @@ class FromBackupCommandTests(SimpleTestCase):
         self.dump.write_bytes(b"PGDMP" + bytes([1, 16, 0]) + b"\x00" * 32)
         self.manifest = self.dir / "cartwright-x.dump.manifest.json"
         self.manifest.write_text(
-            json.dumps({"artifact": self.dump.name, "tables": {"auth_user": 1}}),
+            json.dumps(
+                {
+                    "artifact": self.dump.name,
+                    "artifact_sha256": hashlib.sha256(
+                        self.dump.read_bytes()
+                    ).hexdigest(),
+                    "tables": {"auth_user": 1},
+                }
+            ),
             encoding="utf-8",
         )
 
@@ -460,9 +576,13 @@ class FromBackupCommandTests(SimpleTestCase):
         )
 
     def write_manifest(self, *, artifact_name, sha256=None, path=None):
-        payload = {"artifact": artifact_name, "tables": {"auth_user": 1}}
-        if sha256 is not None:
-            payload["artifact_sha256"] = sha256
+        if sha256 is None:
+            sha256 = hashlib.sha256(self.dump.read_bytes()).hexdigest()
+        payload = {
+            "artifact": artifact_name,
+            "artifact_sha256": sha256,
+            "tables": {"auth_user": 1},
+        }
         (path or self.manifest).write_text(json.dumps(payload), encoding="utf-8")
 
     def test_missing_artifact_is_named(self):
@@ -554,9 +674,9 @@ class FromBackupCommandTests(SimpleTestCase):
         self.assertEqual(calls, {"created": 1, "dropped": 1})
 
     def test_a_manifest_for_a_different_dump_is_refused(self):
-        self.manifest.write_text(
-            json.dumps({"artifact": "cartwright-other.dump", "tables": {"auth_user": 1}}),
-            encoding="utf-8",
+        self.write_manifest(
+            artifact_name="cartwright-other.dump",
+            sha256=hashlib.sha256(b"a different artifact").hexdigest(),
         )
         with (
             self.settings(
@@ -579,6 +699,7 @@ class FromBackupCommandTests(SimpleTestCase):
             with self.assertRaises(CommandError) as caught:
                 self.run_command()
         self.assertIn("describes 'cartwright-other.dump'", str(caught.exception))
+        self.assertIn("hashes to", str(caught.exception))
         self.assertIn(self.dump.name, str(caught.exception))
         createdb.assert_not_called()
 
@@ -699,3 +820,88 @@ class FromBackupCommandTests(SimpleTestCase):
         self.assertEqual(calls["verify"], 2)
         self.assertEqual(calls["dropped"], 1)
         self.assertIn("did not restore into a copy that matches", str(caught.exception))
+
+    def test_a_manifest_without_a_content_hash_is_refused(self):
+        self.manifest.write_text(
+            json.dumps({"artifact": self.dump.name, "tables": {"auth_user": 1}}),
+            encoding="utf-8",
+        )
+        with self.settings(
+            DATABASES={
+                "default": {
+                    "ENGINE": "django.db.backends.postgresql",
+                    "NAME": "store",
+                }
+            }
+        ):
+            with self.assertRaises(CommandError) as caught:
+                self.run_command()
+        self.assertIn("no content hash", str(caught.exception))
+
+    def test_a_failed_drop_fails_the_drill_instead_of_passing(self):
+        out = io.StringIO()
+        drops = []
+
+        def fake_drop(config, name):
+            drops.append(name)
+            return False
+
+        with (
+            self.settings(
+                DATABASES={
+                    "default": {
+                        "ENGINE": "django.db.backends.postgresql",
+                        "NAME": "store",
+                    }
+                }
+            ),
+            patch.object(
+                artifact,
+                "restorable_target",
+                side_effect=lambda c, s: (artifact.target_name(s), True),
+            ),
+            patch.object(artifact, "pg_restore_into"),
+            patch.object(
+                artifact,
+                "verify",
+                return_value=([], {"auth_user": 1}, 0, {}),
+            ),
+            patch.object(artifact, "drop_target", side_effect=fake_drop),
+        ):
+            with self.assertRaises(CommandError) as caught:
+                Command(stdout=out).handle(
+                    database="default",
+                    from_backup=str(self.dump),
+                    keep_target=False,
+                )
+        self.assertIn("cleanup did not", str(caught.exception))
+        self.assertNotIn("PASSED", out.getvalue())
+        self.assertTrue(drops)
+
+    def test_an_interrupt_drops_the_target(self):
+        calls = {"dropped": 0}
+
+        def fake_drop(config, name):
+            calls["dropped"] += 1
+            return True
+
+        with (
+            self.settings(
+                DATABASES={
+                    "default": {
+                        "ENGINE": "django.db.backends.postgresql",
+                        "NAME": "store",
+                    }
+                }
+            ),
+            patch.object(
+                artifact,
+                "restorable_target",
+                side_effect=lambda c, s: (artifact.target_name(s), True),
+            ),
+            patch.object(artifact, "pg_restore_into", side_effect=KeyboardInterrupt),
+            patch.object(artifact, "drop_target", side_effect=fake_drop),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_command()
+        self.assertEqual(calls["dropped"], 1)

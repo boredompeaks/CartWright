@@ -160,12 +160,16 @@ class Manifest:
                 f"'artifact'), or pass the manifest written for this dump."
             )
         artifact_sha256 = raw.get("artifact_sha256", "")
-        if not isinstance(artifact_sha256, str) or (
-            artifact_sha256
-            and (
-                len(artifact_sha256) != 64
-                or any(ch not in "0123456789abcdef" for ch in artifact_sha256)
+        if not isinstance(artifact_sha256, str) or not artifact_sha256:
+            raise ArtifactError(
+                f"manifest '{path}' has no content hash. A manifest without "
+                f"artifact_sha256 is legacy or untrusted: the drill cannot bind "
+                f"it to the artifact's bytes. Re-take the backup with "
+                f"`manage.py backup_db` (it records the hash), or pass a "
+                f"manifest that carries one."
             )
+        if len(artifact_sha256) != 64 or any(
+            ch not in "0123456789abcdef" for ch in artifact_sha256
         ):
             raise ArtifactError(
                 f"manifest '{path}' has an artifact_sha256 that is not a "
@@ -481,12 +485,17 @@ def restorable_target(alias_config, stamp):
 
 
 def drop_target(alias_config, name):
-    """Drop the drill's own database; returns True when it is gone."""
+    """Drop the drill's own database; raise ``ArtifactError`` if it survives."""
     check_target_name(name)
     dropdb = binary("dropdb", PG_CREATEDB_HINT)
     env = libpq_env(alias_config, database="postgres")
-    code, _, _ = run_pg([dropdb, "--if-exists", name], env=env)
-    return code == 0
+    code, _, err = run_pg([dropdb, "--if-exists", name], env=env)
+    if code != 0:
+        raise ArtifactError(
+            f"could not drop the drill's target database '{name}': "
+            f"{redact(bounded(err), alias_config)}"
+        )
+    return True
 
 
 def pg_restore_into(alias_config, target, dump_path):
@@ -574,9 +583,10 @@ def verify(alias_config, target, manifest):
 
     Returns ``(problems, counts, fk_checked, violations)``. A table the
     manifest names but the restore lacks is a problem, and so is an FK the
-    restore left dangling: both are what a truncated or partially applied
-    archive produces. A check that cannot be computed raises rather than
-    being skipped, because a skipped check reads exactly like a pass.
+    restore did not recreate or left dangling: all are what a truncated or
+    partially applied archive produces. A check that cannot be computed raises
+    rather than being skipped, because a skipped check reads exactly like a
+    pass.
     """
     labels = sorted(manifest.tables)
     counts = {}
@@ -633,6 +643,26 @@ def verify(alias_config, target, manifest):
             violations[check.name] = bad
 
     problems = compare(manifest, counts, absent)
+    # Row data can satisfy a constraint the restore never recreated (a partial
+    # restore, or a dump from a schema that lacked it). Compare the constraints
+    # themselves against the manifest, not just their effect on the rows.
+    if manifest.fks:
+        restored_fks = {
+            (row["name"], row["child"], row["parent"]): row["definition"]
+            for row in fk_rows(alias_config, target)
+        }
+        for check in manifest.fks:
+            key = (check.name, check.child_table, check.parent_table)
+            if key not in restored_fks:
+                problems.append(
+                    f"foreign key {check.name} on {check.child_table} is missing "
+                    f"from the restore"
+                )
+            elif restored_fks[key] != check.definition:
+                problems.append(
+                    f"foreign key {check.name} on {check.child_table} has a "
+                    f"different definition in the restore"
+                )
     for name, bad in sorted(violations.items()):
         problems.append(f"foreign key {name}: {bad} row(s) point at no parent row")
     return problems, counts, checked, violations

@@ -798,6 +798,25 @@ only while the repository's Actions quota lasts, and a quota exhaustion or an
 expired secret would stop backups silently - a worse failure mode than a
 cron entry an operator can `crontab -l`.
 
+### Monthly verification
+
+A backup that has never been restored is an assumption. A second cron entry
+runs the real drill against the newest dump on the first of each month, using
+the committed `scripts/restore-drill.sh`:
+
+```cron
+# 03:30 on the 1st of every month: restore the newest dump and verify it.
+30 3 1 * * cd /srv/cartwright-store && BACKUP_DIR=/srv/cartwright-store/backups ./scripts/restore-drill.sh >> /var/log/cartwright-store-restore-drill.log 2>&1
+```
+
+The script picks the newest `cartwright-*.dump` by the same fixed-width name
+scheme retention uses, requires the manifest `backup_db` wrote beside it, and
+exits non-zero if the drill cannot run or the backup does not verify - cron
+mails that. It needs `pg_restore`, `createdb`, `dropdb` and `psql` in the
+backend image, the same `postgresql-client` prerequisite as `backup_db`
+(below); until the image carries it, the drill refuses by name rather than
+passing an unverified artifact.
+
 ### The prerequisite: the image has no `pg_dump`
 
 `backup_db` shells out to `pg_dump`, and the backend image (SPEC-2-10a)

@@ -876,6 +876,7 @@ class RefusalTests(BackupTestCase):
 @tag("ops")
 class BackupScheduleArtifactTests(SimpleTestCase):
     SCRIPT = "scripts/backup.sh"
+    RESTORE_SCRIPT = "scripts/restore-drill.sh"
     RUNBOOK = "backend/docs/deploy-runbook.md"
     WORKFLOW = ".github/workflows/backend-tests.yml"
     SECRET_NAME = re.compile(r"(?i)(secret|password|passwd|token|ssh_key|api_key)")
@@ -948,6 +949,38 @@ class BackupScheduleArtifactTests(SimpleTestCase):
         runbook = self.read(self.RUNBOOK)
         self.assertIn("This route writes no manifest", runbook)
         self.assertIn("refuses it rather than passing an unverified artifact", runbook)
+
+    def test_the_restore_drill_script_is_committed_with_a_usable_shebang(self):
+        raw = (REPO_ROOT / self.RESTORE_SCRIPT).read_bytes()
+        self.assertTrue(raw.startswith(b"#!/usr/bin/env bash\n"))
+
+    def test_the_restore_drill_script_is_fail_closed(self):
+        text = self.read(self.RESTORE_SCRIPT)
+        self.assertIn("set -euo pipefail", text)
+        self.assertIn("[ -f .env ] || fail", text)
+        self.assertIn("BACKUP_DIR=${BACKUP_DIR:-}", text)
+        self.assertIn('[ -n "$BACKUP_DIR" ] || fail', text)
+
+    def test_the_restore_drill_script_refuses_a_relative_backup_directory(self):
+        text = self.read(self.RESTORE_SCRIPT)
+        self.assertIn('case "$BACKUP_DIR" in', text)
+        self.assertIn("must be an absolute host path", text)
+
+    def test_the_restore_drill_script_binds_the_dump_directory(self):
+        text = self.read(self.RESTORE_SCRIPT)
+        self.assertIn('-v "$BACKUP_DIR:$CONTAINER_BACKUP_DIR"', text)
+        self.assertIn('-e BACKUP_DIR="$CONTAINER_BACKUP_DIR"', text)
+
+    def test_the_restore_drill_script_runs_the_real_drill_on_the_newest_dump(self):
+        text = self.read(self.RESTORE_SCRIPT)
+        self.assertIn("cartwright-*.dump", text)
+        self.assertIn("manage restore_drill --from-backup", text)
+        self.assertIn('"$SERVICE" python manage.py', text)
+
+    def test_the_monthly_schedule_is_documented(self):
+        runbook = self.read(self.RUNBOOK)
+        self.assertIn("scripts/restore-drill.sh", runbook)
+        self.assertRegex(runbook, r"(?m)^30 3 1 \* \* ")
 
 
 @tag("ops")
@@ -1045,6 +1078,113 @@ class BackupScriptExecutionTests(SimpleTestCase):
         self.assertIn("keeping 21 dumps", completed.stdout)
 
     def test_the_script_still_refuses_what_it_always_refused(self):
+        completed, _ = self.run_the_documented_invocation(
+            {"BACKUP_DIR": "relative/path"}
+        )
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("must be an absolute host path", completed.stderr)
+
+
+@tag("ops")
+class RestoreDrillScriptExecutionTests(SimpleTestCase):
+    GIT_BASH = Path(r"C:\Program Files\Git\bin\bash.exe")
+    SCRIPT = "scripts/restore-drill.sh"
+    DOCKER_STUB = (
+        '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "$DOCKER_LOG"\nexit 0\n'
+    )
+
+    @classmethod
+    def bash_executable(cls):
+        if os.name == "nt" and cls.GIT_BASH.is_file():
+            return str(cls.GIT_BASH)
+        return shutil.which("bash")
+
+    def run_the_documented_invocation(
+        self, extra_env=None, with_dump=True, with_manifest=True
+    ):
+        bash = self.bash_executable()
+        if not bash:
+            self.skipTest("no bash on this host, so the script cannot be run")
+
+        root = Path(mkdtemp(prefix="restore-drill-script-test-"))
+        self.addCleanup(self._remove_tree, root)
+        (root / "scripts").mkdir()
+        (root / self.SCRIPT).write_bytes((REPO_ROOT / self.SCRIPT).read_bytes())
+        (root / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+        (root / ".env").write_text("DJANGO_SECRET_KEY=dummy\n", encoding="utf-8")
+        stub_dir = root / "stub-bin"
+        stub_dir.mkdir()
+        (stub_dir / "docker").write_text(
+            self.DOCKER_STUB, encoding="utf-8", newline="\n"
+        )
+        os.chmod(stub_dir / "docker", 0o755)
+        backups = root / "backups"
+        backups.mkdir()
+        if with_dump:
+            (backups / "cartwright-20260101T000000Z.dump").write_bytes(b"PGDMP")
+            newest = backups / "cartwright-20260102T000000Z.dump"
+            newest.write_bytes(b"PGDMP")
+            if with_manifest:
+                (backups / "cartwright-20260102T000000Z.dump.manifest.json").write_text(
+                    "{}", encoding="utf-8"
+                )
+        log = root / "docker-calls.log"
+
+        environment = {
+            "PATH": os.pathsep.join([str(stub_dir), os.environ.get("PATH", "")]),
+            "BACKUP_DIR": (
+                str(backups) if os.name != "nt" else f"/tmp/{root.name}/backups"
+            ),
+            "DOCKER_LOG": str(log),
+        }
+        if os.name == "nt":
+            environment["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "")
+            environment["TEMP"] = os.environ.get("TEMP", "")
+        environment.update(extra_env or {})
+
+        completed = subprocess.run(
+            [bash, "./" + self.SCRIPT],
+            cwd=root,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        calls = log.read_text(encoding="utf-8").splitlines() if log.is_file() else []
+        return completed, calls
+
+    @staticmethod
+    def _remove_tree(root):
+        for path in sorted(root.rglob("*"), reverse=True):
+            if path.is_dir():
+                path.rmdir()
+            else:
+                path.unlink()
+        root.rmdir()
+
+    def test_the_documented_invocation_verifies_the_newest_dump(self):
+        completed, calls = self.run_the_documented_invocation()
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn("restore_drill --from-backup", calls[0])
+        self.assertIn("/backups/cartwright-20260102T000000Z.dump", calls[0])
+        self.assertNotIn("cartwright-20260101T000000Z.dump", calls[0])
+
+    def test_a_missing_manifest_is_a_named_failure(self):
+        completed, _ = self.run_the_documented_invocation(with_manifest=False)
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("no manifest beside", completed.stderr)
+
+    def test_no_dump_is_a_named_failure(self):
+        completed, _ = self.run_the_documented_invocation(with_dump=False)
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("no cartwright-*.dump", completed.stderr)
+
+    def test_a_relative_backup_dir_is_refused(self):
         completed, _ = self.run_the_documented_invocation(
             {"BACKUP_DIR": "relative/path"}
         )

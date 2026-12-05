@@ -41,14 +41,20 @@ venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/cartwrigh
 venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/cartwright-<stamp>.dump --simulate-failure
 ```
 
+The deploy host runs step 4 monthly via `scripts/restore-drill.sh`; see
+`docs/deploy-runbook.md` ("Monthly verification").
+
 Steps 1-3 rehearse Django's *serialisation* round-trip: they load a `dumpdata`
 snapshot into a throwaway database. They cannot tell you whether the file
 `backup_db` wrote is intact, because they never open it. Step 4 does: it runs
 `pg_restore` on the real artifact into an ephemeral database the command
 **creates and drops**, then compares every table against the row counts and
-foreign keys recorded in `<dump>.manifest.json` at backup time. A truncated
-archive, a dump taken from the wrong database, or a restore that silently
-dropped rows all fail it with a non-zero exit. `--keep-target` leaves the
+foreign keys recorded in `<dump>.manifest.json` at backup time. It also confirms
+each foreign key constraint exists in the restore: row data can satisfy a
+constraint the restore never recreated, so a data-only check would pass a
+restore that lost one. A truncated archive, a dump taken from the wrong
+database, or a restore that silently dropped rows all fail it with a non-zero
+exit. `--keep-target` leaves the
 ephemeral database in place after a failure for inspection; the name is
 printed and it is always dropped after a pass. The manifest is read from the
 dump's own snapshot (`pg_dump --snapshot` on PostgreSQL, the copied file on
@@ -75,6 +81,8 @@ Safety contract (`ops/management/commands/restore_drill.py`, pinned by
   `restore_drill_verify_`, which it creates itself, so it cannot overwrite a
   real one; the connection travels in libpq `PG*` variables, never on a
   command line or in a log;
+- the ephemeral target is dropped on every exit path, including an interrupt;
+  a failed `dropdb` fails the drill instead of printing a pass;
 - a verification that cannot be computed — a missing manifest, a table the
   manifest names but the restore lacks, an archive that is not pg_dump custom
   format — fails the drill instead of being skipped, because a skipped check

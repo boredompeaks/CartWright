@@ -2,6 +2,29 @@
 
 Running log of repo-level changes. Keep updated with every commit that matters. (Source-code behavior is unchanged as of this entry — audit only.)
 
+## 2026-12-05 — NEW-P1-12: monthly schedule and fail-closed cleanup (#55)
+
+The ticket's remaining acceptance items:
+
+- `scripts/restore-drill.sh` plus a monthly cron entry (03:30 on the 1st) in
+  the deploy runbook: it picks the newest dump, requires its manifest, runs
+  the real drill, and exits non-zero on any failure.
+- `_from_backup` drops the ephemeral target in a `finally` block, so
+  SIGINT/SystemExit cannot orphan it; `--keep-target` still applies only to
+  verification failures. A failed `dropdb` now raises and the drill exits
+  non-zero instead of printing PASSED.
+- Manifests must carry `artifact_sha256`; legacy/name-only manifests are
+  refused, and the hash is verified for every manifest.
+- `verify` compares the restored catalog's foreign-key constraints against
+  the manifest, so a restore that lost a constraint fails even when the row
+  data happens to satisfy it.
+- The branch is merged with current `spec-comp` (3880b4a), which carries the
+  #127 successor-map fix; the 181 doc-claims tests pass.
+
+Verified: 133 targeted tests pass; the full backend suite runs 2909 tests
+`OK (skipped=3, expected failures=2)`; the 181 doc-claims tests pass. On the
+pre-fix PR head `9c80ee3` the same test files produce 12 failures and 5 errors.
+
 ## 2026-12-04 — NEW-P1-12 follow-up: the real failure path and renamed artifacts (#55)
 
 Two gaps reported after the first follow-up:

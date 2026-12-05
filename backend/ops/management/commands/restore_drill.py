@@ -8,8 +8,8 @@ databases). It proves Django's ORM round-trip, not that a backup file is usable.
 ``--from-backup`` (the real drill): take the ``pg_dump`` artifact ``backup_db``
 wrote, restore it with ``pg_restore`` into an ephemeral database this command
 creates, compare every table against the manifest written beside the dump, and
-check every foreign key for dangling rows. This is the mode that fails when an
-archive is truncated, and it is the one the issue asks for.
+check every foreign key for existence and dangling rows. This is the mode that
+fails when an archive is truncated, and it is the one the issue asks for.
 """
 
 import os
@@ -347,70 +347,84 @@ class Command(BaseCommand):
                     problems, counts, checked, _ = artifact.verify(
                         config, target, manifest
                     )
-        except (artifact.ArtifactError, OSError) as exc:
-            # A restore that failed left the target in an unknown state; drop it
-            # unless the operator asked to inspect it.
-            if target and not options.get("keep_target"):
-                artifact.drop_target(config, target)
-            elif target:
-                self.stdout.write(f"Left '{target}' in place for inspection.")
-            raise CommandError(str(exc)) from exc
 
-        total = sum(counts.values())
-        if problems:
+            total = sum(counts.values())
+            if problems:
+                self.stdout.write(
+                    self.style.ERROR(
+                        f"Backup verification FAILED for {len(problems)} item(s) in "
+                        f"'{dump.name}':"
+                    )
+                )
+                for problem in problems:
+                    self.stdout.write("  - " + problem)
+                if options.get("keep_target"):
+                    self.stdout.write(f"Left '{target}' in place for inspection.")
+                    target = None
+                else:
+                    self._drop_quietly(config, target)
+                    target = None
+                raise CommandError(
+                    f"'{dump.name}' did not restore into a copy that matches the "
+                    f"manifest; treat this backup as unusable and take a new one."
+                )
+
+            dropped = artifact.drop_target(config, target)
+            if not dropped:
+                raise artifact.ArtifactError(
+                    f"could not drop the drill's target database '{target}'; "
+                    f"the restore verified, but the cleanup did not."
+                )
+            target = None
             self.stdout.write(
-                self.style.ERROR(
-                    f"Backup verification FAILED for {len(problems)} item(s) in "
-                    f"'{dump.name}':"
+                self.style.SUCCESS(
+                    f"Backup drill PASSED: {total} row(s) across {len(counts)} "
+                    f"table(s) restored from '{dump.name}' match the manifest, and "
+                    f"{checked} foreign key(s) exist and have no dangling row."
                 )
             )
-            for problem in problems:
-                self.stdout.write("  - " + problem)
-            if options.get("keep_target"):
-                self.stdout.write(f"Left '{target}' in place for inspection.")
-            else:
-                artifact.drop_target(config, target)
-            raise CommandError(
-                f"'{dump.name}' did not restore into a copy that matches the "
-                f"manifest; treat this backup as unusable and take a new one."
-            )
+        except (artifact.ArtifactError, OSError) as exc:
+            if target is not None:
+                if options.get("keep_target"):
+                    self.stdout.write(f"Left '{target}' in place for inspection.")
+                    target = None
+                else:
+                    self._drop_quietly(config, target)
+                    target = None
+            raise CommandError(str(exc)) from exc
+        finally:
+            if target is not None:
+                # KeyboardInterrupt/SystemExit: no verdict was reached, so the
+                # target must not be left behind even with --keep-target.
+                self._drop_quietly(config, target)
 
-        dropped = artifact.drop_target(config, target)
-        self.stdout.write(
-            self.style.SUCCESS(
-                f"Backup drill PASSED: {total} row(s) across {len(counts)} "
-                f"table(s) restored from '{dump.name}' match the manifest, and "
-                f"{checked} foreign key(s) have no dangling row."
-                + ("" if dropped else f" NOTE: '{target}' could not be dropped.")
-            )
-        )
+    def _drop_quietly(self, config, target):
+        """Best-effort drop for paths that are already failing or interrupted."""
+        try:
+            artifact.drop_target(config, target)
+        except artifact.ArtifactError as exc:
+            # The caller is already reporting a failure or an interrupt; a
+            # cleanup failure must not replace it.
+            self.stderr.write(f"cleanup: {exc}")
+            return False
+        return True
 
     @staticmethod
     def _check_manifest_binding(dump, manifest_path, manifest):
-        """Refuse a manifest that does not describe this artifact's bytes.
+        """Refuse a manifest whose content hash does not match the artifact.
 
-        New manifests carry the dump's SHA-256, so a dump renamed together
-        with its manifest still verifies, while a manifest from different
-        bytes is refused even when the filename matches. Older manifests have
-        no hash and fall back to the artifact name.
+        The manifest is bound to the dump's bytes, not its filename: a dump
+        renamed together with its manifest still verifies, while a different
+        file wearing the same name is refused. Manifests without a hash are
+        refused at load time.
         """
-        if manifest.artifact_sha256:
-            actual = artifact.file_sha256(dump)
-            if actual != manifest.artifact_sha256:
-                raise artifact.ArtifactError(
-                    f"manifest '{manifest_path}' describes "
-                    f"'{manifest.artifact}' with sha256 "
-                    f"{manifest.artifact_sha256}, but '{dump.name}' hashes to "
-                    f"{actual}. The artifact is not the file this manifest "
-                    f"was written for."
-                )
-            return
-        if manifest.artifact != dump.name:
+        actual = artifact.file_sha256(dump)
+        if actual != manifest.artifact_sha256:
             raise artifact.ArtifactError(
-                f"manifest '{manifest_path}' describes "
-                f"'{manifest.artifact}', not '{dump.name}'. A manifest "
-                f"verifies only the dump it was written beside; pass the "
-                f"manifest written for '{dump.name}' (or take a new backup)."
+                f"manifest '{manifest_path}' describes '{manifest.artifact}' "
+                f"with sha256 {manifest.artifact_sha256}, but '{dump.name}' "
+                f"hashes to {actual}. The artifact is not the file this "
+                f"manifest was written for."
             )
 
     def _remove_one_row(self, config, target, counts):
