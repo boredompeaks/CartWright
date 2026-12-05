@@ -1,3 +1,19 @@
+"""Row-lock SHAPE pins, not a contention proof.
+
+Every test here runs on one connection: ``LockedQuerysetShapeTests``,
+``AdminBulkActionEmitsNoNullableJoinTests`` and ``VerifyLocksWhatItMutatesTests``
+observe that the ORM was *asked* for a lock, which SQL statement carried the
+``FOR UPDATE``, and which nullable FKs that statement must not join. Their
+single-threaded committed-state assertions (stock, coupon usage, status) are
+backstops that hold in any order.
+
+They deliberately do not prove a lost update cannot happen: only two
+connections running at once can, and those tests live in
+``tests/test_e2e_concurrency.py::CaptureRaceTests`` and
+``orders/tests.py::CouponUsageReservationRaceTests``. Read this module as a
+shape pin; read those for the concurrency invariant.
+"""
+
 from contextlib import contextmanager
 from unittest import mock
 
