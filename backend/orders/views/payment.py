@@ -18,7 +18,7 @@ from rest_framework.response import Response
 from cart.models import Cart
 from common import notifications
 from common.models import AuditEvent
-from common.money import currency_exponent, to_minor_units
+from common.money import quantize_money, to_minor_units
 
 # verify_payment releases the holds create_order minted; the sale itself is
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
@@ -87,12 +87,17 @@ def create_payment(request):
     # by its own exponent rather than an assumed two decimals.
     amount = to_minor_units(order.total_amount, order.currency)
 
-    # An intent minted before the exponent fix for a non-2-decimal currency
-    # carries the old x100 amount. Reusing it would return an amount that
-    # does not match the provider order, so mint a fresh intent for those
-    # historical rows instead of handing back a mismatched pair.
-    legacy_scale = currency_exponent(order.currency) != 2
-    if order.razorpay_order_id and not legacy_scale:
+    # Intents created before the marker existed used 2-dp x100. That is
+    # still the right amount for two-decimal currencies; for any other
+    # exponent it is a legacy intent that must be replaced once, after which
+    # the stored marker makes repeat calls reuse the replacement.
+    legacy_amount = int(quantize_money(order.total_amount) * 100)
+    stored_amount = (
+        order.razorpay_order_minor_units
+        if order.razorpay_order_minor_units is not None
+        else legacy_amount
+    )
+    if order.razorpay_order_id and stored_amount == amount:
         razorpay_order_id = order.razorpay_order_id
     else:
         try:
@@ -116,14 +121,22 @@ def create_payment(request):
             try:
                 with transaction.atomic():
                     locked = Order.objects.select_for_update().get(pk=order.pk)
-                    if (
-                        locked.razorpay_order_id
-                        and currency_exponent(locked.currency) == 2
-                    ):
+                    locked_amount = (
+                        locked.razorpay_order_minor_units
+                        if locked.razorpay_order_minor_units is not None
+                        else int(quantize_money(locked.total_amount) * 100)
+                    )
+                    if locked.razorpay_order_id and locked_amount == amount:
                         razorpay_order_id = locked.razorpay_order_id
                         break
                     locked.razorpay_order_id = razorpay_order_id
-                    locked.save(update_fields=["razorpay_order_id"])
+                    locked.razorpay_order_minor_units = amount
+                    locked.save(
+                        update_fields=[
+                            "razorpay_order_id",
+                            "razorpay_order_minor_units",
+                        ]
+                    )
                     AuditEvent.record(
                         AuditEvent.EventType.PAYMENT_INITIATED,
                         actor=request.user,

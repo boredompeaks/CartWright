@@ -219,6 +219,10 @@ class Order(models.Model):
     razorpay_order_id = models.CharField(
         max_length=100, blank=True, null=True, unique=True
     )
+    # Minor units the provider intent was created for. NULL is a legacy row:
+    # before this marker, intents were always created at 2-dp x100, which is
+    # still correct for two-decimal currencies.
+    razorpay_order_minor_units = models.PositiveBigIntegerField(null=True, blank=True)
     razorpay_payment_id = models.CharField(
         max_length=100, blank=True, null=True, unique=True
     )

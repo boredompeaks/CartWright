@@ -1097,6 +1097,32 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.payment_status, "captured")
         self.assertIsNone(order.refunded_at)
 
+    def test_refund_amount_uses_the_bound_order_currency(self):
+        order = self.make_pending_order(gateway_payment="pay_TEST9")
+        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        order.refresh_from_db()
+
+        response = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_JPY1",
+                            "payment_id": "pay_TEST9",
+                            "amount": 1000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            }
+        )
+
+        self.assertEqual(response.status_code, 200)
+        event = PaymentEvent.objects.get()
+        self.assertEqual(event.order, order)
+        self.assertEqual(event.amount, Decimal("1000.00"))
+
     def test_real_envelope_refund_echo_binds_the_payment(self):
         order = self.make_pending_order(gateway_payment="pay_TEST9")
 

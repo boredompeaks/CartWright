@@ -2,7 +2,7 @@
   "kind": "floor",
   "task": "GH-114",
   "tool": "scripts/changelog_figures.py",
-  "measured_at": "2026-12-04T06:47:30+00:00",
+  "measured_at": "2026-12-05T04:06:39+00:00",
   "pair_complete": false,
   "engines": [
     {
@@ -14,13 +14,13 @@
       ],
       "run": {
         "verdict": "OK",
-        "tests": 2803,
+        "tests": 2805,
         "failures": null,
         "errors": null,
         "expected_failures": 2
       },
       "coverage": {
-        "statements": 16912,
+        "statements": 16927,
         "missed": 37,
         "coverage_percent": "99.57",
         "branches": 2106,

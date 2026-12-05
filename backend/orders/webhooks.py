@@ -493,13 +493,11 @@ def _apply_refunded(event, body):
 
     event.gateway_payment_id = _stored_reference(gateway_payment_id)
     refund_currency = refund.get("currency")
-    event.amount = _store_money(
-        refund.get("amount"),
-        refund_currency if isinstance(refund_currency, str) else "",
-    )
+    payload_currency = refund_currency if isinstance(refund_currency, str) else ""
 
     if not event.gateway_payment_id:
         # Nothing to bind the refund to; recorded, moved nothing.
+        event.amount = _store_money(refund.get("amount"), payload_currency)
         return PaymentEvent.Outcome.RECORDED
 
     with transaction.atomic():
@@ -509,6 +507,12 @@ def _apply_refunded(event, body):
             .first()
         )
         event.order = order
+        # The bound order's currency is authoritative: the refund entity may
+        # omit it, and the store default is not necessarily the order's.
+        event.amount = _store_money(
+            refund.get("amount"),
+            order.currency if order is not None else payload_currency,
+        )
         if order is not None:
             logger.warning(
                 "Refund webhook %s: gateway reports %s returned against "
