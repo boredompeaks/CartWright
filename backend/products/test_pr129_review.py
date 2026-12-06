@@ -1,0 +1,204 @@
+from decimal import Decimal
+
+from django.contrib.auth.models import User
+from django.test import tag
+
+from common.roles import ROLE_CATALOGUE, sync_role_groups
+from common.testing import ApiTestCase
+from products.models import StockMovement, products
+
+
+def make_legacy_product(*, name="Legacy Musk", price="12.34", stock=7):
+    """Create the pre-variant-authority shape: no ProductVariant rows."""
+    return products.objects.create(
+        name=name,
+        description="A legacy catalogue row with no variant children.",
+        price=Decimal(price),
+        size=50,
+        stock=stock,
+        category="Floral",
+    )
+
+
+@tag("products")
+class VariantlessLegacyReadTests(ApiTestCase):
+    def setUp(self):
+        self.product = make_legacy_product()
+
+    def test_public_list_detail_and_price_filters_use_legacy_columns(self):
+        res = self.client.get("/api/products/")
+
+        self.assertEqual(res.status_code, 200, res.data)
+        row = next(
+            (item for item in res.data["results"] if item["slug"] == self.product.slug),
+            None,
+        )
+        self.assertIsNotNone(row, "variantless product missing from catalogue")
+        self.assertEqual(row["price"], "12.34")
+        self.assertEqual(row["stock"], 7)
+        self.assertTrue(row["in_stock"])
+        self.assertEqual(row["variant_count"], 0)
+        self.assertEqual(row["variants"], [])
+
+        filtered = self.client.get(
+            "/api/products/", {"min_price": "12", "max_price": "13"}
+        )
+        self.assertEqual(filtered.status_code, 200, filtered.data)
+        self.assertEqual(
+            [item["slug"] for item in filtered.data["results"]],
+            [self.product.slug],
+        )
+
+        detail = self.client.get(f"/api/products/{self.product.slug}/")
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertEqual(detail.data["price"], "12.34")
+        self.assertEqual(detail.data["stock"], 7)
+        self.assertTrue(detail.data["in_stock"])
+        self.assertEqual(detail.data["variant_count"], 0)
+        self.assertEqual(detail.data["variants"], [])
+
+    def test_cart_and_checkout_agree_with_the_legacy_columns(self):
+        self.make_user("legacy-buyer")
+        self.api_login("legacy-buyer")
+
+        self.seed_session_cart([(self.product, 2)])
+        cart = self.client.get("/api/cart/")
+
+        self.assertEqual(cart.status_code, 200, cart.data)
+        line = cart.data["items"][0]
+        self.assertEqual(line["product"]["price"], "12.34")
+        self.assertEqual(line["product"]["stock"], 7)
+        self.assertTrue(line["product"]["in_stock"])
+
+        checkout = self.checkout()
+
+        self.assertEqual(checkout.status_code, 201, checkout.data)
+        item = checkout.data["items"][0]
+        self.assertEqual(item["product_name"], self.product.name)
+        self.assertEqual(item["price"], "12.34")
+        self.assertEqual(item["quantity"], 2)
+        self.assertEqual(item["subtotal"], "24.68")
+
+
+@tag("products")
+class VariantStockWritePermissionTests(ApiTestCase):
+    def setUp(self):
+        groups = sync_role_groups()
+        self.catalogue = User.objects.create_user(
+            "catalogue-editor",
+            "catalogue-editor@example.com",
+            "S3cure-Passphrase!",
+            is_staff=True,
+        )
+        self.catalogue.groups.add(groups[ROLE_CATALOGUE])
+        self.product = self.make_product(name="Guarded Rose", price="10.00", stock=10)
+        self.api_login("catalogue-editor")
+
+    def test_stock_change_without_inventory_adjust_is_refused_atomically(self):
+        # A catalogue editor may still replace the variant set when the
+        # aggregate stock (the sellable quantity) does not move.
+        same_stock = self.client.patch(
+            f"/api/products/{self.product.slug}/",
+            {"variants": [{"name": "Default", "price": "10.00", "stock": 10}]},
+            format="json",
+        )
+        self.assertEqual(same_stock.status_code, 200, same_stock.data)
+        self.assertEqual(StockMovement.objects.count(), 0)
+
+        for requested in (11, 9):
+            with self.subTest(requested=requested):
+                res = self.client.patch(
+                    f"/api/products/{self.product.slug}/",
+                    {
+                        "variants": [
+                            {
+                                "name": "Default",
+                                "price": "10.00",
+                                "stock": requested,
+                            }
+                        ]
+                    },
+                    format="json",
+                )
+
+                self.assertEqual(res.status_code, 403, res.data)
+                self.product.refresh_from_db()
+                self.assertEqual(self.product.stock, 10)
+                self.assertEqual(self.product.variants.get().stock, 10)
+                self.assertEqual(StockMovement.objects.count(), 0)
+
+    def test_authorized_variant_stock_change_uses_the_ledger(self):
+        self.make_staff()
+        self.api_login("staff")
+
+        res = self.client.patch(
+            f"/api/products/{self.product.slug}/",
+            {
+                "variants": [
+                    {"name": "Default", "price": "10.00", "stock": 12},
+                    {"name": "Large", "price": "20.00", "stock": 3},
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["price"], "10.00")
+        self.assertEqual(res.data["stock"], 15)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 15)
+        self.assertEqual(
+            {variant.name: variant.stock for variant in self.product.variants.all()},
+            {"Default": 12, "Large": 3},
+        )
+
+        self.assertEqual(StockMovement.objects.count(), 1)
+        movement = StockMovement.objects.get(product=self.product)
+        self.assertEqual(movement.delta, 5)
+        self.assertEqual(movement.stock_after, 15)
+        self.assertEqual(movement.reason, StockMovement.Reason.CORRECTION)
+        self.assertEqual(movement.created_by.username, "staff")
+
+        reduced = self.client.patch(
+            f"/api/products/{self.product.slug}/",
+            {
+                "variants": [
+                    {"name": "Default", "price": "10.00", "stock": 1},
+                    {"name": "Large", "price": "20.00", "stock": 3},
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(reduced.status_code, 200, reduced.data)
+        self.assertEqual(reduced.data["stock"], 4)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 4)
+        decrease = StockMovement.objects.get(product=self.product, delta=-11)
+        self.assertEqual(decrease.stock_after, 4)
+        self.assertEqual(decrease.created_by.username, "staff")
+
+        # Creation is the opening balance: explicit variants still must not
+        # mint a ledger row.
+        created = self.client.post(
+            "/api/products/",
+            {
+                "name": "Opening Variants",
+                "description": "Opening balance through nested variants.",
+                "price": "10.00",
+                "size": 50,
+                "stock": 9,
+                "category": "Floral",
+                "variants": [
+                    {"name": "Small", "price": "5.00", "stock": 2},
+                    {"name": "Large", "price": "7.00", "stock": 3},
+                ],
+            },
+            format="json",
+        )
+
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(created.data["stock"], 5)
+        opening = products.objects.get(slug=created.data["slug"])
+        self.assertEqual(opening.stock, 5)
+        self.assertEqual(StockMovement.objects.filter(product=opening).count(), 0)

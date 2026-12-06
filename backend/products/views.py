@@ -4,7 +4,7 @@ from django.conf import settings
 from django.contrib.admin.models import ADDITION, CHANGE, DELETION
 from django.core.paginator import Paginator
 from django.db import transaction
-from django.db.models import Exists, Min, OuterRef, Prefetch, Q
+from django.db.models import Case, Exists, F, Min, OuterRef, Prefetch, Q, When
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
@@ -25,24 +25,32 @@ from .models import ProductVariant, StockMovement, products
 from .serializers import ProductSerializer, _ProductWriteSerializer
 
 
-# task: T-20261120-009 — the catalogue is the on-sale products that have an
-# active variant to sell; the minimum active variant price is the list price.
+# task: T-20261206-001 — the catalogue is the on-sale products with an active
+# variant, plus legacy rows 0016 left without any variant. Those rows keep
+# selling from their product-level price/stock until the V8 cutover; a product
+# that does have variants still needs an active one to stay visible.
 def _catalogue_queryset():
+    variant_rows = ProductVariant.objects.filter(product=OuterRef("pk"))
+    active_variant = variant_rows.filter(is_active=True)
     return (
         products.objects.filter(is_active=True)
-        .filter(
-            Exists(
-                ProductVariant.objects.filter(product=OuterRef("pk"), is_active=True)
+        .annotate(_has_variants=Exists(variant_rows))
+        .filter(Q(_has_variants=False) | Q(Exists(active_variant)))
+        .annotate(
+            from_price=Case(
+                When(_has_variants=False, then=F("price")),
+                default=Min("variants__price", filter=Q(variants__is_active=True)),
             )
         )
-        .annotate(from_price=Min("variants__price", filter=Q(variants__is_active=True)))
     )
 
 
-# task: T-20261120-009 — a public product with no active variant is not
-# sellable, so it gets the same 404 as a delisted one; staff see the row.
+# task: T-20261206-001 — a product with no variant rows at all is the legacy
+# pre-V8 shape and stays publicly sellable; a product whose variants are all
+# inactive remains a 404, as before. Staff see every row.
 def _variants_visible_to(product, staff):
-    return staff or any(variant.is_active for variant in product.variants.all())
+    variants = list(product.variants.all())
+    return staff or not variants or any(variant.is_active for variant in variants)
 
 
 # Writes are staff/capability-gated via permission_classes (never inline
@@ -235,7 +243,9 @@ def product_detail(request, slug):
         return Response(serializer.data)
 
     elif request.method == "PUT":
-        serializer = _ProductWriteSerializer(product, data=request.data)
+        serializer = _ProductWriteSerializer(
+            product, data=request.data, context={"request": request}
+        )
 
         if serializer.is_valid():
             # [6.12.6] write + audit record commit together (see POST).
@@ -247,7 +257,12 @@ def product_detail(request, slug):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     elif request.method == "PATCH":
-        serializer = _ProductWriteSerializer(product, data=request.data, partial=True)
+        serializer = _ProductWriteSerializer(
+            product,
+            data=request.data,
+            partial=True,
+            context={"request": request},
+        )
 
         if serializer.is_valid():
             # [6.12.6] write + audit record commit together (see POST).
