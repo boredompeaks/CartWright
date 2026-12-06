@@ -2,6 +2,7 @@ from django import forms
 from django.conf import settings
 from django.contrib import admin
 from django.contrib.admin.forms import AdminAuthenticationForm
+from django.contrib.admin.utils import unquote
 from django.contrib.admin.widgets import FilteredSelectMultiple
 from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
 from django.contrib.auth.forms import UserChangeForm
@@ -15,7 +16,7 @@ from common.admin import CONFIRM_FIELD, CONFIRMATION_YES, RoleAwareModelAdmin
 from common.audit import log_mutation
 from common.models import AuditEvent
 from common.permissions import requires_mfa, user_may_assign_role
-from common.roles import ROLE_GRANT_CAPABILITY, STAFF_ROLES
+from common.roles import ROLE_GRANT_CAPABILITY, ROLE_SUPERADMIN, STAFF_ROLES
 from orders.models import Order
 
 from . import mfa_trust
@@ -333,6 +334,54 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
                 f'Assigning the "{role}" role requires the '
                 f"{ROLE_GRANT_CAPABILITY[role]} capability."
             )
+
+    # ``staff.manage`` covers every user row, including the Django superuser
+    # trust anchor and the superadmin tier. The target-sensitive guard below
+    # keeps a non-superuser from rewriting an account above its own tier; the
+    # inherited per-user password view and the change form both ask
+    # ``has_change_permission(request, obj)``.
+    def _target_is_higher_tier(self, actor, obj):
+        """Whether ``obj`` sits above the account ``actor`` may administer."""
+        if obj is None or actor.is_superuser:
+            return False
+        if obj.is_superuser:
+            return True
+        if not obj.groups.filter(name=ROLE_SUPERADMIN).exists():
+            return False
+        return not user_may_assign_role(actor, ROLE_SUPERADMIN)
+
+    def has_change_permission(self, request, obj=None):
+        return super().has_change_permission(request, obj) and not (
+            self._target_is_higher_tier(request.user, obj)
+        )
+
+    def get_queryset(self, request):
+        """Keep superuser rows out of a non-superuser's admin surface.
+
+        The trust anchor is never an operational account an admin needs to
+        see or search; hiding it also closes the row-level discovery that
+        would otherwise lead to a password reset. The superuser keeps the
+        unfiltered queryset.
+        """
+        queryset = super().get_queryset(request)
+        if request.user.is_superuser:
+            return queryset
+        return queryset.exclude(is_superuser=True)
+
+    def user_change_password(self, request, id, form_url=""):
+        """Guard the inherited per-user password-change view explicitly.
+
+        ``get_object`` is queryset-filtered, so a superuser target would 404
+        rather than reach ``has_change_permission``. Resolve the target
+        unfiltered for the guard so the refusal is a 403, and so it runs
+        before the form is validated or any password is written.
+        """
+        target = self.model._default_manager.filter(pk=unquote(str(id))).first()
+        if self._target_is_higher_tier(request.user, target):
+            raise PermissionDenied(
+                "You do not have permission to change this account's password."
+            )
+        return super().user_change_password(request, id, form_url)
 
     # Non-superusers may reassign roles but never grant user flags: is_staff
     # opens the admin door and is_superuser is the trust anchor. Read-only keeps
