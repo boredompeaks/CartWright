@@ -4,11 +4,9 @@ from django.db import migrations
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('orders', '0025_order_razorpay_order_minor_units'),
-        ('orders', '0025_orderitem_variant'),
+        ("orders", "0025_order_razorpay_order_minor_units"),
+        ("orders", "0025_orderitem_variant"),
     ]
 
-    operations = [
-    ]
+    operations = []
