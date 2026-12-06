@@ -1,8 +1,10 @@
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 
 from common.money import quantize_money
+from common.permissions import user_has_capability
 
-from .models import ProductVariant, products
+from .models import ProductVariant, StockMovement, products
 
 
 # task: T-20261120-009 — products may not import orders.serializers.MoneyField
@@ -39,8 +41,9 @@ class ProductSerializer(serializers.ModelSerializer):
     future model columns are never auto-exposed; the field set is pinned by a
     test.
 
-    ``price`` and ``stock`` are variant-derived, never read off the legacy
-    product columns: the variant table is the authority for the payload.
+    ``price`` and ``stock`` are variant-derived while variant rows exist. A
+    legacy product with no variant rows falls back to its own columns, so the
+    migration that added variant authority cannot erase it from the store.
     """
 
     # task: T-20261120-009
@@ -68,6 +71,11 @@ class ProductSerializer(serializers.ModelSerializer):
             "variants",
         ]
 
+    def _has_variant_rows(self, obj):
+        # task: T-20261206-001 — zero variant rows is the pre-V8 legacy shape;
+        # rows that exist but are all inactive stay unsellable, not legacy.
+        return bool(obj.variants.all())
+
     def _active_variants(self, obj):
         return [variant for variant in obj.variants.all() if variant.is_active]
 
@@ -78,11 +86,15 @@ class ProductSerializer(serializers.ModelSerializer):
         return [variant for variant in variants if variant.is_active]
 
     def get_price(self, obj):
+        if not self._has_variant_rows(obj):
+            return _money_string(obj.price)
         prices = [variant.price for variant in self._active_variants(obj)]
         prices = [price for price in prices if price is not None]
         return _money_string(min(prices)) if prices else None
 
     def get_stock(self, obj):
+        if not self._has_variant_rows(obj):
+            return obj.stock
         return sum(variant.stock for variant in self._active_variants(obj))
 
     def get_in_stock(self, obj):
@@ -148,6 +160,30 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
             names.add(key)
         return variants
 
+    @staticmethod
+    def _requested_active_stock(variants):
+        return sum(
+            variant.get("stock", 0)
+            for variant in variants
+            if variant.get("is_active", True)
+        )
+
+    def validate(self, attrs):
+        # task: T-20261206-001 — aggregate variant stock is the sellable
+        # quantity, so changing it is an inventory adjustment, not a
+        # catalogue-metadata edit.
+        variants = attrs.get("variants")
+        if self.instance is not None and variants is not None:
+            requested_stock = self._requested_active_stock(variants)
+            if requested_stock != self.instance.stock:
+                request = self.context.get("request")
+                user = getattr(request, "user", None)
+                if not user_has_capability(user, "inventory.adjust"):
+                    raise PermissionDenied(
+                        "You do not have permission to perform this action."
+                    )
+        return attrs
+
     def create(self, validated_data):
         variants = validated_data.pop("variants", None)
         product = super().create(validated_data)
@@ -159,7 +195,7 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
                 stock=product.stock,
             )
         else:
-            self._replace_variants(product, variants)
+            self._replace_variants(product, variants, opening=True)
         return product
 
     def update(self, instance, validated_data):
@@ -169,10 +205,32 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
             self._replace_variants(instance, variants)
         return instance
 
-    @staticmethod
-    def _replace_variants(product, variants):
+    def _replace_variants(self, product, variants, *, opening=False):
         """Replace the set, then refresh the legacy columns as a write-through
-        cache so a later product-level save cannot resurrect a stale value."""
+        cache so a later product-level save cannot resurrect a stale value.
+
+        An update's aggregate stock delta goes through ``adjust_stock`` so the
+        ledger and the inventory capability stay authoritative; creation is
+        the opening balance and stays ledger-exempt.
+        """
+        target_stock = self._requested_active_stock(variants)
+
+        if not opening:
+            delta = target_stock - product.stock
+            if delta:
+                # task: T-20261206-001 — never mutate sellable stock without
+                # the same capability and StockMovement row as the adjust
+                # endpoint. Run before replacing rows so the model's
+                # single-variant sync only touches rows about to be deleted.
+                request = self.context.get("request")
+                actor = getattr(request, "user", None)
+                product.adjust_stock(
+                    actor,
+                    delta,
+                    StockMovement.Reason.CORRECTION,
+                    "catalogue variant replacement",
+                )
+
         product.variants.all().delete()
         for payload in variants:
             ProductVariant.objects.create(product=product, **payload)
@@ -181,7 +239,10 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
             (variant.price for variant in active if variant.price is not None),
             default=product.price,
         )
-        product.stock = sum(variant.stock for variant in active)
-        products.objects.filter(pk=product.pk).update(
-            price=product.price, stock=product.stock
-        )
+        product.stock = target_stock
+        if opening:
+            products.objects.filter(pk=product.pk).update(
+                price=product.price, stock=product.stock
+            )
+        else:
+            products.objects.filter(pk=product.pk).update(price=product.price)
