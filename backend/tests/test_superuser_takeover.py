@@ -57,6 +57,13 @@ def code_after(device):
     return totp.hotp(device.secret, (device.last_used_counter or 0) + 1)
 
 
+class BrokenOutput:
+    """A stdout stand-in that fails on the first write."""
+
+    def write(self, message):
+        raise OSError("simulated output failure")
+
+
 class SuperuserTakeoverChainTests(ApiTestCase):
     """The admin half: a non-superuser cannot rewrite a superuser account."""
 
@@ -369,6 +376,21 @@ class SuperuserOutOfBandEnrollmentTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertIn("access", res.data)
+
+    def test_output_failure_rolls_back_so_a_retry_can_enroll(self):
+        with self.assertRaises(OSError):
+            call_command(
+                "enroll_superuser_mfa",
+                self.superuser.username,
+                stdout=BrokenOutput(),
+            )
+        self.assertFalse(TOTPDevice.objects.filter(user=self.superuser).exists())
+
+        out = StringIO()
+        call_command("enroll_superuser_mfa", self.superuser.username, stdout=out)
+        device = TOTPDevice.objects.get(user=self.superuser)
+        self.assertTrue(device.enabled)
+        self.assertIn(device.secret, out.getvalue())
 
     def test_command_refuses_non_superuser(self):
         admin_user = make_role_user(ROLE_ADMIN, "oob-admin")
