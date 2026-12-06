@@ -31,6 +31,7 @@ from common.money import quantize_money
 from products.models import StockReservation
 
 from .inventory import StockUnavailable, commit_order_sale
+from .maintenance import maintenance_active
 from .models import Order, OrderStatusEvent, PaymentEvent
 from .state import (
     PAYMENT_CAPTURED,
@@ -366,6 +367,20 @@ def _apply_captured(event, body):
             )
             return PaymentEvent.Outcome.REFUSED
 
+        if maintenance_active():
+            # Maintenance stops new money movement, not the record of money
+            # the provider has already captured. Every validation above has
+            # passed; the event row, its payload and the bound order are the
+            # durable queue, and reconciliation replays this same handler
+            # once the store reopens.
+            logger.info(
+                "Payment webhook %s: order %s capture deferred while the "
+                "store is in maintenance; recorded for reconciliation",
+                event.event_id,
+                order.id,
+            )
+            return PaymentEvent.Outcome.RECORDED
+
         previous_status = order.status
         # The sale belongs to orders.inventory, shared with the customer
         # callback, and runs BEFORE the capture state is written: the service's
@@ -518,6 +533,25 @@ def _apply_event(event, body):
     return PaymentEvent.Outcome.RECORDED
 
 
+def replay_recorded_event(event):
+    """Apply one durably recorded delivery; return its outcome.
+
+    The queue-and-reconcile counterpart of the maintenance gate: a capture
+    recorded while the store was closed keeps its payload and is replayed
+    through the same idempotent handler when the store reopens. Locks the
+    event row so two reconcilers cannot drain one delivery twice; an event
+    already applied or refused is left as it is. The stored payload is the
+    authority, so the caller supplies none.
+    """
+    with transaction.atomic():
+        locked = PaymentEvent.objects.select_for_update().get(pk=event.pk)
+        if locked.outcome != PaymentEvent.Outcome.RECORDED:
+            return locked.outcome
+        locked.outcome = _apply_event(locked, locked.payload)
+        locked.save(update_fields=["outcome", "order", "amount", "gateway_payment_id"])
+        return locked.outcome
+
+
 @api_view(["POST"])
 @permission_classes([AllowAny])
 # Server-to-server: the gateway sends no session cookie or bearer token, so this
@@ -640,13 +674,17 @@ def razorpay_webhook(request):
                     status=status.HTTP_200_OK,
                 )
         except IntegrityError:
-            if PaymentEvent.objects.filter(event_id=event_id).exists():
-                # A replay of an event already recorded: acknowledge it so the
-                # provider stops retrying, with no second order write or audit
-                # row.
+            existing = PaymentEvent.objects.filter(event_id=event_id).first()
+            if existing is not None:
+                # A redelivery may be the retry that drains a capture
+                # recorded while maintenance was on. The replay is
+                # idempotent, so an already-applied or refused row keeps
+                # its outcome and no second order write lands.
+                outcome = replay_recorded_event(existing)
                 logger.info(
-                    "Payment webhook %s: replay of an already-recorded event",
+                    "Payment webhook %s: replay of an already-recorded event (%s)",
                     event_id,
+                    outcome,
                 )
                 return Response(
                     {"status": "duplicate", "event_id": event_id},

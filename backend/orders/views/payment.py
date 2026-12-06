@@ -35,7 +35,7 @@ from ..state import (
     payment_transition_allowed,
 )
 
-# Checkout owns the maintenance gate both write doors share.
+# Checkout owns the HTTP adapter for the shared maintenance policy.
 from .checkout import _maintenance_gated
 
 logger = logging.getLogger(__name__)
@@ -145,6 +145,9 @@ def create_payment(request):
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
+# The gate runs before signature verification, order lookup or any write:
+# a closed store records no payment attempt and confirms no order.
+@_maintenance_gated
 def verify_payment(request):
 
     body = _object_body(request.data)

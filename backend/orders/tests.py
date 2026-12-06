@@ -4573,8 +4573,9 @@ class CouponUsageReservationRaceTests(TransactionTestCase):
 
 @tag("orders")
 class MaintenanceModeTests(OrderTestBase):
-    """AUD-012: the operator maintenance flag closes the two order write doors
-    before any write, keeps read surfaces up, and is read fresh per request."""
+    """AUD-012: the operator maintenance flag closes every order/payment write
+    door before any write, keeps read surfaces up, and is read fresh per
+    request."""
 
     def _set_maintenance(self, active):
         # Same app-registry read as the gate: this test module sits in the
@@ -4637,6 +4638,82 @@ class MaintenanceModeTests(OrderTestBase):
             0,
         )
 
+    def test_anonymous_checkout_gets_the_maintenance_refusal_first(self):
+        guest = self.fresh_client()
+        self.seed_session_cart([(self.product, 2)], client=guest)
+        self._set_maintenance(True)
+
+        res = guest.post(
+            "/api/orders/checkout/", self.checkout_payload(), format="json"
+        )
+
+        self.assertEqual(res.status_code, 503, res.data)
+        self.assertEqual(
+            res.data["error"],
+            "The store is temporarily unavailable for maintenance.",
+        )
+        self.assertEqual(Order.objects.count(), 0)
+        self.assertFalse(StockReservation.objects.exists())
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.ORDER_CREATED
+            ).exists()
+        )
+
+    def test_anonymous_payment_intent_is_refused_without_a_gateway_call(self):
+        gateway = self.razorpay_mock(order_id="order_MAINT_GUEST")
+        order = self.create_order()
+        self._set_maintenance(True)
+        guest = self.fresh_client()
+
+        res = guest.post("/api/orders/payment/", {"order_id": order.id}, format="json")
+
+        self.assertEqual(res.status_code, 401, res.data)
+        gateway.order.create.assert_not_called()
+        order.refresh_from_db()
+        self.assertIsNone(order.razorpay_order_id)
+
+    def test_verify_payment_is_refused_under_maintenance_before_any_write(self):
+        gateway = self.razorpay_mock(order_id="order_MAINT_VERIFY")
+        order = self.create_order()
+        intent = self.client.post(
+            "/api/orders/payment/", {"order_id": order.id}, format="json"
+        )
+        self.assertEqual(intent.status_code, 200, intent.data)
+        order.refresh_from_db()
+        gateway.utility.verify_payment_signature.reset_mock()
+        self._set_maintenance(True)
+
+        res = self.client.post(
+            "/api/orders/payment/verify/",
+            {
+                "order_id": order.id,
+                "razorpay_order_id": order.razorpay_order_id,
+                "razorpay_payment_id": "pay_MAINT",
+                "razorpay_signature": "sig",
+            },
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, 503, res.data)
+        gateway.utility.verify_payment_signature.assert_not_called()
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(order.payment_status, "pending")
+        self.assertIsNone(order.razorpay_payment_id)
+        self.assertIsNone(order.paid_at)
+        self.assertFalse(
+            OrderStatusEvent.objects.filter(
+                order=order, trigger=order_state.TRIGGER_PAYMENT_VERIFY
+            ).exists()
+        )
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                order=order,
+                event_type=AuditEvent.EventType.PAYMENT_VERIFIED,
+            ).exists()
+        )
+
     def test_maintenance_keeps_health_and_catalogue_reads_up(self):
         self._set_maintenance(True)
 
@@ -4670,6 +4747,8 @@ class MaintenanceModeTests(OrderTestBase):
         other_client = self.fresh_client()
         self.api_login("maintenance-other", client=other_client)
         Cart.objects.create(user=other)
+        guest_client = self.fresh_client()
+        self.seed_session_cart([(self.product, 1)], client=guest_client)
         self._set_maintenance(True)
 
         responses = (
@@ -4680,6 +4759,9 @@ class MaintenanceModeTests(OrderTestBase):
                 "/api/orders/checkout/",
                 self.checkout_payload(full_name="Other Person", pincode="999999"),
                 format="json",
+            ),
+            guest_client.post(
+                "/api/orders/checkout/", self.checkout_payload(), format="json"
             ),
             self.client.post(
                 "/api/orders/payment/", {"order_id": order.id}, format="json"

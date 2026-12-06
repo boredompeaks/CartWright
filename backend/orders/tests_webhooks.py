@@ -5,6 +5,7 @@ from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
+from django.apps import apps
 from django.core import mail
 from django.db import IntegrityError, transaction
 from django.db.models.query import QuerySet
@@ -30,7 +31,7 @@ from orders.state import (
     TRIGGER_PAYMENT_WEBHOOK,
     status_for_payment,
 )
-from orders.webhooks import razorpay_webhook
+from orders.webhooks import razorpay_webhook, replay_recorded_event
 from products.models import StockMovement, StockReservation, products
 
 WEBHOOK_URL = "/api/v1/webhooks/razorpay/"
@@ -510,6 +511,96 @@ class ReplayProtectionTests(WebhookTestCase):
         second = PaymentEvent.objects.get(event_id="evt_TEST0002")
         self.assertEqual(second.outcome, PaymentEvent.Outcome.REFUSED)
         self.assertEqual(PaymentEvent.objects.count(), 2)
+
+
+class MaintenanceModeWebhookTests(WebhookTestCase):
+    """A closed store records a signed capture but moves no money; the stored
+    delivery is replayed through the same handler when it reopens."""
+
+    def _set_maintenance(self, active):
+        # Same app-registry read as the gate: the orders layer may not import
+        # ops directly.
+        row = apps.get_model("ops", "SiteSettings").load()
+        row.maintenance_mode = active
+        row.save()
+        return row
+
+    def test_capture_is_recorded_and_not_applied_under_maintenance(self):
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+
+        response = self.deliver(self.capture_event(order), event_id="evt_MAINT_DEFER")
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["outcome"], PaymentEvent.Outcome.RECORDED)
+        event = PaymentEvent.objects.get(event_id="evt_MAINT_DEFER")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.RECORDED)
+        self.assertEqual(event.order, order)
+        self.assertEqual(event.amount, Decimal("1200.50"))
+        self.assertEqual(event.gateway_payment_id, "pay_TEST9")
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(order.payment_status, "pending")
+        self.assertIsNone(order.paid_at)
+        self.assertFalse(OrderStatusEvent.objects.exists())
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type__in=[
+                    AuditEvent.EventType.PAYMENT_VERIFIED,
+                    AuditEvent.EventType.ORDER_PAID,
+                ]
+            ).exists()
+        )
+        self.assertFalse(NotificationOutbox.objects.exists())
+
+    def test_recorded_capture_replays_through_the_same_handler(self):
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_MAINT_REPLAY")
+        event = PaymentEvent.objects.get(event_id="evt_MAINT_REPLAY")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.RECORDED)
+
+        self._set_maintenance(False)
+        outcome = replay_recorded_event(event)
+
+        self.assertEqual(outcome, PaymentEvent.Outcome.APPLIED)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        event.refresh_from_db()
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.APPLIED)
+
+        # The replay is the same idempotent handler: a second drain of the
+        # same row has no second effect.
+        self.assertEqual(replay_recorded_event(event), PaymentEvent.Outcome.APPLIED)
+        self.assertEqual(OrderStatusEvent.objects.count(), 1)
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.ORDER_PAID
+            ).count(),
+            1,
+        )
+
+    def test_redelivery_after_maintenance_reconciles_the_recorded_capture(self):
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        first = self.deliver(self.capture_event(order), event_id="evt_MAINT_RETRY")
+        self.assertEqual(first.json()["outcome"], PaymentEvent.Outcome.RECORDED)
+
+        self._set_maintenance(False)
+        second = self.deliver(self.capture_event(order), event_id="evt_MAINT_RETRY")
+
+        self.assertEqual(second.status_code, 200, second.content)
+        self.assertEqual(second.json()["status"], "duplicate")
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_MAINT_RETRY").outcome,
+            PaymentEvent.Outcome.APPLIED,
+        )
+        self.assertEqual(OrderStatusEvent.objects.count(), 1)
 
 
 class CaptureReconciliationTests(WebhookTestCase):
