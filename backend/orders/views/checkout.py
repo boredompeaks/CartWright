@@ -44,6 +44,7 @@ from ..access import (
     order_not_found,
     resolve_owned_order,
 )
+from ..inventory import valid_coupon_hold_count
 from ..models import Coupon, Order, OrderItem, OrderStatusEvent
 from ..serializers import CouponPreviewSerializer, OrderSerializer, money_string
 
@@ -612,6 +613,10 @@ def _reserve_coupon(coupon, order):
     still hold the coupon. Those rows ARE the reservations, so a rollback
     releases the slot without restoring a counter, and ``used_count`` stays
     the capture-time record of redemptions that the audit path reads.
+
+    A hold is bounded by the stock-reservation window and counts only orders
+    that can still capture: a captured order is already in ``used_count``,
+    and an abandoned pending one stops holding once its window lapses.
     """
     if coupon is None:
         return
@@ -622,16 +627,16 @@ def _reserve_coupon(coupon, order):
     if locked_coupon.usage_limit is None:
         return
 
-    held_by_other_orders = (
-        Order.objects.filter(coupon_id=locked_coupon.pk)
-        .exclude(pk=order.pk)
-        .exclude(status="cancelled")
-        .count()
-    )
-    if (
-        held_by_other_orders >= locked_coupon.usage_limit
-        or locked_coupon.used_count >= locked_coupon.usage_limit
-    ):
+    # A hold is an order that can still capture, so it has the same bounded
+    # life as the stock reservation minted beside it: an abandoned pending
+    # order stops consuming a slot once the window lapses, with no admin
+    # action. Captured orders are not holds -- used_count is their record --
+    # and a cancelled checkout holds nothing. The capture-time gate in
+    # commit_order_sale gives live holds priority over a lapsed one, so an
+    # aged order that later pays cannot take a slot a later checkout was
+    # admitted for.
+    held_by_other_orders = valid_coupon_hold_count(locked_coupon, exclude_order=order)
+    if locked_coupon.used_count + held_by_other_orders >= locked_coupon.usage_limit:
         raise _CouponUsageUnavailable
 
 

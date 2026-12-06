@@ -32,7 +32,12 @@ from common.models import AuditEvent
 from products.models import StockReservation, products
 
 from ..access import guest_token, order_not_found, owns_order, resolve_owned_order
-from ..inventory import StockUnavailable, commit_order_sale
+from ..inventory import (
+    CouponUsageExceeded,
+    StockUnavailable,
+    commit_order_sale,
+    coupon_capture_eligible,
+)
 from ..models import Coupon, Order, OrderStatusEvent
 
 # Failed-verify audit trigger and payment-dimension transition gate.
@@ -122,6 +127,19 @@ def create_payment(request):
         return Response(
             {"error": "This order cannot be paid"}, status=status.HTTP_400_BAD_REQUEST
         )
+
+    # Do not let a buyer pay an order whose coupon can no longer be captured
+    # (a lapsed hold whose slot another checkout took, an exhausted limit, or
+    # a coupon that is no longer valid). The capture gate remains the
+    # authority; this keeps the gateway from taking money the store would
+    # have to refuse and reconcile.
+    if order.coupon_id is not None:
+        coupon = order.coupon
+        if coupon is not None and not coupon_capture_eligible(coupon, order):
+            return Response(
+                {"error": "The coupon is no longer valid"},
+                status=status.HTTP_409_CONFLICT,
+            )
 
     client = razorpay.Client(
         auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET)
@@ -402,15 +420,7 @@ def verify_payment(request):
         if order.coupon_id is not None:
             coupon = Coupon.objects.select_for_update().get(pk=order.coupon_id)
             now = timezone.now()
-            if (
-                not coupon.active
-                or now < coupon.valid_from
-                or now > coupon.valid_until
-                or (
-                    coupon.usage_limit is not None
-                    and coupon.used_count >= coupon.usage_limit
-                )
-            ):
+            if not coupon_capture_eligible(coupon, order, now=now):
                 AuditEvent.record(
                     AuditEvent.EventType.PAYMENT_COUPON_INVALID,
                     actor=request.user,
@@ -467,6 +477,34 @@ def verify_payment(request):
 
             return Response(
                 {"error": "An item is no longer available in the requested quantity"},
+                status=status.HTTP_409_CONFLICT,
+            )
+        except CouponUsageExceeded as exceeded:
+            # The pre-check above holds this same coupon row lock across the
+            # sale writer, so this is defence in depth; answer exactly like
+            # that refusal rather than surfacing a 500.
+            AuditEvent.record(
+                AuditEvent.EventType.PAYMENT_COUPON_INVALID,
+                actor=request.user,
+                order=order,
+                detail={"coupon_id": exceeded.coupon_id},
+            )
+
+            logger.info(
+                "Payment verify failed: order %s coupon %s is at its usage "
+                "limit (%s/%s)",
+                order.id,
+                exceeded.coupon_id,
+                exceeded.used_count,
+                exceeded.usage_limit,
+            )
+
+            order.stock_reservations.filter(
+                status=StockReservation.Status.ACTIVE
+            ).update(status=StockReservation.Status.RELEASED)
+
+            return Response(
+                {"error": "The coupon is no longer valid"},
                 status=status.HTTP_409_CONFLICT,
             )
 

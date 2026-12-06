@@ -30,7 +30,7 @@ from common.models import AuditEvent
 from common.money import quantize_money
 from products.models import StockReservation
 
-from .inventory import StockUnavailable, commit_order_sale
+from .inventory import CouponUsageExceeded, StockUnavailable, commit_order_sale
 from .models import Order, OrderStatusEvent, PaymentEvent
 from .state import (
     PAYMENT_CAPTURED,
@@ -396,6 +396,35 @@ def _apply_captured(event, body):
                     "product_id": unavailable.product_id,
                     "requested": unavailable.requested,
                     "available": unavailable.available,
+                },
+            )
+            order.stock_reservations.filter(
+                status=StockReservation.Status.ACTIVE
+            ).update(status=StockReservation.Status.RELEASED)
+            return PaymentEvent.Outcome.REFUSED
+        except CouponUsageExceeded as exceeded:
+            # The checkout hold is the admission gate; this capture bypassed
+            # or outlived it. Refuse before the increment so the counter can
+            # never pass the limit, and leave the same reconciliation trail as
+            # the stock refusal above.
+            logger.info(
+                "Payment webhook %s: order %s coupon %s is at its usage "
+                "limit (%s/%s); the capture is recorded but nothing was sold",
+                event.event_id,
+                order.id,
+                exceeded.coupon_id,
+                exceeded.used_count,
+                exceeded.usage_limit,
+            )
+            AuditEvent.record(
+                AuditEvent.EventType.PAYMENT_COUPON_INVALID,
+                order=order,
+                detail={
+                    "event_id": event.event_id,
+                    "coupon_id": exceeded.coupon_id,
+                    "reason": "usage_limit_reached",
+                    "used_count": exceeded.used_count,
+                    "usage_limit": exceeded.usage_limit,
                 },
             )
             order.stock_reservations.filter(
