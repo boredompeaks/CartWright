@@ -121,7 +121,9 @@ class BackupTestCase(SimpleTestCase):
 
         def execute(self, sql):
             self.events.append(("execute", sql))
-            if "FROM pg_tables" in sql:
+            if sql.startswith("SET LOCAL lock_timeout"):
+                self.result = []
+            elif "FROM pg_tables" in sql:
                 self.result = [(name,) for name in MANIFEST_TABLES.splitlines()]
             elif "count(*)" in sql:
                 self.result = [(line,) for line in MANIFEST_COUNTS.splitlines()]
@@ -269,15 +271,19 @@ class PostgresBackupTests(BackupTestCase):
         self.assertTrue(any("FROM pg_tables" in sql for sql in queries))
         self.assertTrue(any("count(*)" in sql for sql in queries))
         self.assertTrue(any("pg_constraint" in sql for sql in queries))
-        # No user-table read may precede pg_dump on the exporting
-        # connection: a queued migration would otherwise deadlock with it.
+        self.assertTrue(
+            queries[0].startswith("SET LOCAL lock_timeout = 1000"),
+            queries[0],
+        )
+        # Manifest reads happen before pg_dump, so their ACCESS SHARE locks
+        # are held through the dump and a table rewrite cannot split the two.
         execute_indexes = [
             index
             for index, (kind, _) in enumerate(self.snapshot_events)
             if kind == "execute"
         ]
         self.assertTrue(execute_indexes)
-        self.assertGreater(min(execute_indexes), kinds.index("pg_dump"))
+        self.assertLess(max(execute_indexes), kinds.index("pg_dump"))
 
         dump_name = self.dumps()[0]
         manifest = json.loads(
@@ -373,9 +379,8 @@ class PostgresBackupTests(BackupTestCase):
         self.assertEqual(env["PGPORT"], "5432")
         self.assertEqual(env["PGDATABASE"], PROBE_DB)
         self.assertEqual(env["PGSSLMODE"], "require")
-        self.assertIn("-c lock_timeout=30000", env["PGOPTIONS"])
 
-    def test_pg_dump_lock_timeout_preserves_existing_pgoptions(self):
+    def test_pg_dump_uses_native_lock_wait_and_preserves_pgoptions(self):
         with (
             self.using_databases(default=POSTGRES_ENTRY),
             self.pg_dump(),
@@ -383,9 +388,10 @@ class PostgresBackupTests(BackupTestCase):
         ):
             self.run_command()
 
+        self.assertIn("--lock-wait-timeout=1000", self.pg_calls[-1]["argv"])
         options = self.pg_calls[-1]["env"]["PGOPTIONS"]
-        self.assertIn("-c statement_timeout=1000", options)
-        self.assertIn("-c lock_timeout=30000", options)
+        self.assertEqual(options, "-c statement_timeout=1000")
+        self.assertNotIn("lock_timeout", options)
 
     def test_a_failed_dumps_error_text_cannot_leak_the_password(self):
         with (

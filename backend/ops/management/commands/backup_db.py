@@ -40,9 +40,12 @@ SIGNATURES = {
 
 PG_CLIENT_HINT = "postgresql-client (pg_dump from a newer major also works)"
 
-# A migration queued behind the dump must not leave the dump waiting forever.
-# This applies to pg_dump's own table-lock waits; it does not truncate the dump.
-PG_DUMP_LOCK_TIMEOUT_MS = 30000
+# A migration queued behind the dump must not leave either the manifest reads
+# or pg_dump waiting forever. The bound is deliberately short: while a
+# migration waits for the exporter's locks, pg_dump and new writes queue
+# behind it, so failing fast lets them proceed instead of stalling checkouts.
+# This bounds lock waits only; it does not truncate the dump.
+BACKUP_LOCK_TIMEOUT_MS = 1000
 
 POSTGRES_ENGINE = "django.db.backends.postgresql"
 SQLITE_ENGINE = "django.db.backends.sqlite3"
@@ -389,15 +392,20 @@ class Command(BaseCommand):
         secrets = self._secrets(config)
         partial = Path(f"{destination}{PARTIAL_SUFFIX}")
         try:
-            # Exporting the snapshot takes no user-table lock. Start pg_dump
-            # BEFORE reading the manifest on this connection: a count read
-            # first would hold ACCESS SHARE on a table, a queued migration
-            # would wait for it, and pg_dump would wait for the migration.
-            # That cycle is invisible to PostgreSQL's deadlock detector
-            # because this process waits for pg_dump, not for a database lock.
-            # The reads below still use the same exported snapshot, so the
-            # manifest describes exactly what the dump contains.
+            # Read the manifest on this transaction before the dump starts,
+            # so its ACCESS SHARE locks are held through pg_dump as well. A
+            # schema rewrite cannot then slip between the dump and the counts
+            # and leave the old snapshot reading a new, empty relfilenode.
+            # pg_dump uses the same exported snapshot. A queued migration can
+            # still make pg_dump wait behind it, but its native lock-wait
+            # timeout turns that into a failed backup, not an unbounded hang.
             with artifact.pg_snapshot(alias) as (snapshot, cursor):
+                # The manifest reads below take the table locks, so their
+                # waits need the same bound as pg_dump's. SET LOCAL scopes
+                # it to this transaction; the native flag covers the child.
+                cursor.execute(f"SET LOCAL lock_timeout = {BACKUP_LOCK_TIMEOUT_MS}")
+                tables = self._count_tables_postgres(alias, cursor=cursor)
+                foreign_keys = artifact.fk_rows_from_cursor(cursor)
                 with open(partial, "wb") as handle:
                     # stdout is the file, so the dump never passes through this
                     # process's memory or its own output buffer.
@@ -414,8 +422,6 @@ class Command(BaseCommand):
                         f"{completed.returncode} and no dump was kept. "
                         f"{self._pg_error(completed, secrets)}"
                     )
-                tables = self._count_tables_postgres(alias, cursor=cursor)
-                foreign_keys = artifact.fk_rows_from_cursor(cursor)
             os.replace(partial, destination)
         except CommandError:
             self._discard_artifacts(destination)
@@ -446,6 +452,8 @@ class Command(BaseCommand):
 
         ``--snapshot`` is what makes the dump and the manifest the same
         instant: the id comes from the transaction that reads the counts.
+        ``--lock-wait-timeout`` is native to pg_dump; a ``PGOPTIONS``
+        lock_timeout is reset by the client's connection setup.
         """
         argv = [
             binary,
@@ -453,6 +461,7 @@ class Command(BaseCommand):
             "--no-owner",
             "--no-privileges",
             "--no-password",
+            f"--lock-wait-timeout={BACKUP_LOCK_TIMEOUT_MS}",
         ]
         if snapshot:
             argv.append(f"--snapshot={snapshot}")
@@ -460,13 +469,7 @@ class Command(BaseCommand):
 
     @staticmethod
     def _pg_environment(config):
-        """The child environment: the parent's, plus the libpq connection.
-
-        ``lock_timeout`` is appended, not substituted: pg_dump must fail
-        rather than queue indefinitely behind a schema migration, and an
-        existing ``PGOPTIONS`` may carry TLS or statement settings the
-        deployment needs. The last ``-c`` for a setting wins in PostgreSQL.
-        """
+        """The child environment: the parent's, plus the libpq connection."""
         environment = dict(os.environ)
         options = config.get("OPTIONS") or {}
         for variable, value in (
@@ -481,9 +484,6 @@ class Command(BaseCommand):
         ):
             if value:
                 environment[variable] = str(value)
-        lock_timeout = f"-c lock_timeout={PG_DUMP_LOCK_TIMEOUT_MS}"
-        existing = (environment.get("PGOPTIONS") or "").strip()
-        environment["PGOPTIONS"] = f"{existing} {lock_timeout}".strip()
         return environment
 
     @staticmethod

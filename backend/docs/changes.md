@@ -4,11 +4,15 @@ Running log of repo-level changes. Keep updated with every commit that matters. 
 
 ## 2026-12-06 — NEW-P1-12: review follow-up: lock-safe dumps and drill selection (#55)
 
-- `backup_db` starts `pg_dump` on the exported snapshot before reading any
-  manifest table on the exporting connection, and gives it a 30-second
-  `lock_timeout`. A queued migration can no longer leave the dump, migration
-  and later readers waiting in a cycle; a lock timeout fails the backup
-  without publishing an artifact.
+- `backup_db` reads the manifest on the exporting transaction before
+  `pg_dump`, so its table locks are held through the dump and a schema rewrite
+  cannot split the artifact from its counts. It passes `pg_dump` the native
+  `--lock-wait-timeout=1000`, and sets the same local bound on the exporting
+  transaction: a queued migration cannot leave the backup, pg_dump, or the
+  writes queued behind that migration waiting more than about a second. A
+  lock timeout fails the backup without publishing an artifact. A `PGOPTIONS`
+  `lock_timeout` is not a substitute - the PostgreSQL 17/18 client resets it
+  during connection setup.
 - `restore_drill --simulate-failure` tries tables no foreign key references
   before parent tables, and continues after a foreign-key rejection (each
   `psql` call is its own transaction). If no populated row can be removed it
@@ -20,8 +24,11 @@ Running log of repo-level changes. Keep updated with every commit that matters. 
   and `--no-deps` on `cartwright-net`; other hosts keep the bundled database.
   `RESTORE_DRILL_TOPOLOGY=auto|base|uat` selects explicitly.
 
-Verified: 166 targeted ops tests pass; the full SQLite suite runs 2916 tests
-`OK (skipped=3, expected failures=2)`; the 181 doc-claims tests pass.
+Verified: 166 targeted ops tests pass; the full suite runs 2916 tests `OK`
+on SQLite (skipped=3, expected failures=2) and PostgreSQL (expected
+failures=2); the 181 doc-claims tests pass. The native lock wait was also
+checked against a real PostgreSQL 17 table lock: `pg_dump` exited non-zero
+after about one second instead of waiting for the lock.
 
 ## 2026-12-05 — NEW-P1-12: monthly schedule and fail-closed cleanup (#55)
 

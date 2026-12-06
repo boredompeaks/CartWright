@@ -60,10 +60,14 @@ ephemeral database in place after a failure for inspection; the name is
 printed and it is always dropped after a pass. The manifest is read from the
 dump's own snapshot (`pg_dump --snapshot` on PostgreSQL, the copied file on
 sqlite), so a write committed while the dump runs cannot make a good backup
-look short. On PostgreSQL, `pg_dump` starts before any user-table count is read
-on the exporting connection, and its table-lock wait is bounded, so a queued
-schema migration cannot leave the backup and migration waiting on each other.
-The manifest names the artifact it describes and records its
+look short. On PostgreSQL, the manifest reads run first inside the exporting
+transaction, so their table locks are held through `pg_dump`: a schema rewrite
+cannot slip between the dump and the counts. `pg_dump`'s native
+`--lock-wait-timeout=1000` bounds the wait when a migration is already queued,
+and the exporting transaction sets the same one-second bound for its manifest
+reads, so the backup fails and publishes nothing instead of hanging. The
+one-second bound also keeps a queued migration from stalling checkout writes
+behind the dump for a long timeout. The manifest names the artifact it describes and records its
 SHA-256, so a stale manifest cannot supply the expectations; renaming a dump
 is safe when its manifest is renamed with it, because the content hash still
 matches.
