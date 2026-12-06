@@ -369,10 +369,15 @@ class GuestIdempotencyReplayTests(GuestIdempotencyTestBase):
             client=self.second_guest_session(), key="guest-key-001"
         )
 
-        self.assertEqual(replay.status_code, 200, replay.data)
-        self.assertEqual(replay.data["id"], first.data["id"])
+        # A different browser session has no proof of the original order:
+        # the email + key are not ownership, so the replay is a uniform miss
+        # and discloses no order body or token.
+        self.assertEqual(replay.status_code, 404, replay.data)
+        self.assertNotIn("id", replay.data)
         self.assertNotIn("guest_token", replay.data)
+        self.assertNotIn("order_number", replay.content.decode())
         self.assertNotIn(token, replay.content.decode())
+        self.assertEqual(replay.data["error"], "Order not found")
         self.assert_single_order()
 
     def test_keyed_replay_after_settlement_has_no_token(self):
@@ -404,9 +409,13 @@ class GuestIdempotencyReplayTests(GuestIdempotencyTestBase):
             guest_email="a@b.co",
         )
 
-        self.assertEqual(replay.status_code, 200, replay.data)
-        self.assertEqual(replay.data["id"], first.data["id"])
+        # Canonicalization still selects the same guest row, but a fresh
+        # session has no ownership proof, so it cannot read that row.
+        self.assertEqual(replay.status_code, 404, replay.data)
+        self.assertNotIn("id", replay.data)
         self.assertNotIn("guest_token", replay.data)
+        self.assertNotIn("order_number", replay.content.decode())
+        self.assertEqual(replay.data["error"], "Order not found")
         self.assert_single_order()
 
 

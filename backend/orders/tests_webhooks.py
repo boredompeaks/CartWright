@@ -1445,7 +1445,10 @@ class WebhookCouponUsageTests(WebhookTestCase):
             PaymentEvent.Outcome.REFUSED,
         )
         second.refresh_from_db()
-        self.assertEqual(second.payment_status, "pending")
+        # The money is captured and held for reconciliation/refund; it is
+        # no longer a silently pending, unreferenced charge.
+        self.assertEqual(second.payment_status, "captured")
+        self.assertEqual(second.razorpay_payment_id, "pay_TEST10")
         second_product.refresh_from_db()
         self.assertEqual(second_product.stock, 10)
 
@@ -1665,7 +1668,8 @@ class CouponCaptureLimitTests(WebhookTestCase):
         self.assertEqual(coupon.used_count, 1)
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
-        self.assertEqual(order.payment_status, "pending")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
         product.refresh_from_db()
         self.assertEqual(product.stock, 10)
 
@@ -1674,6 +1678,7 @@ class CouponCaptureLimitTests(WebhookTestCase):
         self.assertEqual(event.order, order)
         self.assertEqual(event.detail["coupon_id"], coupon.pk)
         self.assertEqual(event.detail["reason"], "usage_limit_reached")
+        self.assertEqual(event.detail["settlement"], "held_for_refund")
         self.assertEqual(event.detail["used_count"], 1)
         self.assertEqual(event.detail["usage_limit"], 1)
         self.assertEqual(self.over_limit_events().count(), 0)
@@ -1711,7 +1716,7 @@ class CouponCaptureLimitTests(WebhookTestCase):
             PaymentEvent.Outcome.APPLIED,
         )
         expired.refresh_from_db()
-        self.assertEqual(expired.payment_status, "pending")
+        self.assertEqual(expired.payment_status, "captured")
         valid.refresh_from_db()
         self.assertEqual(valid.payment_status, "captured")
 

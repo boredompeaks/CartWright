@@ -165,9 +165,15 @@ class GuestCheckoutCreationTests(GuestCheckoutCreationTestBase):
         self.seed_session_cart([(self.product, 2)], client=other_session)
         duplicate = self.guest_post(client=other_session, guest_email="a@b.co")
 
-        self.assertEqual(duplicate.status_code, 200, duplicate.data)
-        self.assertEqual(duplicate.data["id"], order.id)
+        # The canonical email selects the same guest owner, but a fresh
+        # session has no token or session proof, so the replay does not
+        # disclose the existing order.
+        self.assertEqual(duplicate.status_code, 404, duplicate.data)
+        self.assertNotIn("id", duplicate.data)
         self.assertNotIn("guest_token", duplicate.data)
+        self.assertNotIn("order_number", duplicate.content.decode())
+        self.assertNotIn("full_name", duplicate.content.decode())
+        self.assertEqual(duplicate.data["error"], "Order not found")
         self.assertEqual(Order.objects.count(), 1)
 
     def test_missing_invalid_and_over_length_emails_are_refused_without_writes(self):

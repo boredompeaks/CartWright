@@ -25,12 +25,31 @@ def guest_token(request):
     """The presented guest credential, stripped, or ``""`` when absent.
 
     An over-width value can never match a stored token, so it is normalized to
-    ``""`` before any comparison or index lookup.
+    ``""`` before any comparison or index lookup. A non-ASCII value is
+    rejected the same way: ``secrets.compare_digest`` raises on non-ASCII
+    ``str``, and an attacker-controlled header must not turn that into a 500
+    (or an existence oracle) on one order while unknown orders answer 404.
+    (task: T-20261206-002)
     """
     token = (request.headers.get(GUEST_TOKEN_HEADER) or "").strip()
     if len(token) > GUEST_TOKEN_MAX_LENGTH:
         return ""
+    if not token.isascii():
+        return ""
     return token
+
+
+def _tokens_match(stored, presented):
+    """Constant-time token comparison that cannot raise on bad input.
+
+    ``compare_digest`` accepts ASCII ``str`` only; a stored legacy value may be
+    non-ASCII even when the presented header is rejected above, so the
+    comparison itself stays total and answers False. (task: T-20261206-002)
+    """
+    try:
+        return secrets.compare_digest(stored, presented)
+    except TypeError:
+        return False
 
 
 def owns_order(request, order):
@@ -38,11 +57,9 @@ def owns_order(request, order):
     user = getattr(request, "user", None)
     if user is not None and user.is_authenticated and order.user_id == user.id:
         return True
-    return (
-        order.user_id is None
-        and order.guest_token is not None
-        and secrets.compare_digest(order.guest_token, guest_token(request))
-    )
+    if order.user_id is not None or order.guest_token is None:
+        return False
+    return _tokens_match(order.guest_token, guest_token(request))
 
 
 def resolve_owned_order(request, order_id):
