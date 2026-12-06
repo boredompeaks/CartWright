@@ -2,6 +2,168 @@
 
 Running log of repo-level changes. Keep updated with every commit that matters. (Source-code behavior is unchanged as of this entry — audit only.)
 
+## 2026-12-06 — NEW-P1-12: review follow-up: lock-safe dumps and drill selection (#55)
+
+- `backup_db` reads the manifest on the exporting transaction before
+  `pg_dump`, so its table locks are held through the dump and a schema rewrite
+  cannot split the artifact from its counts. It passes `pg_dump` the native
+  `--lock-wait-timeout=1000`, and sets the same local bound on the exporting
+  transaction: a queued migration cannot leave the backup, pg_dump, or the
+  writes queued behind that migration waiting more than about a second. A
+  lock timeout fails the backup without publishing an artifact. A `PGOPTIONS`
+  `lock_timeout` is not a substitute - the PostgreSQL 17/18 client resets it
+  during connection setup.
+- `restore_drill --simulate-failure` tries tables no foreign key references
+  before parent tables, and continues after a foreign-key rejection (each
+  `psql` call is its own transaction). If no populated row can be removed it
+  fails rather than reporting a pass.
+- `scripts/restore-drill.sh` considers only the backup writer's stamped
+  filenames, including its same-second `-N` collision suffix, so an archived
+  `cartwright-archive.dump` cannot mask a newer dump. It also mirrors the release
+  topology: a host with the UAT `cartwright-pg` container uses `compose.uat.yml`
+  and `--no-deps` on `cartwright-net`; other hosts keep the bundled database.
+  `RESTORE_DRILL_TOPOLOGY=auto|base|uat` selects explicitly.
+
+Verified: 166 targeted ops tests pass; the full suite runs 2916 tests `OK`
+on SQLite (skipped=3, expected failures=2) and PostgreSQL (expected
+failures=2); the 181 doc-claims tests pass. The native lock wait was also
+checked against a real PostgreSQL 17 table lock: `pg_dump` exited non-zero
+after about one second instead of waiting for the lock.
+
+## 2026-12-05 — NEW-P1-12: monthly schedule and fail-closed cleanup (#55)
+
+The ticket's remaining acceptance items:
+
+- `scripts/restore-drill.sh` plus a monthly cron entry (03:30 on the 1st) in
+  the deploy runbook: it picks the newest dump, requires its manifest, runs
+  the real drill, and exits non-zero on any failure.
+- `_from_backup` drops the ephemeral target in a `finally` block, so
+  SIGINT/SystemExit cannot orphan it; `--keep-target` still applies only to
+  verification failures. A failed `dropdb` now raises and the drill exits
+  non-zero instead of printing PASSED.
+- Manifests must carry `artifact_sha256`; legacy/name-only manifests are
+  refused, and the hash is verified for every manifest.
+- `verify` compares the restored catalog's foreign-key constraints against
+  the manifest, so a restore that lost a constraint fails even when the row
+  data happens to satisfy it.
+- The branch is merged with current `spec-comp` (3880b4a), which carries the
+  #127 successor-map fix; the 181 doc-claims tests pass.
+
+Verified: 133 targeted tests pass; the full backend suite runs 2909 tests
+`OK (skipped=3, expected failures=2)`; the 181 doc-claims tests pass. On the
+pre-fix PR head `9c80ee3` the same test files produce 12 failures and 5 errors.
+
+## 2026-12-04 — NEW-P1-12 follow-up: the real failure path and renamed artifacts (#55)
+
+Two gaps reported after the first follow-up:
+
+- `restore_drill --from-backup --simulate-failure` passed unchanged because
+  `_from_backup` never read the flag. It now deletes one row from the restored
+  copy (using the counts the first verification read) and re-verifies, so the
+  documented failure path exercises the real artifact and exits non-zero.
+- A dump renamed away from the name in its manifest became unverifiable even
+  though the bytes were intact. Manifests now record `artifact_sha256`; the
+  drill verifies the content hash when present, so a dump renamed together
+  with its manifest still verifies, while a manifest from different bytes is
+  refused even if the filename matches. Manifests written before the hash
+  existed still fall back to the artifact name.
+
+Verified: 114 targeted tests pass; the full backend suite runs 2888 tests
+`OK (skipped=3, expected failures=2)`. On the unfixed PR head the same test
+files produce 17 failures and 7 errors.
+
+## 2026-12-04 — NEW-P1-12 follow-up: the manifest belongs to the dump (#55)
+
+Review of the real-artifact drill found correctness and operational gaps in
+the first version. Each is fixed with a test that fails on the unfixed head
+and passes here.
+
+- `backup_db` now holds a repeatable-read transaction, exports
+  `pg_export_snapshot()`, and passes `--snapshot` to `pg_dump`; the manifest's
+  table counts and foreign keys are read on that same transaction. sqlite
+  counts come from the copy the backup just wrote. A write committed while the
+  dump runs is now in neither half, so a live store cannot make a good backup
+  look short.
+- `prune` removes `<dump>.manifest.json` with its dump and sweeps manifests
+  whose dump is already gone, including through `--prune-only`. The tests now
+  list manifests explicitly instead of filtering them out of the directory.
+- `Manifest.load` records the `artifact` field and `restore_drill
+  --from-backup` refuses a manifest that does not name the dump it was given,
+  so a stale manifest cannot supply the expectations.
+- Malformed manifests (non-object JSON, non-integer counts, malformed or
+  unparseable foreign-key rows) raise `ArtifactError` instead of silently
+  yielding zero checks. `verify` no longer swallows a foreign-key query
+  failure or counts a check that did not run, and its count fallback asks
+  `pg_tables` what exists so a connection failure is not reported as "tables
+  missing from the restore".
+- A manifest write failure removes the dump, preserving
+  `scripts/backup.sh`'s "non-zero exit means no dump was kept" contract. The
+  runbook's manual-`pg_dump` workaround now states that it writes no manifest
+  and therefore cannot be verified by `--from-backup`.
+- The no-op cleanup test now patches the functions the command actually calls
+  and asserts one create and one drop.
+
+Verified: 109 targeted tests pass; the full backend suite runs 2883 tests
+`OK (skipped=3, expected failures=2)`. On the unfixed PR head the same test
+files produce 15 failures and 5 errors.
+
+## 2026-12-04 — NEW-P1-12: the restore drill finally opens the backup (#55)
+
+`restore_drill` rehearsed Django's serialisation round-trip — `dumpdata` into a
+freshly migrated throwaway database — so it could not detect a truncated or
+corrupt `pg_dump` artifact. Its own docstring claimed it did. The maintainer's
+re-verification narrowed the gap to exactly that: *"the remaining gap is that
+the rehearsal does not exercise the real backup file."*
+
+- `backend/ops/backup_artifact.py` (new) — the artifact half: `sniff` (refuses
+  a non-`PGDMP` or zero-byte file before any subprocess runs), `Manifest`
+  (refuses a missing or table-less manifest), `check_target_name` (a restore
+  target must start with `restore_drill_verify_`), `pg_restore_into`,
+  `verify`, and libpq `PG*` environment plumbing so the connection never
+  reaches an argv or a log line.
+- `backend/ops/management/commands/backup_db.py` — writes
+  `<dump>.manifest.json` beside every dump: exact `count(*)` per public table
+  from the same database at the moment the dump finished, plus every foreign
+  key with its `pg_get_constraintdef` text. Postgres counts come from `psql`;
+  the sqlite path counts through `sqlite3`.
+- `backend/ops/management/commands/restore_drill.py` — new `--from-backup`,
+  `--manifest` and `--keep-target`. It `pg_restore`s the real artifact into an
+  ephemeral database it creates and drops, then compares every table against
+  the manifest and checks every foreign key **from the manifest, not from the
+  restored copy** — an archive that lost a constraint would otherwise have that
+  check silently skipped, and a skipped check reads exactly like a pass.
+- `backend/tests/test_restore_drill_backup.py` (new, 28 tests) +
+  `tests/test_backup_db.py` harness updated for the manifest's three reads.
+
+Two defects this found in itself, both fixed and pinned:
+
+1. Counting NULL foreign keys as dangling. `MATCH SIMPLE` means a NULL FK is
+   satisfied; every guest order has a NULL `user_id` and most orders have no
+   coupon, so the first version failed almost every real archive. The SQL now
+   requires every child column to be non-NULL.
+2. Reading the constraint list from the restored database. A dump taken from a
+   schema missing a constraint, or a partial restore, then skipped the FK check
+   entirely. The list now comes from the manifest, which is where the
+   expectation belongs.
+
+Verified on PostgreSQL 18.6 against a real 288 KB custom-format dump of a
+seeded database (4 orders, 4 items, 1 product, 1 variant, 275-287 rows across
+38 tables, 49 foreign keys):
+
+| Case | Result |
+|:--|:--|
+| intact archive + its manifest | PASS, exit 0 |
+| truncated archive | FAIL, exit 1 — `pg_restore: end of file` |
+| zero-byte file | refused before any subprocess, exit 1 |
+| non-custom-format file | refused by the magic sniff |
+| missing manifest | refused, and it names `backup_db` |
+| manifest claiming 3 more orders | FAIL naming `orders_order: backup had 7, restore has 4` |
+| archive with a dangling coupon reference | FAIL naming the FK and the row count |
+
+No `restore_drill_verify_*` database survived any path, including the failures.
+API and runtime behaviour are unchanged; nothing in the request path was touched.
+
+
 ## 2026-09-18 — Phase 5 test suite (39 unit + 12 e2e implemented, coverage gate live)
 
 Per `docs/test-gaps.md` and `docs/fix-plan.md` Phase 5. Final state: **178 tests, all passing, 100.00% coverage** (`coverage report` gate at `fail_under = 90`).

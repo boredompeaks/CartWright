@@ -78,7 +78,7 @@ Duplicates mapped (not rebuilt): #52/#62 -> PRISTINE-13, #58 -> PRISTINE-08, F-0
 | NEW-P1-9 | CODEOWNERS + branch protection with required checks | #59 | PENDING(INFRA) | .github/CODEOWNERS new; spec-comp unprotected (404) |
 | NEW-P1-10 | Revenue net of refunds (or relabel gross) | #57 | PENDING | ops/services.py:20,53-63 |
 | NEW-P1-11 | Off-host encrypted backup + missing-backup alert | #56 | PENDING(INFRA) | backend/ops/management/commands/backup_db.py:68-77, scripts/backup.sh:7,12 |
-| NEW-P1-12 | Real pg_restore drill + manifest | #55 | PENDING | restore_drill.py:148-174 |
+| NEW-P1-12 | Real pg_restore drill + manifest | #55 | DONE | `restore_drill --from-backup` + `ops/backup_artifact.py`; manifest written by backup_db |
 | NEW-P1-13 | Prod security defaults (HSTS/SSL/cookies) + deploy check | V-06 remainder | PENDING | settings.py:1670-1713 |
 
 ## Queue order (P0 first, then money, security, ops, arch; max 2 suites)
