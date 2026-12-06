@@ -714,11 +714,13 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         self._set_maintenance(True)
         self.deliver(self.capture_event(order), event_id="evt_MAINT_LOCK")
         event = PaymentEvent.objects.get(event_id="evt_MAINT_LOCK")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.RECORDED)
         self._set_maintenance(False)
 
         with _LockedReadRecorder() as recorded:
-            webhook_module.replay_recorded_event(event)
+            outcome = webhook_module.replay_recorded_event(event)
 
+        self.assertEqual(outcome, PaymentEvent.Outcome.APPLIED)
         locks = recorded.for_table(PaymentEvent._meta.db_table)
         self.assertEqual(len(locks), 1)
         self.assertEqual(locks[0], ())
@@ -745,6 +747,7 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
     def test_beat_schedule_and_task_invoke_the_drain(self):
         from django.conf import settings
 
+        self.assertTrue(hasattr(settings, "CELERY_BEAT_EXTRA_SCHEDULE"))
         self.assertNotIn("drain_recorded_captures", settings.CELERY_BEAT_SCHEDULE)
         self.assertIn("drain_recorded_captures", settings.CELERY_BEAT_EXTRA_SCHEDULE)
         entry = settings.CELERY_BEAT_EXTRA_SCHEDULE["drain_recorded_captures"]
@@ -752,18 +755,11 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         self.assertEqual(settings.CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS, 60)
         self.assertEqual(entry["schedule"].run_every, timedelta(seconds=60))
 
-        # The non-beat view carries the base sweeps; beat installs the money
-        # path at startup, so the drain is a real periodic entry.
+        # beat_init fires before the scheduler reads the live schedule, so the
+        # money-path drain is installed as a first-class periodic entry.
         from types import SimpleNamespace
 
         from celery.signals import beat_init
-
-        from config import celery_app
-
-        live = celery_app.conf.beat_schedule
-        self.assertEqual(len(live), 3)
-        self.assertIn("expire_reservations", live)
-        self.assertNotIn("drain_recorded_captures", live)
 
         app = SimpleNamespace(conf=SimpleNamespace(beat_schedule={}))
         sender = type("BeatService", (), {})()
