@@ -377,6 +377,20 @@ class VerifyEmailTests(ApiTestCase):
         user.refresh_from_db()
         self.assertFalse(user.is_active)
 
+        # T-20261206-003: pair the cross-purpose refusal with the matching
+        # purpose's success, so a blanket rejection cannot satisfy the pin.
+        valid = self.client.post(
+            "/api/accounts/verify-email/",
+            {
+                "uid": _encoded_user_id(user),
+                "token": email_verification_token_generator.make_token(user),
+            },
+            format="json",
+        )
+        self.assertEqual(valid.status_code, 200, valid.data)
+        user.refresh_from_db()
+        self.assertTrue(user.is_active)
+
     def test_shared_default_token_rejected(self):
         # A token minted before purpose separation must not stay valid: the
         # old shared generator is exactly the cross-flow credential this fix
@@ -619,6 +633,21 @@ class PasswordResetTests(ApiTestCase):
         self.assertEqual(res.status_code, 400, res.data)
         user.refresh_from_db()
         self.assertTrue(user.check_password("S3cure-Passphrase!"))
+
+        # T-20261206-003: the reset purpose's own token must still succeed;
+        # otherwise rejecting every purpose would make this test vacuous.
+        valid = self.client.post(
+            "/api/accounts/password-reset/confirm/",
+            {
+                "uid": _encoded_user_id(user),
+                "token": password_reset_token_generator.make_token(user),
+                "password": "N3w-Passphrase-99",
+            },
+            format="json",
+        )
+        self.assertEqual(valid.status_code, 200, valid.data)
+        user.refresh_from_db()
+        self.assertTrue(user.check_password("N3w-Passphrase-99"))
 
     def test_shared_default_token_rejected(self):
         # The old shared generator is no longer a valid reset credential.
