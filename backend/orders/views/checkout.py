@@ -747,34 +747,11 @@ def _guest_replay_refused(user, request, order, cart):
     return user is None and not _guest_replay_proof(user, request, order, cart)
 
 
-def _adopt_duplicate_key(duplicate, owner, idempotency_key, user):
-    """Bind ``idempotency_key`` to a still-keyless duplicate, if it wins.
+def _bind_key_if_keyless(duplicate, idempotency_key):
+    """Conditional UPDATE that binds a key only while the row is keyless.
 
     task: T-20261206-002
-    The conditional UPDATE is the cross-session authority: two sessions can
-    both have loaded a keyless candidate and refreshed before either commits,
-    and a plain save would let the later writer overwrite the first key's
-    binding. The loser leaves the binding untouched and falls through to its
-    own keyed probe/create path.
     """
-    # task: T-20261120-006
-    # An account serializes key adoption on its user row. A guest has no
-    # user row to lock (and must never lock one anonymously); its cart row
-    # is already locked, while the (guest_email, key) unique constraint is
-    # the cross-session authority.
-    if user is not None:
-        User.objects.select_for_update().get(pk=user.pk)
-
-    duplicate.refresh_from_db(fields=["idempotency_key"])
-
-    # task: IDEM-20261117-local-001
-    # The user-row lock excludes every other keyed writer, so a key that
-    # already owns an order is read here, never re-bound: the keyed probe
-    # that follows answers with that order.
-    if duplicate.idempotency_key is not None:
-        return
-    if Order.objects.filter(**owner, idempotency_key=idempotency_key).exists():
-        return
     bound = Order.objects.filter(pk=duplicate.pk, idempotency_key__isnull=True).update(
         idempotency_key=idempotency_key
     )
@@ -836,7 +813,26 @@ def _collapse_onto_duplicate(
         )
         return order_not_found()
 
-    _adopt_duplicate_key(duplicate, owner, idempotency_key, user)
+    if duplicate.idempotency_key is None:
+        # task: T-20261120-006
+        # An account serializes key adoption on its user row. A guest has no
+        # user row to lock (and must never lock one anonymously); its cart row
+        # is already locked, while the (guest_email, key) unique constraint is
+        # the cross-session authority.
+        if user is not None:
+            User.objects.select_for_update().get(pk=user.pk)
+
+        duplicate.refresh_from_db(fields=["idempotency_key"])
+
+        # task: IDEM-20261117-local-001
+        # The user-row lock excludes every other keyed writer, so a key that
+        # already owns an order is read here, never re-bound: the keyed probe
+        # that follows answers with that order.
+        if duplicate.idempotency_key is None and not (
+            Order.objects.filter(**owner, idempotency_key=idempotency_key).exists()
+        ):
+            _bind_key_if_keyless(duplicate, idempotency_key)
+
     return None
 
 

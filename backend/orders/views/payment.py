@@ -188,37 +188,41 @@ def _expected_minor_units(order):
     return to_minor_units(order.total_amount, order.currency)
 
 
-def _payment_binding_rejection(request, order, gateway_order_id, payment_id):
-    """The reference/scale refusal for ``order``, or ``None`` to continue.
+def _reference_mismatch_response(request, order, gateway_order_id, payment_id):
+    """The refusal for a gateway order id that is not this order's.
 
     task: T-20261206-002
-    Browser verify must reject exactly the bindings the capture webhook would
-    reject: a gateway order id that is not the order's, and an intent whose
-    minor-unit amount is not the order's current total at its currency scale.
     """
-    if order.razorpay_order_id != gateway_order_id:
-        AuditEvent.record(
-            AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
-            actor=request.user,
-            order=order,
-            detail={
-                "claimed_razorpay_order_id": gateway_order_id,
-                "razorpay_payment_id": payment_id,
-            },
-        )
+    AuditEvent.record(
+        AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+        actor=request.user,
+        order=order,
+        detail={
+            "claimed_razorpay_order_id": gateway_order_id,
+            "razorpay_payment_id": payment_id,
+        },
+    )
 
-        logger.warning(
-            "Payment verify failed: order %s is bound to gateway order %s, not %s",
-            order.id,
-            order.razorpay_order_id,
-            gateway_order_id,
-        )
+    logger.warning(
+        "Payment verify failed: order %s is bound to gateway order %s, not %s",
+        order.id,
+        order.razorpay_order_id,
+        gateway_order_id,
+    )
 
-        return Response(
-            {"error": "Payment does not belong to this order"},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+    return Response(
+        {"error": "Payment does not belong to this order"},
+        status=status.HTTP_400_BAD_REQUEST,
+    )
 
+
+def _amount_scale_rejection(request, order, payment_id):
+    """The refusal when the intent's minor units are not the order's, or None.
+
+    task: T-20261206-002
+    The capture webhook compares the raw provider amount; this applies the
+    same scale to the amount the order's intent represents.
+    """
     expected_minor_units = _expected_minor_units(order)
     intent_minor_units = _stored_intent_minor_units(order)
     if expected_minor_units is not None and intent_minor_units == expected_minor_units:
@@ -229,7 +233,7 @@ def _payment_binding_rejection(request, order, gateway_order_id, payment_id):
         actor=request.user,
         order=order,
         detail={
-            "razorpay_order_id": gateway_order_id,
+            "razorpay_order_id": order.razorpay_order_id,
             "razorpay_payment_id": payment_id,
             "reason": "amount_scale_mismatch",
             "expected_minor_units": expected_minor_units,
@@ -536,12 +540,15 @@ def verify_payment(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # task: T-20261206-002 — one binding gate: the gateway reference and
-        # the intent's minor-unit amount must both match, exactly as the
-        # capture webhook requires.
-        rejection = _payment_binding_rejection(
-            request, order, razorpay_order_id, razorpay_payment_id
-        )
+        if order.razorpay_order_id != razorpay_order_id:
+            return _reference_mismatch_response(
+                request, order, razorpay_order_id, razorpay_payment_id
+            )
+
+        # task: T-20261206-002 — the capture webhook refuses a legacy intent
+        # whose x100 amount is not the order currency's minor-unit amount.
+        # Browser verify must apply the same scale/amount gate.
+        rejection = _amount_scale_rejection(request, order, razorpay_payment_id)
         if rejection is not None:
             return rejection
 
