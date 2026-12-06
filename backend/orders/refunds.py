@@ -9,10 +9,11 @@ Two layers, one committed boundary:
 * :func:`issue_refund` is the issuance core: validation, the reservation, the
   balance gate, the gateway call, the payment-dimension move, the timestamp
   and the privileged-action record. It exists so the DRF seam
-  (``orders.views.admin_order_refund``) and the admin actions
+  (``orders.views.admin_order_refund``), the admin actions
   (``orders.admin.OrderAdmin.issue_refund`` and
-  ``RefundRequestAdmin.approve_requests``) run the SAME writer rather than
-  copies that can drift about what may be refunded or what a retry does.
+  ``RefundRequestAdmin.approve_requests``) and the return-approval hook
+  (``orders.returns``) run the SAME writer rather than copies that can
+  drift about what may be refunded or what a retry does.
 
 The boundary is deliberately split across transactions:
 
@@ -238,7 +239,7 @@ def reserve_refund(
 ):
     """Reserve refundable balance for one gateway attempt.
 
-    This is the ONE admission path for all three surfaces. It runs inside its
+    This is the ONE admission path for every refund surface. It runs inside its
     own ``transaction.atomic()``: the Order row is locked, the balance is
     recomputed (PROCESSED money plus active PENDING reservations), and the
     PENDING reservation is committed before the lock is released. The gateway
@@ -460,7 +461,7 @@ def issue_refund(
     actor, so the row and its privileged-action record can never name
     different people. ``amount`` may be ``None`` (refund the remaining
     balance) or any value the API accepted before; it is parsed and
-    quantized here so both callers share one money rule.
+    quantized here so every caller shares one money rule.
 
     Durability boundary: :func:`reserve_refund` commits the PENDING
     reservation (and its ``reserved_until``) in its own transaction, the

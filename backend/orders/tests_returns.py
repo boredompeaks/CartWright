@@ -12,9 +12,10 @@ from django.conf import settings
 from django.contrib.admin.models import ADDITION, LogEntry
 from django.contrib.auth.models import Group, User
 from django.contrib.contenttypes.models import ContentType
+from django.contrib.messages import get_messages
 from django.db import IntegrityError, transaction
 from django.forms import modelform_factory
-from django.test import override_settings, tag
+from django.test import RequestFactory, override_settings, tag
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -96,6 +97,10 @@ def role_user(role, username, staff=True):
 class ReturnTestCase(ApiTestCase):
     def setUp(self):
         super().setUp()
+        # Approval now issues a real refund through the gateway seam; the
+        # mock keeps it deterministic and offline.
+        self.gateway = self.razorpay_mock()
+        self.gateway.refund.create.return_value = {"id": "rfnd_RETURNS_DEFAULT"}
         self.buyer = self.make_user("returns-buyer")
         self.stranger = self.make_user("returns-stranger")
         self.order = self._order("RET-2026-000001", self.buyer)
@@ -107,7 +112,7 @@ class ReturnTestCase(ApiTestCase):
     def _order(self, order_number, user, status="confirmed"):
         # The dimension columns are derived from the machine's own status map: a hand-written
         # mapping put cancelled orders on captured, a state no writer produces.
-        return Order.objects.create(
+        order = Order.objects.create(
             user=user,
             order_number=order_number,
             full_name="Return Buyer",
@@ -121,6 +126,14 @@ class ReturnTestCase(ApiTestCase):
             payment_status=payment_for_status(status),
             fulfilment_status=fulfilment_for_status(status),
         )
+        if order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES:
+            # Captured money is refundable through the gateway seam; the
+            # provider reference is what a real capture would have stored.
+            Order.objects.filter(pk=order.pk).update(
+                razorpay_payment_id=f"pay_{order_number}"
+            )
+            order.refresh_from_db()
+        return order
 
     def guest_order(self, order_number="RET-2026-000900", email="guest@example.com"):
         return Order.objects.create(
@@ -192,6 +205,7 @@ class RequestShapeTests(ReturnTestCase):
                 "id",
                 "order_number",
                 "status",
+                "refund",
                 "reason_code",
                 "reason_note",
                 "created_at",
@@ -997,7 +1011,14 @@ class DuplicateRequestTests(ReturnTestCase):
                 ReturnRequest.objects.all().delete()
 
 
-class MoneyIsUntouchedTests(ReturnTestCase):
+class ReturnRefundLifecycleTests(ReturnTestCase):
+    """Approval is the return lifecycle's money move.
+
+    Requesting, rejecting and walking an approved return onward never move
+    money; the one move to ``approved`` issues a refund through the shared
+    seam and links it to the return.
+    """
+
     def _snapshot(self, order):
         order.refresh_from_db()
         return (
@@ -1008,6 +1029,28 @@ class MoneyIsUntouchedTests(ReturnTestCase):
             Refund.objects.filter(order=order).count(),
             Refund.objects.count(),
         )
+
+    def _file(self, order=None):
+        self.login_as(self.buyer)
+        target = order or self.delivered
+        res = self.ask(target.order_number)
+        self.assertEqual(res.status_code, 201, res.data)
+        return res.data["id"]
+
+    def _post_status(self, request_pk, status, *, suffix="", role=ROLE_ADMIN):
+        operator = role_user(role, f"walk-{status}{suffix}")
+        self.client.force_login(operator)
+        return self.client.post(
+            f"{CHANGELIST}{request_pk}/change/",
+            {"status": status, "_save": "Save"},
+        )
+
+    def _staff_walk(self, request_pk, status, *, suffix="", role=ROLE_ADMIN):
+        res = self._post_status(request_pk, status, suffix=suffix, role=role)
+        self.assertEqual(res.status_code, 302, res.status_code)
+        row = ReturnRequest.objects.get(pk=request_pk)
+        self.assertEqual(row.status, status)
+        return row
 
     def test_requesting_a_return_moves_no_money(self):
         self.login_as(self.buyer)
@@ -1021,45 +1064,258 @@ class MoneyIsUntouchedTests(ReturnTestCase):
         self.assertEqual(before[1], Decimal("1200.00"))
         self.assertEqual(before[4], 0)
 
-    def test_approving_a_return_moves_no_money_either(self):
-        self.login_as(self.buyer)
-        filed = self.ask(self.delivered.order_number)
+    def test_approving_a_return_issues_one_refund_and_links_it(self):
+        request_pk = self._file()
+
+        row = self._staff_walk(request_pk, ReturnRequest.Status.APPROVED)
+
+        refund = row.refund
+        self.assertIsNotNone(refund)
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(refund.amount, Decimal("1200.00"))
+        self.assertEqual(refund.gateway_refund_id, "rfnd_RETURNS_DEFAULT")
+        self.assertIn(ReturnRequest.ReasonCode.DAMAGED.label, refund.reason)
+        self.delivered.refresh_from_db()
+        self.assertEqual(self.delivered.payment_status, "refunded")
+        self.assertIsNotNone(self.delivered.refunded_at)
+        self.assertEqual(self.delivered.refundable_remaining, Decimal("0.00"))
+        self.gateway.refund.create.assert_called_once()
+
+    def test_rejecting_a_return_issues_no_refund(self):
+        request_pk = self._file()
         before = self._snapshot(self.delivered)
 
-        self._staff_walk(filed.data["id"], ReturnRequest.Status.APPROVED)
+        row = self._staff_walk(request_pk, ReturnRequest.Status.REJECTED)
 
+        self.assertIsNone(row.refund)
         self.assertEqual(self._snapshot(self.delivered), before)
 
-    def test_walking_a_return_to_closed_still_moves_no_money(self):
-        self.login_as(self.buyer)
-        filed = self.ask(self.delivered.order_number)
+    def test_walking_to_closed_keeps_the_one_refund(self):
+        request_pk = self._file()
 
-        for status in ("approved", "received", "inspected", "closed"):
-            self._staff_walk(filed.data["id"], status)
-        before = self._snapshot(self.delivered)
+        for status in (
+            ReturnRequest.Status.APPROVED,
+            ReturnRequest.Status.RECEIVED,
+            ReturnRequest.Status.INSPECTED,
+            ReturnRequest.Status.CLOSED,
+        ):
+            row = self._staff_walk(request_pk, status)
 
-        self.assertEqual(self._snapshot(self.delivered), before)
-        self.assertEqual(Refund.objects.count(), 0)
-        self.assertEqual(self.delivered.refundable_remaining, Decimal("1200.00"))
+        self.assertEqual(row.status, ReturnRequest.Status.CLOSED)
+        self.assertIsNotNone(row.refund)
+        self.assertEqual(Refund.objects.count(), 1)
+        self.gateway.refund.create.assert_called_once()
 
-    def _staff_walk(self, request_pk, status):
-        """A fresh support account per call so no MFA/TOTP state is shared, posting the one-field form the grid renders."""
-        support = role_user(ROLE_SUPPORT, f"walk-{status}")
-        self.client.force_login(support)
-        row = ReturnRequest.objects.get(pk=request_pk)
-        res = self.client.post(
-            f"{CHANGELIST}{row.pk}/change/",
-            {"status": status, "_save": "Save"},
+    def test_a_second_save_of_approved_does_not_refund_twice(self):
+        request_pk = self._file()
+        first = self._staff_walk(request_pk, ReturnRequest.Status.APPROVED)
+        refund_pk = first.refund_id
+
+        again = self._staff_walk(
+            request_pk, ReturnRequest.Status.APPROVED, suffix="-again"
         )
-        self.assertEqual(res.status_code, 302, res.status_code)
+
+        self.assertEqual(again.refund_id, refund_pk)
+        self.assertEqual(Refund.objects.count(), 1)
+        self.gateway.refund.create.assert_called_once()
+
+    def test_a_stale_self_save_does_not_clear_the_refund_link(self):
+        from orders.returns import transition_return
+
+        request_pk = self._file()
+        stale = ReturnRequest.objects.get(pk=request_pk)  # refund is NULL here
+        approved = self._staff_walk(request_pk, ReturnRequest.Status.APPROVED)
+        self.assertIsNotNone(approved.refund_id)
+        stale.status = ReturnRequest.Status.APPROVED
+
+        persisted = transition_return(
+            None,
+            stale,
+            from_status=ReturnRequest.Status.APPROVED,
+            to_status=ReturnRequest.Status.APPROVED,
+        )
+
+        self.assertEqual(persisted.refund_id, approved.refund_id)
+        stale.refresh_from_db()
+        self.assertEqual(stale.refund_id, approved.refund_id)
+
+    def test_approval_refunds_only_the_remaining_balance(self):
+        Refund.objects.create(
+            order=self.delivered,
+            amount=Decimal("300.00"),
+            reason="Earlier partial refund",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_RETURNS_PRIOR",
+        )
+        Order.objects.filter(pk=self.delivered.pk).update(
+            payment_status="partially_refunded"
+        )
+        request_pk = self._file()
+
+        row = self._staff_walk(request_pk, ReturnRequest.Status.APPROVED)
+
+        self.assertEqual(row.refund.amount, Decimal("900.00"))
+        self.assertEqual(Refund.objects.count(), 2)
+        self.delivered.refresh_from_db()
+        self.assertEqual(self.delivered.payment_status, "refunded")
+        self.assertEqual(self.delivered.refundable_remaining, Decimal("0.00"))
+        self.gateway.refund.create.assert_called_once()
+
+    def test_a_gateway_refusal_leaves_the_return_unapproved_and_records_the_attempt(
+        self,
+    ):
+        request_pk = self._file()
+        self.gateway.refund.create.side_effect = razorpay.errors.BadRequestError(
+            "refund refused"
+        )
+
+        res = self._post_status(request_pk, ReturnRequest.Status.APPROVED)
+
+        self.assertEqual(res.status_code, 302)
+        row = ReturnRequest.objects.get(pk=request_pk)
+        self.assertEqual(row.status, ReturnRequest.Status.REQUESTED)
+        self.assertIsNone(row.refund)
+        refund = Refund.objects.get(order=self.delivered)
+        self.assertEqual(refund.status, Refund.Status.FAILED)
+        self.assertEqual(refund.failure_code, Refund.FailureCode.PROVIDER_REFUSED)
+        self.delivered.refresh_from_db()
+        self.assertEqual(self.delivered.payment_status, "captured")
+        self.assertIsNone(self.delivered.refunded_at)
+        # The refusal happened before the admin's change log.
+        return_type = ContentType.objects.get_for_model(ReturnRequest)
+        self.assertFalse(
+            LogEntry.objects.filter(
+                content_type=return_type, object_id=str(request_pk)
+            ).exists()
+        )
+
+        # The retry reuses the SAME refund row and moves the money once.
+        self.gateway.refund.create.side_effect = None
+        self.gateway.refund.create.return_value = {"id": "rfnd_RETURNS_RETRY"}
+        retried = self._staff_walk(
+            request_pk, ReturnRequest.Status.APPROVED, suffix="-retry"
+        )
+
+        self.assertEqual(retried.refund_id, refund.pk)
+        self.assertEqual(Refund.objects.count(), 1)
+        refund.refresh_from_db()
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_RETURNS_RETRY")
+        self.delivered.refresh_from_db()
+        self.assertEqual(self.delivered.payment_status, "refunded")
+
+    def test_a_pending_refund_attempt_blocks_a_no_refund_approval(self):
+        request_pk = self._file()
+        self.gateway.refund.create.side_effect = razorpay.errors.GatewayError("timeout")
+
+        first = self._post_status(request_pk, ReturnRequest.Status.APPROVED)
+
+        self.assertEqual(first.status_code, 302)
+        refund = Refund.objects.get(order=self.delivered)
+        self.assertEqual(refund.status, Refund.Status.PENDING)
+        row = ReturnRequest.objects.get(pk=request_pk)
+        self.assertEqual(row.status, ReturnRequest.Status.REQUESTED)
+        self.assertIsNone(row.refund)
+
+        # The reservation holds the whole balance, but it is not money
+        # refunded: the retry must reach the seam and be refused there.
+        self.gateway.refund.create.side_effect = None
+        self.gateway.refund.create.return_value = {"id": "rfnd_RETURNS_PENDING"}
+        second = self._post_status(
+            request_pk, ReturnRequest.Status.APPROVED, suffix="-pending"
+        )
+
+        self.assertEqual(second.status_code, 302)
         row.refresh_from_db()
-        self.assertEqual(row.status, status)
+        self.assertEqual(row.status, ReturnRequest.Status.REQUESTED)
+        self.assertIsNone(row.refund)
+        self.assertEqual(Refund.objects.count(), 1)
+
+        # Once the sweep settles the attempt FAILED, approval retries that
+        # same row instead of issuing a second refund.
+        Refund.objects.filter(pk=refund.pk).update(
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
+            reserved_until=None,
+        )
+        retried = self._staff_walk(
+            request_pk, ReturnRequest.Status.APPROVED, suffix="-after-sweep"
+        )
+
+        self.assertEqual(retried.refund_id, refund.pk)
+        self.assertEqual(Refund.objects.count(), 1)
+        refund.refresh_from_db()
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_RETURNS_PENDING")
+
+    def test_support_cannot_approve_a_return_that_would_refund(self):
+        request_pk = self._file()
+
+        res = self._post_status(
+            request_pk, ReturnRequest.Status.APPROVED, role=ROLE_SUPPORT
+        )
+
+        self.assertEqual(res.status_code, 302)
+        row = ReturnRequest.objects.get(pk=request_pk)
+        self.assertEqual(row.status, ReturnRequest.Status.REQUESTED)
+        self.assertIsNone(row.refund)
+        self.assertFalse(Refund.objects.exists())
+        messages = [str(message) for message in get_messages(res.wsgi_request)]
+        self.assertTrue(any("refunds.create" in message for message in messages))
+
+    def test_the_refund_seam_itself_enforces_the_refund_capability(self):
+        from orders.returns import ReturnTransitionRefused, issue_refund_for_return
+
+        request_pk = self._file()
+        support = role_user(ROLE_SUPPORT, "seam-support")
+        request = RequestFactory().post("/")
+        request.user = support
+        row = ReturnRequest.objects.get(pk=request_pk)
+
+        with self.assertRaises(ReturnTransitionRefused) as caught:
+            issue_refund_for_return(row, request=request)
+
+        self.assertIn("refunds.create", str(caught.exception))
+        self.assertFalse(Refund.objects.exists())
+
+    def test_an_uncaptured_order_can_be_approved_without_a_refund(self):
+        # COD goods can go out before money is captured; the return is still
+        # reviewable, but there is no captured balance for the seam to move.
+        cod = self._order("RET-2026-000200", self.buyer, status="shipped")
+        Order.objects.filter(pk=cod.pk).update(
+            payment_method=PAYMENT_METHOD_COD,
+            payment_status="pending",
+            razorpay_payment_id=None,
+        )
+        cod.refresh_from_db()
+        request_pk = self._file(order=cod)
+
+        row = self._staff_walk(
+            request_pk, ReturnRequest.Status.APPROVED, role=ROLE_SUPPORT
+        )
+
+        self.assertEqual(row.status, ReturnRequest.Status.APPROVED)
+        self.assertIsNone(row.refund)
+        self.assertFalse(Refund.objects.filter(order=cod).exists())
+
+    def test_the_customer_projection_carries_the_refund_link(self):
+        self.login_as(self.buyer)
+        filed = self.ask(self.delivered.order_number)
+        self.assertIsNone(filed.data["refund"])
+
+        row = self._staff_walk(filed.data["id"], ReturnRequest.Status.APPROVED)
+
+        self.login_as(self.buyer)
+        res = self.client.get(detail_url(row.pk))
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["refund"], row.refund_id)
 
 
 class TransitionTests(ReturnTestCase):
     def setUp(self):
         super().setUp()
-        self.support = role_user(ROLE_SUPPORT, "returns-support")
+        self.support = role_user(ROLE_ADMIN, "returns-support")
         self.row = self.file_request(self.order, ReturnRequest.Status.REQUESTED)
 
     def _post(self, status):
@@ -1507,6 +1763,7 @@ class ReturnSerializerContractTests(ReturnTestCase):
         "id",
         "order_number",
         "status",
+        "refund",
         "reason_code",
         "reason_note",
         "created_at",
@@ -1540,8 +1797,8 @@ class ReturnSerializerContractTests(ReturnTestCase):
                 self.assertNotIn(leak, str(raw))
 
     def test_the_body_carries_no_money_and_no_customer_record(self):
-        # A return row moves no money, so no money field may appear -- and this serializer must
-        # not REACH THROUGH the order to pull one off.
+        # The projection may name the refund row, but never a money amount or
+        # a customer/order field.
         raw = ReturnRequestSerializer(self.row).data
         body = str(raw)
 

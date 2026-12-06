@@ -1,0 +1,308 @@
+"""The return lifecycle's write seam and its side-effect hooks.
+
+The admin change form is the only writer of ``ReturnRequest.status``, but
+the side effects of a move must not live in the admin: a future event
+layer should be able to observe a return transition without touching the
+admin, and the approval refund must not be an admin detail. Both go through
+:func:`transition_return`, which runs registered hooks around one save.
+
+Hooks are deliberately tiny and explicit:
+
+* ``before_save`` hooks run before the status is written and may mutate the
+  :class:`ReturnTransition` (the approval hook attaches the refund it
+  issued). Raising refuses the transition, so a failed refund leaves the
+  return where it was.
+* ``after_save`` hooks run once the status is committed and are log-only:
+  one failing observer cannot undo a move that already happened.
+
+A hook may be registered for one target status or for ``None`` (every
+status). The registry is the extension point a future event layer replaces
+or joins without moving the call sites.
+"""
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from django.db import transaction
+
+from common.permissions import user_has_capability
+
+from .models import Order, Refund, ReturnRequest, ReturnStatus
+from .refunds import RefundGatewayError, RefundRefused, issue_refund
+from .state import CAPTURED_MONEY_PAYMENT_STATUSES
+
+logger = logging.getLogger("orders.returns")
+
+
+class ReturnTransitionRefused(Exception):
+    """A transition hook refused the move; its message is operator-facing."""
+
+
+@dataclass
+class ReturnTransition:
+    """One return status move, handed to hooks. ``refund`` is the seam's
+    one mutation channel today: the approval hook fills it in and
+    :func:`transition_return` persists it with the new status."""
+
+    return_request: ReturnRequest
+    from_status: str
+    to_status: str
+    request: object | None = None
+    actor: object | None = None
+    refund: Refund | None = None
+
+
+TransitionHook = Callable[[ReturnTransition], None]
+
+# Phase -> target status -> hooks. A ``None`` key receives every status.
+_HOOKS = {"before_save": {}, "after_save": {}}
+
+
+def register_transition_hook(to_status, hook, *, phase="before_save"):
+    """Register ``hook`` for a target status (or ``None`` for every move).
+
+    ``phase`` is ``before_save`` (may refuse/mutate) or ``after_save``
+    (log-only). Registration is idempotent per (phase, status, hook) so
+    an import-time registration cannot double-run.
+    """
+    if phase not in _HOOKS:
+        raise ValueError(f"Unknown transition hook phase: {phase!r}")
+    hooks = _HOOKS[phase].setdefault(to_status, [])
+    if hook not in hooks:
+        hooks.append(hook)
+
+
+def hooks_for(to_status, *, phase="before_save"):
+    """The hooks a move to ``to_status`` runs, in registration order."""
+    return (
+        *_HOOKS[phase].get(None, ()),
+        *_HOOKS[phase].get(to_status, ()),
+    )
+
+
+def has_transition_hooks(to_status, *, phase="before_save"):
+    """Whether a move to ``to_status`` has any hook in ``phase``."""
+    return bool(hooks_for(to_status, phase=phase))
+
+
+def _run_after_save(transition):
+    """Observers run after the move; a failing one is logged, never raised."""
+    for hook in hooks_for(transition.to_status, phase="after_save"):
+        try:
+            hook(transition)
+        except Exception:
+            logger.exception(
+                "Return transition after-save hook failed: return %s %s->%s",
+                transition.return_request.pk,
+                transition.from_status,
+                transition.to_status,
+            )
+
+
+def transition_return(request, return_request, *, from_status, to_status):
+    """Move ``return_request`` to ``to_status`` through the hook seam.
+
+    The status is written in one short atomic block that re-checks the
+    stored status under the row lock, so a concurrent decision cannot be
+    overwritten by a stale form. Hooks run OUTSIDE that lock: the approval
+    hook calls a payment gateway, and no network call may hold the row.
+    """
+    if from_status == to_status:
+        # A self-save is not a transition: no hooks and, crucially, no
+        # write from a potentially stale form instance. Saving it could
+        # overwrite the refund link another operator just committed, so
+        # return the persisted row unchanged.
+        with transaction.atomic():
+            locked = ReturnRequest.objects.select_for_update().get(pk=return_request.pk)
+            if locked.status != from_status:
+                raise ReturnTransitionRefused(
+                    f"Return request #{return_request.pk} was already moved "
+                    f"from '{from_status}'; reload it and try again."
+                )
+        return locked
+
+    transition = ReturnTransition(
+        return_request=return_request,
+        from_status=from_status,
+        to_status=to_status,
+        request=request,
+        actor=getattr(request, "user", None),
+    )
+
+    # Fail fast before any gateway call if the row already moved.
+    with transaction.atomic():
+        stored = (
+            ReturnRequest.objects.select_for_update()
+            .filter(pk=return_request.pk)
+            .values_list("status", flat=True)
+            .first()
+        )
+        if stored != from_status:
+            raise ReturnTransitionRefused(
+                f"Return request #{return_request.pk} was already moved "
+                f"from '{from_status}'; reload it and try again."
+            )
+
+    for hook in hooks_for(to_status, phase="before_save"):
+        hook(transition)
+
+    with transaction.atomic():
+        locked = ReturnRequest.objects.select_for_update().get(pk=return_request.pk)
+        if locked.status != from_status:
+            # A decision landed while the hook was running. The hook's
+            # external effect (if any) is already committed, so it must
+            # be loud rather than silently overwrite the other decision.
+            # If the hook moved money, keep the link on the row: a
+            # rejected return that was refunded must still show where
+            # the money went.
+            if transition.refund is not None and locked.refund_id is None:
+                locked.refund = transition.refund
+                locked.save(update_fields=["refund", "updated_at"])
+                logger.critical(
+                    "Return %s moved to '%s' while refund %s was in "
+                    "flight; the refund is linked but the decision was "
+                    "not overwritten.",
+                    return_request.pk,
+                    locked.status,
+                    transition.refund.pk,
+                )
+            raise ReturnTransitionRefused(
+                f"Return request #{return_request.pk} was decided "
+                "concurrently; reload it before trying again."
+            )
+        if transition.refund is not None:
+            locked.refund = transition.refund
+        locked.status = to_status
+        locked.save()
+        transition.return_request = locked
+
+    _run_after_save(transition)
+    return locked
+
+
+def _refund_key(return_request):
+    """The stable operator-action id for a return's one refund."""
+    return f"return-request-{return_request.pk}"
+
+
+def ensure_refund_capability(actor, return_request):
+    """Refuse an approval refund when ``actor`` may not issue refunds.
+
+    This lives at the refund seam, not only in the admin, so a caller that
+    reaches the approval hook through any future entry point cannot spend
+    money without the capability. Superusers keep the admin's usual
+    bypass.
+    """
+    allowed = actor is not None and (
+        getattr(actor, "is_superuser", False)
+        or user_has_capability(actor, "refunds.create")
+    )
+    if allowed:
+        return
+    raise ReturnTransitionRefused(
+        f"Return request #{return_request.pk} cannot be approved: issuing "
+        "its refund requires the 'refunds.create' capability."
+    )
+
+
+def refund_due_for_return(return_request):
+    """Whether approval must go through the refund seam.
+
+    An existing keyed refund always goes through the seam: PROCESSED is
+    replayed and linked, PENDING is refused as still in progress, and
+    FAILED is retried. A PENDING reservation is NOT money refunded, so it
+    must not qualify the return for a no-refund approval just because it
+    holds the whole remaining balance. With no existing attempt, the
+    shortcut is only for orders the seam has nothing to move: uncaptured
+    money, or a balance already fully refunded elsewhere.
+    """
+    if return_request.refund_id is not None:
+        return False
+
+    order = Order.objects.get(pk=return_request.order_id)
+    existing = (
+        Refund.objects.filter(order=order, idempotency_key=_refund_key(return_request))
+        .order_by("-created_at", "-id")
+        .first()
+    )
+    if existing is not None:
+        if existing.status == Refund.Status.FAILED:
+            # A failed attempt has no money in flight; retry it only while
+            # there is still something left to refund.
+            return order.refundable_remaining > 0
+        return True
+
+    if order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES:
+        return False
+    return order.refundable_remaining > 0
+
+
+def issue_refund_for_return(return_request, *, request):
+    """Refund the order's remaining captured balance for a return.
+
+    Returns the refund, or ``None`` when there is nothing for the refund
+    seam to move: an order whose money never reached the gateway (COD or
+    uncaptured), a balance already fully refunded by another refund, or a
+    return that already carries a refund. The seam itself stays the
+    authority for amount and eligibility, so those rules are not copied
+    here.
+    """
+    if return_request.refund_id is not None:
+        return None
+    if not refund_due_for_return(return_request):
+        return None
+
+    # The capability check must be the same decision as the issuance:
+    # checking in the admin and again here would leave a window where the
+    # balance changes between the two and an unauthorized caller spends
+    # money.
+    ensure_refund_capability(getattr(request, "user", None), return_request)
+
+    order = Order.objects.get(pk=return_request.order_id)
+    reason = (
+        f"Return request #{return_request.pk}: "
+        f"{return_request.get_reason_code_display()}"
+    )
+    if return_request.reason_note:
+        reason = f"{reason} — {return_request.reason_note}"
+
+    receipt = issue_refund(
+        request,
+        order_id=order.pk,
+        amount=None,
+        reason=reason,
+        idempotency_key=_refund_key(return_request),
+        source="admin",
+    )
+    return receipt.refund
+
+
+def _refund_on_approval(transition):
+    """The approval hook: issue the refund and attach it to the move.
+
+    A gateway/domain refusal raises :class:`ReturnTransitionRefused`, so
+    the return stays in its previous status while the refund seam keeps
+    its own FAILED/PENDING attempt row for reconciliation or retry.
+    """
+    try:
+        refund = issue_refund_for_return(
+            transition.return_request, request=transition.request
+        )
+    except RefundRefused as exc:
+        raise ReturnTransitionRefused(
+            f"Return request #{transition.return_request.pk} was not "
+            f"approved: {exc.message}."
+        ) from exc
+    except RefundGatewayError as exc:
+        raise ReturnTransitionRefused(
+            f"Return request #{transition.return_request.pk} was not "
+            "approved: the payment gateway could not complete the refund."
+        ) from exc
+    if refund is not None:
+        transition.refund = refund
+
+
+# Import-time registration: the approval move is the one that must produce
+# the refund. A future event layer registers its own hooks beside this one.
+register_transition_hook(ReturnStatus.APPROVED, _refund_on_approval)

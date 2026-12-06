@@ -895,10 +895,12 @@ class ReturnRequest(models.Model):
     """One customer's request to send an order back.
 
     The ASK moves no money: it creates no ``Refund``, changes no
-    ``payment_status`` and touches no ``total_amount``, and approval is a staff
-    decision. Ownership is read off the order rather than stored twice, and
-    guest requests are deliberately not offered (the spec routes returns under
-    the account section).
+    ``payment_status`` and touches no ``total_amount``. Approval is a
+    staff decision and the one move that issues a refund through
+    :mod:`orders.refunds` (see :mod:`orders.returns`); the request itself
+    never does. Ownership is read off the order rather than stored twice,
+    and guest requests are deliberately not offered (the spec routes
+    returns under the account section).
     """
 
     class ReasonCode(models.TextChoices):
@@ -919,6 +921,18 @@ class ReturnRequest(models.Model):
         # CASCADE: a return request is a record OF one order, with no referent
         # once that order is gone.
         on_delete=models.CASCADE,
+        related_name="return_requests",
+    )
+
+    # The refund the approval issued through the refund seam, once one has
+    # been issued. NULL while the request is unapproved, and for an order
+    # whose money never reached the gateway (COD / uncaptured). SET_NULL so
+    # removing a refund row cannot erase the return's own history.
+    refund = models.ForeignKey(
+        Refund,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
         related_name="return_requests",
     )
 
