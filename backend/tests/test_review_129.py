@@ -1,0 +1,465 @@
+"""Regression pins for the #129 orders-side security review.
+
+Each test drives the public seam the finding names. The suite is additive:
+no existing assertion is removed here, and the legacy single-variant and
+happy-path payment contracts stay covered by their own suites.
+"""
+
+import hashlib
+import hmac
+import json
+from datetime import timedelta
+from decimal import Decimal
+from unittest.mock import patch
+
+from django.core.cache import cache
+from django.test import override_settings, tag
+from django.utils import timezone
+from rest_framework.settings import api_settings
+from rest_framework.throttling import SimpleRateThrottle
+
+from cart.models import CartItem
+from common.models import AuditEvent
+from common.testing import ApiTestCase
+from orders.models import Coupon, Order, OrderItem, PaymentEvent
+from orders.views import checkout as checkout_views
+from products.models import StockReservation, products
+
+GUEST_EMAIL = "review-guest@example.com"
+WEBHOOK_URL = "/api/v1/webhooks/razorpay/"
+WEBHOOK_SECRET = "TESTINGONLY-WEBHOOK-SECRET-DO-NOT-USE"
+
+
+@tag("orders")
+class ReviewDerivedPriceTests(ApiTestCase):
+    def setUp(self):
+        self.buyer = self.make_user("review-price-buyer")
+        self.api_login("review-price-buyer")
+
+    def test_checkout_charges_the_public_minimum_active_variant_price(self):
+        product = self.make_product(name="Review Matrix", price="30.00", stock=10)
+        self.make_variant(product=product, name="Small", price="10.00", stock=1)
+        self.make_variant(product=product, name="Large", price="20.00", stock=1)
+        # Product-only edit: the multi-variant rows stay the authority.
+        products.objects.filter(pk=product.pk).update(price=Decimal("99.00"))
+        self.seed_session_cart([(product, 2)])
+
+        res = self.checkout()
+
+        self.assertEqual(res.status_code, 201, res.data)
+        order = Order.objects.get(id=res.data["id"])
+        item = order.items.get()
+        self.assertEqual(item.price, Decimal("10.00"))
+        self.assertEqual(item.subtotal, Decimal("20.00"))
+        self.assertEqual(order.total_amount, Decimal("20.00"))
+
+
+@tag("orders")
+class ReviewVariantGateTests(ApiTestCase):
+    def setUp(self):
+        self.buyer = self.make_user("review-variant-buyer")
+        self.api_login("review-variant-buyer")
+        self.product = self.make_product(name="Review Variant", price="10.00", stock=5)
+
+    def test_a_retired_selected_variant_is_refused_like_a_delisted_product(self):
+        retired = self.make_variant(
+            product=self.product, name="Retired", price="12.00", is_active=False
+        )
+        self.seed_session_cart([(self.product, 1)])
+        CartItem.objects.filter(cart__user=self.buyer).update(variant=retired)
+
+        res = self.checkout()
+
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("No longer available for purchase", res.data["error"])
+        self.assertFalse(Order.objects.exists())
+
+    def test_a_single_variant_product_is_refused_when_its_variant_is_retired(self):
+        self.product.variants.update(is_active=False)
+        self.seed_session_cart([(self.product, 1)])
+
+        res = self.checkout()
+
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("No longer available for purchase", res.data["error"])
+        self.assertFalse(Order.objects.exists())
+
+
+@tag("orders")
+class ReviewGuestReplayProofTests(ApiTestCase):
+    def setUp(self):
+        self.product = self.make_product(name="Review Guest", price="50.00", stock=5)
+        self.guest = self.fresh_client()
+        self.seed_session_cart([(self.product, 1)], client=self.guest)
+
+    def post(self, client, key=None, token=None, email=GUEST_EMAIL):
+        headers = {}
+        if key is not None:
+            headers["HTTP_IDEMPOTENCY_KEY"] = key
+        if token is not None:
+            headers["HTTP_X_GUEST_ORDER_TOKEN"] = token
+        return client.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(guest_email=email),
+            format="json",
+            **headers,
+        )
+
+    def place(self, client=None, key=None):
+        res = self.post(client or self.guest, key=key)
+        self.assertEqual(res.status_code, 201, res.data)
+        return res
+
+    def second_session(self):
+        client = self.fresh_client()
+        self.seed_session_cart([(self.product, 1)], client=client)
+        return client
+
+    def test_a_keyless_cross_session_replay_discloses_nothing(self):
+        first = self.place()
+
+        replay = self.post(self.second_session())
+
+        self.assertEqual(replay.status_code, 404, replay.data)
+        self.assertNotIn("id", replay.data)
+        self.assertNotIn(first.data["guest_token"], replay.content.decode())
+        self.assertNotIn("full_name", replay.content.decode())
+        self.assertEqual(Order.objects.count(), 1)
+
+        # The browser that placed the order still has the equivalent proof.
+        same_session = self.post(self.guest)
+        self.assertEqual(same_session.status_code, 200, same_session.data)
+        self.assertEqual(same_session.data["id"], first.data["id"])
+
+    def test_a_keyed_cross_session_replay_discloses_nothing(self):
+        first = self.place(key="review-key-001")
+
+        replay = self.post(self.second_session(), key="review-key-001")
+
+        self.assertEqual(replay.status_code, 404, replay.data)
+        self.assertNotIn("id", replay.data)
+        self.assertNotIn(first.data["guest_token"], replay.content.decode())
+        self.assertEqual(Order.objects.count(), 1)
+
+        # The token is the portable proof and still opens the order.
+        with_token = self.post(
+            self.second_session(),
+            key="review-key-001",
+            token=first.data["guest_token"],
+        )
+        self.assertEqual(with_token.status_code, 200, with_token.data)
+        self.assertEqual(with_token.data["id"], first.data["id"])
+        self.assertNotIn("guest_token", with_token.data)
+
+
+@tag("orders")
+class ReviewKeyAdoptionTests(ApiTestCase):
+    def test_a_stale_keyless_candidate_cannot_overwrite_the_first_binding(self):
+        product = self.make_product(name="Review Adoption", price="5.00", stock=2)
+        client = self.fresh_client()
+        self.seed_session_cart([(product, 1)], client=client)
+        created = client.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(guest_email=GUEST_EMAIL),
+            format="json",
+        )
+        self.assertEqual(created.status_code, 201, created.data)
+        order = Order.objects.get(id=created.data["id"])
+        owner = {"user__isnull": True, "guest_email": GUEST_EMAIL}
+        stale_first = Order.objects.get(pk=order.pk)
+        stale_second = Order.objects.get(pk=order.pk)
+
+        # Force the race both writers loaded a keyless row before either
+        # commit; the conditional UPDATE, not the in-memory check, decides.
+        with patch.object(Order, "refresh_from_db", lambda self, fields=None: None):
+            checkout_views._collapse_onto_duplicate(
+                stale_first, "review-adopt-1", None, owner
+            )
+            checkout_views._collapse_onto_duplicate(
+                stale_second, "review-adopt-2", None, owner
+            )
+
+        order.refresh_from_db()
+        self.assertEqual(order.idempotency_key, "review-adopt-1")
+        self.assertEqual(
+            Order.objects.filter(idempotency_key="review-adopt-2").count(), 0
+        )
+
+
+@tag("orders")
+class ReviewVerifyThrottleTests(ApiTestCase):
+    def setUp(self):
+        self.product = self.make_product(name="Review Throttle", price="9.00", stock=3)
+
+    def make_guest(self):
+        client = self.fresh_client()
+        self.seed_session_cart([(self.product, 1)], client=client)
+        res = client.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(guest_email=GUEST_EMAIL),
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201, res.data)
+        return client, Order.objects.get(id=res.data["id"]), res.data["guest_token"]
+
+    def verify(self, client, order, token, payment_id="pay_REVIEW"):
+        return client.post(
+            "/api/orders/payment/verify/",
+            {
+                "order_id": order.id,
+                "razorpay_order_id": order.razorpay_order_id,
+                "razorpay_payment_id": payment_id,
+                "razorpay_signature": "sig",
+            },
+            format="json",
+            HTTP_X_GUEST_ORDER_TOKEN=token,
+        )
+
+    def test_anonymous_verify_budget_does_not_depend_on_the_guest_token(self):
+        client, order, _token = self.make_guest()
+        client_mock = self.razorpay_mock(order_id="order_REVIEW_THROTTLE")
+        self.razorpay_fail_signature(client_mock)
+        Order.objects.filter(pk=order.pk).update(
+            razorpay_order_id="order_REVIEW_THROTTLE"
+        )
+        order.refresh_from_db()
+        rates = dict(api_settings.DEFAULT_THROTTLE_RATES)
+        rates["guest_verify"] = "1/min"
+        rates["guest_payment"] = "100/min"
+
+        with patch.object(SimpleRateThrottle, "THROTTLE_RATES", rates):
+            cache.clear()
+            first = self.verify(client, order, "a" * 43, payment_id="pay_ONE")
+            second = self.verify(client, order, "b" * 43, payment_id="pay_TWO")
+            cache.clear()
+
+        self.assertEqual(first.status_code, 400, first.data)
+        self.assertEqual(second.status_code, 429, second.data)
+
+    def test_an_unowned_guest_verify_writes_no_audit_row(self):
+        client, order, _token = self.make_guest()
+        self.razorpay_mock(order_id="order_REVIEW_AUDIT")
+        Order.objects.filter(pk=order.pk).update(razorpay_order_id="order_REVIEW_AUDIT")
+        order.refresh_from_db()
+        before = AuditEvent.objects.count()
+
+        response = self.verify(client, order, "not-the-token")
+
+        self.assertEqual(response.status_code, 404, response.data)
+        self.assertEqual(AuditEvent.objects.count(), before)
+
+    def test_a_bad_signature_with_a_random_token_writes_no_audit_row(self):
+        client, order, _token = self.make_guest()
+        client_mock = self.razorpay_mock(order_id="order_REVIEW_AUDIT")
+        self.razorpay_fail_signature(client_mock)
+        Order.objects.filter(pk=order.pk).update(razorpay_order_id="order_REVIEW_AUDIT")
+        order.refresh_from_db()
+        before = AuditEvent.objects.count()
+
+        response = self.verify(client, order, "random-token")
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(AuditEvent.objects.count(), before)
+
+
+@tag("orders")
+class ReviewVerifyAmountScaleTests(ApiTestCase):
+    def setUp(self):
+        self.buyer = self.make_user("review-scale-buyer")
+        self.api_login("review-scale-buyer")
+
+    def legacy_order(self, currency, total):
+        product = self.make_product(name="Review Scale", price=total, stock=2)
+        self.seed_session_cart([(product, 1)])
+        res = self.checkout()
+        self.assertEqual(res.status_code, 201, res.data)
+        order = Order.objects.get(id=res.data["id"])
+        Order.objects.filter(pk=order.pk).update(
+            currency=currency,
+            razorpay_order_id="order_REVIEW_LEGACY",
+            razorpay_order_minor_units=None,
+        )
+        order.refresh_from_db()
+        return order
+
+    def verify(self, order):
+        return self.client.post(
+            "/api/orders/payment/verify/",
+            {
+                "order_id": order.id,
+                "razorpay_order_id": order.razorpay_order_id,
+                "razorpay_payment_id": "pay_REVIEW_SCALE",
+                "razorpay_signature": "sig",
+            },
+            format="json",
+        )
+
+    def test_a_legacy_mis_scaled_intent_is_refused_like_the_webhook(self):
+        self.razorpay_mock(order_id="order_REVIEW_LEGACY")
+        order = self.legacy_order("KWD", "1.02")
+
+        response = self.verify(order)
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn("amount", response.data["error"].lower())
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(order.payment_status, "pending")
+        self.assertIsNone(order.razorpay_payment_id)
+
+
+@tag("orders")
+class ReviewMalformedGuestTokenTests(ApiTestCase):
+    def test_non_ascii_stored_token_is_a_uniform_miss_not_a_500(self):
+        order = Order.objects.create(
+            user=None,
+            guest_email=GUEST_EMAIL,
+            guest_token="tök-legacy",
+            full_name="Guest",
+            phone="1",
+            address="a",
+            city="c",
+            state="s",
+            pincode="1",
+            total_amount=Decimal("1.00"),
+        )
+        client = self.fresh_client()
+        client.raise_request_exception = False
+
+        response = client.get(
+            "/api/orders/guest/", HTTP_X_GUEST_ORDER_TOKEN="tök-legacy"
+        )
+        unknown = client.get("/api/orders/guest/", HTTP_X_GUEST_ORDER_TOKEN="unknown")
+
+        self.assertEqual(response.status_code, 404, response.content)
+        self.assertEqual(response.content, unknown.content)
+        self.assertFalse(Order.objects.filter(pk=order.pk, guest_token="").exists())
+
+    def test_non_ascii_presented_token_is_a_uniform_miss(self):
+        product = self.make_product(name="Review Malformed", price="5.00", stock=2)
+        client = self.fresh_client()
+        self.seed_session_cart([(product, 1)], client=client)
+        created = client.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(guest_email=GUEST_EMAIL),
+            format="json",
+        )
+        self.assertEqual(created.status_code, 201, created.data)
+        order = Order.objects.get(id=created.data["id"])
+        client.raise_request_exception = False
+
+        response = client.post(
+            "/api/orders/payment/",
+            {"order_id": order.id},
+            format="json",
+            HTTP_X_GUEST_ORDER_TOKEN="tök",
+        )
+        unknown = client.post(
+            "/api/orders/payment/",
+            {"order_id": 999999},
+            format="json",
+            HTTP_X_GUEST_ORDER_TOKEN="tök",
+        )
+
+        self.assertEqual(response.status_code, 404, response.content)
+        self.assertEqual(response.content, unknown.content)
+
+
+@override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
+@tag("orders")
+class ReviewCapturedCouponHoldTests(ApiTestCase):
+    def sign(self, raw_body):
+        return hmac.new(
+            WEBHOOK_SECRET.encode("utf-8"), raw_body, hashlib.sha256
+        ).hexdigest()
+
+    def deliver(self, body, event_id="evt_REVIEW_HOLD"):
+        payload = json.dumps(body).encode("utf-8")
+        return self.client.post(
+            WEBHOOK_URL,
+            data=payload,
+            content_type="application/json",
+            HTTP_X_RAZORPAY_EVENT_ID=event_id,
+            HTTP_X_RAZORPAY_SIGNATURE=self.sign(payload),
+        )
+
+    def test_coupon_over_limit_capture_is_recorded_as_held_not_pending(self):
+        buyer = self.make_user("review-hold-buyer")
+        product = self.make_product(name="Review Hold", price="100.00", stock=5)
+        coupon = Coupon.objects.create(
+            code="REVIEW-HOLD",
+            discount_type="fixed",
+            discount_value=Decimal("10.00"),
+            minimum_order_amount=Decimal("0"),
+            active=True,
+            valid_from=timezone.now() - timedelta(days=1),
+            valid_until=timezone.now() + timedelta(days=1),
+            usage_limit=1,
+            used_count=1,
+        )
+        order = Order.objects.create(
+            user=buyer,
+            full_name="Buyer",
+            phone="1",
+            address="a",
+            city="c",
+            state="s",
+            pincode="1",
+            total_amount=Decimal("100.00"),
+            coupon=coupon,
+        )
+        order.razorpay_order_id = "order_REVIEW_HOLD"
+        order.save(update_fields=["razorpay_order_id"])
+        OrderItem.objects.create(
+            order=order,
+            product=product,
+            product_name=product.name,
+            price=Decimal("100.00"),
+            quantity=1,
+            subtotal=Decimal("100.00"),
+        )
+        hold = StockReservation.objects.create(
+            product=product,
+            order=order,
+            owner=buyer,
+            quantity=1,
+            status=StockReservation.Status.ACTIVE,
+            expires_at=StockReservation.expiry_from_now(),
+        )
+        body = {
+            "event": "payment.captured",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": "pay_REVIEW_HOLD",
+                        "amount": 10000,
+                        "currency": "INR",
+                        "order_id": order.razorpay_order_id,
+                    }
+                }
+            },
+        }
+
+        response = self.deliver(body)
+
+        self.assertEqual(response.status_code, 200, response.content)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_REVIEW_HOLD")
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(order.razorpay_order_minor_units, 10000)
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 1)
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, StockReservation.Status.RELEASED)
+        product.refresh_from_db()
+        self.assertEqual(product.stock, 5)
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_REVIEW_HOLD").outcome,
+            PaymentEvent.Outcome.REFUSED,
+        )
+        audit = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.PAYMENT_COUPON_INVALID,
+            order=order,
+        )
+        self.assertEqual(audit.detail["settlement"], "held_for_refund")

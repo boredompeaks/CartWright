@@ -42,6 +42,7 @@ from ..access import (
     GUEST_TOKEN_MAX_LENGTH,
     guest_token,
     order_not_found,
+    owns_order,
     resolve_owned_order,
 )
 from ..inventory import valid_coupon_hold_count
@@ -117,6 +118,12 @@ class _CouponUsageUnavailable(Exception):
 # 400 here instead of a database error at insert time.
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 IDEMPOTENCY_KEY_MAX_LENGTH = 128
+
+# Guest orders placed by this browser session. Checkout stores the ids beside
+# the session cart so a retry from the same browser can prove it placed the
+# order without replaying the guest token; a fresh session cannot.
+GUEST_ORDER_SESSION_KEY = "guest_order_ids"
+GUEST_ORDER_SESSION_LIMIT = 20
 
 
 def _object_body(data):
@@ -310,7 +317,7 @@ def _resolve_checkout_cart(request):
             Response({"error": "Cart not found"}, status=status.HTTP_404_NOT_FOUND),
         )
 
-    cart_items = cart.items.select_related("product").all()
+    cart_items = cart.items.select_related("product", "variant").all()
 
     if not cart_items.exists():
         return (
@@ -391,6 +398,44 @@ def _canonical_guest_email(body):
     return email, None
 
 
+def _public_unit_price(product):
+    """The price the public product serializer derives for ``product``.
+
+    task: T-20261206-002
+    Checkout must charge what the catalogue/cart shows, so it reads the same
+    active-variant minimum as ``ProductSerializer.get_price`` instead of the
+    legacy ``products.price`` column. A product with no variant row at all is
+    the pre-variant legacy shape and keeps its column price; a product whose
+    variants exist but expose no price has no public price and is not
+    sellable.
+    """
+    variants = list(product.variants.all())
+    prices = [
+        variant.price
+        for variant in variants
+        if variant.is_active and variant.price is not None
+    ]
+    if prices:
+        return min(prices)
+    if not variants:
+        return product.price
+    return None
+
+
+def _cart_line_variant_unavailable(cart_item):
+    """True when the line names a retired or foreign variant.
+
+    task: T-20261206-002
+    A cart row may outlive the variant it was added for. The parent product can
+    still be on sale through another variant, so the line itself must be
+    refused; a legacy line with no variant keeps the product-level answer.
+    """
+    variant = cart_item.variant
+    if variant is None:
+        return False
+    return variant.product_id != cart_item.product_id or not variant.is_active
+
+
 def _scan_cart_lines(cart_items):
     """Collect delisted products, short lines and the merchandise subtotal.
 
@@ -408,6 +453,12 @@ def _scan_cart_lines(cart_items):
     line itself is deliberately left in the cart: removal is the customer's
     call -- they see the line and the refusal names it -- and a relist makes
     the line buyable again without the customer having to rebuild the cart.
+
+    task: T-20261206-002
+    A retired variant gets the same uniform refusal as a delisted product.
+    The subtotal uses the public variant-derived price, so the order total,
+    coupon math, and the OrderItem snapshots cannot disagree with the
+    catalogue/cart price.
     """
     unavailable = []
 
@@ -418,7 +469,12 @@ def _scan_cart_lines(cart_items):
     for cart_item in cart_items:
         product = cart_item.product
 
-        if not product.is_active:
+        if not product.is_active or _cart_line_variant_unavailable(cart_item):
+            delisted.append(product)
+            continue
+
+        price = _public_unit_price(product)
+        if price is None:
             delisted.append(product)
             continue
 
@@ -431,7 +487,7 @@ def _scan_cart_lines(cart_items):
                 }
             )
 
-        subtotal_amount += product.price * cart_item.quantity
+        subtotal_amount += price * cart_item.quantity
 
     return delisted, unavailable, subtotal_amount
 
@@ -640,11 +696,55 @@ def _reserve_coupon(coupon, order):
         raise _CouponUsageUnavailable
 
 
-def _collapse_onto_duplicate(duplicate, idempotency_key, user, owner=None):
+def _remember_guest_order(request, order):
+    """Record that this browser session placed ``order``.
+
+    task: T-20261206-002
+    The guest token is the portable credential; this session-scoped list is
+    the equivalent proof for a same-browser retry that does not re-send it.
+    """
+    placed = list(request.session.get(GUEST_ORDER_SESSION_KEY, []))
+    if order.id not in placed:
+        placed.append(order.id)
+        request.session[GUEST_ORDER_SESSION_KEY] = placed[-GUEST_ORDER_SESSION_LIMIT:]
+
+
+def _guest_replay_proof(user, request, order, cart):
+    """Whether a guest replay may disclose ``order``.
+
+    task: T-20261206-002
+    The email in the body is not a credential: it only selects which guest
+    rows are candidates. Disclosure needs the order's token, or proof that
+    this browser session placed the order (the ids recorded at checkout, or
+    the cart binding for orders placed before the session list existed).
+    Account replays are authenticated by the user row.
+    """
+    if user is not None:
+        return True
+    if request is None:
+        # Compatibility for direct helper callers; production always passes
+        # the request whose ownership rule is being enforced.
+        return True
+    if owns_order(request, order):
+        return True
+    if cart is not None and cart.order_id == order.id:
+        return True
+    placed = request.session.get(GUEST_ORDER_SESSION_KEY, [])
+    return order.id in placed
+
+
+def _collapse_onto_duplicate(
+    duplicate, idempotency_key, user, owner=None, request=None, cart=None
+):
     """The 200 collapse for a duplicate, and the key adoption it may need.
 
     Returns None when the submission must continue to the keyed probe and
     creation.
+
+    task: T-20261206-002
+    A guest duplicate is disclosed only to its token holder or to the session
+    that placed it; a cross-session caller with only the email gets the same
+    uniform miss as any other non-owner.
     """
     if owner is None:
         # Compatibility for a direct account-path caller (the train-2 log pin
@@ -652,6 +752,13 @@ def _collapse_onto_duplicate(duplicate, idempotency_key, user, owner=None):
         # the owner scope explicitly.
         owner = {"user": user}
     if idempotency_key is None:
+        if user is None and not _guest_replay_proof(user, request, duplicate, cart):
+            logger.info(
+                "Checkout dedup: guest replay of order %s refused (no proof)",
+                duplicate.id,
+            )
+            return order_not_found()
+
         # Benign double-submit retry, so INFO: a WARNING here would
         # spam the log on every impatient re-click (same judgement
         # as verify_payment's already-processed skip).
@@ -673,6 +780,13 @@ def _collapse_onto_duplicate(duplicate, idempotency_key, user, owner=None):
     # candidate. A candidate another key already owns is a
     # different submission, so it falls through to the keyed probe
     # (and creation) instead of resolving this key to that order.
+    if user is None and not _guest_replay_proof(user, request, duplicate, cart):
+        logger.info(
+            "Checkout idempotency: guest replay of order %s refused (no proof)",
+            duplicate.id,
+        )
+        return order_not_found()
+
     if duplicate.idempotency_key is None:
         # task: T-20261120-006
         # An account serializes key adoption on its user row. A guest has no
@@ -691,13 +805,24 @@ def _collapse_onto_duplicate(duplicate, idempotency_key, user, owner=None):
         if duplicate.idempotency_key is None and not (
             Order.objects.filter(**owner, idempotency_key=idempotency_key).exists()
         ):
-            duplicate.idempotency_key = idempotency_key
-            duplicate.save(update_fields=["idempotency_key"])
+            # task: T-20261206-002 — a conditional UPDATE is the cross-session
+            # authority: two sessions can both have loaded a keyless candidate
+            # and refreshed before either commits, and a plain save would let
+            # the later writer overwrite the first key's binding. The loser
+            # leaves the binding untouched and falls through to its own keyed
+            # probe/create path.
+            bound = Order.objects.filter(
+                pk=duplicate.pk, idempotency_key__isnull=True
+            ).update(idempotency_key=idempotency_key)
+            if bound:
+                duplicate.idempotency_key = idempotency_key
 
     return None
 
 
-def _replay_by_key(user, owner, idempotency_key, cart_items, coupon, body):
+def _replay_by_key(
+    user, owner, idempotency_key, cart_items, coupon, body, request=None, cart=None
+):
     """The keyed-replay collapse: the 200 when this key already owns an order.
 
     [R-9.3.14]/[R-9.3.19] SPEC-9-01: key-based replay collapse. An authenticated
@@ -715,6 +840,10 @@ def _replay_by_key(user, owner, idempotency_key, cart_items, coupon, body):
     coupon, shipping payload or delivery option differs is a 409 conflict
     instead of collapsing onto the original order. The caller already holds the
     guest's cart-row lock, and there is no anonymous user row to lock.
+
+    task: T-20261206-002
+    For a guest, the key and email are not proof of ownership: disclosure
+    requires the token or the session whose cart was bound to the replay.
     """
     if idempotency_key is None:
         return None
@@ -729,6 +858,14 @@ def _replay_by_key(user, owner, idempotency_key, cart_items, coupon, body):
     )
 
     if replay is not None:
+        # task: T-20261206-002
+        if user is None and not _guest_replay_proof(user, request, replay, cart):
+            logger.info(
+                "Checkout idempotency: guest replay of order %s refused (no proof)",
+                replay.id,
+            )
+            return order_not_found()
+
         # task: T-20261120-006
         if user is None and not _same_purchase(replay, cart_items, coupon, body):
             return Response(
@@ -950,12 +1087,17 @@ def _snapshot_order_items(order, cart_items):
     Inventory, coupon usage, and cart cleanup occur only after the payment
     provider confirms this specific order, so creation snapshots what was
     bought without touching any of them.
+
+    task: T-20261206-002
+    The frozen price is the same variant-derived public price the checkout
+    total used; a named cart variant is frozen as the line's identity.
     """
     for cart_item in cart_items:
         product = cart_item.product
+        variant = cart_item.variant
         quantity = cart_item.quantity
 
-        price = product.price
+        price = _public_unit_price(product)
 
         item_subtotal = price * quantity
 
@@ -963,14 +1105,11 @@ def _snapshot_order_items(order, cart_items):
             order=order,
             product=product,
             product_name=product.name,
-            # [R-8.13] Freeze the catalogue identity the customer bought:
-            # no variant-selection input exists yet (CartItem is
-            # product-only, picking rides SPEC-3-21/SPEC-6-08) and the
-            # product carries no product-level SKU, so sku snapshots
-            # empty and variant_name mirrors the product name. Set once
-            # here; no later save path mutates them.
-            sku="",
-            variant_name=product.name,
+            # A legacy product-only line keeps the empty sku and the product
+            # name; a variant-selected line freezes the variant it bought.
+            sku=variant.sku if variant is not None else "",
+            variant_name=variant.name if variant is not None else product.name,
+            variant=variant,
             price=price,
             quantity=quantity,
             subtotal=item_subtotal,
@@ -1092,6 +1231,7 @@ def _place_order(request, idempotency_key):
         discount_amount,
         merchandise_total,
         idempotency_key,
+        request,
     )
 
 
@@ -1106,6 +1246,7 @@ def _create_order_atomically(
     discount_amount,
     merchandise_total,
     idempotency_key,
+    request,
 ):
     """Create the order and its rows, or return the collapse/refusal response.
 
@@ -1126,13 +1267,20 @@ def _create_order_atomically(
 
             if duplicate is not None:
                 rejection = _collapse_onto_duplicate(
-                    duplicate, idempotency_key, user, owner
+                    duplicate, idempotency_key, user, owner, request, cart
                 )
                 if rejection is not None:
                     return rejection
 
             rejection = _replay_by_key(
-                user, owner, idempotency_key, cart_items, coupon, body
+                user,
+                owner,
+                idempotency_key,
+                cart_items,
+                coupon,
+                body,
+                request=request,
+                cart=cart,
             )
             if rejection is not None:
                 return rejection
@@ -1151,6 +1299,11 @@ def _create_order_atomically(
             # path (even a later webhook with no session) can find and empty it.
             cart.order = order
             cart.save(update_fields=["order"])
+
+            # task: T-20261206-002 — remember the placing session so a
+            # same-browser retry can prove ownership without the token.
+            if user is None:
+                _remember_guest_order(request, order)
 
             _record_order_status_event(user, order)
 
@@ -1238,7 +1391,13 @@ def validate_redeemable_coupon(code, cart):
     subtotal = Decimal("0.00")
 
     for item in cart.items.select_related("product"):
-        subtotal += item.product.price * item.quantity
+        # task: T-20261206-002 — preview and checkout share the public
+        # variant-derived price, so a minimum-order or discount decision
+        # cannot be made against the stale product column.
+        price = _public_unit_price(item.product)
+        if price is None:
+            continue
+        subtotal += price * item.quantity
 
     if subtotal < coupon.minimum_order_amount:
         return None, None, _uniform_coupon_rejection()

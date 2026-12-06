@@ -877,6 +877,11 @@ REST_FRAMEWORK = {
         # Guest payment is keyed by client IP plus the presented token, so one
         # credential cannot spend another caller's budget (task: T-20261120-008).
         "guest_payment": os.getenv("THROTTLE_GUEST_PAYMENT_RATE", "10/min"),
+        # Verification also needs a token-independent budget: an anonymous
+        # caller can vary or omit the guest token to mint a fresh
+        # (IP, token) key, so the verify budget is keyed by IP alone
+        # (task: T-20261206-002).
+        "guest_verify": os.getenv("THROTTLE_GUEST_VERIFY_RATE", "10/min"),
         # Same outbound-mail shape as the recovery bound.
         "restock": os.getenv("THROTTLE_RESTOCK_RATE", "5/min"),
         # Per-(IP + email) budget for anonymous opt-ins; separate from

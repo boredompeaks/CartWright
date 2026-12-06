@@ -85,6 +85,27 @@ class _GuestPaymentThrottle(SimpleRateThrottle):
         }
 
 
+class _AnonymousVerifyThrottle(SimpleRateThrottle):
+    """Anonymous verify budget keyed by client IP alone.
+
+    task: T-20261206-002
+    ``_GuestPaymentThrottle`` includes the presented token in its key, so
+    varying or omitting that header would mint a fresh budget per request and
+    defeat verification throttling. Verification is the unauthenticated
+    brute-force surface, so it also gets a token-independent IP budget.
+    """
+
+    scope = "guest_verify"
+
+    def get_cache_key(self, request, view):
+        if request.user.is_authenticated:
+            return None
+        return self.cache_format % {
+            "scope": self.scope,
+            "ident": self.get_ident(request),
+        }
+
+
 def _owned_order_by_gateway(request, razorpay_order_id):
     """The caller's own order bound to this gateway id, or ``None``.
 
@@ -99,6 +120,62 @@ def _owned_order_by_gateway(request, razorpay_order_id):
     if order is None:
         return None
     return order if owns_order(request, order) else None
+
+
+def _owned_claim(request, order_id, gateway_order_id):
+    """The caller's own order named by either claim, or ``None``.
+
+    task: T-20261206-002
+    Verification's audit trail must not be writable by an unowned caller. This
+    resolves the same owner-scoped claim before any audit row is written; an
+    unknown or foreign order is not a claim the caller may record against.
+    """
+    if order_id not in (None, ""):
+        try:
+            return resolve_owned_order(request, order_id)
+        except Order.DoesNotExist:
+            pass
+    if gateway_order_id:
+        return _owned_order_by_gateway(request, gateway_order_id)
+    return None
+
+
+def _audit_claim_allowed(request, owned_order):
+    """Whether a verify audit row may be written for this caller.
+
+    task: T-20261206-002
+    An authenticated account is an identified actor and may have its own
+    failed attempt recorded. An anonymous caller must first prove ownership
+    of the order; a random guest token is not an audit-write capability.
+    """
+    return request.user.is_authenticated or owned_order is not None
+
+
+def _stored_intent_minor_units(order):
+    """The provider amount the order's current intent represents.
+
+    task: T-20261206-002
+    ``razorpay_order_minor_units`` records intents created after the marker
+    existed. A NULL marker is the legacy x100 intent, which is still correct
+    for two-decimal currencies and exactly the mis-scaled case the capture
+    webhook refuses for any other exponent.
+    """
+    if order.razorpay_order_minor_units is not None:
+        return order.razorpay_order_minor_units
+    return int(quantize_money(order.total_amount) * 100)
+
+
+def _expected_capture_minor_units(order):
+    """The amount the webhook would require for ``order``, or ``None``.
+
+    task: T-20261206-002
+    Mirrors ``_apply_captured``: the order's currency exponent is the scale,
+    and a total that is not an exact whole number of minor units has no
+    capturable amount at all.
+    """
+    if not is_exact_minor_units(order.total_amount, order.currency):
+        return None
+    return to_minor_units(order.total_amount, order.currency)
 
 
 @api_view(["POST"])
@@ -166,12 +243,7 @@ def create_payment(request):
     # still the right amount for two-decimal currencies; for any other
     # exponent it is a legacy intent that must be replaced once, after which
     # the stored marker makes repeat calls reuse the replacement.
-    legacy_amount = int(quantize_money(order.total_amount) * 100)
-    stored_amount = (
-        order.razorpay_order_minor_units
-        if order.razorpay_order_minor_units is not None
-        else legacy_amount
-    )
+    stored_amount = _stored_intent_minor_units(order)
     if order.razorpay_order_id and stored_amount == amount:
         razorpay_order_id = order.razorpay_order_id
     else:
@@ -196,11 +268,7 @@ def create_payment(request):
             try:
                 with transaction.atomic():
                     locked = Order.objects.select_for_update().get(pk=order.pk)
-                    locked_amount = (
-                        locked.razorpay_order_minor_units
-                        if locked.razorpay_order_minor_units is not None
-                        else int(quantize_money(locked.total_amount) * 100)
-                    )
+                    locked_amount = _stored_intent_minor_units(locked)
                     if locked.razorpay_order_id and locked_amount == amount:
                         razorpay_order_id = locked.razorpay_order_id
                         break
@@ -243,7 +311,7 @@ def create_payment(request):
 
 @api_view(["POST"])
 @permission_classes([AllowAny])
-@throttle_classes([_GuestPaymentThrottle])
+@throttle_classes([_GuestPaymentThrottle, _AnonymousVerifyThrottle])
 def verify_payment(request):
 
     body = _object_body(request.data)
@@ -274,19 +342,11 @@ def verify_payment(request):
         )
 
     except razorpay.errors.SignatureVerificationError:
-        # No order relationship is proven yet, so the claimed gateway
-        # references ride in detail; the single insert is atomic on its own.
-        AuditEvent.record(
-            AuditEvent.EventType.PAYMENT_SIGNATURE_REJECTED,
-            actor=request.user,
-            detail={
-                "razorpay_order_id": razorpay_order_id,
-                "razorpay_payment_id": razorpay_payment_id,
-            },
-        )
-
         # The audit row is the structured record; the log line keeps it
-        # greppable for an operator.
+        # greppable for an operator. Write it only after the claimed order
+        # has been resolved through the ownership rule, so an anonymous
+        # caller cannot use a random token to write audit rows.
+        # task: T-20261206-002
         logger.warning(
             "Payment signature rejected (gateway order %s, payment %s)",
             razorpay_order_id,
@@ -298,6 +358,21 @@ def verify_payment(request):
         # gateway id alone is not ownership: only the row this caller owns may
         # be moved, so an account or guest token decides before the write.
         with transaction.atomic():
+            claimed_order = _owned_claim(
+                request, body.get("order_id"), razorpay_order_id
+            )
+            if _audit_claim_allowed(request, claimed_order):
+                # No order relationship is proven by the signature, so the
+                # claimed gateway references ride in detail.
+                AuditEvent.record(
+                    AuditEvent.EventType.PAYMENT_SIGNATURE_REJECTED,
+                    actor=request.user,
+                    detail={
+                        "razorpay_order_id": razorpay_order_id,
+                        "razorpay_payment_id": razorpay_payment_id,
+                    },
+                )
+
             failed_order = _owned_order_by_gateway(request, razorpay_order_id)
             if (
                 failed_order
@@ -339,12 +414,15 @@ def verify_payment(request):
             order = Order.objects.select_for_update().get(pk=resolved.pk)
         except Order.DoesNotExist:
             # No FK target (the caller does not own it), so the claimed id
-            # rides in detail.
-            AuditEvent.record(
-                AuditEvent.EventType.PAYMENT_ORDER_NOT_FOUND,
-                actor=request.user,
-                detail={"order_id": order_id},
-            )
+            # rides in detail. Anonymous callers write nothing: the ownership
+            # check just failed, and a random guest token must not be an
+            # audit-write capability. task: T-20261206-002
+            if _audit_claim_allowed(request, None):
+                AuditEvent.record(
+                    AuditEvent.EventType.PAYMENT_ORDER_NOT_FOUND,
+                    actor=request.user,
+                    detail={"order_id": order_id},
+                )
 
             logger.warning(
                 "Payment verify failed: order %s not found for this caller",
@@ -398,6 +476,41 @@ def verify_payment(request):
 
             return Response(
                 {"error": "Payment does not belong to this order"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # task: T-20261206-002 — the capture webhook refuses a legacy intent
+        # whose x100 amount is not the order currency's minor-unit amount.
+        # Browser verify must apply the same scale/amount gate, or a legacy
+        # callback could confirm money the webhook would reject. The order's
+        # stored intent marker is the provider amount; a NULL marker is the
+        # legacy x100 intent.
+        expected_minor_units = _expected_capture_minor_units(order)
+        intent_minor_units = _stored_intent_minor_units(order)
+        if expected_minor_units is None or intent_minor_units != expected_minor_units:
+            AuditEvent.record(
+                AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                actor=request.user,
+                order=order,
+                detail={
+                    "razorpay_order_id": razorpay_order_id,
+                    "razorpay_payment_id": razorpay_payment_id,
+                    "reason": "amount_scale_mismatch",
+                    "expected_minor_units": expected_minor_units,
+                    "intent_minor_units": intent_minor_units,
+                },
+            )
+
+            logger.warning(
+                "Payment verify failed: order %s intent amount %s does not "
+                "match the expected minor units %s",
+                order.id,
+                intent_minor_units,
+                expected_minor_units,
+            )
+
+            return Response(
+                {"error": "Payment amount does not match this order"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 

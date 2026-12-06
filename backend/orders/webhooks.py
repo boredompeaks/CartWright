@@ -424,11 +424,20 @@ def _apply_captured(event, body):
         except CouponUsageExceeded as exceeded:
             # The checkout hold is the admission gate; this capture bypassed
             # or outlived it. Refuse before the increment so the counter can
-            # never pass the limit, and leave the same reconciliation trail as
-            # the stock refusal above.
+            # never pass the limit.
+            #
+            # task: T-20261206-002 — the provider has already captured the
+            # money, so leaving the order's payment dimension ``pending``
+            # with no payment reference would hide a real charge and make
+            # the callback's verify look like a second payment. Record the
+            # capture as HELD: the payment is real and refundable through
+            # the existing refund seam, while fulfilment stays pending and
+            # no stock/coupon sale is committed. The order is deliberately
+            # not confirmed: an over-limit coupon is not a sale.
             logger.info(
                 "Payment webhook %s: order %s coupon %s is at its usage "
-                "limit (%s/%s); the capture is recorded but nothing was sold",
+                "limit (%s/%s); the capture is held for refund and nothing "
+                "was sold",
                 event.event_id,
                 order.id,
                 exceeded.coupon_id,
@@ -442,9 +451,22 @@ def _apply_captured(event, body):
                     "event_id": event.event_id,
                     "coupon_id": exceeded.coupon_id,
                     "reason": "usage_limit_reached",
+                    "settlement": "held_for_refund",
                     "used_count": exceeded.used_count,
                     "usage_limit": exceeded.usage_limit,
                 },
+            )
+            order.payment_status = PAYMENT_CAPTURED
+            order.razorpay_payment_id = gateway_payment_id
+            order.paid_at = order.paid_at or timezone.now()
+            order.razorpay_order_minor_units = payment.get("amount")
+            order.save(
+                update_fields=[
+                    "payment_status",
+                    "razorpay_payment_id",
+                    "paid_at",
+                    "razorpay_order_minor_units",
+                ]
             )
             order.stock_reservations.filter(
                 status=StockReservation.Status.ACTIVE
