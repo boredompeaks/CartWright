@@ -4668,7 +4668,11 @@ class MaintenanceModeTests(OrderTestBase):
 
         res = guest.post("/api/orders/payment/", {"order_id": order.id}, format="json")
 
-        self.assertEqual(res.status_code, 401, res.data)
+        self.assertEqual(res.status_code, 503, res.data)
+        self.assertEqual(
+            res.data["error"],
+            "The store is temporarily unavailable for maintenance.",
+        )
         gateway.order.create.assert_not_called()
         order.refresh_from_db()
         self.assertIsNone(order.razorpay_order_id)

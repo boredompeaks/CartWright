@@ -3,6 +3,7 @@ import hmac
 import json
 from datetime import timedelta
 from decimal import Decimal
+from io import StringIO
 from unittest.mock import patch
 
 from django.apps import apps
@@ -31,7 +32,7 @@ from orders.state import (
     TRIGGER_PAYMENT_WEBHOOK,
     status_for_payment,
 )
-from orders.webhooks import razorpay_webhook, replay_recorded_event
+from orders.webhooks import razorpay_webhook
 from products.models import StockMovement, StockReservation, products
 
 WEBHOOK_URL = "/api/v1/webhooks/razorpay/"
@@ -554,6 +555,14 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         self.assertFalse(NotificationOutbox.objects.exists())
 
     def test_recorded_capture_replays_through_the_same_handler(self):
+        # Imported here, not at module scope: the base tree has no replay
+        # symbol, and this test must fail by assertion there, not by
+        # collection error.
+        from orders import webhooks as webhook_module
+
+        self.assertTrue(hasattr(webhook_module, "replay_recorded_event"))
+        replay = webhook_module.replay_recorded_event
+
         order = self.make_pending_order()
         self._set_maintenance(True)
         self.deliver(self.capture_event(order), event_id="evt_MAINT_REPLAY")
@@ -561,7 +570,7 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         self.assertEqual(event.outcome, PaymentEvent.Outcome.RECORDED)
 
         self._set_maintenance(False)
-        outcome = replay_recorded_event(event)
+        outcome = replay(event)
 
         self.assertEqual(outcome, PaymentEvent.Outcome.APPLIED)
         order.refresh_from_db()
@@ -573,7 +582,7 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
 
         # The replay is the same idempotent handler: a second drain of the
         # same row has no second effect.
-        self.assertEqual(replay_recorded_event(event), PaymentEvent.Outcome.APPLIED)
+        self.assertEqual(replay(event), PaymentEvent.Outcome.APPLIED)
         self.assertEqual(OrderStatusEvent.objects.count(), 1)
         self.assertEqual(
             AuditEvent.objects.filter(
@@ -601,6 +610,177 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
             PaymentEvent.Outcome.APPLIED,
         )
         self.assertEqual(OrderStatusEvent.objects.count(), 1)
+
+    def test_drain_command_replays_a_recorded_capture_once(self):
+        from django.core.management import call_command, get_commands
+
+        self.assertIn("drain_recorded_captures", get_commands())
+
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_MAINT_DRAIN")
+        self._set_maintenance(False)
+
+        first = StringIO()
+        call_command("drain_recorded_captures", stdout=first)
+
+        self.assertIn("examined 1 recorded capture(s); applied 1", first.getvalue())
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_MAINT_DRAIN").outcome,
+            PaymentEvent.Outcome.APPLIED,
+        )
+        self.assertEqual(OrderStatusEvent.objects.count(), 1)
+
+        # The row is no longer RECORDED, so the next tick is a clean no-op.
+        second = StringIO()
+        call_command("drain_recorded_captures", stdout=second)
+
+        self.assertIn("examined 0 recorded capture(s); applied 0", second.getvalue())
+        self.assertEqual(OrderStatusEvent.objects.count(), 1)
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.ORDER_PAID
+            ).count(),
+            1,
+        )
+
+    def test_drain_does_nothing_while_maintenance_is_active(self):
+        from django.core.management import call_command, get_commands
+
+        self.assertIn("drain_recorded_captures", get_commands())
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_MAINT_CLOSED")
+        from orders.management.commands import (
+            drain_recorded_captures as command_module,
+        )
+
+        with patch.object(command_module, "replay_recorded_event") as replay:
+            out = StringIO()
+            call_command("drain_recorded_captures", stdout=out)
+
+        replay.assert_not_called()
+        self.assertIn("maintenance is active", out.getvalue())
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_MAINT_CLOSED").outcome,
+            PaymentEvent.Outcome.RECORDED,
+        )
+
+    def test_drain_only_replays_capture_events(self):
+        from django.core.management import call_command, get_commands
+
+        self.assertIn("drain_recorded_captures", get_commands())
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_CAPTURE_ONLY")
+        self._set_maintenance(False)
+        PaymentEvent.objects.create(
+            event_id="evt_REFUND_RECORDED_ONLY",
+            event_type="refund.processed",
+            payload={},
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+        from orders.management.commands import (
+            drain_recorded_captures as command_module,
+        )
+
+        with patch.object(
+            command_module,
+            "replay_recorded_event",
+            wraps=command_module.replay_recorded_event,
+        ) as replay:
+            call_command("drain_recorded_captures", stdout=StringIO())
+
+        self.assertEqual(
+            [call.args[0].event_id for call in replay.call_args_list],
+            ["evt_CAPTURE_ONLY"],
+        )
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_REFUND_RECORDED_ONLY").outcome,
+            PaymentEvent.Outcome.RECORDED,
+        )
+
+    def test_replay_locks_the_event_row_before_rechecking_outcome(self):
+        from orders import webhooks as webhook_module
+
+        self.assertTrue(hasattr(webhook_module, "replay_recorded_event"))
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_MAINT_LOCK")
+        event = PaymentEvent.objects.get(event_id="evt_MAINT_LOCK")
+        self._set_maintenance(False)
+
+        with _LockedReadRecorder() as recorded:
+            webhook_module.replay_recorded_event(event)
+
+        locks = recorded.for_table(PaymentEvent._meta.db_table)
+        self.assertEqual(len(locks), 1)
+        self.assertEqual(locks[0], ())
+
+    def test_replay_leaves_an_already_decided_event_untouched(self):
+        from orders import webhooks as webhook_module
+
+        self.assertTrue(hasattr(webhook_module, "replay_recorded_event"))
+        event = PaymentEvent.objects.create(
+            event_id="evt_ALREADY_APPLIED",
+            event_type="payment.captured",
+            payload={},
+            outcome=PaymentEvent.Outcome.APPLIED,
+        )
+
+        with patch.object(webhook_module, "_apply_event") as apply_event:
+            self.assertEqual(
+                webhook_module.replay_recorded_event(event),
+                PaymentEvent.Outcome.APPLIED,
+            )
+
+        apply_event.assert_not_called()
+
+    def test_beat_schedule_and_task_invoke_the_drain(self):
+        from django.conf import settings
+
+        self.assertNotIn("drain_recorded_captures", settings.CELERY_BEAT_SCHEDULE)
+        self.assertIn("drain_recorded_captures", settings.CELERY_BEAT_EXTRA_SCHEDULE)
+        entry = settings.CELERY_BEAT_EXTRA_SCHEDULE["drain_recorded_captures"]
+        self.assertEqual(entry["task"], "orders.tasks.drain_recorded_captures")
+        self.assertEqual(settings.CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS, 60)
+        self.assertEqual(entry["schedule"].run_every, timedelta(seconds=60))
+
+        # The non-beat view carries the base sweeps; beat installs the money
+        # path at startup, so the drain is a real periodic entry.
+        from types import SimpleNamespace
+
+        from celery.signals import beat_init
+
+        from config import celery_app
+
+        live = celery_app.conf.beat_schedule
+        self.assertEqual(len(live), 3)
+        self.assertIn("expire_reservations", live)
+        self.assertNotIn("drain_recorded_captures", live)
+
+        app = SimpleNamespace(conf=SimpleNamespace(beat_schedule={}))
+        sender = type("BeatService", (), {})()
+        sender.app = app
+        beat_init.send(sender=sender)
+        scheduled = app.conf.beat_schedule
+        self.assertIn("drain_recorded_captures", scheduled)
+        self.assertEqual(scheduled["drain_recorded_captures"], entry)
+
+        from orders import tasks as order_tasks
+
+        with patch.object(order_tasks, "call_command") as call_command_mock:
+            order_tasks.drain_recorded_captures()
+
+        call_command_mock.assert_called_once_with(
+            "drain_recorded_captures", verbosity=0
+        )
 
 
 class CaptureReconciliationTests(WebhookTestCase):

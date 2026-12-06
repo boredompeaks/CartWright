@@ -501,6 +501,11 @@ CELERY_BEAT_EXPIRE_EVERY_MINUTES = _env_positive_int(
 CELERY_BEAT_DRAIN_OUTBOX_SECONDS = _env_positive_int(
     "CELERY_BEAT_DRAIN_OUTBOX_SECONDS", 60
 )
+# A capture recorded during maintenance waits for the first tick after the
+# store reopens; a minute keeps that backlog from sitting unnoticed.
+CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS = _env_positive_int(
+    "CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS", 60
+)
 CELERY_BEAT_PURGE_HOUR = _env_int("CELERY_BEAT_PURGE_HOUR", 3)
 
 
@@ -553,6 +558,20 @@ def _beat_schedule():
 
 
 CELERY_BEAT_SCHEDULE = _beat_schedule()
+
+# Money-path sweeps are installed into the live schedule by the beat process
+# at startup (config.celery.install_money_path_beat_schedule). Keeping them
+# out of the base sweep set means a web/worker process never carries
+# scheduling state it does not use; beat composes the complete schedule.
+CELERY_BEAT_EXTRA_SCHEDULE = {
+    # A signed capture recorded under maintenance is money already in; this
+    # tick replays it through the idempotent handler once the store reopens.
+    # task: T-20261206-005
+    "drain_recorded_captures": {
+        "task": "orders.tasks.drain_recorded_captures",
+        "schedule": _interval_schedule(CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS),
+    },
+}
 
 
 # Mandatory MFA refuses an unenrolled privileged login, so the blocked account
