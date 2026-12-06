@@ -821,6 +821,91 @@ class FromBackupCommandTests(SimpleTestCase):
         self.assertEqual(calls["dropped"], 1)
         self.assertIn("did not restore into a copy that matches", str(caught.exception))
 
+    def test_simulate_failure_prefers_a_child_over_a_populated_parent(self):
+        """A parent table can sort first while a child still references it."""
+        calls = []
+
+        def fake_psql(config, database, sql):
+            calls.append(sql)
+            if "auth_group" in sql:
+                raise artifact.ArtifactError(
+                    'psql failed: ERROR: update or delete on table "auth_group" '
+                    "violates foreign key constraint"
+                )
+            return "1"
+
+        foreign_keys = [
+            artifact.FkCheck(
+                name="fk_user_group_group",
+                child_table="auth_user_groups",
+                parent_table="auth_group",
+                definition=(
+                    "FOREIGN KEY (group_id) REFERENCES auth_group(id) "
+                    "DEFERRABLE INITIALLY DEFERRED"
+                ),
+            )
+        ]
+        with patch.object(artifact, "psql_scalar", side_effect=fake_psql):
+            removed = Command(stdout=io.StringIO())._remove_one_row(
+                None,
+                "restore_drill_verify_test",
+                {"auth_group": 1, "auth_user_groups": 1},
+                foreign_keys,
+            )
+
+        self.assertTrue(removed)
+        self.assertIn("auth_user_groups", calls[0])
+        self.assertNotIn("auth_group", calls[0])
+
+    def test_simulate_failure_continues_after_a_foreign_key_rejection(self):
+        calls = []
+
+        def fake_psql(config, database, sql):
+            calls.append(sql)
+            if "auth_permission" in sql:
+                raise artifact.ArtifactError(
+                    "psql failed: ERROR: update or delete on table "
+                    '"auth_permission" violates foreign key constraint'
+                )
+            return "1"
+
+        foreign_keys = [
+            artifact.FkCheck(
+                name="fk_permission_group",
+                child_table="auth_permission",
+                parent_table="auth_group",
+                definition="FOREIGN KEY (group_id) REFERENCES auth_group(id)",
+            )
+        ]
+        with patch.object(artifact, "psql_scalar", side_effect=fake_psql):
+            removed = Command(stdout=io.StringIO())._remove_one_row(
+                None,
+                "restore_drill_verify_test",
+                {"auth_group": 1, "auth_permission": 1},
+                foreign_keys,
+            )
+
+        self.assertTrue(removed)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("auth_permission", calls[0])
+        self.assertIn("auth_group", calls[1])
+
+    def test_simulate_failure_fails_when_no_row_can_be_deleted(self):
+        def fake_psql(config, database, sql):
+            raise artifact.ArtifactError(
+                "psql failed: ERROR: update or delete violates foreign key constraint"
+            )
+
+        with patch.object(artifact, "psql_scalar", side_effect=fake_psql):
+            with self.assertRaises(artifact.ArtifactError) as caught:
+                Command(stdout=io.StringIO())._remove_one_row(
+                    None,
+                    "restore_drill_verify_test",
+                    {"auth_group": 1},
+                    [],
+                )
+        self.assertIn("could not delete any row", str(caught.exception))
+
     def test_a_manifest_without_a_content_hash_is_refused(self):
         self.manifest.write_text(
             json.dumps({"artifact": self.dump.name, "tables": {"auth_user": 1}}),

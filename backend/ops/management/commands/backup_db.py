@@ -40,6 +40,10 @@ SIGNATURES = {
 
 PG_CLIENT_HINT = "postgresql-client (pg_dump from a newer major also works)"
 
+# A migration queued behind the dump must not leave the dump waiting forever.
+# This applies to pg_dump's own table-lock waits; it does not truncate the dump.
+PG_DUMP_LOCK_TIMEOUT_MS = 30000
+
 POSTGRES_ENGINE = "django.db.backends.postgresql"
 SQLITE_ENGINE = "django.db.backends.sqlite3"
 
@@ -385,12 +389,15 @@ class Command(BaseCommand):
         secrets = self._secrets(config)
         partial = Path(f"{destination}{PARTIAL_SUFFIX}")
         try:
-            # pg_dump exports the snapshot this transaction holds, and the
-            # manifest reads below use that same snapshot. Writes committed
-            # while pg_dump runs are in neither half.
+            # Exporting the snapshot takes no user-table lock. Start pg_dump
+            # BEFORE reading the manifest on this connection: a count read
+            # first would hold ACCESS SHARE on a table, a queued migration
+            # would wait for it, and pg_dump would wait for the migration.
+            # That cycle is invisible to PostgreSQL's deadlock detector
+            # because this process waits for pg_dump, not for a database lock.
+            # The reads below still use the same exported snapshot, so the
+            # manifest describes exactly what the dump contains.
             with artifact.pg_snapshot(alias) as (snapshot, cursor):
-                tables = self._count_tables_postgres(alias, cursor=cursor)
-                foreign_keys = artifact.fk_rows_from_cursor(cursor)
                 with open(partial, "wb") as handle:
                     # stdout is the file, so the dump never passes through this
                     # process's memory or its own output buffer.
@@ -407,6 +414,8 @@ class Command(BaseCommand):
                         f"{completed.returncode} and no dump was kept. "
                         f"{self._pg_error(completed, secrets)}"
                     )
+                tables = self._count_tables_postgres(alias, cursor=cursor)
+                foreign_keys = artifact.fk_rows_from_cursor(cursor)
             os.replace(partial, destination)
         except CommandError:
             self._discard_artifacts(destination)
@@ -451,7 +460,13 @@ class Command(BaseCommand):
 
     @staticmethod
     def _pg_environment(config):
-        """The child environment: the parent's, plus the libpq connection."""
+        """The child environment: the parent's, plus the libpq connection.
+
+        ``lock_timeout`` is appended, not substituted: pg_dump must fail
+        rather than queue indefinitely behind a schema migration, and an
+        existing ``PGOPTIONS`` may carry TLS or statement settings the
+        deployment needs. The last ``-c`` for a setting wins in PostgreSQL.
+        """
         environment = dict(os.environ)
         options = config.get("OPTIONS") or {}
         for variable, value in (
@@ -466,6 +481,9 @@ class Command(BaseCommand):
         ):
             if value:
                 environment[variable] = str(value)
+        lock_timeout = f"-c lock_timeout={PG_DUMP_LOCK_TIMEOUT_MS}"
+        existing = (environment.get("PGOPTIONS") or "").strip()
+        environment["PGOPTIONS"] = f"{existing} {lock_timeout}".strip()
         return environment
 
     @staticmethod

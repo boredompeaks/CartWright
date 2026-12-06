@@ -37,7 +37,8 @@ venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/cartwrigh
 venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/cartwright-<stamp>.dump --dry-run
 
 # 4c. the real drill's failure path: delete one row from the restored copy
-#     after pg_restore, so the comparison must fail. exit 1.
+#     after pg_restore, so the comparison must fail. A parent table is not
+#     attempted while a child still references it. exit 1.
 venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/cartwright-<stamp>.dump --simulate-failure
 ```
 
@@ -59,10 +60,18 @@ ephemeral database in place after a failure for inspection; the name is
 printed and it is always dropped after a pass. The manifest is read from the
 dump's own snapshot (`pg_dump --snapshot` on PostgreSQL, the copied file on
 sqlite), so a write committed while the dump runs cannot make a good backup
-look short. The manifest names the artifact it describes and records its
+look short. On PostgreSQL, `pg_dump` starts before any user-table count is read
+on the exporting connection, and its table-lock wait is bounded, so a queued
+schema migration cannot leave the backup and migration waiting on each other.
+The manifest names the artifact it describes and records its
 SHA-256, so a stale manifest cannot supply the expectations; renaming a dump
 is safe when its manifest is renamed with it, because the content hash still
 matches.
+
+`--simulate-failure` deletes from a table no restored foreign key references
+first. If PostgreSQL still rejects a candidate, that rejected statement is
+rolled back on its own and the next candidate is tried; if no row can be
+removed at all, the drill fails instead of reporting a pass.
 
 Safety contract (`ops/management/commands/restore_drill.py`, pinned by
 `tests/test_restore_drill.py` and `tests/test_restore_drill_backup.py`):

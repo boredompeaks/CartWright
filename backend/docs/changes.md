@@ -2,6 +2,27 @@
 
 Running log of repo-level changes. Keep updated with every commit that matters. (Source-code behavior is unchanged as of this entry — audit only.)
 
+## 2026-12-06 — NEW-P1-12: review follow-up: lock-safe dumps and drill selection (#55)
+
+- `backup_db` starts `pg_dump` on the exported snapshot before reading any
+  manifest table on the exporting connection, and gives it a 30-second
+  `lock_timeout`. A queued migration can no longer leave the dump, migration
+  and later readers waiting in a cycle; a lock timeout fails the backup
+  without publishing an artifact.
+- `restore_drill --simulate-failure` tries tables no foreign key references
+  before parent tables, and continues after a foreign-key rejection (each
+  `psql` call is its own transaction). If no populated row can be removed it
+  fails rather than reporting a pass.
+- `scripts/restore-drill.sh` considers only the backup writer's stamped
+  filenames, including its same-second `-N` collision suffix, so an archived
+  `cartwright-archive.dump` cannot mask a newer dump. It also mirrors the release
+  topology: a host with the UAT `cartwright-pg` container uses `compose.uat.yml`
+  and `--no-deps` on `cartwright-net`; other hosts keep the bundled database.
+  `RESTORE_DRILL_TOPOLOGY=auto|base|uat` selects explicitly.
+
+Verified: 166 targeted ops tests pass; the full SQLite suite runs 2916 tests
+`OK (skipped=3, expected failures=2)`; the 181 doc-claims tests pass.
+
 ## 2026-12-05 — NEW-P1-12: monthly schedule and fail-closed cleanup (#55)
 
 The ticket's remaining acceptance items:

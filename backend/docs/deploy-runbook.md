@@ -809,13 +809,22 @@ the committed `scripts/restore-drill.sh`:
 30 3 1 * * cd /srv/cartwright-store && BACKUP_DIR=/srv/cartwright-store/backups ./scripts/restore-drill.sh >> /var/log/cartwright-store-restore-drill.log 2>&1
 ```
 
-The script picks the newest `cartwright-*.dump` by the same fixed-width name
-scheme retention uses, requires the manifest `backup_db` wrote beside it, and
-exits non-zero if the drill cannot run or the backup does not verify - cron
-mails that. It needs `pg_restore`, `createdb`, `dropdb` and `psql` in the
-backend image, the same `postgresql-client` prerequisite as `backup_db`
-(below); until the image carries it, the drill refuses by name rather than
-passing an unverified artifact.
+The script picks the newest stamped `cartwright-<UTC timestamp>.dump` by the
+same fixed-width name scheme retention uses (including a same-second `-N`
+collision suffix). A renamed archive such as `cartwright-archive.dump` is not a
+candidate, so it cannot mask a newer backup. The selected dump's manifest is
+required, and the drill exits non-zero if the drill cannot run or the backup
+does not verify - cron mails that. It needs `pg_restore`, `createdb`, `dropdb`
+and `psql` in the backend image, the same `postgresql-client` prerequisite as
+`backup_db` (below); until the image carries it, the drill refuses by name
+rather than passing an unverified artifact.
+
+The drill runs in the same topology as the release. On a host with the UAT
+release's standalone `cartwright-pg` container it adds `compose.uat.yml` and
+`--no-deps`, so the one-shot backend joins `cartwright-net` and the bundled `db`
+service is not started. Hosts using the bundled database keep the base compose
+configuration. `RESTORE_DRILL_TOPOLOGY=base|uat|auto` (default `auto`) makes
+the choice explicit when needed.
 
 ### The prerequisite: the image has no `pg_dump`
 

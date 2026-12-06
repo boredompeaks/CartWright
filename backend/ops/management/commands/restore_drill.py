@@ -341,7 +341,7 @@ class Command(BaseCommand):
                         "Simulated failure: the restored copy already fails "
                         "verification, so no corruption was needed."
                     )
-                elif self._remove_one_row(config, target, counts):
+                elif self._remove_one_row(config, target, counts, manifest.fks):
                     # Re-read the counts: the corruption must be visible to
                     # the comparison, exactly as it is for the fixture drill.
                     problems, counts, checked, _ = artifact.verify(
@@ -427,18 +427,34 @@ class Command(BaseCommand):
                 f"manifest was written for."
             )
 
-    def _remove_one_row(self, config, target, counts):
-        """Delete one row from the restored copy so the next verify fails."""
-        for table in sorted(counts):
+    def _remove_one_row(self, config, target, counts, foreign_keys=()):
+        """Delete one row from the restored copy so the next verify fails.
+
+        A populated parent table can sort first while a child still points at
+        every row in it, so a plain delete is rejected and the mismatch is
+        never exercised. Try tables nothing references first. If PostgreSQL
+        still rejects a candidate, each ``psql`` call is its own transaction,
+        so that rejection is already rolled back and the next candidate can be
+        tried without poisoning the simulation.
+        """
+        parents = {fk.parent_table for fk in foreign_keys}
+        attempted = False
+        for table in sorted(counts, key=lambda name: (name in parents, name)):
             if counts[table] <= 0:
                 continue
+            attempted = True
             relation = artifact.quote_ident(table)
-            deleted = artifact.psql_scalar(
-                config,
-                target,
-                f"DELETE FROM {relation} WHERE (tableoid, ctid) IN "
-                f"(SELECT tableoid, ctid FROM {relation} LIMIT 1) RETURNING 1",
-            )
+            try:
+                deleted = artifact.psql_scalar(
+                    config,
+                    target,
+                    f"DELETE FROM {relation} WHERE (tableoid, ctid) IN "
+                    f"(SELECT tableoid, ctid FROM {relation} LIMIT 1) RETURNING 1",
+                )
+            except artifact.ArtifactError as exc:
+                if "foreign key constraint" in str(exc).lower():
+                    continue
+                raise
             if deleted.strip() != "1":
                 raise artifact.ArtifactError(
                     f"simulated failure could not delete a row from '{table}'."
@@ -448,6 +464,14 @@ class Command(BaseCommand):
                 f"restored copy"
             )
             return True
+        if attempted:
+            # Every populated table was still referenced. Reporting "nothing
+            # to remove" here would let --simulate-failure print a pass
+            # without ever creating the mismatch it exists to test.
+            raise artifact.ArtifactError(
+                "simulated failure could not delete any row: every populated "
+                "table is still referenced by a foreign key."
+            )
         self.stdout.write(
             "Simulated failure: the restored copy holds no rows, so there was "
             "nothing to remove; the comparison below is the real result"

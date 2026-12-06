@@ -269,6 +269,15 @@ class PostgresBackupTests(BackupTestCase):
         self.assertTrue(any("FROM pg_tables" in sql for sql in queries))
         self.assertTrue(any("count(*)" in sql for sql in queries))
         self.assertTrue(any("pg_constraint" in sql for sql in queries))
+        # No user-table read may precede pg_dump on the exporting
+        # connection: a queued migration would otherwise deadlock with it.
+        execute_indexes = [
+            index
+            for index, (kind, _) in enumerate(self.snapshot_events)
+            if kind == "execute"
+        ]
+        self.assertTrue(execute_indexes)
+        self.assertGreater(min(execute_indexes), kinds.index("pg_dump"))
 
         dump_name = self.dumps()[0]
         manifest = json.loads(
@@ -364,6 +373,19 @@ class PostgresBackupTests(BackupTestCase):
         self.assertEqual(env["PGPORT"], "5432")
         self.assertEqual(env["PGDATABASE"], PROBE_DB)
         self.assertEqual(env["PGSSLMODE"], "require")
+        self.assertIn("-c lock_timeout=30000", env["PGOPTIONS"])
+
+    def test_pg_dump_lock_timeout_preserves_existing_pgoptions(self):
+        with (
+            self.using_databases(default=POSTGRES_ENTRY),
+            self.pg_dump(),
+            patch.dict(os.environ, {"PGOPTIONS": "-c statement_timeout=1000"}),
+        ):
+            self.run_command()
+
+        options = self.pg_calls[-1]["env"]["PGOPTIONS"]
+        self.assertIn("-c statement_timeout=1000", options)
+        self.assertIn("-c lock_timeout=30000", options)
 
     def test_a_failed_dumps_error_text_cannot_leak_the_password(self):
         with (
@@ -1091,7 +1113,10 @@ class RestoreDrillScriptExecutionTests(SimpleTestCase):
     GIT_BASH = Path(r"C:\Program Files\Git\bin\bash.exe")
     SCRIPT = "scripts/restore-drill.sh"
     DOCKER_STUB = (
-        '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "$DOCKER_LOG"\nexit 0\n'
+        "#!/usr/bin/env bash\n"
+        'if [ "${1:-}" = inspect ]; then exit "${DOCKER_INSPECT_STATUS:-1}"; fi\n'
+        'printf \'%s\\n\' "$*" >> "$DOCKER_LOG"\n'
+        "exit 0\n"
     )
 
     @classmethod
@@ -1101,7 +1126,12 @@ class RestoreDrillScriptExecutionTests(SimpleTestCase):
         return shutil.which("bash")
 
     def run_the_documented_invocation(
-        self, extra_env=None, with_dump=True, with_manifest=True
+        self,
+        extra_env=None,
+        with_dump=True,
+        with_manifest=True,
+        with_archive=False,
+        with_collision=False,
     ):
         bash = self.bash_executable()
         if not bash:
@@ -1112,6 +1142,7 @@ class RestoreDrillScriptExecutionTests(SimpleTestCase):
         (root / "scripts").mkdir()
         (root / self.SCRIPT).write_bytes((REPO_ROOT / self.SCRIPT).read_bytes())
         (root / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+        (root / "compose.uat.yml").write_text("services: {}\n", encoding="utf-8")
         (root / ".env").write_text("DJANGO_SECRET_KEY=dummy\n", encoding="utf-8")
         stub_dir = root / "stub-bin"
         stub_dir.mkdir()
@@ -1127,6 +1158,21 @@ class RestoreDrillScriptExecutionTests(SimpleTestCase):
             newest.write_bytes(b"PGDMP")
             if with_manifest:
                 (backups / "cartwright-20260102T000000Z.dump.manifest.json").write_text(
+                    "{}", encoding="utf-8"
+                )
+            if with_collision:
+                collision = backups / "cartwright-20260102T000000Z-1.dump"
+                collision.write_bytes(b"PGDMP")
+                if with_manifest:
+                    (
+                        backups / "cartwright-20260102T000000Z-1.dump.manifest.json"
+                    ).write_text("{}", encoding="utf-8")
+            if with_archive:
+                # Sorts after every stamped name; with the manifest present,
+                # the old wildcard selected it over the real newest dump.
+                archive = backups / "cartwright-archive.dump"
+                archive.write_bytes(b"PGDMP")
+                (backups / "cartwright-archive.dump.manifest.json").write_text(
                     "{}", encoding="utf-8"
                 )
         log = root / "docker-calls.log"
@@ -1171,6 +1217,33 @@ class RestoreDrillScriptExecutionTests(SimpleTestCase):
         self.assertIn("restore_drill --from-backup", calls[0])
         self.assertIn("/backups/cartwright-20260102T000000Z.dump", calls[0])
         self.assertNotIn("cartwright-20260101T000000Z.dump", calls[0])
+        self.assertNotIn("compose.uat.yml", calls[0])
+        self.assertNotIn("--no-deps", calls[0])
+
+    def test_an_archived_copy_does_not_mask_the_newest_stamped_dump(self):
+        completed, calls = self.run_the_documented_invocation(with_archive=True)
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("/backups/cartwright-20260102T000000Z.dump", calls[0])
+        self.assertNotIn("archive", calls[0])
+
+    def test_a_collision_suffix_dump_is_a_candidate(self):
+        completed, calls = self.run_the_documented_invocation(with_collision=True)
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("/backups/cartwright-20260102T000000Z-1.dump", calls[0])
+        self.assertNotIn("/backups/cartwright-20260102T000000Z.dump", calls[0])
+
+    def test_uat_uses_the_external_network_and_skips_the_bundled_database(self):
+        completed, calls = self.run_the_documented_invocation(
+            {"DOCKER_INSPECT_STATUS": "0"}
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("-f docker-compose.yml -f compose.uat.yml", calls[0])
+        self.assertIn("--no-deps", calls[0])
+        self.assertIn("restore_drill --from-backup", calls[0])
+        self.assertIn("uat topology", completed.stdout)
 
     def test_a_missing_manifest_is_a_named_failure(self):
         completed, _ = self.run_the_documented_invocation(with_manifest=False)
