@@ -7,8 +7,12 @@ password-only MFA bootstrap then lets that same attacker attach a device they
 control. Both halves are pinned here, including the full five-step chain.
 """
 
+from io import StringIO
+
 from django.contrib import admin
 from django.contrib.auth.models import Group, User
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import RequestFactory, tag
 from django.utils import timezone
 
@@ -333,3 +337,54 @@ class SuperuserMfaBootstrapTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertIn("secret", res.data)
+
+
+class SuperuserOutOfBandEnrollmentTests(ApiTestCase):
+    """The operator path that replaces the closed password bootstrap."""
+
+    def setUp(self):
+        self.superuser = User.objects.create_superuser(
+            "zeta-oob-root", "zeta-oob-root@example.com", TEST_PASSWORD
+        )
+
+    def test_command_enrolls_superuser_and_login_accepts_the_factor(self):
+        out = StringIO()
+        call_command("enroll_superuser_mfa", self.superuser.username, stdout=out)
+        output = out.getvalue()
+
+        device = TOTPDevice.objects.get(user=self.superuser)
+        self.assertTrue(device.enabled)
+        self.assertIsNotNone(device.confirmed_at)
+        self.assertIn(device.secret, output)
+        self.assertIn("otpauth://", output)
+
+        res = self.client.post(
+            "/api/accounts/login/",
+            {
+                "username": self.superuser.username,
+                "password": TEST_PASSWORD,
+                "totp": totp.totp(device.secret, totp.now()),
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertIn("access", res.data)
+
+    def test_command_refuses_non_superuser(self):
+        admin_user = make_role_user(ROLE_ADMIN, "oob-admin")
+        with self.assertRaises(CommandError):
+            call_command("enroll_superuser_mfa", admin_user.username, stdout=StringIO())
+        self.assertFalse(TOTPDevice.objects.filter(user=admin_user).exists())
+
+    def test_command_refuses_unknown_user(self):
+        with self.assertRaises(CommandError):
+            call_command("enroll_superuser_mfa", "nobody", stdout=StringIO())
+
+    def test_command_refuses_to_replace_an_active_device(self):
+        device = enroll(self.superuser)
+        with self.assertRaises(CommandError):
+            call_command(
+                "enroll_superuser_mfa", self.superuser.username, stdout=StringIO()
+            )
+        device.refresh_from_db()
+        self.assertEqual(device.secret, TEST_TOTP_SECRET)
