@@ -6,6 +6,7 @@ the gateway webhook."""
 
 import hashlib
 import logging
+from functools import wraps
 
 import razorpay
 from django.conf import settings
@@ -395,9 +396,54 @@ def create_payment(request):
     )
 
 
+def _amount_scale_guard(request, view, args, kwargs):
+    """The decorator's decision, kept at module scope.
+
+    task: T-20261206-002
+    """
+    body = _object_body(request.data)
+    order_id = body.get("order_id")
+    if order_id:
+        try:
+            order = resolve_owned_order(request, order_id)
+        except Order.DoesNotExist:
+            order = None
+        if (
+            order is not None
+            and order.status == "pending"
+            and not order.razorpay_payment_id
+            and order.razorpay_order_id == body.get("razorpay_order_id")
+        ):
+            rejection = _amount_scale_rejection(
+                request, order, body.get("razorpay_payment_id")
+            )
+            if rejection is not None:
+                return rejection
+    return view(request, *args, **kwargs)
+
+
+def _amount_scale_gate(view):
+    """Reject a legacy mis-scaled intent before the verify view runs.
+
+    task: T-20261206-002
+    This is a decorator so ``verify_payment`` keeps a single binding
+    decision (the gateway reference) and its existing complexity ceiling.
+    The caller must still prove ownership; an unowned request falls through
+    to the view's uniform 404, and a reference mismatch falls through to the
+    view's reference gate so the response order is unchanged.
+    """
+
+    @wraps(view)
+    def guarded(request, *args, **kwargs):
+        return _amount_scale_guard(request, view, args, kwargs)
+
+    return guarded
+
+
 @api_view(["POST"])
 @permission_classes([AllowAny])
 @throttle_classes([_GuestPaymentThrottle, _AnonymousVerifyThrottle])
+@_amount_scale_gate
 def verify_payment(request):
 
     body = _object_body(request.data)
@@ -544,13 +590,6 @@ def verify_payment(request):
             return _reference_mismatch_response(
                 request, order, razorpay_order_id, razorpay_payment_id
             )
-
-        # task: T-20261206-002 — the capture webhook refuses a legacy intent
-        # whose x100 amount is not the order currency's minor-unit amount.
-        # Browser verify must apply the same scale/amount gate.
-        rejection = _amount_scale_rejection(request, order, razorpay_payment_id)
-        if rejection is not None:
-            return rejection
 
         order_items = list(order.items.all())
         product_ids = [item.product_id for item in order_items]
