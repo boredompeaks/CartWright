@@ -17,6 +17,7 @@ from common.middleware import (
     REQUEST_ID_MAX_LENGTH,
     current_request_id,
 )
+from common.querysets import AppendOnlyQuerySet
 
 # Dedicated channel (not __name__) so log tooling can route the trail; pinned
 # at INFO in settings.LOGGING.
@@ -42,7 +43,10 @@ class AuditEvent(models.Model):
     """One immutable business event: what happened, to what, by whom, when.
 
     Both foreign keys use ``SET_NULL`` so the event outlives the rows it names,
-    with identifying values preserved in ``detail``.
+    with identifying values preserved in ``detail``. Append-only is enforced
+    on every write path: the instance ``save()``/``delete()`` guards below,
+    the ``AppendOnlyQuerySet`` manager (bulk ORM writes), and a PostgreSQL
+    trigger for direct SQL (see migration ``0013``).
     """
 
     class Category(models.TextChoices):
@@ -143,6 +147,14 @@ class AuditEvent(models.Model):
         max_length=REQUEST_ID_MAX_LENGTH, blank=True, db_index=True
     )
     created_at = models.DateTimeField(auto_now_add=True)
+
+    # The queryset path is the other half of the append-only guarantee: the
+    # save()/delete() guards below cannot see bulk SQL. One shared queryset
+    # keeps the rule identical for every ledger that adopts it. Leave
+    # Meta.base_manager_name at its default: Django's delete collector applies
+    # the FK SET_NULL maintenance through the plain _base_manager, and pointing
+    # that at the guarded queryset would make deleting a user or order fail.
+    objects = AppendOnlyQuerySet.as_manager()
 
     class Meta:
         ordering = ("-created_at",)

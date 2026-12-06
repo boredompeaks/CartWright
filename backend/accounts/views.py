@@ -6,7 +6,6 @@ from django.conf import settings
 from django.contrib.auth import authenticate
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
-from django.contrib.auth.tokens import default_token_generator
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.signing import BadSignature, TimestampSigner
@@ -58,6 +57,10 @@ from .services import (
     AccountAlreadyErased,
     UnsafeErasureReason,
     erase_account,
+)
+from .tokens import (
+    email_verification_token_generator,
+    password_reset_token_generator,
 )
 
 logger = logging.getLogger(__name__)
@@ -582,7 +585,7 @@ def _get_user(uid):
 
 def _send_verification_email(user):
     uid = _encoded_user_id(user)
-    token = default_token_generator.make_token(user)
+    token = email_verification_token_generator.make_token(user)
     notifications.send_email(
         "verification_email",
         {
@@ -779,7 +782,7 @@ def verify_email(request):
     payload = request.data if isinstance(request.data, dict) else {}
     user = _get_user(payload.get("uid"))
     token = payload.get("token", "")
-    if user is None or not default_token_generator.check_token(user, token):
+    if user is None or not email_verification_token_generator.check_token(user, token):
         return Response(
             {"error": "This verification link is invalid or expired."},
             status=status.HTTP_400_BAD_REQUEST,
@@ -860,7 +863,7 @@ def request_password_reset(request):
     user = User.objects.filter(email__iexact=email, is_active=True).first()
     if user:
         uid = _encoded_user_id(user)
-        token = default_token_generator.make_token(user)
+        token = password_reset_token_generator.make_token(user)
         try:
             notifications.send_email(
                 "password_reset",
@@ -895,7 +898,7 @@ def reset_password(request):
     user = _get_user(payload.get("uid"))
     token = payload.get("token", "")
     password = payload.get("password", "")
-    if user is None or not default_token_generator.check_token(user, token):
+    if user is None or not password_reset_token_generator.check_token(user, token):
         return Response(
             {"error": "This password-reset link is invalid or expired."},
             status=status.HTTP_400_BAD_REQUEST,

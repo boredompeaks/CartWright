@@ -69,16 +69,17 @@ financial record.
 
 | Field | Purpose | Retention | Erasure |
 |---|---|---|---|
-| `AuditEvent.detail` | JSON payload: gateway ids, amounts, coupon ids, attempted usernames (auth events). Accountability evidence for business events (R-7.20). | Append-only; retained with the store's records. | Immutable by design (append-only ledger, SPEC-6-02 pattern); see the [R-17.32] decision for the username content. |
+| `AuditEvent.detail` | JSON payload: gateway ids, amounts, coupon ids, attempted usernames (auth events). Accountability evidence for business events (R-7.20). | Append-only; retained with the store's records. | Immutable by design (instance and queryset write guards, plus a PostgreSQL trigger); see the [R-17.32] decision for the username content. |
 | `AuditEvent.actor` (FK) | Who did it. `SET_NULL` so the trail outlives the user. | Append-only. | `SET_NULL` applies only if the user row is eventually deleted; after a tombstone the FK still names the retained row, so the trail keeps its actor. |
 | `LogEntry` (Django admin) | Privileged-action trail (SPEC-7-01): which staff member changed which row. | Append-only. | Staff accounts are not customer erasure subjects; customer users never write LogEntry rows. |
 | App/log output (`common.audit` logger, SPEC-7-02) | Ops observability of the business trail. | Deployment log rotation policy. | See the [R-17.32] decision below. |
 
 ## Retention & deletion policies (R-17.31)
 
-1. **Authentication state**: verification/reset tokens are single-use,
-   stateless (signed-token scheme) and expire by construction — a stale
-   token is a 400, not data. JWT refresh tokens rotate and blacklist
+1. **Authentication state**: verification/reset tokens are purpose-bound
+   (distinct salts per flow), single-use, stateless (signed-token scheme) and
+   expire by construction — a stale token or a token minted for the other
+   flow is a 400, not data. JWT refresh tokens rotate and blacklist
    (SPEC-17-01); the blacklist rows are the only persisted auth state.
 2. **Orders** are financial records: the retention window is the local
    tax/invoicing law's requirement (in India, the record-keeping period
@@ -91,7 +92,9 @@ financial record.
    and erasure leaves that link pointing at the tombstone — the cart itself
    expires with the session, which is not an erasure mechanism.
 4. **Audit trails** are append-only by design and are the store's
-   accountability record. Erasure never deletes the account row, so
+   accountability record. Instance writes, queryset bulk writes and (on
+   PostgreSQL) direct SQL are all refused; only the FK `SET_NULL` maintenance
+   updates are allowed. Erasure never deletes the account row, so
    `AuditEvent.actor` keeps naming the retained tombstone rather than a
    live person; `SET_NULL` applies only if a user row is finally deleted.
 
