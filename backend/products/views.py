@@ -155,9 +155,7 @@ def product_list(request):
         )
 
     elif request.method == "POST":
-        serializer = _ProductWriteSerializer(
-            data=request.data, context={"request": request}
-        )
+        serializer = _ProductWriteSerializer(data=request.data)
 
         if serializer.is_valid():
             # [6.12.6] Write and LogEntry commit together, so the audit trail

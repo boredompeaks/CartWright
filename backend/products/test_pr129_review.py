@@ -177,3 +177,28 @@ class VariantStockWritePermissionTests(ApiTestCase):
         decrease = StockMovement.objects.get(product=self.product, delta=-11)
         self.assertEqual(decrease.stock_after, 4)
         self.assertEqual(decrease.created_by.username, "staff")
+
+        # Creation is the opening balance: explicit variants still must not
+        # mint a ledger row.
+        created = self.client.post(
+            "/api/products/",
+            {
+                "name": "Opening Variants",
+                "description": "Opening balance through nested variants.",
+                "price": "10.00",
+                "size": 50,
+                "stock": 9,
+                "category": "Floral",
+                "variants": [
+                    {"name": "Small", "price": "5.00", "stock": 2},
+                    {"name": "Large", "price": "7.00", "stock": 3},
+                ],
+            },
+            format="json",
+        )
+
+        self.assertEqual(created.status_code, 201, created.data)
+        self.assertEqual(created.data["stock"], 5)
+        opening = products.objects.get(slug=created.data["slug"])
+        self.assertEqual(opening.stock, 5)
+        self.assertEqual(StockMovement.objects.filter(product=opening).count(), 0)
