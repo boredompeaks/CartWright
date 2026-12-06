@@ -1,4 +1,3 @@
-from django.contrib.auth.tokens import default_token_generator
 from django.core import mail
 from django.core.cache import cache
 from django.test import override_settings, tag
@@ -7,6 +6,7 @@ from django.utils.http import urlsafe_base64_encode
 from rest_framework import status
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from accounts.tokens import email_verification_token_generator
 from common.testing import ApiTestCase
 from products.models import RestockNotification
 
@@ -64,7 +64,7 @@ class NonObjectBodyAccountsTests(ApiTestCase):
     def test_real_object_body_flow_is_untouched_by_the_body_guards(self):
         payload = {
             "uid": urlsafe_base64_encode(force_bytes(self.inactive.pk)),
-            "token": default_token_generator.make_token(self.inactive),
+            "token": email_verification_token_generator.make_token(self.inactive),
         }
         res = self.client.post("/api/accounts/verify-email/", payload, format="json")
         self.assertEqual(res.status_code, status.HTTP_200_OK, res.data)
