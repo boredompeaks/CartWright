@@ -252,7 +252,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
     # guest_email and address join the customer search terms, but deliberately
     # stay out of scoped_search_fields: the packing queue may read the
     # destination, never use it as a customer probe.
-    search_fields = (
+    search_fields = ("order_number",) + (
         "id",
         "user__username",
         "user__email",

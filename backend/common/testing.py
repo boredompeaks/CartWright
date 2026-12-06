@@ -122,7 +122,53 @@ class ApiTestCase(TestCase):
             category=category,
         )
         fields.update(overrides)
-        return products.objects.create(**fields)
+        product = products.objects.create(**fields)
+        # task: T-20261120-003 — test-only bridge: production stays additive
+        # with no default-variant backfill, but every fixture product needs a
+        # variant for the suite to read.
+        self.make_variant(
+            product=product,
+            name="Default",
+            sku=f"LEGACY-{product.pk:06d}",
+            price=product.price,
+            stock=product.stock,
+        )
+        return product
+
+    def make_variant(
+        self,
+        product=None,
+        name="Variant",
+        sku="",
+        price=None,
+        stock=0,
+        **overrides,
+    ):
+        """Create a ProductVariant; a blank sku exercises save-time generation."""
+        from products.models import ProductVariant, products
+
+        if product is None:
+            # task: T-20261120-005 — a bare product, not self.make_product():
+            # make_product routes its default variant through this helper, so
+            # calling back into it here would make the two fixtures recurse if
+            # ever the product guard is wrong.
+            product = products.objects.create(
+                name="Variant Product",
+                description="A fragrance with rose and musk notes.",
+                price=Decimal("0.00"),
+                size=50,
+                stock=0,
+                category="Floral",
+            )
+        fields = dict(
+            product=product,
+            name=name,
+            sku=sku,
+            price=Decimal(price) if price is not None else None,
+            stock=stock,
+        )
+        fields.update(overrides)
+        return ProductVariant.objects.create(**fields)
 
     def make_coupon(
         self,

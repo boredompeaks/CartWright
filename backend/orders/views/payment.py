@@ -4,6 +4,7 @@ lifecycle's point of no return; the sale itself (stock decrement, ledger rows,
 coupon usage) belongs to ``orders.inventory.commit_order_sale``, shared with
 the gateway webhook."""
 
+import hashlib
 import logging
 from decimal import Decimal
 
@@ -12,9 +13,15 @@ from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.decorators import api_view, permission_classes, throttle_scope
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.decorators import (
+    api_view,
+    permission_classes,
+    throttle_classes,
+    throttle_scope,
+)
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
 
 from cart.models import Cart
 from common import notifications
@@ -24,6 +31,7 @@ from common.models import AuditEvent
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
 from products.models import StockReservation, products
 
+from ..access import guest_token, order_not_found, owns_order, resolve_owned_order
 from ..inventory import (
     CouponUsageExceeded,
     StockUnavailable,
@@ -57,8 +65,45 @@ def _object_body(data):
     return data if isinstance(data, dict) else {}
 
 
+class _GuestPaymentThrottle(SimpleRateThrottle):
+    """Guest payment budget keyed by client IP plus the presented token.
+
+    The account budget stays the ``payment`` scope; this scope only bounds
+    anonymous callers. Hashing the token keeps the credential itself out of
+    cache keys and anything that dumps them. (task: T-20261120-008)
+    """
+
+    scope = "guest_payment"
+
+    def get_cache_key(self, request, view):
+        if request.user.is_authenticated:
+            return None
+        digest = hashlib.sha256(guest_token(request).encode("utf-8")).hexdigest()
+        return self.cache_format % {
+            "scope": self.scope,
+            "ident": f"{self.get_ident(request)}:{digest}",
+        }
+
+
+def _owned_order_by_gateway(request, razorpay_order_id):
+    """The caller's own order bound to this gateway id, or ``None``.
+
+    A gateway id alone proves nothing: the same ownership rule as the payment
+    seams decides before the failed-attempt write can touch a row.
+    """
+    order = (
+        Order.objects.select_for_update()
+        .filter(razorpay_order_id=razorpay_order_id)
+        .first()
+    )
+    if order is None:
+        return None
+    return order if owns_order(request, order) else None
+
+
 @api_view(["POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
+@throttle_classes([ScopedRateThrottle, _GuestPaymentThrottle])
 @throttle_scope("payment")
 @_maintenance_gated
 def create_payment(request):
@@ -73,10 +118,10 @@ def create_payment(request):
         )
 
     try:
-        order = Order.objects.get(id=order_id, user=request.user)
+        order = resolve_owned_order(request, order_id)
 
     except Order.DoesNotExist:
-        return Response({"error": "Order not found"}, status=status.HTTP_404_NOT_FOUND)
+        return order_not_found()
 
     if order.status != "pending":
         return Response(
@@ -162,7 +207,8 @@ def create_payment(request):
 
 
 @api_view(["POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
+@throttle_classes([_GuestPaymentThrottle])
 def verify_payment(request):
 
     body = _object_body(request.data)
@@ -213,16 +259,11 @@ def verify_payment(request):
         )
 
         # Mark the payment dimension failed while the order stays pending, so a
-        # later verify can retry; the response is identical either way.
+        # later verify can retry; the response is identical either way. The
+        # gateway id alone is not ownership: only the row this caller owns may
+        # be moved, so an account or guest token decides before the write.
         with transaction.atomic():
-            failed_order = (
-                Order.objects.select_for_update()
-                .filter(
-                    razorpay_order_id=razorpay_order_id,
-                    user=request.user,
-                )
-                .first()
-            )
+            failed_order = _owned_order_by_gateway(request, razorpay_order_id)
             if (
                 failed_order
                 and failed_order.status == "pending"
@@ -259,9 +300,8 @@ def verify_payment(request):
 
     with transaction.atomic():
         try:
-            order = Order.objects.select_for_update().get(
-                id=order_id, user=request.user
-            )
+            resolved = resolve_owned_order(request, order_id)
+            order = Order.objects.select_for_update().get(pk=resolved.pk)
         except Order.DoesNotExist:
             # No FK target (the caller does not own it), so the claimed id
             # rides in detail.
@@ -272,13 +312,11 @@ def verify_payment(request):
             )
 
             logger.warning(
-                "Payment verify failed: order %s not found for this user",
+                "Payment verify failed: order %s not found for this caller",
                 order_id,
             )
 
-            return Response(
-                {"error": "Order not found"}, status=status.HTTP_404_NOT_FOUND
-            )
+            return order_not_found()
 
         if order.status != "pending" or order.razorpay_payment_id:
             AuditEvent.record(
