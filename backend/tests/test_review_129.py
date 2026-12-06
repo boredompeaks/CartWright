@@ -10,6 +10,7 @@ import hmac
 import json
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.contrib.auth.models import AnonymousUser
@@ -59,6 +60,20 @@ class ReviewGuestCredentialTests(ApiTestCase):
 
         account = Order(user_id=123, guest_token="stolen")
         self.assertFalse(owns_order(self.request_with_token("stolen"), account))
+
+        # The account fast-path must be True for a real account caller, while
+        # a guest proof needs the token, cart binding, or session list.
+        request = self.request_with_token("")
+        request.session = {}
+        self.assertTrue(
+            checkout_views._guest_replay_proof(object(), request, account, None)
+        )
+        guest = Order(id=1, user=None, guest_token="guest-token")
+        self.assertFalse(checkout_views._guest_replay_proof(None, request, guest, None))
+        other_cart = SimpleNamespace(order_id=2)
+        self.assertFalse(
+            checkout_views._guest_replay_proof(None, request, guest, other_cart)
+        )
 
 
 @tag("orders")
@@ -314,6 +329,26 @@ class ReviewVerifyThrottleTests(ApiTestCase):
 
         self.assertEqual(response.status_code, 400, response.data)
         self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.PAYMENT_SIGNATURE_REJECTED
+            ).exists()
+        )
+
+        # The owner may still have its own failed attempt audited, including
+        # when the claimed gateway id is not the order's own binding.
+        owned_failure = client.post(
+            "/api/orders/payment/verify/",
+            {
+                "order_id": order.id,
+                "razorpay_order_id": "order_NOT_THE_ORDERS",
+                "razorpay_payment_id": "pay_REVIEW_OWNED",
+                "razorpay_signature": "sig",
+            },
+            format="json",
+            HTTP_X_GUEST_ORDER_TOKEN=_token,
+        )
+        self.assertEqual(owned_failure.status_code, 400, owned_failure.data)
+        self.assertTrue(
             AuditEvent.objects.filter(
                 event_type=AuditEvent.EventType.PAYMENT_SIGNATURE_REJECTED
             ).exists()
