@@ -9,7 +9,7 @@ Two layers, one committed boundary:
 * :func:`issue_refund` is the issuance core: validation, the reservation, the
   balance gate, the gateway call, the payment-dimension move, the timestamp
   and the privileged-action record. It exists so the DRF seam
-  (``orders.views.admin_order_refund``) and the admin actions
+  (``orders.views.refund.admin_order_refund``) and the admin actions
   (``orders.admin.OrderAdmin.issue_refund`` and
   ``RefundRequestAdmin.approve_requests``) run the SAME writer rather than
   copies that can drift about what may be refunded or what a retry does.
