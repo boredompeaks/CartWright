@@ -966,6 +966,15 @@ def _body_value(request, key):
     return payload.get(key)
 
 
+# The password-only bootstrap is for operational MFA-required roles. It must
+# never mint a factor for the Django superuser trust anchor: a staff admin who
+# can reset that account's password would otherwise attach a device they
+# control (#109). An authenticated superuser session keeps the normal path.
+MFA_SUPERUSER_BOOTSTRAP_REFUSED = (
+    "Superuser accounts cannot be enrolled with a password alone."
+)
+
+
 def _authorize_enrollment(request):
     """Shared setup/confirm gate: an MFA-required JWT caller, or the
     credential bootstrap while no device is active (see MFASetupView).
@@ -992,6 +1001,13 @@ def _authorize_enrollment(request):
                     "error": "A device is already enrolled. Sign in and use "
                     "the authenticated setup path."
                 },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if user.is_superuser:
+            # Gate before setup/confirm touch any device row: no secret is
+            # minted and no pending device is created for the trust anchor.
+            return None, Response(
+                {"error": MFA_SUPERUSER_BOOTSTRAP_REFUSED},
                 status=status.HTTP_403_FORBIDDEN,
             )
     if not requires_mfa(user):
