@@ -845,6 +845,85 @@ class CreatePaymentTests(OrderTestBase):
         order.refresh_from_db()
         self.assertEqual(order.razorpay_order_id, "order_TEST001")
 
+    def test_payment_amount_uses_the_order_currency_minor_unit(self):
+        client_mock = self.razorpay_mock(order_id="order_JPY001")
+        order = self.create_order()
+        # A historical row can carry a currency the store no longer accepts
+        # at boot; its conversion must still use that currency's exponent.
+        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        order.refresh_from_db()
+
+        res = self.client.post(
+            "/api/orders/payment/", {"order_id": order.id}, format="json"
+        )
+
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["amount"], 1000)
+        self.assertEqual(res.data["currency"], "JPY")
+        client_mock.order.create.assert_called_once_with(
+            {"amount": 1000, "currency": "JPY", "receipt": f"order_{order.id}"}
+        )
+
+    def test_a_legacy_intent_in_a_non_two_decimal_currency_is_replaced(self):
+        client_mock = self.razorpay_mock(order_id="order_JPY_NEW")
+        order = self.create_order()
+        Order.objects.filter(pk=order.pk).update(
+            currency="JPY", razorpay_order_id="order_LEGACY"
+        )
+        order.refresh_from_db()
+
+        res = self.client.post(
+            "/api/orders/payment/", {"order_id": order.id}, format="json"
+        )
+        again = self.client.post(
+            "/api/orders/payment/", {"order_id": order.id}, format="json"
+        )
+
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["amount"], 1000)
+        self.assertEqual(res.data["razorpay_order_id"], "order_JPY_NEW")
+        self.assertEqual(again.status_code, 200, again.data)
+        self.assertEqual(again.data["amount"], 1000)
+        self.assertEqual(again.data["razorpay_order_id"], "order_JPY_NEW")
+        client_mock.order.create.assert_called_once_with(
+            {"amount": 1000, "currency": "JPY", "receipt": f"order_{order.id}"}
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.razorpay_order_id, "order_JPY_NEW")
+        self.assertEqual(order.razorpay_order_minor_units, 1000)
+
+    def test_a_fractional_zero_decimal_total_cannot_be_paid(self):
+        client_mock = self.razorpay_mock()
+        order = self.create_order()
+        Order.objects.filter(pk=order.pk).update(
+            currency="JPY", total_amount=Decimal("1000.49")
+        )
+        order.refresh_from_db()
+
+        res = self.client.post(
+            "/api/orders/payment/", {"order_id": order.id}, format="json"
+        )
+
+        self.assertEqual(res.status_code, 400, res.data)
+        client_mock.order.create.assert_not_called()
+        order.refresh_from_db()
+        self.assertIsNone(order.razorpay_order_id)
+
+    def test_a_two_decimal_legacy_intent_without_a_marker_is_reused(self):
+        client_mock = self.razorpay_mock()
+        order = self.create_order()
+        Order.objects.filter(pk=order.pk).update(razorpay_order_id="order_LEGACY")
+        order.refresh_from_db()
+
+        res = self.client.post(
+            "/api/orders/payment/", {"order_id": order.id}, format="json"
+        )
+
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["amount"], 100000)
+        self.assertEqual(res.data["razorpay_order_id"], "order_LEGACY")
+        client_mock.order.create.assert_not_called()
+
     def test_payment_creation_reuses_existing_razorpay_order_id(self):
         client_mock = self.razorpay_mock()
         order = self.create_order()

@@ -26,7 +26,7 @@ from dotenv import load_dotenv
 
 # The repo's one money-rounding rule; common.money is pure decimal, so importing
 # it here cannot touch a model before the apps are ready.
-from common.money import quantize_money
+from common.money import currency_exponent, is_supported_currency, quantize_money
 
 load_dotenv()
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID")
@@ -807,10 +807,27 @@ _ISO_4217 = re.compile(r"^[A-Z]{3}$")
 
 
 def _env_currency(name, default):
-    """Resolve an ISO 4217 currency code; anything not three letters falls back
-    with a warning."""
+    """Resolve an ISO 4217 currency code.
+
+    A malformed code falls back with a warning. A well-formed code whose
+    minor-unit exponent the 2-dp money columns cannot represent is a
+    deployment error: booting would silently mis-scale every charge, so the
+    import fails with a message naming the currency and its exponent.
+    """
     raw = os.getenv(name, "").strip().upper()
     if _ISO_4217.fullmatch(raw):
+        if not is_supported_currency(raw):
+            exponent = currency_exponent(raw)
+            detail = (
+                "it has no minor unit"
+                if exponent is None
+                else f"its minor-unit exponent is {exponent}, not 2"
+            )
+            raise ImproperlyConfigured(
+                f"{name}={raw} is not a supported currency: {detail}. "
+                "The store's money columns are 2-dp, so only 2-decimal "
+                "ISO 4217 currencies can be configured."
+            )
         return raw
     if raw:
         logging.getLogger(__name__).warning(

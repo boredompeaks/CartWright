@@ -176,6 +176,32 @@ class CleanWindowTests(ReconcilePaymentsBase):
             refund.gateway_refund_id, timeout=settings.RAZORPAY_TIMEOUT
         )
 
+    def test_zero_decimal_currency_reconciles_in_its_own_minor_unit(self):
+        client = self.gateway()
+        order = self.order(total="1000.00")
+        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        client.payment.fetch.return_value = self.gateway_payment(
+            amount=1000, currency="JPY"
+        )
+
+        with alert_recipients():
+            self.run_command()
+
+        self.assertEqual(mail.outbox, [])
+
+    def test_three_decimal_currency_reconciles_in_its_own_minor_unit(self):
+        client = self.gateway()
+        order = self.order(total="1.00")
+        Order.objects.filter(pk=order.pk).update(currency="KWD")
+        client.payment.fetch.return_value = self.gateway_payment(
+            amount=1000, currency="KWD"
+        )
+
+        with alert_recipients():
+            self.run_command()
+
+        self.assertEqual(mail.outbox, [])
+
     def test_default_window_is_the_last_24_hours(self):
         client = self.gateway()
         self.order(paid_at=timezone.now() - timedelta(hours=25))

@@ -6,7 +6,6 @@ the gateway webhook."""
 
 import hashlib
 import logging
-from decimal import Decimal
 
 import razorpay
 from django.conf import settings
@@ -26,6 +25,7 @@ from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
 from cart.models import Cart
 from common import notifications
 from common.models import AuditEvent
+from common.money import is_exact_minor_units, quantize_money, to_minor_units
 
 # verify_payment releases the holds create_order minted; the sale itself is
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
@@ -141,14 +141,38 @@ def create_payment(request):
                 status=status.HTTP_409_CONFLICT,
             )
 
+    # A zero-decimal currency cannot charge a fractional total. Rounding it
+    # would take a different amount than the order records and leave the
+    # payment impossible to refund exactly, so the order needs repricing.
+    if not is_exact_minor_units(order.total_amount, order.currency):
+        return Response(
+            {
+                "error": "Order total is not a whole number of minor units; "
+                "reprice it before payment"
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
     client = razorpay.Client(
         auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET)
     )
 
-    # Amount must be in paise
-    amount = int(order.total_amount * Decimal("100"))
+    # The provider counts in the order currency's minor unit; the order row
+    # carries the currency it was minted with, so a historical row is scaled
+    # by its own exponent rather than an assumed two decimals.
+    amount = to_minor_units(order.total_amount, order.currency)
 
-    if order.razorpay_order_id:
+    # Intents created before the marker existed used 2-dp x100. That is
+    # still the right amount for two-decimal currencies; for any other
+    # exponent it is a legacy intent that must be replaced once, after which
+    # the stored marker makes repeat calls reuse the replacement.
+    legacy_amount = int(quantize_money(order.total_amount) * 100)
+    stored_amount = (
+        order.razorpay_order_minor_units
+        if order.razorpay_order_minor_units is not None
+        else legacy_amount
+    )
+    if order.razorpay_order_id and stored_amount == amount:
         razorpay_order_id = order.razorpay_order_id
     else:
         try:
@@ -172,11 +196,22 @@ def create_payment(request):
             try:
                 with transaction.atomic():
                     locked = Order.objects.select_for_update().get(pk=order.pk)
-                    if locked.razorpay_order_id:
+                    locked_amount = (
+                        locked.razorpay_order_minor_units
+                        if locked.razorpay_order_minor_units is not None
+                        else int(quantize_money(locked.total_amount) * 100)
+                    )
+                    if locked.razorpay_order_id and locked_amount == amount:
                         razorpay_order_id = locked.razorpay_order_id
                         break
                     locked.razorpay_order_id = razorpay_order_id
-                    locked.save(update_fields=["razorpay_order_id"])
+                    locked.razorpay_order_minor_units = amount
+                    locked.save(
+                        update_fields=[
+                            "razorpay_order_id",
+                            "razorpay_order_minor_units",
+                        ]
+                    )
                     AuditEvent.record(
                         AuditEvent.EventType.PAYMENT_INITIATED,
                         actor=request.user,

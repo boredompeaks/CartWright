@@ -10,7 +10,6 @@ import hashlib
 import hmac
 import json
 import logging
-from decimal import Decimal
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
@@ -27,7 +26,13 @@ from rest_framework.response import Response
 
 from common import notifications
 from common.models import AuditEvent
-from common.money import quantize_money
+from common.money import (
+    UnsupportedCurrencyError,
+    from_minor_units,
+    is_exact_minor_units,
+    quantize_money,
+    to_minor_units,
+)
 from products.models import StockReservation
 
 from .inventory import CouponUsageExceeded, StockUnavailable, commit_order_sale
@@ -55,10 +60,6 @@ WEBHOOK_SIGNATURE_HEADER = "X-Razorpay-Signature"
 # substitute for it.
 PAYMENT_EVENT_INSERT_ATTEMPTS = 3
 
-# The provider counts money in the currency's smallest unit; Decimal
-# arithmetic, never float.
-MINOR_UNITS_PER_MAJOR = Decimal(100)
-
 # A hex-encoded SHA-256 digest has a fixed length; anything else is refused
 # before the comparison.
 WEBHOOK_SIGNATURE_HEX_LENGTH = hashlib.sha256().digest_size * 2
@@ -68,18 +69,26 @@ WEBHOOK_SIGNATURE_HEX_LENGTH = hashlib.sha256().digest_size * 2
 CAPTURED_PAYMENT_STATES = ("captured", "partially_refunded", "refunded")
 
 
-def _store_money(amount_minor_units):
+def _store_money(amount_minor_units, currency=None):
     """Provider minor units -> the store's Decimal money, or ``None``.
 
     Deliberately strict: only a non-negative int is money, because guessing a
     Decimal out of a malformed provider value is how float money starts; a
     refused value still leaves the delivery recorded, just without an amount.
+    The provider's own currency decides the scale; a missing currency falls
+    back to the store default, and a currency with no minor unit is refused
+    rather than scaled.
     """
     if isinstance(amount_minor_units, bool) or not isinstance(amount_minor_units, int):
         return None
     if amount_minor_units < 0:
         return None
-    return quantize_money(Decimal(amount_minor_units) / MINOR_UNITS_PER_MAJOR)
+    if not isinstance(currency, str) or not currency:
+        currency = settings.DEFAULT_CURRENCY
+    try:
+        return from_minor_units(amount_minor_units, currency)
+    except UnsupportedCurrencyError:
+        return None
 
 
 def _entity(body, name):
@@ -196,9 +205,9 @@ def _apply_captured(event, body):
     payment = _entity(body, "payment")
     gateway_payment_id = str(payment.get("id") or "")
     gateway_order_id = str(payment.get("order_id") or "")
-    amount = _store_money(payment.get("amount"))
     currency = payment.get("currency")
     captured_currency = currency if isinstance(currency, str) else ""
+    amount = _store_money(payment.get("amount"), captured_currency)
     target_status = status_for_payment(PAYMENT_CAPTURED)
     # An oversized reference is refused like any other unbindable one, keeping
     # no reference rather than a truncated one.
@@ -309,7 +318,17 @@ def _apply_captured(event, body):
             )
             return PaymentEvent.Outcome.REFUSED
 
-        if amount != quantize_money(order.total_amount):
+        # Compare the raw provider integer, not the 2-dp stored amount: a
+        # three-decimal capture of 1015 rounds to 1.02 and would otherwise
+        # pass for an order totaling 1.02. A fractional zero-decimal total
+        # has no exact provider amount at all, so it cannot be captured.
+        expected_minor_units = None
+        if is_exact_minor_units(order.total_amount, order.currency):
+            expected_minor_units = to_minor_units(order.total_amount, order.currency)
+        if (
+            expected_minor_units is None
+            or payment.get("amount") != expected_minor_units
+        ):
             # Captured money that is not this order's money is the one number
             # this endpoint must never reconcile: the amount is the tie.
             logger.warning(
@@ -439,6 +458,7 @@ def _apply_captured(event, body):
         # reconcile against this same payment.
         order.razorpay_payment_id = gateway_payment_id
         order.paid_at = order.paid_at or timezone.now()
+        order.razorpay_order_minor_units = payment.get("amount")
         order.save(
             update_fields=[
                 "status",
@@ -446,6 +466,7 @@ def _apply_captured(event, body):
                 "payment_status",
                 "razorpay_payment_id",
                 "paid_at",
+                "razorpay_order_minor_units",
             ]
         )
 
@@ -503,10 +524,12 @@ def _apply_refunded(event, body):
     gateway_payment_id = str(refund.get("payment_id") or "")
 
     event.gateway_payment_id = _stored_reference(gateway_payment_id)
-    event.amount = _store_money(refund.get("amount"))
+    refund_currency = refund.get("currency")
+    payload_currency = refund_currency if isinstance(refund_currency, str) else ""
 
     if not event.gateway_payment_id:
         # Nothing to bind the refund to; recorded, moved nothing.
+        event.amount = _store_money(refund.get("amount"), payload_currency)
         return PaymentEvent.Outcome.RECORDED
 
     with transaction.atomic():
@@ -516,6 +539,12 @@ def _apply_refunded(event, body):
             .first()
         )
         event.order = order
+        # The bound order's currency is authoritative: the refund entity may
+        # omit it, and the store default is not necessarily the order's.
+        event.amount = _store_money(
+            refund.get("amount"),
+            order.currency if order is not None else payload_currency,
+        )
         if order is not None:
             logger.warning(
                 "Refund webhook %s: gateway reports %s returned against "

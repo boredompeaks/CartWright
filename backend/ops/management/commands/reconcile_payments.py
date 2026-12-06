@@ -40,7 +40,11 @@ from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
-from common.money import quantize_money
+from common.money import (
+    UnsupportedCurrencyError,
+    quantize_money,
+    to_minor_units,
+)
 from ops import alerts
 from orders.models import Order, Refund
 from orders.state import CAPTURED_SALE_PAYMENT_STATUSES, PAYMENT_METHOD_COD
@@ -79,13 +83,13 @@ DIVERGENCE_LABELS = {
 }
 
 
-def _minor_units(amount):
+def _minor_units(amount, currency):
     """``Decimal('10.00') -> 1000``: the provider's smallest currency unit.
 
     Quantized first, exactly like the capture and refund writers, so the
     reconciliation compares the same rounding the money actually moved under.
     """
-    return int(quantize_money(amount) * 100)
+    return to_minor_units(amount, currency)
 
 
 def _mismatch(local_amount, local_currency, gateway):
@@ -99,7 +103,10 @@ def _mismatch(local_amount, local_currency, gateway):
     gateway_amount = gateway.get("amount")
     if isinstance(gateway_amount, bool) or not isinstance(gateway_amount, int):
         return f"gateway amount {gateway_amount!r} is not integer minor units"
-    expected = _minor_units(local_amount)
+    try:
+        expected = _minor_units(local_amount, local_currency)
+    except UnsupportedCurrencyError:
+        return f"currency local {local_currency} has no minor unit"
     if gateway_amount != expected:
         return (
             f"amount local {quantize_money(local_amount)} {local_currency} "

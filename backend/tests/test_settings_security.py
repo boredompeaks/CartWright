@@ -123,6 +123,30 @@ class DebugDefaultTests(SimpleTestCase):
         self.assertIn("DJANGO_SECRET_KEY", res.stderr)
 
 
+class CurrencyBootTests(SimpleTestCase):
+    def test_zero_decimal_currency_refuses_boot(self):
+        res = run_settings_import({**_DEV_ENV, "DEFAULT_CURRENCY": "JPY"})
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("DEFAULT_CURRENCY=JPY", res.stderr)
+        self.assertIn("minor", res.stderr)
+
+    def test_three_decimal_currency_refuses_boot(self):
+        res = run_settings_import({**_DEV_ENV, "DEFAULT_CURRENCY": "KWD"})
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("DEFAULT_CURRENCY=KWD", res.stderr)
+        self.assertIn("minor", res.stderr)
+
+    def test_two_decimal_currency_still_boots(self):
+        res = run_settings_import(
+            {**_DEV_ENV, "DEFAULT_CURRENCY": "USD"},
+            snippet=(
+                "import config.settings as s; print('CURRENCY', s.DEFAULT_CURRENCY)"
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("CURRENCY USD", res.stdout)
+
+
 class SimpleJwtConfigTests(SimpleTestCase):
     def test_missing_env_yields_the_documented_default_lifetimes(self):
         res = run_settings_import(
