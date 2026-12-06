@@ -101,6 +101,59 @@ class ReviewDerivedPriceTests(ApiTestCase):
 
 
 @tag("orders")
+class ReviewCouponSubtotalBoundaryTests(ApiTestCase):
+    """The shared coupon gate prices the public variant minimum exactly."""
+
+    def setUp(self):
+        self.product = self.make_product(
+            name="Review Coupon Boundary", price="99.00", stock=10
+        )
+        self.make_variant(
+            product=self.product,
+            name="Boundary Price",
+            price="10.00",
+            stock=10,
+        )
+        # Make the legacy column disagree with the public variant-derived
+        # price so the base implementation cannot satisfy these pins.
+        products.objects.filter(pk=self.product.pk).update(price=Decimal("99.00"))
+
+    def validate(self, coupon, cart):
+        return checkout_views.validate_redeemable_coupon(coupon.code, cart)
+
+    def test_coupon_minimum_accepts_equality_and_rejects_a_shortfall(self):
+        self.seed_session_cart([(self.product, 2)])
+        cart = self.current_cart()
+        at_minimum = self.make_coupon(
+            code="REVIEW-EXACT-20", minimum_order_amount="20.00"
+        )
+        coupon, subtotal, rejection = self.validate(at_minimum, cart)
+
+        self.assertIsNone(rejection)
+        self.assertEqual(coupon, at_minimum)
+        self.assertEqual(subtotal, Decimal("20.00"))
+
+        below_minimum = self.make_coupon(
+            code="REVIEW-MIN-20-01", minimum_order_amount="20.01"
+        )
+        coupon, subtotal, rejection = self.validate(below_minimum, cart)
+
+        self.assertIsNone(coupon)
+        self.assertIsNone(subtotal)
+        self.assertIsNotNone(rejection)
+
+    def test_coupon_subtotal_multiplies_public_price_by_quantity(self):
+        coupon = self.make_coupon(code="REVIEW-QTY-3", minimum_order_amount="30.00")
+        self.seed_session_cart([(self.product, 3)])
+
+        resolved, subtotal, rejection = self.validate(coupon, self.current_cart())
+
+        self.assertIsNone(rejection)
+        self.assertEqual(resolved, coupon)
+        self.assertEqual(subtotal, Decimal("30.00"))
+
+
+@tag("orders")
 class ReviewVariantGateTests(ApiTestCase):
     def setUp(self):
         self.buyer = self.make_user("review-variant-buyer")

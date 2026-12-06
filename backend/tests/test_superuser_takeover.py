@@ -11,7 +11,7 @@ from io import StringIO
 
 from django.contrib import admin
 from django.contrib.auth.models import Group, User
-from django.core.management import call_command
+from django.core.management import call_command, get_commands
 from django.core.management.base import CommandError
 from django.test import RequestFactory, tag
 from django.utils import timezone
@@ -191,6 +191,19 @@ class SuperuserTakeoverChainTests(ApiTestCase):
         self.staff_target.refresh_from_db()
         self.assertTrue(self.staff_target.check_password(NEW_PASSWORD))
 
+        # The preserved staff path must not reopen the trust-anchor target.
+        refused = self.client.post(
+            self.password_url(self.superuser),
+            {
+                "password1": NEW_PASSWORD,
+                "password2": NEW_PASSWORD,
+                "usable_password": "true",
+            },
+        )
+        self.assertEqual(refused.status_code, 403)
+        self.superuser.refresh_from_db()
+        self.assertTrue(self.superuser.check_password(TEST_PASSWORD))
+
     def test_password_change_against_the_superadmin_tier_is_refused(self):
         higher_tier = make_role_user(ROLE_SUPERADMIN, "zeta-tier-top")
         self.client.force_login(self.attacker)
@@ -252,6 +265,21 @@ class SuperuserTakeoverChainTests(ApiTestCase):
         self.staff_target.refresh_from_db()
         self.assertTrue(self.staff_target.check_password(NEW_PASSWORD))
 
+        # The same superuser actor path stays open, but an ordinary staff
+        # admin cannot use it against the trust anchor.
+        self.client.force_login(self.attacker)
+        refused = self.client.post(
+            self.password_url(self.superuser),
+            {
+                "password1": NEW_PASSWORD,
+                "password2": NEW_PASSWORD,
+                "usable_password": "true",
+            },
+        )
+        self.assertEqual(refused.status_code, 403)
+        self.superuser.refresh_from_db()
+        self.assertTrue(self.superuser.check_password(TEST_PASSWORD))
+
     def test_direct_privilege_flag_posting_to_a_superuser_is_ignored(self):
         self.client.force_login(self.attacker)
         payload = {
@@ -275,6 +303,19 @@ class SuperuserTakeoverChainTests(ApiTestCase):
         self.superuser.refresh_from_db()
         self.assertTrue(self.superuser.is_superuser)
         self.assertTrue(self.superuser.is_staff)
+
+        # The direct flag path is closed as well as the password endpoint.
+        refused = self.client.post(
+            self.password_url(self.superuser),
+            {
+                "password1": NEW_PASSWORD,
+                "password2": NEW_PASSWORD,
+                "usable_password": "true",
+            },
+        )
+        self.assertEqual(refused.status_code, 403)
+        self.superuser.refresh_from_db()
+        self.assertTrue(self.superuser.check_password(TEST_PASSWORD))
 
 
 @tag("e2e")
@@ -322,6 +363,20 @@ class SuperuserMfaBootstrapTests(ApiTestCase):
         device.refresh_from_db()
         self.assertEqual(device.secret, TEST_TOTP_SECRET)
 
+        # With no existing device, the new trust-anchor refusal is the gate.
+        other_root = User.objects.create_superuser(
+            "zeta-no-device-root", "zeta-no-device-root@example.com", TEST_PASSWORD
+        )
+        anonymous = self.fresh_client()
+        refused = anonymous.post(
+            "/api/accounts/mfa/setup/",
+            {"username": other_root.username, "password": TEST_PASSWORD},
+            format="json",
+        )
+        self.assertEqual(refused.status_code, 403)
+        self.assertNotIn("secret", refused.data)
+        self.assertFalse(TOTPDevice.objects.filter(user=other_root).exists())
+
     def test_superuser_jwt_enrollment_is_unaffected(self):
         enroll(self.superuser)
         _, token = self.api_login(self.superuser.username)
@@ -335,6 +390,23 @@ class SuperuserMfaBootstrapTests(ApiTestCase):
         self.assertEqual(res.status_code, 200, res.data)
         self.assertIn("secret", res.data)
 
+        # The authenticated superuser path remains usable; anonymous
+        # password-only bootstrap for another root does not.
+        other_root = User.objects.create_superuser(
+            "zeta-jwt-other-root",
+            "zeta-jwt-other-root@example.com",
+            TEST_PASSWORD,
+        )
+        anonymous = self.fresh_client()
+        refused = anonymous.post(
+            "/api/accounts/mfa/setup/",
+            {"username": other_root.username, "password": TEST_PASSWORD},
+            format="json",
+        )
+        self.assertEqual(refused.status_code, 403)
+        self.assertNotIn("secret", refused.data)
+        self.assertFalse(TOTPDevice.objects.filter(user=other_root).exists())
+
     def test_admin_password_bootstrap_still_works(self):
         admin_user = make_role_user(ROLE_ADMIN, "bootstrap-admin")
         res = self.client.post(
@@ -344,6 +416,18 @@ class SuperuserMfaBootstrapTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertIn("secret", res.data)
+
+        # Operational roles keep password bootstrap; the superuser trust
+        # anchor must use the out-of-band path instead.
+        anonymous = self.fresh_client()
+        refused = anonymous.post(
+            "/api/accounts/mfa/setup/",
+            {"username": self.superuser.username, "password": TEST_PASSWORD},
+            format="json",
+        )
+        self.assertEqual(refused.status_code, 403)
+        self.assertNotIn("secret", refused.data)
+        self.assertFalse(TOTPDevice.objects.filter(user=self.superuser).exists())
 
 
 class SuperuserOutOfBandEnrollmentTests(ApiTestCase):
@@ -355,6 +439,7 @@ class SuperuserOutOfBandEnrollmentTests(ApiTestCase):
         )
 
     def test_command_enrolls_superuser_and_login_accepts_the_factor(self):
+        self.assertIn("enroll_superuser_mfa", get_commands())
         out = StringIO()
         call_command("enroll_superuser_mfa", self.superuser.username, stdout=out)
         output = out.getvalue()
@@ -378,6 +463,7 @@ class SuperuserOutOfBandEnrollmentTests(ApiTestCase):
         self.assertIn("access", res.data)
 
     def test_output_failure_rolls_back_so_a_retry_can_enroll(self):
+        self.assertIn("enroll_superuser_mfa", get_commands())
         with self.assertRaises(OSError):
             call_command(
                 "enroll_superuser_mfa",
@@ -393,16 +479,19 @@ class SuperuserOutOfBandEnrollmentTests(ApiTestCase):
         self.assertIn(device.secret, out.getvalue())
 
     def test_command_refuses_non_superuser(self):
+        self.assertIn("enroll_superuser_mfa", get_commands())
         admin_user = make_role_user(ROLE_ADMIN, "oob-admin")
         with self.assertRaises(CommandError):
             call_command("enroll_superuser_mfa", admin_user.username, stdout=StringIO())
         self.assertFalse(TOTPDevice.objects.filter(user=admin_user).exists())
 
     def test_command_refuses_unknown_user(self):
+        self.assertIn("enroll_superuser_mfa", get_commands())
         with self.assertRaises(CommandError):
             call_command("enroll_superuser_mfa", "nobody", stdout=StringIO())
 
     def test_command_refuses_to_replace_an_active_device(self):
+        self.assertIn("enroll_superuser_mfa", get_commands())
         device = enroll(self.superuser)
         with self.assertRaises(CommandError):
             call_command(
