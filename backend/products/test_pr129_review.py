@@ -30,8 +30,10 @@ class VariantlessLegacyReadTests(ApiTestCase):
 
         self.assertEqual(res.status_code, 200, res.data)
         row = next(
-            item for item in res.data["results"] if item["slug"] == self.product.slug
+            (item for item in res.data["results"] if item["slug"] == self.product.slug),
+            None,
         )
+        self.assertIsNotNone(row, "variantless product missing from catalogue")
         self.assertEqual(row["price"], "12.34")
         self.assertEqual(row["stock"], 7)
         self.assertTrue(row["in_stock"])
@@ -150,6 +152,7 @@ class VariantStockWritePermissionTests(ApiTestCase):
             {"Default": 12, "Large": 3},
         )
 
+        self.assertEqual(StockMovement.objects.count(), 1)
         movement = StockMovement.objects.get(product=self.product)
         self.assertEqual(movement.delta, 5)
         self.assertEqual(movement.stock_after, 15)
