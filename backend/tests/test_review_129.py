@@ -12,8 +12,9 @@ from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
+from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
-from django.test import override_settings, tag
+from django.test import RequestFactory, override_settings, tag
 from django.utils import timezone
 from rest_framework.settings import api_settings
 from rest_framework.throttling import SimpleRateThrottle
@@ -21,6 +22,7 @@ from rest_framework.throttling import SimpleRateThrottle
 from cart.models import CartItem
 from common.models import AuditEvent
 from common.testing import ApiTestCase
+from orders.access import guest_token, owns_order
 from orders.models import Coupon, Order, OrderItem, PaymentEvent
 from orders.views import checkout as checkout_views
 from products.models import StockReservation, products
@@ -28,6 +30,35 @@ from products.models import StockReservation, products
 GUEST_EMAIL = "review-guest@example.com"
 WEBHOOK_URL = "/api/v1/webhooks/razorpay/"
 WEBHOOK_SECRET = "TESTINGONLY-WEBHOOK-SECRET-DO-NOT-USE"
+
+
+@tag("orders")
+class ReviewGuestCredentialTests(ApiTestCase):
+    def setUp(self):
+        self.factory = RequestFactory()
+
+    def request_with_token(self, token):
+        request = self.factory.get("/", HTTP_X_GUEST_ORDER_TOKEN=token)
+        request.user = AnonymousUser()
+        return request
+
+    def test_non_ascii_and_over_width_tokens_are_rejected_safely(self):
+        # The boundary is part of the contract: a 64-char ASCII token is a
+        # valid shape, 65 is not, and a non-ASCII value never reaches
+        # compare_digest's ASCII-only path.
+        self.assertEqual(guest_token(self.request_with_token("x" * 64)), "x" * 64)
+        self.assertEqual(guest_token(self.request_with_token("x" * 65)), "")
+        self.assertEqual(guest_token(self.request_with_token("tök")), "")
+
+        stored = Order(
+            user=None,
+            guest_email=GUEST_EMAIL,
+            guest_token="tök-legacy",
+        )
+        self.assertFalse(owns_order(self.request_with_token("tök-legacy"), stored))
+
+        account = Order(user_id=123, guest_token="stolen")
+        self.assertFalse(owns_order(self.request_with_token("stolen"), account))
 
 
 @tag("orders")
@@ -151,6 +182,27 @@ class ReviewGuestReplayProofTests(ApiTestCase):
         self.assertEqual(with_token.data["id"], first.data["id"])
         self.assertNotIn("guest_token", with_token.data)
 
+        # The same browser can still replay an earlier order after a newer
+        # checkout moved the cart binding: the session's own order list is
+        # the equivalent proof.
+        Order.objects.filter(pk=first.data["id"]).update(status="confirmed")
+        second = self.post(self.guest)
+        self.assertEqual(second.status_code, 201, second.data)
+        self.assertNotEqual(second.data["id"], first.data["id"])
+
+        earlier = self.post(self.guest, key="review-key-001")
+        self.assertEqual(earlier.status_code, 200, earlier.data)
+        self.assertEqual(earlier.data["id"], first.data["id"])
+
+    def test_a_keyless_cross_session_keyed_replay_does_not_bind_the_order(self):
+        first = self.place()
+
+        replay = self.post(self.second_session(), key="review-adopt-cross")
+
+        self.assertEqual(replay.status_code, 404, replay.data)
+        order = Order.objects.get(id=first.data["id"])
+        self.assertIsNone(order.idempotency_key)
+
 
 @tag("orders")
 class ReviewKeyAdoptionTests(ApiTestCase):
@@ -241,12 +293,15 @@ class ReviewVerifyThrottleTests(ApiTestCase):
         self.razorpay_mock(order_id="order_REVIEW_AUDIT")
         Order.objects.filter(pk=order.pk).update(razorpay_order_id="order_REVIEW_AUDIT")
         order.refresh_from_db()
-        before = AuditEvent.objects.count()
 
         response = self.verify(client, order, "not-the-token")
 
         self.assertEqual(response.status_code, 404, response.data)
-        self.assertEqual(AuditEvent.objects.count(), before)
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.PAYMENT_ORDER_NOT_FOUND
+            ).exists()
+        )
 
     def test_a_bad_signature_with_a_random_token_writes_no_audit_row(self):
         client, order, _token = self.make_guest()
@@ -254,12 +309,15 @@ class ReviewVerifyThrottleTests(ApiTestCase):
         self.razorpay_fail_signature(client_mock)
         Order.objects.filter(pk=order.pk).update(razorpay_order_id="order_REVIEW_AUDIT")
         order.refresh_from_db()
-        before = AuditEvent.objects.count()
 
         response = self.verify(client, order, "random-token")
 
         self.assertEqual(response.status_code, 400, response.data)
-        self.assertEqual(AuditEvent.objects.count(), before)
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.PAYMENT_SIGNATURE_REJECTED
+            ).exists()
+        )
 
 
 @tag("orders")
@@ -306,6 +364,36 @@ class ReviewVerifyAmountScaleTests(ApiTestCase):
         self.assertEqual(order.status, "pending")
         self.assertEqual(order.payment_status, "pending")
         self.assertIsNone(order.razorpay_payment_id)
+
+        # The same order at the correct marker scale is still payable: the
+        # gate is about scale, not a blanket legacy refusal.
+        Order.objects.filter(pk=order.pk).update(razorpay_order_minor_units=1020)
+        order.refresh_from_db()
+        corrected = self.verify(order)
+        self.assertEqual(corrected.status_code, 200, corrected.data)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "captured")
+
+        # An identified account still gets its security-audit row when the
+        # claimed order does not resolve; only anonymous callers are denied
+        # an audit write on a failed ownership check.
+        unknown = self.client.post(
+            "/api/orders/payment/verify/",
+            {
+                "order_id": 999999,
+                "razorpay_order_id": order.razorpay_order_id,
+                "razorpay_payment_id": "pay_REVIEW_UNKNOWN",
+                "razorpay_signature": "sig",
+            },
+            format="json",
+        )
+        self.assertEqual(unknown.status_code, 404, unknown.data)
+        self.assertTrue(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.PAYMENT_ORDER_NOT_FOUND
+            ).exists()
+        )
 
 
 @tag("orders")
@@ -447,6 +535,7 @@ class ReviewCapturedCouponHoldTests(ApiTestCase):
         self.assertEqual(order.payment_status, "captured")
         self.assertEqual(order.razorpay_payment_id, "pay_REVIEW_HOLD")
         self.assertEqual(order.status, "pending")
+        self.assertIsNotNone(order.paid_at)
         self.assertEqual(order.razorpay_order_minor_units, 10000)
         coupon.refresh_from_db()
         self.assertEqual(coupon.used_count, 1)

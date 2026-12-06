@@ -32,7 +32,9 @@ def guest_token(request):
     (task: T-20261206-002)
     """
     token = (request.headers.get(GUEST_TOKEN_HEADER) or "").strip()
-    if len(token) > GUEST_TOKEN_MAX_LENGTH or not token.isascii():
+    if len(token) > GUEST_TOKEN_MAX_LENGTH:
+        return ""
+    if not token.isascii():
         return ""
     return token
 

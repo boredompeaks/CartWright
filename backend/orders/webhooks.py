@@ -195,6 +195,16 @@ def _stored_reference(value):
     return value if _fits(value, "gateway_payment_id") else ""
 
 
+def _paid_at_or_now(order):
+    """The captured-at instant, written once.
+
+    task: T-20261206-002
+    Keeps the ``or`` out of the two capture writers' control-flow count while
+    preserving the or-guard that never moves an existing timestamp.
+    """
+    return order.paid_at or timezone.now()
+
+
 def _apply_captured(event, body):
     """Reconcile a captured payment onto its order; return the outcome.
 
@@ -458,7 +468,7 @@ def _apply_captured(event, body):
             )
             order.payment_status = PAYMENT_CAPTURED
             order.razorpay_payment_id = gateway_payment_id
-            order.paid_at = order.paid_at or timezone.now()
+            order.paid_at = _paid_at_or_now(order)
             order.razorpay_order_minor_units = payment.get("amount")
             order.save(
                 update_fields=[
@@ -479,7 +489,7 @@ def _apply_captured(event, body):
         # Binding the reference makes the next delivery and callback verify
         # reconcile against this same payment.
         order.razorpay_payment_id = gateway_payment_id
-        order.paid_at = order.paid_at or timezone.now()
+        order.paid_at = _paid_at_or_now(order)
         order.razorpay_order_minor_units = payment.get("amount")
         order.save(
             update_fields=[

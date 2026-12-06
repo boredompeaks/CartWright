@@ -151,6 +151,16 @@ def _audit_claim_allowed(request, owned_order):
     return request.user.is_authenticated or owned_order is not None
 
 
+def _record_verify_audit(request, owned_order, event_type, detail):
+    """Write a verify audit row only for an identified/owned caller.
+
+    task: T-20261206-002
+    """
+    if not _audit_claim_allowed(request, owned_order):
+        return
+    AuditEvent.record(event_type, actor=request.user, detail=detail)
+
+
 def _stored_intent_minor_units(order):
     """The provider amount the order's current intent represents.
 
@@ -165,7 +175,7 @@ def _stored_intent_minor_units(order):
     return int(quantize_money(order.total_amount) * 100)
 
 
-def _expected_capture_minor_units(order):
+def _expected_minor_units(order):
     """The amount the webhook would require for ``order``, or ``None``.
 
     task: T-20261206-002
@@ -176,6 +186,69 @@ def _expected_capture_minor_units(order):
     if not is_exact_minor_units(order.total_amount, order.currency):
         return None
     return to_minor_units(order.total_amount, order.currency)
+
+
+def _payment_binding_rejection(request, order, gateway_order_id, payment_id):
+    """The reference/scale refusal for ``order``, or ``None`` to continue.
+
+    task: T-20261206-002
+    Browser verify must reject exactly the bindings the capture webhook would
+    reject: a gateway order id that is not the order's, and an intent whose
+    minor-unit amount is not the order's current total at its currency scale.
+    """
+    if order.razorpay_order_id != gateway_order_id:
+        AuditEvent.record(
+            AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+            actor=request.user,
+            order=order,
+            detail={
+                "claimed_razorpay_order_id": gateway_order_id,
+                "razorpay_payment_id": payment_id,
+            },
+        )
+
+        logger.warning(
+            "Payment verify failed: order %s is bound to gateway order %s, not %s",
+            order.id,
+            order.razorpay_order_id,
+            gateway_order_id,
+        )
+
+        return Response(
+            {"error": "Payment does not belong to this order"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    expected_minor_units = _expected_minor_units(order)
+    intent_minor_units = _stored_intent_minor_units(order)
+    if expected_minor_units is not None and intent_minor_units == expected_minor_units:
+        return None
+
+    AuditEvent.record(
+        AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+        actor=request.user,
+        order=order,
+        detail={
+            "razorpay_order_id": gateway_order_id,
+            "razorpay_payment_id": payment_id,
+            "reason": "amount_scale_mismatch",
+            "expected_minor_units": expected_minor_units,
+            "intent_minor_units": intent_minor_units,
+        },
+    )
+
+    logger.warning(
+        "Payment verify failed: order %s intent amount %s does not "
+        "match the expected minor units %s",
+        order.id,
+        intent_minor_units,
+        expected_minor_units,
+    )
+
+    return Response(
+        {"error": "Payment amount does not match this order"},
+        status=status.HTTP_400_BAD_REQUEST,
+    )
 
 
 @api_view(["POST"])
@@ -243,7 +316,12 @@ def create_payment(request):
     # still the right amount for two-decimal currencies; for any other
     # exponent it is a legacy intent that must be replaced once, after which
     # the stored marker makes repeat calls reuse the replacement.
-    stored_amount = _stored_intent_minor_units(order)
+    legacy_amount = int(quantize_money(order.total_amount) * 100)
+    stored_amount = (
+        order.razorpay_order_minor_units
+        if order.razorpay_order_minor_units is not None
+        else legacy_amount
+    )
     if order.razorpay_order_id and stored_amount == amount:
         razorpay_order_id = order.razorpay_order_id
     else:
@@ -268,7 +346,11 @@ def create_payment(request):
             try:
                 with transaction.atomic():
                     locked = Order.objects.select_for_update().get(pk=order.pk)
-                    locked_amount = _stored_intent_minor_units(locked)
+                    locked_amount = (
+                        locked.razorpay_order_minor_units
+                        if locked.razorpay_order_minor_units is not None
+                        else int(quantize_money(locked.total_amount) * 100)
+                    )
                     if locked.razorpay_order_id and locked_amount == amount:
                         razorpay_order_id = locked.razorpay_order_id
                         break
@@ -361,17 +443,15 @@ def verify_payment(request):
             claimed_order = _owned_claim(
                 request, body.get("order_id"), razorpay_order_id
             )
-            if _audit_claim_allowed(request, claimed_order):
-                # No order relationship is proven by the signature, so the
-                # claimed gateway references ride in detail.
-                AuditEvent.record(
-                    AuditEvent.EventType.PAYMENT_SIGNATURE_REJECTED,
-                    actor=request.user,
-                    detail={
-                        "razorpay_order_id": razorpay_order_id,
-                        "razorpay_payment_id": razorpay_payment_id,
-                    },
-                )
+            _record_verify_audit(
+                request,
+                claimed_order,
+                AuditEvent.EventType.PAYMENT_SIGNATURE_REJECTED,
+                {
+                    "razorpay_order_id": razorpay_order_id,
+                    "razorpay_payment_id": razorpay_payment_id,
+                },
+            )
 
             failed_order = _owned_order_by_gateway(request, razorpay_order_id)
             if (
@@ -417,12 +497,12 @@ def verify_payment(request):
             # rides in detail. Anonymous callers write nothing: the ownership
             # check just failed, and a random guest token must not be an
             # audit-write capability. task: T-20261206-002
-            if _audit_claim_allowed(request, None):
-                AuditEvent.record(
-                    AuditEvent.EventType.PAYMENT_ORDER_NOT_FOUND,
-                    actor=request.user,
-                    detail={"order_id": order_id},
-                )
+            _record_verify_audit(
+                request,
+                None,
+                AuditEvent.EventType.PAYMENT_ORDER_NOT_FOUND,
+                {"order_id": order_id},
+            )
 
             logger.warning(
                 "Payment verify failed: order %s not found for this caller",
@@ -456,63 +536,14 @@ def verify_payment(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if order.razorpay_order_id != razorpay_order_id:
-            AuditEvent.record(
-                AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
-                actor=request.user,
-                order=order,
-                detail={
-                    "claimed_razorpay_order_id": razorpay_order_id,
-                    "razorpay_payment_id": razorpay_payment_id,
-                },
-            )
-
-            logger.warning(
-                "Payment verify failed: order %s is bound to gateway order %s, not %s",
-                order.id,
-                order.razorpay_order_id,
-                razorpay_order_id,
-            )
-
-            return Response(
-                {"error": "Payment does not belong to this order"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # task: T-20261206-002 — the capture webhook refuses a legacy intent
-        # whose x100 amount is not the order currency's minor-unit amount.
-        # Browser verify must apply the same scale/amount gate, or a legacy
-        # callback could confirm money the webhook would reject. The order's
-        # stored intent marker is the provider amount; a NULL marker is the
-        # legacy x100 intent.
-        expected_minor_units = _expected_capture_minor_units(order)
-        intent_minor_units = _stored_intent_minor_units(order)
-        if expected_minor_units is None or intent_minor_units != expected_minor_units:
-            AuditEvent.record(
-                AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
-                actor=request.user,
-                order=order,
-                detail={
-                    "razorpay_order_id": razorpay_order_id,
-                    "razorpay_payment_id": razorpay_payment_id,
-                    "reason": "amount_scale_mismatch",
-                    "expected_minor_units": expected_minor_units,
-                    "intent_minor_units": intent_minor_units,
-                },
-            )
-
-            logger.warning(
-                "Payment verify failed: order %s intent amount %s does not "
-                "match the expected minor units %s",
-                order.id,
-                intent_minor_units,
-                expected_minor_units,
-            )
-
-            return Response(
-                {"error": "Payment amount does not match this order"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        # task: T-20261206-002 — one binding gate: the gateway reference and
+        # the intent's minor-unit amount must both match, exactly as the
+        # capture webhook requires.
+        rejection = _payment_binding_rejection(
+            request, order, razorpay_order_id, razorpay_payment_id
+        )
+        if rejection is not None:
+            return rejection
 
         order_items = list(order.items.all())
         product_ids = [item.product_id for item in order_items]
