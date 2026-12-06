@@ -862,6 +862,9 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_RATES": {
         "coupon": os.getenv("THROTTLE_COUPON_RATE", "10/min"),
         "cart": os.getenv("THROTTLE_CART_RATE", "60/min"),
+        # The guest checkout door gets its own budget, independent of the
+        # session-cart funnel it terminates (task: T-20261120-006).
+        "checkout_guest": os.getenv("THROTTLE_CHECKOUT_GUEST_RATE", "60/min"),
         "auth": os.getenv("THROTTLE_AUTH_RATE", "10/min"),
         # Dedicated scopes, each default tighter than the shared auth budget:
         # separate counters and knobs.
@@ -871,6 +874,9 @@ REST_FRAMEWORK = {
         "recovery": os.getenv("THROTTLE_RECOVERY_RATE", "5/min"),
         # Bounds gateway spend and order-id guessing.
         "payment": os.getenv("PAYMENT_THROTTLE_RATE", "10/min"),
+        # Guest payment is keyed by client IP plus the presented token, so one
+        # credential cannot spend another caller's budget (task: T-20261120-008).
+        "guest_payment": os.getenv("THROTTLE_GUEST_PAYMENT_RATE", "10/min"),
         # Same outbound-mail shape as the recovery bound.
         "restock": os.getenv("THROTTLE_RESTOCK_RATE", "5/min"),
         # Per-(IP + email) budget for anonymous opt-ins; separate from

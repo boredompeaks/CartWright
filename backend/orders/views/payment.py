@@ -4,6 +4,7 @@ lifecycle's point of no return; the sale itself (stock decrement, ledger rows,
 coupon usage) belongs to ``orders.inventory.commit_order_sale``, shared with
 the gateway webhook."""
 
+import hashlib
 import logging
 
 import razorpay
@@ -11,9 +12,15 @@ from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.decorators import api_view, permission_classes, throttle_scope
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.decorators import (
+    api_view,
+    permission_classes,
+    throttle_classes,
+    throttle_scope,
+)
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
 
 from cart.models import Cart
 from common import notifications
@@ -24,7 +31,13 @@ from common.money import is_exact_minor_units, quantize_money, to_minor_units
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
 from products.models import StockReservation, products
 
-from ..inventory import StockUnavailable, commit_order_sale
+from ..access import guest_token, order_not_found, owns_order, resolve_owned_order
+from ..inventory import (
+    CouponUsageExceeded,
+    StockUnavailable,
+    commit_order_sale,
+    coupon_capture_eligible,
+)
 from ..models import Coupon, Order, OrderStatusEvent
 
 # Failed-verify audit trigger and payment-dimension transition gate.
@@ -52,8 +65,45 @@ def _object_body(data):
     return data if isinstance(data, dict) else {}
 
 
+class _GuestPaymentThrottle(SimpleRateThrottle):
+    """Guest payment budget keyed by client IP plus the presented token.
+
+    The account budget stays the ``payment`` scope; this scope only bounds
+    anonymous callers. Hashing the token keeps the credential itself out of
+    cache keys and anything that dumps them. (task: T-20261120-008)
+    """
+
+    scope = "guest_payment"
+
+    def get_cache_key(self, request, view):
+        if request.user.is_authenticated:
+            return None
+        digest = hashlib.sha256(guest_token(request).encode("utf-8")).hexdigest()
+        return self.cache_format % {
+            "scope": self.scope,
+            "ident": f"{self.get_ident(request)}:{digest}",
+        }
+
+
+def _owned_order_by_gateway(request, razorpay_order_id):
+    """The caller's own order bound to this gateway id, or ``None``.
+
+    A gateway id alone proves nothing: the same ownership rule as the payment
+    seams decides before the failed-attempt write can touch a row.
+    """
+    order = (
+        Order.objects.select_for_update()
+        .filter(razorpay_order_id=razorpay_order_id)
+        .first()
+    )
+    if order is None:
+        return None
+    return order if owns_order(request, order) else None
+
+
 @api_view(["POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
+@throttle_classes([ScopedRateThrottle, _GuestPaymentThrottle])
 @throttle_scope("payment")
 @_maintenance_gated
 def create_payment(request):
@@ -68,15 +118,28 @@ def create_payment(request):
         )
 
     try:
-        order = Order.objects.get(id=order_id, user=request.user)
+        order = resolve_owned_order(request, order_id)
 
     except Order.DoesNotExist:
-        return Response({"error": "Order not found"}, status=status.HTTP_404_NOT_FOUND)
+        return order_not_found()
 
     if order.status != "pending":
         return Response(
             {"error": "This order cannot be paid"}, status=status.HTTP_400_BAD_REQUEST
         )
+
+    # Do not let a buyer pay an order whose coupon can no longer be captured
+    # (a lapsed hold whose slot another checkout took, an exhausted limit, or
+    # a coupon that is no longer valid). The capture gate remains the
+    # authority; this keeps the gateway from taking money the store would
+    # have to refuse and reconcile.
+    if order.coupon_id is not None:
+        coupon = order.coupon
+        if coupon is not None and not coupon_capture_eligible(coupon, order):
+            return Response(
+                {"error": "The coupon is no longer valid"},
+                status=status.HTTP_409_CONFLICT,
+            )
 
     # A zero-decimal currency cannot charge a fractional total. Rounding it
     # would take a different amount than the order records and leave the
@@ -179,7 +242,8 @@ def create_payment(request):
 
 
 @api_view(["POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
+@throttle_classes([_GuestPaymentThrottle])
 def verify_payment(request):
 
     body = _object_body(request.data)
@@ -230,16 +294,11 @@ def verify_payment(request):
         )
 
         # Mark the payment dimension failed while the order stays pending, so a
-        # later verify can retry; the response is identical either way.
+        # later verify can retry; the response is identical either way. The
+        # gateway id alone is not ownership: only the row this caller owns may
+        # be moved, so an account or guest token decides before the write.
         with transaction.atomic():
-            failed_order = (
-                Order.objects.select_for_update()
-                .filter(
-                    razorpay_order_id=razorpay_order_id,
-                    user=request.user,
-                )
-                .first()
-            )
+            failed_order = _owned_order_by_gateway(request, razorpay_order_id)
             if (
                 failed_order
                 and failed_order.status == "pending"
@@ -276,9 +335,8 @@ def verify_payment(request):
 
     with transaction.atomic():
         try:
-            order = Order.objects.select_for_update().get(
-                id=order_id, user=request.user
-            )
+            resolved = resolve_owned_order(request, order_id)
+            order = Order.objects.select_for_update().get(pk=resolved.pk)
         except Order.DoesNotExist:
             # No FK target (the caller does not own it), so the claimed id
             # rides in detail.
@@ -289,13 +347,11 @@ def verify_payment(request):
             )
 
             logger.warning(
-                "Payment verify failed: order %s not found for this user",
+                "Payment verify failed: order %s not found for this caller",
                 order_id,
             )
 
-            return Response(
-                {"error": "Order not found"}, status=status.HTTP_404_NOT_FOUND
-            )
+            return order_not_found()
 
         if order.status != "pending" or order.razorpay_payment_id:
             AuditEvent.record(
@@ -399,15 +455,7 @@ def verify_payment(request):
         if order.coupon_id is not None:
             coupon = Coupon.objects.select_for_update().get(pk=order.coupon_id)
             now = timezone.now()
-            if (
-                not coupon.active
-                or now < coupon.valid_from
-                or now > coupon.valid_until
-                or (
-                    coupon.usage_limit is not None
-                    and coupon.used_count >= coupon.usage_limit
-                )
-            ):
+            if not coupon_capture_eligible(coupon, order, now=now):
                 AuditEvent.record(
                     AuditEvent.EventType.PAYMENT_COUPON_INVALID,
                     actor=request.user,
@@ -464,6 +512,34 @@ def verify_payment(request):
 
             return Response(
                 {"error": "An item is no longer available in the requested quantity"},
+                status=status.HTTP_409_CONFLICT,
+            )
+        except CouponUsageExceeded as exceeded:
+            # The pre-check above holds this same coupon row lock across the
+            # sale writer, so this is defence in depth; answer exactly like
+            # that refusal rather than surfacing a 500.
+            AuditEvent.record(
+                AuditEvent.EventType.PAYMENT_COUPON_INVALID,
+                actor=request.user,
+                order=order,
+                detail={"coupon_id": exceeded.coupon_id},
+            )
+
+            logger.info(
+                "Payment verify failed: order %s coupon %s is at its usage "
+                "limit (%s/%s)",
+                order.id,
+                exceeded.coupon_id,
+                exceeded.used_count,
+                exceeded.usage_limit,
+            )
+
+            order.stock_reservations.filter(
+                status=StockReservation.Status.ACTIVE
+            ).update(status=StockReservation.Status.RELEASED)
+
+            return Response(
+                {"error": "The coupon is no longer valid"},
                 status=status.HTTP_409_CONFLICT,
             )
 

@@ -6,6 +6,7 @@ from functools import partial
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, models, transaction
+from django.db.models.functions import Lower
 from django.utils import timezone
 from django.utils.text import slugify
 
@@ -97,6 +98,7 @@ class products(models.Model):
 
         if self.slug:
             super().save(*args, **kwargs)
+            self._sync_single_variant()
             return
 
         for candidate in self._slug_candidates():
@@ -115,6 +117,23 @@ class products(models.Model):
                 continue
 
         raise AssertionError("slug candidate walk exhausted")  # pragma: no cover
+
+    # task: T-20261120-009
+    def _sync_single_variant(self):
+        """Carry the legacy price/stock columns into a sole variant.
+
+        Until V8 moves the cart, checkout and admin stock writers onto
+        variants, ``products.stock`` is still written directly; a
+        single-variant product must take that value into its variant or the
+        variant-derived read model would go stale. Multi-variant products have
+        no unambiguous target and stay variant-authoritative.
+        """
+        if self.variants.count() != 1:
+            return
+        variant = self.variants.get()
+        variant.price = self.price
+        variant.stock = self.stock
+        variant.save(update_fields=["price", "stock"])
 
     def adjust_stock(self, user, delta: int, reason: str, note: str = "") -> None:
         """Admin-side manual inventory adjustment; raises ValueError below zero.
@@ -250,10 +269,11 @@ class ProductVariant(models.Model):
 
     ``price`` NULL means the product's own price applies; ``stock`` is
     deliberately inert — ``products.stock`` stays the only order-time
-    authority; the SKU has no generation path, so the unique constraint is the
-    concurrency authority.
+    authority. A blank SKU is generated on save; the unique constraint is
+    still the concurrency authority.
     """
 
+    # task: T-20261120-003
     product = models.ForeignKey(
         products,
         on_delete=models.CASCADE,
@@ -263,6 +283,7 @@ class ProductVariant(models.Model):
     sku = models.CharField(
         max_length=64,
         unique=True,
+        blank=True,
     )
     price = models.DecimalField(
         max_digits=10,
@@ -271,8 +292,76 @@ class ProductVariant(models.Model):
         blank=True,
     )
     stock = models.PositiveBigIntegerField(default=0)
+    is_active = models.BooleanField(default=True)
+    position = models.PositiveSmallIntegerField(default=0, blank=True)
+    # Structured mirror of the display name; optional because a variant may
+    # be labelled with only a free-form name.
+    size_value = models.DecimalField(
+        max_digits=8,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    size_unit = models.CharField(max_length=8, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                models.F("product"),
+                Lower("name"),
+                name="uniq_product_variant_name_ci",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["product", "is_active"],
+                name="variant_product_active_idx",
+            ),
+        ]
+
+    def _sku_candidates(self):
+        """Yield SKU candidates for a row that arrived without one.
+
+        Mirrors ``products.save``: the DB unique constraint is the concurrency
+        authority, so the save retries on IntegrityError instead of probing
+        first. Candidates stay inside the column bound so PostgreSQL accepts
+        what SQLite already did.
+        """
+        max_length = self._meta.get_field("sku").max_length
+        product_slug = self.product.slug or f"product-{self.product_id}"
+        name_slug = slugify(self.name) or "variant"
+        base = f"{product_slug}-{name_slug}"
+        yield base[:max_length]
+        suffix = 2
+        while True:
+            marker = f"-{suffix}"
+            yield f"{base[: max_length - len(marker)]}{marker}"
+            suffix += 1
+
+    def save(self, *args, **kwargs):
+        # task: T-20261120-003
+        if self.sku:
+            super().save(*args, **kwargs)
+            return
+
+        for candidate in self._sku_candidates():
+            self.sku = candidate
+            try:
+                # Same savepoint pattern as products.save: a rejected insert
+                # must leave the outer transaction usable for the retry.
+                with transaction.atomic():
+                    super().save(*args, **kwargs)
+                return
+            except IntegrityError as exc:
+                # Only the SKU constraint is retryable; other constraints (the
+                # case-insensitive name key) are real input defects.
+                if "sku" not in str(exc):
+                    raise
+                continue
+
+        raise AssertionError("sku candidate walk exhausted")  # pragma: no cover
 
     def __str__(self):
         return f"{self.product.name} - {self.name} ({self.sku})"
@@ -295,6 +384,16 @@ class StockMovement(models.Model):
         products,
         on_delete=models.CASCADE,
         related_name="stock_movements",
+    )
+    # task: T-20261120-003 — additive during the variant train: the ledger is
+    # variant-keyed once writers move, and PROTECT keeps a sale's ledger row
+    # from losing its variant.
+    variant = models.ForeignKey(
+        ProductVariant,
+        on_delete=models.PROTECT,
+        related_name="stock_movements",
+        null=True,
+        blank=True,
     )
     delta = models.IntegerField()
     stock_after = models.PositiveBigIntegerField()
@@ -343,6 +442,15 @@ class RestockNotification(models.Model):
         products,
         on_delete=models.CASCADE,
         related_name="restock_notifications",
+    )
+    # task: T-20261120-003 — nullable until the variant-keyed writers land;
+    # CASCADE because an opt-in carries no financial record.
+    variant = models.ForeignKey(
+        ProductVariant,
+        on_delete=models.CASCADE,
+        related_name="restock_notifications",
+        null=True,
+        blank=True,
     )
     active = models.BooleanField(default=True)
     notified_at = models.DateTimeField(null=True, blank=True)
@@ -405,6 +513,15 @@ class StockReservation(models.Model):
         products,
         on_delete=models.CASCADE,
         related_name="stock_reservations",
+    )
+    # task: T-20261120-003 — nullable during the additive train; a hold dies
+    # with the variant it reserved.
+    variant = models.ForeignKey(
+        ProductVariant,
+        on_delete=models.CASCADE,
+        related_name="stock_reservations",
+        null=True,
+        blank=True,
     )
     # String FK to avoid a circular import: orders.models already imports
     # products.models, so products must not import orders at load.
