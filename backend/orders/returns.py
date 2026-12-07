@@ -100,6 +100,24 @@ def _run_after_save(transition):
             )
 
 
+def _log_concurrent_refund(return_pk, status, refund_id):
+    """Record the committed link left by a refund that lost a race.
+
+    The link is committed before this is called; the log is the operator's
+    signal that a refund landed after a different decision won the row.
+    """
+    if refund_id is None:
+        return
+    logger.critical(
+        "Return %s moved to '%s' while refund %s was in "
+        "flight; the refund is linked but the decision was "
+        "not overwritten.",
+        return_pk,
+        status,
+        refund_id,
+    )
+
+
 def transition_return(request, return_request, *, from_status, to_status):
     """Move ``return_request`` to ``to_status`` through the hook seam.
 
@@ -147,6 +165,8 @@ def transition_return(request, return_request, *, from_status, to_status):
     for hook in hooks_for(to_status, phase="before_save"):
         hook(transition)
 
+    concurrent_status = None
+    linked_refund_id = None
     with transaction.atomic():
         locked = ReturnRequest.objects.select_for_update().get(pk=return_request.pk)
         if locked.status != from_status:
@@ -155,27 +175,30 @@ def transition_return(request, return_request, *, from_status, to_status):
             # be loud rather than silently overwrite the other decision.
             # If the hook moved money, keep the link on the row: a
             # rejected return that was refunded must still show where
-            # the money went.
+            # the money went. The link is written here but the exception
+            # is raised AFTER this atomic block commits: raising from
+            # inside it would roll the link back and leave the refund
+            # unlinked, exactly the double-spend the link prevents.
+            concurrent_status = locked.status
             if transition.refund is not None and locked.refund_id is None:
                 locked.refund = transition.refund
                 locked.save(update_fields=["refund", "updated_at"])
-                logger.critical(
-                    "Return %s moved to '%s' while refund %s was in "
-                    "flight; the refund is linked but the decision was "
-                    "not overwritten.",
-                    return_request.pk,
-                    locked.status,
-                    transition.refund.pk,
-                )
-            raise ReturnTransitionRefused(
-                f"Return request #{return_request.pk} was decided "
-                "concurrently; reload it before trying again."
-            )
-        if transition.refund is not None:
-            locked.refund = transition.refund
-        locked.status = to_status
-        locked.save()
-        transition.return_request = locked
+                linked_refund_id = transition.refund.pk
+        else:
+            if transition.refund is not None:
+                locked.refund = transition.refund
+            locked.status = to_status
+            locked.save()
+            transition.return_request = locked
+
+    if concurrent_status is not None:
+        _log_concurrent_refund(
+            return_request.pk, concurrent_status, linked_refund_id
+        )
+        raise ReturnTransitionRefused(
+            f"Return request #{return_request.pk} was decided "
+            "concurrently; reload it before trying again."
+        )
 
     _run_after_save(transition)
     return locked

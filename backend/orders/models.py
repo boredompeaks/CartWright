@@ -307,6 +307,63 @@ class Order(models.Model):
             return self.guest_email
         return self.user.email
 
+    def stamp_fulfilment_event(self, status, *, now=None):
+        """Stamp the business-event columns a fulfilment move completes.
+
+        ``shipped`` is the moment the order leaves the store, so it stamps
+        both ``shipped_at`` (the dispatch event) and ``fulfilled_at`` (the
+        order is now fulfilled); ``delivered`` stamps ``delivered_at``.
+        Each column is written once: a set event time is never mutated, so
+        replaying a transition or re-saving an already-shipped order keeps
+        the original instant. Returns the field names that were stamped, so
+        an ``update_fields`` writer can persist exactly the new values.
+
+        This is the writer the return window relies on: the window is
+        anchored on ``delivered_at``, which stays NULL until the delivery
+        transition really happens.
+        """
+        field_names = {
+            "shipped": ("shipped_at", "fulfilled_at"),
+            "delivered": ("delivered_at",),
+        }.get(status, ())
+        if not field_names:
+            return []
+        stamped_at = now or timezone.now()
+        stamped = []
+        for field_name in field_names:
+            if getattr(self, field_name) is None:
+                setattr(self, field_name, stamped_at)
+                stamped.append(field_name)
+        return stamped
+
+    def save(self, *args, **kwargs):
+        """Stamp fulfilment events on the transition that performs them.
+
+        The delivery writers are many (admin change form, bulk action, the
+        fulfil API and the shipment lifecycle), so the timestamp writer lives
+        here: any real status change to ``shipped`` or ``delivered`` stamps
+        the event columns before the row is written. ``update_fields`` writers
+        get the stamped columns appended, so the event time cannot be lost.
+        A create, a self-save and a queryset ``update`` write no event; a
+        legacy row whose status changes through a non-status save is not
+        retroactively stamped. ``stamp_fulfilment_event`` keeps every stamp
+        immutable once set.
+        """
+        update_fields = kwargs.get("update_fields")
+        status_is_written = update_fields is None or "status" in update_fields
+        if self.pk is not None and status_is_written:
+            previous_status = (
+                type(self)
+                ._default_manager.filter(pk=self.pk)
+                .values_list("status", flat=True)
+                .first()
+            )
+            if previous_status is not None and previous_status != self.status:
+                stamped = self.stamp_fulfilment_event(self.status)
+                if stamped and update_fields is not None:
+                    kwargs["update_fields"] = set(update_fields) | set(stamped)
+        return super().save(*args, **kwargs)
+
     @property
     def refundable_remaining(self):
         """Money still refundable against this order's captured payment.

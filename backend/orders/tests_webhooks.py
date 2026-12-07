@@ -1028,10 +1028,17 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(event.order, order)
         self.assertEqual(event.gateway_payment_id, "pay_TEST9")
         self.assertEqual(event.amount, Decimal("1200.50"))
-        self.assertFalse(Refund.objects.exists())
+        refund = Refund.objects.get()
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_TEST1")
+        self.assertEqual(refund.amount, Decimal("1200.50"))
+        self.assertEqual(refund.kind, Refund.Kind.FULL)
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        self.assertIsNone(refund.actor)
         order.refresh_from_db()
-        self.assertEqual(order.payment_status, "captured")
-        self.assertIsNone(order.refunded_at)
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertIsNotNone(order.refunded_at)
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
 
     def test_real_envelope_refund_echo_binds_the_payment(self):
         order = self.make_pending_order(gateway_payment="pay_TEST9")
@@ -1060,7 +1067,11 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(event.order, order)
         self.assertEqual(event.gateway_payment_id, "pay_TEST9")
         self.assertEqual(event.amount, Decimal("1200.50"))
-        self.assertFalse(Refund.objects.exists())
+        refund = Refund.objects.get()
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_REAL1")
+        self.assertEqual(refund.amount, Decimal("1200.50"))
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
 
     def test_provider_spelling_of_a_settled_refund_is_also_recorded(self):
         order = self.make_pending_order(gateway_payment="pay_TEST9")
@@ -1087,7 +1098,170 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(event.order, order)
         self.assertEqual(event.gateway_payment_id, "pay_TEST9")
         self.assertEqual(event.amount, Decimal("50.00"))
-        self.assertFalse(Refund.objects.exists())
+        refund = Refund.objects.get()
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_TEST2")
+        self.assertEqual(refund.amount, Decimal("50.00"))
+        self.assertEqual(refund.kind, Refund.Kind.PARTIAL)
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+
+    def test_a_partial_out_of_band_refund_reduces_the_returnable_balance(self):
+        order = self.make_pending_order(gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+
+        response = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_OOB_PARTIAL",
+                            "payment_id": "pay_TEST9",
+                            "amount": 50000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_OOB_PARTIAL",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        refund = Refund.objects.get()
+        self.assertEqual(refund.gateway_refund_id, "rfnd_OOB_PARTIAL")
+        self.assertEqual(refund.amount, Decimal("500.00"))
+        self.assertEqual(refund.kind, Refund.Kind.PARTIAL)
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        self.assertIsNone(refund.actor)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertIsNotNone(order.refunded_at)
+        self.assertEqual(order.refundable_remaining, Decimal("700.50"))
+
+    def test_duplicate_refund_deliveries_with_different_event_ids_keep_one_row(self):
+        order = self.make_pending_order(gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+        body = {
+            "event": "payment.refunded",
+            "payload": {
+                "refund": {
+                    "entity": {
+                        "id": "rfnd_DUP",
+                        "payment_id": "pay_TEST9",
+                        "amount": 120050,
+                        "status": "processed",
+                    }
+                }
+            },
+        }
+
+        first = self.deliver(body, event_id="evt_REFUND_DUP_A")
+        second = self.deliver(body, event_id="evt_REFUND_DUP_B")
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(PaymentEvent.objects.count(), 2)
+        self.assertEqual(Refund.objects.count(), 1)
+        refund = Refund.objects.get()
+        self.assertEqual(refund.gateway_refund_id, "rfnd_DUP")
+        self.assertEqual(refund.amount, Decimal("1200.50"))
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def test_a_webhook_echo_adopts_the_pending_refund_reservation(self):
+        order = self.make_pending_order(gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+        pending = Refund.objects.create(
+            order=order,
+            amount=Decimal("1200.50"),
+            reason="Return request #77: Damaged in transit",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PENDING,
+            idempotency_key="return-request-77",
+            reserved_until=timezone.now() + timedelta(minutes=10),
+        )
+
+        response = self.deliver(
+            {
+                "event": "refund.processed",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_ECHO",
+                            "payment_id": "pay_TEST9",
+                            "amount": 120050,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_ECHO",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Refund.objects.count(), 1)
+        refund = Refund.objects.get()
+        self.assertEqual(refund.pk, pending.pk)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_ECHO")
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(refund.idempotency_key, "return-request-77")
+        self.assertIsNone(refund.reserved_until)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def test_a_refund_id_already_bound_to_another_order_moves_nothing(self):
+        first = self.make_pending_order(
+            gateway_order="order_FIRST", gateway_payment="pay_FIRST", username="first"
+        )
+        first.payment_status = "captured"
+        first.status = "confirmed"
+        first.save(update_fields=["payment_status", "status"])
+        second = self.make_pending_order(
+            gateway_order="order_SECOND", gateway_payment="pay_SECOND", username="second"
+        )
+        second.payment_status = "captured"
+        second.status = "confirmed"
+        second.save(update_fields=["payment_status", "status"])
+        Refund.objects.create(
+            order=first,
+            amount=Decimal("1200.50"),
+            reason="Already reconciled",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_CONFLICT",
+        )
+
+        response = self.deliver(
+            {
+                "event": "refund.processed",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_CONFLICT",
+                            "payment_id": "pay_SECOND",
+                            "amount": 120050,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_CONFLICT",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Refund.objects.count(), 1)
+        second.refresh_from_db()
+        self.assertEqual(second.payment_status, "captured")
+        self.assertIsNone(second.refunded_at)
+        self.assertEqual(second.refundable_remaining, Decimal("1200.50"))
 
     def test_refund_event_without_a_payment_reference_is_recorded_bare(self):
         response = self.deliver(

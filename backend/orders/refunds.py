@@ -649,6 +649,34 @@ def issue_refund(
     )
 
 
+def apply_refund_to_payment(order, *, now=None):
+    """Move ``order``'s payment dimension for one settled refund.
+
+    The refund writer and the refund webhook both land here, so an
+    out-of-band refund and a seam-issued refund leave the order in the same
+    state: the resulting PROCESSED total decides ``refunded`` versus
+    ``partially_refunded``, and ``refunded_at`` is stamped once. The machine's
+    edge table is the gate, so an order whose payment state never reached
+    captured money (pending, failed) is not advanced into a refund state by
+    an event the provider should not have sent for it; the Refund row still
+    records what the provider reported for reconciliation.
+
+    Returns the field names the caller must persist (empty when the machine
+    refuses the move), so the caller can keep one ``update_fields`` list.
+    """
+    refunded_total = Refund.refunded_total(order)
+    target = (
+        "refunded"
+        if refunded_total >= quantize_money(order.total_amount)
+        else "partially_refunded"
+    )
+    if not payment_transition_allowed(order.payment_status, target):
+        return []
+    order.payment_status = target
+    order.refunded_at = order.refunded_at or now or timezone.now()
+    return ["payment_status", "refunded_at"]
+
+
 def _settle_refund(
     *,
     reservation,
@@ -697,23 +725,14 @@ def _settle_refund(
             )
 
         refund = Refund.objects.get(pk=refund.pk)
-        refunded_total = Refund.refunded_total(order)
-        # [R-10.1] The balance gate is what chooses between the two refund
-        # values the eligibility gate above proved reachable: nothing left to
-        # refund -> refunded, some money still refundable ->
-        # partially_refunded. Both are declared edges in
-        # PAYMENT_ALLOWED_TRANSITIONS from every state this writer admits,
-        # and the gate above is what guarantees the order can never overshoot
-        # the captured amount.
-        order.payment_status = (
-            "refunded"
-            if refunded_total >= quantize_money(order.total_amount)
-            else "partially_refunded"
-        )
-        # [R-8.16] The business-event stamp the refund section was named for;
-        # the is-none guard keeps a set event time immutable.
-        order.refunded_at = order.refunded_at or now
-        order.save(update_fields=["payment_status", "refunded_at"])
+        # [R-8.16] The payment dimension and the business-event stamp move
+        # together through the shared refund-settlement helper, so a seam
+        # refund and a webhook-reported refund cannot disagree about what
+        # "refunded" means. The machine edge was proved reachable by the
+        # balance gate above; the helper asks it again at write time.
+        payment_fields = apply_refund_to_payment(order, now=now)
+        if payment_fields:
+            order.save(update_fields=payment_fields)
 
         receipt = RefundReceipt(refund=refund, order=order, replayed=False)
 

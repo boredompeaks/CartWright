@@ -4,7 +4,9 @@ so payment truth stops depending on the customer's browser returning.
 Signature verification is mandatory and fails closed; every delivery is recorded
 exactly once (unique ``event_id``) before the handler runs in the same commit;
 only the state machine writes payment state, with inventory committed through
-the shared ``commit_order_sale``; and refund events are recorded, not replayed."""
+the shared ``commit_order_sale``; and refund events are recorded AND reconciled
+into the refund ledger so an out-of-band provider refund reduces what a later
+return may refund instead of being refunded twice."""
 
 import hashlib
 import hmac
@@ -31,7 +33,8 @@ from common.money import quantize_money
 from products.models import StockReservation
 
 from .inventory import StockUnavailable, commit_order_sale
-from .models import Order, OrderStatusEvent, PaymentEvent
+from .models import Order, OrderStatusEvent, PaymentEvent, Refund
+from .refunds import apply_refund_to_payment
 from .state import (
     PAYMENT_CAPTURED,
     TRIGGER_PAYMENT_WEBHOOK,
@@ -463,20 +466,125 @@ def _apply_captured(event, body):
     return PaymentEvent.Outcome.APPLIED
 
 
-def _apply_refunded(event, body):
-    """Record a settled refund; return the outcome. Moves nothing.
+def _bindable_refund(gateway_payment_id, gateway_refund_id, amount):
+    """Whether a refund entity carries everything a ledger row needs.
 
-    The refund seam owns refunds, so a delivery here is its echo, an out-of-band
-    refund or an operator action at the provider: the row (and the order when we
-    can prove which one) is recorded for the finance operator to reconcile.
+    The payment reference binds the refund to an order, the provider's refund
+    id is the idempotent upsert key, and the amount must be real money. The
+    provider id must fit its column: SQLite would accept an oversized one
+    and Postgres would 500, so it is refused here like any other reference.
+    """
+    if not gateway_payment_id or amount is None:
+        return False
+    if not gateway_refund_id:
+        return False
+    return len(gateway_refund_id) <= Refund._meta.get_field(
+        "gateway_refund_id"
+    ).max_length
+
+
+def _upsert_refund(*, order, gateway_refund_id, amount, event_id):
+    """Record the provider's refund against ``order`` exactly once.
+
+    The provider refund id is the idempotency key. A repeat delivery (even
+    under a different webhook event id) finds the row and changes nothing.
+    If the refund belongs to an in-flight local attempt, that PENDING
+    reservation is adopted rather than duplicated: the gateway call has
+    already been made, so the reservation is the same money, not a second
+    refund. Otherwise a PROCESSED row is created for the out-of-band refund
+    the provider reports.
+    """
+    refund = Refund.objects.filter(gateway_refund_id=gateway_refund_id).first()
+    if refund is not None and refund.order_id != order.id:
+        # A provider refund id is globally unique; a delivery that names a
+        # different order is a reconciliation conflict, not a second refund.
+        logger.critical(
+            "Refund webhook event %s: gateway refund %s is already recorded "
+            "against order %s, not order %s; no second row written.",
+            event_id,
+            gateway_refund_id,
+            refund.order_id,
+            order.id,
+        )
+        return None
+
+    if refund is None:
+        # Adopt the local reservation this delivery echoes. The seam writes
+        # its PENDING row before calling the provider, so the webhook can
+        # arrive before the gateway response; matching the amount keeps one
+        # row and one deduction from refundable_remaining.
+        refund = (
+            Refund.objects.filter(
+                order=order,
+                status=Refund.Status.PENDING,
+                gateway_refund_id__isnull=True,
+                amount=amount,
+            )
+            .order_by("created_at", "id")
+            .first()
+        )
+        if refund is not None:
+            refund.gateway_refund_id = gateway_refund_id
+
+    if refund is None:
+        remaining = order.refundable_remaining
+        kind = Refund.Kind.PARTIAL
+        if amount >= remaining:
+            kind = Refund.Kind.FULL
+        return Refund.objects.create(
+            order=order,
+            amount=amount,
+            reason=(
+                f"Provider refund {gateway_refund_id} reported by "
+                f"webhook event {event_id}"
+            ),
+            kind=kind,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id=gateway_refund_id,
+        )
+
+    if (
+        refund.status != Refund.Status.PROCESSED
+        or refund.gateway_refund_id != gateway_refund_id
+    ):
+        refund.status = Refund.Status.PROCESSED
+        refund.gateway_refund_id = gateway_refund_id
+        refund.reserved_until = None
+        refund.failure_code = None
+        refund.save(
+            update_fields=[
+                "status",
+                "gateway_refund_id",
+                "reserved_until",
+                "failure_code",
+                "updated_at",
+            ]
+        )
+    return refund
+
+
+def _apply_refunded(event, body):
+    """Record a provider refund and move the order's refund dimension.
+
+    A delivery here is the refund seam's echo, an out-of-band refund or an
+    operator action at the provider. The provider refund id makes the local
+    row an idempotent upsert, and the order's payment dimension moves through
+    the same helper the refund writer uses, so an out-of-band refund is
+    visible to ``refundable_remaining`` and a later return approval refunds
+    only the true remainder. Duplicate deliveries and the seam's own PENDING
+    reservation collapse onto the one row. Other refund-adjacent events with
+    no bindable refund stay recorded only.
     """
     refund = _entity(body, "refund")
     gateway_payment_id = str(refund.get("payment_id") or "")
+    gateway_refund_id = str(refund.get("id") or "")
 
     event.gateway_payment_id = _stored_reference(gateway_payment_id)
     event.amount = _store_money(refund.get("amount"))
 
-    if not event.gateway_payment_id:
+    if not _bindable_refund(
+        event.gateway_payment_id, gateway_refund_id, event.amount
+    ):
         # Nothing to bind the refund to; recorded, moved nothing.
         return PaymentEvent.Outcome.RECORDED
 
@@ -487,16 +595,35 @@ def _apply_refunded(event, body):
             .first()
         )
         event.order = order
-        if order is not None:
+        if order is None:
             logger.warning(
-                "Refund webhook %s: gateway reports %s returned against "
-                "payment %s (order %s). Recorded only — no refund row is "
-                "written from a webhook; reconcile against the refund seam.",
+                "Refund webhook %s: no order is bound to payment %s; "
+                "refund %s recorded without a ledger row.",
                 event.event_id,
-                event.amount,
                 gateway_payment_id,
-                order.id,
+                gateway_refund_id,
             )
+            return PaymentEvent.Outcome.RECORDED
+
+        refund_row = _upsert_refund(
+            order=order,
+            gateway_refund_id=gateway_refund_id,
+            amount=event.amount,
+            event_id=event.event_id,
+        )
+        if refund_row is None:
+            return PaymentEvent.Outcome.RECORDED
+
+        payment_fields = apply_refund_to_payment(order, now=timezone.now())
+        if payment_fields:
+            order.save(update_fields=payment_fields)
+        logger.info(
+            "Refund webhook %s: recorded refund %s (%s) against order %s.",
+            event.event_id,
+            gateway_refund_id,
+            event.amount,
+            order.id,
+        )
 
     return PaymentEvent.Outcome.RECORDED
 
