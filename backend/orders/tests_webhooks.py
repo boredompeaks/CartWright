@@ -3,10 +3,12 @@ import hmac
 import json
 from datetime import timedelta
 from decimal import Decimal
+from io import StringIO
 from unittest.mock import patch
 
 from django.apps import apps
 from django.core import mail
+from django.core.management import call_command
 from django.db import IntegrityError, transaction
 from django.db.models.query import QuerySet
 from django.test import override_settings
@@ -601,6 +603,53 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
             PaymentEvent.Outcome.APPLIED,
         )
         self.assertEqual(OrderStatusEvent.objects.count(), 1)
+
+
+class MaintenanceReplayCommandTests(WebhookTestCase):
+    """The operator's reopening command drains recorded captures through the
+    same idempotent handler and is safe to repeat."""
+
+    def _set_maintenance(self, active):
+        row = apps.get_model("ops", "SiteSettings").load()
+        row.maintenance_mode = active
+        row.save()
+        return row
+
+    def test_dry_run_lists_recorded_captures_without_writing(self):
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_MAINT_CMD")
+
+        out = StringIO()
+        call_command("replay_maintenance_captures", "--dry-run", stdout=out)
+
+        self.assertIn("evt_MAINT_CMD", out.getvalue())
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_MAINT_CMD").outcome,
+            PaymentEvent.Outcome.RECORDED,
+        )
+
+    def test_command_replays_recorded_captures_once(self):
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_MAINT_CMD_APPLY")
+        self._set_maintenance(False)
+
+        out = StringIO()
+        call_command("replay_maintenance_captures", stdout=out)
+
+        self.assertIn("applied=1", out.getvalue())
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "captured")
+
+        # A second run has nothing left to drain.
+        again = StringIO()
+        call_command("replay_maintenance_captures", stdout=again)
+        self.assertIn("applied=0", again.getvalue())
+        self.assertIn("still_recorded=0", again.getvalue())
 
 
 class CaptureReconciliationTests(WebhookTestCase):
