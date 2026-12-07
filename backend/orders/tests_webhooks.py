@@ -1129,6 +1129,7 @@ class RefundEventTests(WebhookTestCase):
         )
 
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(Refund.objects.count(), 1)
         refund = Refund.objects.get()
         self.assertEqual(refund.gateway_refund_id, "rfnd_OOB_PARTIAL")
         self.assertEqual(refund.amount, Decimal("500.00"))
@@ -1239,6 +1240,29 @@ class RefundEventTests(WebhookTestCase):
             gateway_refund_id="rfnd_CONFLICT",
         )
 
+        # A valid refund on the first order proves the webhook is writing
+        # rows at all; the conflicting id below must not add one for the
+        # second order.
+        valid = self.deliver(
+            {
+                "event": "refund.processed",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_FIRST_OK",
+                            "payment_id": "pay_FIRST",
+                            "amount": 50000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_FIRST_OK",
+        )
+        self.assertEqual(valid.status_code, 200)
+        self.assertEqual(Refund.objects.filter(order=first).count(), 2)
+        self.assertEqual(Refund.objects.filter(order=second).count(), 0)
+
         response = self.deliver(
             {
                 "event": "refund.processed",
@@ -1257,7 +1281,7 @@ class RefundEventTests(WebhookTestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(Refund.objects.count(), 1)
+        self.assertEqual(Refund.objects.count(), 2)
         second.refresh_from_db()
         self.assertEqual(second.payment_status, "captured")
         self.assertIsNone(second.refunded_at)
