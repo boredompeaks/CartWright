@@ -685,11 +685,9 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         order = self.make_pending_order()
         self._set_maintenance(True)
         self.deliver(self.capture_event(order), event_id="evt_MAINT_CLOSED")
-        from orders.management.commands import (
-            drain_recorded_captures as command_module,
-        )
+        from orders import replay as replay_module
 
-        with patch.object(command_module, "replay_recorded_event") as replay:
+        with patch.object(replay_module, "replay_recorded_event") as replay:
             out = StringIO()
             call_command("drain_recorded_captures", stdout=out)
 
@@ -716,14 +714,12 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
             payload={},
             outcome=PaymentEvent.Outcome.RECORDED,
         )
-        from orders.management.commands import (
-            drain_recorded_captures as command_module,
-        )
+        from orders import replay as replay_module
 
         with patch.object(
-            command_module,
+            replay_module,
             "replay_recorded_event",
-            wraps=command_module.replay_recorded_event,
+            wraps=replay_module.replay_recorded_event,
         ) as replay:
             call_command("drain_recorded_captures", stdout=StringIO())
 
@@ -750,11 +746,9 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         self.deliver(self.capture_event(poisoned), event_id="evt_POISON_RECORDED")
         self.deliver(self.capture_event(survivor), event_id="evt_SURVIVOR")
         self._set_maintenance(False)
-        from orders.management.commands import (
-            drain_recorded_captures as command_module,
-        )
+        from orders import replay as replay_module
 
-        real_replay = command_module.replay_recorded_event
+        real_replay = replay_module.replay_recorded_event
 
         def selective(event):
             if event.event_id == "evt_POISON_RECORDED":
@@ -763,9 +757,9 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
 
         out = StringIO()
         with patch.object(
-            command_module, "replay_recorded_event", side_effect=selective
+            replay_module, "replay_recorded_event", side_effect=selective
         ):
-            with self.assertLogs(command_module.logger, level="ERROR") as logs:
+            with self.assertLogs(replay_module.logger, level="ERROR") as logs:
                 call_command("drain_recorded_captures", stdout=out)
 
         self.assertIn(
@@ -890,6 +884,9 @@ class MaintenanceReplayCommandTests(WebhookTestCase):
         return row
 
     def test_dry_run_lists_recorded_captures_without_writing(self):
+        from django.core.management import get_commands
+
+        self.assertIn("replay_maintenance_captures", get_commands())
         order = self.make_pending_order()
         self._set_maintenance(True)
         self.deliver(self.capture_event(order), event_id="evt_MAINT_CMD")
@@ -906,6 +903,9 @@ class MaintenanceReplayCommandTests(WebhookTestCase):
         )
 
     def test_command_replays_recorded_captures_once(self):
+        from django.core.management import get_commands
+
+        self.assertIn("replay_maintenance_captures", get_commands())
         order = self.make_pending_order()
         self._set_maintenance(True)
         self.deliver(self.capture_event(order), event_id="evt_MAINT_CMD_APPLY")

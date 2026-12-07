@@ -16,21 +16,6 @@ venv\Scripts\python manage.py runserver
 
 See `.env.example`. Required in production: `DJANGO_SECRET_KEY`, `DJANGO_DEBUG=false`, `DJANGO_ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, SMTP vars, `FRONTEND_URL`.
 
-## Maintenance reopening
-
-While `maintenance_mode` is on, checkout and payment verification are refused,
-and a signed payment capture is recorded without being applied. After clearing
-the flag, replay those recorded captures once:
-
-```bash
-python manage.py replay_maintenance_captures
-```
-
-Use `--dry-run` to list the event ids first. The command is idempotent and safe
-to repeat: it applies the same handler and maintenance check as a live
-delivery, and already-applied or refused rows are skipped. Automatic scheduling
-of this replay is the reconciliation work in #86.
-
 ## Project layout
 
 This repository is a **monorepo**:
