@@ -420,42 +420,53 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             return super().changelist_view(request, extra_context)
         return RoleAwareModelAdmin.changelist_view(self, request, extra_context)
 
+    def _status_change_blocked(self, request, obj, old):
+        """Whether the machine or its preconditions refuse this admin move.
+
+        The message and the abort stay in one place so the change form and
+        the bulk action cannot disagree about why a move was refused. A
+        legal cancellation stamps ``cancelled_at`` here, exactly once.
+        """
+        if not transition_allowed(old, obj.status):
+            allowed = ", ".join(sorted(ALLOWED_TRANSITIONS[old])) or "nothing"
+            self.message_user(
+                request,
+                f"Order #{obj.pk}: cannot move from '{old}' to '{obj.status}'. "
+                f"Allowed from '{old}': {allowed}. "
+                + (
+                    "Cancelling a paid order needs a refund — issue "
+                    "one via POST /api/admin/orders/<id>/refund/."
+                    if old in ("confirmed", "shipped", "delivered")
+                    else ""
+                ),
+                messages.ERROR,
+            )
+            return True
+        # The machine gate says the edge exists; the preconditions say the
+        # row qualifies. An unmet precondition aborts the save like an
+        # illegal edge.
+        precondition_reasons = precondition_failures(obj, obj.status)
+        if precondition_reasons:
+            self.message_user(
+                request,
+                f"Order #{obj.pk}: cannot move to '{obj.status}' — "
+                + "; ".join(precondition_reasons)
+                + ".",
+                messages.ERROR,
+            )
+            return True
+        # The is-none guard keeps an existing value: a set event time is
+        # never mutated.
+        if obj.status == "cancelled" and obj.cancelled_at is None:
+            obj.cancelled_at = timezone.now()
+        return False
+
     def save_model(self, request, obj, form, change):
         old = None
         if change:
             old = Order.objects.get(pk=obj.pk).status
-            if not transition_allowed(old, obj.status):
-                allowed = ", ".join(sorted(ALLOWED_TRANSITIONS[old])) or "nothing"
-                self.message_user(
-                    request,
-                    f"Order #{obj.pk}: cannot move from '{old}' to '{obj.status}'. "
-                    f"Allowed from '{old}': {allowed}. "
-                    + (
-                        "Cancelling a paid order needs a refund — issue "
-                        "one via POST /api/admin/orders/<id>/refund/."
-                        if old in ("confirmed", "shipped", "delivered")
-                        else ""
-                    ),
-                    messages.ERROR,
-                )
+            if self._status_change_blocked(request, obj, old):
                 return  # abort the save; status unchanged
-            # The machine gate says the edge exists; the preconditions say the
-            # row qualifies. An unmet precondition aborts the save like an
-            # illegal edge.
-            precondition_reasons = precondition_failures(obj, obj.status)
-            if precondition_reasons:
-                self.message_user(
-                    request,
-                    f"Order #{obj.pk}: cannot move to '{obj.status}' — "
-                    + "; ".join(precondition_reasons)
-                    + ".",
-                    messages.ERROR,
-                )
-                return  # abort the save; status unchanged
-            # The is-none guard keeps an existing value: a set event time is
-            # never mutated.
-            if obj.status == "cancelled" and obj.cancelled_at is None:
-                obj.cancelled_at = timezone.now()
         # The fulfilment dimension rides every legal status change; admin never
         # touches payment_status, which moves only with payment events.
         obj.fulfilment_status = fulfilment_for_status(obj.status)
