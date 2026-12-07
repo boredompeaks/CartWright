@@ -1336,6 +1336,21 @@ class ReturnRequestAdminForm(forms.ModelForm):
         return status
 
 
+def _needs_unwrapped_changeform(request):
+    """Whether this changeform POST must run without Django's atomic wrapper.
+
+    Only a POST that moves the return into a status with a before-save hook
+    needs the unwrapped path: the hook may call a payment gateway, and an
+    outer transaction would reduce the refund reservation's commit to a
+    savepoint. Everything else keeps Django's normal wrapper.
+    """
+    if request.method == "POST":
+        return has_transition_hooks(
+            request.POST.get("status"), phase="before_save"
+        )
+    return False
+
+
 @admin.register(ReturnRequest)
 class ReturnRequestAdmin(RoleAwareModelAdmin):
     """The staff half of a return: review it, then walk it.
@@ -1404,9 +1419,7 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
         wrapper unchanged.
         """
         try:
-            if request.method == "POST" and has_transition_hooks(
-                request.POST.get("status"), phase="before_save"
-            ):
+            if _needs_unwrapped_changeform(request):
                 return self._changeform_view(
                     request, object_id, form_url, extra_context
                 )

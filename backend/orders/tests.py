@@ -2757,6 +2757,53 @@ class LifecycleWiringTests(OrderTestBase):
         self.assertEqual(order.status, "shipped")
         self.assertIsNone(order.delivered_at)
 
+    def test_admin_refusals_keep_the_status_and_stamp_nothing(self):
+        self.assertTrue(
+            hasattr(Order, "stamp_fulfilment_event"),
+            "fulfilment timestamp writer missing",
+        )
+        admin_client = self._admin_client()
+        form = {
+            "user": self.buyer.pk,
+            "full_name": "Dim Buyer",
+            "phone": "1",
+            "address": "a",
+            "city": "c",
+            "state": "s",
+            "pincode": "1",
+            "_save": "Save",
+            "items-TOTAL_FORMS": "0",
+            "items-INITIAL_FORMS": "0",
+            "items-MIN_NUM_FORMS": "0",
+            "items-MAX_NUM_FORMS": "1000",
+        }
+
+        # An illegal edge is refused before any stamp.
+        illegal = self._order_with_status(self.buyer, "shipped")
+        _attach_order_item(illegal, self.product)
+        res = admin_client.post(
+            f"/admin/orders/order/{illegal.id}/change/",
+            {**form, "status": "cancelled"},
+            follow=True,
+        )
+        self.assertEqual(res.status_code, 200)
+        illegal.refresh_from_db()
+        self.assertEqual(illegal.status, "shipped")
+        self.assertIsNone(illegal.cancelled_at)
+
+        # An unmet precondition is refused before any stamp too.
+        blocked = self._order_with_status(self.buyer, "confirmed")
+        res = admin_client.post(
+            f"/admin/orders/order/{blocked.id}/change/",
+            {**form, "status": "shipped"},
+            follow=True,
+        )
+        self.assertEqual(res.status_code, 200)
+        blocked.refresh_from_db()
+        self.assertEqual(blocked.status, "confirmed")
+        self.assertIsNone(blocked.shipped_at)
+        self.assertIsNone(blocked.fulfilled_at)
+
     def test_bulk_ship_stamps_the_shipping_event_timestamps(self):
         confirmed = self._order_with_status(self.buyer, "confirmed")
         _attach_order_item(confirmed, self.product)

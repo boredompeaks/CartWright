@@ -1146,9 +1146,17 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
         return row
 
     def test_approving_a_return_issues_one_refund_and_links_it(self):
+        self._require_refund_link()
         request_pk = self._file()
 
-        row = self._staff_walk(request_pk, ReturnRequest.Status.APPROVED)
+        with patch("orders.admin.ensure_refund_capability") as capability:
+            res = self._post_status(request_pk, ReturnRequest.Status.APPROVED)
+        self.assertEqual(res.status_code, 302)
+        capability.assert_called_once()
+        messages = [str(message) for message in get_messages(res.wsgi_request)]
+        self.assertTrue(any("refund #" in message for message in messages))
+        row = ReturnRequest.objects.get(pk=request_pk)
+        self.assertEqual(row.status, ReturnRequest.Status.APPROVED)
 
         refund = getattr(row, "refund", None)
         self.assertIsNotNone(refund)
@@ -1190,12 +1198,23 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
 
     def test_a_second_save_of_approved_does_not_refund_twice(self):
         request_pk = self._file()
-        first = self._staff_walk(request_pk, ReturnRequest.Status.APPROVED)
+        first_res = self._post_status(request_pk, ReturnRequest.Status.APPROVED)
+        self.assertEqual(first_res.status_code, 302)
+        list(get_messages(first_res.wsgi_request))
+        first = ReturnRequest.objects.get(pk=request_pk)
         refund_pk = getattr(first, "refund_id", None)
         self.assertIsNotNone(refund_pk)
 
-        again = self._staff_walk(
+        res = self._post_status(
             request_pk, ReturnRequest.Status.APPROVED, suffix="-again"
+        )
+        self.assertEqual(res.status_code, 302)
+        again = ReturnRequest.objects.get(pk=request_pk)
+        messages = [str(message) for message in get_messages(res.wsgi_request)]
+        # The first approval's message is still in the queue; a self-save
+        # must not add a second one.
+        self.assertEqual(
+            sum("refund #" in message for message in messages), 1
         )
 
         self.assertEqual(getattr(again, "refund_id", None), refund_pk)
@@ -1392,11 +1411,19 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
 
     def test_the_customer_projection_carries_the_refund_link(self):
         self._require_refund_link()
+        from django.contrib import admin as django_admin
+
         self.login_as(self.buyer)
         filed = self.ask(self.delivered.order_number)
         self.assertIsNone(filed.data["refund"])
+        refund_admin = django_admin.site._registry[ReturnRequest]
+        unlinked = ReturnRequest.objects.get(pk=filed.data["id"])
+        self.assertEqual(refund_admin.refund_label(unlinked), "—")
 
         row = self._staff_walk(filed.data["id"], ReturnRequest.Status.APPROVED)
+        self.assertEqual(
+            refund_admin.refund_label(row), f"Refund #{row.refund_id}"
+        )
 
         self.login_as(self.buyer)
         res = self.client.get(detail_url(row.pk))
@@ -1477,6 +1504,32 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
         self.assertEqual(row.status, ReturnRequest.Status.REJECTED)
         self.assertEqual(row.refund_id, linked.pk)
 
+    def test_a_concurrent_decision_with_no_refund_writes_no_link(self):
+        self._require_refund_link()
+        from orders.returns import ReturnTransitionRefused, transition_return
+
+        request_pk = self._file()
+        row = ReturnRequest.objects.get(pk=request_pk)
+
+        def race(transition):
+            concurrent = ReturnRequest.objects.get(pk=request_pk)
+            concurrent.status = ReturnRequest.Status.REJECTED
+            concurrent.save(update_fields=["status", "updated_at"])
+
+        with patch("orders.returns.hooks_for", return_value=[race]):
+            with self.assertNoLogs("orders.returns", level="CRITICAL"):
+                with self.assertRaises(ReturnTransitionRefused):
+                    transition_return(
+                        None,
+                        row,
+                        from_status=ReturnRequest.Status.REQUESTED,
+                        to_status=ReturnRequest.Status.APPROVED,
+                    )
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, ReturnRequest.Status.REJECTED)
+        self.assertIsNone(row.refund_id)
+
     def test_a_failed_retry_with_no_balance_does_not_force_a_refund(self):
         self._require_refund_link()
         request_pk = self._file()
@@ -1508,6 +1561,37 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
         self.assertIsNone(getattr(row, "refund", None))
         self.assertEqual(Refund.objects.count(), 2)
         self.gateway.refund.create.assert_not_called()
+
+
+    def test_the_unwrapped_changeform_is_only_for_hooked_posts(self):
+        self._require_refund_link()
+        from orders.admin import _needs_unwrapped_changeform
+
+        self.assertFalse(_needs_unwrapped_changeform(RequestFactory().get("/")))
+        self.assertFalse(
+            _needs_unwrapped_changeform(
+                RequestFactory().post("/", {"status": "received"})
+            )
+        )
+        self.assertTrue(
+            _needs_unwrapped_changeform(
+                RequestFactory().post("/", {"status": "approved"})
+            )
+        )
+
+    def test_the_refund_link_schema_matches_the_migration(self):
+        self._require_refund_link()
+        import importlib
+
+        field = ReturnRequest._meta.get_field("refund")
+        self.assertTrue(field.null)
+        self.assertTrue(field.blank)
+        migration = importlib.import_module(
+            "orders.migrations.0025_returnrequest_refund"
+        )
+        migrated = migration.Migration.operations[0].field
+        self.assertTrue(migrated.null)
+        self.assertTrue(migrated.blank)
 
 
 class TransitionTests(ReturnTestCase):
@@ -3167,6 +3251,7 @@ class ReturnEligibilityWindowTests(ReturnTestCase):
             created_at=self.NOW - timedelta(days=45)
         )
         order.refresh_from_db()
+        self.assertEqual(order.created_at, self.NOW - timedelta(days=45))
         operator = role_user(ROLE_ADMIN, "fulfil-window-45")
         self.login_as(operator)
 
@@ -3189,6 +3274,7 @@ class ReturnEligibilityWindowTests(ReturnTestCase):
             delivered_at=self.NOW - timedelta(days=5)
         )
         order.refresh_from_db()
+        self.assertEqual(order.delivered_at, self.NOW - timedelta(days=5))
         self.login_as(self.buyer)
         with self.clock_frozen_at():
             self.assertTrue(_return_eligible(order))

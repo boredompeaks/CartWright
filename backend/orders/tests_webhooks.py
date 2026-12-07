@@ -1141,6 +1141,23 @@ class RefundEventTests(WebhookTestCase):
         self.assertIsNotNone(order.refunded_at)
         self.assertEqual(order.refundable_remaining, Decimal("700.50"))
 
+    def test_the_bindable_refund_contract_is_explicit(self):
+        self.assertTrue(
+            hasattr(Order, "stamp_fulfilment_event"),
+            "fulfilment timestamp writer missing",
+        )
+        from orders.webhooks import _bindable_refund
+
+        self.assertTrue(
+            _bindable_refund("pay_X", "rfnd_X", Decimal("10.00"))
+        )
+        self.assertFalse(_bindable_refund("", "rfnd_X", Decimal("10.00")))
+        self.assertFalse(_bindable_refund("pay_X", "", Decimal("10.00")))
+        self.assertFalse(_bindable_refund("pay_X", "rfnd_X", None))
+        self.assertFalse(
+            _bindable_refund("pay_X", "r" * 101, Decimal("10.00"))
+        )
+
     def test_duplicate_refund_deliveries_with_different_event_ids_keep_one_row(self):
         order = self.make_pending_order(gateway_payment="pay_TEST9")
         order.payment_status = "captured"
@@ -1188,6 +1205,7 @@ class RefundEventTests(WebhookTestCase):
             idempotency_key="return-request-77",
             reserved_until=timezone.now() + timedelta(minutes=10),
         )
+        self.assertGreater(pending.reserved_until, timezone.now())
 
         response = self.deliver(
             {
