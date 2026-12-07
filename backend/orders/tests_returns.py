@@ -1154,7 +1154,7 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
         self.assertEqual(res.status_code, 302)
         capability.assert_called_once()
         messages = [str(message) for message in get_messages(res.wsgi_request)]
-        self.assertTrue(any("refund #" in message for message in messages))
+        self.assertIn("refund #", "\n".join(messages))
         row = ReturnRequest.objects.get(pk=request_pk)
         self.assertEqual(row.status, ReturnRequest.Status.APPROVED)
 
@@ -1214,7 +1214,7 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
         # The first approval's message is still in the queue; a self-save
         # must not add a second one.
         self.assertEqual(
-            sum("refund #" in message for message in messages), 1
+            sum(message.count("refund #") for message in messages), 1
         )
 
         self.assertEqual(getattr(again, "refund_id", None), refund_pk)
