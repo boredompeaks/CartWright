@@ -617,6 +617,8 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         self.assertIn("drain_recorded_captures", get_commands())
 
         order = self.make_pending_order()
+        product = self.add_item(order, quantity=2)
+        hold = self.hold_for(order, product, quantity=2)
         self._set_maintenance(True)
         self.deliver(self.capture_event(order), event_id="evt_MAINT_DRAIN")
         self._set_maintenance(False)
@@ -624,7 +626,10 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         first = StringIO()
         call_command("drain_recorded_captures", stdout=first)
 
-        self.assertIn("examined 1 recorded capture(s); applied 1", first.getvalue())
+        self.assertIn(
+            "examined 1 recorded capture(s); applied 1; failed 0",
+            first.getvalue(),
+        )
         order.refresh_from_db()
         self.assertEqual(order.status, "confirmed")
         self.assertEqual(order.payment_status, "captured")
@@ -634,13 +639,37 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
             PaymentEvent.Outcome.APPLIED,
         )
         self.assertEqual(OrderStatusEvent.objects.count(), 1)
+        product.refresh_from_db()
+        hold.refresh_from_db()
+        self.assertEqual(product.stock, 8)
+        self.assertEqual(hold.status, StockReservation.Status.CONVERTED)
+        movement = StockMovement.objects.get()
+        self.assertEqual(movement.product, product)
+        self.assertEqual(movement.delta, -2)
+        self.assertEqual(movement.stock_after, 8)
+        self.assertEqual(
+            NotificationOutbox.objects.filter(
+                event_type=AuditEvent.EventType.ORDER_PAID
+            ).count(),
+            1,
+        )
 
         # The row is no longer RECORDED, so the next tick is a clean no-op.
         second = StringIO()
         call_command("drain_recorded_captures", stdout=second)
 
-        self.assertIn("examined 0 recorded capture(s); applied 0", second.getvalue())
+        self.assertIn(
+            "examined 0 recorded capture(s); applied 0; failed 0",
+            second.getvalue(),
+        )
         self.assertEqual(OrderStatusEvent.objects.count(), 1)
+        self.assertEqual(StockMovement.objects.count(), 1)
+        self.assertEqual(
+            NotificationOutbox.objects.filter(
+                event_type=AuditEvent.EventType.ORDER_PAID
+            ).count(),
+            1,
+        )
         self.assertEqual(
             AuditEvent.objects.filter(
                 event_type=AuditEvent.EventType.ORDER_PAID
@@ -706,6 +735,56 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
             PaymentEvent.Outcome.RECORDED,
         )
 
+    def test_drain_continues_past_a_poison_recorded_event(self):
+        from django.core.management import call_command, get_commands
+
+        self.assertIn("drain_recorded_captures", get_commands())
+        poisoned = self.make_pending_order(
+            username="poisoned", gateway_order="order_POISON"
+        )
+        survivor = self.make_pending_order(
+            username="survivor", gateway_order="order_SURVIVOR"
+        )
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(poisoned), event_id="evt_POISON_RECORDED")
+        self.deliver(self.capture_event(survivor), event_id="evt_SURVIVOR")
+        self._set_maintenance(False)
+        from orders.management.commands import (
+            drain_recorded_captures as command_module,
+        )
+
+        real_replay = command_module.replay_recorded_event
+
+        def selective(event):
+            if event.event_id == "evt_POISON_RECORDED":
+                raise RuntimeError("poison row")
+            return real_replay(event)
+
+        out = StringIO()
+        with patch.object(
+            command_module, "replay_recorded_event", side_effect=selective
+        ):
+            with self.assertLogs(command_module.logger, level="ERROR") as logs:
+                call_command("drain_recorded_captures", stdout=out)
+
+        self.assertIn(
+            "examined 2 recorded capture(s); applied 1; failed 1",
+            out.getvalue(),
+        )
+        self.assertIn("evt_POISON_RECORDED", "\n".join(logs.output))
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_POISON_RECORDED").outcome,
+            PaymentEvent.Outcome.RECORDED,
+        )
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_SURVIVOR").outcome,
+            PaymentEvent.Outcome.APPLIED,
+        )
+        poisoned.refresh_from_db()
+        survivor.refresh_from_db()
+        self.assertEqual(poisoned.payment_status, "pending")
+        self.assertEqual(survivor.payment_status, "captured")
+
     def test_replay_locks_the_event_row_before_rechecking_outcome(self):
         from orders import webhooks as webhook_module
 
@@ -745,6 +824,11 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         apply_event.assert_not_called()
 
     def test_beat_schedule_and_task_invoke_the_drain(self):
+        import os
+        import tempfile
+
+        from celery import current_app
+        from celery.beat import Service
         from django.conf import settings
 
         self.assertTrue(hasattr(settings, "CELERY_BEAT_EXTRA_SCHEDULE"))
@@ -755,19 +839,34 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         self.assertEqual(settings.CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS, 60)
         self.assertEqual(entry["schedule"].run_every, timedelta(seconds=60))
 
-        # beat_init fires before the scheduler reads the live schedule, so the
-        # money-path drain is installed as a first-class periodic entry.
-        from types import SimpleNamespace
+        # Real Service startup: Celery builds and merges the base schedule
+        # before it emits beat_init, so the drain must be added to the live
+        # scheduler there; a direct signal with a fake sender proves nothing.
+        class StopBeat(Exception):
+            pass
 
-        from celery.signals import beat_init
+        with tempfile.TemporaryDirectory() as tmp:
+            service = Service(
+                app=current_app,
+                schedule_filename=os.path.join(tmp, "celerybeat-schedule"),
+            )
+            # Keep the scheduler open after the interrupted start so the
+            # persisted entries can be read, then close it explicitly.
+            with patch.object(service, "sync"):
+                with patch("celery.beat.Scheduler.tick", side_effect=StopBeat):
+                    with self.assertRaises(StopBeat):
+                        service.start()
+                scheduled = dict(service.scheduler.schedule)
+            service.scheduler.close()
 
-        app = SimpleNamespace(conf=SimpleNamespace(beat_schedule={}))
-        sender = type("BeatService", (), {})()
-        sender.app = app
-        beat_init.send(sender=sender)
-        scheduled = app.conf.beat_schedule
+        self.assertIn("expire_reservations", scheduled)
+        self.assertIn("drain_notification_outbox", scheduled)
+        self.assertIn("purge_notification_outbox", scheduled)
         self.assertIn("drain_recorded_captures", scheduled)
-        self.assertEqual(scheduled["drain_recorded_captures"], entry)
+        self.assertEqual(
+            scheduled["drain_recorded_captures"].task,
+            "orders.tasks.drain_recorded_captures",
+        )
 
         from orders import tasks as order_tasks
 

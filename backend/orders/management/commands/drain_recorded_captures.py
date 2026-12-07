@@ -7,12 +7,16 @@ replays those rows through the same idempotent handler the webhook uses, so
 the order, stock and notification effects commit exactly once.
 """
 
+import logging
+
 from django.core.management.base import BaseCommand
 
 from orders.maintenance import maintenance_active
 from orders.models import PaymentEvent
 from orders.state import WEBHOOK_EVENT_CAPTURED
 from orders.webhooks import replay_recorded_event
+
+logger = logging.getLogger(__name__)
 
 
 class Command(BaseCommand):
@@ -33,16 +37,30 @@ class Command(BaseCommand):
 
         examined = 0
         applied = 0
+        failed = 0
         recorded = PaymentEvent.objects.filter(
             outcome=PaymentEvent.Outcome.RECORDED,
             event_type=WEBHOOK_EVENT_CAPTURED,
         )
         for event in recorded:
             examined += 1
-            if replay_recorded_event(event) == PaymentEvent.Outcome.APPLIED:
+            try:
+                outcome = replay_recorded_event(event)
+            except Exception:
+                # One malformed row must not strand every later capture: log
+                # it and keep draining; the row stays RECORDED for the next
+                # pass and for an operator to inspect.
+                failed += 1
+                logger.exception(
+                    "drain_recorded_captures: replay failed for event %s; continuing",
+                    event.event_id,
+                )
+                continue
+            if outcome == PaymentEvent.Outcome.APPLIED:
                 applied += 1
 
         self.stdout.write(
             "drain_recorded_captures: "
-            f"examined {examined} recorded capture(s); applied {applied}."
+            f"examined {examined} recorded capture(s); applied {applied}; "
+            f"failed {failed}."
         )

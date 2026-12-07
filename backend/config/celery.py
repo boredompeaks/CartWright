@@ -21,16 +21,17 @@ app.config_from_object("django.conf:settings", namespace="CELERY")
 
 
 def install_money_path_beat_schedule(sender, **kwargs):
-    """Install the money-path entries when the beat process starts.
+    """Install the money-path entries into the live beat scheduler.
 
-    ``beat_init`` fires before the scheduler reads ``app.conf.beat_schedule``,
-    so the recorded-capture drain is a first-class periodic entry in
-    production while the base sweep set stays declarative in settings.
+    Celery constructs the scheduler and merges ``app.conf.beat_schedule``
+    before it emits ``beat_init``, so updating the app config here is too late:
+    the tick loop reads ``sender.scheduler.schedule``. ``update_from_dict``
+    adds the money-path entries to that already-constructed scheduler.
     task: T-20261206-005
     """
     from django.conf import settings
 
-    sender.app.conf.beat_schedule.update(settings.CELERY_BEAT_EXTRA_SCHEDULE)
+    sender.scheduler.update_from_dict(settings.CELERY_BEAT_EXTRA_SCHEDULE)
 
 
 beat_init.connect(install_money_path_beat_schedule)
