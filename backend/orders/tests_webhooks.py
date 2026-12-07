@@ -925,6 +925,41 @@ class MaintenanceReplayCommandTests(WebhookTestCase):
         self.assertIn("applied=0", again.getvalue())
         self.assertIn("still_recorded=0", again.getvalue())
 
+    def test_manual_replay_is_safe_while_maintenance_is_still_on(self):
+        from django.core.management import get_commands
+
+        self.assertIn("replay_maintenance_captures", get_commands())
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_MANUAL_CLOSED")
+
+        out = StringIO()
+        call_command("replay_maintenance_captures", stdout=out)
+
+        # The manual command delegates with respect_maintenance=False, so the
+        # shared handler sees the row and returns it to the queue; it does not
+        # apply money while the store is closed.
+        self.assertIn("applied=0", out.getvalue())
+        self.assertIn("still_recorded=1", out.getvalue())
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_MANUAL_CLOSED").outcome,
+            PaymentEvent.Outcome.RECORDED,
+        )
+
+    def test_core_defaults_to_the_maintenance_noop(self):
+        from django.core.management import get_commands
+
+        self.assertIn("drain_recorded_captures", get_commands())
+        from orders.replay import replay_recorded_captures
+
+        self._set_maintenance(True)
+        counts = replay_recorded_captures()
+
+        self.assertTrue(counts["maintenance"])
+        self.assertEqual(counts["examined"], 0)
+
 
 class CaptureReconciliationTests(WebhookTestCase):
     def test_capture_event_for_an_unknown_order_is_recorded_and_refused(self):
