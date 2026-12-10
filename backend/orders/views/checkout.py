@@ -9,7 +9,6 @@ from datetime import timedelta
 from decimal import Decimal
 from functools import wraps
 
-from django.apps import apps
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.db import IntegrityError, transaction
@@ -32,6 +31,7 @@ from products.models import StockReservation
 # cost stays out of the client's hands.
 from shipping.pricing import ShippingUnavailable, quote_shipping
 
+from ..maintenance import maintenance_active
 from ..models import Coupon, Order, OrderItem, OrderStatusEvent
 from ..serializers import CouponPreviewSerializer, OrderSerializer, money_string
 
@@ -42,26 +42,17 @@ logger = logging.getLogger(__name__)
 
 
 def _maintenance_active():
-    """Whether the operator has put the store into maintenance.
+    """The view-layer name for the shared availability policy.
 
-    # task: T-20261118-006
-    Read on every call, never cached, so clearing the flag takes effect on the
-    next request without a restart. The ops model is resolved through the app
-    registry because the layer graph admits ``ops -> orders`` but not the
-    reverse, and this read must not add a static edge. ``SiteSettings.load()``
-    is deliberately not used: its ``get_or_create`` writes the singleton on a
-    store that has never saved settings, and this gate runs before any write.
+    Kept as a local seam so tests can pin the gate without the ops model; the
+    policy itself lives in ``orders.maintenance`` for the webhook and the
+    future event layer.
     """
-    site_settings = apps.get_model("ops", "SiteSettings")
-    return bool(
-        site_settings.objects.filter(pk=1)
-        .values_list("maintenance_mode", flat=True)
-        .first()
-    )
+    return maintenance_active()
 
 
 def _maintenance_refusal():
-    """The one refusal both write doors answer while maintenance is on.
+    """The one refusal every write door answers while maintenance is on.
 
     Constant and input-independent: a caller cannot distinguish an existing
     order from a missing one, or a valid submission from an invalid one,
@@ -76,18 +67,21 @@ def _maintenance_refusal():
 
 
 def _maintenance_gated(view):
-    """Refuse an authenticated write while the store is in maintenance.
+    """Refuse every write while the store is in maintenance.
 
-    Wraps the view so the gate runs inside DRF's dispatch. Anonymous callers
-    are skipped: checkout's uniform guest refusal must stay their first answer.
+    Wraps the view so the gate runs inside DRF's dispatch, before the view
+    reads a body, queries an order or calls the gateway. The refusal is
+    caller-independent for the callers the view admits: anonymous and
+    authenticated submissions get the same 503, so maintenance is one uniform
+    store state rather than a per-caller policy. Account-only views keep their
+    own auth checks.
     """
 
     @wraps(view)
     def guarded(request, *args, **kwargs):
-        if request.user.is_authenticated:
-            refusal = _maintenance_refusal()
-            if refusal is not None:
-                return refusal
+        refusal = _maintenance_refusal()
+        if refusal is not None:
+            return refusal
         return view(request, *args, **kwargs)
 
     return guarded
