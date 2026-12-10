@@ -1793,6 +1793,7 @@ class RefundEventTests(WebhookTestCase):
         )
 
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(Refund.objects.count(), 1)
         echoed = Refund.objects.get()
         self.assertEqual(echoed.gateway_refund_id, "rfnd_ECHO2")
         self.assertIsNone(echoed.idempotency_key)
@@ -1875,6 +1876,7 @@ class RefundEventTests(WebhookTestCase):
         )
 
         self.assertEqual(captured.status_code, 200)
+        self.assertEqual(Refund.objects.count(), 1)
         refund = Refund.objects.get()
         self.assertEqual(refund.order, order)
         self.assertEqual(refund.gateway_refund_id, "rfnd_EARLY")
