@@ -1,0 +1,6 @@
+Your order has shipped!
+
+Order number: #{{ order.id }}
+Total: {{ order.total_amount }}
+
+Track your orders at {{ frontend_url }}/orders/

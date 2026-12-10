@@ -62,9 +62,60 @@ def _notify_order_paid(context):
     )
 
 
+def _send_order_status(context, template_name, subject, *, event_label):
+    """Lifecycle-transition mail, following ``_notify_order_paid`` exactly."""
+    order = context.get("order")
+    if order is None:
+        logger.warning("dispatch %s: missing order in context", event_label)
+        return
+    send_email(
+        template_name,
+        {
+            "order": order,
+            "frontend_url": settings.FRONTEND_URL,
+        },
+        subject.format(order_id=order.id, order=order),
+        order.recipient,
+        reference=order.pk,
+    )
+
+
+def _notify_order_shipped(context):
+    """order.shipped -> order-shipped email (issue #110)."""
+    _send_order_status(
+        context,
+        "order_shipped",
+        "Your Cartwright order #{order_id} has shipped",
+        event_label="order.shipped",
+    )
+
+
+def _notify_order_delivered(context):
+    """order.delivered -> order-delivered email (issue #110)."""
+    _send_order_status(
+        context,
+        "order_delivered",
+        "Your Cartwright order #{order_id} has been delivered",
+        event_label="order.delivered",
+    )
+
+
+def _notify_order_cancelled(context):
+    """order.cancelled -> order-cancelled email (issue #110)."""
+    _send_order_status(
+        context,
+        "order_cancelled",
+        "Your Cartwright order #{order_id} was cancelled",
+        event_label="order.cancelled",
+    )
+
+
 # One handler per event that carries a customer notification.
 _EVENT_HANDLERS = {
     AuditEvent.EventType.ORDER_PAID: _notify_order_paid,
+    AuditEvent.EventType.ORDER_SHIPPED: _notify_order_shipped,
+    AuditEvent.EventType.ORDER_DELIVERED: _notify_order_delivered,
+    AuditEvent.EventType.ORDER_CANCELLED: _notify_order_cancelled,
 }
 
 # The vocabulary in declaration order: ``__members__`` because mypy does not
@@ -96,11 +147,11 @@ def dispatch(event_type, context=None):
     """
     handler = _EVENT_HANDLERS.get(event_type)
     if handler is None:
-        # Two absences: a known member with no handler is a content gap (DEBUG);
-        # an unknown name is a dead dispatch that can never match (WARNING).
+        # Handler-less is always WARNING (issue #110): a known member with
+        # no handler is a content gap the customer never sees, and an
+        # unknown name can never match; neither may fail silently.
         known = event_type in _EVENT_TYPE_VALUES
-        logger.log(
-            logging.DEBUG if known else logging.WARNING,
+        logger.warning(
             "dispatch %s: no notification registered%s",
             event_type,
             ""
@@ -273,11 +324,10 @@ def enqueue(event_type, context=None, occurrence=None):
     propagates: rolling back beats silently losing the customer's mail.
     """
     if _EVENT_HANDLERS.get(event_type) is None:
-        # Same two absences as dispatch: a known member is a content gap, an
-        # unknown name is a dead dispatch.
+        # Same rule as dispatch (issue #110): handler-less always warns,
+        # so an enqueued transition can never vanish silently.
         known = event_type in _EVENT_TYPE_VALUES
-        logger.log(
-            logging.DEBUG if known else logging.WARNING,
+        logger.warning(
             "enqueue %s: no notification registered%s",
             event_type,
             ""

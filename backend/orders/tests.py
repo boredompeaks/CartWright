@@ -3848,23 +3848,16 @@ class TransitionNotificationTests(OrderTestBase):
             notifications._EVENT_HANDLERS.get("order.shipped_via_telepathy")
         )
 
-    def test_no_handler_is_registered_for_the_three_lifecycle_names(self):
-        """Until a handler lands, dispatch for these names sends nothing; this pins the gap so it cannot quietly become a fiction."""
+    def test_a_handler_is_registered_for_every_lifecycle_name(self):
+        """Issue #110: every hooked transition must dispatch to a handler
+        so its enqueue writes an outbox row (see also the mechanical
+        AST completeness pin in tests.test_notification_transition_handlers)."""
         for transition, event_name in order_events.TRANSITION_EVENTS.items():
             with self.subTest(transition=transition):
-                self.assertIsNone(notifications._EVENT_HANDLERS.get(event_name))
-        self.assertIn(
-            AuditEvent.EventType.ORDER_SHIPPED,
-            notifications.events_without_handler(),
-        )
-        self.assertIn(
-            AuditEvent.EventType.ORDER_DELIVERED,
-            notifications.events_without_handler(),
-        )
-        self.assertIn(
-            AuditEvent.EventType.ORDER_CANCELLED,
-            notifications.events_without_handler(),
-        )
+                self.assertIsNotNone(notifications._EVENT_HANDLERS.get(event_name))
+                self.assertNotIn(
+                    event_name, notifications.events_without_handler()
+                )
         self.assertNotIn(
             AuditEvent.EventType.ORDER_PAID,
             notifications.events_without_handler(),

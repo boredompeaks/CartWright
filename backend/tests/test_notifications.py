@@ -104,15 +104,18 @@ class SendEmailPathTests(ApiTestCase):
 
 @tag("notifications")
 class DispatchTests(ApiTestCase):
-    def test_vocabulary_member_with_no_handler_is_a_debug_no_op(self):
-        with self.assertLogs("common.notifications", level="DEBUG") as logs:
-            notifications.dispatch(AuditEvent.EventType.ORDER_SHIPPED, {})
+    def test_vocabulary_member_with_no_handler_is_a_warning_no_op(self):
+        # Issue #110: handler-less must warn at >=WARNING, never silent DEBUG.
+        # ORDER_CREATED is a member with no customer handler.
+        with self.assertLogs("common.notifications", level="WARNING") as logs:
+            notifications.dispatch(AuditEvent.EventType.ORDER_CREATED, {})
         self.assertEqual(len(mail.outbox), 0)
         output = "\n".join(logs.output)
         self.assertIn("no notification registered", output)
-        # DEBUG is asserted by the absence of the warning wording: assertLogs(DEBUG)
-        # admits WARNING lines too, so the level alone cannot tell them apart.
         self.assertNotIn("not an AuditEvent.EventType member", output)
+        self.assertTrue(
+            any(r.levelname == "WARNING" for r in logs.records), logs.records
+        )
 
     def test_ordered_member_tuple_is_the_whole_vocabulary_in_declaration_order(self):
         # The module keeps its own ordered enumeration of the registry enum (mypy cannot model Django's metaclass __iter__); this pins it against the enum.
