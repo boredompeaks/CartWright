@@ -346,12 +346,12 @@ class ApiTestCase(TestCase):
     # ------------------------------------------------------------------
 
     def razorpay_mock(self, order_id="order_TEST0001"):
-        """Patch orders.views.razorpay.Client with a MagicMock.
+        """Patch the gateway SDK's ``razorpay.Client`` with a MagicMock.
 
         Returns the mock client *instance*. ``order.create`` yields
         ``{"id": order_id}`` and signature verification passes by default.
         """
-        patcher = patch("orders.views.razorpay.Client")
+        patcher = patch.object(razorpay, "Client")
         client_cls = patcher.start()
         self.addCleanup(patcher.stop)
         client = client_cls.return_value

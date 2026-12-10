@@ -100,9 +100,19 @@ def _return_window_days():
 
 
 def _return_window_anchor(order):
-    """The instant the window is measured from: ``delivered_at`` when stamped,
-    else the order date. The fallback is the production case, since nothing
-    writes the delivery stamps yet."""
+    """The instant the window is measured from: ``delivered_at`` first.
+
+    Delivery is the authoritative event: the customer's return window starts
+    when the goods arrived, not when the order was placed. The production
+    writers (admin change form, bulk action, fulfil API and shipment
+    lifecycle) stamp ``delivered_at`` on the real delivery transition.
+
+    The ``created_at`` fallback is a documented last resort for legacy rows
+    whose delivery predates the timestamp writer (or an order that has not
+    been delivered yet, where there is no delivery instant to use). It is not
+    the production path any more, and a NULL ``delivered_at`` must never be
+    read as "the window is closed".
+    """
     return order.delivered_at or order.created_at
 
 

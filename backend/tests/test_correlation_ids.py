@@ -15,7 +15,7 @@ from common.middleware import (
 )
 from common.models import AuditEvent
 from common.testing import ApiTestCase
-from orders.views import GUEST_TOKEN_HEADER, IDEMPOTENCY_KEY_HEADER
+from orders.views.checkout import GUEST_TOKEN_HEADER, IDEMPOTENCY_KEY_HEADER
 
 TRACED = "abc123def456"
 

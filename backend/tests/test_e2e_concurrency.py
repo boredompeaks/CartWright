@@ -228,7 +228,7 @@ class CaptureRaceTests(TransactionTestCase):
         # capture's locked stock re-check is the backstop.
         self.assertEqual(Order.objects.count(), 2)
 
-        with mock.patch("orders.views.razorpay.Client") as client_cls:
+        with mock.patch("orders.views.payment.razorpay.Client") as client_cls:
             gateway = client_cls.return_value
             gateway.order.create.side_effect = [
                 {"id": gateway_id} for gateway_id in gateway_ids

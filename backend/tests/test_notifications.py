@@ -212,8 +212,9 @@ class OrderPaidProofEventTests(ApiTestCase):
         self.assertIn("499.99", message.body)
 
     def test_enqueue_failure_does_not_break_the_payment(self):
-        with mock.patch(
-            "orders.views.notifications.enqueue",
+        with mock.patch.object(
+            notifications,
+            "enqueue",
             side_effect=RuntimeError("outbox unavailable"),
         ):
             with self.assertLogs("orders.views.payment", level="ERROR"):

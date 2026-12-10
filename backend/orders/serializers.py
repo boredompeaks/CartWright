@@ -179,9 +179,10 @@ class ReturnRequestSerializer(serializers.ModelSerializer):
     """The single customer-facing projection of a return request (list, detail,
     and create confirmation).
 
-    The order FK, money fields and staff-only columns are deliberately omitted,
-    and every field is read-only, so ownership stays server-side and a client
-    can never write a status or reason.
+    The order FK and money fields are deliberately omitted, and every field
+    is read-only, so ownership stays server-side and a client can never
+    write a status or reason. ``refund`` is the one link the customer needs
+    after approval: the refund row the lifecycle issued, if any.
     """
 
     order_number = serializers.CharField(source="order.order_number", read_only=True)
@@ -192,6 +193,7 @@ class ReturnRequestSerializer(serializers.ModelSerializer):
             "id",
             "order_number",
             "status",
+            "refund",
             "reason_code",
             "reason_note",
             "created_at",

@@ -20,6 +20,7 @@ from rest_framework.decorators import (
     throttle_scope,
 )
 from rest_framework.permissions import AllowAny
+from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
 
@@ -49,14 +50,37 @@ from ..state import (
     payment_transition_allowed,
 )
 
-# Checkout owns the maintenance gate both write doors share.
-from .checkout import _maintenance_gated
+# Checkout owns the HTTP adapter for the shared maintenance policy.
+from .checkout import _maintenance_gated, _maintenance_refusal
 
 logger = logging.getLogger(__name__)
 
 # The unique constraint on razorpay_order_id is the concurrency authority; the
 # bounded loop turns a lost race into reuse of the winner's committed id.
 PAYMENT_INTENT_ATTEMPTS = 3
+
+
+def _maintenance_gated_before_auth(view):
+    """Answer the store-wide maintenance refusal before DRF authenticates.
+
+    ``_maintenance_gated`` runs inside dispatch, after the permission classes,
+    so an anonymous payment request is a 401 before the maintenance state is
+    read. Maintenance is one store-wide answer, so this outer wrapper renders
+    the same refusal first; the error-envelope middleware wraps it exactly as
+    it wraps the inner one. task: T-20261206-005
+    """
+
+    @wraps(view)
+    def guarded(request, *args, **kwargs):
+        refusal = _maintenance_refusal()
+        if refusal is None:
+            return view(request, *args, **kwargs)
+        refusal.accepted_renderer = JSONRenderer()
+        refusal.accepted_media_type = JSONRenderer.media_type
+        refusal.renderer_context = {}
+        return refusal.render()
+
+    return guarded
 
 
 def _object_body(data):
@@ -256,6 +280,7 @@ def _amount_scale_rejection(request, order, payment_id):
     )
 
 
+@_maintenance_gated_before_auth
 @api_view(["POST"])
 @permission_classes([AllowAny])
 @throttle_classes([ScopedRateThrottle, _GuestPaymentThrottle])
@@ -440,10 +465,14 @@ def _amount_scale_gate(view):
     return guarded
 
 
+@_maintenance_gated_before_auth
 @api_view(["POST"])
 @permission_classes([AllowAny])
 @throttle_classes([_GuestPaymentThrottle, _AnonymousVerifyThrottle])
 @_amount_scale_gate
+# The gate runs before signature verification, order lookup or any write:
+# a closed store records no payment attempt and confirms no order.
+@_maintenance_gated
 def verify_payment(request):
 
     body = _object_body(request.data)

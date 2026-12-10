@@ -3,8 +3,8 @@ import unittest
 from django.test import tag
 
 from common.testing import ApiTestCase
+from orders.access import GUEST_TOKEN_HEADER
 from orders.models import Order
-from orders.views import GUEST_TOKEN_HEADER
 
 TOKEN_HEADER = "HTTP_" + GUEST_TOKEN_HEADER.upper().replace("-", "_")
 

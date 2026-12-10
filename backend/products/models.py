@@ -97,8 +97,19 @@ class products(models.Model):
     def save(self, *args, **kwargs):
 
         if self.slug:
+            # task: T-20261210-003 (#131) — capture price change before the
+            # write, so a stock-only save cannot materialise an unset
+            # (NULL = inherit) sole-variant price.
+            persisted_price = (
+                products.objects.filter(pk=self.pk)
+                .values_list("price", flat=True)
+                .first()
+            )
+            price_changed = (
+                persisted_price is not None and persisted_price != self.price
+            )
             super().save(*args, **kwargs)
-            self._sync_single_variant()
+            self._sync_single_variant(price_changed=price_changed)
             return
 
         for candidate in self._slug_candidates():
@@ -119,7 +130,7 @@ class products(models.Model):
         raise AssertionError("slug candidate walk exhausted")  # pragma: no cover
 
     # task: T-20261120-009
-    def _sync_single_variant(self):
+    def _sync_single_variant(self, price_changed=True):
         """Carry the legacy price/stock columns into a sole variant.
 
         Until V8 moves the cart, checkout and admin stock writers onto
@@ -127,13 +138,21 @@ class products(models.Model):
         single-variant product must take that value into its variant or the
         variant-derived read model would go stale. Multi-variant products have
         no unambiguous target and stay variant-authoritative.
+
+        The price half only runs when the product price actually changed
+        (task: T-20261210-003, #131): a stock-only save must not copy
+        ``products.price`` into a variant whose NULL price means "inherit
+        the product price", or the unset price becomes materialised.
         """
         if self.variants.count() != 1:
             return
         variant = self.variants.get()
-        variant.price = self.price
         variant.stock = self.stock
-        variant.save(update_fields=["price", "stock"])
+        if price_changed:
+            variant.price = self.price
+            variant.save(update_fields=["price", "stock"])
+        else:
+            variant.save(update_fields=["stock"])
 
     def adjust_stock(self, user, delta: int, reason: str, note: str = "") -> None:
         """Admin-side manual inventory adjustment; raises ValueError below zero.

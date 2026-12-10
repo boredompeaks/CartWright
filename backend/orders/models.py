@@ -75,6 +75,19 @@ class Coupon(models.Model):
         return self.code
 
 
+# The business-event stamps, written once each. A save must never regress
+# a committed stamp to NULL just because the saving instance was loaded
+# before the event committed (see Order._preserve_committed_timestamps).
+ORDER_EVENT_TIMESTAMP_FIELDS = (
+    "paid_at",
+    "fulfilled_at",
+    "shipped_at",
+    "delivered_at",
+    "cancelled_at",
+    "refunded_at",
+)
+
+
 class Order(models.Model):
     """A checkout-created purchase.
 
@@ -310,6 +323,95 @@ class Order(models.Model):
         if self.user_id is None:
             return self.guest_email
         return self.user.email
+
+    def stamp_fulfilment_event(self, status, *, now=None):
+        """Stamp the business-event columns a fulfilment move completes.
+
+        ``shipped`` is the moment the order leaves the store, so it stamps
+        both ``shipped_at`` (the dispatch event) and ``fulfilled_at`` (the
+        order is now fulfilled); ``delivered`` stamps ``delivered_at``.
+        Each column is written once: a set event time is never mutated, so
+        replaying a transition or re-saving an already-shipped order keeps
+        the original instant. Returns the field names that were stamped, so
+        an ``update_fields`` writer can persist exactly the new values.
+
+        This is the writer the return window relies on: the window is
+        anchored on ``delivered_at``, which stays NULL until the delivery
+        transition really happens.
+        """
+        field_names = {
+            "shipped": ("shipped_at", "fulfilled_at"),
+            "delivered": ("delivered_at",),
+        }.get(status, ())
+        if not field_names:
+            return []
+        stamped_at = now or timezone.now()
+        stamped = []
+        for field_name in field_names:
+            if getattr(self, field_name) is None:
+                setattr(self, field_name, stamped_at)
+                stamped.append(field_name)
+        return stamped
+
+    def _preserve_committed_timestamps(self, update_fields):
+        """Restore event stamps a stale instance would otherwise erase.
+
+        Writers load an Order, another writer commits the event (stamping
+        its column), then the stale instance saves: its loaded NULL would
+        overwrite the committed stamp and the return window would lose the
+        delivery instant. When this save writes a timestamp column (a full
+        save, or the column is in ``update_fields``), a committed non-NULL
+        value wins over the instance's NULL. Columns this save does not
+        write are left alone entirely.
+        """
+        if update_fields is not None and not any(
+            field_name in update_fields for field_name in ORDER_EVENT_TIMESTAMP_FIELDS
+        ):
+            return
+        row = (
+            type(self)
+            ._default_manager.filter(pk=self.pk)
+            .values_list(*ORDER_EVENT_TIMESTAMP_FIELDS)
+            .first()
+        )
+        if row is None:
+            return
+        for field_name, committed in zip(ORDER_EVENT_TIMESTAMP_FIELDS, row):
+            if getattr(self, field_name) is not None:
+                continue
+            if committed is not None:
+                setattr(self, field_name, committed)
+
+    def save(self, *args, **kwargs):
+        """Stamp fulfilment events on the transition that performs them.
+
+        The delivery writers are many (admin change form, bulk action, the
+        fulfil API and the shipment lifecycle), so the timestamp writer lives
+        here: any real status change to ``shipped`` or ``delivered`` stamps
+        the event columns before the row is written. ``update_fields`` writers
+        get the stamped columns appended, so the event time cannot be lost.
+        A create, a self-save and a queryset ``update`` write no event; a
+        legacy row whose status changes through a non-status save is not
+        retroactively stamped. ``stamp_fulfilment_event`` keeps every stamp
+        immutable once set, and ``_preserve_committed_timestamps`` stops a
+        stale instance from erasing a stamp another writer committed.
+        """
+        update_fields = kwargs.get("update_fields")
+        status_is_written = update_fields is None or "status" in update_fields
+        if self.pk is not None and status_is_written:
+            previous_status = (
+                type(self)
+                ._default_manager.filter(pk=self.pk)
+                .values_list("status", flat=True)
+                .first()
+            )
+            if previous_status is not None and previous_status != self.status:
+                stamped = self.stamp_fulfilment_event(self.status)
+                if stamped and update_fields is not None:
+                    kwargs["update_fields"] = set(update_fields) | set(stamped)
+        if self.pk is not None:
+            self._preserve_committed_timestamps(kwargs.get("update_fields"))
+        return super().save(*args, **kwargs)
 
     @property
     def refundable_remaining(self):
@@ -910,10 +1012,12 @@ class ReturnRequest(models.Model):
     """One customer's request to send an order back.
 
     The ASK moves no money: it creates no ``Refund``, changes no
-    ``payment_status`` and touches no ``total_amount``, and approval is a staff
-    decision. Ownership is read off the order rather than stored twice, and
-    guest requests are deliberately not offered (the spec routes returns under
-    the account section).
+    ``payment_status`` and touches no ``total_amount``. Approval is a
+    staff decision and the one move that issues a refund through
+    :mod:`orders.refunds` (see :mod:`orders.returns`); the request itself
+    never does. Ownership is read off the order rather than stored twice,
+    and guest requests are deliberately not offered (the spec routes
+    returns under the account section).
     """
 
     class ReasonCode(models.TextChoices):
@@ -934,6 +1038,18 @@ class ReturnRequest(models.Model):
         # CASCADE: a return request is a record OF one order, with no referent
         # once that order is gone.
         on_delete=models.CASCADE,
+        related_name="return_requests",
+    )
+
+    # The refund the approval issued through the refund seam, once one has
+    # been issued. NULL while the request is unapproved, and for an order
+    # whose money never reached the gateway (COD / uncaptured). SET_NULL so
+    # removing a refund row cannot erase the return's own history.
+    refund = models.ForeignKey(
+        Refund,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
         related_name="return_requests",
     )
 

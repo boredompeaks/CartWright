@@ -35,7 +35,7 @@ from common.roles import (
 from common.testing import ApiTestCase
 from orders.models import Order, OrderItem, OrderStatusEvent
 from orders.state import ADMIN_FULFILMENT_NEXT, ALLOWED_TRANSITIONS
-from orders.views import _may_fulfil
+from orders.views.admin import _may_fulfil
 
 from .test_staff_roles_admin import user_change_post
 

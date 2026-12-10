@@ -2,10 +2,10 @@
 
 A paid order must be refundable in full or in part, the money must go back
 through the payment gateway, and the attempt must be atomic and auditable.
-Razorpay is mocked at the seam (``razorpay.Client``, which both
-``orders.refunds`` and ``orders.views`` resolve to the one module attribute
-the shared ``razorpay_mock`` helper patches), so no test here touches the
-network or the real keys from ``.env`` (V-01 containment).
+Razorpay is mocked at the SDK boundary (``razorpay.Client``), which both
+``orders.refunds`` and ``orders.views.payment`` call, through the shared
+``razorpay_mock`` helper, so no test here touches the network or the real
+keys from ``.env`` (V-01 containment).
 
 What is pinned is behaviour, not prose: the balance gate can never be passed
 twice (a second attempt for the same money is refused whether or not it
