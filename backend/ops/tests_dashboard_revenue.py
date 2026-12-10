@@ -1,17 +1,6 @@
-"""Dashboard revenue must be net of refunds (issue #57).
-
-Attribution choice (documented in the PR): a PROCESSED refund is attributed
-to its ORDER's ``created_at`` day -- the same bucket as the order's captured
-``total_amount`` in ``get_sales_series`` -- not to the refund's own date.
-So a fully-refunded order contributes 0.00 on its order day even when the
-refund settled in a later period, and the series never shows a negative day
-for a refund whose order sits outside the window. ``Refund`` has no
-``processed_at``; its money field is ``amount`` (Decimal, 2dp) and only
-``status == PROCESSED`` rows moved money (see ``Refund.refunded_total``).
-PENDING (reservation) and FAILED rows deduct nothing. A per-order net is
-clamped at 0.00: refunds exceeding the captured total (data anomaly) cannot
-make that order -- or the day -- negative, and the clamp is logged.
-"""
+"""Dashboard revenue is net of refunds (#57): only PROCESSED refunds deduct,
+attributed to the order's created_at day so a fully-refunded order nets 0.00;
+per-order net is clamped at 0.00 for over-refunds (logged)."""
 
 from datetime import timedelta
 from decimal import Decimal
@@ -86,7 +75,6 @@ class DashboardRevenueRefundTests(ApiTestCase):
         self._refund(order, "100.00", kind="full")
         stats = get_stats()
         self.assertEqual(stats["revenue"], "0.00")
-        # Order count semantics preserved: still a paid-status order.
         self.assertEqual(stats["orders_by_status"]["confirmed"], 1)
         by_date = {e["date"]: e for e in get_sales_series(days=1)}
         today = by_date[timezone.localdate()]
@@ -94,8 +82,6 @@ class DashboardRevenueRefundTests(ApiTestCase):
         self.assertEqual(today["orders"], 1)
 
     def test_refund_in_later_period_attributed_to_order_day(self):
-        # Order 5 days ago, refund today: order day is restated net,
-        # refund day is NOT made negative / does not carry the deduction.
         order = self._make_order("laterrefund", amount="100.00")
         self._backdate_order(order, 5)
         self._refund(order, "40.00", days_ago=0)
@@ -118,8 +104,6 @@ class DashboardRevenueRefundTests(ApiTestCase):
         self.assertEqual(by_date[timezone.localdate()]["revenue"], Decimal("0.00"))
         self.assertEqual(by_date[timezone.localdate()]["orders"], 0)
 
-    # --- blind probes -------------------------------------------------
-
     def test_probe_multiple_refunds_on_one_order_sum(self):
         order = self._make_order("multirefund", amount="100.00")
         self._refund(order, "10.00")
@@ -134,9 +118,6 @@ class DashboardRevenueRefundTests(ApiTestCase):
         self.assertEqual(get_stats()["revenue"], "100.00")
 
     def test_probe_refund_exceeding_captured_clamps_per_order_not_silently(self):
-        # Data anomaly: PROCESSED refunds (150.00) exceed captured 100.00.
-        # Chosen behaviour: that order nets to 0.00 (never negative), other
-        # orders on the same day are unaffected, and a warning is logged.
         bad = self._make_order("overrefunded", amount="100.00")
         self._refund(bad, "150.00")
         self._make_order("goodorder", amount="50.00")

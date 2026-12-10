@@ -28,28 +28,12 @@ PENDING_FULFILMENT_STATUS = "confirmed"
 
 
 def _net_paid_orders(queryset):
-    """Annotate paid orders with per-order net revenue: captured minus refunded.
+    """Annotate per-order net revenue: captured minus PROCESSED refunds, clamped at 0.00.
 
-    Revenue is *net* (issue #57): ``total_amount`` minus PROCESSED refunds
-    (``Refund.amount``; only PROCESSED rows moved money -- PENDING is a
-    reservation and FAILED moved nothing, matching
-    ``Refund.refunded_total``). Attribution is by the ORDER's ``created_at``:
-    a refund reduces revenue on its order's day/period regardless of when it
-    settled, so a fully-refunded order contributes 0.00 and later refunds
-    restate the order day rather than making the refund day negative. This
-    preserves the existing period semantics (orders bucketed by created_at).
-
-    The per-order net is clamped at zero: PROCESSED refunds exceeding the
-    captured total are a data anomaly, and clamping per order keeps one bad
-    order from erasing other orders' revenue. Anomalies are logged, not
-    silent (see :func:`_log_refund_over_capture`). Amounts stay Decimal
-    major units at 2dp, exactly as ``total_amount``/``Refund.amount`` store
-    them; no minor-unit conversion happens anywhere in money handling.
-    """
+    Attribution is by order created_at (existing period semantics): a late refund restates the order day rather than making the refund day negative."""
     from orders.models import Refund
 
-    # A subquery (not a join-aggregate) so the clamped net stays a plain
-    # per-order expression that a grouped Sum() can aggregate by day.
+    # Subquery (not a join-aggregate) so the clamped net can be Sum()ed by day.
     refunded_subquery = (
         Refund.objects.filter(order=OuterRef("pk"), status=Refund.Status.PROCESSED)
         .values("order")
@@ -264,12 +248,8 @@ def get_stats() -> dict:
     _log_refund_over_capture(paid_qs)
     paid = paid_qs.aggregate(total=Sum("_net_revenue"), n=Count("id"))
     paid_orders = paid["n"]
-    # Net revenue (captured minus PROCESSED refunds, order-attributed),
-    # quantized to 2dp money. No paid orders keeps the historical "0".
     revenue = quantize_money(paid["total"]) if paid_orders else Decimal("0")
-    # Quantize to the paisa; guard on the paid count, the only case where the
-    # division is invalid. AOV is net revenue per paid order, consistent with
-    # the "revenue" KPI above.
+    # AOV is net revenue per paid order; paid_orders guards the division.
     average_order_value = (
         (revenue / paid_orders).quantize(Decimal("0.01"))
         if paid_orders
