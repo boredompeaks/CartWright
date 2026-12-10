@@ -2632,6 +2632,37 @@ class LifecycleWiringTests(OrderTestBase):
         self.assertEqual(order.fulfilment_status, "fulfilled")
         self.assertEqual(order.payment_status, "captured")
 
+    def test_admin_change_form_stamps_the_shipping_event_timestamps(self):
+        order = self._order_with_status(self.buyer, "confirmed")
+        _attach_order_item(order, self.product)
+        admin_client = self._admin_client()
+
+        res = admin_client.post(
+            f"/admin/orders/order/{order.id}/change/",
+            {
+                "user": order.user_id,
+                "full_name": order.full_name,
+                "phone": order.phone,
+                "address": order.address,
+                "city": order.city,
+                "state": order.state,
+                "pincode": order.pincode,
+                "status": "shipped",
+                "_save": "Save",
+                "items-TOTAL_FORMS": "0",
+                "items-INITIAL_FORMS": "0",
+                "items-MIN_NUM_FORMS": "0",
+                "items-MAX_NUM_FORMS": "1000",
+            },
+            follow=True,
+        )
+        self.assertEqual(res.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertIsNotNone(order.shipped_at)
+        self.assertIsNotNone(order.fulfilled_at)
+        self.assertIsNone(order.delivered_at)
+
     def test_admin_change_form_illegal_transition_moves_nothing(self):
         order = self._order_with_status(self.buyer, "shipped")
         admin_client = self._admin_client()
@@ -2674,6 +2705,167 @@ class LifecycleWiringTests(OrderTestBase):
         self.assertEqual(confirmed.payment_status, "captured")
         self.assertEqual(pending.status, "pending")
         self.assertEqual(pending.fulfilment_status, "unfulfilled")
+
+    def test_a_self_save_does_not_invent_a_shipping_event_timestamp(self):
+        order = self._order_with_status(self.buyer, "confirmed")
+        _attach_order_item(order, self.product)
+        admin_client = self._admin_client()
+        form = {
+            "user": order.user_id,
+            "full_name": order.full_name,
+            "phone": order.phone,
+            "address": order.address,
+            "city": order.city,
+            "state": order.state,
+            "pincode": order.pincode,
+            "status": "shipped",
+            "_save": "Save",
+            "items-TOTAL_FORMS": "0",
+            "items-INITIAL_FORMS": "0",
+            "items-MIN_NUM_FORMS": "0",
+            "items-MAX_NUM_FORMS": "1000",
+        }
+
+        first = admin_client.post(
+            f"/admin/orders/order/{order.id}/change/", form, follow=True
+        )
+        self.assertEqual(first.status_code, 200)
+        order.refresh_from_db()
+        self.assertIsNotNone(order.shipped_at)
+        self.assertIsNotNone(order.fulfilled_at)
+
+        # A legacy row with no event times and a self-save: the save is not
+        # the event, so it must not invent one. Clear the stamps to put the
+        # row back in that legacy state.
+        Order.objects.filter(pk=order.pk).update(shipped_at=None, fulfilled_at=None)
+        again = admin_client.post(
+            f"/admin/orders/order/{order.id}/change/", form, follow=True
+        )
+        self.assertEqual(again.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertIsNone(order.shipped_at)
+        self.assertIsNone(order.fulfilled_at)
+
+        # Nor does a save that does not write the status column: the
+        # in-memory status is not the event.
+        order.status = "delivered"
+        order.save(update_fields=["updated_at"])
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertIsNone(order.delivered_at)
+
+    def test_a_stale_admin_save_preserves_committed_delivery_timestamps(self):
+        # The admin form loads the shipped order; fulfilment commits the
+        # delivery (stamping delivered_at) before the form saves. The stale
+        # instance must not overwrite the committed stamp with its NULL.
+        from orders.admin import OrderAdmin
+        from orders.state import fulfilment_for_status
+
+        order = self._order_with_status(self.buyer, "shipped")
+        _attach_order_item(order, self.product)
+        admin_client = self._admin_client()
+        original_save_model = OrderAdmin.save_model
+
+        def delivering_save_model(admin_self, request, obj, form, change):
+            fresh = Order.objects.get(pk=obj.pk)
+            fresh.status = "delivered"
+            fresh.fulfilment_status = fulfilment_for_status("delivered")
+            fresh.save()
+            return original_save_model(admin_self, request, obj, form, change)
+
+        with mock.patch.object(OrderAdmin, "save_model", delivering_save_model):
+            res = admin_client.post(
+                f"/admin/orders/order/{order.id}/change/",
+                {
+                    "user": order.user_id,
+                    "full_name": order.full_name,
+                    "phone": order.phone,
+                    "address": order.address,
+                    "city": order.city,
+                    "state": order.state,
+                    "pincode": order.pincode,
+                    "status": "delivered",
+                    "_save": "Save",
+                    "items-TOTAL_FORMS": "0",
+                    "items-INITIAL_FORMS": "0",
+                    "items-MIN_NUM_FORMS": "0",
+                    "items-MAX_NUM_FORMS": "1000",
+                },
+                follow=True,
+            )
+
+        self.assertEqual(res.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "delivered")
+        self.assertIsNotNone(order.delivered_at)
+
+        # The update_fields writer gets the same preservation: a stale NULL
+        # in a written timestamp column restores the committed value.
+        stale = Order.objects.get(pk=order.pk)
+        stale.delivered_at = None
+        stale.save(update_fields=["delivered_at"])
+        order.refresh_from_db()
+        self.assertIsNotNone(order.delivered_at)
+
+    def test_admin_refusals_keep_the_status_and_stamp_nothing(self):
+        self.assertTrue(
+            hasattr(Order, "stamp_fulfilment_event"),
+            "fulfilment timestamp writer missing",
+        )
+        admin_client = self._admin_client()
+        form = {
+            "user": self.buyer.pk,
+            "full_name": "Dim Buyer",
+            "phone": "1",
+            "address": "a",
+            "city": "c",
+            "state": "s",
+            "pincode": "1",
+            "_save": "Save",
+            "items-TOTAL_FORMS": "0",
+            "items-INITIAL_FORMS": "0",
+            "items-MIN_NUM_FORMS": "0",
+            "items-MAX_NUM_FORMS": "1000",
+        }
+
+        # An illegal edge is refused before any stamp.
+        illegal = self._order_with_status(self.buyer, "shipped")
+        _attach_order_item(illegal, self.product)
+        res = admin_client.post(
+            f"/admin/orders/order/{illegal.id}/change/",
+            {**form, "status": "cancelled"},
+            follow=True,
+        )
+        self.assertEqual(res.status_code, 200)
+        illegal.refresh_from_db()
+        self.assertEqual(illegal.status, "shipped")
+        self.assertIsNone(illegal.cancelled_at)
+
+        # An unmet precondition is refused before any stamp too.
+        blocked = self._order_with_status(self.buyer, "confirmed")
+        res = admin_client.post(
+            f"/admin/orders/order/{blocked.id}/change/",
+            {**form, "status": "shipped"},
+            follow=True,
+        )
+        self.assertEqual(res.status_code, 200)
+        blocked.refresh_from_db()
+        self.assertEqual(blocked.status, "confirmed")
+        self.assertIsNone(blocked.shipped_at)
+        self.assertIsNone(blocked.fulfilled_at)
+
+    def test_bulk_ship_stamps_the_shipping_event_timestamps(self):
+        confirmed = self._order_with_status(self.buyer, "confirmed")
+        _attach_order_item(confirmed, self.product)
+
+        res = self._run_admin_action("mark_shipped", [confirmed])
+        self.assertEqual(res.status_code, 200)
+        confirmed.refresh_from_db()
+        self.assertEqual(confirmed.status, "shipped")
+        self.assertIsNotNone(confirmed.shipped_at)
+        self.assertIsNotNone(confirmed.fulfilled_at)
+        self.assertIsNone(confirmed.delivered_at)
 
     def test_admin_bulk_cancel_keeps_the_payment_dimension_untouched(self):
         order = self.create_order()
