@@ -6,7 +6,9 @@ under-read a run; the fixtures are copies of real rendered output
 (PostgreSQL 17.11, Python 3.14).
 """
 
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -143,6 +145,63 @@ class DecodeTests(unittest.TestCase):
         raise and take the whole run down."""
         raw = b"junk \x97 more\nFAILED (failures=2, errors=0)\n"
         self.assertIn("FAILED (failures=2, errors=0)", pg_gate.decode(raw))
+
+
+class DiscoveryGuardTests(unittest.TestCase):
+    """Issue #58: a shrunken discovery must not be judged as a clean run."""
+
+    def setUp(self):
+        self._registry = tempfile.TemporaryDirectory()
+        self.addCleanup(self._registry.cleanup)
+        self.tmp = Path(self._registry.name)
+        self.backend = self.tmp / "backend"
+        (self.backend / "app").mkdir(parents=True)
+        (self.backend / "app" / "__init__.py").write_text(
+            "# Package marker: do not truncate to zero bytes (issue #58).\n",
+            encoding="utf-8",
+        )
+        (self.backend / "app" / "models.py").write_text("", encoding="utf-8")
+        self.floor = self.tmp / "discovery_floor.json"
+        self.floor.write_text(json.dumps({"tests": 100}), encoding="utf-8")
+
+    def problems(self, text):
+        return pg_gate.discovery_guard_problems(text, self.backend, self.floor)
+
+    def test_missing_marker_is_a_problem_naming_the_directory(self):
+        (self.backend / "app" / "__init__.py").unlink()
+
+        problems = self.problems("Ran 100 tests in 1.000s\n\nOK\n")
+
+        self.assertTrue(
+            any("lacks __init__.py" in p and "app" in p for p in problems), problems
+        )
+
+    def test_count_below_the_floor_is_a_problem(self):
+        problems = self.problems("Found 5 test(s).\nRan 5 tests in 0.032s\n\nOK\n")
+
+        self.assertTrue(any("below the floor" in p for p in problems), problems)
+
+    def test_count_at_the_floor_with_markers_is_trusted(self):
+        self.assertEqual(self.problems("Ran 100 tests in 1.000s\n\nOK\n"), [])
+
+    def test_no_count_line_adds_no_count_problem(self):
+        # Header-only synthetic logs keep their old judging path; the
+        # summary/header checks below the guard remain responsible for them.
+        self.assertEqual(self.problems("FAILED (failures=1, errors=0)\n"), [])
+
+    def test_missing_floor_with_a_count_line_fails_closed(self):
+        self.floor.unlink()
+
+        problems = self.problems("Ran 100 tests in 1.000s\n\nOK\n")
+
+        self.assertTrue(any("floor file not found" in p for p in problems), problems)
+
+    def test_missing_backend_root_is_a_problem(self):
+        problems = pg_gate.discovery_guard_problems(
+            "Ran 100 tests in 1.000s\n\nOK\n", self.tmp / "absent", self.floor
+        )
+
+        self.assertTrue(any("not a directory" in p for p in problems), problems)
 
 
 if __name__ == "__main__":

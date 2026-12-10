@@ -214,6 +214,26 @@ jobs:
             exit 1
           fi
 
+      # Issue #58: a missing __init__.py marker makes discovery silently skip
+      # whole packages (2827 -> 5 tests measured on origin) while the runner
+      # exits 0, so markers and the discovered count are asserted BEFORE the
+      # suite runs -- failing fast instead of certifying a shrunken run.
+      # guard_packages walks backend/ (root itself exempt: manage.py is a
+      # script); guard_discovery builds the runner's suite without creating
+      # a database and compares it to scripts/figures/discovery_floor.json
+      # (floor 2685 = ~95% of the measured 2827; see that file).
+      # pg_gate re-checks both against the finished log, so a locally-run
+      # gate fails closed the same way.
+      - name: Package-marker guard (every .py directory has __init__.py)
+        if: steps.changes.outputs.real == 'true'
+        working-directory: ${{ github.workspace }}
+        run: python scripts/guard_packages.py
+
+      - name: Discovery floor guard (discovered tests >= floor)
+        if: steps.changes.outputs.real == 'true'
+        working-directory: ${{ github.workspace }}
+        run: python scripts/guard_discovery.py --run
+
       # `--parallel 4` is MEASURED, not enabled: 27 test ids are red under
       # parallel that serial never reds (throttle budgets shared across
       # connections/processes, the whole-DB restore drill), and repo tags are

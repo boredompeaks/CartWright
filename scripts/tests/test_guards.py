@@ -398,5 +398,36 @@ class DefaultDiscoveryCommandTests(TempDirTest):
         self.assertIn("exited 1", stderr.getvalue())
 
 
+class RealTreeInvariantTests(unittest.TestCase):
+    """The committed tree itself must satisfy the guards (issue #58).
+
+    Hermetic cases above prove the guards work on synthetic trees; these
+    pin the real tree so deleting the floor file, truncating a marker to
+    zero bytes (the empty-file-sweep shape), or dropping a marker in the
+    real checkout fails the scripts suite that CI runs.
+    """
+
+    REPO_ROOT = Path(__file__).resolve().parents[2]
+
+    def test_recorded_floor_file_loads(self):
+        floor = guard_discovery.load_floor(guard_discovery.DEFAULT_FLOOR)
+
+        self.assertGreaterEqual(floor, 2000)
+
+    def test_no_package_marker_is_zero_bytes(self):
+        roots = [self.REPO_ROOT / "backend", self.REPO_ROOT / "scripts" / "tests"]
+        zero_byte = [
+            marker.as_posix()
+            for root in roots
+            for marker in root.rglob("__init__.py")
+            if "venv" not in marker.parts and marker.stat().st_size == 0
+        ]
+
+        self.assertEqual(zero_byte, [])
+
+    def test_every_backend_python_directory_is_a_package(self):
+        self.assertEqual(guard_packages.find_missing(self.REPO_ROOT / "backend"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

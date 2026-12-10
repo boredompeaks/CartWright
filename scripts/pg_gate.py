@@ -4,7 +4,10 @@ The baseline lives in ``pg_baseline.json`` and is never written by this
 script: ``--emit-baseline`` prints a skeleton for a human to review. A new
 failure is red; a fixed one is merely reported. Two guards keep it honest:
 the runner's summary line is the authority on how many problems occurred,
-and a test id is never guessed -- an ambiguous short name is an error.
+and a test id is never guessed -- an ambiguous short name is an error. A
+third guard (issue #58) refuses to judge at all when discovery shrank:
+missing ``__init__.py`` package markers or a discovered count below
+``scripts/figures/discovery_floor.json``.
 
 Exit codes: 0 = no failure outside the baseline, 1 = a new failure, 2 = the
 run could not be judged (unreadable log, unresolvable name, count mismatch).
@@ -192,6 +195,55 @@ def detect_engine() -> str | None:
         os.chdir(previous)
 
 
+def discovery_guard_problems(
+    text: str,
+    backend_root: pathlib.Path | None = None,
+    floor_path: pathlib.Path | None = None,
+) -> list[str]:
+    """Return why discovery cannot be trusted (issue #58); empty = trusted."""
+    scripts_dir = pathlib.Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        import guard_discovery
+        import guard_packages
+    except Exception as exc:  # noqa: BLE001 - reported, never guessed past
+        return [
+            f"discovery guard unavailable ({exc}); refusing to judge a run "
+            "whose discovery cannot be verified"
+        ]
+
+    problems: list[str] = []
+    root = backend_root if backend_root is not None else scripts_dir.parent / "backend"
+    if not root.is_dir():
+        problems.append(f"backend root is not a directory: {root}")
+    else:
+        for path in guard_packages.find_missing(root):
+            problems.append(f"package directory lacks __init__.py: {path}")
+
+    has_count_line = bool(
+        guard_discovery.RAN_RE.search(text) or guard_discovery.FOUND_RE.search(text)
+    )
+    if has_count_line:
+        floor = (
+            floor_path
+            if floor_path is not None
+            else scripts_dir / "figures" / "discovery_floor.json"
+        )
+        try:
+            floor_value = guard_discovery.load_floor(floor)
+            count = guard_discovery.extract_count(text)
+        except guard_discovery.GuardError as exc:
+            problems.append(str(exc))
+        else:
+            if count < floor_value:
+                problems.append(
+                    f"discovery found {count} tests, below the floor of "
+                    f"{floor_value}; test modules are being skipped"
+                )
+    return problems
+
+
 def load_baseline(path: pathlib.Path) -> tuple[set[str], dict]:
     data = json.loads(path.read_text(encoding="utf-8"))
     ids = data.get("failing_tests")
@@ -231,6 +283,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     verdict, failures, errors = parse_summary(text)
+
+    # Discovery guard before every verdict (issue #58): exit 2, never clean.
+    discovery_problems = discovery_guard_problems(text)
+    if discovery_problems:
+        for problem in discovery_problems:
+            print(f"pg_gate: discovery guard: {problem}", file=sys.stderr)
+        return 2
+
     extracted, problems, header_count = extract_failing_ids(text)
 
     # Anti-vacuous guard, BEFORE --emit-baseline: the runner says N problems, so
