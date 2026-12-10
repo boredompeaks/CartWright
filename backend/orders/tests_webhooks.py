@@ -1681,6 +1681,282 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.payment_status, "refunded")
         self.assertEqual(order.refundable_remaining, Decimal("0.00"))
 
+    def test_a_same_amount_webhook_echo_settles_the_attempt_that_called(self):
+        # Two equal partial refunds are in flight. The second attempt's
+        # webhook arrives before its gateway response and binds the provider
+        # id to the oldest same-amount reservation (the first attempt).
+        # Settlement of the attempt that actually called must coalesce that
+        # binding instead of dying on the unique provider id after the
+        # provider already moved the money.
+        from django.test import RequestFactory
+
+        from orders.refunds import issue_refund, reserve_refund
+
+        order = self.make_pending_order(total="1000.00", gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+        staff = self.make_user("refund-staff-same")
+        staff.is_staff = True
+        staff.save(update_fields=["is_staff"])
+        request = RequestFactory().post("/")
+        request.user = staff
+
+        first = reserve_refund(
+            request,
+            order_id=order.pk,
+            amount=Decimal("200.00"),
+            reason="First partial refund",
+            idempotency_key="partial-a",
+        ).refund
+        observed = {}
+
+        def gateway_side_effect(*args, **kwargs):
+            response = self.deliver(
+                {
+                    "event": "payment.refunded",
+                    "payload": {
+                        "refund": {
+                            "entity": {
+                                "id": "rfnd_B",
+                                "payment_id": "pay_TEST9",
+                                "amount": 20000,
+                                "status": "processed",
+                            }
+                        }
+                    },
+                },
+                event_id="evt_SAME_B",
+            )
+            observed["webhook_status"] = response.status_code
+            adopted = Refund.objects.get(pk=first.pk)
+            observed["adopted_status"] = adopted.status
+            observed["adopted_gateway"] = adopted.gateway_refund_id
+            return {"id": "rfnd_B"}
+
+        client = self.razorpay_mock()
+        client.refund.create.side_effect = gateway_side_effect
+        receipt = issue_refund(
+            request,
+            order_id=order.pk,
+            amount=Decimal("200.00"),
+            reason="Second partial refund",
+            idempotency_key="partial-b",
+            source="API",
+        )
+
+        self.assertEqual(observed["webhook_status"], 200)
+        self.assertEqual(observed["adopted_status"], Refund.Status.PROCESSED)
+        self.assertEqual(observed["adopted_gateway"], "rfnd_B")
+        self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_B")
+        self.assertEqual(receipt.refund.amount, Decimal("200.00"))
+        first.refresh_from_db()
+        self.assertEqual(first.status, Refund.Status.PENDING)
+        self.assertIsNone(first.gateway_refund_id)
+        self.assertIsNotNone(first.reserved_until)
+        self.assertEqual(Refund.objects.count(), 2)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("600.00"))
+
+    def test_settlement_coalesces_a_webhook_row_for_the_same_refund(self):
+        # A webhook recorded the provider refund as a fresh row (no local
+        # reservation existed when it arrived); when the seam's own attempt
+        # later settles under the same provider id, settlement coalesces the
+        # echo row onto the operator's attempt instead of violating the
+        # unique provider id after the money moved.
+        from django.test import RequestFactory
+
+        from orders.refunds import issue_refund
+
+        order = self.make_pending_order(total="1000.00", gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+
+        response = self.deliver(
+            {
+                "event": "refund.processed",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_ECHO2",
+                            "payment_id": "pay_TEST9",
+                            "amount": 20000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_ECHO2",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        echoed = Refund.objects.get()
+        self.assertEqual(echoed.gateway_refund_id, "rfnd_ECHO2")
+        self.assertIsNone(echoed.idempotency_key)
+        staff = self.make_user("refund-staff-echo")
+        staff.is_staff = True
+        staff.save(update_fields=["is_staff"])
+        request = RequestFactory().post("/")
+        request.user = staff
+        client = self.razorpay_mock()
+        client.refund.create.return_value = {"id": "rfnd_ECHO2"}
+
+        receipt = issue_refund(
+            request,
+            order_id=order.pk,
+            amount=Decimal("200.00"),
+            reason="Operator partial refund",
+            idempotency_key="partial-echo",
+            source="API",
+        )
+
+        self.assertEqual(Refund.objects.count(), 1)
+        settled = Refund.objects.get()
+        self.assertEqual(settled.pk, receipt.refund.pk)
+        self.assertEqual(settled.idempotency_key, "partial-echo")
+        self.assertEqual(settled.actor, staff)
+        self.assertEqual(settled.status, Refund.Status.PROCESSED)
+        self.assertEqual(settled.gateway_refund_id, "rfnd_ECHO2")
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("800.00"))
+
+    def test_a_refund_recorded_before_capture_is_reconciled_when_capture_binds(self):
+        order = self.make_pending_order(
+            total="1000.00", gateway_order="order_EARLY", gateway_payment=None
+        )
+
+        early = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_EARLY",
+                            "payment_id": "pay_EARLY",
+                            "amount": 20000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_EARLY",
+        )
+        self.assertEqual(early.status_code, 200)
+        self.assertFalse(Refund.objects.exists())
+
+        # An early delivery whose amount is not money cannot become a ledger
+        # row when capture binds the payment either.
+        bad_amount = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_BADAMT",
+                            "payment_id": "pay_EARLY",
+                            "amount": "not-money",
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_EARLY_BAD",
+        )
+        self.assertEqual(bad_amount.status_code, 200)
+        self.assertFalse(Refund.objects.exists())
+
+        captured = self.deliver(
+            self.capture_event(order, payment_id="pay_EARLY", amount_minor=100000),
+            event_id="evt_CAPTURE_EARLY",
+        )
+
+        self.assertEqual(captured.status_code, 200)
+        refund = Refund.objects.get()
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_EARLY")
+        self.assertEqual(refund.amount, Decimal("200.00"))
+        self.assertEqual(refund.kind, Refund.Kind.PARTIAL)
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        early_event = PaymentEvent.objects.get(event_id="evt_REFUND_EARLY")
+        self.assertEqual(early_event.order, order)
+        order.refresh_from_db()
+        self.assertEqual(order.razorpay_payment_id, "pay_EARLY")
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertIsNotNone(order.refunded_at)
+        self.assertEqual(order.refundable_remaining, Decimal("800.00"))
+
+    def test_an_early_refund_id_bound_to_another_order_is_not_reconciled_twice(self):
+        first = self.make_pending_order(
+            total="1000.00",
+            gateway_order="order_F1",
+            gateway_payment="pay_F1",
+            username="first-shared",
+        )
+        first.payment_status = "captured"
+        first.status = "confirmed"
+        first.save(update_fields=["payment_status", "status"])
+        bound = self.deliver(
+            {
+                "event": "refund.processed",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_SHARED",
+                            "payment_id": "pay_F1",
+                            "amount": 20000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_SHARED_FIRST",
+        )
+        self.assertEqual(bound.status_code, 200)
+        self.assertEqual(
+            Refund.objects.filter(gateway_refund_id="rfnd_SHARED").count(), 1
+        )
+
+        second = self.make_pending_order(
+            total="1000.00",
+            gateway_order="order_F2",
+            gateway_payment=None,
+            username="second-shared",
+        )
+        early = self.deliver(
+            {
+                "event": "refund.processed",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_SHARED",
+                            "payment_id": "pay_F2",
+                            "amount": 20000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_SHARED_EARLY",
+        )
+        self.assertEqual(early.status_code, 200)
+
+        captured = self.deliver(
+            self.capture_event(second, payment_id="pay_F2", amount_minor=100000),
+            event_id="evt_CAPTURE_F2",
+        )
+
+        self.assertEqual(captured.status_code, 200)
+        self.assertEqual(Refund.objects.count(), 1)
+        self.assertFalse(Refund.objects.filter(order=second).exists())
+        second.refresh_from_db()
+        self.assertEqual(second.payment_status, "captured")
+        self.assertIsNone(second.refunded_at)
+        self.assertEqual(second.refundable_remaining, Decimal("1000.00"))
+
     def test_a_refund_id_already_bound_to_another_order_moves_nothing(self):
         first = self.make_pending_order(
             gateway_order="order_FIRST", gateway_payment="pay_FIRST", username="first"

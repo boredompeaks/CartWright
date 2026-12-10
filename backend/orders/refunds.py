@@ -697,6 +697,37 @@ def _settle_refund(
     with transaction.atomic():
         order = Order.objects.select_for_update().get(pk=reservation.order.pk)
         now = timezone.now()
+        # A webhook for this very refund may already have bound the provider
+        # id to another row: the oldest same-amount pending reservation
+        # (which need not be this attempt) or a fresh echo row. Coalesce
+        # under the order lock before settlement writes the id, so the
+        # unique constraint cannot reject a settlement whose money the
+        # provider already moved: restore a wrongly adopted reservation to
+        # PENDING (its own gateway call is still in flight) and drop a
+        # fresh echo row, leaving the id on the attempt that called.
+        echoed = (
+            Refund.objects.filter(order=order, gateway_refund_id=gateway_refund_id)
+            .exclude(pk=refund.pk)
+            .first()
+        )
+        if echoed is not None:
+            logger.critical(
+                "Refund %s settled under gateway id %s already bound to "
+                "refund %s by webhook; coalescing onto the settled attempt.",
+                refund.pk,
+                gateway_refund_id,
+                echoed.pk,
+            )
+            if echoed.idempotency_key is not None:
+                Refund.objects.filter(pk=echoed.pk).update(
+                    status=Refund.Status.PENDING,
+                    gateway_refund_id=None,
+                    reserved_until=now + RESERVATION_TTL,
+                    failure_code=None,
+                    updated_at=now,
+                )
+            else:
+                echoed.delete()
         updated = Refund.objects.filter(
             pk=refund.pk,
             status=Refund.Status.PENDING,

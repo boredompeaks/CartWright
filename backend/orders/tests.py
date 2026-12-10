@@ -2755,6 +2755,59 @@ class LifecycleWiringTests(OrderTestBase):
         self.assertEqual(order.status, "shipped")
         self.assertIsNone(order.delivered_at)
 
+    def test_a_stale_admin_save_preserves_committed_delivery_timestamps(self):
+        # The admin form loads the shipped order; fulfilment commits the
+        # delivery (stamping delivered_at) before the form saves. The stale
+        # instance must not overwrite the committed stamp with its NULL.
+        from orders.admin import OrderAdmin
+        from orders.state import fulfilment_for_status
+
+        order = self._order_with_status(self.buyer, "shipped")
+        _attach_order_item(order, self.product)
+        admin_client = self._admin_client()
+        original_save_model = OrderAdmin.save_model
+
+        def delivering_save_model(admin_self, request, obj, form, change):
+            fresh = Order.objects.get(pk=obj.pk)
+            fresh.status = "delivered"
+            fresh.fulfilment_status = fulfilment_for_status("delivered")
+            fresh.save()
+            return original_save_model(admin_self, request, obj, form, change)
+
+        with mock.patch.object(OrderAdmin, "save_model", delivering_save_model):
+            res = admin_client.post(
+                f"/admin/orders/order/{order.id}/change/",
+                {
+                    "user": order.user_id,
+                    "full_name": order.full_name,
+                    "phone": order.phone,
+                    "address": order.address,
+                    "city": order.city,
+                    "state": order.state,
+                    "pincode": order.pincode,
+                    "status": "delivered",
+                    "_save": "Save",
+                    "items-TOTAL_FORMS": "0",
+                    "items-INITIAL_FORMS": "0",
+                    "items-MIN_NUM_FORMS": "0",
+                    "items-MAX_NUM_FORMS": "1000",
+                },
+                follow=True,
+            )
+
+        self.assertEqual(res.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "delivered")
+        self.assertIsNotNone(order.delivered_at)
+
+        # The update_fields writer gets the same preservation: a stale NULL
+        # in a written timestamp column restores the committed value.
+        stale = Order.objects.get(pk=order.pk)
+        stale.delivered_at = None
+        stale.save(update_fields=["delivered_at"])
+        order.refresh_from_db()
+        self.assertIsNotNone(order.delivered_at)
+
     def test_admin_refusals_keep_the_status_and_stamp_nothing(self):
         self.assertTrue(
             hasattr(Order, "stamp_fulfilment_event"),

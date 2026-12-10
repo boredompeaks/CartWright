@@ -75,6 +75,19 @@ class Coupon(models.Model):
         return self.code
 
 
+# The business-event stamps, written once each. A save must never regress
+# a committed stamp to NULL just because the saving instance was loaded
+# before the event committed (see Order._preserve_committed_timestamps).
+ORDER_EVENT_TIMESTAMP_FIELDS = (
+    "paid_at",
+    "fulfilled_at",
+    "shipped_at",
+    "delivered_at",
+    "cancelled_at",
+    "refunded_at",
+)
+
+
 class Order(models.Model):
     """A checkout-created purchase.
 
@@ -336,6 +349,35 @@ class Order(models.Model):
                 stamped.append(field_name)
         return stamped
 
+    def _preserve_committed_timestamps(self, update_fields):
+        """Restore event stamps a stale instance would otherwise erase.
+
+        Writers load an Order, another writer commits the event (stamping
+        its column), then the stale instance saves: its loaded NULL would
+        overwrite the committed stamp and the return window would lose the
+        delivery instant. When this save writes a timestamp column (a full
+        save, or the column is in ``update_fields``), a committed non-NULL
+        value wins over the instance's NULL. Columns this save does not
+        write are left alone entirely.
+        """
+        if update_fields is not None and not any(
+            field_name in update_fields for field_name in ORDER_EVENT_TIMESTAMP_FIELDS
+        ):
+            return
+        row = (
+            type(self)
+            ._default_manager.filter(pk=self.pk)
+            .values_list(*ORDER_EVENT_TIMESTAMP_FIELDS)
+            .first()
+        )
+        if row is None:
+            return
+        for field_name, committed in zip(ORDER_EVENT_TIMESTAMP_FIELDS, row):
+            if getattr(self, field_name) is not None:
+                continue
+            if committed is not None:
+                setattr(self, field_name, committed)
+
     def save(self, *args, **kwargs):
         """Stamp fulfilment events on the transition that performs them.
 
@@ -347,7 +389,8 @@ class Order(models.Model):
         A create, a self-save and a queryset ``update`` write no event; a
         legacy row whose status changes through a non-status save is not
         retroactively stamped. ``stamp_fulfilment_event`` keeps every stamp
-        immutable once set.
+        immutable once set, and ``_preserve_committed_timestamps`` stops a
+        stale instance from erasing a stamp another writer committed.
         """
         update_fields = kwargs.get("update_fields")
         status_is_written = update_fields is None or "status" in update_fields
@@ -362,6 +405,8 @@ class Order(models.Model):
                 stamped = self.stamp_fulfilment_event(self.status)
                 if stamped and update_fields is not None:
                     kwargs["update_fields"] = set(update_fields) | set(stamped)
+        if self.pk is not None:
+            self._preserve_committed_timestamps(kwargs.get("update_fields"))
         return super().save(*args, **kwargs)
 
     @property

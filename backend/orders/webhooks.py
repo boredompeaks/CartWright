@@ -353,6 +353,9 @@ def _apply_captured(event, body):
                     "payment_status": order.payment_status,
                 },
             )
+            # The capture fact is a duplicate, but a refund recorded before
+            # any capture bound this payment may still be unreconciled.
+            _reconcile_recorded_refunds(order, gateway_payment_id)
             return PaymentEvent.Outcome.REFUSED
 
         if not transition_allowed(order.status, target_status) or (
@@ -477,6 +480,11 @@ def _apply_captured(event, body):
                 "applied order=%s",
                 order.id,
             )
+        # Binding this payment id is what stranded early refund deliveries
+        # were waiting for: reconcile them into the ledger now, inside the
+        # capture transaction, so the refundable balance is already true
+        # when the next writer (a return approval) reads it.
+        _reconcile_recorded_refunds(order, gateway_payment_id)
 
     return PaymentEvent.Outcome.APPLIED
 
@@ -576,6 +584,50 @@ def _upsert_refund(*, order, gateway_refund_id, amount, event_id):
             ]
         )
     return refund
+
+
+def _reconcile_recorded_refunds(order, gateway_payment_id):
+    """Apply provider refunds recorded before this payment was bound.
+
+    A refund delivery that arrives before capture cannot find its order by
+    payment id and is recorded bare; the capture writers bind the payment
+    id but never revisit those rows, so the refund would stay invisible to
+    the ledger and a later approval would ask the provider for money it
+    already returned. Called under the order lock once capture binds the
+    payment: every recorded refund delivery for it upserts its ledger row
+    (idempotently, by provider refund id) and the payment dimension moves
+    once for whatever was reconciled.
+    """
+    recorded_events = PaymentEvent.objects.filter(
+        event_type__in=WEBHOOK_REFUND_EVENTS,
+        gateway_payment_id=gateway_payment_id,
+        outcome=PaymentEvent.Outcome.RECORDED,
+    ).order_by("id")
+    reconciled = False
+    for recorded in recorded_events:
+        entity = _entity(recorded.payload, "refund")
+        provider_refund_id = str(entity.get("id") or "")
+        amount = recorded.amount
+        if amount is None:
+            amount = _store_money(entity.get("amount"))
+        if not _bindable_refund(gateway_payment_id, provider_refund_id, amount):
+            continue
+        refund_row = _upsert_refund(
+            order=order,
+            gateway_refund_id=provider_refund_id,
+            amount=amount,
+            event_id=recorded.event_id,
+        )
+        if refund_row is None:
+            continue
+        reconciled = True
+        if recorded.order_id != order.id:
+            recorded.order = order
+            recorded.save(update_fields=["order"])
+    if reconciled:
+        payment_fields = apply_refund_to_payment(order, now=timezone.now())
+        if payment_fields:
+            order.save(update_fields=payment_fields)
 
 
 def _apply_refunded(event, body):
