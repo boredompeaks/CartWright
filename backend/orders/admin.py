@@ -1345,9 +1345,7 @@ def _needs_unwrapped_changeform(request):
     savepoint. Everything else keeps Django's normal wrapper.
     """
     if request.method == "POST":
-        return has_transition_hooks(
-            request.POST.get("status"), phase="before_save"
-        )
+        return has_transition_hooks(request.POST.get("status"), phase="before_save")
     return False
 
 

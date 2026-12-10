@@ -1597,15 +1597,11 @@ class RefundEventTests(WebhookTestCase):
         )
         from orders.webhooks import _bindable_refund
 
-        self.assertTrue(
-            _bindable_refund("pay_X", "rfnd_X", Decimal("10.00"))
-        )
+        self.assertTrue(_bindable_refund("pay_X", "rfnd_X", Decimal("10.00")))
         self.assertFalse(_bindable_refund("", "rfnd_X", Decimal("10.00")))
         self.assertFalse(_bindable_refund("pay_X", "", Decimal("10.00")))
         self.assertFalse(_bindable_refund("pay_X", "rfnd_X", None))
-        self.assertFalse(
-            _bindable_refund("pay_X", "r" * 101, Decimal("10.00"))
-        )
+        self.assertFalse(_bindable_refund("pay_X", "r" * 101, Decimal("10.00")))
 
     def test_duplicate_refund_deliveries_with_different_event_ids_keep_one_row(self):
         order = self.make_pending_order(gateway_payment="pay_TEST9")
@@ -1693,7 +1689,9 @@ class RefundEventTests(WebhookTestCase):
         first.status = "confirmed"
         first.save(update_fields=["payment_status", "status"])
         second = self.make_pending_order(
-            gateway_order="order_SECOND", gateway_payment="pay_SECOND", username="second"
+            gateway_order="order_SECOND",
+            gateway_payment="pay_SECOND",
+            username="second",
         )
         second.payment_status = "captured"
         second.status = "confirmed"

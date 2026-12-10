@@ -186,9 +186,7 @@ def transition_return(request, return_request, *, from_status, to_status):
             .values_list("status", flat=True)
             .first()
         )
-        _require_legal_edge(
-            return_request.pk, stored, from_status, to_status
-        )
+        _require_legal_edge(return_request.pk, stored, from_status, to_status)
 
     for hook in hooks_for(to_status, phase="before_save"):
         hook(transition)
@@ -220,9 +218,7 @@ def transition_return(request, return_request, *, from_status, to_status):
             transition.return_request = locked
 
     if concurrent_status is not None:
-        _log_concurrent_refund(
-            return_request.pk, concurrent_status, linked_refund_id
-        )
+        _log_concurrent_refund(return_request.pk, concurrent_status, linked_refund_id)
         raise ReturnTransitionRefused(
             f"Return request #{return_request.pk} was decided "
             "concurrently; reload it before trying again."

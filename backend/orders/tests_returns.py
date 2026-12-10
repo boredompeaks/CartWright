@@ -1213,9 +1213,7 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
         messages = [str(message) for message in get_messages(res.wsgi_request)]
         # The first approval's message is still in the queue; a self-save
         # must not add a second one.
-        self.assertEqual(
-            sum(message.count("refund #") for message in messages), 1
-        )
+        self.assertEqual(sum(message.count("refund #") for message in messages), 1)
 
         self.assertEqual(getattr(again, "refund_id", None), refund_pk)
         self.assertEqual(Refund.objects.count(), 1)
@@ -1421,9 +1419,7 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
         self.assertEqual(refund_admin.refund_label(unlinked), "—")
 
         row = self._staff_walk(filed.data["id"], ReturnRequest.Status.APPROVED)
-        self.assertEqual(
-            refund_admin.refund_label(row), f"Refund #{row.refund_id}"
-        )
+        self.assertEqual(refund_admin.refund_label(row), f"Refund #{row.refund_id}")
 
         self.login_as(self.buyer)
         res = self.client.get(detail_url(row.pk))
@@ -1595,9 +1591,7 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
 
         self.assertEqual(res.status_code, 302, res.status_code)
         messages = [str(message) for message in get_messages(res.wsgi_request)]
-        self.assertIn(
-            "cannot move from 'rejected' to 'approved'", "\n".join(messages)
-        )
+        self.assertIn("cannot move from 'rejected' to 'approved'", "\n".join(messages))
         self.gateway.refund.create.assert_not_called()
         self.assertFalse(Refund.objects.exists())
         row = ReturnRequest.objects.get(pk=request_pk)
@@ -3272,7 +3266,6 @@ class ReturnEligibilityWindowTests(ReturnTestCase):
         self.assertIn("store default of 30 days", page)
         self.assertIn(f"{DEFAULT_RETURN_WINDOW_DAYS} days", page)
         self.assertIn(f"{CLOSED_RETURN_WINDOW_DAYS} to close", page)
-
 
     def test_a_45_day_old_order_delivered_5_days_ago_is_inside_the_window(self):
         """The window runs from delivery, and the delivery writer is real.
