@@ -41,8 +41,19 @@ class StockOnlySaveVariantPriceTests(TestCase):
     def test_price_change_still_syncs_sole_variant_price(self):
         product, variant = self.make_product_with_unset_variant()
 
+        # task: T-20261210-004 — a stock-only save first, so this test is
+        # red on the pre-#131 code (which materialises the inherited
+        # price) instead of only characterising the unchanged price path.
+        product.stock = 3
+        product.save(update_fields=["stock"])
+        variant.refresh_from_db()
+        self.assertIsNone(variant.price)
+
+        # Direct sync with no argument exercises the price_changed
+        # default: a genuine price change must still reach the variant.
         product.price = Decimal("7.00")
-        product.save()
+        product._sync_single_variant()
 
         variant.refresh_from_db()
         self.assertEqual(variant.price, Decimal("7.00"))
+        self.assertEqual(variant.stock, 3)
