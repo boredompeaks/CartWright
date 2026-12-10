@@ -118,7 +118,12 @@ _STORED_ENTITY_FIELDS = frozenset(
         "status",
     }
 )
-_STORED_ID_FIELDS = ("id", "order_id", "payment_id")
+# Skeleton keeps reconciliation fields first (#147): ids, amount, currency.
+_SKELETON_ENTITY_FIELDS = {
+    "payment": ("id", "order_id", "amount", "currency"),
+    "refund": ("id", "payment_id", "amount", "currency"),
+    "order": ("id", "amount", "currency"),
+}
 
 
 def _bounded_stored_value(value):
@@ -176,9 +181,7 @@ def _minimised_payload(body):
     if stored_payload:
         minimised["payload"] = stored_payload
 
-    serialized = json.dumps(minimised, ensure_ascii=False, default=str).encode(
-        "utf-8"
-    )
+    serialized = json.dumps(minimised, ensure_ascii=False, default=str).encode("utf-8")
     if len(serialized) <= PAYMENT_EVENT_PAYLOAD_MAX_BYTES:
         return minimised
 
@@ -186,15 +189,23 @@ def _minimised_payload(body):
     if "event" in minimised:
         skeleton["event"] = minimised["event"]
     skeleton_payload = {}
-    for name in ("payment", "refund", "order"):
+    for name, fields in _SKELETON_ENTITY_FIELDS.items():
         entity = stored_payload.get(name, {}).get("entity", {})
-        ids = {
-            field: entity[field][:100]
-            for field in _STORED_ID_FIELDS
-            if isinstance(entity.get(field), str) and entity.get(field)
-        }
-        if ids:
-            skeleton_payload[name] = {"entity": ids}
+        kept = {}
+        for field in fields:
+            value = entity.get(field)
+            if value is None or value == "":
+                continue
+            if isinstance(value, str):
+                kept[field] = value[:100]
+            elif isinstance(value, bool) or isinstance(value, (dict, list)):
+                continue
+            elif isinstance(value, int) and not -(10**18) < value < 10**18:
+                continue
+            elif isinstance(value, (int, float)):
+                kept[field] = value
+        if kept:
+            skeleton_payload[name] = {"entity": kept}
     if skeleton_payload:
         skeleton["payload"] = skeleton_payload
     return skeleton
@@ -212,16 +223,29 @@ def _dedup_key(body):
     payment_order_id = str(payment.get("order_id") or "")
     order_id = str(order_entity.get("id") or "")
 
+    # Amount/currency included (#147): an amount-less notice must not block
+    # the complete one for the same provider id; payments match refunds here.
+    def money_parts(entity):
+        amount = entity.get("amount")
+        return (
+            "" if amount is None else str(amount),
+            str(entity.get("currency") or ""),
+        )
+
     if refund_id:
-        parts = (event_type, "refund", refund_id, refund_payment_id)
+        parts = (event_type, "refund", refund_id, refund_payment_id) + money_parts(
+            refund
+        )
     elif payment_id:
-        parts = (event_type, "payment", payment_id, payment_order_id)
+        parts = (event_type, "payment", payment_id, payment_order_id) + money_parts(
+            payment
+        )
     elif payment_order_id:
-        parts = (event_type, "payment-order", payment_order_id)
+        parts = (event_type, "payment-order", payment_order_id) + money_parts(payment)
     elif refund_payment_id:
-        parts = (event_type, "refund-payment", refund_payment_id)
+        parts = (event_type, "refund-payment", refund_payment_id) + money_parts(refund)
     elif order_id:
-        parts = (event_type, "order", order_id)
+        parts = (event_type, "order", order_id) + money_parts(order_entity)
     else:
         canonical = json.dumps(
             _minimised_payload(body),

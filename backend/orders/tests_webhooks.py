@@ -683,6 +683,41 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         )
         self.assertEqual(OrderStatusEvent.objects.count(), 1)
 
+    def test_oversized_deferred_capture_keeps_amount_and_replays(self):
+        # Devin #147: the >bound skeleton must retain amount/currency or the
+        # maintenance replay can never capture.
+        from orders import webhooks as webhook_module
+
+        self.assertTrue(hasattr(webhook_module, "replay_recorded_event"))
+        order = self.make_pending_order()
+        body = self.capture_event(order)
+        for index in range(60):
+            body["payload"][f"extra{index}"] = {
+                "entity": {"id": f"x{index}", "status": "y" * 200}
+            }
+        self._set_maintenance(True)
+
+        response = self.deliver(body, event_id="evt_MAINT_BIG")
+
+        self.assertEqual(response.status_code, 200, response.content)
+        event = PaymentEvent.objects.get(event_id="evt_MAINT_BIG")
+        self.assertLessEqual(
+            len(json.dumps(event.payload).encode("utf-8")),
+            webhook_module.PAYMENT_EVENT_PAYLOAD_MAX_BYTES,
+        )
+        stored = event.payload["payload"]["payment"]["entity"]
+        self.assertEqual(stored["amount"], 120050)
+        self.assertEqual(stored["currency"], "INR")
+
+        self._set_maintenance(False)
+        self.assertEqual(
+            webhook_module.replay_recorded_event(event),
+            PaymentEvent.Outcome.APPLIED,
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.status, "confirmed")
+
     def test_drain_command_replays_a_recorded_capture_once(self):
         from django.core.management import call_command, get_commands
 
@@ -1709,6 +1744,46 @@ class RefundEventTests(WebhookTestCase):
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
         self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def test_incomplete_then_complete_refund_notice_both_record(self):
+        # Devin #147: amount/currency in the dedup key separates an
+        # amount-less notice from the complete one that supersedes it.
+        order = self.make_pending_order(gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+
+        def notice(with_amount):
+            entity = {
+                "id": "rfnd_COMP",
+                "payment_id": "pay_TEST9",
+                "status": "processed",
+            }
+            if with_amount:
+                entity.update({"amount": 120050, "currency": "INR"})
+            return {
+                "event": "payment.refunded",
+                "payload": {"refund": {"entity": entity}},
+            }
+
+        self.assertEqual(
+            self.deliver(notice(False), event_id="evt_RFND_INCOMPLETE").status_code, 200
+        )
+        self.assertEqual(Refund.objects.count(), 0)
+        self.assertEqual(
+            self.deliver(notice(True), event_id="evt_RFND_COMPLETE").status_code, 200
+        )
+
+        self.assertEqual(PaymentEvent.objects.count(), 2)
+        self.assertEqual(Refund.objects.count(), 1)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+        replay = self.deliver(notice(True), event_id="evt_RFND_COMPLETE2")
+        self.assertEqual(replay.json()["status"], "duplicate")
+        self.assertEqual(PaymentEvent.objects.count(), 2)
+        self.assertEqual(Refund.objects.count(), 1)
 
     def test_distinct_refunds_for_the_same_payment_are_not_deduped(self):
         # The dedup key includes the provider refund id: two different
