@@ -1,18 +1,21 @@
+from importlib import import_module
+
 from django.urls import path
 
-from .views import (
+from .views.checkout import (
     apply_coupon,
     create_order,
-    create_payment,
     # The guest's own order, keyed on a token rather than a session.
     guest_order_detail,
-    order_detail,
-    order_list,
-    refund_request,
-    return_request_detail,
-    return_requests,
-    verify_payment,
 )
+from .views.order import order_detail, order_list
+from .views.payment import create_payment, verify_payment
+from .views.refund import refund_request
+
+# ``return`` is a Python keyword, so the module is loaded by name.
+_return = import_module("orders.views.return")
+return_request_detail = _return.return_request_detail
+return_requests = _return.return_requests
 
 urlpatterns = [
     path("", order_list, name="order-list"),

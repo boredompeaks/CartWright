@@ -9,13 +9,13 @@ from common.admin_search import global_search
 from common.onboarding import onboarding
 from common.saved_filters import delete_saved_filter, save_saved_filter
 from ops.views import api_settings, audit_log, dashboard, health, health_detail
-from orders.views import (
+from orders.views.admin import (
     admin_order_cancel,
     admin_order_detail,
     admin_order_fulfill,
     admin_order_list,
-    admin_order_refund,
 )
+from orders.views.refund import admin_order_refund
 
 # The webhook authenticates no user: its only credential is the provider's
 # signature over the raw request body.

@@ -11,7 +11,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 
-from orders.views import validate_redeemable_coupon
+from orders.views.checkout import validate_redeemable_coupon
 from products.models import products
 
 from .models import Cart, CartItem

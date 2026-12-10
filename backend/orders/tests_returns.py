@@ -4,6 +4,7 @@ import textwrap
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from importlib import import_module
 from unittest.mock import patch
 
 import razorpay
@@ -63,19 +64,21 @@ from orders.state import (
     fulfilment_for_status,
     payment_for_status,
 )
-from orders.views import (
-    RETURN_REFUSAL_BODY_KEY,
-    RETURN_REFUSAL_ERRORS,
-    RETURN_REFUSAL_WINDOW_CLOSED,
-    MalformedReturnRequestBody,
-    _return_body,
-    _return_eligible,
-    _return_request_miss,
-    _return_window_anchor,
-    _return_window_days,
-    _return_window_refusal,
-    _returns_closed,
-)
+from orders.views import refund as refund_views
+
+return_views = import_module("orders.views.return")
+
+RETURN_REFUSAL_BODY_KEY = return_views.RETURN_REFUSAL_BODY_KEY
+RETURN_REFUSAL_ERRORS = return_views.RETURN_REFUSAL_ERRORS
+RETURN_REFUSAL_WINDOW_CLOSED = return_views.RETURN_REFUSAL_WINDOW_CLOSED
+MalformedReturnRequestBody = return_views.MalformedReturnRequestBody
+_return_body = return_views._return_body
+_return_eligible = return_views._return_eligible
+_return_request_miss = return_views._return_request_miss
+_return_window_anchor = return_views._return_window_anchor
+_return_window_days = return_views._return_window_days
+_return_window_refusal = return_views._return_window_refusal
+_returns_closed = return_views._returns_closed
 
 CREATE_URL = "/api/v1/store/orders/returns/"
 CHANGELIST = "/admin/orders/returnrequest/"
@@ -769,8 +772,9 @@ class RefundProviderRefusalTests(ReturnTestCase):
 
         unexpected = self.payable_order("RET-2026-001405")
         self.finance_client.raise_request_exception = False
-        with patch(
-            "orders.views.refund.issue_refund",
+        with patch.object(
+            refund_views,
+            "issue_refund",
             side_effect=RuntimeError("ledger exploded"),
         ):
             faulted = self.refund(unexpected, key="unexpected-fault")
@@ -2497,9 +2501,9 @@ class ReturnEligibilityWindowTests(ReturnTestCase):
 
     @contextmanager
     def clock_frozen_at(self, moment=None):
-        """The seam's clock pinned at orders.views' own attribute, so the production call path -- one timezone.now() read inside _return_eligible -- is what runs."""
+        """The seam's clock pinned on the return module's own timezone object, so the production call path -- one timezone.now() read inside _return_eligible -- is what runs."""
         target = self.NOW if moment is None else moment
-        with patch("orders.views.timezone.now", return_value=target):
+        with patch.object(timezone, "now", return_value=target):
             yield target
 
     def _placed(self, order_number, status, created_age, delivered_age=None):
@@ -2676,7 +2680,7 @@ class ReturnEligibilityWindowTests(ReturnTestCase):
         order = self._placed("RET-2026-0052", "delivered", timedelta(days=5))
 
         with self.clock_frozen_at():
-            with patch("orders.views.return._return_window_days", return_value=0):
+            with patch.object(return_views, "_return_window_days", return_value=0):
                 self.assertFalse(_return_eligible(order))
                 self.assertEqual(self.ask(order.order_number).status_code, 409)
             self.assertTrue(_return_eligible(order))

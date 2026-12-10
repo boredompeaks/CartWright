@@ -7,6 +7,7 @@ from datetime import timedelta
 from decimal import Decimal
 from unittest import mock
 
+import razorpay
 from django.apps import apps
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -37,7 +38,8 @@ from orders.admin import OrderAdmin
 from orders.inventory import commit_order_sale
 from orders.models import Coupon, Order, OrderItem, OrderStatusEvent, PaymentEvent
 from orders.serializers import OrderItemSerializer, OrderSerializer
-from orders.views import _mint_order_reservations, apply_coupon, create_payment
+from orders.views.checkout import _mint_order_reservations, apply_coupon
+from orders.views.payment import create_payment
 from products.models import StockMovement, StockReservation, products
 from shipping.models import ShippingMethod, ShippingRate
 
@@ -1418,10 +1420,10 @@ class VerifyPaymentTests(OrderTestBase):
         """verify_payment writes a NotificationOutbox row inside its money block; it never calls the send paths or opens SMTP on the request thread."""
         client_mock, order, payload = self._prepare_paid_setup()
 
-        with mock.patch("orders.views.notifications.enqueue") as enqueue_mock:
-            with mock.patch("orders.views.notifications.dispatch") as sync_dispatch:
-                with mock.patch(
-                    "orders.views.notifications.dispatch_on_commit"
+        with mock.patch.object(notifications, "enqueue") as enqueue_mock:
+            with mock.patch.object(notifications, "dispatch") as sync_dispatch:
+                with mock.patch.object(
+                    notifications, "dispatch_on_commit"
                 ) as post_commit_dispatch:
                     res = self.client.post(
                         "/api/orders/payment/verify/", payload, format="json"
@@ -1462,8 +1464,9 @@ class VerifyPaymentTests(OrderTestBase):
         """Notification outage isolation: an outbox write that raises leaves the captured payment confirmed and the response 200."""
         client_mock, order, payload = self._prepare_paid_setup()
 
-        with mock.patch(
-            "orders.views.notifications.enqueue",
+        with mock.patch.object(
+            notifications,
+            "enqueue",
             side_effect=RuntimeError("outbox unavailable"),
         ):
             res = self.client.post(
@@ -2296,15 +2299,20 @@ class OrderStateSourceTests(SimpleTestCase):
 
     def test_machine_constants_are_single_sourced(self):
         from orders import admin as orders_admin
-        from orders import views as orders_views
+        from orders.views import admin as orders_views_admin
 
         self.assertIs(Order.STATUS_CHOICES, order_state.STATUS_CHOICES)
         self.assertIs(orders_admin.ALLOWED_TRANSITIONS, order_state.ALLOWED_TRANSITIONS)
         self.assertIs(orders_admin.transition_allowed, order_state.transition_allowed)
-        self.assertIs(orders_views.ALLOWED_TRANSITIONS, order_state.ALLOWED_TRANSITIONS)
-        self.assertIs(orders_views.transition_allowed, order_state.transition_allowed)
         self.assertIs(
-            orders_views.ADMIN_FULFILMENT_NEXT, order_state.ADMIN_FULFILMENT_NEXT
+            orders_views_admin.ALLOWED_TRANSITIONS, order_state.ALLOWED_TRANSITIONS
+        )
+        self.assertIs(
+            orders_views_admin.transition_allowed, order_state.transition_allowed
+        )
+        self.assertIs(
+            orders_views_admin.ADMIN_FULFILMENT_NEXT,
+            order_state.ADMIN_FULFILMENT_NEXT,
         )
 
     def test_transition_allowed_pins_the_current_machine(self):
@@ -4601,7 +4609,7 @@ class CouponUsageReservationTests(OrderTestBase):
         self.create_order(coupon=coupon)
 
         loser, loser_client = self._separate_buyer("coupon-loser-2")
-        with mock.patch("orders.views.razorpay.Client") as gateway:
+        with mock.patch.object(razorpay, "Client") as gateway:
             second = loser_client.post(
                 "/api/orders/checkout/",
                 self.checkout_payload(coupon_code="ONCE2"),
