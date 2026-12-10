@@ -1122,11 +1122,10 @@ class ReturnRequest(models.Model):
 class PaymentEvent(models.Model):
     """One delivery of one payment-provider webhook event.
 
-    Every delivery is recorded: the unique ``event_id`` (not a check-then-write)
-    is the replay authority, ``outcome`` says what the handler decided,
-    ``order`` is SET_NULL so a refusal outlives its lookup, and ``payload``
-    keeps the decoded event exactly as delivered. ``amount`` is the store's
-    2-dp Decimal, NULL when the event carries none.
+    Recorded once per ``event_id`` and per signed-payload ``dedup_key``
+    (#113); ``payload`` is a minimised/bounded copy. ``outcome`` says what
+    the handler decided; ``order`` is SET_NULL so a refusal outlives its
+    lookup. ``amount`` is NULL when the event carries none.
     """
 
     class Outcome(models.TextChoices):
@@ -1140,6 +1139,14 @@ class PaymentEvent(models.Model):
     event_id = models.CharField(
         max_length=100,
         unique=True,
+    )
+
+    # Signed-payload dedup (#113); nullable so pre-#113 rows stay distinct.
+    dedup_key = models.CharField(
+        max_length=64,
+        unique=True,
+        null=True,
+        blank=True,
     )
 
     event_type = models.CharField(
