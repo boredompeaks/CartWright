@@ -82,7 +82,9 @@ class TransitionHandlerCoverageTests(ApiTestCase):
                 row = notifications.enqueue(event_type, {"order": order})
                 self.assertIsNotNone(row, f"no outbox row for {event_type}")
                 self.assertEqual(
-                    NotificationOutbox.objects.filter(event_type=str(event_type)).count(),
+                    NotificationOutbox.objects.filter(
+                        event_type=str(event_type)
+                    ).count(),
                     1,
                 )
                 result = notifications.drain_notifications()
@@ -135,9 +137,7 @@ class TransitionHandlerCoverageTests(ApiTestCase):
     def test_missing_order_context_warns_with_the_event_label(self):
         for transition, event_type in TRANSITION_EVENTS.items():
             with self.subTest(transition=transition):
-                with self.assertLogs(
-                    "common.notifications", level="WARNING"
-                ) as logs:
+                with self.assertLogs("common.notifications", level="WARNING") as logs:
                     notifications.dispatch(event_type, {})
                 self.assertIn(
                     f":dispatch {event_type}: missing order in context",

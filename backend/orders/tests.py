@@ -3855,9 +3855,7 @@ class TransitionNotificationTests(OrderTestBase):
         for transition, event_name in order_events.TRANSITION_EVENTS.items():
             with self.subTest(transition=transition):
                 self.assertIsNotNone(notifications._EVENT_HANDLERS.get(event_name))
-                self.assertNotIn(
-                    event_name, notifications.events_without_handler()
-                )
+                self.assertNotIn(event_name, notifications.events_without_handler())
         self.assertNotIn(
             AuditEvent.EventType.ORDER_PAID,
             notifications.events_without_handler(),
