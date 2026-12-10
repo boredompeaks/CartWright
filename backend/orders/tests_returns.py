@@ -1562,6 +1562,50 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
         self.assertEqual(Refund.objects.count(), 2)
         self.gateway.refund.create.assert_not_called()
 
+    def test_a_rejection_committed_before_save_model_blocks_the_refund(self):
+        # The auditor's race, through the real admin POST: the operator's
+        # form validates requested -> approved, then a competing rejection
+        # commits before save_model reads the persisted row. The seam then
+        # sees stored == from_status ("rejected") for an edge the machine
+        # forbids, so it must refuse BEFORE the approval hook can move
+        # money -- not refund first and 500 on the unlinkable save.
+        self._require_refund_link()
+        from orders.admin import ReturnRequestAdmin
+
+        request_pk = self._file()
+        operator = role_user(ROLE_ADMIN, "race-rejected-approval")
+        self.client.force_login(operator)
+        # Surface a 500 as a response, not a raised exception, so the
+        # status assertion below is what distinguishes fixed from broken.
+        self.client.raise_request_exception = False
+        self.assertFalse(self.client.raise_request_exception)
+        original_save_model = ReturnRequestAdmin.save_model
+
+        def rejecting_save_model(admin_self, request, obj, form, change):
+            concurrent = ReturnRequest.objects.get(pk=request_pk)
+            concurrent.status = ReturnRequest.Status.REJECTED
+            concurrent.save(update_fields=["status", "updated_at"])
+            return original_save_model(admin_self, request, obj, form, change)
+
+        with patch.object(ReturnRequestAdmin, "save_model", rejecting_save_model):
+            res = self.client.post(
+                f"{CHANGELIST}{request_pk}/change/",
+                {"status": ReturnRequest.Status.APPROVED, "_save": "Save"},
+            )
+
+        self.assertEqual(res.status_code, 302, res.status_code)
+        messages = [str(message) for message in get_messages(res.wsgi_request)]
+        self.assertIn(
+            "cannot move from 'rejected' to 'approved'", "\n".join(messages)
+        )
+        self.gateway.refund.create.assert_not_called()
+        self.assertFalse(Refund.objects.exists())
+        row = ReturnRequest.objects.get(pk=request_pk)
+        self.assertEqual(row.status, ReturnRequest.Status.REJECTED)
+        self.assertIsNone(row.refund_id)
+        self.delivered.refresh_from_db()
+        self.assertEqual(self.delivered.payment_status, "captured")
+        self.assertEqual(self.delivered.refundable_remaining, Decimal("1200.00"))
 
     def test_the_unwrapped_changeform_is_only_for_hooked_posts(self):
         self._require_refund_link()

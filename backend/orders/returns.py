@@ -28,7 +28,13 @@ from django.db import transaction
 
 from common.permissions import user_has_capability
 
-from .models import Order, Refund, ReturnRequest, ReturnStatus
+from .models import (
+    Order,
+    Refund,
+    ReturnRequest,
+    ReturnStatus,
+    return_transition_allowed,
+)
 from .refunds import RefundGatewayError, RefundRefused, issue_refund
 from .state import CAPTURED_MONEY_PAYMENT_STATUSES
 
@@ -100,6 +106,29 @@ def _run_after_save(transition):
             )
 
 
+def _require_legal_edge(return_pk, stored, from_status, to_status):
+    """Refuse a stale or illegal move before any hook can move money.
+
+    The stored check stops a form that was valid when rendered but whose
+    row has since been decided. The edge check stops the subtler race
+    where that decision lands between the caller's validation and this
+    read, leaving ``stored == from_status`` for an edge the machine no
+    longer permits (``rejected -> approved``): running the approval hook
+    first would refund a return that can never move, then fail the save.
+    """
+    if stored != from_status:
+        raise ReturnTransitionRefused(
+            f"Return request #{return_pk} was already moved "
+            f"from '{from_status}'; reload it and try again."
+        )
+    if not return_transition_allowed(from_status, to_status):
+        raise ReturnTransitionRefused(
+            f"Return request #{return_pk} cannot move "
+            f"from '{from_status}' to '{to_status}'; reload it and "
+            "try again."
+        )
+
+
 def _log_concurrent_refund(return_pk, status, refund_id):
     """Record the committed link left by a refund that lost a race.
 
@@ -148,7 +177,8 @@ def transition_return(request, return_request, *, from_status, to_status):
         actor=getattr(request, "user", None),
     )
 
-    # Fail fast before any gateway call if the row already moved.
+    # Fail fast before any gateway call if the row already moved or the
+    # edge itself is no longer legal from the stored status.
     with transaction.atomic():
         stored = (
             ReturnRequest.objects.select_for_update()
@@ -156,11 +186,9 @@ def transition_return(request, return_request, *, from_status, to_status):
             .values_list("status", flat=True)
             .first()
         )
-        if stored != from_status:
-            raise ReturnTransitionRefused(
-                f"Return request #{return_request.pk} was already moved "
-                f"from '{from_status}'; reload it and try again."
-            )
+        _require_legal_edge(
+            return_request.pk, stored, from_status, to_status
+        )
 
     for hook in hooks_for(to_status, phase="before_save"):
         hook(transition)
