@@ -892,6 +892,49 @@ class ReplayAgreementTests(ApiTestCase):
         self.assertEqual(replay.data["id"], first.data["id"])
 
 
+class GuestReplayAgreementTests(ApiTestCase):
+    def setUp(self):
+        self.product = self.make_product(price="999.99")
+        self.standard = method()
+        rate(self.standard, "49.00")
+        self.express = method("express", name="Express")
+        rate(self.express, "249.00")
+        self.guest = self.fresh_client()
+        self.seed_session_cart([(self.product, 1)], client=self.guest)
+
+    def guest_post(self, key="guest-shipping-key-1", **extra):
+        extra.setdefault("guest_email", "guest@example.com")
+        return self.guest.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(**extra),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY=key,
+        )
+
+    def test_a_guest_keyed_replay_naming_a_different_method_is_a_409(self):
+        first = self.guest_post(shipping_method="standard")
+        self.assertEqual(first.status_code, 201, first.data)
+
+        replay = self.guest_post(shipping_method="express")
+
+        self.assertEqual(replay.status_code, 409, replay.data)
+        self.assertEqual(Order.objects.count(), 1)
+        order = Order.objects.get()
+        self.assertEqual(order.shipping_amount, Decimal("49.00"))
+        self.assertEqual(order.total_amount, Decimal("1048.99"))
+
+    def test_a_guest_keyed_replay_naming_the_same_method_collapses(self):
+        first = self.guest_post(shipping_method="express")
+        self.assertEqual(first.status_code, 201, first.data)
+
+        replay = self.guest_post(shipping_method="express")
+
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.data["id"], first.data["id"])
+        self.assertEqual(replay.data["total_amount"], first.data["total_amount"])
+        self.assertEqual(Order.objects.count(), 1)
+
+
 class ShippingAdminCapabilityTests(ApiTestCase):
     def setUp(self):
         groups = sync_role_groups()

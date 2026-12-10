@@ -3,6 +3,7 @@
 Reads the source only, writes into BACKUP_DIR, never echoes the connection identity, and exits non-zero on a failed dump.
 """
 
+import json
 import os
 import re
 import shutil
@@ -14,6 +15,8 @@ from pathlib import Path
 
 from django.conf import settings
 from django.core.management import BaseCommand, CommandError
+
+from ops import backup_artifact as artifact
 
 # Fixed-width UTC stamps sort lexicographically, which is what makes "keep the
 # newest N" a name sort rather than a filesystem-metadata sort.
@@ -36,6 +39,13 @@ SIGNATURES = {
 }
 
 PG_CLIENT_HINT = "postgresql-client (pg_dump from a newer major also works)"
+
+# A migration queued behind the dump must not leave either the manifest reads
+# or pg_dump waiting forever. The bound is deliberately short: while a
+# migration waits for the exporter's locks, pg_dump and new writes queue
+# behind it, so failing fast lets them proceed instead of stalling checkouts.
+# This bounds lock waits only; it does not truncate the dump.
+BACKUP_LOCK_TIMEOUT_MS = 1000
 
 POSTGRES_ENGINE = "django.db.backends.postgresql"
 SQLITE_ENGINE = "django.db.backends.sqlite3"
@@ -121,8 +131,21 @@ def is_own_dump(path):
         return False
 
 
+def manifest_candidates(directory):
+    """Manifests written beside this command's stamped dumps."""
+    for suffix in (POSTGRES_SUFFIX, SQLITE_SUFFIX):
+        for pattern in STAMP_GLOBS:
+            yield from directory.glob(f"{pattern}{suffix}{artifact.MANIFEST_SUFFIX}")
+
+
 def prune(directory, keep):
-    """Delete this command's older dumps, newest first, keeping ``keep``; returns the names removed."""
+    """Delete this command's older dumps and their manifests, newest first.
+
+    Returns the dump names removed. A manifest is only meaningful beside the
+    dump it describes, so it goes with a pruned dump; manifests whose dump is
+    already gone are swept too (the old prune leaked them forever, including
+    through ``--prune-only``).
+    """
     keep = validate_keep(keep)
     directory = Path(directory)
     candidates = []
@@ -136,10 +159,20 @@ def prune(directory, keep):
     # Newest first; same-second ties are ordered by their disambiguator, which
     # does not matter because retention counts files, not seconds.
     newest = sorted(candidates, key=lambda path: path.name, reverse=True)
+    retained = set(newest[:keep])
     removed = []
     for stale in newest[keep:]:
         stale.unlink()
         removed.append(stale.name)
+    for manifest in manifest_candidates(directory):
+        dump = Path(str(manifest)[: -len(artifact.MANIFEST_SUFFIX)])
+        if dump in retained:
+            continue
+        try:
+            manifest.unlink()
+        except OSError:
+            # A directory wearing a manifest's name is not ours to remove.
+            continue
     return removed
 
 
@@ -231,13 +264,40 @@ class Command(BaseCommand):
             return
 
         directory.mkdir(parents=True, exist_ok=True)
-        destination = self._dump(alias, config, engine, directory)
-        size = destination.stat().st_size
+        destination = None
+        try:
+            destination, contents = self._dump(alias, config, engine, directory)
+            size = destination.stat().st_size
+            manifest_path = self._write_manifest(
+                alias,
+                destination,
+                engine,
+                contents["tables"],
+                contents["foreign_keys"],
+            )
+        except Exception as exc:
+            if destination is None:
+                raise
+            self._discard_artifacts(destination)
+            detail = (
+                str(exc)
+                if isinstance(exc, CommandError)
+                else f"backup_db could not write the manifest: {exc}"
+            )
+            raise CommandError(
+                f"{detail} The dump '{destination.name}' and any partial "
+                f"manifest were removed: an artifact without a manifest cannot "
+                f"be verified, so no unusable backup was kept."
+            ) from exc
         removed = prune(directory, keep)
         self.stdout.write(
             f"Backup written: {destination.name} ({size} bytes, "
             f"{self._engine_label(engine)} connection '{alias}') in "
             f"'{directory}'."
+        )
+        self.stdout.write(
+            f"Manifest written: {manifest_path.name} "
+            f"(row counts the restore drill verifies against)."
         )
         if removed:
             self.stdout.write(
@@ -306,7 +366,13 @@ class Command(BaseCommand):
         return [value for value in values if value]
 
     def _dump(self, alias, config, engine, directory):
-        """Take one dump and move it into place. Returns the final path."""
+        """Take one dump and return ``(path, manifest contents)``.
+
+        The manifest contents are captured from the same snapshot as the dump:
+        the snapshot ``pg_dump --snapshot`` exports for PostgreSQL, and the
+        copied file itself for sqlite. A manifest read later would describe a
+        different instant on a live database.
+        """
         if engine == POSTGRES_ENGINE:
             return self._dump_postgres(alias, config, directory)
         return self._dump_sqlite(alias, config, directory)
@@ -326,45 +392,80 @@ class Command(BaseCommand):
         secrets = self._secrets(config)
         partial = Path(f"{destination}{PARTIAL_SUFFIX}")
         try:
-            with open(partial, "wb") as handle:
-                # stdout is the file, so the dump never passes through this
-                # process's memory or its own output buffer.
-                completed = subprocess.run(
-                    self._pg_argv(binary),
-                    stdout=handle,
-                    stderr=subprocess.PIPE,
-                    env=self._pg_environment(config),
-                    check=False,
-                )
-            if completed.returncode != 0:
-                raise CommandError(
-                    f"backup_db FAILED for connection '{alias}': pg_dump exited "
-                    f"{completed.returncode} and no dump was kept. "
-                    f"{self._pg_error(completed, secrets)}"
-                )
+            # Read the manifest on this transaction before the dump starts,
+            # so its ACCESS SHARE locks are held through pg_dump as well. A
+            # schema rewrite cannot then slip between the dump and the counts
+            # and leave the old snapshot reading a new, empty relfilenode.
+            # pg_dump uses the same exported snapshot. A queued migration can
+            # still make pg_dump wait behind it, but its native lock-wait
+            # timeout turns that into a failed backup, not an unbounded hang.
+            with artifact.pg_snapshot(alias) as (snapshot, cursor):
+                # The manifest reads below take the table locks, so their
+                # waits need the same bound as pg_dump's. SET LOCAL scopes
+                # it to this transaction; the native flag covers the child.
+                cursor.execute(f"SET LOCAL lock_timeout = {BACKUP_LOCK_TIMEOUT_MS}")
+                tables = self._count_tables_postgres(alias, cursor=cursor)
+                foreign_keys = artifact.fk_rows_from_cursor(cursor)
+                with open(partial, "wb") as handle:
+                    # stdout is the file, so the dump never passes through this
+                    # process's memory or its own output buffer.
+                    completed = subprocess.run(
+                        self._pg_argv(binary, snapshot=snapshot),
+                        stdout=handle,
+                        stderr=subprocess.PIPE,
+                        env=self._pg_environment(config),
+                        check=False,
+                    )
+                if completed.returncode != 0:
+                    raise CommandError(
+                        f"backup_db FAILED for connection '{alias}': pg_dump exited "
+                        f"{completed.returncode} and no dump was kept. "
+                        f"{self._pg_error(completed, secrets)}"
+                    )
             os.replace(partial, destination)
+        except CommandError:
+            self._discard_artifacts(destination)
+            raise
         except OSError as exc:
+            self._discard_artifacts(destination)
             raise CommandError(
                 f"backup_db could not write the dump for connection '{alias}' "
                 f"into '{directory}': {scrub(str(exc), secrets)}"
+            ) from exc
+        except Exception as exc:
+            self._discard_artifacts(destination)
+            raise CommandError(
+                f"backup_db FAILED for connection '{alias}': it could not take "
+                f"the dump and its manifest at one snapshot: "
+                f"{scrub(str(exc), secrets)}"
             ) from exc
         finally:
             if partial.exists():
                 # A partial dump must never look like a backup or become a
                 # retention candidate (the glob does not match `.partial`).
                 partial.unlink()
-        return destination
+        return destination, {"tables": tables, "foreign_keys": foreign_keys}
 
     @staticmethod
-    def _pg_argv(binary):
-        """``pg_dump`` flags only: the connection travels in libpq ``PG*`` env vars, so the process table cannot expose it; ``--no-password`` fails loudly instead of prompting."""
-        return [
+    def _pg_argv(binary, snapshot=None):
+        """``pg_dump`` flags only: the connection travels in libpq ``PG*`` env vars, so the process table cannot expose it; ``--no-password`` fails loudly instead of prompting.
+
+        ``--snapshot`` is what makes the dump and the manifest the same
+        instant: the id comes from the transaction that reads the counts.
+        ``--lock-wait-timeout`` is native to pg_dump; a ``PGOPTIONS``
+        lock_timeout is reset by the client's connection setup.
+        """
+        argv = [
             binary,
             "--format=custom",
             "--no-owner",
             "--no-privileges",
             "--no-password",
+            f"--lock-wait-timeout={BACKUP_LOCK_TIMEOUT_MS}",
         ]
+        if snapshot:
+            argv.append(f"--snapshot={snapshot}")
+        return argv
 
     @staticmethod
     def _pg_environment(config):
@@ -421,12 +522,144 @@ class Command(BaseCommand):
                     # The online backup API copies page by page, so the copy
                     # is consistent even while the app is writing.
                     reader.backup(writer)
+                    # Count the copy, not the live source: the copy is exactly
+                    # the snapshot this dump contains, while the source may
+                    # have taken more writes while the backup ran.
+                    tables = self._count_tables_sqlite_handle(writer)
             os.replace(partial, destination)
         except (sqlite3.Error, OSError) as exc:
+            self._discard_artifacts(destination)
             raise CommandError(
                 f"backup_db FAILED for connection '{alias}': {exc}"
             ) from exc
         finally:
             if partial.exists():
                 partial.unlink()
-        return destination
+        return destination, {"tables": tables, "foreign_keys": []}
+
+    @staticmethod
+    def _discard_artifacts(destination):
+        """Remove a dump and its manifest after a failed run.
+
+        ``scripts/backup.sh`` promises that a non-zero exit means no dump was
+        kept, so a dump whose manifest could not be written must not survive.
+        """
+        manifest = artifact.default_manifest_path(destination)
+        for path in (
+            manifest,
+            Path(f"{manifest}{PARTIAL_SUFFIX}"),
+            Path(f"{destination}{PARTIAL_SUFFIX}"),
+            Path(destination),
+        ):
+            try:
+                path.unlink()
+            except OSError:
+                continue
+
+    def _write_manifest(self, alias, destination, engine, tables, foreign_keys):
+        """Write the row counts the restore drill verifies the artifact against.
+
+        ``tables`` and ``foreign_keys`` were read from the dump's own snapshot
+        (see ``_dump``), so a write committed while the dump ran is in neither
+        half. Both are exact ``count(*)``, never a planner estimate, because
+        the drill compares them to a real count on the restored copy.
+        """
+        manifest = {
+            "schema": 1,
+            "stamp": utc_stamp(),
+            "artifact": Path(destination).name,
+            "artifact_sha256": artifact.file_sha256(destination),
+            "source_engine": self._engine_label(engine),
+            "database_alias": alias,
+            "tables": tables,
+            "foreign_keys": foreign_keys,
+        }
+        path = artifact.default_manifest_path(destination)
+        partial = Path(f"{path}{PARTIAL_SUFFIX}")
+        partial.write_text(
+            json.dumps(manifest, indent=1, sort_keys=True), encoding="utf-8"
+        )
+        os.replace(partial, path)
+        return path
+
+    def _count_tables(self, alias, engine):
+        if engine == POSTGRES_ENGINE:
+            return self._count_tables_postgres(alias)
+        return self._count_tables_sqlite(alias)
+
+    def _count_tables_postgres(self, alias, cursor=None):
+        """Exact counts for every ordinary table in the public schema.
+
+        With ``cursor`` the reads run on the caller's open snapshot, which is
+        what makes the manifest describe the same instant as the dump.
+        """
+        if cursor is not None:
+            names = artifact.cursor_scalar(
+                cursor,
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
+                "ORDER BY tablename",
+            )
+            tables = [line.strip() for line in names.splitlines() if line.strip()]
+            if not tables:
+                raise CommandError(
+                    f"backup_db wrote no manifest: connection '{alias}' has no "
+                    f"table in the public schema, so the drill would have "
+                    f"nothing to verify."
+                )
+            return artifact.parse_counts(
+                artifact.cursor_scalar(cursor, artifact.table_counts_sql(tables))
+            )
+        try:
+            names = artifact.psql_scalar(
+                settings.DATABASES[alias],
+                settings.DATABASES[alias].get("NAME"),
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
+                "ORDER BY tablename",
+            )
+        except artifact.ArtifactError as exc:
+            raise CommandError(
+                f"backup_db wrote no manifest: it cannot list the tables to count. {exc}"
+            ) from exc
+        tables = [line.strip() for line in names.splitlines() if line.strip()]
+        if not tables:
+            raise CommandError(
+                f"backup_db wrote no manifest: connection '{alias}' has no table "
+                f"in the public schema, so the drill would have nothing to verify."
+            )
+        try:
+            raw = artifact.psql_scalar(
+                settings.DATABASES[alias],
+                settings.DATABASES[alias].get("NAME"),
+                artifact.table_counts_sql(tables),
+            )
+        except artifact.ArtifactError as exc:
+            raise CommandError(
+                f"backup_db wrote no manifest: counting the tables failed. {exc}"
+            ) from exc
+        return artifact.parse_counts(raw)
+
+    @staticmethod
+    def _count_tables_sqlite_handle(handle):
+        tables = [
+            row[0]
+            for row in handle.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            )
+        ]
+        return {
+            table: handle.execute(
+                'SELECT count(*) FROM "%s"' % table.replace('"', '""')
+            ).fetchone()[0]
+            for table in tables
+        }
+
+    def _count_tables_sqlite(self, alias):
+        name = str((settings.DATABASES[alias] or {}).get("NAME") or "")
+        try:
+            with closing(sqlite3.connect(name)) as handle:
+                return self._count_tables_sqlite_handle(handle)
+        except sqlite3.Error as exc:
+            raise CommandError(
+                f"backup_db wrote no manifest: counting sqlite tables failed: {exc}"
+            ) from exc

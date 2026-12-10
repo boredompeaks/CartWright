@@ -26,10 +26,13 @@ def _seed_failures(count, minutes_ago=1):
     now = timezone.now()
     for i in range(count):
         marker = f"seed-{now.timestamp()}-{i}"
-        AuditEvent.record("payment.signature_rejected", detail={"seeded": marker})
-        AuditEvent.objects.filter(detail__seeded=marker).update(
-            created_at=now - timedelta(minutes=minutes_ago)
-        )
+        # The trail is append-only, so backdate at insert time through the
+        # auto_now_add clock rather than rewriting the row afterwards.
+        with mock.patch(
+            "django.db.models.fields.timezone.now",
+            return_value=now - timedelta(minutes=minutes_ago),
+        ):
+            AuditEvent.record("payment.signature_rejected", detail={"seeded": marker})
 
 
 @tag("alerts")

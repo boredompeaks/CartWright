@@ -999,7 +999,7 @@ class ApprovalTransactionBoundaryTests(TransactionTestCase):
         model_admin = admin.site._registry[RefundRequest]
         seen = {}
 
-        def fake_refund_payment(*, payment_id, amount, idempotency_key):
+        def fake_refund_payment(*, payment_id, amount, idempotency_key, currency=None):
             # This connection is in autocommit, so an open block here would be
             # the defect returning; and the status read is the committed one.
             seen["in_atomic_block"] = connection.in_atomic_block
