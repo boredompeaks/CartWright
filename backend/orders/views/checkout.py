@@ -453,12 +453,18 @@ def _scan_cart_lines(cart_items):
     The subtotal uses the public variant-derived price, so the order total,
     coupon math, and the OrderItem snapshots cannot disagree with the
     catalogue/cart price.
+
+    task: T-20261210-006
+    The resolved unit price per cart line is returned beside the subtotal
+    so the order writer snapshots the price this scan charged at, never a
+    second read that a mid-checkout catalogue edit could move.
     """
     unavailable = []
 
     delisted = []
 
     subtotal_amount = Decimal("0.00")
+    unit_prices = {}
 
     for cart_item in cart_items:
         product = cart_item.product
@@ -486,8 +492,9 @@ def _scan_cart_lines(cart_items):
             )
 
         subtotal_amount += price * cart_item.quantity
+        unit_prices[cart_item.id] = price
 
-    return delisted, unavailable, subtotal_amount
+    return delisted, unavailable, subtotal_amount, unit_prices
 
 
 def _cart_line_rejection(delisted, unavailable):
@@ -800,6 +807,20 @@ def _collapse_onto_duplicate(
     # candidate. A candidate another key already owns is a
     # different submission, so it falls through to the keyed probe
     # (and creation) instead of resolving this key to that order.
+    #
+    # task: T-20261210-006
+    # That fall-through must happen before the ownership check: a
+    # candidate bound to a different key is never disclosed or adopted
+    # here, so a cross-session caller naming its own key needs no proof
+    # against it. The proof guard below still covers the keyless
+    # adoption and same-key replay cases, and _replay_by_key re-checks
+    # proof when the submitted key itself matches.
+    if (
+        duplicate.idempotency_key is not None
+        and duplicate.idempotency_key != idempotency_key
+    ):
+        return None
+
     if _guest_replay_refused(user, request, duplicate, cart):
         logger.info(
             "Checkout idempotency: guest replay of order %s refused (no proof)",
@@ -1091,7 +1112,7 @@ def _bind_order_key(order, idempotency_key):
         order.save(update_fields=["idempotency_key"])
 
 
-def _snapshot_order_items(order, cart_items):
+def _snapshot_order_items(order, cart_items, unit_prices):
     """Freeze each cart line onto the order as an OrderItem row.
 
     Inventory, coupon usage, and cart cleanup occur only after the payment
@@ -1101,13 +1122,18 @@ def _snapshot_order_items(order, cart_items):
     task: T-20261206-002
     The frozen price is the same variant-derived public price the checkout
     total used; a named cart variant is frozen as the line's identity.
+
+    task: T-20261210-006
+    ``unit_prices`` is the scan's resolved price per cart line: the line is
+    frozen at the price the total charged, even if the catalogue moved
+    between the scan and this snapshot.
     """
     for cart_item in cart_items:
         product = cart_item.product
         variant = cart_item.variant
         quantity = cart_item.quantity
 
-        price = _public_unit_price(product)
+        price = unit_prices[cart_item.id]
 
         item_subtotal = price * quantity
 
@@ -1213,7 +1239,7 @@ def _place_order(request, idempotency_key):
     if rejection is not None:
         return rejection
 
-    delisted, unavailable, subtotal_amount = _scan_cart_lines(cart_items)
+    delisted, unavailable, subtotal_amount, unit_prices = _scan_cart_lines(cart_items)
 
     rejection = _cart_line_rejection(delisted, unavailable)
     if rejection is not None:
@@ -1242,6 +1268,7 @@ def _place_order(request, idempotency_key):
         merchandise_total,
         idempotency_key,
         request,
+        unit_prices,
     )
 
 
@@ -1257,6 +1284,7 @@ def _create_order_atomically(
     merchandise_total,
     idempotency_key,
     request,
+    unit_prices,
 ):
     """Create the order and its rows, or return the collapse/refusal response.
 
@@ -1319,7 +1347,7 @@ def _create_order_atomically(
 
             _bind_order_key(order, idempotency_key)
 
-            _snapshot_order_items(order, cart_items)
+            _snapshot_order_items(order, cart_items, unit_prices)
 
             # Mint the checkout's holds in this same block (helper above).
             _mint_order_reservations(order, cart_items, user)

@@ -99,6 +99,40 @@ class ReviewDerivedPriceTests(ApiTestCase):
         self.assertEqual(item.subtotal, Decimal("20.00"))
         self.assertEqual(order.total_amount, Decimal("20.00"))
 
+    def test_checkout_snapshot_keeps_the_scanned_price_when_it_changes_mid_checkout(
+        self,
+    ):
+        # task: T-20261210-006 — the variant price moves after the subtotal
+        # scan (the _price_delivery stage is the seam between scan and
+        # snapshot); the saved line must keep the scanned price the total
+        # was charged at, not the new catalogue price.
+        product = self.make_product(
+            name="Review Mid Checkout Price", price="100.00", stock=10
+        )
+        self.seed_session_cart([(product, 1)])
+        original_price_delivery = checkout_views._price_delivery
+
+        def price_delivery_changing_variant(*args, **kwargs):
+            variant = product.variants.first()
+            variant.price = Decimal("120.00")
+            variant.save(update_fields=["price"])
+            return original_price_delivery(*args, **kwargs)
+
+        with patch.object(
+            checkout_views, "_price_delivery", price_delivery_changing_variant
+        ):
+            res = self.checkout()
+
+        self.assertEqual(res.status_code, 201, res.data)
+        variant = product.variants.first()
+        variant.refresh_from_db()
+        self.assertEqual(variant.price, Decimal("120.00"))
+        order = Order.objects.get(id=res.data["id"])
+        item = order.items.get()
+        self.assertEqual(item.price, Decimal("100.00"))
+        self.assertEqual(item.subtotal, Decimal("100.00"))
+        self.assertEqual(order.total_amount, Decimal("100.00"))
+
 
 @tag("orders")
 class ReviewCouponSubtotalBoundaryTests(ApiTestCase):
@@ -261,6 +295,22 @@ class ReviewGuestReplayProofTests(ApiTestCase):
         earlier = self.post(self.guest, key="review-key-001")
         self.assertEqual(earlier.status_code, 200, earlier.data)
         self.assertEqual(earlier.data["id"], first.data["id"])
+
+    def test_a_different_key_from_another_session_creates_a_new_order(self):
+        # task: T-20261210-006 — a candidate bound to key A is a different
+        # submission from key B, so a cross-session B mints its own order
+        # instead of being refused as an unproven replay of A's order.
+        first = self.place(key="review-key-A01")
+
+        second = self.post(self.second_session(), key="review-key-B02")
+
+        self.assertEqual(second.status_code, 201, second.data)
+        self.assertNotEqual(second.data["id"], first.data["id"])
+        self.assertEqual(Order.objects.count(), 2)
+        first_order = Order.objects.get(id=first.data["id"])
+        self.assertEqual(first_order.idempotency_key, "review-key-A01")
+        second_order = Order.objects.get(id=second.data["id"])
+        self.assertEqual(second_order.idempotency_key, "review-key-B02")
 
     def test_a_keyless_cross_session_keyed_replay_does_not_bind_the_order(self):
         first = self.place()

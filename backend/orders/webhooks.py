@@ -502,6 +502,12 @@ def _apply_captured(event, body):
             order.stock_reservations.filter(
                 status=StockReservation.Status.ACTIVE
             ).update(status=StockReservation.Status.RELEASED)
+            # task: T-20261210-006 — binding this payment is what a refund
+            # recorded before capture was waiting for; reconcile it here,
+            # inside the order transaction, exactly as the applied-capture
+            # path does. A refused event is never replayed, so skipping
+            # this would leave the refundable balance overstated.
+            _reconcile_recorded_refunds(order, gateway_payment_id)
             return PaymentEvent.Outcome.REFUSED
 
         order.status = target_status

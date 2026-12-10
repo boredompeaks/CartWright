@@ -2832,6 +2832,60 @@ class CouponCaptureLimitTests(WebhookTestCase):
         self.assertEqual(event.detail["coupon_id"], coupon.pk)
         self.assertEqual(self.over_limit_events().count(), 0)
 
+    def test_an_early_refund_is_reconciled_when_a_coupon_refused_capture_binds(self):
+        # task: T-20261210-006 — the refund delivery lands before the
+        # payment is bound, so it is recorded without a ledger row; the
+        # coupon-refused (held) capture binds the payment and must
+        # reconcile that recorded refund in the same transaction.
+        order = self.make_pending_order(
+            total="1000.00", gateway_order="order_HELD_EARLY", gateway_payment=None
+        )
+        coupon = self.make_coupon(code="HELDEARLY", usage_limit=1, used_count=1)
+        self.add_item(order, quantity=1)
+        self.attach_coupon(order, coupon)
+
+        early = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_HELD_EARLY",
+                            "payment_id": "pay_HELD_EARLY",
+                            "amount": 20000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_HELD_EARLY",
+        )
+
+        self.assertEqual(early.status_code, 200)
+        self.assertFalse(Refund.objects.exists())
+
+        captured = self.deliver(
+            self.capture_event(order, payment_id="pay_HELD_EARLY", amount_minor=100000),
+            event_id="evt_CAPTURE_HELD_EARLY",
+        )
+
+        self.assertEqual(captured.status_code, 200)
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_CAPTURE_HELD_EARLY").outcome,
+            PaymentEvent.Outcome.REFUSED,
+        )
+        self.assertEqual(Refund.objects.count(), 1)
+        refund = Refund.objects.get()
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_HELD_EARLY")
+        self.assertEqual(refund.amount, Decimal("200.00"))
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(order.razorpay_payment_id, "pay_HELD_EARLY")
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("800.00"))
+
 
 class SaleCommitServiceTests(WebhookTestCase):
     def test_committing_twice_decrements_once(self):

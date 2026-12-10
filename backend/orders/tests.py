@@ -1957,6 +1957,61 @@ class BusinessEventTimestampTests(OrderTestBase):
         order.refresh_from_db()
         self.assertEqual(order.cancelled_at, first_cancelled_at)
 
+    def test_admin_bulk_cancel_spares_a_pending_order_with_a_held_capture(self):
+        # task: T-20261210-006 — pending-plus-captured is held money, not an
+        # unpaid order, so the bulk unpaid-cancel must skip it under the
+        # lock and leave it for the refund seam.
+        order = self.create_order()
+        Order.objects.filter(pk=order.pk).update(
+            payment_status="captured",
+            razorpay_payment_id="pay_HELD_BULK",
+            paid_at=timezone.now(),
+        )
+
+        res = self._run_admin_action("cancel_pending", [order])
+
+        self.assertEqual(res.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertIsNone(order.cancelled_at)
+        self.assertIsNotNone(order.paid_at)
+
+    def test_admin_change_form_cancel_spares_a_pending_order_with_a_held_capture(self):
+        # task: T-20261210-006 — the change form is a third staff door to
+        # the same cancellation; it must refuse the pending-plus-captured
+        # move exactly like the API and bulk doors.
+        self._admin_login()
+        order = self.create_order()
+        Order.objects.filter(pk=order.pk).update(
+            payment_status="captured",
+            razorpay_payment_id="pay_HELD_FORM",
+            paid_at=timezone.now(),
+        )
+        res = self.client.post(
+            f"/admin/orders/order/{order.id}/change/",
+            {
+                "user": order.user_id,
+                "full_name": order.full_name,
+                "phone": order.phone,
+                "address": order.address,
+                "city": order.city,
+                "state": order.state,
+                "pincode": order.pincode,
+                "status": "cancelled",
+                "_save": "Save",
+                "items-TOTAL_FORMS": "0",
+                "items-INITIAL_FORMS": "0",
+                "items-MIN_NUM_FORMS": "0",
+                "items-MAX_NUM_FORMS": "1000",
+            },
+            follow=True,
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("captured payment is held", res.content.decode().lower())
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertIsNone(order.cancelled_at)
+
     def test_admin_change_form_cancel_stamps_cancelled_at(self):
         self._admin_login()
         order = Order.objects.create(
@@ -2296,6 +2351,27 @@ class AdminOrdersApiTests(ApiTestCase):
         paid.refresh_from_db()
         self.assertEqual(paid.status, "confirmed")
         self.assertIsNone(paid.cancelled_at)
+
+    def test_cancel_rejects_a_pending_order_with_a_held_capture(self):
+        # task: T-20261210-006 — a coupon-refused capture leaves the order
+        # pending with captured money; the unpaid-cancel door must refuse
+        # it and point at the refund seam instead of cancelling as unpaid.
+        held = self._make_order(
+            self.buyer,
+            status="pending",
+            payment_status="captured",
+            razorpay_payment_id="pay_HELD_CANCEL",
+            paid_at=timezone.now(),
+        )
+        support = self._user_with_role("supp", ROLE_SUPPORT)
+        self.client.force_authenticate(support)
+        res = self.client.post(f"{self.LIST_URL}{held.id}/cancel/")
+        self.assertEqual(res.status_code, 409, res.data)
+        self.assertEqual(res.data["code"], "conflict")
+        self.assertIn("refund", res.data["error"])
+        held.refresh_from_db()
+        self.assertEqual(held.status, "pending")
+        self.assertIsNone(held.cancelled_at)
 
     def test_cancel_rejects_delivered_order(self):
         delivered = self._make_order(self.buyer, status="delivered")

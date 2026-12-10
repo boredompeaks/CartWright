@@ -62,6 +62,7 @@ from .returns import (
 # The fulfilment-dimension mapping and the trigger vocabulary for the writers.
 from .state import (
     ALLOWED_TRANSITIONS,
+    CAPTURED_MONEY_PAYMENT_STATUSES,
     FULFILMENT_QUEUE_STATUSES,
     TRIGGER_ADMIN_BULK_ACTION,
     TRIGGER_ADMIN_CHANGE_FORM,
@@ -427,6 +428,22 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         the bulk action cannot disagree about why a move was refused. A
         legal cancellation stamps ``cancelled_at`` here, exactly once.
         """
+        # task: T-20261210-006 — the change form must not cancel a
+        # pending-plus-captured order as unpaid either; its captured
+        # money returns through the refund seam, like the API door.
+        if (
+            old == "pending"
+            and obj.status == "cancelled"
+            and obj.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES
+        ):
+            self.message_user(
+                request,
+                f"Order #{obj.pk}: cannot cancel — a captured payment is "
+                f"held against this order. Issue a refund via "
+                f"POST /api/admin/orders/<id>/refund/.",
+                messages.ERROR,
+            )
+            return True
         if not transition_allowed(old, obj.status):
             allowed = ", ".join(sorted(ALLOWED_TRANSITIONS[old])) or "nothing"
             self.message_user(
@@ -611,7 +628,15 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         if action_name != "cancel_pending":
             return {}
         orders = list(objects)
-        cancelable = [order for order in orders if order.status == "pending"]
+        # task: T-20261210-006 — a pending order holding captured money is
+        # not cancelable as unpaid, so the confirmation must not promise
+        # its cancellation.
+        cancelable = [
+            order
+            for order in orders
+            if order.status == "pending"
+            and order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES
+        ]
         # Money stays Decimal end to end and is quantized before rendering;
         # currencies are listed rather than assumed (the denomination is a
         # setting, not a constant).
@@ -628,14 +653,24 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         }
 
     def _cancel_confirmation_row(self, order):
-        pending = order.status == "pending"
+        # task: T-20261210-006 — a pending row holding captured money is
+        # skipped like a paid row, with its own reason naming the refund.
+        held = (
+            order.status == "pending"
+            and order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES
+        )
+        pending = order.status == "pending" and not held
         # A row is skipped because it is NOT pending, and only one of those
         # reasons is "it is paid": an already-cancelled order must not be told
         # it was paid.
         unchanged_reason = (
             "(already cancelled)"
             if order.status == "cancelled"
-            else "(paid, never cancelled here)"
+            else (
+                "(captured payment held — refund it, never cancelled here)"
+                if held
+                else "(paid, never cancelled here)"
+            )
         )
         return {
             "label": str(order),
@@ -678,6 +713,12 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 # design, so it is skipped, never swept.
                 for order in self._locked_orders(queryset, unpaid_pks):
                     if order.status != "pending":
+                        continue
+                    # task: T-20261210-006 — pending-plus-captured holds
+                    # real money, so it is skipped here under the lock
+                    # (the skipped message routes it to the refund seam)
+                    # rather than cancelled as unpaid.
+                    if order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES:
                         continue
                     _append_status_event(
                         order,
