@@ -24,7 +24,7 @@ from django.urls import resolve, reverse
 from accounts.views import register
 from cart.views import cart_detail
 from ops.views import api_settings, audit_log, dashboard
-from orders.views import create_order
+from orders.views.checkout import create_order
 from orders.webhooks import razorpay_webhook
 from products.views import product_list
 

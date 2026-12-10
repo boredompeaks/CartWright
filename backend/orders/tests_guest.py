@@ -21,7 +21,7 @@ from common.testing import ApiTestCase
 from orders.models import Order, OrderItem, OrderStatusEvent, PaymentEvent, Refund
 from orders.serializers import OrderSerializer
 from orders.state import TRIGGER_ORDER_CREATE
-from orders.views import GUEST_TOKEN_HEADER, create_order
+from orders.views.checkout import GUEST_TOKEN_HEADER, create_order
 from products.models import StockMovement, StockReservation
 
 GUEST_EMAIL = "guest@example.com"
