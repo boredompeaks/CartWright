@@ -815,10 +815,7 @@ def _collapse_onto_duplicate(
     # against it. The proof guard below still covers the keyless
     # adoption and same-key replay cases, and _replay_by_key re-checks
     # proof when the submitted key itself matches.
-    if (
-        duplicate.idempotency_key is not None
-        and duplicate.idempotency_key != idempotency_key
-    ):
+    if duplicate.idempotency_key not in (None, idempotency_key):
         return None
 
     if _guest_replay_refused(user, request, duplicate, cart):

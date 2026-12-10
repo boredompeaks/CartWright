@@ -299,18 +299,47 @@ class ReviewGuestReplayProofTests(ApiTestCase):
     def test_a_different_key_from_another_session_creates_a_new_order(self):
         # task: T-20261210-006 — a candidate bound to key A is a different
         # submission from key B, so a cross-session B mints its own order
-        # instead of being refused as an unproven replay of A's order.
-        first = self.place(key="review-key-A01")
+        # instead of being refused as an unproven replay of A's order. A
+        # still-keyless candidate keeps the ownership guard, so a
+        # cross-session keyed replay of it stays a uniform miss.
+        with self.subTest(case="different key creates a new order"):
+            first = self.place(key="review-key-A01")
 
-        second = self.post(self.second_session(), key="review-key-B02")
+            second = self.post(self.second_session(), key="review-key-B02")
 
-        self.assertEqual(second.status_code, 201, second.data)
-        self.assertNotEqual(second.data["id"], first.data["id"])
-        self.assertEqual(Order.objects.count(), 2)
-        first_order = Order.objects.get(id=first.data["id"])
-        self.assertEqual(first_order.idempotency_key, "review-key-A01")
-        second_order = Order.objects.get(id=second.data["id"])
-        self.assertEqual(second_order.idempotency_key, "review-key-B02")
+            self.assertEqual(second.status_code, 201, second.data)
+            self.assertNotEqual(second.data["id"], first.data["id"])
+            self.assertEqual(Order.objects.count(), 2)
+            first_order = Order.objects.get(id=first.data["id"])
+            self.assertEqual(first_order.idempotency_key, "review-key-A01")
+            second_order = Order.objects.get(id=second.data["id"])
+            self.assertEqual(second_order.idempotency_key, "review-key-B02")
+
+        with self.subTest(case="keyless candidate still needs ownership proof"):
+            product = self.make_product(
+                name="Review Keyless Guard", price="50.00", stock=5
+            )
+            first_client = self.fresh_client()
+            self.seed_session_cart([(product, 1)], client=first_client)
+            created = first_client.post(
+                "/api/orders/checkout/",
+                self.checkout_payload(guest_email=GUEST_EMAIL),
+                format="json",
+            )
+            self.assertEqual(created.status_code, 201, created.data)
+
+            second_client = self.fresh_client()
+            self.seed_session_cart([(product, 1)], client=second_client)
+            replay = second_client.post(
+                "/api/orders/checkout/",
+                self.checkout_payload(guest_email=GUEST_EMAIL),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="review-key-guard",
+            )
+
+            self.assertEqual(replay.status_code, 404, replay.data)
+            keyless_order = Order.objects.get(id=created.data["id"])
+            self.assertIsNone(keyless_order.idempotency_key)
 
     def test_a_keyless_cross_session_keyed_replay_does_not_bind_the_order(self):
         first = self.place()

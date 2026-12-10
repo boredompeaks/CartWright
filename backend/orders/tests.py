@@ -2012,6 +2012,97 @@ class BusinessEventTimestampTests(OrderTestBase):
         self.assertEqual(order.status, "pending")
         self.assertIsNone(order.cancelled_at)
 
+        # A confirmed order keeps the machine's own refusal on this door:
+        # the held guard answers only the pending shape.
+        confirmed = Order.objects.create(
+            user=self.buyer,
+            full_name="TS Buyer",
+            phone="9876543210",
+            address="1 Timeline Way",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            status="confirmed",
+            payment_status="captured",
+            razorpay_payment_id="pay_CONFIRMED_FORM",
+            total_amount=Decimal("10.00"),
+        )
+        res = self.client.post(
+            f"/admin/orders/order/{confirmed.id}/change/",
+            {
+                "user": confirmed.user_id,
+                "full_name": confirmed.full_name,
+                "phone": confirmed.phone,
+                "address": confirmed.address,
+                "city": confirmed.city,
+                "state": confirmed.state,
+                "pincode": confirmed.pincode,
+                "status": "cancelled",
+                "_save": "Save",
+                "items-TOTAL_FORMS": "0",
+                "items-INITIAL_FORMS": "0",
+                "items-MIN_NUM_FORMS": "0",
+                "items-MAX_NUM_FORMS": "1000",
+            },
+            follow=True,
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("cannot move from", res.content.decode().lower())
+        self.assertNotIn("captured payment is held", res.content.decode().lower())
+        confirmed.refresh_from_db()
+        self.assertEqual(confirmed.status, "confirmed")
+
+    def test_cancel_confirmation_does_not_promise_cancelling_a_held_capture(self):
+        # task: T-20261210-006 — the bulk confirmation summary is part of
+        # the bulk door: a pending-plus-captured row must be reported as
+        # skipped for refund, never as about to be cancelled unpaid.
+        from django.contrib.admin.sites import AdminSite
+
+        def bare(status, payment_status, total):
+            return Order.objects.create(
+                user=self.buyer,
+                full_name="Held Buyer",
+                phone="9876543210",
+                address="1 Queue Lane",
+                city="Mumbai",
+                state="Maharashtra",
+                pincode="400001",
+                status=status,
+                payment_status=payment_status,
+                total_amount=Decimal(total),
+            )
+
+        unpaid = bare("pending", "pending", "100.00")
+        held = bare("pending", "captured", "200.00")
+        paid = bare("confirmed", "captured", "300.00")
+        cancelled = bare("cancelled", "pending", "400.00")
+
+        details = OrderAdmin(Order, AdminSite()).confirmation_details(
+            None, "cancel_pending", [unpaid, held, paid, cancelled]
+        )
+
+        self.assertEqual(
+            details["summary"],
+            f"1 of 4 selected order(s) will be cancelled, totalling 100.00 "
+            f"{unpaid.currency}",
+        )
+        self.assertEqual(
+            [row["fields"][2] for row in details["rows"]],
+            [
+                ("Resulting state", "pending → cancelled"),
+                (
+                    "Resulting state",
+                    "pending → unchanged (captured payment held — refund it, "
+                    "never cancelled here)",
+                ),
+                (
+                    "Resulting state",
+                    "confirmed → unchanged (paid, never cancelled here)",
+                ),
+                ("Resulting state", "cancelled → unchanged (already cancelled)"),
+            ],
+        )
+
     def test_admin_change_form_cancel_stamps_cancelled_at(self):
         self._admin_login()
         order = Order.objects.create(
@@ -2372,6 +2463,21 @@ class AdminOrdersApiTests(ApiTestCase):
         held.refresh_from_db()
         self.assertEqual(held.status, "pending")
         self.assertIsNone(held.cancelled_at)
+
+        # A confirmed paid order keeps the machine's own refusal wording:
+        # the held-capture guard answers only the pending shape.
+        paid = self._make_order(
+            self.buyer,
+            status="confirmed",
+            payment_status="captured",
+            razorpay_payment_id="pay_PAID_CANCEL",
+        )
+        res = self.client.post(f"{self.LIST_URL}{paid.id}/cancel/")
+        self.assertEqual(res.status_code, 409, res.data)
+        self.assertIn("cannot be cancelled from status 'confirmed'", res.data["error"])
+        self.assertNotIn("held against", res.data["error"])
+        paid.refresh_from_db()
+        self.assertEqual(paid.status, "confirmed")
 
     def test_cancel_rejects_delivered_order(self):
         delivered = self._make_order(self.buyer, status="delivered")
