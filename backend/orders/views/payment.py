@@ -24,10 +24,10 @@ from common.models import AuditEvent
 
 # verify_payment releases the holds create_order minted; the sale itself is
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
-from products.models import StockReservation, products
+from products.models import StockReservation
 
 from ..inventory import StockUnavailable, commit_order_sale
-from ..models import Coupon, Order, OrderStatusEvent
+from ..models import Order, OrderStatusEvent
 
 # Failed-verify audit trigger and payment-dimension transition gate.
 from ..state import (
@@ -45,6 +45,26 @@ logger = logging.getLogger(__name__)
 # The unique constraint on razorpay_order_id is the concurrency authority; the
 # bounded loop turns a lost race into reuse of the winner's committed id.
 PAYMENT_INTENT_ATTEMPTS = 3
+
+
+class _CouponUnavailable(Exception):
+    """The order's coupon no longer satisfies the callback's capture policy."""
+
+    def __init__(self, coupon):
+        self.coupon = coupon
+        super().__init__("The coupon is no longer valid")
+
+
+def _capture_coupon_guard(coupon):
+    """The customer callback's validity policy, run under the coupon row lock."""
+    now = timezone.now()
+    if (
+        not coupon.active
+        or now < coupon.valid_from
+        or now > coupon.valid_until
+        or (coupon.usage_limit is not None and coupon.used_count >= coupon.usage_limit)
+    ):
+        raise _CouponUnavailable(coupon)
 
 
 def _maintenance_gated_before_auth(view):
@@ -340,98 +360,13 @@ def verify_payment(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        order_items = list(order.items.all())
-        product_ids = [item.product_id for item in order_items]
-        # Ascending id is a total lock order: an unordered ``id__in`` let the
-        # plan pick a sequence, so two carts sharing products could deadlock.
-        locked_products = {
-            product.id: product
-            for product in products.objects.select_for_update()
-            .filter(id__in=product_ids)
-            .order_by("id")
-        }
-
-        for item in order_items:
-            product = locked_products.get(item.product_id)
-            if product is None or product.stock < item.quantity:
-                AuditEvent.record(
-                    AuditEvent.EventType.PAYMENT_STOCK_CONFLICT,
-                    actor=request.user,
-                    order=order,
-                    detail={
-                        "product_id": item.product_id,
-                        "requested": item.quantity,
-                        "available": product.stock if product else 0,
-                    },
-                )
-
-                # A lost checkout race, not an attack: INFO.
-                logger.info(
-                    "Payment verify failed: order %s stock conflict "
-                    "(product %s requested %s, available %s)",
-                    order.id,
-                    item.product_id,
-                    item.quantity,
-                    product.stock if product else 0,
-                )
-
-                # The oversell race's loser: release this attempt's holds now,
-                # not at the TTL sweep; the order stays pending and retryable.
-                order.stock_reservations.filter(
-                    status=StockReservation.Status.ACTIVE
-                ).update(status=StockReservation.Status.RELEASED)
-
-                return Response(
-                    {
-                        "error": "An item is no longer available in the requested quantity"
-                    },
-                    status=status.HTTP_409_CONFLICT,
-                )
-
-        # Lock the coupon on its own row: ``coupon`` is nullable, so a joined
-        # FOR UPDATE becomes an outer join PostgreSQL rejects (SQLite hides it).
-        coupon = None
-        if order.coupon_id is not None:
-            coupon = Coupon.objects.select_for_update().get(pk=order.coupon_id)
-            now = timezone.now()
-            if (
-                not coupon.active
-                or now < coupon.valid_from
-                or now > coupon.valid_until
-                or (
-                    coupon.usage_limit is not None
-                    and coupon.used_count >= coupon.usage_limit
-                )
-            ):
-                AuditEvent.record(
-                    AuditEvent.EventType.PAYMENT_COUPON_INVALID,
-                    actor=request.user,
-                    order=order,
-                    detail={"coupon_id": coupon.pk},
-                )
-
-                # Same race shape as the stock conflict: INFO.
-                logger.info(
-                    "Payment verify failed: order %s coupon %s no longer valid",
-                    order.id,
-                    coupon.pk,
-                )
-
-                # Failed checkout precondition: release the holds; the order
-                # stays pending and retryable.
-                order.stock_reservations.filter(
-                    status=StockReservation.Status.ACTIVE
-                ).update(status=StockReservation.Status.RELEASED)
-
-                return Response(
-                    {"error": "The coupon is no longer valid"},
-                    status=status.HTTP_409_CONFLICT,
-                )
-
         # The ONE sale writer (holds -> CONVERTED, stock decrement, ledger),
-        # shared with the webhook; its locked re-check prevents overselling.
+        # shared with the webhook. It locks Order -> products id ASC ->
+        # coupon and enforces canonical ATS; this callback supplies only
+        # its own coupon validity policy.
+        product_ids = list(order.items.values_list("product_id", flat=True))
         try:
-            commit_order_sale(order)
+            commit_order_sale(order, coupon_guard=_capture_coupon_guard)
         except StockUnavailable as unavailable:
             AuditEvent.record(
                 AuditEvent.EventType.PAYMENT_STOCK_CONFLICT,
@@ -459,6 +394,31 @@ def verify_payment(request):
 
             return Response(
                 {"error": "An item is no longer available in the requested quantity"},
+                status=status.HTTP_409_CONFLICT,
+            )
+        except _CouponUnavailable as unavailable:
+            AuditEvent.record(
+                AuditEvent.EventType.PAYMENT_COUPON_INVALID,
+                actor=request.user,
+                order=order,
+                detail={"coupon_id": unavailable.coupon.pk},
+            )
+
+            # Same race shape as the stock conflict: INFO.
+            logger.info(
+                "Payment verify failed: order %s coupon %s no longer valid",
+                order.id,
+                unavailable.coupon.pk,
+            )
+
+            # Failed checkout precondition: release the holds; the order
+            # stays pending and retryable.
+            order.stock_reservations.filter(
+                status=StockReservation.Status.ACTIVE
+            ).update(status=StockReservation.Status.RELEASED)
+
+            return Response(
+                {"error": "The coupon is no longer valid"},
                 status=status.HTTP_409_CONFLICT,
             )
 

@@ -31,6 +31,7 @@ from products.models import StockReservation
 # cost stays out of the client's hands.
 from shipping.pricing import ShippingUnavailable, quote_shipping
 
+from ..inventory import StockUnavailable, lock_available_products
 from ..maintenance import maintenance_active
 from ..models import Coupon, Order, OrderItem, OrderStatusEvent
 from ..serializers import CouponPreviewSerializer, OrderSerializer, money_string
@@ -251,8 +252,9 @@ def _generate_order_number():
 
 def _mint_order_reservations(order, lines, user):
     """Mint one time-limited hold per order line inside the caller's atomic
-    block, so a rollback leaves no hold. Deliberately lock-free: verify_payment's
-    locked re-check remains the oversell authority."""
+    block, so a rollback leaves no hold. The caller has already locked the
+    products and enforced available-to-sell, so the mint itself is the
+    serialization point's write, not another check."""
     for line in lines:
         try:
             # Savepoint: a lost (order, product) mint race rolls back only this
@@ -348,9 +350,12 @@ def _scan_cart_lines(cart_items):
 
     SPEC-6-01 [6.2.22]: a cart line that outlasted its stock (stock can
     drop after the item was added) must not become an order the customer
-    can pay for. This gate is advisory and read-only -- stock can still
-    change between create and pay, so verify_payment re-checks under a
-    row lock before decrementing; that remains the authoritative backstop.
+    can pay for. This gate is advisory and read-only, and deliberately
+    reads raw on-hand only: the canonical ATS figure (net of holds and
+    safety stock) is decided under product row locks inside the creation
+    block, with the capture writer as the late-capture backstop. An
+    advisory 400 here still catches a line whose quantity exceeds physical
+    stock without making an unlocked holds read a second authority.
 
     MERCHANT-DELIST: a line whose product was taken off sale after it was
     added is not buyable at ANY quantity, so it is collected for its own
@@ -1064,8 +1069,6 @@ def _create_order_atomically(
                 user, guest_email, body, coupon, discount_amount, shipping
             )
 
-            _reserve_coupon(coupon, order)
-
             # Bind the cart to the order in the same transaction so the capture
             # path (even a later webhook with no session) can find and empty it.
             cart.order = order
@@ -1077,8 +1080,19 @@ def _create_order_atomically(
 
             _snapshot_order_items(order, cart_items)
 
+            # Lock the products in id order and enforce the canonical ATS
+            # figure before any hold exists. This is the oversell gate:
+            # concurrent checkouts serialize on these rows, and the loser
+            # is refused before a payment intent can exist.
+            order_lines = list(order.items.select_related("product").all())
+            lock_available_products(order_lines, exclude_order=order)
+
             # Mint the checkout's holds in this same block (helper above).
-            _mint_order_reservations(order, cart_items, user)
+            _mint_order_reservations(order, order_lines, user)
+
+            # Product locks precede the coupon lock, preserving the shared
+            # Cart -> Order -> Product id ASC -> Coupon hierarchy.
+            _reserve_coupon(coupon, order)
 
             _record_order_trail(user, order, cart_items, coupon, shipping)
 
@@ -1088,6 +1102,19 @@ def _create_order_atomically(
         return Response(
             {"error": str(exc)},
             status=status.HTTP_400_BAD_REQUEST,
+        )
+    except StockUnavailable as exc:
+        # The product rows serialized the overlapping checkouts; the loser's
+        # order and holds rolled back, so no payment intent can be created.
+        logger.info(
+            "Checkout refused: product %s requested %s, available %s",
+            exc.product_id,
+            exc.requested,
+            exc.available,
+        )
+        return Response(
+            {"error": "An item is no longer available in the requested quantity"},
+            status=status.HTTP_409_CONFLICT,
         )
     except _CouponUsageUnavailable as exc:
         # The order row is the reservation and it rolled back with the block, so

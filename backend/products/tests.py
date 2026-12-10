@@ -1122,9 +1122,11 @@ EXPECTED_PRODUCT_FIELDS = [
     "created_at",
 ]
 
-# is_active and free_shipping are deliberately NOT exposed on the public payload: is_active is
-# delist state (a bare flag would leak existence), and no storefront badge consumes free_shipping.
-SERIALIZER_EXCLUDED_FIELDS = {"is_active", "free_shipping"}
+# is_active, free_shipping and safety_stock are deliberately NOT exposed on the
+# public payload: is_active is delist state (a bare flag would leak existence),
+# no storefront badge consumes free_shipping, and safety stock is internal
+# inventory policy.
+SERIALIZER_EXCLUDED_FIELDS = {"is_active", "free_shipping", "safety_stock"}
 
 
 @tag("products")
@@ -1484,6 +1486,32 @@ class StockReservationModelTests(ApiTestCase):
         )
         fields.update(overrides)
         return StockReservation.objects.create(**fields)
+
+    def test_available_to_sell_is_on_hand_minus_safety_and_live_holds(self):
+        self.product.stock = 10
+        self.product.safety_stock = 2
+        self.product.save(update_fields=["stock", "safety_stock"])
+        live = self.make_reservation(quantity=3)
+        self.make_reservation(
+            order=self.make_order(),
+            quantity=4,
+            expires_at=timezone.now() - timedelta(seconds=1),
+        )
+        self.make_reservation(
+            order=self.make_order(),
+            quantity=1,
+            status=StockReservation.Status.RELEASED,
+        )
+
+        self.assertEqual(self.product.available_to_sell(), 5)
+        self.assertEqual(
+            self.product.available_to_sell(exclude_order=live.order),
+            8,
+        )
+
+    def test_available_to_sell_defaults_to_zero_safety_stock(self):
+        self.assertEqual(self.product.safety_stock, 0)
+        self.assertEqual(self.product.available_to_sell(), 10)
 
     def test_field_set_is_pinned(self):
         """Section 12.1 prescribes this core; a new column must force a conscious decision here, never auto-appear."""
