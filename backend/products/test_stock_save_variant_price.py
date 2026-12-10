@@ -49,9 +49,16 @@ class StockOnlySaveVariantPriceTests(TestCase):
         variant.refresh_from_db()
         self.assertIsNone(variant.price)
 
-        # Direct sync with no argument exercises the price_changed
-        # default: a genuine price change must still reach the variant.
+        # A genuine price change through save() must still sync.
         product.price = Decimal("7.00")
+        product.save()
+
+        variant.refresh_from_db()
+        self.assertEqual(variant.price, Decimal("7.00"))
+
+        # Direct sync with no argument exercises the price_changed
+        # default on its own (task: T-20261210-004).
+        ProductVariant.objects.filter(pk=variant.pk).update(price=None)
         product._sync_single_variant()
 
         variant.refresh_from_db()
