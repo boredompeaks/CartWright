@@ -1,9 +1,20 @@
-# Deploy OpenNext frontend to Cloudflare Worker on push to feat/add-frontend.
+# Deploy OpenNext frontend to Cloudflare Worker (production environment).
+#
+# #60: a push to feat/add-frontend must NEVER deploy to production. The push
+# trigger names only protected/release refs -- spec-comp (the release half of
+# deploy.yml's RELEASE_BRANCHES default; master stays excluded there too,
+# released by promotion) and main -- and the deploy job repeats that ref
+# allow-list as a job-level `if`, so even a manual workflow_dispatch from a
+# feature ref is skipped. Production deploys therefore originate only from a
+# protected/release ref (push, or workflow_dispatch run from such a ref),
+# behind the production environment's configured reviewers. Mirrors the
+# deploy.yml precedent: an explicit branch allow-list plus the production
+# environment on the deploy job.
 name: frontend-deploy
 
 on:
   push:
-    branches: [feat/add-frontend]
+    branches: [spec-comp, main]
     paths: ["frontend/**", ".github/workflows/frontend-deploy.yml"]
   workflow_dispatch:
 
@@ -16,8 +27,15 @@ permissions:
 
 jobs:
   deploy:
+    # Defense in depth behind the push branch filter: a dispatch (or any
+    # future trigger) from a non-release ref -- feat/add-frontend included --
+    # is skipped at job level and can never reach the production environment.
+    if: github.ref == 'refs/heads/spec-comp' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment: production
+    # Reviewers on this environment are the human gate for manual deploys;
+    # they are configured in repo settings, not in YAML.
+    environment:
+      name: production
     defaults:
       run:
         working-directory: frontend

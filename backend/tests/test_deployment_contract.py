@@ -15,6 +15,7 @@ COMPOSE = "docker-compose.yml"
 PROCFILE = "Procfile"
 RELEASE = "scripts/release.sh"
 DEPLOY_WORKFLOW = ".github/workflows/deploy.yml"
+FRONTEND_DEPLOY_WORKFLOW = ".github/workflows/frontend-deploy.yml"
 BACKEND_TESTS_WORKFLOW = ".github/workflows/backend-tests.yml"
 RUNBOOK = "backend/docs/deploy-runbook.md"
 
@@ -396,6 +397,78 @@ class DeployWorkflowTests(SimpleTestCase):
         self.assertIn("set -euo pipefail", self.code)
         self.assertIn("needs.gate.outputs.sha", self.code)
         self.assertIn("checkout --quiet --detach", self.code)
+
+    def test_workflow_run_gate_keeps_branch_and_conclusion_conditions(self):
+        # Regression guard (#60, deploy.yml half already fixed): a red
+        # backend-tests run and a non-release branch must both be refused.
+        self.assertIn("vars.DEPLOY_BRANCHES", self.code)
+        self.assertIn("RUN_EVENT: ${{ github.event.workflow_run.event }}", self.code)
+        self.assertIn('"$RUN_EVENT" != "push"', self.code)
+        self.assertIn(
+            "RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}", self.code
+        )
+        self.assertIn(
+            "RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}", self.code
+        )
+        self.assertIn('"$RUN_CONCLUSION" != "success"', self.code)
+        self.assertIn("needs.gate.outputs.allow == 'true'", self.code)
+
+
+class FrontendDeployWorkflowTests(SimpleTestCase):
+    # #60 invariant: a push to a feature/integration branch can never deploy
+    # the frontend to the production environment. Prod deploys originate only
+    # from a protected/release ref (spec-comp -- the release half of
+    # deploy.yml's RELEASE_BRANCHES default -- or main) via push, or a manual
+    # workflow_dispatch from such a ref, with the production environment's
+    # reviewers as the human gate. feat/add-frontend is in neither list.
+    PROTECTED_REFS = ("refs/heads/spec-comp", "refs/heads/main")
+
+    def setUp(self):
+        self.text = read(FRONTEND_DEPLOY_WORKFLOW)
+        self.code = "\n".join(code_lines(self.text))
+
+    def push_branches(self):
+        match = re.search(
+            r"^\s{2}push:\s*\n(?:^\s.*\n)*?\s{4}branches:\s*\[([^\]]*)\]",
+            self.code,
+            re.M,
+        )
+        assert match, "frontend-deploy.yml push trigger must pin explicit branches"
+        return [b.strip().strip("'\"") for b in match.group(1).split(",") if b.strip()]
+
+    def test_push_trigger_never_includes_the_feature_branch(self):
+        branches = self.push_branches()
+        self.assertNotIn("feat/add-frontend", branches)
+        for branch in ("spec-comp", "main"):
+            with self.subTest(branch=branch):
+                self.assertIn(branch, branches)
+
+    def test_manual_dispatch_stays_available_from_protected_refs_only(self):
+        self.assertIn("workflow_dispatch:", self.code)
+        job_if = re.search(r"^\s{4}if:\s*(.+)$", self.code, re.M)
+        self.assertIsNotNone(job_if, "the deploy job must carry a job-level if gate")
+        condition = job_if.group(1)
+        for ref in self.PROTECTED_REFS:
+            with self.subTest(ref=ref):
+                self.assertIn(f"github.ref == '{ref}'", condition)
+        self.assertNotIn("feat/add-frontend", condition)
+
+    def test_deploy_job_targets_the_production_environment(self):
+        self.assertRegex(
+            self.code,
+            r"environment:\s*\n\s+name:\s*production|environment:\s*production",
+        )
+        self.assertIn("npx wrangler deploy", self.code)
+
+    def test_no_other_workflow_deploys_the_frontend(self):
+        workflows = REPO_ROOT / ".github" / "workflows"
+        offenders = [
+            path.name
+            for path in sorted(workflows.glob("*.yml"))
+            if path.name != "frontend-deploy.yml"
+            and "wrangler deploy" in path.read_text(encoding="utf-8")
+        ]
+        self.assertEqual(offenders, [], f"unexpected frontend deployers: {offenders}")
 
 
 class BackendTestsGateTests(SimpleTestCase):
