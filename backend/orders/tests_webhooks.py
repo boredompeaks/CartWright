@@ -1699,6 +1699,8 @@ class RefundEventTests(WebhookTestCase):
         staff = self.make_user("refund-staff-same")
         staff.is_staff = True
         staff.save(update_fields=["is_staff"])
+        staff.refresh_from_db()
+        self.assertTrue(staff.is_staff)
         request = RequestFactory().post("/")
         request.user = staff
 
@@ -1800,6 +1802,8 @@ class RefundEventTests(WebhookTestCase):
         staff = self.make_user("refund-staff-echo")
         staff.is_staff = True
         staff.save(update_fields=["is_staff"])
+        staff.refresh_from_db()
+        self.assertTrue(staff.is_staff)
         request = RequestFactory().post("/")
         request.user = staff
         client = self.razorpay_mock()
