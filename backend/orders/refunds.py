@@ -9,10 +9,11 @@ Two layers, one committed boundary:
 * :func:`issue_refund` is the issuance core: validation, the reservation, the
   balance gate, the gateway call, the payment-dimension move, the timestamp
   and the privileged-action record. It exists so the DRF seam
-  (``orders.views.refund.admin_order_refund``) and the admin actions
+  (``orders.views.refund.admin_order_refund``), the admin actions
   (``orders.admin.OrderAdmin.issue_refund`` and
-  ``RefundRequestAdmin.approve_requests``) run the SAME writer rather than
-  copies that can drift about what may be refunded or what a retry does.
+  ``RefundRequestAdmin.approve_requests``) and the return-approval hook
+  (``orders.returns``) run the SAME writer rather than copies that can
+  drift about what may be refunded or what a retry does.
 
 The boundary is deliberately split across transactions:
 
@@ -238,7 +239,7 @@ def reserve_refund(
 ):
     """Reserve refundable balance for one gateway attempt.
 
-    This is the ONE admission path for all three surfaces. It runs inside its
+    This is the ONE admission path for every refund surface. It runs inside its
     own ``transaction.atomic()``: the Order row is locked, the balance is
     recomputed (PROCESSED money plus active PENDING reservations), and the
     PENDING reservation is committed before the lock is released. The gateway
@@ -460,7 +461,7 @@ def issue_refund(
     actor, so the row and its privileged-action record can never name
     different people. ``amount`` may be ``None`` (refund the remaining
     balance) or any value the API accepted before; it is parsed and
-    quantized here so both callers share one money rule.
+    quantized here so every caller shares one money rule.
 
     Durability boundary: :func:`reserve_refund` commits the PENDING
     reservation (and its ``reserved_until``) in its own transaction, the
@@ -648,6 +649,34 @@ def issue_refund(
     )
 
 
+def apply_refund_to_payment(order, *, now=None):
+    """Move ``order``'s payment dimension for one settled refund.
+
+    The refund writer and the refund webhook both land here, so an
+    out-of-band refund and a seam-issued refund leave the order in the same
+    state: the resulting PROCESSED total decides ``refunded`` versus
+    ``partially_refunded``, and ``refunded_at`` is stamped once. The machine's
+    edge table is the gate, so an order whose payment state never reached
+    captured money (pending, failed) is not advanced into a refund state by
+    an event the provider should not have sent for it; the Refund row still
+    records what the provider reported for reconciliation.
+
+    Returns the field names the caller must persist (empty when the machine
+    refuses the move), so the caller can keep one ``update_fields`` list.
+    """
+    refunded_total = Refund.refunded_total(order)
+    target = (
+        "refunded"
+        if refunded_total >= quantize_money(order.total_amount)
+        else "partially_refunded"
+    )
+    if not payment_transition_allowed(order.payment_status, target):
+        return []
+    order.payment_status = target
+    order.refunded_at = order.refunded_at or now or timezone.now()
+    return ["payment_status", "refunded_at"]
+
+
 def _settle_refund(
     *,
     reservation,
@@ -668,6 +697,37 @@ def _settle_refund(
     with transaction.atomic():
         order = Order.objects.select_for_update().get(pk=reservation.order.pk)
         now = timezone.now()
+        # A webhook for this very refund may already have bound the provider
+        # id to another row: the oldest same-amount pending reservation
+        # (which need not be this attempt) or a fresh echo row. Coalesce
+        # under the order lock before settlement writes the id, so the
+        # unique constraint cannot reject a settlement whose money the
+        # provider already moved: restore a wrongly adopted reservation to
+        # PENDING (its own gateway call is still in flight) and drop a
+        # fresh echo row, leaving the id on the attempt that called.
+        echoed = (
+            Refund.objects.filter(order=order, gateway_refund_id=gateway_refund_id)
+            .exclude(pk=refund.pk)
+            .first()
+        )
+        if echoed is not None:
+            logger.critical(
+                "Refund %s settled under gateway id %s already bound to "
+                "refund %s by webhook; coalescing onto the settled attempt.",
+                refund.pk,
+                gateway_refund_id,
+                echoed.pk,
+            )
+            if echoed.idempotency_key is not None:
+                Refund.objects.filter(pk=echoed.pk).update(
+                    status=Refund.Status.PENDING,
+                    gateway_refund_id=None,
+                    reserved_until=now + RESERVATION_TTL,
+                    failure_code=None,
+                    updated_at=now,
+                )
+            else:
+                echoed.delete()
         updated = Refund.objects.filter(
             pk=refund.pk,
             status=Refund.Status.PENDING,
@@ -696,23 +756,14 @@ def _settle_refund(
             )
 
         refund = Refund.objects.get(pk=refund.pk)
-        refunded_total = Refund.refunded_total(order)
-        # [R-10.1] The balance gate is what chooses between the two refund
-        # values the eligibility gate above proved reachable: nothing left to
-        # refund -> refunded, some money still refundable ->
-        # partially_refunded. Both are declared edges in
-        # PAYMENT_ALLOWED_TRANSITIONS from every state this writer admits,
-        # and the gate above is what guarantees the order can never overshoot
-        # the captured amount.
-        order.payment_status = (
-            "refunded"
-            if refunded_total >= quantize_money(order.total_amount)
-            else "partially_refunded"
-        )
-        # [R-8.16] The business-event stamp the refund section was named for;
-        # the is-none guard keeps a set event time immutable.
-        order.refunded_at = order.refunded_at or now
-        order.save(update_fields=["payment_status", "refunded_at"])
+        # [R-8.16] The payment dimension and the business-event stamp move
+        # together through the shared refund-settlement helper, so a seam
+        # refund and a webhook-reported refund cannot disagree about what
+        # "refunded" means. The machine edge was proved reachable by the
+        # balance gate above; the helper asks it again at write time.
+        payment_fields = apply_refund_to_payment(order, now=now)
+        if payment_fields:
+            order.save(update_fields=payment_fields)
 
         receipt = RefundReceipt(refund=refund, order=order, replayed=False)
 

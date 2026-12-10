@@ -1382,6 +1382,31 @@ class OrderLifecycleSyncTests(ShipmentTestCase):
         self.assertEqual(event.actor, self.support)
         self.assertEqual(event.trigger, "admin_change_form")
 
+    def test_dispatch_stamps_the_shipping_event_timestamps(self):
+        order = self._order_in("confirmed")
+        shipment = self._parcel(order)
+
+        self._advance(shipment, Shipment.Status.DISPATCHED)
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertIsNotNone(order.shipped_at)
+        self.assertIsNotNone(order.fulfilled_at)
+        self.assertIsNone(order.delivered_at)
+
+    def test_arrival_stamps_the_delivery_event_timestamp(self):
+        order = self._order_in("confirmed")
+        shipment = self._parcel(order)
+        self._advance(shipment, Shipment.Status.DISPATCHED)
+
+        self._advance(shipment, Shipment.Status.DELIVERED)
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, "delivered")
+        self.assertIsNotNone(order.shipped_at)
+        self.assertIsNotNone(order.fulfilled_at)
+        self.assertIsNotNone(order.delivered_at)
+
     def test_an_in_transit_parcel_ships_its_confirmed_order(self):
         order = self._order_in("confirmed")
         shipment = self._parcel(order)

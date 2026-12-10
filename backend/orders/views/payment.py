@@ -6,6 +6,7 @@ the gateway webhook."""
 
 import logging
 from decimal import Decimal
+from functools import wraps
 
 import razorpay
 from django.conf import settings
@@ -14,6 +15,7 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes, throttle_scope
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 
 from cart.models import Cart
@@ -35,14 +37,37 @@ from ..state import (
     payment_transition_allowed,
 )
 
-# Checkout owns the maintenance gate both write doors share.
-from .checkout import _maintenance_gated
+# Checkout owns the HTTP adapter for the shared maintenance policy.
+from .checkout import _maintenance_gated, _maintenance_refusal
 
 logger = logging.getLogger(__name__)
 
 # The unique constraint on razorpay_order_id is the concurrency authority; the
 # bounded loop turns a lost race into reuse of the winner's committed id.
 PAYMENT_INTENT_ATTEMPTS = 3
+
+
+def _maintenance_gated_before_auth(view):
+    """Answer the store-wide maintenance refusal before DRF authenticates.
+
+    ``_maintenance_gated`` runs inside dispatch, after the permission classes,
+    so an anonymous payment request is a 401 before the maintenance state is
+    read. Maintenance is one store-wide answer, so this outer wrapper renders
+    the same refusal first; the error-envelope middleware wraps it exactly as
+    it wraps the inner one. task: T-20261206-005
+    """
+
+    @wraps(view)
+    def guarded(request, *args, **kwargs):
+        refusal = _maintenance_refusal()
+        if refusal is None:
+            return view(request, *args, **kwargs)
+        refusal.accepted_renderer = JSONRenderer()
+        refusal.accepted_media_type = JSONRenderer.media_type
+        refusal.renderer_context = {}
+        return refusal.render()
+
+    return guarded
 
 
 def _object_body(data):
@@ -52,6 +77,7 @@ def _object_body(data):
     return data if isinstance(data, dict) else {}
 
 
+@_maintenance_gated_before_auth
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 @throttle_scope("payment")
@@ -143,8 +169,12 @@ def create_payment(request):
     )
 
 
+@_maintenance_gated_before_auth
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
+# The gate runs before signature verification, order lookup or any write:
+# a closed store records no payment attempt and confirms no order.
+@_maintenance_gated
 def verify_payment(request):
 
     body = _object_body(request.data)

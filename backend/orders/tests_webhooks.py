@@ -3,9 +3,13 @@ import hmac
 import json
 from datetime import timedelta
 from decimal import Decimal
+from io import StringIO
 from unittest.mock import patch
 
+import razorpay
+from django.apps import apps
 from django.core import mail
+from django.core.management import call_command
 from django.db import IntegrityError, transaction
 from django.db.models.query import QuerySet
 from django.test import override_settings
@@ -510,6 +514,452 @@ class ReplayProtectionTests(WebhookTestCase):
         second = PaymentEvent.objects.get(event_id="evt_TEST0002")
         self.assertEqual(second.outcome, PaymentEvent.Outcome.REFUSED)
         self.assertEqual(PaymentEvent.objects.count(), 2)
+
+
+class MaintenanceModeWebhookTests(WebhookTestCase):
+    """A closed store records a signed capture but moves no money; the stored
+    delivery is replayed through the same handler when it reopens."""
+
+    def _set_maintenance(self, active):
+        # Same app-registry read as the gate: the orders layer may not import
+        # ops directly.
+        row = apps.get_model("ops", "SiteSettings").load()
+        row.maintenance_mode = active
+        row.save()
+        return row
+
+    def test_capture_is_recorded_and_not_applied_under_maintenance(self):
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+
+        response = self.deliver(self.capture_event(order), event_id="evt_MAINT_DEFER")
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["outcome"], PaymentEvent.Outcome.RECORDED)
+        event = PaymentEvent.objects.get(event_id="evt_MAINT_DEFER")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.RECORDED)
+        self.assertEqual(event.order, order)
+        self.assertEqual(event.amount, Decimal("1200.50"))
+        self.assertEqual(event.gateway_payment_id, "pay_TEST9")
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(order.payment_status, "pending")
+        self.assertIsNone(order.paid_at)
+        self.assertFalse(OrderStatusEvent.objects.exists())
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type__in=[
+                    AuditEvent.EventType.PAYMENT_VERIFIED,
+                    AuditEvent.EventType.ORDER_PAID,
+                ]
+            ).exists()
+        )
+        self.assertFalse(NotificationOutbox.objects.exists())
+
+    def test_recorded_capture_replays_through_the_same_handler(self):
+        # Imported here, not at module scope: the base tree has no replay
+        # symbol, and this test must fail by assertion there, not by
+        # collection error.
+        from orders import webhooks as webhook_module
+
+        self.assertTrue(hasattr(webhook_module, "replay_recorded_event"))
+        replay = webhook_module.replay_recorded_event
+
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_MAINT_REPLAY")
+        event = PaymentEvent.objects.get(event_id="evt_MAINT_REPLAY")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.RECORDED)
+
+        self._set_maintenance(False)
+        outcome = replay(event)
+
+        self.assertEqual(outcome, PaymentEvent.Outcome.APPLIED)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        event.refresh_from_db()
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.APPLIED)
+
+        # The replay is the same idempotent handler: a second drain of the
+        # same row has no second effect.
+        self.assertEqual(replay(event), PaymentEvent.Outcome.APPLIED)
+        self.assertEqual(OrderStatusEvent.objects.count(), 1)
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.ORDER_PAID
+            ).count(),
+            1,
+        )
+
+    def test_redelivery_after_maintenance_reconciles_the_recorded_capture(self):
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        first = self.deliver(self.capture_event(order), event_id="evt_MAINT_RETRY")
+        self.assertEqual(first.json()["outcome"], PaymentEvent.Outcome.RECORDED)
+
+        self._set_maintenance(False)
+        second = self.deliver(self.capture_event(order), event_id="evt_MAINT_RETRY")
+
+        self.assertEqual(second.status_code, 200, second.content)
+        self.assertEqual(second.json()["status"], "duplicate")
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_MAINT_RETRY").outcome,
+            PaymentEvent.Outcome.APPLIED,
+        )
+        self.assertEqual(OrderStatusEvent.objects.count(), 1)
+
+    def test_drain_command_replays_a_recorded_capture_once(self):
+        from django.core.management import call_command, get_commands
+
+        self.assertIn("drain_recorded_captures", get_commands())
+
+        order = self.make_pending_order()
+        product = self.add_item(order, quantity=2)
+        hold = self.hold_for(order, product, quantity=2)
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_MAINT_DRAIN")
+        self._set_maintenance(False)
+
+        first = StringIO()
+        call_command("drain_recorded_captures", stdout=first)
+
+        self.assertIn(
+            "examined 1 recorded capture(s); applied 1; failed 0",
+            first.getvalue(),
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_MAINT_DRAIN").outcome,
+            PaymentEvent.Outcome.APPLIED,
+        )
+        self.assertEqual(OrderStatusEvent.objects.count(), 1)
+        product.refresh_from_db()
+        hold.refresh_from_db()
+        self.assertEqual(product.stock, 8)
+        self.assertEqual(hold.status, StockReservation.Status.CONVERTED)
+        movement = StockMovement.objects.get()
+        self.assertEqual(movement.product, product)
+        self.assertEqual(movement.delta, -2)
+        self.assertEqual(movement.stock_after, 8)
+        self.assertEqual(
+            NotificationOutbox.objects.filter(
+                event_type=AuditEvent.EventType.ORDER_PAID
+            ).count(),
+            1,
+        )
+
+        # The row is no longer RECORDED, so the next tick is a clean no-op.
+        second = StringIO()
+        call_command("drain_recorded_captures", stdout=second)
+
+        self.assertIn(
+            "examined 0 recorded capture(s); applied 0; failed 0",
+            second.getvalue(),
+        )
+        self.assertEqual(OrderStatusEvent.objects.count(), 1)
+        self.assertEqual(StockMovement.objects.count(), 1)
+        self.assertEqual(
+            NotificationOutbox.objects.filter(
+                event_type=AuditEvent.EventType.ORDER_PAID
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.ORDER_PAID
+            ).count(),
+            1,
+        )
+
+    def test_drain_does_nothing_while_maintenance_is_active(self):
+        from django.core.management import call_command, get_commands
+
+        self.assertIn("drain_recorded_captures", get_commands())
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_MAINT_CLOSED")
+        from orders import replay as replay_module
+
+        with patch.object(replay_module, "replay_recorded_event") as replay:
+            out = StringIO()
+            call_command("drain_recorded_captures", stdout=out)
+
+        replay.assert_not_called()
+        self.assertIn("maintenance is active", out.getvalue())
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_MAINT_CLOSED").outcome,
+            PaymentEvent.Outcome.RECORDED,
+        )
+
+    def test_drain_only_replays_capture_events(self):
+        from django.core.management import call_command, get_commands
+
+        self.assertIn("drain_recorded_captures", get_commands())
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_CAPTURE_ONLY")
+        self._set_maintenance(False)
+        PaymentEvent.objects.create(
+            event_id="evt_REFUND_RECORDED_ONLY",
+            event_type="refund.processed",
+            payload={},
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+        from orders import replay as replay_module
+
+        with patch.object(
+            replay_module,
+            "replay_recorded_event",
+            wraps=replay_module.replay_recorded_event,
+        ) as replay:
+            call_command("drain_recorded_captures", stdout=StringIO())
+
+        self.assertEqual(
+            [call.args[0].event_id for call in replay.call_args_list],
+            ["evt_CAPTURE_ONLY"],
+        )
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_REFUND_RECORDED_ONLY").outcome,
+            PaymentEvent.Outcome.RECORDED,
+        )
+
+    def test_drain_continues_past_a_poison_recorded_event(self):
+        from django.core.management import call_command, get_commands
+
+        self.assertIn("drain_recorded_captures", get_commands())
+        poisoned = self.make_pending_order(
+            username="poisoned", gateway_order="order_POISON"
+        )
+        survivor = self.make_pending_order(
+            username="survivor", gateway_order="order_SURVIVOR"
+        )
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(poisoned), event_id="evt_POISON_RECORDED")
+        self.deliver(self.capture_event(survivor), event_id="evt_SURVIVOR")
+        self._set_maintenance(False)
+        from orders import replay as replay_module
+
+        real_replay = replay_module.replay_recorded_event
+
+        def selective(event):
+            if event.event_id == "evt_POISON_RECORDED":
+                raise RuntimeError("poison row")
+            return real_replay(event)
+
+        out = StringIO()
+        with patch.object(
+            replay_module, "replay_recorded_event", side_effect=selective
+        ):
+            with self.assertLogs(replay_module.logger, level="ERROR") as logs:
+                call_command("drain_recorded_captures", stdout=out)
+
+        self.assertIn(
+            "examined 2 recorded capture(s); applied 1; failed 1",
+            out.getvalue(),
+        )
+        self.assertIn("evt_POISON_RECORDED", "\n".join(logs.output))
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_POISON_RECORDED").outcome,
+            PaymentEvent.Outcome.RECORDED,
+        )
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_SURVIVOR").outcome,
+            PaymentEvent.Outcome.APPLIED,
+        )
+        poisoned.refresh_from_db()
+        survivor.refresh_from_db()
+        self.assertEqual(poisoned.payment_status, "pending")
+        self.assertEqual(survivor.payment_status, "captured")
+
+    def test_replay_locks_the_event_row_before_rechecking_outcome(self):
+        from orders import webhooks as webhook_module
+
+        self.assertTrue(hasattr(webhook_module, "replay_recorded_event"))
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_MAINT_LOCK")
+        event = PaymentEvent.objects.get(event_id="evt_MAINT_LOCK")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.RECORDED)
+        self._set_maintenance(False)
+
+        with _LockedReadRecorder() as recorded:
+            outcome = webhook_module.replay_recorded_event(event)
+
+        self.assertEqual(outcome, PaymentEvent.Outcome.APPLIED)
+        locks = recorded.for_table(PaymentEvent._meta.db_table)
+        self.assertEqual(len(locks), 1)
+        self.assertEqual(locks[0], ())
+
+    def test_replay_leaves_an_already_decided_event_untouched(self):
+        from orders import webhooks as webhook_module
+
+        self.assertTrue(hasattr(webhook_module, "replay_recorded_event"))
+        event = PaymentEvent.objects.create(
+            event_id="evt_ALREADY_APPLIED",
+            event_type="payment.captured",
+            payload={},
+            outcome=PaymentEvent.Outcome.APPLIED,
+        )
+
+        with patch.object(webhook_module, "_apply_event") as apply_event:
+            self.assertEqual(
+                webhook_module.replay_recorded_event(event),
+                PaymentEvent.Outcome.APPLIED,
+            )
+
+        apply_event.assert_not_called()
+
+    def test_beat_schedule_and_task_invoke_the_drain(self):
+        import os
+        import tempfile
+
+        from celery import current_app
+        from celery.beat import Service
+        from django.conf import settings
+
+        self.assertTrue(hasattr(settings, "CELERY_BEAT_EXTRA_SCHEDULE"))
+        self.assertNotIn("drain_recorded_captures", settings.CELERY_BEAT_SCHEDULE)
+        self.assertIn("drain_recorded_captures", settings.CELERY_BEAT_EXTRA_SCHEDULE)
+        entry = settings.CELERY_BEAT_EXTRA_SCHEDULE["drain_recorded_captures"]
+        self.assertEqual(entry["task"], "orders.tasks.drain_recorded_captures")
+        self.assertEqual(settings.CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS, 60)
+        self.assertEqual(entry["schedule"].run_every, timedelta(seconds=60))
+
+        # Real Service startup: Celery builds and merges the base schedule
+        # before it emits beat_init, so the drain must be added to the live
+        # scheduler there; a direct signal with a fake sender proves nothing.
+        class StopBeat(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            service = Service(
+                app=current_app,
+                schedule_filename=os.path.join(tmp, "celerybeat-schedule"),
+            )
+            # Keep the scheduler open after the interrupted start so the
+            # persisted entries can be read, then close it explicitly.
+            with patch.object(service, "sync"):
+                with patch("celery.beat.Scheduler.tick", side_effect=StopBeat):
+                    with self.assertRaises(StopBeat):
+                        service.start()
+                scheduled = dict(service.scheduler.schedule)
+            service.scheduler.close()
+
+        self.assertIn("expire_reservations", scheduled)
+        self.assertIn("drain_notification_outbox", scheduled)
+        self.assertIn("purge_notification_outbox", scheduled)
+        self.assertIn("drain_recorded_captures", scheduled)
+        self.assertEqual(
+            scheduled["drain_recorded_captures"].task,
+            "orders.tasks.drain_recorded_captures",
+        )
+
+        from orders import tasks as order_tasks
+
+        with patch.object(order_tasks, "call_command") as call_command_mock:
+            order_tasks.drain_recorded_captures()
+
+        call_command_mock.assert_called_once_with(
+            "drain_recorded_captures", verbosity=0
+        )
+
+
+class MaintenanceReplayCommandTests(WebhookTestCase):
+    """The operator's reopening command drains recorded captures through the
+    same idempotent handler and is safe to repeat."""
+
+    def _set_maintenance(self, active):
+        row = apps.get_model("ops", "SiteSettings").load()
+        row.maintenance_mode = active
+        row.save()
+        return row
+
+    def test_dry_run_lists_recorded_captures_without_writing(self):
+        from django.core.management import get_commands
+
+        self.assertIn("replay_maintenance_captures", get_commands())
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_MAINT_CMD")
+
+        out = StringIO()
+        call_command("replay_maintenance_captures", "--dry-run", stdout=out)
+
+        self.assertIn("evt_MAINT_CMD", out.getvalue())
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_MAINT_CMD").outcome,
+            PaymentEvent.Outcome.RECORDED,
+        )
+
+    def test_command_replays_recorded_captures_once(self):
+        from django.core.management import get_commands
+
+        self.assertIn("replay_maintenance_captures", get_commands())
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_MAINT_CMD_APPLY")
+        self._set_maintenance(False)
+
+        out = StringIO()
+        call_command("replay_maintenance_captures", stdout=out)
+
+        self.assertIn("applied=1", out.getvalue())
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "captured")
+
+        # A second run has nothing left to drain.
+        again = StringIO()
+        call_command("replay_maintenance_captures", stdout=again)
+        self.assertIn("applied=0", again.getvalue())
+        self.assertIn("still_recorded=0", again.getvalue())
+
+    def test_manual_replay_is_safe_while_maintenance_is_still_on(self):
+        from django.core.management import get_commands
+
+        self.assertIn("replay_maintenance_captures", get_commands())
+        order = self.make_pending_order()
+        self._set_maintenance(True)
+        self.deliver(self.capture_event(order), event_id="evt_MANUAL_CLOSED")
+
+        out = StringIO()
+        call_command("replay_maintenance_captures", stdout=out)
+
+        # The manual command delegates with respect_maintenance=False, so the
+        # shared handler sees the row and returns it to the queue; it does not
+        # apply money while the store is closed.
+        self.assertIn("applied=0", out.getvalue())
+        self.assertIn("still_recorded=1", out.getvalue())
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_MANUAL_CLOSED").outcome,
+            PaymentEvent.Outcome.RECORDED,
+        )
+
+    def test_core_defaults_to_the_maintenance_noop(self):
+        from django.core.management import get_commands
+
+        self.assertIn("drain_recorded_captures", get_commands())
+        from orders.replay import replay_recorded_captures
+
+        self._set_maintenance(True)
+        counts = replay_recorded_captures()
+
+        self.assertTrue(counts["maintenance"])
+        self.assertEqual(counts["examined"], 0)
 
 
 class CaptureReconciliationTests(WebhookTestCase):
@@ -1028,10 +1478,17 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(event.order, order)
         self.assertEqual(event.gateway_payment_id, "pay_TEST9")
         self.assertEqual(event.amount, Decimal("1200.50"))
-        self.assertFalse(Refund.objects.exists())
+        refund = Refund.objects.get()
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_TEST1")
+        self.assertEqual(refund.amount, Decimal("1200.50"))
+        self.assertEqual(refund.kind, Refund.Kind.FULL)
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        self.assertIsNone(refund.actor)
         order.refresh_from_db()
-        self.assertEqual(order.payment_status, "captured")
-        self.assertIsNone(order.refunded_at)
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertIsNotNone(order.refunded_at)
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
 
     def test_real_envelope_refund_echo_binds_the_payment(self):
         order = self.make_pending_order(gateway_payment="pay_TEST9")
@@ -1060,7 +1517,11 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(event.order, order)
         self.assertEqual(event.gateway_payment_id, "pay_TEST9")
         self.assertEqual(event.amount, Decimal("1200.50"))
-        self.assertFalse(Refund.objects.exists())
+        refund = Refund.objects.get()
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_REAL1")
+        self.assertEqual(refund.amount, Decimal("1200.50"))
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
 
     def test_provider_spelling_of_a_settled_refund_is_also_recorded(self):
         order = self.make_pending_order(gateway_payment="pay_TEST9")
@@ -1087,7 +1548,596 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(event.order, order)
         self.assertEqual(event.gateway_payment_id, "pay_TEST9")
         self.assertEqual(event.amount, Decimal("50.00"))
+        refund = Refund.objects.get()
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_TEST2")
+        self.assertEqual(refund.amount, Decimal("50.00"))
+        self.assertEqual(refund.kind, Refund.Kind.PARTIAL)
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+
+    def test_a_partial_out_of_band_refund_reduces_the_returnable_balance(self):
+        order = self.make_pending_order(gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+
+        response = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_OOB_PARTIAL",
+                            "payment_id": "pay_TEST9",
+                            "amount": 50000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_OOB_PARTIAL",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Refund.objects.count(), 1)
+        refund = Refund.objects.get()
+        self.assertEqual(refund.gateway_refund_id, "rfnd_OOB_PARTIAL")
+        self.assertEqual(refund.amount, Decimal("500.00"))
+        self.assertEqual(refund.kind, Refund.Kind.PARTIAL)
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        self.assertIsNone(refund.actor)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertIsNotNone(order.refunded_at)
+        self.assertEqual(order.refundable_remaining, Decimal("700.50"))
+
+    def test_the_bindable_refund_contract_is_explicit(self):
+        self.assertTrue(
+            hasattr(Order, "stamp_fulfilment_event"),
+            "fulfilment timestamp writer missing",
+        )
+        from orders.webhooks import _bindable_refund
+
+        self.assertTrue(_bindable_refund("pay_X", "rfnd_X", Decimal("10.00")))
+        self.assertFalse(_bindable_refund("", "rfnd_X", Decimal("10.00")))
+        self.assertFalse(_bindable_refund("pay_X", "", Decimal("10.00")))
+        self.assertFalse(_bindable_refund("pay_X", "rfnd_X", None))
+        self.assertFalse(_bindable_refund("pay_X", "r" * 101, Decimal("10.00")))
+
+    def test_duplicate_refund_deliveries_with_different_event_ids_keep_one_row(self):
+        order = self.make_pending_order(gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+        body = {
+            "event": "payment.refunded",
+            "payload": {
+                "refund": {
+                    "entity": {
+                        "id": "rfnd_DUP",
+                        "payment_id": "pay_TEST9",
+                        "amount": 120050,
+                        "status": "processed",
+                    }
+                }
+            },
+        }
+
+        first = self.deliver(body, event_id="evt_REFUND_DUP_A")
+        second = self.deliver(body, event_id="evt_REFUND_DUP_B")
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(PaymentEvent.objects.count(), 2)
+        self.assertEqual(Refund.objects.count(), 1)
+        refund = Refund.objects.get()
+        self.assertEqual(refund.gateway_refund_id, "rfnd_DUP")
+        self.assertEqual(refund.amount, Decimal("1200.50"))
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def test_a_webhook_echo_adopts_the_pending_refund_reservation(self):
+        order = self.make_pending_order(gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+        pending = Refund.objects.create(
+            order=order,
+            amount=Decimal("1200.50"),
+            reason="Return request #77: Damaged in transit",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PENDING,
+            idempotency_key="return-request-77",
+            reserved_until=timezone.now() + timedelta(minutes=10),
+        )
+        self.assertGreater(pending.reserved_until, timezone.now())
+
+        response = self.deliver(
+            {
+                "event": "refund.processed",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_ECHO",
+                            "payment_id": "pay_TEST9",
+                            "amount": 120050,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_ECHO",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Refund.objects.count(), 1)
+        refund = Refund.objects.get()
+        self.assertEqual(refund.pk, pending.pk)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_ECHO")
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(refund.idempotency_key, "return-request-77")
+        self.assertIsNone(refund.reserved_until)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def test_a_same_amount_webhook_echo_settles_the_attempt_that_called(self):
+        # Two equal partial refunds are in flight. The second attempt's
+        # webhook arrives before its gateway response and binds the provider
+        # id to the oldest same-amount reservation (the first attempt).
+        # Settlement of the attempt that actually called must coalesce that
+        # binding instead of dying on the unique provider id after the
+        # provider already moved the money.
+        from django.test import RequestFactory
+
+        from orders.refunds import issue_refund, reserve_refund
+
+        order = self.make_pending_order(total="1000.00", gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+        staff = self.make_user("refund-staff-same")
+        staff.is_staff = True
+        staff.save(update_fields=["is_staff"])
+        staff.refresh_from_db()
+        self.assertTrue(staff.is_staff)
+        request = RequestFactory().post("/")
+        request.user = staff
+
+        first = reserve_refund(
+            request,
+            order_id=order.pk,
+            amount=Decimal("200.00"),
+            reason="First partial refund",
+            idempotency_key="partial-a",
+        ).refund
+        observed = {}
+
+        def gateway_side_effect(*args, **kwargs):
+            response = self.deliver(
+                {
+                    "event": "payment.refunded",
+                    "payload": {
+                        "refund": {
+                            "entity": {
+                                "id": "rfnd_B",
+                                "payment_id": "pay_TEST9",
+                                "amount": 20000,
+                                "status": "processed",
+                            }
+                        }
+                    },
+                },
+                event_id="evt_SAME_B",
+            )
+            observed["webhook_status"] = response.status_code
+            adopted = Refund.objects.get(pk=first.pk)
+            observed["adopted_status"] = adopted.status
+            observed["adopted_gateway"] = adopted.gateway_refund_id
+            return {"id": "rfnd_B"}
+
+        client = self.razorpay_mock()
+        client.refund.create.side_effect = gateway_side_effect
+        receipt = issue_refund(
+            request,
+            order_id=order.pk,
+            amount=Decimal("200.00"),
+            reason="Second partial refund",
+            idempotency_key="partial-b",
+            source="API",
+        )
+
+        self.assertEqual(observed["webhook_status"], 200)
+        self.assertEqual(observed["adopted_status"], Refund.Status.PROCESSED)
+        self.assertEqual(observed["adopted_gateway"], "rfnd_B")
+        self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_B")
+        self.assertEqual(receipt.refund.amount, Decimal("200.00"))
+        first.refresh_from_db()
+        self.assertEqual(first.status, Refund.Status.PENDING)
+        self.assertIsNone(first.gateway_refund_id)
+        self.assertIsNotNone(first.reserved_until)
+        self.assertEqual(Refund.objects.count(), 2)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("600.00"))
+
+    def test_settlement_coalesces_a_webhook_row_for_the_same_refund(self):
+        # A webhook recorded the provider refund as a fresh row (no local
+        # reservation existed when it arrived); when the seam's own attempt
+        # later settles under the same provider id, settlement coalesces the
+        # echo row onto the operator's attempt instead of violating the
+        # unique provider id after the money moved.
+        from django.test import RequestFactory
+
+        from orders.refunds import issue_refund
+
+        order = self.make_pending_order(total="1000.00", gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+
+        response = self.deliver(
+            {
+                "event": "refund.processed",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_ECHO2",
+                            "payment_id": "pay_TEST9",
+                            "amount": 20000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_ECHO2",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Refund.objects.count(), 1)
+        echoed = Refund.objects.get()
+        self.assertEqual(echoed.gateway_refund_id, "rfnd_ECHO2")
+        self.assertIsNone(echoed.idempotency_key)
+        staff = self.make_user("refund-staff-echo")
+        staff.is_staff = True
+        staff.save(update_fields=["is_staff"])
+        staff.refresh_from_db()
+        self.assertTrue(staff.is_staff)
+        request = RequestFactory().post("/")
+        request.user = staff
+        client = self.razorpay_mock()
+        client.refund.create.return_value = {"id": "rfnd_ECHO2"}
+
+        receipt = issue_refund(
+            request,
+            order_id=order.pk,
+            amount=Decimal("200.00"),
+            reason="Operator partial refund",
+            idempotency_key="partial-echo",
+            source="API",
+        )
+
+        self.assertEqual(Refund.objects.count(), 1)
+        settled = Refund.objects.get()
+        self.assertEqual(settled.pk, receipt.refund.pk)
+        self.assertEqual(settled.idempotency_key, "partial-echo")
+        self.assertEqual(settled.actor, staff)
+        self.assertEqual(settled.status, Refund.Status.PROCESSED)
+        self.assertEqual(settled.gateway_refund_id, "rfnd_ECHO2")
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("800.00"))
+
+    def test_a_refund_recorded_before_capture_is_reconciled_when_capture_binds(self):
+        order = self.make_pending_order(
+            total="1000.00", gateway_order="order_EARLY", gateway_payment=None
+        )
+
+        early = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_EARLY",
+                            "payment_id": "pay_EARLY",
+                            "amount": 20000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_EARLY",
+        )
+        self.assertEqual(early.status_code, 200)
         self.assertFalse(Refund.objects.exists())
+
+        # An early delivery whose amount is not money cannot become a ledger
+        # row when capture binds the payment either.
+        bad_amount = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_BADAMT",
+                            "payment_id": "pay_EARLY",
+                            "amount": "not-money",
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_EARLY_BAD",
+        )
+        self.assertEqual(bad_amount.status_code, 200)
+        self.assertFalse(Refund.objects.exists())
+
+        captured = self.deliver(
+            self.capture_event(order, payment_id="pay_EARLY", amount_minor=100000),
+            event_id="evt_CAPTURE_EARLY",
+        )
+
+        self.assertEqual(captured.status_code, 200)
+        self.assertEqual(Refund.objects.count(), 1)
+        refund = Refund.objects.get()
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_EARLY")
+        self.assertEqual(refund.amount, Decimal("200.00"))
+        self.assertEqual(refund.kind, Refund.Kind.PARTIAL)
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        early_event = PaymentEvent.objects.get(event_id="evt_REFUND_EARLY")
+        self.assertEqual(early_event.order, order)
+        order.refresh_from_db()
+        self.assertEqual(order.razorpay_payment_id, "pay_EARLY")
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertIsNotNone(order.refunded_at)
+        self.assertEqual(order.refundable_remaining, Decimal("800.00"))
+
+    def test_an_early_full_refund_is_never_credited_to_a_later_staff_request(self):
+        # The provider refunded the payment in full out-of-band and its
+        # webhook arrived before the store bound the payment. The checkout
+        # callback then binds it (ledger still blind), staff start their own
+        # full refund, and only then does the delayed capture webhook land:
+        # reconciliation must record the earlier refund standalone, never
+        # adopt the later reservation by amount. When the provider then
+        # refuses the staff request (no money remains), the reservation
+        # fails honestly instead of staying processed under the old id.
+        from django.test import RequestFactory
+
+        from orders.refunds import RefundGatewayRefused, RefundRefused, issue_refund
+
+        order = self.make_pending_order(
+            total="1000.00", gateway_order="order_STAFF", gateway_payment=None
+        )
+        early = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_EARLY_FULL",
+                            "payment_id": "pay_STAFF",
+                            "amount": 100000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_EARLY_FULL",
+        )
+        self.assertEqual(early.status_code, 200)
+        self.assertFalse(Refund.objects.exists())
+
+        # The customer callback binds the payment; locally the order still
+        # looks fully refundable because the early refund has no ledger row.
+        order.razorpay_payment_id = "pay_STAFF"
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["razorpay_payment_id", "payment_status", "status"])
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("1000.00"))
+
+        staff = self.make_user("refund-staff-early")
+        staff.is_staff = True
+        staff.save(update_fields=["is_staff"])
+        staff.refresh_from_db()
+        self.assertTrue(staff.is_staff)
+        request = RequestFactory().post("/")
+        request.user = staff
+        observed = {}
+
+        def gateway_side_effect(*args, **kwargs):
+            captured = self.deliver(
+                self.capture_event(order, payment_id="pay_STAFF", amount_minor=100000),
+                event_id="evt_CAPTURE_STAFF",
+            )
+            observed["capture_status"] = captured.status_code
+            reservation = Refund.objects.get(idempotency_key="staff-full")
+            observed["reservation_status"] = reservation.status
+            observed["reservation_gateway"] = reservation.gateway_refund_id
+            raise razorpay.errors.BadRequestError("payment already refunded")
+
+        client = self.razorpay_mock()
+        client.refund.create.side_effect = gateway_side_effect
+        with self.assertRaises(RefundGatewayRefused):
+            issue_refund(
+                request,
+                order_id=order.pk,
+                amount=None,
+                reason="Staff full refund",
+                idempotency_key="staff-full",
+                source="API",
+            )
+
+        self.assertEqual(observed["capture_status"], 200)
+        self.assertEqual(observed["reservation_status"], Refund.Status.PENDING)
+        self.assertIsNone(observed["reservation_gateway"])
+        self.assertEqual(Refund.objects.count(), 2)
+        earlier = Refund.objects.get(gateway_refund_id="rfnd_EARLY_FULL")
+        self.assertEqual(earlier.status, Refund.Status.PROCESSED)
+        self.assertIsNone(earlier.idempotency_key)
+        self.assertIsNone(earlier.actor)
+        reservation = Refund.objects.get(idempotency_key="staff-full")
+        self.assertEqual(reservation.status, Refund.Status.FAILED)
+        self.assertEqual(reservation.failure_code, Refund.FailureCode.PROVIDER_REFUSED)
+        self.assertIsNone(reservation.gateway_refund_id)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+        # A keyed retry must not report the earlier refund as this request's
+        # success: there is no balance left, so the seam refuses it.
+        with self.assertRaises(RefundRefused):
+            issue_refund(
+                request,
+                order_id=order.pk,
+                amount=None,
+                reason="Staff full refund",
+                idempotency_key="staff-full",
+                source="API",
+            )
+
+    def test_an_early_refund_id_bound_to_another_order_is_not_reconciled_twice(self):
+        first = self.make_pending_order(
+            total="1000.00",
+            gateway_order="order_F1",
+            gateway_payment="pay_F1",
+            username="first-shared",
+        )
+        first.payment_status = "captured"
+        first.status = "confirmed"
+        first.save(update_fields=["payment_status", "status"])
+        bound = self.deliver(
+            {
+                "event": "refund.processed",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_SHARED",
+                            "payment_id": "pay_F1",
+                            "amount": 20000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_SHARED_FIRST",
+        )
+        self.assertEqual(bound.status_code, 200)
+        self.assertEqual(
+            Refund.objects.filter(gateway_refund_id="rfnd_SHARED").count(), 1
+        )
+
+        second = self.make_pending_order(
+            total="1000.00",
+            gateway_order="order_F2",
+            gateway_payment=None,
+            username="second-shared",
+        )
+        early = self.deliver(
+            {
+                "event": "refund.processed",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_SHARED",
+                            "payment_id": "pay_F2",
+                            "amount": 20000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_SHARED_EARLY",
+        )
+        self.assertEqual(early.status_code, 200)
+
+        captured = self.deliver(
+            self.capture_event(second, payment_id="pay_F2", amount_minor=100000),
+            event_id="evt_CAPTURE_F2",
+        )
+
+        self.assertEqual(captured.status_code, 200)
+        self.assertEqual(Refund.objects.count(), 1)
+        self.assertFalse(Refund.objects.filter(order=second).exists())
+        second.refresh_from_db()
+        self.assertEqual(second.payment_status, "captured")
+        self.assertIsNone(second.refunded_at)
+        self.assertEqual(second.refundable_remaining, Decimal("1000.00"))
+
+    def test_a_refund_id_already_bound_to_another_order_moves_nothing(self):
+        first = self.make_pending_order(
+            gateway_order="order_FIRST", gateway_payment="pay_FIRST", username="first"
+        )
+        first.payment_status = "captured"
+        first.status = "confirmed"
+        first.save(update_fields=["payment_status", "status"])
+        second = self.make_pending_order(
+            gateway_order="order_SECOND",
+            gateway_payment="pay_SECOND",
+            username="second",
+        )
+        second.payment_status = "captured"
+        second.status = "confirmed"
+        second.save(update_fields=["payment_status", "status"])
+        Refund.objects.create(
+            order=first,
+            amount=Decimal("1200.50"),
+            reason="Already reconciled",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_CONFLICT",
+        )
+
+        # A valid refund on the first order proves the webhook is writing
+        # rows at all; the conflicting id below must not add one for the
+        # second order.
+        valid = self.deliver(
+            {
+                "event": "refund.processed",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_FIRST_OK",
+                            "payment_id": "pay_FIRST",
+                            "amount": 50000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_FIRST_OK",
+        )
+        self.assertEqual(valid.status_code, 200)
+        self.assertEqual(Refund.objects.filter(order=first).count(), 2)
+        self.assertEqual(Refund.objects.filter(order=second).count(), 0)
+
+        response = self.deliver(
+            {
+                "event": "refund.processed",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_CONFLICT",
+                            "payment_id": "pay_SECOND",
+                            "amount": 120050,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_CONFLICT",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Refund.objects.count(), 2)
+        second.refresh_from_db()
+        self.assertEqual(second.payment_status, "captured")
+        self.assertIsNone(second.refunded_at)
+        self.assertEqual(second.refundable_remaining, Decimal("1200.50"))
 
     def test_refund_event_without_a_payment_reference_is_recorded_bare(self):
         response = self.deliver(
