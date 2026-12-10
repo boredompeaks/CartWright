@@ -493,9 +493,9 @@ def _bindable_refund(gateway_payment_id, gateway_refund_id, amount):
         return False
     if not gateway_refund_id:
         return False
-    return len(gateway_refund_id) <= Refund._meta.get_field(
-        "gateway_refund_id"
-    ).max_length
+    return (
+        len(gateway_refund_id) <= Refund._meta.get_field("gateway_refund_id").max_length
+    )
 
 
 def _upsert_refund(*, order, gateway_refund_id, amount, event_id):
@@ -597,9 +597,7 @@ def _apply_refunded(event, body):
     event.gateway_payment_id = _stored_reference(gateway_payment_id)
     event.amount = _store_money(refund.get("amount"))
 
-    if not _bindable_refund(
-        event.gateway_payment_id, gateway_refund_id, event.amount
-    ):
+    if not _bindable_refund(event.gateway_payment_id, gateway_refund_id, event.amount):
         # Nothing to bind the refund to; recorded, moved nothing.
         return PaymentEvent.Outcome.RECORDED
 

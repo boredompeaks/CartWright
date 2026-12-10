@@ -2737,9 +2737,7 @@ class LifecycleWiringTests(OrderTestBase):
         # A legacy row with no event times and a self-save: the save is not
         # the event, so it must not invent one. Clear the stamps to put the
         # row back in that legacy state.
-        Order.objects.filter(pk=order.pk).update(
-            shipped_at=None, fulfilled_at=None
-        )
+        Order.objects.filter(pk=order.pk).update(shipped_at=None, fulfilled_at=None)
         again = admin_client.post(
             f"/admin/orders/order/{order.id}/change/", form, follow=True
         )
