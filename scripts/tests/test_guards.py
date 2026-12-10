@@ -54,6 +54,24 @@ class PackageGuardTests(TempDirTest):
 
         self.assertEqual(guard_packages.find_missing(self.tmp), [self.tmp / "app"])
 
+    def test_parent_of_marked_child_package_needs_a_marker(self):
+        # Devin #145: only direct .py holders were checked, so deleting
+        # management/__init__.py (child commands/ stays marked) passed.
+        (self.tmp / "app" / "sub").mkdir(parents=True)
+        (self.tmp / "app" / "sub" / "__init__.py").write_text("", encoding="utf-8")
+        (self.tmp / "app" / "sub" / "module.py").write_text("", encoding="utf-8")
+
+        self.assertEqual(guard_packages.find_missing(self.tmp), [self.tmp / "app"])
+
+    def test_deleted_parent_marker_is_reported_despite_marked_child(self):
+        (self.tmp / "app" / "sub").mkdir(parents=True)
+        (self.tmp / "app" / "__init__.py").write_text("", encoding="utf-8")
+        (self.tmp / "app" / "sub" / "__init__.py").write_text("", encoding="utf-8")
+        (self.tmp / "app" / "sub" / "module.py").write_text("", encoding="utf-8")
+        (self.tmp / "app" / "__init__.py").unlink()
+
+        self.assertEqual(guard_packages.find_missing(self.tmp), [self.tmp / "app"])
+
     def test_nested_directory_missing_marker_is_reported(self):
         (self.tmp / "app" / "sub").mkdir(parents=True)
         (self.tmp / "app" / "__init__.py").write_text("", encoding="utf-8")
