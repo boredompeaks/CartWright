@@ -73,8 +73,11 @@ def _send_order_status(context, template_name, subject, *, event_label):
         {
             "order": order,
             "frontend_url": settings.FRONTEND_URL,
+            # Guests have no account history; templates point them at the
+            # token-bound tracking form instead (never the token itself).
+            "is_guest": order.user_id is None,
         },
-        subject.format(order_id=order.id, order=order),
+        subject.format(order_number=order.order_number, order=order),
         order.recipient,
         reference=order.pk,
     )
@@ -85,7 +88,7 @@ def _notify_order_shipped(context):
     _send_order_status(
         context,
         "order_shipped",
-        "Your Cartwright order #{order_id} has shipped",
+        "Your Cartwright order {order_number} has shipped",
         event_label="order.shipped",
     )
 
@@ -95,7 +98,7 @@ def _notify_order_delivered(context):
     _send_order_status(
         context,
         "order_delivered",
-        "Your Cartwright order #{order_id} has been delivered",
+        "Your Cartwright order {order_number} has been delivered",
         event_label="order.delivered",
     )
 
@@ -105,7 +108,7 @@ def _notify_order_cancelled(context):
     _send_order_status(
         context,
         "order_cancelled",
-        "Your Cartwright order #{order_id} was cancelled",
+        "Your Cartwright order {order_number} was cancelled",
         event_label="order.cancelled",
     )
 

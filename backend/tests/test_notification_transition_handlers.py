@@ -17,8 +17,8 @@ from orders.events import TRANSITION_EVENTS, notify_transition
 from orders.models import Order
 
 
-def _make_order(user, total="499.99"):
-    return Order.objects.create(
+def _make_order(user, total="499.99", order_number=None):
+    order = Order.objects.create(
         user=user,
         full_name="Transition Buyer",
         phone="9876543210",
@@ -27,7 +27,14 @@ def _make_order(user, total="499.99"):
         state="Maharashtra",
         pincode="400001",
         total_amount=Decimal(total),
+        order_number=order_number,
     )
+    if order_number is None:
+        # Direct ORM creates skip create_order's mint; give every test row
+        # a public number distinct from its pk, as production rows have.
+        order.order_number = f"ORD-2026-{order.pk:08d}"
+        order.save(update_fields=["order_number"])
+    return order
 
 
 def _enumerated_transition_events():
@@ -71,14 +78,17 @@ class TransitionHandlerCoverageTests(ApiTestCase):
             "cancelled": "cancelled",
         }
         subjects = {
-            "shipped": "Your Cartwright order #{oid} has shipped",
-            "delivered": "Your Cartwright order #{oid} has been delivered",
-            "cancelled": "Your Cartwright order #{oid} was cancelled",
+            "shipped": "Your Cartwright order {oid} has shipped",
+            "delivered": "Your Cartwright order {oid} has been delivered",
+            "cancelled": "Your Cartwright order {oid} was cancelled",
         }
         for transition, event_type in TRANSITION_EVENTS.items():
             with self.subTest(transition=transition):
                 mail.outbox.clear()
-                order = _make_order(self.make_user(f"buyer{transition}"))
+                order = _make_order(
+                    self.make_user(f"buyer{transition}"),
+                    order_number=f"ORD-2026-{transition[:3].upper()}110",
+                )
                 row = notifications.enqueue(event_type, {"order": order})
                 self.assertIsNotNone(row, f"no outbox row for {event_type}")
                 self.assertEqual(
@@ -93,11 +103,16 @@ class TransitionHandlerCoverageTests(ApiTestCase):
                 message = mail.outbox[0]
                 self.assertEqual(message.to, [order.user.email])
                 self.assertEqual(
-                    message.subject, subjects[transition].format(oid=order.id)
+                    message.subject,
+                    subjects[transition].format(oid=order.order_number),
                 )
                 self.assertIn(keywords[transition], message.subject.lower())
-                self.assertIn(f"Order number: #{order.id}", message.body)
+                self.assertIn(f"Order number: {order.order_number}", message.body)
+                # The pk is internal; the tracking lookup needs order_number.
+                self.assertNotIn(f"#{order.id}", message.subject)
+                self.assertNotIn(f"#{order.id}", message.body)
                 self.assertIn(f"{settings.FRONTEND_URL}/orders/", message.body)
+                self.assertNotIn(f"{settings.FRONTEND_URL}/track-order", message.body)
                 row.refresh_from_db()
                 self.assertEqual(row.status, NotificationOutbox.Status.SENT)
 
@@ -114,25 +129,42 @@ class TransitionHandlerCoverageTests(ApiTestCase):
                 )
 
     def test_guest_order_transition_mails_the_guest_address(self):
-        # Blind probe: handlers must use order.recipient (guest_email for
-        # guests), exactly like ORDER_PAID, not order.user.email.
-        order = Order.objects.create(
-            full_name="Guest Buyer",
-            phone="9876543210",
-            address="12 Rose Lane",
-            city="Mumbai",
-            state="Maharashtra",
-            pincode="400001",
-            total_amount=Decimal("499.99"),
-            guest_email="guestbuyer@example.com",
-            guest_token="guest-token-110",
-        )
-        row = notifications.enqueue(
-            AuditEvent.EventType.ORDER_DELIVERED, {"order": order}
-        )
-        self.assertIsNotNone(row)
-        self.assertEqual(notifications.drain_notifications().sent, 1)
-        self.assertEqual(mail.outbox[-1].to, ["guestbuyer@example.com"])
+        # Recipient is guest_email, and the body must not link a guest to
+        # account history: /track-order (token-bound) for shipped/delivered,
+        # no tracking link at all for cancelled; token never in the mail.
+        for transition, event_type in TRANSITION_EVENTS.items():
+            with self.subTest(transition=transition):
+                mail.outbox.clear()
+                token = f"guest-token-110-{transition}"
+                order = Order.objects.create(
+                    full_name="Guest Buyer",
+                    phone="9876543210",
+                    address="12 Rose Lane",
+                    city="Mumbai",
+                    state="Maharashtra",
+                    pincode="400001",
+                    total_amount=Decimal("499.99"),
+                    order_number=f"ORD-2026-G{transition[:2].upper()}110",
+                    guest_email="guestbuyer@example.com",
+                    guest_token=token,
+                )
+                row = notifications.enqueue(event_type, {"order": order})
+                self.assertIsNotNone(row)
+                self.assertEqual(notifications.drain_notifications().sent, 1)
+                message = mail.outbox[-1]
+                self.assertEqual(message.to, ["guestbuyer@example.com"])
+                self.assertIn(order.order_number, message.subject)
+                self.assertIn(f"Order number: {order.order_number}", message.body)
+                self.assertNotIn(token, message.body)
+                self.assertNotIn(token, message.subject)
+                self.assertNotIn(f"{settings.FRONTEND_URL}/orders/", message.body)
+                if transition == "cancelled":
+                    self.assertNotIn(
+                        f"{settings.FRONTEND_URL}/track-order", message.body
+                    )
+                else:
+                    self.assertIn(f"{settings.FRONTEND_URL}/track-order", message.body)
+                    self.assertIn("guest token", message.body)
 
     def test_missing_order_context_warns_with_the_event_label(self):
         for transition, event_type in TRANSITION_EVENTS.items():
