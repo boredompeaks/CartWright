@@ -145,7 +145,7 @@ services:
   # redis client in requirements.lock (8.1.0): "float the minor, pin the
   # major", as CI does, since the version-sensitive behaviour is in the client.
   redis:
-    image: redis:8-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+    image: redis:8-alpine@sha256:2bde1a2433be5f310d1be735ac9024348caee9e03de84e20f17bc324d8c04177
     restart: unless-stopped
     healthcheck:
       # Non-zero while the server refuses commands; release.sh's `up --wait`
