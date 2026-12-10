@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: frontend-deploy-${{ github.event.workflow_run.head_sha || github.ref }}
+  group: frontend-deploy-${{ github.event.workflow_run.head_sha || github.sha }}
   cancel-in-progress: false
 
 permissions:
@@ -24,11 +24,13 @@ permissions:
 
 jobs:
   deploy:
-    # workflow_run: only a successful frontend-tests run on an allowlisted
-    # head branch deploys. workflow_dispatch: only from a protected ref.
+    # workflow_run: only a successful frontend-tests run from this repo on an
+    # allowlisted head branch deploys (same-repo guard: forks can never pass).
+    # workflow_dispatch: only from a protected ref.
     if: >
       (github.event_name == 'workflow_run' &&
       github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
       (github.event.workflow_run.head_branch == 'spec-comp' ||
       github.event.workflow_run.head_branch == 'main')) ||
       (github.event_name == 'workflow_dispatch' &&
@@ -44,9 +46,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Deploy the exact SHA frontend-tests approved; dispatch falls back
-          # to the ref it was run from.
-          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
+          # Deploy the exact SHA frontend-tests approved; a manual dispatch
+          # pins its dispatched SHA (github.sha), never the branch tip.
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

@@ -436,6 +436,12 @@ class FrontendDeployWorkflowTests(SimpleTestCase):
         self.assertIn("workflows: [frontend-tests]", self.code)
         self.assertIn("types: [completed]", self.code)
         self.assertIn("github.event.workflow_run.conclusion == 'success'", self.code)
+        # Same-repo guard: a fork's run can never satisfy this, so fork code
+        # can never reach the privileged checkout (CodeQL control check).
+        self.assertIn(
+            "github.event.workflow_run.head_repository.full_name == github.repository",
+            self.code,
+        )
         for branch in self.PROTECTED_BRANCHES:
             with self.subTest(branch=branch):
                 self.assertIn(
@@ -448,10 +454,13 @@ class FrontendDeployWorkflowTests(SimpleTestCase):
             with self.subTest(ref=ref):
                 self.assertIn(f"github.ref == '{ref}'", self.code)
 
-    def test_checkout_deploys_the_approved_workflow_run_sha(self):
+    def test_checkout_deploys_the_approved_sha_never_a_branch_tip(self):
+        # Manual dispatch must pin the dispatched SHA (github.sha), not
+        # re-resolve the branch tip (github.ref) at checkout time (#60-r2).
         self.assertIn(
-            "ref: ${{ github.event.workflow_run.head_sha || github.ref }}", self.code
+            "ref: ${{ github.event.workflow_run.head_sha || github.sha }}", self.code
         )
+        self.assertNotIn("head_sha || github.ref", self.code)
 
     def test_deploy_job_targets_the_production_environment(self):
         self.assertRegex(
