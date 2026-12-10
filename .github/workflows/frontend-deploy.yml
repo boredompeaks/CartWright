@@ -1,25 +1,22 @@
 # Deploy OpenNext frontend to Cloudflare Worker (production environment).
 #
-# #60: a push to feat/add-frontend must NEVER deploy to production. The push
-# trigger names only protected/release refs -- spec-comp (the release half of
-# deploy.yml's RELEASE_BRANCHES default; master stays excluded there too,
-# released by promotion) and main -- and the deploy job repeats that ref
-# allow-list as a job-level `if`, so even a manual workflow_dispatch from a
-# feature ref is skipped. Production deploys therefore originate only from a
-# protected/release ref (push, or workflow_dispatch run from such a ref),
-# behind the production environment's configured reviewers. Mirrors the
-# deploy.yml precedent: an explicit branch allow-list plus the production
-# environment on the deploy job.
+# #60 + Devin round: no push trigger. A deploy consumes the exact SHA
+# approved by a successful frontend-tests run on a protected/release branch
+# (spec-comp -- the release half of deploy.yml's RELEASE_BRANCHES default --
+# or main), checked out via workflow_run.head_sha, or a manual
+# workflow_dispatch from such a ref (production-environment reviewers gate).
+# workflow_run has no paths filter; frontend-tests' own paths filter keeps
+# backend-only pushes from ever starting this chain.
 name: frontend-deploy
 
 on:
-  push:
-    branches: [spec-comp, main]
-    paths: ["frontend/**", ".github/workflows/frontend-deploy.yml"]
+  workflow_run:
+    workflows: [frontend-tests]
+    types: [completed]
   workflow_dispatch:
 
 concurrency:
-  group: frontend-deploy-${{ github.ref }}
+  group: frontend-deploy-${{ github.event.workflow_run.head_sha || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -27,10 +24,15 @@ permissions:
 
 jobs:
   deploy:
-    # Defense in depth behind the push branch filter: a dispatch (or any
-    # future trigger) from a non-release ref -- feat/add-frontend included --
-    # is skipped at job level and can never reach the production environment.
-    if: github.ref == 'refs/heads/spec-comp' || github.ref == 'refs/heads/main'
+    # workflow_run: only a successful frontend-tests run on an allowlisted
+    # head branch deploys. workflow_dispatch: only from a protected ref.
+    if: >
+      (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.head_branch == 'spec-comp' ||
+      github.event.workflow_run.head_branch == 'main')) ||
+      (github.event_name == 'workflow_dispatch' &&
+      (github.ref == 'refs/heads/spec-comp' || github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     # Reviewers on this environment are the human gate for manual deploys;
     # they are configured in repo settings, not in YAML.
@@ -41,6 +43,10 @@ jobs:
         working-directory: frontend
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Deploy the exact SHA frontend-tests approved; dispatch falls back
+          # to the ref it was run from.
+          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

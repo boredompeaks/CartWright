@@ -415,43 +415,43 @@ class DeployWorkflowTests(SimpleTestCase):
 
 
 class FrontendDeployWorkflowTests(SimpleTestCase):
-    # #60 invariant: a push to a feature/integration branch can never deploy
-    # the frontend to the production environment. Prod deploys originate only
-    # from a protected/release ref (spec-comp -- the release half of
-    # deploy.yml's RELEASE_BRANCHES default -- or main) via push, or a manual
-    # workflow_dispatch from such a ref, with the production environment's
-    # reviewers as the human gate. feat/add-frontend is in neither list.
+    # #60 invariant (+ Devin round): no push trigger at all. A prod deploy
+    # consumes the exact SHA approved by a successful frontend-tests run on a
+    # protected/release branch (spec-comp -- the release half of deploy.yml's
+    # RELEASE_BRANCHES default -- or main), or a manual workflow_dispatch
+    # from such a ref. feat/add-frontend appears nowhere in the workflow code.
+    PROTECTED_BRANCHES = ("spec-comp", "main")
     PROTECTED_REFS = ("refs/heads/spec-comp", "refs/heads/main")
 
     def setUp(self):
         self.text = read(FRONTEND_DEPLOY_WORKFLOW)
         self.code = "\n".join(code_lines(self.text))
 
-    def push_branches(self):
-        match = re.search(
-            r"^\s{2}push:\s*\n(?:^\s.*\n)*?\s{4}branches:\s*\[([^\]]*)\]",
-            self.code,
-            re.M,
-        )
-        assert match, "frontend-deploy.yml push trigger must pin explicit branches"
-        return [b.strip().strip("'\"") for b in match.group(1).split(",") if b.strip()]
+    def test_no_push_trigger_and_feature_branch_absent_everywhere(self):
+        self.assertNotRegex(self.code, r"(?m)^\s{2}push:\s*$")
+        self.assertNotIn("feat/add-frontend", self.code)
 
-    def test_push_trigger_never_includes_the_feature_branch(self):
-        branches = self.push_branches()
-        self.assertNotIn("feat/add-frontend", branches)
-        for branch in ("spec-comp", "main"):
+    def test_workflow_run_gate_on_successful_frontend_tests(self):
+        self.assertIn("workflow_run:", self.code)
+        self.assertIn("workflows: [frontend-tests]", self.code)
+        self.assertIn("types: [completed]", self.code)
+        self.assertIn("github.event.workflow_run.conclusion == 'success'", self.code)
+        for branch in self.PROTECTED_BRANCHES:
             with self.subTest(branch=branch):
-                self.assertIn(branch, branches)
+                self.assertIn(
+                    f"github.event.workflow_run.head_branch == '{branch}'", self.code
+                )
 
-    def test_manual_dispatch_stays_available_from_protected_refs_only(self):
+    def test_manual_dispatch_gated_to_protected_refs(self):
         self.assertIn("workflow_dispatch:", self.code)
-        job_if = re.search(r"^\s{4}if:\s*(.+)$", self.code, re.M)
-        self.assertIsNotNone(job_if, "the deploy job must carry a job-level if gate")
-        condition = job_if.group(1)
         for ref in self.PROTECTED_REFS:
             with self.subTest(ref=ref):
-                self.assertIn(f"github.ref == '{ref}'", condition)
-        self.assertNotIn("feat/add-frontend", condition)
+                self.assertIn(f"github.ref == '{ref}'", self.code)
+
+    def test_checkout_deploys_the_approved_workflow_run_sha(self):
+        self.assertIn(
+            "ref: ${{ github.event.workflow_run.head_sha || github.ref }}", self.code
+        )
 
     def test_deploy_job_targets_the_production_environment(self):
         self.assertRegex(
