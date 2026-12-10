@@ -506,7 +506,7 @@ def _bindable_refund(gateway_payment_id, gateway_refund_id, amount):
     )
 
 
-def _upsert_refund(*, order, gateway_refund_id, amount, event_id):
+def _upsert_refund(*, order, gateway_refund_id, amount, event_id, adopt_pending=True):
     """Record the provider's refund against ``order`` exactly once.
 
     The provider refund id is the idempotency key. A repeat delivery (even
@@ -516,6 +516,11 @@ def _upsert_refund(*, order, gateway_refund_id, amount, event_id):
     already been made, so the reservation is the same money, not a second
     refund. Otherwise a PROCESSED row is created for the out-of-band refund
     the provider reports.
+
+    ``adopt_pending=False`` (the early-refund reconciliation path) skips
+    the amount match entirely: a refund recorded before the payment was
+    bound predates every reservation that exists at reconciliation time,
+    so adoption could only credit it to a later, unrelated request.
     """
     refund = Refund.objects.filter(gateway_refund_id=gateway_refund_id).first()
     if refund is not None and refund.order_id != order.id:
@@ -531,7 +536,7 @@ def _upsert_refund(*, order, gateway_refund_id, amount, event_id):
         )
         return None
 
-    if refund is None:
+    if refund is None and adopt_pending:
         # Adopt the local reservation this delivery echoes. The seam writes
         # its PENDING row before calling the provider, so the webhook can
         # arrive before the gateway response; matching the amount keeps one
@@ -617,6 +622,7 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
             gateway_refund_id=provider_refund_id,
             amount=amount,
             event_id=recorded.event_id,
+            adopt_pending=False,
         )
         if refund_row is None:
             continue

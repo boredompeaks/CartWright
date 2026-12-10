@@ -6,6 +6,7 @@ from decimal import Decimal
 from io import StringIO
 from unittest.mock import patch
 
+import razorpay
 from django.apps import apps
 from django.core import mail
 from django.core.management import call_command
@@ -1894,6 +1895,110 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.payment_status, "partially_refunded")
         self.assertIsNotNone(order.refunded_at)
         self.assertEqual(order.refundable_remaining, Decimal("800.00"))
+
+    def test_an_early_full_refund_is_never_credited_to_a_later_staff_request(self):
+        # The provider refunded the payment in full out-of-band and its
+        # webhook arrived before the store bound the payment. The checkout
+        # callback then binds it (ledger still blind), staff start their own
+        # full refund, and only then does the delayed capture webhook land:
+        # reconciliation must record the earlier refund standalone, never
+        # adopt the later reservation by amount. When the provider then
+        # refuses the staff request (no money remains), the reservation
+        # fails honestly instead of staying processed under the old id.
+        from django.test import RequestFactory
+
+        from orders.refunds import RefundGatewayRefused, RefundRefused, issue_refund
+
+        order = self.make_pending_order(
+            total="1000.00", gateway_order="order_STAFF", gateway_payment=None
+        )
+        early = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_EARLY_FULL",
+                            "payment_id": "pay_STAFF",
+                            "amount": 100000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_EARLY_FULL",
+        )
+        self.assertEqual(early.status_code, 200)
+        self.assertFalse(Refund.objects.exists())
+
+        # The customer callback binds the payment; locally the order still
+        # looks fully refundable because the early refund has no ledger row.
+        order.razorpay_payment_id = "pay_STAFF"
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["razorpay_payment_id", "payment_status", "status"])
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("1000.00"))
+
+        staff = self.make_user("refund-staff-early")
+        staff.is_staff = True
+        staff.save(update_fields=["is_staff"])
+        staff.refresh_from_db()
+        self.assertTrue(staff.is_staff)
+        request = RequestFactory().post("/")
+        request.user = staff
+        observed = {}
+
+        def gateway_side_effect(*args, **kwargs):
+            captured = self.deliver(
+                self.capture_event(order, payment_id="pay_STAFF", amount_minor=100000),
+                event_id="evt_CAPTURE_STAFF",
+            )
+            observed["capture_status"] = captured.status_code
+            reservation = Refund.objects.get(idempotency_key="staff-full")
+            observed["reservation_status"] = reservation.status
+            observed["reservation_gateway"] = reservation.gateway_refund_id
+            raise razorpay.errors.BadRequestError("payment already refunded")
+
+        client = self.razorpay_mock()
+        client.refund.create.side_effect = gateway_side_effect
+        with self.assertRaises(RefundGatewayRefused):
+            issue_refund(
+                request,
+                order_id=order.pk,
+                amount=None,
+                reason="Staff full refund",
+                idempotency_key="staff-full",
+                source="API",
+            )
+
+        self.assertEqual(observed["capture_status"], 200)
+        self.assertEqual(observed["reservation_status"], Refund.Status.PENDING)
+        self.assertIsNone(observed["reservation_gateway"])
+        self.assertEqual(Refund.objects.count(), 2)
+        earlier = Refund.objects.get(gateway_refund_id="rfnd_EARLY_FULL")
+        self.assertEqual(earlier.status, Refund.Status.PROCESSED)
+        self.assertIsNone(earlier.idempotency_key)
+        self.assertIsNone(earlier.actor)
+        reservation = Refund.objects.get(idempotency_key="staff-full")
+        self.assertEqual(reservation.status, Refund.Status.FAILED)
+        self.assertEqual(reservation.failure_code, Refund.FailureCode.PROVIDER_REFUSED)
+        self.assertIsNone(reservation.gateway_refund_id)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+        # A keyed retry must not report the earlier refund as this request's
+        # success: there is no balance left, so the seam refuses it.
+        with self.assertRaises(RefundRefused):
+            issue_refund(
+                request,
+                order_id=order.pk,
+                amount=None,
+                reason="Staff full refund",
+                idempotency_key="staff-full",
+                source="API",
+            )
 
     def test_an_early_refund_id_bound_to_another_order_is_not_reconciled_twice(self):
         first = self.make_pending_order(
