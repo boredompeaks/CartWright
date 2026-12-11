@@ -2,7 +2,7 @@ from django.conf import settings
 from django.db import models
 from django.db.models import Q
 
-from products.models import products
+from products.models import ProductVariant, products
 
 
 class Cart(models.Model):
@@ -67,6 +67,16 @@ class CartItem(models.Model):
     cart = models.ForeignKey(Cart, on_delete=models.CASCADE, related_name="items")
 
     product = models.ForeignKey(products, on_delete=models.CASCADE)
+
+    # task: T-20261120-003 — nullable until the cart moves onto variants; a
+    # line dies with the variant it points at, like the product FK beside it.
+    variant = models.ForeignKey(
+        ProductVariant,
+        on_delete=models.CASCADE,
+        related_name="cart_items",
+        null=True,
+        blank=True,
+    )
 
     quantity = models.PositiveIntegerField(default=1)
 
