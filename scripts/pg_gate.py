@@ -209,8 +209,10 @@ def discovery_guard_problems(
         import guard_packages
     except Exception as exc:  # noqa: BLE001 - reported, never guessed past
         return [
-            f"discovery guard unavailable ({exc}); refusing to judge a run "
-            "whose discovery cannot be verified"
+            (
+                f"discovery guard unavailable ({exc}); refusing to judge a run "
+                "whose discovery cannot be verified"
+            )
         ]
 
     problems: list[str] = []

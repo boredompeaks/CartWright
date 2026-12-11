@@ -428,9 +428,12 @@ class RealTreeInvariantTests(unittest.TestCase):
     REPO_ROOT = Path(__file__).resolve().parents[2]
 
     def test_recorded_floor_file_loads(self):
+        # Issue #58 exact floor: tests must equal the recorded measurement,
+        # not merely clear a stale minimum (2685 != 2827 slipped through).
         floor = guard_discovery.load_floor(guard_discovery.DEFAULT_FLOOR)
+        data = json.loads(guard_discovery.DEFAULT_FLOOR.read_text(encoding="utf-8"))
 
-        self.assertGreaterEqual(floor, 2000)
+        self.assertEqual(floor, data["measured"])
 
     def test_no_package_marker_is_zero_bytes(self):
         roots = [self.REPO_ROOT / "backend", self.REPO_ROOT / "scripts" / "tests"]
