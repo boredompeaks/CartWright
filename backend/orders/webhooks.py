@@ -135,6 +135,19 @@ _SKELETON_ENTITY_FIELDS = {
 }
 
 
+# #113: contact/free-text keys are dropped at any depth, not just credentials.
+_STORED_CONTACT_MARKERS = frozenset(
+    {"email", "phone", "mobile", "contact", "address", "note", "name"}
+)
+
+
+def _is_stored_excluded(key):
+    if is_excluded_field(key):
+        return True
+    normalized = "".join(char for char in str(key).lower() if char.isalnum())
+    return any(marker in normalized for marker in _STORED_CONTACT_MARKERS)
+
+
 def _bounded_stored_value(value):
     """One stored value: strings capped, containers recursed/filtered."""
     if isinstance(value, str):
@@ -143,7 +156,7 @@ def _bounded_stored_value(value):
         return {
             key: _bounded_stored_value(item)
             for key, item in value.items()
-            if not is_excluded_field(key)
+            if not _is_stored_excluded(key)
         }
     if isinstance(value, (list, tuple)):
         return [_bounded_stored_value(item) for item in value]
@@ -156,7 +169,7 @@ def _clean_stored_entity(entity, fields=_STORED_ENTITY_FIELDS):
     return {
         key: _bounded_stored_value(entity[key])
         for key in fields
-        if key in entity and not is_excluded_field(key)
+        if key in entity and not _is_stored_excluded(key)
     }
 
 

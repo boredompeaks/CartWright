@@ -649,6 +649,36 @@ class ReplayProtectionTests(WebhookTestCase):
         self.assertEqual(stored_entity["amount"], 120050)
         self.assertEqual(stored_entity["currency"], "INR")
 
+    def test_stored_payload_drops_nested_contact_fields_under_entity(self):
+        # #147: PII nested under the whitelisted "entity" key (dicts and lists
+        # inside them) must not reach storage either.
+        order = self.make_pending_order()
+        body = self.capture_event(order)
+        entity = body["payload"]["payment"]["entity"]
+        entity["entity"] = {
+            "email": "nested-buyer@example.com",
+            "phone": "9000000001",
+            "note": "NESTED-SECRET-NOTE",
+            "items": [{"email": "list-buyer@example.com"}],
+        }
+
+        response = self.deliver(body, event_id="evt_NESTED01")
+
+        self.assertEqual(response.status_code, 200)
+        event = PaymentEvent.objects.get(event_id="evt_NESTED01")
+        serialized = json.dumps(event.payload)
+        for forbidden in (
+            "nested-buyer@example.com",
+            "9000000001",
+            "NESTED-SECRET-NOTE",
+            "list-buyer@example.com",
+        ):
+            self.assertNotIn(forbidden, serialized)
+        stored_entity = event.payload["payload"]["payment"]["entity"]
+        self.assertEqual(stored_entity["id"], "pay_TEST9")
+        self.assertEqual(stored_entity["amount"], 120050)
+        self.assertEqual(stored_entity["currency"], "INR")
+
     def test_same_payment_with_a_different_event_type_is_not_deduped(self):
         order = self.make_pending_order()
 
