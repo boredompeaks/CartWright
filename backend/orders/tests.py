@@ -24,6 +24,7 @@ from rest_framework.throttling import ScopedRateThrottle
 from cart.models import Cart, CartItem
 from common import notifications
 from common.models import AuditEvent, NotificationOutbox
+from common.money import to_minor_units
 from common.roles import ROLE_FINANCE, ROLE_SUPPORT
 from common.testing import (
     TEST_RAZORPAY_KEY_ID,
@@ -4351,7 +4352,23 @@ class ReservationLifecycleTests(OrderTestBase):
 
         Order.objects.filter(pk=first.pk).update(razorpay_order_id="order_LATE_A")
         Order.objects.filter(pk=second.pk).update(razorpay_order_id="order_LATE_B")
-        self.razorpay_mock()
+        late_client = self.razorpay_mock()
+
+        def _late_fetch(payment_id, timeout=None):
+            bound, gateway_id = (
+                (first, "order_LATE_A")
+                if payment_id == "pay_LATE_A"
+                else (second, "order_LATE_B")
+            )
+            return {
+                "id": payment_id,
+                "order_id": gateway_id,
+                "amount": to_minor_units(bound.total_amount, bound.currency),
+                "currency": bound.currency,
+                "status": "captured",
+            }
+
+        late_client.payment.fetch.side_effect = _late_fetch
 
         late = self.client.post(
             "/api/orders/payment/verify/",

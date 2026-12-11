@@ -13,10 +13,29 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from cart.models import Cart, CartItem
+from common.money import to_minor_units
 from common.testing import ApiTestCase
 from orders.models import Order, OrderItem
 from products.models import StockMovement, StockReservation
 from products.models import products as Product
+
+
+def _captured_payment_fetch(payment_id, timeout=None):
+    """A captured provider payment bound to the order its id names.
+
+    Fixtures name payments ``pay_<suffix>``/``pay_order_<suffix>`` for gateway
+    orders ``order_<suffix>``; both spellings resolve here.
+    """
+    suffix = payment_id.removeprefix("pay_")
+    gateway_order_id = suffix if suffix.startswith("order_") else f"order_{suffix}"
+    order = Order.objects.get(razorpay_order_id=gateway_order_id)
+    return {
+        "id": payment_id,
+        "order_id": gateway_order_id,
+        "amount": to_minor_units(order.total_amount, order.currency),
+        "currency": order.currency,
+        "status": "captured",
+    }
 
 
 @tag("e2e")
@@ -322,6 +341,9 @@ class CaptureCartLockOrderTests(TransactionTestCase):
             client_class.return_value.utility.verify_payment_signature.return_value = (
                 None
             )
+            client_class.return_value.payment.fetch.side_effect = (
+                _captured_payment_fetch
+            )
             thread = threading.Thread(target=verify)
             finished_while_cart_held = False
             try:
@@ -379,6 +401,9 @@ class CaptureCartLockOrderTests(TransactionTestCase):
         with mock.patch("orders.views.payment.razorpay.Client") as client_class:
             client_class.return_value.utility.verify_payment_signature.return_value = (
                 None
+            )
+            client_class.return_value.payment.fetch.side_effect = (
+                _captured_payment_fetch
             )
             client = APIClient()
             client.force_authenticate(user=self.user)
@@ -540,6 +565,7 @@ class CaptureRaceTests(TransactionTestCase):
                 {"id": gateway_id} for gateway_id in gateway_ids
             ]
             gateway.utility.verify_payment_signature.return_value = None
+            gateway.payment.fetch.side_effect = _captured_payment_fetch
 
             for (client, order_id), gateway_id in zip(buyers, gateway_ids):
                 intent = client.post(
