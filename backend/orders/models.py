@@ -7,7 +7,7 @@ from django.db.models import Q, Sum
 from django.utils import timezone
 
 from common.money import quantize_money
-from products.models import ProductVariant, products
+from products.models import ProductVariant, StockMovement, StockReservation, products
 
 # Named imports: a plain ``from . import state`` would be shadowed inside the
 # Order class body by its address ``state`` field.
@@ -495,6 +495,20 @@ class OrderItem(models.Model):
 # of failure reasons (empty = met).
 
 
+def _sale_committed(order):
+    """Whether a sale was ever committed for ``order``: a CONVERTED hold or a
+    SALE stock movement naming this order. Either is the ledger evidence the
+    capture writers leave; a RELEASED hold with no SALE movement is a refused
+    sale, not a sold order."""
+    if order.stock_reservations.filter(
+        status=StockReservation.Status.CONVERTED
+    ).exists():
+        return True
+    return StockMovement.objects.filter(
+        reason=StockMovement.Reason.SALE, note=f"Order #{order.pk}"
+    ).exists()
+
+
 def _require_captured_payment(order):
     """Ship only after the money is real: a shipped order whose payment later
     fails is un-reconcilable.
@@ -502,11 +516,26 @@ def _require_captured_payment(order):
     ``partially_refunded`` is real money too (the Refund row is what
     reconciliation reads) so the remainder may ship; refusing it would strand
     paid-for inventory with no operator route out. COD is paid at/after
-    delivery, so it waives the capture and ships on the items check alone."""
+    delivery, so it waives the capture and ships on the items check alone.
+
+    A HELD capture (#158) also reads as captured money - captured dimension,
+    bound gateway id, ``paid_at`` - but no sale was committed, so the money
+    is refund-only: shipping would send goods for a charge that must be
+    returned. Rows real capture writers sold carry a SALE movement or a
+    CONVERTED hold; legacy captured rows without the bound-id/``paid_at``
+    stamp are not the held shape and keep shipping as before."""
     if order.payment_method == PAYMENT_METHOD_COD:
         return []
     if order.payment_status not in ("captured", "partially_refunded"):
         return [f"payment must be captured (is '{order.payment_status}')"]
+    if (
+        order.razorpay_payment_id
+        and order.paid_at is not None
+        and not _sale_committed(order)
+    ):
+        return [
+            "payment is held for refund: captured but no sale committed for this order"
+        ]
     return []
 
 

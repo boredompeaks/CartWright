@@ -1669,7 +1669,28 @@ class PartiallyRefundedShipmentTests(RefundTestBase):
 
     def partially_refunded_order(self):
         order = self.captured_order()
-        self.with_items(order)
+        product = self.make_product(name="Rose Aurum", price="900.00")
+        self.with_items(order, product=product)
+        # Sold shape (#158): a captured+bound+paid_at row with no SALE
+        # movement and no CONVERTED hold is a HELD capture and must not
+        # ship; a genuinely sold order carries the sale evidence its
+        # capture writer left behind.
+        from products.models import StockMovement, StockReservation
+
+        StockReservation.objects.create(
+            product=product,
+            order=order,
+            quantity=1,
+            status=StockReservation.Status.CONVERTED,
+            expires_at=timezone.now() + timedelta(hours=1),
+        )
+        StockMovement.objects.create(
+            product=product,
+            delta=-1,
+            reason=StockMovement.Reason.SALE,
+            stock_after=product.stock - 1,
+            note=f"Order #{order.pk}",
+        )
         self.gateway()
         self.refund(order, amount="100.00")
         order.refresh_from_db()
