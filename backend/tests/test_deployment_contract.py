@@ -457,13 +457,17 @@ class FrontendDeployWorkflowTests(SimpleTestCase):
         self.assertIn("github.event.workflow_run.event == 'push'", job_if.group(1))
 
     def test_concurrency_serializes_all_deploys_to_the_one_worker(self):
-        # Per-SHA groups let an older deploy roll the Worker back.
-        # cancel-in-progress stays false: queued deploys are not dropped.
-        match = re.search(r"(?m)^concurrency:\s*\n\s+group:\s*(.+?)\s*$", self.code)
-        self.assertIsNotNone(match, "frontend-deploy concurrency group missing")
+        # Job-level only: workflow-level queues before job-if, so a skipped
+        # run evicts a pending deploy (queue:single replaces pending).
+        self.assertNotRegex(self.code, r"(?m)^concurrency:")
+        self.assertEqual(self.code.count("concurrency:"), 1)
+        match = re.search(
+            r"(?m)^    concurrency:\s*\n      group:\s*(.+?)\s*$", self.code
+        )
+        self.assertIsNotNone(match, "job-level concurrency group missing")
         self.assertEqual(match.group(1), "frontend-deploy")
         self.assertNotIn("${{", match.group(1))
-        self.assertRegex(self.code, r"(?m)^\s+cancel-in-progress:\s*false\s*$")
+        self.assertRegex(self.code, r"(?m)^      cancel-in-progress:\s*false\s*$")
 
     def test_manual_dispatch_gated_to_protected_refs(self):
         self.assertIn("workflow_dispatch:", self.code)

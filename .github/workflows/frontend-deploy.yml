@@ -15,11 +15,6 @@ on:
     types: [completed]
   workflow_dispatch:
 
-concurrency:
-  # Constant group: serialize all deploys to the single Worker.
-  group: frontend-deploy
-  cancel-in-progress: false
-
 permissions:
   contents: read
 
@@ -37,6 +32,10 @@ jobs:
       github.event.workflow_run.head_branch == 'main')) ||
       (github.event_name == 'workflow_dispatch' &&
       (github.ref == 'refs/heads/spec-comp' || github.ref == 'refs/heads/main'))
+    # Job-level: if-skipped jobs never queue, so cannot evict a deploy.
+    concurrency:
+      group: frontend-deploy
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     # Reviewers on this environment are the human gate for manual deploys;
     # they are configured in repo settings, not in YAML.
