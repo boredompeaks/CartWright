@@ -39,11 +39,17 @@ from common.money import (
 )
 from products.models import StockReservation
 
-from .inventory import CouponUsageExceeded, StockUnavailable, commit_order_sale
+from .inventory import (
+    CouponUsageExceeded,
+    StockUnavailable,
+    commit_order_sale,
+    with_deadlock_retries,
+)
 from .maintenance import maintenance_active
 from .models import Order, OrderStatusEvent, PaymentEvent, Refund
 from .refunds import apply_refund_to_payment
 from .state import (
+    CAPTURED_SALE_PAYMENT_STATUSES,
     PAYMENT_CAPTURED,
     TRIGGER_PAYMENT_WEBHOOK,
     WEBHOOK_EVENT_CAPTURED,
@@ -71,8 +77,9 @@ PAYMENT_EVENT_INSERT_ATTEMPTS = 3
 WEBHOOK_SIGNATURE_HEX_LENGTH = hashlib.sha256().digest_size * 2
 
 # The money is already in for these; a second capture event is a duplicate
-# delivery of a fact already held.
-CAPTURED_PAYMENT_STATES = ("captured", "partially_refunded", "refunded")
+# delivery of a fact already held. Derived from the state machine (the
+# captured closure), never listed here (#66 vocab slice).
+CAPTURED_PAYMENT_STATES = CAPTURED_SALE_PAYMENT_STATUSES
 
 
 def _store_money(amount_minor_units, currency=None):
@@ -598,7 +605,7 @@ def _apply_captured(event, body):
         # idempotency guard IS the payment dimension, so writing "captured"
         # first would make this call skip its own sale.
         try:
-            commit_order_sale(order)
+            with_deadlock_retries(commit_order_sale, order)
         except StockUnavailable as unavailable:
             # task: GH-105/T3 — the gateway already captured this money, so
             # bind it held-for-refund exactly like the coupon handler below:
