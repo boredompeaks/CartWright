@@ -33,11 +33,9 @@ from common.models import AuditEvent
 _TOMBSTONE_EMAIL = "erased-{pk}@invalid"
 _TOMBSTONE_USERNAME = "erased-{pk}"
 
-# ``AuditEvent.record`` resolves the row's category from this prefix. The
-# event-type vocabulary on ``AuditEvent.EventType`` is a model field's
-# choices, so naming a new member here would be a schema change; the prefix
-# is what the write path actually needs to classify the event.
-_ERASED_EVENT_TYPE = "auth.account_erased"
+# Declared member (same value the rows have always carried), so
+# choice-filtered audit views can find erasures.
+_ERASED_EVENT_TYPE = AuditEvent.EventType.AUTH_ACCOUNT_ERASED
 
 _ERASED_FIELDS = (
     "username",
