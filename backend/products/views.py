@@ -4,7 +4,17 @@ from django.conf import settings
 from django.contrib.admin.models import ADDITION, CHANGE, DELETION
 from django.core.paginator import Paginator
 from django.db import transaction
-from django.db.models import Case, Exists, F, Min, OuterRef, Prefetch, Q, When
+from django.db.models import (
+    Case,
+    Exists,
+    F,
+    Min,
+    OuterRef,
+    Prefetch,
+    ProtectedError,
+    Q,
+    When,
+)
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
@@ -274,20 +284,34 @@ def product_detail(request, slug):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     elif request.method == "DELETE":
-        with transaction.atomic():
-            # Logged before the delete: Django's collector clears the pk, and
-            # the record stores repr + pk so it survives the row it names.
-            log_api_action(request, product, DELETION, "Deleted via API.")
-            # A deletion has no "after", but still records its surface and
-            # target on a row that outlives the object.
-            log_mutation(
-                request,
-                product,
-                AuditEvent.EventType.CATALOGUE_DELETED,
-                "deleted",
-                AuditEvent.Source.API,
+        try:
+            with transaction.atomic():
+                # Logged before the delete: Django's collector clears the pk, and
+                # the record stores repr + pk so it survives the row it names.
+                log_api_action(request, product, DELETION, "Deleted via API.")
+                # A deletion has no "after", but still records its surface and
+                # target on a row that outlives the object.
+                log_mutation(
+                    request,
+                    product,
+                    AuditEvent.EventType.CATALOGUE_DELETED,
+                    "deleted",
+                    AuditEvent.Source.API,
+                )
+                # Inner savepoint: PROTECT raises here; outer rollback drops
+                # the DELETION logs so a refused delete leaves no trail.
+                with transaction.atomic():
+                    product.delete()
+        except ProtectedError:
+            return Response(
+                {
+                    "error": (
+                        "Product has stock movements and cannot be deleted; "
+                        "delist it instead to preserve the inventory audit trail."
+                    )
+                },
+                status=status.HTTP_409_CONFLICT,
             )
-            product.delete()
 
         return Response(status=status.HTTP_204_NO_CONTENT)
 

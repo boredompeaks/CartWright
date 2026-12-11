@@ -522,10 +522,20 @@ class ProductVariantStockBoundaryTests(ApiTestCase):
 
 @tag("products")
 class ProductVariantAdminTests(ApiTestCase):
-    def test_variant_is_registered_with_a_bare_modeladmin(self):
+    def test_variant_is_registered_with_a_role_aware_modeladmin(self):
+        # #112: was a bare ModelAdmin pinning the bypass (Django perms, not
+        # the role capability map, decided access); now mirrors ProductAdmin.
         registration = admin.site._registry[ProductVariant]
-        self.assertIsInstance(registration, admin.ModelAdmin)
-        self.assertNotIsInstance(registration, RoleAwareModelAdmin)
+        self.assertIsInstance(registration, RoleAwareModelAdmin)
+        self.assertEqual(
+            registration.capability_map,
+            {
+                "view": "products.read",
+                "add": "products.write",
+                "change": "products.write",
+                "delete": "products.publish",
+            },
+        )
 
     def test_variant_changelist_is_reachable(self):
         User.objects.create_superuser(
