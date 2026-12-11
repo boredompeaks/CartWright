@@ -1,0 +1,11 @@
+{{ count }} recorded payment capture(s) have waited longer than
+{{ threshold_seconds }} seconds without being drained:
+
+{% for line in backlog_lines %}
+{{ line }}
+{% endfor %}
+The scheduled drain replays recorded captures every minute, so a row this
+old means the drain is failing on it or maintenance is still on. Inspect
+with:
+
+  manage.py replay_maintenance_captures

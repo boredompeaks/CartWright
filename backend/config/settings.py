@@ -512,6 +512,28 @@ CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS = _env_positive_int(
     "CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS", 60
 )
 CELERY_BEAT_PURGE_HOUR = _env_int("CELERY_BEAT_PURGE_HOUR", 3)
+# Layer-D money-path sweeps (#86/#115 residuals, alert-only): reconciliation
+# hourly, so a divergence surfaces within an hour while its 24h default
+# window still covers a missed tick; the refund-reservation sweep and the
+# payment-event purge are forensic/retention jobs, for which the existing
+# daily purge cadence is the precedent.
+CELERY_BEAT_RECONCILE_PAYMENTS_SECONDS = _env_positive_int(
+    "CELERY_BEAT_RECONCILE_PAYMENTS_SECONDS", 3600
+)
+CELERY_BEAT_SWEEP_REFUND_RESERVATIONS_SECONDS = _env_positive_int(
+    "CELERY_BEAT_SWEEP_REFUND_RESERVATIONS_SECONDS", 86400
+)
+CELERY_BEAT_PURGE_PAYMENT_EVENTS_SECONDS = _env_positive_int(
+    "CELERY_BEAT_PURGE_PAYMENT_EVENTS_SECONDS", 86400
+)
+# Retention passed to purge_payment_events by its beat task (the command
+# itself takes --days with no default, so scheduling must name a window).
+PAYMENT_EVENT_RETENTION_DAYS = _env_positive_int("PAYMENT_EVENT_RETENTION_DAYS", 30)
+# A recorded capture undrained past this age alerts: the drain ticks every
+# minute, so 900s is fifteen missed ticks, not one maintenance pause.
+RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS = _env_positive_int(
+    "RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS", 900
+)
 
 
 def _interval_schedule(seconds):
@@ -575,6 +597,20 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
     "drain_recorded_captures": {
         "task": "orders.tasks.drain_recorded_captures",
         "schedule": _interval_schedule(CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS),
+    },
+    # Read-only detector only (#86/#115 residual): no compensation writer is
+    # scheduled or implied; divergences alert via ops.alerts as before.
+    "reconcile_payments": {
+        "task": "ops.tasks.reconcile_payments",
+        "schedule": _interval_schedule(CELERY_BEAT_RECONCILE_PAYMENTS_SECONDS),
+    },
+    "sweep_refund_reservations": {
+        "task": "orders.tasks.sweep_refund_reservations",
+        "schedule": _interval_schedule(CELERY_BEAT_SWEEP_REFUND_RESERVATIONS_SECONDS),
+    },
+    "purge_payment_events": {
+        "task": "orders.tasks.purge_payment_events",
+        "schedule": _interval_schedule(CELERY_BEAT_PURGE_PAYMENT_EVENTS_SECONDS),
     },
 }
 

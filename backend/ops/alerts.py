@@ -23,6 +23,7 @@ PAYMENT_RECONCILIATION = "payment_reconciliation"
 SECURITY_ALERT = "security_alert"
 INTEGRATION_OUTAGE = "integration_outage"
 BACKGROUND_JOB_FAILURE = "background_job_failure"
+RECORDED_CAPTURE_BACKLOG = "recorded_capture_backlog"
 
 
 def _recipients():
@@ -256,6 +257,62 @@ def notify_integration_outage(detail_text):
         {"detail": detail_text},
         "Integration outage alert",
     )
+
+
+def _backlog_rows(rows):
+    """Render stale recorded-capture PaymentEvent rows for the alert body."""
+    return [
+        "- {event_id} recorded at {created_at:%Y-%m-%d %H:%M:%S}".format(
+            event_id=row.event_id,
+            created_at=row.created_at,
+        )
+        for row in rows
+    ]
+
+
+def notify_recorded_capture_backlog(rows):
+    """Recorded-capture backlog: captures the drain has not applied in time.
+
+    ``rows`` is the caller-filtered stale set (recorded ``payment.captured``
+    events older than RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS); the alert
+    counts and renders whatever crossed the threshold.
+    """
+    if not rows or not _recipients():
+        return False
+    return _send(
+        RECORDED_CAPTURE_BACKLOG,
+        {
+            "count": len(rows),
+            "threshold_seconds": settings.RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS,
+            "backlog_lines": _backlog_rows(rows),
+        },
+        "Recorded capture backlog alert",
+    )
+
+
+def check_recorded_capture_backlog(now=None):
+    """Stale-backlog rule: a recorded capture older than the threshold alerts.
+
+    Reads the PaymentEvent replay queue (outcome=recorded captures) and
+    never raises for the no-recipient case; returns True when a mail left.
+    The comparison is strict: a capture exactly at the threshold has not
+    yet been undrained "older than" it, so it does not fire.
+    """
+    from orders.models import PaymentEvent
+    from orders.state import WEBHOOK_EVENT_CAPTURED
+
+    if not _recipients():
+        return False
+    now = now or timezone.now()
+    cutoff = now - timedelta(seconds=settings.RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS)
+    stale = list(
+        PaymentEvent.objects.filter(
+            event_type=WEBHOOK_EVENT_CAPTURED,
+            outcome=PaymentEvent.Outcome.RECORDED,
+            created_at__lt=cutoff,
+        ).order_by("created_at", "id")
+    )
+    return notify_recorded_capture_backlog(stale)
 
 
 def notify_background_job_failure(detail_text):
