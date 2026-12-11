@@ -112,16 +112,18 @@ class ProductLifecycleTests(ApiTestCase):
         res = self.client.get("/api/orders/")
         self.assertEqual(res.data["results"][0]["items"][0]["price"], "99.00")
 
+        # Post-flip the sold line's variant FK is PROTECT: the delete is
+        # refused, the product survives, and the snapshot is intact.
         res = staff_client.delete(f"/api/products/{slug}/")
-        self.assertEqual(res.status_code, 204)
+        self.assertEqual(res.status_code, 409)
         res = self.client.get(f"/api/products/{slug}/")
-        self.assertEqual(res.status_code, 404)
+        self.assertEqual(res.status_code, 200)
 
         res = self.client.get("/api/orders/")
         row = res.data["results"][0]["items"][0]
         self.assertEqual(row["product_name"], "Limited Edition")
         self.assertEqual(row["price"], "99.00")
         self.assertEqual(row["quantity"], 2)
-        self.assertIsNone(row["product"])
+        self.assertEqual(row["product"], product.id)
         order = Order.objects.get(id=order_id)
         self.assertEqual(order.total_amount, Decimal("198.00"))

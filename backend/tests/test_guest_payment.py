@@ -243,7 +243,7 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
         self.assertEqual(order.payment_status, "captured")
         self.assertEqual(order.razorpay_payment_id, "pay_ACCOUNT")
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 8)
+        self.assertEqual(self.product.variants.get().stock, 8)
 
         # The guest door opened beside it: the same endpoint pays a guest order
         # with that order's token, and only because of it.
@@ -366,7 +366,7 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
         self.assertEqual(order.razorpay_payment_id, "pay_FLOW")
         self.assertIsNotNone(order.paid_at)
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 8)
+        self.assertEqual(self.product.variants.get().stock, 8)
         reservation.refresh_from_db()
         self.assertEqual(reservation.status, StockReservation.Status.CONVERTED)
         movement = StockMovement.objects.get()

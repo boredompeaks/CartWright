@@ -1,11 +1,9 @@
 import copy
 import csv
-from functools import partial
 
 from django import forms
 from django.contrib import admin, messages
 from django.db import transaction
-from django.forms import modelformset_factory
 from django.http import HttpResponse
 from django.shortcuts import render
 from django.utils.html import format_html, mark_safe
@@ -31,20 +29,6 @@ class AdjustStockForm(forms.Form):
         required=False,
         widget=forms.Textarea(attrs={"rows": 2}),
     )
-
-
-class ChangelistStockForm(forms.ModelForm):
-    """The changelist's inline-edit form.
-
-    ``stock`` is only the input surface: ``save_model`` routes it to
-    ``products.adjust_stock`` so the column never changes without its ledger
-    row; ``Meta.fields`` is overridden by the changelist formset factory and
-    pinned by a test.
-    """
-
-    class Meta:
-        model = products
-        fields = ("price", "stock")
 
 
 class StockMovementInline(admin.TabularInline):
@@ -109,16 +93,18 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         "thumb",
         "name",
         "category",
-        "price",
+        "display_price",
         "size",
-        "stock",
+        "display_stock",
         "stock_flag",
         "on_sale_flag",
         "created_at",
     )
-    # ``stock`` is inline-editable, but each edit is routed to adjust_stock and
-    # lands a ledger row; without the capability it is display-only.
-    list_editable = ("price", "stock")
+    # Post-flip (#108/#130) neither legacy column is inline-editable:
+    # stock rides the ledger-keyed adjust_stock action and price the
+    # variant rows (REST PATCH routes a sole-variant price, the variant
+    # admin edits the rest).
+    list_editable = ()
     list_filter = ("category", "is_active", "created_at")
     search_fields = ("name", "slug", "description")
     ordering = ("-created_at",)
@@ -136,12 +122,26 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         return self.action_capabilities["adjust_stock"]
 
     def get_readonly_fields(self, request, obj=None):
-        # A change-page save must not bypass the ledger; the grid routes via
-        # save_model. On the add form stock is the opening balance, not an edit.
+        # A change-page save must not bypass the ledger; stock is always
+        # read-only on existing rows. Post-flip, price joins it once
+        # variants exist (the frozen legacy column; the variant row is
+        # edited instead). On the add form both are the opening balance.
         fields = super().get_readonly_fields(request, obj)
         if obj is None:
             return fields
+        if obj.variants.exists():
+            return fields + ("price", "stock")
         return fields + ("stock",)
+
+    @admin.display(description="Price")
+    def display_price(self, obj):
+        from .serializers import ProductSerializer
+
+        return ProductSerializer(obj).data["price"] or "—"
+
+    @admin.display(description="Stock")
+    def display_stock(self, obj):
+        return obj.sellable_stock()
 
     # slug stays out of prepopulated_fields: it is readonly (the model
     # generates it) and prepopulation on a readonly field crashes the template.
@@ -165,48 +165,6 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         )
         return super(ProductAdmin, view_only).changelist_view(request, extra_context)
 
-    def get_changelist_formset(self, request, **kwargs):
-        """Changelist formset whose form is ``ChangelistStockForm``.
-
-        Replaces rather than wraps the super call: Django passes ``form`` both
-        positionally and by keyword, so a second one would be a duplicate
-        argument.
-        """
-        return modelformset_factory(
-            self.model,
-            self.get_changelist_form(request, form=ChangelistStockForm),
-            extra=0,
-            fields=self.list_editable,
-            formfield_callback=partial(self.formfield_for_dbfield, request=request),
-            **kwargs,
-        )
-
-    def save_model(self, request, obj, form, change):
-        # Shared by add/change forms and the changelist formset (Django calls
-        # this per row); only the inline form needs the ledger route.
-        if not isinstance(form, ChangelistStockForm):
-            return super().save_model(request, obj, form, change)
-        # Writing the count directly would be ledger-free: narrow the UPDATE to
-        # non-stock columns, then apply the delta through adjust_stock.
-        inline_columns = [
-            name
-            for name in form.changed_data
-            if name not in (obj._meta.pk.name, INLINE_STOCK_FIELD)
-        ]
-        if inline_columns:
-            obj.save(update_fields=inline_columns)
-        # A grid without the cell has nothing to route, and an untouched cell
-        # yields delta 0: no mutation, no ledger row, never a silent write.
-        loaded = form.initial.get(INLINE_STOCK_FIELD)
-        requested = form.cleaned_data.get(INLINE_STOCK_FIELD)
-        if requested is not None and requested != loaded:
-            obj.adjust_stock(
-                request.user,
-                requested - loaded,
-                INLINE_STOCK_REASON,
-                INLINE_STOCK_NOTE,
-            )
-
     @admin.display(description="Image")
     def thumb(self, obj):
         if obj.image:
@@ -216,16 +174,17 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             )
         return "—"
 
-    @admin.display(description="Stock", ordering="stock")
+    @admin.display(description="Stock")
     def stock_flag(self, obj):
-        if obj.stock == 0:
+        stock = obj.sellable_stock()
+        if stock == 0:
             # no interpolation -> mark_safe (format_html requires args/kwargs)
             return mark_safe('<strong style="color:#c62828;">out of stock</strong>')
-        if obj.stock <= 5:
+        if stock <= 5:
             return format_html(
-                '<strong style="color:#e6a700;">low ({})</strong>', obj.stock
+                '<strong style="color:#e6a700;">low ({})</strong>', stock
             )
-        return obj.stock
+        return stock
 
     @admin.display(description="On sale", ordering="is_active", boolean=True)
     def on_sale_flag(self, obj):
@@ -302,9 +261,9 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     product.name,
                     product.slug,
                     product.category,
-                    product.price,
+                    self.display_price(product),
                     product.size,
-                    product.stock,
+                    product.sellable_stock(),
                     product.created_at,
                 ]
             )
@@ -342,9 +301,10 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 # Relist makes "you can buy it again" true: register the same
                 # fan-out for in-stock rows (the claim machinery dedupes).
                 for target in products.objects.filter(
-                    pk__in=[t.pk for t in targets], is_active=True, stock__gt=0
+                    pk__in=[t.pk for t in targets], is_active=True
                 ):
-                    products.register_back_in_stock_release(target)
+                    if target.sellable_stock() > 0:
+                        products.register_back_in_stock_release(target)
         self.message_user(
             request,
             f"{len(targets)} product(s) "
@@ -366,7 +326,8 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
 
 @admin.register(ProductVariant)
 class ProductVariantAdmin(RoleAwareModelAdmin):
-    """Role-gated like ProductAdmin; ``stock`` excluded (inert, never read at checkout)."""
+    """Role-gated like ProductAdmin; ``stock`` excluded so variant stock
+    only moves through the ledger-keyed adjust_stock paths."""
 
     capability_map = {
         "view": "products.read",

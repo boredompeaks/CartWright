@@ -318,7 +318,7 @@ class ProviderVerifyMismatchTests(OrderTestBase):
         self.assertEqual(order.payment_status, "captured")
         self.assertEqual(order.razorpay_payment_id, "pay_TEST001")
         self._case_product.refresh_from_db()
-        self.assertEqual(self._case_product.stock, 8)
+        self.assertEqual(self._case_product.variants.get().stock, 8)
         self.assertEqual(
             StockMovement.objects.filter(
                 reason=StockMovement.Reason.SALE, product=self._case_product
@@ -381,7 +381,7 @@ class ProviderVerifyMismatchTests(OrderTestBase):
         order.refresh_from_db()
         self.assertEqual(order.status, "confirmed")
         self._case_product.refresh_from_db()
-        self.assertEqual(self._case_product.stock, 8)
+        self.assertEqual(self._case_product.variants.get().stock, 8)
         self.assertEqual(
             StockMovement.objects.filter(
                 reason=StockMovement.Reason.SALE, product=self._case_product

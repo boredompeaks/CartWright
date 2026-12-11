@@ -9,7 +9,7 @@ from rest_framework.throttling import ScopedRateThrottle
 from common.models import AuditEvent
 from common.testing import ApiTestCase, extract_link_params
 from orders.models import Order
-from products.models import StockMovement
+from products.models import StockMovement, products
 
 
 class AuditEventModelTests(ApiTestCase):
@@ -325,8 +325,8 @@ class OrderPaymentTrailTests(ApiTestCase):
         self.razorpay_mock()
         self._start_payment(order_id)
         self.product.refresh_from_db()
-        self.product.stock = 0
-        self.product.save(update_fields=["stock"])
+        products.objects.filter(pk=self.product.pk).update(stock=0)
+        self.product.variants.update(stock=0)
 
         res = self._verify(order_id)
         self.assertEqual(res.status_code, 409, res.data)

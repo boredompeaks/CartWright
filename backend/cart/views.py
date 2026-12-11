@@ -12,7 +12,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 
 from orders.views.checkout import validate_redeemable_coupon
-from products.models import products
+from products.models import ProductVariant, products
 
 from .models import Cart, CartItem
 from .serializers import CartSerializer
@@ -30,6 +30,46 @@ class CartMutationRateThrottle(ScopedRateThrottle):
         if request.method in ("GET", "HEAD", "OPTIONS"):
             return True
         return super().allow_request(request, view)
+
+
+def _product_not_found():
+    """The one uniform 404: unknown, delisted, foreign or retired all read alike."""
+    return Response({"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND)
+
+
+def _resolve_cart_variant(product, variant_id):
+    """The variant a cart line buys, or ``(None, refusal)``.
+
+    #108/#130 slice E, mirroring checkout's ``_cart_line_variant_unavailable``:
+    a named variant must exist, belong to this product and be active —
+    missing/foreign/retired all answer the uniform product 404. An
+    omitted variant stores NO variant (a legacy line): checkout resolves
+    it to the sole active variant when one exists and refuses it
+    otherwise, which keeps a legacy cart's identity legacy until then.
+    """
+    if variant_id is None or variant_id == "":
+        return None, None
+    try:
+        variant = ProductVariant.objects.get(id=variant_id)
+    except (ProductVariant.DoesNotExist, ValueError, TypeError):
+        return None, _product_not_found()
+    if variant.product_id != product.id or not variant.is_active:
+        return None, _product_not_found()
+    return variant, None
+
+
+def _cart_available(product, variant):
+    """Advisory on-hand for a cart gate, per bought variant.
+
+    A variant line gates on that variant's own stock — never the
+    product aggregate, so a stocked sibling cannot wave a sold-out
+    variant into the cart. Live holds and ``safety_stock`` stay out:
+    the cart gate is advisory raw on-hand exactly as pre-flip, and the
+    checkout lock enforces canonical ATS (net of holds and safety).
+    """
+    if variant is not None:
+        return variant.stock
+    return product.sellable_stock()
 
 
 def _object_body(data):
@@ -103,25 +143,51 @@ def cart_detail(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # #108/#130 slice E: the line may name a variant; an omitted one
+        # resolves to the sole active variant. Unknown/foreign/retired
+        # variants answer the uniform product 404.
+        variant_id = body.get("variant_id")
+        explicit_variant = variant_id not in (None, "")
+        variant, refusal = _resolve_cart_variant(product, variant_id)
+        if refusal is not None:
+            return refusal
+
         # Advisory only: the summed re-check at payment time is the authority.
-        if quantity > product.stock:
+        if quantity > _cart_available(product, variant):
             return Response(
                 {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
             )
 
         cart_item, created = CartItem.objects.get_or_create(
-            cart=cart, product=product, defaults={"quantity": quantity}
+            cart=cart,
+            product=product,
+            defaults={"quantity": quantity, "variant": variant},
         )
 
         if not created:
+            # One line per product in a cart: re-adding under a different
+            # named variant is refused deterministically (remove the line
+            # and re-add), never a silent variant swap.
+            if (
+                explicit_variant
+                and cart_item.variant_id is not None
+                and cart_item.variant_id != variant.pk
+            ):
+                return Response(
+                    {"error": "Product already in cart with a different variant"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            gate_variant = variant if variant is not None else cart_item.variant
             new_quantity = cart_item.quantity + quantity
 
-            if new_quantity > product.stock:
+            if new_quantity > _cart_available(product, gate_variant):
                 return Response(
                     {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
                 )
 
             cart_item.quantity = new_quantity
+            if explicit_variant or cart_item.variant_id is None:
+                cart_item.variant = variant
             cart_item.save()
 
         serializer = CartSerializer(cart)
@@ -151,7 +217,8 @@ def cart_item_detail(request, item_id):
         )
 
     if request.method == "PATCH":
-        quantity = _object_body(request.data).get("quantity")
+        body = _object_body(request.data)
+        quantity = body.get("quantity")
 
         if quantity is None:
             return Response(
@@ -173,13 +240,26 @@ def cart_item_detail(request, item_id):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # #108/#130 slice E: a PATCH may re-target the line at another
+        # variant of the same product (validated exactly like the add
+        # path); an absent key keeps the line's current variant.
+        if "variant_id" in body:
+            variant, refusal = _resolve_cart_variant(
+                cart_item.product, body.get("variant_id")
+            )
+            if refusal is not None:
+                return refusal
+        else:
+            variant = cart_item.variant
+
         # Advisory like the add path: payment's summed re-check is the authority.
-        if quantity > cart_item.product.stock:
+        if quantity > _cart_available(cart_item.product, variant):
             return Response(
                 {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
             )
 
         cart_item.quantity = quantity
+        cart_item.variant = variant
         cart_item.save()
 
         serializer = CartSerializer(cart_item.cart)

@@ -13,6 +13,7 @@ class CartItemSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "product",
+            "variant",
             "quantity",
             "created_at",
         ]

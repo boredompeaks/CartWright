@@ -135,7 +135,7 @@ def restock_notification(request, slug):
             # A delisted product is not an offer: same miss as an unknown slug,
             # nothing is armed; pre-existing armed rows survive the relist.
             return _uniform_not_found()
-        if product.stock > 0:
+        if product.sellable_stock() > 0:
             return Response(
                 {"error": "Product is in stock; no restock notification needed."},
                 status=status.HTTP_400_BAD_REQUEST,

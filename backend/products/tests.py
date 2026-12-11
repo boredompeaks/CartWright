@@ -371,8 +371,9 @@ class SlugGenerationTests(ApiTestCase):
 
     def test_explicit_slug_preserved_on_resave(self):
         product = self.make_product(name="Rose Water", slug="custom-slug")
-        product.stock = 5
-        product.save()
+        variant = product.variants.get()
+        variant.stock = 5
+        variant.save(update_fields=["stock"])
         product.refresh_from_db()
         self.assertEqual(product.slug, "custom-slug")
         product.name = "Renamed Product"
@@ -498,7 +499,10 @@ class ProductWritePermissionTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.product.refresh_from_db()
-        self.assertEqual(self.product.price, Decimal("111.00"))
+        # Post-flip: the submitted price lands on the sole variant row;
+        # the legacy column is frozen at its creation value.
+        self.assertEqual(self.product.variants.get().price, Decimal("111.00"))
+        self.assertEqual(self.product.price, Decimal("499.99"))
 
     def test_delete_requires_staff(self):
         self._forbidden_for_anon_and_customer("DELETE")
@@ -899,14 +903,18 @@ class ProductAdminTests(ApiTestCase):
         self.assertContains(res, "rose_")
 
     def test_changelist_renders_inline_stock_next_to_price(self):
-        self.assertIn("stock", ProductAdmin.list_editable)
+        # Post-flip: neither legacy column is inline-editable any more —
+        # stock rides adjust_stock, price the variant rows.
+        self.assertEqual(ProductAdmin.list_editable, ())
         res = self.client.get("/admin/products/products/")
         self.assertEqual(res.status_code, 200)
-        self.assertContains(res, 'name="form-0-price"')
-        self.assertContains(res, 'name="form-0-stock"')
-        self.assertContains(res, 'class="field-stock"')
+        self.assertNotContains(res, 'name="form-0-price"')
+        self.assertNotContains(res, 'name="form-0-stock"')
 
     def test_changelist_bulk_save_of_price_leaves_stock_ledger_free(self):
+        # Post-flip there is no inline price/stock surface to tamper with:
+        # a bulk POST naming the legacy columns changes neither, and
+        # writes no ledger row.
         res = self.client.get("/admin/products/products/")
         management = dict(
             re.findall(r'name="(form-[A-Z_]+)" value="([^"]*)"', res.content.decode())
@@ -927,7 +935,7 @@ class ProductAdminTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 200)
         self.plain.refresh_from_db()
-        self.assertEqual(self.plain.price, Decimal("77.00"))
+        self.assertEqual(self.plain.price, Decimal("60.00"))
         self.assertEqual(self.plain.stock, 3)
         self.assertEqual(StockMovement.objects.count(), 0)
 
@@ -1385,24 +1393,34 @@ class ProductVariantDerivedReadTests(ApiTestCase):
         self.assertEqual(variant.stock, 4)
         self.assertTrue(variant.sku)
 
-    def test_a_single_variant_takes_the_legacy_price_and_stock_on_save(self):
+    def test_a_single_variant_ignores_legacy_writes_post_flip(self):
+        # #108/#130 slice E: the legacy columns are frozen once variants
+        # exist — no write-back sync, and a direct mutation is refused.
         product = self.make_product(name="Bridge Rose", price="10.00", stock=10)
 
         product.price = Decimal("7.00")
         product.stock = 4
-        product.save()
+        with self.assertRaises(ValueError):
+            product.save()
+        product.refresh_from_db()
         variant = product.variants.get()
-        self.assertEqual(variant.price, Decimal("7.00"))
-        self.assertEqual(variant.stock, 4)
+        self.assertEqual(variant.price, Decimal("10.00"))
+        self.assertEqual(variant.stock, 10)
+        self.assertEqual(product.price, Decimal("10.00"))
+        self.assertEqual(product.stock, 10)
 
-        product.stock = 2
-        product.save(update_fields=["stock"])
+        with self.assertRaises(ValueError):
+            product.stock = 2
+            product.save(update_fields=["stock"])
         variant.refresh_from_db()
-        self.assertEqual(variant.stock, 2)
+        self.assertEqual(variant.stock, 10)
 
+        # Variant writes are the live path and still work.
+        variant.stock = 2
+        variant.save(update_fields=["stock"])
         res = self.client.get(f"/api/products/{product.slug}/")
         self.assertEqual(res.status_code, 200, res.data)
-        self.assertEqual(res.data.get("price"), "7.00")
+        self.assertEqual(res.data.get("price"), "10.00")
         self.assertEqual(res.data.get("stock"), 2)
 
     def test_a_multi_variant_product_save_leaves_the_variant_rows_alone(self):
@@ -1413,7 +1431,8 @@ class ProductVariantDerivedReadTests(ApiTestCase):
 
         product.price = Decimal("99.00")
         product.stock = 3
-        product.save()
+        with self.assertRaises(ValueError):
+            product.save()
 
         first = product.variants.get(name="Default")
         self.assertEqual(first.price, Decimal("10.00"))
@@ -1499,7 +1518,10 @@ class ProductStockEditLedgerGuardTests(ApiTestCase):
             self.staff, 5, StockMovement.Reason.RESTOCK, "sanctioned path"
         )
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 15)
+        # Post-flip the adjustment lands on the sole variant; the legacy
+        # column stays frozen at its creation value.
+        self.assertEqual(self.product.variants.get().stock, 15)
+        self.assertEqual(self.product.stock, 10)
         movement = StockMovement.objects.get()
         self.assertEqual(movement.delta, 5)
         self.assertEqual(movement.stock_after, 15)

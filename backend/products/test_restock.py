@@ -636,7 +636,7 @@ class RestockGuestOptInTests(ApiTestCase):
         self.assertEqual(RestockNotification.objects.filter(user=self.user).count(), 0)
 
     def test_guest_in_stock_refusal_matches_authed_bytes(self):
-        products.objects.filter(pk=self.product.pk).update(stock=5)
+        self.product.variants.update(stock=5)
         guest = self._guest_post({"email": "guest@example.com"})
         _, token = self.api_login(username=self.user.username)
         authed = self.client.post(self._url(), format="json")

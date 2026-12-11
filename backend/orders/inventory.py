@@ -19,7 +19,12 @@ from django.utils import timezone
 
 # The string FK on Cart.order ("orders.Order") means no import cycle.
 from cart.models import Cart
-from products.models import StockMovement, StockReservation, products
+from products.models import (
+    ProductVariant,
+    StockMovement,
+    StockReservation,
+    products,
+)
 
 from .models import Coupon, Order
 from .state import CAPTURED_SALE_PAYMENT_STATUSES, PAYMENT_CAPTURED
@@ -189,39 +194,145 @@ def coupon_capture_eligible(coupon, order, *, now=None):
 
 
 def required_quantities(lines):
-    """Sum demand per product, so two lines cannot pass one at a time."""
+    """Sum demand per (product, variant), so lines cannot pass one at a time."""
     required = {}
     for line in lines:
-        required[line.product_id] = required.get(line.product_id, 0) + line.quantity
+        key = (line.product_id, getattr(line, "variant_id", None))
+        required[key] = required.get(key, 0) + line.quantity
     return required
 
 
 def lock_available_products(lines, *, exclude_order=None):
-    """Lock the demanded product rows in id order and enforce canonical ATS.
+    """Lock demanded products then variants (both id-ascending) and enforce
+    canonical per-variant ATS plus the product-level safety aggregate.
 
-    Returns the locked rows keyed by id. ``exclude_order`` is passed through
-    to the product's ATS calculation for capture, where the order's own holds
-    are already its reservation. Raises ``StockUnavailable`` before the
-    caller mints or converts anything.
+    Returns ``(locked_products, resolved_variants)``: products keyed by id,
+    and the variant each ``(product_id, variant_id)`` demand key resolves
+    to (a legacy ``variant_id=None`` line resolves to the product's sole
+    variant row, or stays ``None`` for a variant-less product). Raises
+    ``StockUnavailable`` before the caller mints or converts anything.
+
+    Enforcement per product: every demanded variant's quantity must fit
+    that variant's own stock net of its live holds (legacy NULL-variant
+    holds attribute to the sole variant), AND the total demanded must fit
+    the product aggregate (sum of active variant stocks net of holds)
+    minus ``safety_stock`` — safety stays product-level (#108/#130 slice E
+    assumption: Σ variant ATS ≥ safety_stock), subtracted once, never per
+    variant. A variant-less product keeps the exact legacy figure
+    (``stock - safety_stock - holds``).
     """
     required = required_quantities(lines)
+    product_ids = {product_id for product_id, _variant_id in required}
     locked_products = {
         product.id: product
         for product in products.objects.select_for_update()
-        .filter(id__in=set(required))
+        .filter(id__in=product_ids)
         .order_by("id")
     }
+    # All variant rows of demanded products, locked in id order after the
+    # products: the aggregate check reads every active variant, and the
+    # shared hierarchy (product -> variant) keeps writers deadlock-free.
+    variants_by_product = {}
+    for variant in (
+        ProductVariant.objects.select_for_update()
+        .filter(product_id__in=product_ids)
+        .order_by("id")
+    ):
+        variants_by_product.setdefault(variant.product_id, []).append(variant)
+
     now = timezone.now()
-    for product_id, wanted in required.items():
+    holds_qs = StockReservation.objects.filter(
+        product_id__in=product_ids,
+        status=StockReservation.Status.ACTIVE,
+        expires_at__gt=now,
+    )
+    if exclude_order is not None:
+        holds_qs = holds_qs.exclude(order=exclude_order)
+    live_holds = {}
+    for product_id, variant_id, quantity in holds_qs.values_list(
+        "product_id", "variant_id", "quantity"
+    ):
+        key = (product_id, variant_id)
+        live_holds[key] = live_holds.get(key, 0) + quantity
+
+    # Resolve every demand key to a variant row (or the legacy column),
+    # merging keys that land on the same variant.
+    demanded = {}
+    resolved_variants = {}
+    for (product_id, variant_id), wanted in required.items():
         product = locked_products.get(product_id)
-        available = (
-            product.available_to_sell(at=now, exclude_order=exclude_order)
-            if product is not None
-            else 0
+        if product is None:
+            raise StockUnavailable(product_id, wanted, 0)
+        rows = variants_by_product.get(product_id, [])
+        if variant_id is not None:
+            variant = next((row for row in rows if row.pk == variant_id), None)
+            if variant is None:
+                raise StockUnavailable(product_id, wanted, 0)
+            target_key = (product_id, variant.pk)
+        elif len(rows) == 0:
+            variant = None
+            target_key = (product_id, None)
+        elif len([row for row in rows if row.is_active]) == 1:
+            # Legacy line on a product with one live variant (the #121
+            # backfill shape): resolves to that variant.
+            variant = next(row for row in rows if row.is_active)
+            target_key = (product_id, variant.pk)
+        else:
+            # A legacy line on a multi-variant product has no variant
+            # authority to decrement; refused deterministically.
+            raise StockUnavailable(product_id, wanted, 0)
+        resolved_variants[(product_id, variant_id)] = variant
+        resolved_variants[target_key] = variant
+        demanded[target_key] = demanded.get(target_key, 0) + wanted
+
+    def variant_raw(variant):
+        holds = live_holds.get((variant.product_id, variant.pk), 0)
+        rows = variants_by_product.get(variant.product_id, [])
+        if len([row for row in rows if row.is_active]) == 1:
+            holds += live_holds.get((variant.product_id, None), 0)
+        return variant.stock - holds
+
+    demanded_by_product = {}
+    for (product_id, _variant_id), wanted in demanded.items():
+        demanded_by_product[product_id] = (
+            demanded_by_product.get(product_id, 0) + wanted
         )
-        if product is None or wanted > available:
-            raise StockUnavailable(product_id, wanted, available)
-    return locked_products
+
+    aggregate_checked = set()
+    for (product_id, variant_id), wanted in sorted(
+        demanded.items(), key=lambda item: (item[0][0], item[0][1] or 0)
+    ):
+        product = locked_products[product_id]
+        rows = variants_by_product.get(product_id, [])
+        if variant_id is None:
+            available = (
+                product.stock
+                - live_holds.get((product_id, None), 0)
+                - product.safety_stock
+            )
+            if wanted > available:
+                raise StockUnavailable(product_id, wanted, available)
+            continue
+        variant = next(row for row in rows if row.pk == variant_id)
+        raw = variant_raw(variant)
+        if wanted > raw:
+            raise StockUnavailable(product_id, wanted, raw)
+        # Aggregate safety gate, once per product (checked on its first
+        # demanded variant in the sorted walk).
+        if product_id in aggregate_checked:
+            continue
+        aggregate_checked.add(product_id)
+        aggregate_raw = sum(
+            variant_raw(row) for row in rows if row.is_active or row.pk == variant_id
+        )
+        if len([row for row in rows if row.is_active]) != 1:
+            aggregate_raw -= live_holds.get((product_id, None), 0)
+        aggregate_available = aggregate_raw - product.safety_stock
+        total_wanted = demanded_by_product[product_id]
+        if total_wanted > aggregate_available:
+            raise StockUnavailable(product_id, total_wanted, aggregate_available)
+
+    return locked_products, resolved_variants
 
 
 def commit_order_sale(order, *, actor=None):
@@ -251,11 +362,12 @@ def commit_order_sale(order, *, actor=None):
         order_items = list(locked_order.items.all())
 
         # Sufficiency re-check before the first mutation, with demand SUMMED per
-        # product: a per-line check would wave two lines of 2 through against a
-        # stock of 3 and then drive the unsigned column negative on PostgreSQL.
-        # The caller's reservation gate is the primary authority; this is the
-        # late-capture backstop, so it reads ATS net of other live holds.
-        locked_products = lock_available_products(
+        # (product, variant): a per-line check would wave two lines of 2 through
+        # against a stock of 3 and then drive the unsigned column negative on
+        # PostgreSQL. The caller's reservation gate is the primary authority;
+        # this is the late-capture backstop, so it reads ATS net of other
+        # live holds.
+        locked_products, resolved_variants = lock_available_products(
             order_items, exclude_order=locked_order
         )
 
@@ -287,15 +399,34 @@ def commit_order_sale(order, *, actor=None):
             status=StockReservation.Status.ACTIVE
         ).update(status=StockReservation.Status.CONVERTED)
 
+        # Decrement the bought variant (resolved exactly as the lock step
+        # resolved it), one ledger row per (product, variant) group with
+        # ``stock_after`` the variant's post-sale on-hand. A variant-less
+        # legacy line stays on the product column, movement unkeyed.
+        sale_groups = {}
         for item in order_items:
-            product = locked_products[item.product_id]
-            product.stock -= item.quantity
-            product.save(update_fields=["stock"])
+            variant = resolved_variants[(item.product_id, item.variant_id)]
+            key = (item.product_id, variant.pk if variant is not None else None)
+            sale_groups[key] = sale_groups.get(key, 0) + item.quantity
+        for (product_id, variant_id), quantity in sale_groups.items():
+            product = locked_products[product_id]
+            variant = resolved_variants.get((product_id, variant_id))
+            if variant is None:
+                # Legacy (variant-less product) group: resolved key is the
+                # (product, None) entry itself.
+                product.stock -= quantity
+                product.save(update_fields=["stock"])
+                stock_after = product.stock
+            else:
+                variant.stock -= quantity
+                variant.save(update_fields=["stock"])
+                stock_after = variant.stock
             StockMovement.objects.create(
                 product=product,
-                delta=-item.quantity,
+                variant=variant,
+                delta=-quantity,
                 reason=StockMovement.Reason.SALE,
-                stock_after=product.stock,
+                stock_after=stock_after,
                 note=f"Order #{locked_order.id}",
                 created_by=actor,
             )

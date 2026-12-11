@@ -28,7 +28,7 @@ from common.models import AuditEvent
 from common.money import quantize_money
 
 # Checkout mints the lifecycle's stock holds.
-from products.models import StockReservation
+from products.models import ProductVariant, StockReservation
 
 # The client names a delivery OPTION only, never an amount, so the shipping
 # cost stays out of the client's hands.
@@ -186,10 +186,32 @@ def _checkout_response(order, status_code, include_guest_token=False):
 _SHIPPING_FIELDS = ("full_name", "phone", "address", "city", "state", "pincode")
 
 
+def _sole_active_variant_id(product_id, cache):
+    """The product's one active variant id, or None; cached per dedup probe."""
+    if product_id not in cache:
+        ids = list(
+            ProductVariant.objects.filter(
+                product_id=product_id, is_active=True
+            ).values_list("id", flat=True)
+        )
+        cache[product_id] = ids[0] if len(ids) == 1 else None
+    return cache[product_id]
+
+
 def _order_lines(cart_items):
-    """Order identity as sorted (product_id, quantity) pairs, independent of
-    cart iteration order."""
-    return sorted((item.product_id, item.quantity) for item in cart_items)
+    """Order identity as sorted (product_id, variant_id, quantity) triples,
+    independent of cart iteration order. A legacy (variant-less) line
+    resolves to the product's sole active variant — the same resolution
+    the snapshot applies — so a replayed legacy cart still matches the
+    order it placed."""
+    cache = {}
+    triples = []
+    for item in cart_items:
+        variant_id = item.variant_id
+        if variant_id is None:
+            variant_id = _sole_active_variant_id(item.product_id, cache)
+        triples.append((item.product_id, variant_id, item.quantity))
+    return sorted(triples, key=lambda triple: (triple[0], triple[1] or 0, triple[2]))
 
 
 def _same_purchase(order, cart_items, coupon, payload):
@@ -279,9 +301,12 @@ def _mint_order_reservations(order, lines, user):
         try:
             # Savepoint: a lost (order, product) mint race rolls back only this
             # insert, leaving the outer transaction usable for the re-target.
+            # Post-flip the hold is variant-keyed: it reserves the bought
+            # variant's units, not the product's aggregate.
             with transaction.atomic():
                 StockReservation.objects.create(
                     product=line.product,
+                    variant=line.variant,
                     order=order,
                     owner=user,
                     quantity=line.quantity,
@@ -291,7 +316,7 @@ def _mint_order_reservations(order, lines, user):
             # The (order, product) unique constraint is the authority: a replay
             # re-targets the existing hold instead of double-counting stock.
             reservation = StockReservation.objects.select_for_update().get(
-                order=order, product=line.product
+                order=order, product=line.product, variant=line.variant
             )
             reservation.quantity = line.quantity
             reservation.expires_at = StockReservation.expiry_from_now()
@@ -397,17 +422,21 @@ def _canonical_guest_email(body):
     return email, None
 
 
-def _public_unit_price(product):
-    """The price the public product serializer derives for ``product``.
+def _public_unit_price(product, variant=None):
+    """The price charged for one cart line.
 
-    task: T-20261206-002
-    Checkout must charge what the catalogue/cart shows, so it reads the same
-    active-variant minimum as ``ProductSerializer.get_price`` instead of the
-    legacy ``products.price`` column. A product with no variant row at all is
-    the pre-variant legacy shape and keeps its column price; a product whose
-    variants exist but expose no price has no public price and is not
-    sellable.
+    task: T-20261206-002; #108/#130 slice E
+    A line naming a variant is charged that variant's own price — what
+    the catalogue shows for the bought variant — never the legacy
+    ``products.price`` column and never another variant's minimum. A
+    legacy line reads the same active-variant minimum as
+    ``ProductSerializer.get_price``. A product with no variant row at all
+    is the pre-variant legacy shape and keeps its column price; a variant
+    (or product) whose rows expose no price has no public price and is
+    not sellable.
     """
+    if variant is not None:
+        return variant.price
     variants = list(product.variants.all())
     prices = [
         variant.price
@@ -419,6 +448,28 @@ def _public_unit_price(product):
     if not variants:
         return product.price
     return None
+
+
+def _resolve_line_variant(cart_item):
+    """The variant a cart line buys, or None for the legacy column path.
+
+    A named variant is authoritative as-is. A legacy line resolves only
+    when the product has exactly one active variant (the #121 backfill
+    shape); zero variant rows keep the legacy column, and multiple
+    active variants leave the line ambiguous (the scan refuses it).
+    Returns ``(variant, ambiguous)``.
+    """
+    if cart_item.variant_id is not None:
+        return cart_item.variant, False
+    rows = list(cart_item.product.variants.all())
+    if not rows:
+        return None, False
+    active = [row for row in rows if row.is_active]
+    if len(active) == 1:
+        return active[0], False
+    if not active:
+        return None, False
+    return None, True
 
 
 def _cart_line_variant_unavailable(cart_item):
@@ -466,6 +517,12 @@ def _scan_cart_lines(cart_items):
     The resolved unit price per cart line is returned beside the subtotal
     so the order writer snapshots the price this scan charged at, never a
     second read that a mid-checkout catalogue edit could move.
+
+    #108/#130 slice E: the resolved variant per line is returned beside
+    the price for the same reason (snapshot/mint never re-resolve), plus
+    a cart-shape verdict: ``mixed`` when variant-named and legacy lines
+    share a cart, ``ambiguous`` when a legacy line cannot resolve to a
+    sole active variant.
     """
     unavailable = []
 
@@ -473,9 +530,22 @@ def _scan_cart_lines(cart_items):
 
     subtotal_amount = Decimal("0.00")
     unit_prices = {}
+    line_variants = {}
+    has_named_variant = False
+    has_legacy_line = False
+    has_ambiguous_line = False
 
     for cart_item in cart_items:
         product = cart_item.product
+
+        if cart_item.variant_id is not None:
+            has_named_variant = True
+        else:
+            has_legacy_line = True
+
+        resolved_variant, ambiguous = _resolve_line_variant(cart_item)
+        has_ambiguous_line = has_ambiguous_line or ambiguous
+        line_variants[cart_item.id] = resolved_variant
 
         if not product.is_active:
             delisted.append(product)
@@ -485,33 +555,79 @@ def _scan_cart_lines(cart_items):
             delisted.append(product)
             continue
 
-        price = _public_unit_price(product)
+        # A named variant charges its own price; a legacy line charges
+        # the product's displayed (active-variant-minimum) price.
+        price = _public_unit_price(product, cart_item.variant)
         if price is None:
             delisted.append(product)
             continue
 
-        if cart_item.quantity > product.stock:
+        # Advisory on-hand for the bought variant (post-flip authority);
+        # the legacy column only for a variant-less product.
+        if resolved_variant is not None:
+            on_hand = resolved_variant.stock
+        elif ambiguous:
+            on_hand = product.sellable_stock()
+        else:
+            on_hand = product.stock
+        if cart_item.quantity > on_hand:
             unavailable.append(
                 {
                     "name": product.name,
                     "requested": cart_item.quantity,
-                    "available": product.stock,
+                    "available": on_hand,
                 }
             )
 
         subtotal_amount += price * cart_item.quantity
         unit_prices[cart_item.id] = price
 
-    return delisted, unavailable, subtotal_amount, unit_prices
+    # Cart shape (#108/#130 slice E): a cart is either variant-selected
+    # throughout or legacy (resolvable) throughout — never mixed, and a
+    # legacy line on a multi-variant product cannot resolve at all. Both
+    # refusals are deterministic and precede any money math answer.
+    shape_rejection = None
+    if has_named_variant and has_legacy_line:
+        shape_rejection = "mixed"
+    elif has_ambiguous_line:
+        shape_rejection = "ambiguous"
+
+    return (
+        delisted,
+        unavailable,
+        subtotal_amount,
+        unit_prices,
+        line_variants,
+        shape_rejection,
+    )
 
 
-def _cart_line_rejection(delisted, unavailable):
-    """The 400 for delisted products or short lines, or None to continue.
+def _cart_line_rejection(delisted, unavailable, shape_rejection=None):
+    """The 400 for a bad cart shape, delisted products or short lines.
 
-    The delist refusal takes precedence over the stock one: a line that is
+    The shape refusal (#108/#130 slice E) takes precedence over both:
+    a mixed/ambiguous cart cannot be priced line-by-line at all, so
+    neither the delist nor the stock advice is well-defined. The delist
+    refusal takes precedence over the stock one: a line that is
     not for sale is unfixable by quantity, so telling the customer to
     "reduce the quantity" first would be wrong advice.
     """
+    if shape_rejection == "mixed":
+        return Response(
+            {
+                "error": "Cart contains both variant-selected and legacy "
+                "items; remove the legacy items to continue."
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if shape_rejection == "ambiguous":
+        return Response(
+            {
+                "error": "An item in the cart does not name a variant; "
+                "remove and re-add it to continue."
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
     if delisted:
         # Sorted by pk: the cart queryset carries no ORDER BY, and a
         # deterministic body (same names, same order, every retry) is what
@@ -1117,7 +1233,7 @@ def _bind_order_key(order, idempotency_key):
         order.save(update_fields=["idempotency_key"])
 
 
-def _snapshot_order_items(order, cart_items, unit_prices):
+def _snapshot_order_items(order, cart_items, unit_prices, line_variants=None):
     """Freeze each cart line onto the order as an OrderItem row.
 
     Inventory, coupon usage, and cart cleanup occur only after the payment
@@ -1135,7 +1251,15 @@ def _snapshot_order_items(order, cart_items, unit_prices):
     """
     for cart_item in cart_items:
         product = cart_item.product
-        variant = cart_item.variant
+        if line_variants is not None:
+            variant = line_variants.get(cart_item.id)
+        else:
+            variant, _ambiguous = _resolve_line_variant(cart_item)
+        # Display snapshots follow the variant the customer NAMED; the FK
+        # follows the resolved authority. A legacy line resolved to a
+        # sole variant keeps the legacy display (empty sku, product
+        # name), so backfilled products render exactly as before.
+        named_variant = cart_item.variant
         quantity = cart_item.quantity
 
         price = unit_prices[cart_item.id]
@@ -1148,8 +1272,10 @@ def _snapshot_order_items(order, cart_items, unit_prices):
             product_name=product.name,
             # A legacy product-only line keeps the empty sku and the product
             # name; a variant-selected line freezes the variant it bought.
-            sku=variant.sku if variant is not None else "",
-            variant_name=variant.name if variant is not None else product.name,
+            sku=named_variant.sku if named_variant is not None else "",
+            variant_name=(
+                named_variant.name if named_variant is not None else product.name
+            ),
             variant=variant,
             price=price,
             quantity=quantity,
@@ -1244,9 +1370,16 @@ def _place_order(request, idempotency_key):
     if rejection is not None:
         return rejection
 
-    delisted, unavailable, subtotal_amount, unit_prices = _scan_cart_lines(cart_items)
+    (
+        delisted,
+        unavailable,
+        subtotal_amount,
+        unit_prices,
+        line_variants,
+        shape_rejection,
+    ) = _scan_cart_lines(cart_items)
 
-    rejection = _cart_line_rejection(delisted, unavailable)
+    rejection = _cart_line_rejection(delisted, unavailable, shape_rejection)
     if rejection is not None:
         return rejection
 
@@ -1274,6 +1407,7 @@ def _place_order(request, idempotency_key):
         idempotency_key,
         request,
         unit_prices,
+        line_variants,
     )
 
 
@@ -1290,6 +1424,7 @@ def _create_order_atomically(
     idempotency_key,
     request,
     unit_prices,
+    line_variants=None,
     _race_retried=False,
 ):
     """Create the order and its rows, or return the collapse/refusal response.
@@ -1351,7 +1486,7 @@ def _create_order_atomically(
 
             _bind_order_key(order, idempotency_key)
 
-            _snapshot_order_items(order, cart_items, unit_prices)
+            _snapshot_order_items(order, cart_items, unit_prices, line_variants)
 
             # Lock the products in id order and enforce the canonical ATS
             # figure before any hold exists. This is the oversell gate:
@@ -1413,6 +1548,7 @@ def _create_order_atomically(
                 idempotency_key,
                 request,
                 unit_prices,
+                line_variants,
                 _race_retried=True,
             )
         return Response(
@@ -1506,11 +1642,12 @@ def validate_redeemable_coupon(code, cart):
 
     subtotal = Decimal("0.00")
 
-    for item in cart.items.select_related("product"):
+    for item in cart.items.select_related("product", "variant"):
         # task: T-20261206-002 — preview and checkout share the public
         # variant-derived price, so a minimum-order or discount decision
-        # cannot be made against the stale product column.
-        price = _public_unit_price(item.product)
+        # cannot be made against the stale product column. A named
+        # variant line previews at that variant's price, like checkout.
+        price = _public_unit_price(item.product, item.variant)
         if price is None:
             continue
         subtotal += price * item.quantity

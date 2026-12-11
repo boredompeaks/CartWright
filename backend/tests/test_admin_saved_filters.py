@@ -70,7 +70,8 @@ class SavedFilterBarTests(ApiTestCase):
         product = self.make_product(name="Bar Rose", stock=4)
         self.client.force_login(make_role_user(ROLE_ADMIN, "bar-chief"))
         res = self.client.get(PRODUCT_CHANGELIST)
-        self.assertContains(res, 'name="form-0-stock"')
+        # Post-flip there is no inline stock cell on the grid.
+        self.assertNotContains(res, 'name="form-0-stock"')
         self.assertContains(res, 'id="saved-filters"')
         self.assertEqual(product.stock, 4)
 

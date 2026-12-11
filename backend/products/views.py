@@ -201,10 +201,22 @@ def _save_product_update(request, serializer):
     """
     product = serializer.instance
     before = {name: getattr(product, name, None) for name in serializer.validated_data}
+    # Post-flip a submitted price lands on the sole variant row, not the
+    # frozen legacy column, so its before-value is snapshot from there.
+    sole_variant = None
+    if "price" in serializer.validated_data and product.variants.count() == 1:
+        sole_variant = product.variants.get()
+        before["price"] = sole_variant.price
     product = serializer.save()
     # The detail prefetch predates the write; the response must read the rows
     # this transaction just committed, not the cached pre-write variants.
     product._prefetched_objects_cache = {}
+    changes = model_field_changes(product, serializer.validated_data, before=before)
+    if sole_variant is not None:
+        changes = [triple for triple in changes if triple[0] != "price"]
+        sole_variant.refresh_from_db(fields=["price"])
+        if sole_variant.price != before["price"]:
+            changes.append(("price", before["price"], sole_variant.price))
     log_api_action(request, product, CHANGE, "Updated via API.")
     log_mutation(
         request,
@@ -212,7 +224,7 @@ def _save_product_update(request, serializer):
         AuditEvent.EventType.CATALOGUE_UPDATED,
         "updated",
         AuditEvent.Source.API,
-        changes=model_field_changes(product, serializer.validated_data, before=before),
+        changes=changes,
     )
     return product
 
@@ -385,8 +397,23 @@ def inventory_adjust(request):
             {"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND
         )
 
+    # #108/#130 slice E: a multi-variant product names its variant; the
+    # model resolves the sole variant when the key is omitted and refuses
+    # an ambiguous (or foreign) target with the same ValueError channel.
+    variant = None
+    variant_id = body.get("variant_id")
+    if variant_id is not None:
+        from .models import ProductVariant
+
+        try:
+            variant = ProductVariant.objects.get(id=variant_id)
+        except (ProductVariant.DoesNotExist, ValueError, TypeError):
+            return Response(
+                {"error": "Variant not found"}, status=status.HTTP_404_NOT_FOUND
+            )
+
     try:
-        product.adjust_stock(request.user, delta, reason, note)
+        product.adjust_stock(request.user, delta, reason, note, variant=variant)
     except ValueError as error:
         # Below-zero guard rejects before any write, so the message is safe
         # to surface verbatim.

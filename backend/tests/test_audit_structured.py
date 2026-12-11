@@ -264,7 +264,8 @@ class ProductApiMutationTests(ApiTestCase):
             [{"field": "price", "before": "499.99", "after": "511.00"}],
         )
         product.refresh_from_db()
-        self.assertEqual(str(product.price), "511.00")
+        self.assertEqual(str(product.variants.get().price), "511.00")
+        self.assertEqual(str(product.price), "499.99")
         self.assertEqual(product.stock, 10)
 
     def test_put_takes_the_same_structured_path(self):
