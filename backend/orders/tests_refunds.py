@@ -40,6 +40,7 @@ from django.test import (
 )
 from django.utils import timezone
 
+from common.money import UnsupportedCurrencyError
 from common.roles import ROLE_FINANCE, ROLE_SUPPORT
 from common.testing import TEST_RAZORPAY_KEY_ID, TEST_RAZORPAY_KEY_SECRET, ApiTestCase
 from orders.models import Order, OrderItem, Refund
@@ -210,6 +211,47 @@ class RefundGatewaySeamTests(SimpleTestCase):
                 amount=Decimal("10.00"),
                 idempotency_key="k-seam-test",
             )
+
+    def test_an_unscalable_currency_is_ambiguous_never_raw(self):
+        # The conversion runs inside the try (P3 follow-up on #169): an
+        # unsupported currency must surface as the ambiguous gateway error,
+        # exactly as the pre-adapter except-Exception mapping did — never
+        # as a raw UnsupportedCurrencyError escaping the seam (500 vs 502).
+        patcher, _, client = self._patched_client()
+        self.addCleanup(patcher.stop)
+
+        with self.assertRaises(RefundGatewayError) as caught:
+            refund_payment(
+                payment_id="pay_1",
+                amount=Decimal("10.00"),
+                idempotency_key="k-seam-test",
+                currency="XAG",
+            )
+
+        self.assertNotIsInstance(caught.exception, RefundGatewayRefused)
+        self.assertNotIsInstance(caught.exception, UnsupportedCurrencyError)
+        self.assertEqual(
+            str(caught.exception),
+            "UnsupportedCurrencyError: XAG has no minor unit",
+        )
+        client.refund.create.assert_not_called()
+
+    def test_an_unexpected_adapter_failure_is_ambiguous(self):
+        # An adapter bug/outage shape the core taxonomy does not name is
+        # still ambiguous (money state unknown), never definitive and
+        # never raw: the reservation must stay untouched downstream.
+        with mock.patch("orders.refunds.get_provider_adapter") as resolve:
+            resolve.return_value.create_refund.side_effect = RuntimeError("boom")
+
+            with self.assertRaises(RefundGatewayError) as caught:
+                refund_payment(
+                    payment_id="pay_1",
+                    amount=Decimal("10.00"),
+                    idempotency_key="k-seam-test",
+                )
+
+        self.assertNotIsInstance(caught.exception, RefundGatewayRefused)
+        self.assertEqual(str(caught.exception), "RuntimeError: boom")
 
 
 @tag("orders")
