@@ -1,6 +1,8 @@
 from django.contrib import admin
 
 from common.admin import RoleAwareModelAdmin
+from common.audit import log_mutation, model_field_changes
+from common.models import AuditEvent
 
 from .models import (
     CLOSED_RETURN_WINDOW_DAYS,
@@ -97,6 +99,33 @@ class SiteSettingsAdmin(RoleAwareModelAdmin):
             },
         ),
     )
+
+    def save_model(self, request, obj, form, change):
+        """Audit the real before -> after of a settings save (coupon idiom).
+
+        Snapshot from the DB; a save that moves nothing writes no event.
+        Reuse CATALOGUE_UPDATED (no settings type exists), by action/model.
+        """
+        fields = tuple(
+            f.name
+            for f in obj._meta.concrete_fields
+            if f.name not in ("id", "updated_at")
+        )
+        stored = type(obj).objects.filter(pk=obj.pk).values_list(*fields).first()
+        before = dict(zip(fields, stored or ()))
+        super().save_model(request, obj, form, change)
+        # FieldFile.__eq__ compares by name, so stored path vs obj.logo diffs
+        # only when the logo actually moved.
+        changes = model_field_changes(obj, fields, before=before)
+        if changes:
+            log_mutation(
+                request,
+                obj,
+                AuditEvent.EventType.CATALOGUE_UPDATED,
+                "site_settings_updated",
+                AuditEvent.Source.ADMIN,
+                changes=changes,
+            )
 
     def has_add_permission(self, request):
         return False
