@@ -468,6 +468,18 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
         self.assertEqual(order.guest_token, rotated)
         self.assertEqual(order.full_name, "Edited Name")
 
+    def test_the_claim_code_columns_are_the_declared_shape(self):
+        code_hash = GuestClaimCode._meta.get_field("code_hash")
+        self.assertEqual(code_hash.max_length, 64)  # SHA-256 hex width
+        consumed_at = GuestClaimCode._meta.get_field("consumed_at")
+        self.assertTrue(consumed_at.null)
+        self.assertTrue(consumed_at.blank)
+        order = GuestClaimCode._meta.get_field("order")
+        self.assertEqual(order.remote_field.related_name, "guest_claim_codes")
+        self.assertEqual(GuestClaimCode._meta.ordering, ("-created_at", "-id"))
+        self.assertEqual(GuestClaimCode._meta.verbose_name, "guest claim code")
+        self.assertEqual(GuestClaimCode._meta.verbose_name_plural, "guest claim codes")
+
     def test_recovery_and_claim_carry_throttle_scopes(self):
         self.assertEqual(
             guest_claim_recovery.view_class.throttle_scope, "guest_recovery"
