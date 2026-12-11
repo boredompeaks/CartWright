@@ -1,5 +1,5 @@
 {
-  "tests": 3105,
-  "measured": 3105,
-  "note": "Measured on merged feat/add-frontend @ 7f3b880 (merge a18ef61) via DJANGO_DEBUG=true python3 scripts/guard_discovery.py --run (Found 3105 test(s).). Exact floor: tests == measured == actual at measurement; any drop below 3105 fails (renaming the tests package, losing a package, or losing a marker). Re-measure and update both fields in the same commit when the feat count moves: DJANGO_DEBUG=true python3 scripts/guard_discovery.py --run"
+  "tests": 3195,
+  "measured": 3195,
+  "note": "Measured on merged feat/add-frontend @ e82bd08 (merge e9c2348) via DJANGO_DEBUG=true python3 scripts/guard_discovery.py --run (Found 3195 test(s).). Exact floor: tests == measured == actual at measurement; any drop below 3195 fails (renaming the tests package, losing a package, or losing a marker). Re-measure and update both fields in the same commit when the feat count moves: DJANGO_DEBUG=true python3 scripts/guard_discovery.py --run"
 }
