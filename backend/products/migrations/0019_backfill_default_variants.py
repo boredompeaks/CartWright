@@ -66,7 +66,14 @@ def backfill_default_variants(apps, schema_editor):
     )
     for pk in candidate_ids:
         with transaction.atomic(using=alias):
-            product = product_model.objects.using(alias).select_for_update().get(pk=pk)
+            # no_key: FOR NO KEY UPDATE still blocks price/stock writers and
+            # deletion, but does not conflict with FOR KEY SHARE taken by
+            # cart-row FK checks, avoiding a cart-merge lock cycle.
+            product = (
+                product_model.objects.using(alias)
+                .select_for_update(no_key=True)
+                .get(pk=pk)
+            )
             if variant_model.objects.using(alias).filter(product=product).exists():
                 continue
             for candidate in _sku_candidates(

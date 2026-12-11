@@ -421,11 +421,15 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             apps = (
                 MigrationExecutor(connection).loader.project_state([PRE_BACKFILL]).apps
             )
-            locked_labels = set()
+            locked = set()
             original = QuerySet.select_for_update
 
             def spy(queryset, *args, **kwargs):
-                locked_labels.add(queryset.model._meta.label_lower)
+                # Record no_key too: SQLite drops the lock SQL, so the kwarg
+                # is the only engine-independent evidence of the lock shape.
+                locked.add(
+                    (queryset.model._meta.label_lower, kwargs.get("no_key", False))
+                )
                 return original(queryset, *args, **kwargs)
 
             with (
@@ -435,12 +439,14 @@ class VariantBackfillMigrationTests(TransactionTestCase):
                 module.backfill_default_variants(
                     apps, SimpleNamespace(connection=connection)
                 )
-            self.assertIn("products.products", locked_labels)
+            self.assertIn(("products.products", True), locked)
             if connection.features.has_select_for_update:
+                # FOR NO KEY UPDATE, not plain FOR UPDATE: the latter would
+                # deadlock against cart FK key-share checks during merge.
                 lock_sql = [
                     q["sql"]
                     for q in captured.captured_queries
-                    if "FOR UPDATE" in q["sql"].upper()
+                    if "FOR NO KEY UPDATE" in q["sql"].upper()
                     and 'FROM "products_products"' in q["sql"]
                 ]
                 self.assertTrue(lock_sql, "backfill issued no product row lock")
