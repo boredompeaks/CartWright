@@ -653,6 +653,15 @@ def _env_dotted_path(name, default):
     return raw
 
 
+# The payment provider adapter (orders.provider.ProviderAdapter). Only the
+# shape is resolved here; the class itself is imported lazily by
+# orders.provider.get_provider_adapter, never at settings import, and the
+# orders boot check (orders.checks) proves it resolves and conforms before
+# any money moves.
+PAYMENT_PROVIDER_ADAPTER = _env_dotted_path(
+    "PAYMENT_PROVIDER_ADAPTER", "orders.provider.RazorpayAdapter"
+)
+
 # STORAGES makes the media backend env-switchable with no code change. Defaults
 # are Django's own; staticfiles deliberately stays StaticFilesStorage because
 # whitenoise serves collectstatic's output.

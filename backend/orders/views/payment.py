@@ -8,7 +8,6 @@ import hashlib
 import logging
 from functools import wraps
 
-import razorpay
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
@@ -46,8 +45,10 @@ from ..models import Coupon, Order, OrderStatusEvent
 from ..provider import (
     ProviderMismatch,
     ProviderPaymentNotFound,
+    ProviderSignatureRejected,
     ProviderUnavailable,
     confirm_payment,
+    get_provider_adapter,
 )
 
 # Failed-verify audit trigger and payment-dimension transition gate.
@@ -341,9 +342,7 @@ def create_payment(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    client = razorpay.Client(
-        auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET)
-    )
+    adapter = get_provider_adapter()
 
     # The provider counts in the order currency's minor unit; the order row
     # carries the currency it was minted with, so a historical row is scaled
@@ -365,19 +364,14 @@ def create_payment(request):
     else:
         try:
             # Charge the currency the order was minted with, read off the row.
-            razorpay_order = client.order.create(
-                {
-                    "amount": amount,
-                    "currency": order.currency,
-                    "receipt": f"order_{order.id}",
-                }
+            razorpay_order_id = adapter.create_order_intent(
+                amount, order.currency, f"order_{order.id}"
             )
         except Exception:
             # Log with the order reference, then re-raise to preserve the 500
             # semantics exactly.
             logger.exception("Payment intent creation failed for order %s", order.id)
             raise
-        razorpay_order_id = razorpay_order["id"]
         # Intent and its trail row commit together. The pre-check is an unlocked
         # read; the row is re-fetched under lock, unique constraint still final.
         for attempt in range(PAYMENT_INTENT_ATTEMPTS):
@@ -473,7 +467,7 @@ def _amount_scale_gate(view):
     return guarded
 
 
-def _provider_rejection(request, client, order, razorpay_payment_id):
+def _provider_rejection(request, adapter, order, razorpay_payment_id):
     """The refusal when the provider's own record does not bind to ``order``.
 
     #111: post-signature, pre-commit, and fail-closed — a mismatch answers
@@ -498,7 +492,7 @@ def _provider_rejection(request, client, order, razorpay_payment_id):
     }
     try:
         confirm_payment(
-            client,
+            adapter,
             razorpay_payment_id,
             claimed_payment_id=razorpay_payment_id,
             expected_order_id=order.razorpay_order_id,
@@ -574,12 +568,10 @@ def verify_payment(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    client = razorpay.Client(
-        auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET)
-    )
+    adapter = get_provider_adapter()
 
     try:
-        client.utility.verify_payment_signature(
+        adapter.verify_payment_signature(
             {
                 "razorpay_order_id": razorpay_order_id,
                 "razorpay_payment_id": razorpay_payment_id,
@@ -587,7 +579,7 @@ def verify_payment(request):
             }
         )
 
-    except razorpay.errors.SignatureVerificationError:
+    except ProviderSignatureRejected:
         # The audit row is the structured record; the log line keeps it
         # greppable for an operator. Write it only after the claimed order
         # has been resolved through the ownership rule, so an anonymous
@@ -661,7 +653,7 @@ def verify_payment(request):
         claimed_order = None
     if claimed_order is not None:
         rejection = _provider_rejection(
-            request, client, claimed_order, razorpay_payment_id
+            request, adapter, claimed_order, razorpay_payment_id
         )
         if rejection is not None:
             return rejection

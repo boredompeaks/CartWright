@@ -336,8 +336,9 @@ class CaptureCartLockOrderTests(TransactionTestCase):
             finally:
                 connection.close()
 
-        # task: GH-105 — valid mock target is the payment module's razorpay.
-        with mock.patch("orders.views.payment.razorpay.Client") as client_class:
+        # task: GH-105 — Client construction moved to the provider adapter;
+        # the SDK module is the one mock target both spellings patched before.
+        with mock.patch("razorpay.Client") as client_class:
             client_class.return_value.utility.verify_payment_signature.return_value = (
                 None
             )
@@ -398,7 +399,7 @@ class CaptureCartLockOrderTests(TransactionTestCase):
             expires_at=timezone.now() + timedelta(minutes=5),
         )
 
-        with mock.patch("orders.views.payment.razorpay.Client") as client_class:
+        with mock.patch("razorpay.Client") as client_class:
             client_class.return_value.utility.verify_payment_signature.return_value = (
                 None
             )
@@ -559,7 +560,7 @@ class CaptureRaceTests(TransactionTestCase):
         )
         Product.objects.filter(pk=product.pk).update(stock=1)
 
-        with mock.patch("orders.views.payment.razorpay.Client") as client_cls:
+        with mock.patch("razorpay.Client") as client_cls:
             gateway = client_cls.return_value
             gateway.order.create.side_effect = [
                 {"id": gateway_id} for gateway_id in gateway_ids

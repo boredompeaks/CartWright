@@ -5166,7 +5166,7 @@ class CouponUsageReservationTests(OrderTestBase):
         )
         self.assertEqual(admitted.status_code, 201, admitted.data)
 
-        with mock.patch("orders.views.payment.razorpay.Client") as gateway:
+        with mock.patch("razorpay.Client") as gateway:
             res = self.client.post(
                 "/api/orders/payment/", {"order_id": expired.id}, format="json"
             )
@@ -5195,7 +5195,7 @@ class CouponUsageReservationTests(OrderTestBase):
         )
         self.assertEqual(admitted.status_code, 201, admitted.data)
 
-        with mock.patch("orders.views.payment.razorpay.Client") as gateway:
+        with mock.patch("razorpay.Client") as gateway:
             res = self.client.post(
                 "/api/orders/payment/", {"order_id": order.id}, format="json"
             )
