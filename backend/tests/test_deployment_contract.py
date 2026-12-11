@@ -15,6 +15,7 @@ COMPOSE = "docker-compose.yml"
 PROCFILE = "Procfile"
 RELEASE = "scripts/release.sh"
 DEPLOY_WORKFLOW = ".github/workflows/deploy.yml"
+FRONTEND_DEPLOY_WORKFLOW = ".github/workflows/frontend-deploy.yml"
 BACKEND_TESTS_WORKFLOW = ".github/workflows/backend-tests.yml"
 RUNBOOK = "backend/docs/deploy-runbook.md"
 
@@ -396,6 +397,108 @@ class DeployWorkflowTests(SimpleTestCase):
         self.assertIn("set -euo pipefail", self.code)
         self.assertIn("needs.gate.outputs.sha", self.code)
         self.assertIn("checkout --quiet --detach", self.code)
+
+    def test_workflow_run_gate_keeps_branch_and_conclusion_conditions(self):
+        # Regression guard (#60, deploy.yml half already fixed): a red
+        # backend-tests run and a non-release branch must both be refused.
+        self.assertIn("vars.DEPLOY_BRANCHES", self.code)
+        self.assertIn("RUN_EVENT: ${{ github.event.workflow_run.event }}", self.code)
+        self.assertIn('"$RUN_EVENT" != "push"', self.code)
+        self.assertIn(
+            "RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}", self.code
+        )
+        self.assertIn(
+            "RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}", self.code
+        )
+        self.assertIn('"$RUN_CONCLUSION" != "success"', self.code)
+        self.assertIn("needs.gate.outputs.allow == 'true'", self.code)
+
+
+class FrontendDeployWorkflowTests(SimpleTestCase):
+    # #60 invariant (+ Devin round): no push trigger at all. A prod deploy
+    # consumes the exact SHA approved by a successful frontend-tests run on a
+    # protected/release branch (spec-comp -- the release half of deploy.yml's
+    # RELEASE_BRANCHES default -- or main), or a manual workflow_dispatch
+    # from such a ref. feat/add-frontend appears nowhere in the workflow code.
+    PROTECTED_BRANCHES = ("spec-comp", "main")
+    PROTECTED_REFS = ("refs/heads/spec-comp", "refs/heads/main")
+
+    def setUp(self):
+        self.text = read(FRONTEND_DEPLOY_WORKFLOW)
+        self.code = "\n".join(code_lines(self.text))
+
+    def test_no_push_trigger_and_feature_branch_absent_everywhere(self):
+        self.assertNotRegex(self.code, r"(?m)^\s{2}push:\s*$")
+        self.assertNotIn("feat/add-frontend", self.code)
+
+    def test_workflow_run_gate_on_successful_frontend_tests(self):
+        self.assertIn("workflow_run:", self.code)
+        self.assertIn("workflows: [frontend-tests]", self.code)
+        self.assertIn("types: [completed]", self.code)
+        self.assertIn("github.event.workflow_run.conclusion == 'success'", self.code)
+        # Same-repo guard: a fork's run can never satisfy this, so fork code
+        # can never reach the privileged checkout (CodeQL control check).
+        self.assertIn(
+            "github.event.workflow_run.head_repository.full_name == github.repository",
+            self.code,
+        )
+        for branch in self.PROTECTED_BRANCHES:
+            with self.subTest(branch=branch):
+                self.assertIn(
+                    f"github.event.workflow_run.head_branch == '{branch}'", self.code
+                )
+
+    def test_workflow_run_gate_requires_a_push_event(self):
+        # pull_request runs carry head_branch but an unmerged head_sha.
+        # Mirrors deploy.yml's RUN_EVENT != "push" refusal.
+        self.assertIn("github.event.workflow_run.event == 'push'", self.code)
+        job_if = re.search(r"(?ms)^\s+if: >\s*\n(.*?)^\s+runs-on:", self.code)
+        self.assertIsNotNone(job_if, "deploy job-if not found")
+        self.assertIn("github.event.workflow_run.event == 'push'", job_if.group(1))
+
+    def test_concurrency_serializes_all_deploys_to_the_one_worker(self):
+        # Job-level only: workflow-level queues before job-if, so a skipped
+        # run evicts a pending deploy (queue:single replaces pending).
+        self.assertNotRegex(self.code, r"(?m)^concurrency:")
+        self.assertEqual(self.code.count("concurrency:"), 1)
+        match = re.search(
+            r"(?m)^    concurrency:\s*\n      group:\s*(.+?)\s*$", self.code
+        )
+        self.assertIsNotNone(match, "job-level concurrency group missing")
+        self.assertEqual(match.group(1), "frontend-deploy")
+        self.assertNotIn("${{", match.group(1))
+        self.assertRegex(self.code, r"(?m)^      cancel-in-progress:\s*false\s*$")
+
+    def test_manual_dispatch_gated_to_protected_refs(self):
+        self.assertIn("workflow_dispatch:", self.code)
+        for ref in self.PROTECTED_REFS:
+            with self.subTest(ref=ref):
+                self.assertIn(f"github.ref == '{ref}'", self.code)
+
+    def test_checkout_deploys_the_approved_sha_never_a_branch_tip(self):
+        # Manual dispatch must pin the dispatched SHA (github.sha), not
+        # re-resolve the branch tip (github.ref) at checkout time (#60-r2).
+        self.assertIn(
+            "ref: ${{ github.event.workflow_run.head_sha || github.sha }}", self.code
+        )
+        self.assertNotIn("head_sha || github.ref", self.code)
+
+    def test_deploy_job_targets_the_production_environment(self):
+        self.assertRegex(
+            self.code,
+            r"environment:\s*\n\s+name:\s*production|environment:\s*production",
+        )
+        self.assertIn("npx wrangler deploy", self.code)
+
+    def test_no_other_workflow_deploys_the_frontend(self):
+        workflows = REPO_ROOT / ".github" / "workflows"
+        offenders = [
+            path.name
+            for path in sorted(workflows.glob("*.yml"))
+            if path.name != "frontend-deploy.yml"
+            and "wrangler deploy" in path.read_text(encoding="utf-8")
+        ]
+        self.assertEqual(offenders, [], f"unexpected frontend deployers: {offenders}")
 
 
 class BackendTestsGateTests(SimpleTestCase):

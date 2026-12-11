@@ -2,6 +2,8 @@ from unittest.mock import patch
 
 from django.contrib.auth.models import AnonymousUser, User
 from django.core import mail
+from django.db import connection, transaction
+from django.db.utils import DatabaseError
 from rest_framework.throttling import ScopedRateThrottle
 
 from common.models import AuditEvent
@@ -48,6 +50,40 @@ class AuditEventModelTests(ApiTestCase):
             event.delete()
         self.assertTrue(AuditEvent.objects.filter(pk=event.pk).exists())
 
+    def test_queryset_updates_are_forbidden(self):
+        event = AuditEvent.record(AuditEvent.EventType.ORDER_CREATED)
+        with self.assertRaises(ValueError):
+            AuditEvent.objects.filter(pk=event.pk).update(detail={"tampered": True})
+        event.refresh_from_db()
+        self.assertEqual(event.detail, {})
+
+    def test_queryset_deletes_are_forbidden(self):
+        event = AuditEvent.record(AuditEvent.EventType.ORDER_CREATED)
+        with self.assertRaises(ValueError):
+            AuditEvent.objects.filter(pk=event.pk).delete()
+        self.assertTrue(AuditEvent.objects.filter(pk=event.pk).exists())
+
+    def test_bulk_update_is_forbidden(self):
+        event = AuditEvent.record(AuditEvent.EventType.ORDER_CREATED)
+        event.detail = {"tampered": True}
+        with self.assertRaises(ValueError):
+            AuditEvent.objects.bulk_update([event], ["detail"])
+        event.refresh_from_db()
+        self.assertEqual(event.detail, {})
+
+    def test_bulk_create_is_forbidden(self):
+        before = AuditEvent.objects.count()
+        with self.assertRaises(ValueError):
+            AuditEvent.objects.bulk_create(
+                [
+                    AuditEvent(
+                        category=AuditEvent.Category.AUTH,
+                        event_type=AuditEvent.EventType.AUTH_LOGIN,
+                    )
+                ]
+            )
+        self.assertEqual(AuditEvent.objects.count(), before)
+
     def test_events_outlive_deleted_order_and_actor(self):
         self.make_user("buyer")
         _, token = self.api_login()
@@ -68,6 +104,48 @@ class AuditEventModelTests(ApiTestCase):
         self.assertIsNone(event.order)
         self.assertIsNone(event.actor)
         self.assertEqual(event.detail["order_id"], order_id)
+
+
+class AuditEventDatabaseImmutabilityTests(ApiTestCase):
+    """The ORM manager guards every engine; PostgreSQL adds a trigger."""
+
+    def setUp(self):
+        self.event = AuditEvent.record(AuditEvent.EventType.ORDER_CREATED)
+
+    def assert_append_only_queryset(self):
+        # SQLite has no trigger backstop, so prove the cross-database ORM
+        # guard here. The import is local and guarded so this test still
+        # fails by assertion on a tree without the queryset guard.
+        try:
+            from common.querysets import AppendOnlyQuerySet
+        except ImportError:
+            self.fail("AuditEvent.objects is not an AppendOnlyQuerySet manager")
+        self.assertIsInstance(AuditEvent.objects.all(), AppendOnlyQuerySet)
+
+    def test_raw_sql_update_is_refused(self):
+        self.assert_append_only_queryset()
+        if connection.vendor == "postgresql":
+            with self.assertRaises(DatabaseError):
+                with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute(
+                            "UPDATE common_auditevent SET detail = %s WHERE id = %s",
+                            ['{"tampered": true}', self.event.pk],
+                        )
+            self.event.refresh_from_db()
+            self.assertEqual(self.event.detail, {})
+
+    def test_raw_sql_delete_is_refused(self):
+        self.assert_append_only_queryset()
+        if connection.vendor == "postgresql":
+            with self.assertRaises(DatabaseError):
+                with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute(
+                            "DELETE FROM common_auditevent WHERE id = %s",
+                            [self.event.pk],
+                        )
+            self.assertTrue(AuditEvent.objects.filter(pk=self.event.pk).exists())
 
 
 class OrderPaymentTrailTests(ApiTestCase):

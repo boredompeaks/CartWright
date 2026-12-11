@@ -61,7 +61,12 @@ from django.db import transaction
 from django.utils import timezone
 
 from common.audit import log_api_action
-from common.money import quantize_money
+from common.money import (
+    currency_exponent,
+    is_exact_minor_units,
+    quantize_money,
+    to_minor_units,
+)
 
 from .models import Order, Refund
 from .state import payment_transition_allowed
@@ -104,25 +109,29 @@ class RefundGatewayRefused(RefundGatewayError):
     """
 
 
-def _minor_units(amount):
+def _minor_units(amount, currency):
     """``Decimal('10.00') -> 1000``: the provider counts in the currency's
     smallest unit, quantized once here so the provider never rounds again."""
-    return int(quantize_money(amount) * 100)
+    return to_minor_units(amount, currency)
 
 
-def refund_payment(*, payment_id, amount, idempotency_key):
+def refund_payment(*, payment_id, amount, idempotency_key, currency=None):
     """Refund ``amount`` of a captured Razorpay payment; return the refund id.
 
     ``amount`` is the store's Decimal money, not provider units - the scaling
-    is this function's job. ``idempotency_key`` is required and rides the
-    request as the provider's ``Idempotency-Key`` header, so a retry after a
-    lost response cannot move the same money twice. A provider business
-    rejection raises :class:`RefundGatewayRefused` (definitive, no money
-    moved); every other failure and a 2xx response without an id raise
-    :class:`RefundGatewayError` (ambiguous, money state unknown).
+    is this function's job, using ``currency`` (the order's own currency; the
+    store default when a direct caller omits it). ``idempotency_key`` is
+    required and rides the request as the provider's ``Idempotency-Key``
+    header, so a retry after a lost response cannot move the same money twice.
+    A provider business rejection raises :class:`RefundGatewayRefused`
+    (definitive, no money moved); every other failure and a 2xx response
+    without an id raise :class:`RefundGatewayError` (ambiguous, money state
+    unknown).
     """
     if not payment_id:
         raise RefundGatewayError("no captured payment reference to refund")
+    if currency is None:
+        currency = settings.DEFAULT_CURRENCY
 
     # Keyword form, never positional: the SDK's __init__(session, auth,
     # **options) would bind the KEY ID to session and the SECRET to auth, and
@@ -146,7 +155,7 @@ def refund_payment(*, payment_id, amount, idempotency_key):
         # preserves an existing headers dict and only adds Content-type, so
         # the idempotency key reaches ``requests`` intact.
         response = client.refund.create(
-            {"payment_id": payment_id, "amount": _minor_units(amount)},
+            {"payment_id": payment_id, "amount": _minor_units(amount, currency)},
             headers={"Idempotency-Key": idempotency_key},
             timeout=settings.RAZORPAY_TIMEOUT,
         )
@@ -227,6 +236,23 @@ def _parse_amount(value):
     if not amount.is_finite() or amount <= Decimal("0.00"):
         raise RefundRefused("amount must be a positive decimal amount", code="invalid")
     return amount
+
+
+def _has_legacy_capture_scale(order):
+    """True when a non-2-decimal order was captured under the old x100 scale.
+
+    Such a payment's provider amount is not the amount the current exponent
+    would produce, so a refund computed from the local balance would move
+    the wrong money. It must be reconciled against the gateway first.
+    """
+    exponent = currency_exponent(order.currency)
+    if exponent in (None, 2):
+        return False
+    if order.razorpay_order_minor_units is None:
+        return True
+    return order.razorpay_order_minor_units != to_minor_units(
+        order.total_amount, order.currency
+    )
 
 
 def reserve_refund(
@@ -354,6 +380,13 @@ def reserve_refund(
                 "Order has no captured payment to refund at the gateway"
             )
 
+        if _has_legacy_capture_scale(order):
+            raise RefundRefused(
+                "This order was captured at the legacy currency scale; "
+                "reconcile it with the gateway before refunding.",
+                code="conflict",
+            )
+
         if reservation is not None:
             # FAILED retry: use the stored amount (never re-derive it from
             # what happens to be left now). An explicit amount was parsed and
@@ -368,6 +401,16 @@ def reserve_refund(
             amount = remaining
         else:
             amount = _parse_amount(amount)
+
+        # The provider moves whole minor units, so an amount that would be
+        # rounded (0.60 JPY -> 1 JPY) must be refused: the row would record
+        # 0.60 while the provider paid 1, leaving the balance wrong.
+        if not is_exact_minor_units(amount, order.currency):
+            raise RefundRefused(
+                f"Refund of {amount} {order.currency} is not an exact number "
+                f"of {order.currency} minor units",
+                code="invalid",
+            )
 
         # A retry still has to fit the CURRENT balance: another refund may
         # have consumed money since the failed attempt was written.
@@ -548,6 +591,7 @@ def issue_refund(
             payment_id=order.razorpay_payment_id,
             amount=amount,
             idempotency_key=f"refund-{refund.pk}-order-{refund.order_id}",
+            currency=order.currency,
         )
     except RefundGatewayRefused as exc:
         # Definitive provider refusal: no money moved, so release the

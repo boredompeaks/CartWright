@@ -275,18 +275,215 @@ class IdempotencyRaceAuthorityTests(IdempotencyTestBase):
 
         self.assertEqual(Order.objects.count(), 2)
 
-    def test_unauthenticated_keyed_checkout_is_rejected(self):
-        res = self.fresh_client().post(
+
+class GuestIdempotencyTestBase(ApiTestCase):
+    def setUp(self):
+        self.product = self.make_product(name="Rose Aurum", price="500.00", stock=10)
+        self.guest = self.fresh_client()
+        self.seed_session_cart([(self.product, 2)], client=self.guest)
+
+    def guest_post(
+        self,
+        client=None,
+        key=None,
+        guest_email="guest@example.com",
+        **overrides,
+    ):
+        headers = {}
+        if key is not None:
+            headers["HTTP_IDEMPOTENCY_KEY"] = key
+        return (client or self.guest).post(
             "/api/orders/checkout/",
-            self.checkout_payload(),
+            self.checkout_payload(guest_email=guest_email, **overrides),
             format="json",
-            HTTP_IDEMPOTENCY_KEY="checkout-retry-001",
+            **headers,
         )
 
-        self.assertEqual(res.status_code, 403, res.data)
-        self.assertEqual(
-            res.data["error"],
-            "Guest checkout is not available. "
-            "Sign in or create an account to place an order.",
+    def second_guest_session(self):
+        client = self.fresh_client()
+        self.seed_session_cart([(self.product, 2)], client=client)
+        return client
+
+    def assert_single_order(self):
+        self.assertEqual(Order.objects.count(), 1)
+        self.assertEqual(OrderItem.objects.count(), 1)
+
+
+@tag("orders")
+class GuestIdempotencyReplayTests(GuestIdempotencyTestBase):
+    def test_keyless_duplicate_submit_returns_the_same_order(self):
+        first = self.guest_post()
+        self.assertEqual(first.status_code, 201, first.data)
+
+        duplicate = self.guest_post()
+
+        self.assertEqual(duplicate.status_code, 200, duplicate.data)
+        self.assertEqual(duplicate.data["id"], first.data["id"])
+        self.assertEqual(duplicate.data["order_number"], first.data["order_number"])
+        self.assert_single_order()
+
+    def test_keyed_replay_returns_the_same_order(self):
+        first = self.guest_post(key="guest-key-001")
+        self.assertEqual(first.status_code, 201, first.data)
+
+        replay = self.guest_post(key="guest-key-001")
+
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.data["id"], first.data["id"])
+        self.assert_single_order()
+
+    def test_keyed_replay_with_a_different_address_is_a_409_and_writes_nothing(self):
+        first = self.guest_post(key="guest-key-001")
+        self.assertEqual(first.status_code, 201, first.data)
+
+        replay = self.guest_post(key="guest-key-001", city="Pune")
+
+        self.assertEqual(replay.status_code, 409, replay.data)
+        self.assertIn("idempotency_key_conflict", replay.content.decode())
+        self.assertNotIn("guest_token", replay.data)
+        self.assert_single_order()
+        order = Order.objects.get()
+        self.assertEqual(order.city, "Mumbai")
+        self.assertEqual(order.idempotency_key, "guest-key-001")
+
+    def test_keyed_replay_with_a_different_cart_is_a_409_and_writes_nothing(self):
+        first = self.guest_post(key="guest-key-001")
+        self.assertEqual(first.status_code, 201, first.data)
+        cart = self.current_cart(self.guest)
+        item = cart.items.get()
+        item.quantity = 1
+        item.save(update_fields=["quantity"])
+
+        replay = self.guest_post(key="guest-key-001")
+
+        self.assertEqual(replay.status_code, 409, replay.data)
+        self.assert_single_order()
+
+    def test_keyed_replay_from_another_session_has_no_token(self):
+        first = self.guest_post(key="guest-key-001")
+        self.assertEqual(first.status_code, 201, first.data)
+        self.assertIn("guest_token", first.data)
+        token = first.data["guest_token"]
+
+        replay = self.guest_post(
+            client=self.second_guest_session(), key="guest-key-001"
         )
-        self.assertEqual(Order.objects.count(), 0)
+
+        # A different browser session has no proof of the original order:
+        # the email + key are not ownership, so the replay is a uniform miss
+        # and discloses no order body or token.
+        self.assertEqual(replay.status_code, 404, replay.data)
+        self.assertNotIn("id", replay.data)
+        self.assertNotIn("guest_token", replay.data)
+        self.assertNotIn("order_number", replay.content.decode())
+        self.assertNotIn(token, replay.content.decode())
+        self.assertEqual(replay.data["error"], "Order not found")
+        self.assert_single_order()
+
+    def test_keyed_replay_after_settlement_has_no_token(self):
+        first = self.guest_post(key="guest-key-001")
+        self.assertEqual(first.status_code, 201, first.data)
+        self.assertIn("guest_token", first.data)
+        token = first.data["guest_token"]
+        Order.objects.filter(pk=first.data["id"]).update(
+            status="confirmed",
+            payment_status="captured",
+            razorpay_payment_id="pay_SETTLED",
+        )
+
+        replay = self.guest_post(key="guest-key-001")
+
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.data["id"], first.data["id"])
+        self.assertNotIn("guest_token", replay.data)
+        self.assertNotIn(token, replay.content.decode())
+        self.assert_single_order()
+
+    def test_keyed_replay_uses_the_canonicalized_guest_email(self):
+        first = self.guest_post(key="canonical-key-001", guest_email=" A@B.CO ")
+        self.assertEqual(first.status_code, 201, first.data)
+
+        replay = self.guest_post(
+            client=self.second_guest_session(),
+            key="canonical-key-001",
+            guest_email="a@b.co",
+        )
+
+        # Canonicalization still selects the same guest row, but a fresh
+        # session has no ownership proof, so it cannot read that row.
+        self.assertEqual(replay.status_code, 404, replay.data)
+        self.assertNotIn("id", replay.data)
+        self.assertNotIn("guest_token", replay.data)
+        self.assertNotIn("order_number", replay.content.decode())
+        self.assertEqual(replay.data["error"], "Order not found")
+        self.assert_single_order()
+
+
+@tag("orders")
+class GuestKeyAdoptionTests(GuestIdempotencyTestBase):
+    def test_a_keyless_guest_order_adopts_a_key_and_keeps_it(self):
+        # task: T-20261120-006
+        first = self.guest_post()
+        self.assertEqual(first.status_code, 201, first.data)
+        order = Order.objects.get()
+        self.assertIsNone(order.idempotency_key)
+
+        # The keyless order is the pending duplicate this key adopts. The guest
+        # branch must never take the account's User-row lock.
+        adopted = self.guest_post(key="guest-key-001")
+        self.assertEqual(adopted.status_code, 200, adopted.data)
+        self.assertEqual(adopted.data["id"], order.id)
+        self.assertNotIn("guest_token", adopted.data)
+        order.refresh_from_db()
+        self.assertEqual(order.idempotency_key, "guest-key-001")
+        self.assertEqual(Order.objects.count(), 1)
+
+        # A different key is a separate submission: it mints its own order and
+        # can never overwrite the first key's binding.
+        second = self.guest_post(key="guest-key-002")
+        self.assertEqual(second.status_code, 201, second.data)
+        self.assertNotEqual(second.data["id"], order.id)
+        order.refresh_from_db()
+        self.assertEqual(order.idempotency_key, "guest-key-001")
+        other = Order.objects.get(id=second.data["id"])
+        self.assertEqual(other.idempotency_key, "guest-key-002")
+        self.assertEqual(Order.objects.count(), 2)
+
+        # Settle both keyed orders so the dedup window leaves a fresh keyless
+        # candidate. Replaying the first key must resolve to its own order,
+        # not adopt the candidate (the existing-key probe).
+        Order.objects.filter(pk__in=[order.pk, other.pk]).update(status="confirmed")
+        candidate = self.guest_post()
+        self.assertEqual(candidate.status_code, 201, candidate.data)
+        candidate_order = Order.objects.get(id=candidate.data["id"])
+        self.assertIsNone(candidate_order.idempotency_key)
+
+        replay = self.guest_post(key="guest-key-001")
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.data["id"], order.id)
+        candidate_order.refresh_from_db()
+        self.assertIsNone(candidate_order.idempotency_key)
+        self.assertEqual(Order.objects.count(), 3)
+
+
+@tag("orders")
+class AccountGuestEmailIgnoredTests(IdempotencyTestBase):
+    def test_account_keyed_replay_ignores_a_body_guest_email(self):
+        first = self.keyed_checkout(
+            key="account-key-001", guest_email="impostor@example.com"
+        )
+        self.assertEqual(first.status_code, 201, first.data)
+        order = Order.objects.get(id=first.data["id"])
+        self.assertEqual(order.user, self.buyer)
+        self.assertEqual(order.guest_email, "")
+        self.assertIsNone(order.guest_token)
+
+        replay = self.keyed_checkout(
+            key="account-key-001", city="Pune", guest_email="other@example.com"
+        )
+
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.data["id"], first.data["id"])
+        self.assertNotIn("guest_token", replay.data)
+        order.refresh_from_db()
+        self.assertEqual(order.guest_email, "")
