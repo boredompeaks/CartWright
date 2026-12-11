@@ -4,10 +4,9 @@ from django.test import SimpleTestCase
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# Issue #64: 3 sync workers serve only 3 concurrent requests; gthread keeps
-# the same worker count but lets each worker serve --threads requests at
-# once (3 * 4 = 12 slots), sane for one container against Postgres'
-# default 100 max_connections.
+# Issue #64: sync workers serve only 3 concurrent requests; gthread
+# (3 workers x 4 threads = 12 slots) is sane against Postgres' default
+# 100 max_connections.
 WORKERS = "3"
 THREADS = "4"
 WORKER_CLASS = "gthread"
