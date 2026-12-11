@@ -99,4 +99,6 @@ sys.exit(0 if urllib.request.urlopen(req, timeout=5).status == 200 else 1)"
 
 # Shell form so $PORT expands at container start; --bind 0.0.0.0 makes the
 # port reachable outside, and --access-logfile - keeps logs on stdout.
-CMD ["sh", "-c", "exec gunicorn config.wsgi:application --bind 0.0.0.0:${PORT:-8000} --workers 3 --access-logfile - --error-logfile -"]
+# gthread x4 threads x3 workers = 12 concurrent requests, sane for one
+# container (issue #64; pinned by tests/test_gunicorn_threads_contract.py).
+CMD ["sh", "-c", "exec gunicorn config.wsgi:application --bind 0.0.0.0:${PORT:-8000} --workers 3 --worker-class gthread --threads 4 --access-logfile - --error-logfile -"]
