@@ -895,6 +895,15 @@ producing nothing quietly. Either remedy, in order of preference:
   its filesystem and its cron are healthy. None of this defends against a
   destroyed host, a wiped volume, or a credential leak.
 
+## Variant-backfill migration (#121): pause catalogue/variant writes
+
+During `migrate` in the release flow the old backend is still serving, so pause
+catalogue/variant-admin writes before running `scripts/release.sh` (or
+`release-uat.sh`); both print this warning at the migrate step. The backfill is
+rerun-safe/idempotent if a run fails. Residual: a variant created mid-migration
+can leave a duplicate `Default` - delete the unintended `Default` afterwards
+(PROTECT: only if no stock movements or order items reference it).
+
 ## Rolling back a bad release (SPEC-22-02, closes R-22.23)
 
 `scripts/release.sh` deploys a commit that CI has already gated. When the
