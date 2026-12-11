@@ -512,6 +512,21 @@ CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS = _env_positive_int(
     "CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS", 60
 )
 CELERY_BEAT_PURGE_HOUR = _env_int("CELERY_BEAT_PURGE_HOUR", 3)
+# Layer-D money-path sweeps (#86/#115 residuals, alert-only) are anchored
+# to wall-clock crontabs (below), reusing the daily purge precedent: an
+# interval entry installed at beat_init would restart its timer on every
+# beat recreation, so frequent releases could postpone a daily sweep
+# indefinitely, while a crontab always fires at its next wall-clock slot.
+# Reconciliation is hourly at :11 (its 24h default window covers a missed
+# tick); the sweep/purge are daily at CELERY_BEAT_PURGE_HOUR.
+# Retention passed to purge_payment_events by its beat task (the command
+# itself takes --days with no default, so scheduling must name a window).
+PAYMENT_EVENT_RETENTION_DAYS = _env_positive_int("PAYMENT_EVENT_RETENTION_DAYS", 30)
+# A recorded capture undrained past this age alerts: the drain ticks every
+# minute, so 900s is fifteen missed ticks, not one maintenance pause.
+RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS = _env_positive_int(
+    "RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS", 900
+)
 
 
 def _interval_schedule(seconds):
@@ -575,6 +590,38 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
     "drain_recorded_captures": {
         "task": "orders.tasks.drain_recorded_captures",
         "schedule": _interval_schedule(CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS),
+    },
+    # Read-only detector only (#86/#115 residual): no compensation writer is
+    # scheduled or implied; divergences alert via ops.alerts as before.
+    "reconcile_payments": {
+        "task": "ops.tasks.reconcile_payments",
+        "schedule": crontab(
+            minute="11",
+            hour="*",
+            day_of_week="*",
+            day_of_month="*",
+            month_of_year="*",
+        ),
+    },
+    "sweep_refund_reservations": {
+        "task": "orders.tasks.sweep_refund_reservations",
+        "schedule": crontab(
+            minute="23",
+            hour=CELERY_BEAT_PURGE_HOUR,
+            day_of_week="*",
+            day_of_month="*",
+            month_of_year="*",
+        ),
+    },
+    "purge_payment_events": {
+        "task": "orders.tasks.purge_payment_events",
+        "schedule": crontab(
+            minute="37",
+            hour=CELERY_BEAT_PURGE_HOUR,
+            day_of_week="*",
+            day_of_month="*",
+            month_of_year="*",
+        ),
     },
 }
 

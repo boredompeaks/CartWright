@@ -87,7 +87,23 @@ def with_deadlock_retries(fn, /, *args, attempts=SALE_COMMIT_ATTEMPTS, **kwargs)
         try:
             return fn(*args, **kwargs)
         except OperationalError as exc:
-            if attempt == attempts - 1 or not _is_deadlock(exc):
+            if not _is_deadlock(exc):
+                raise
+            if attempt == attempts - 1:
+                # Exhaustion is the signal: transients were absorbed above.
+                # Logged at ERROR with no exc_info, so Sentry's logging
+                # integration reports it (an OperationalError exc_info
+                # would be denylisted in common.sentry) without turning
+                # every DB-outage OperationalError into an event.
+                subject_pk = getattr(args[0], "pk", None) if args else None
+                logger.error(
+                    "Sale commit deadlock retries exhausted for %s "
+                    "subject=%s after %s attempt(s): %s",
+                    getattr(fn, "__name__", "callable"),
+                    subject_pk,
+                    attempts,
+                    exc,
+                )
                 raise
             delay = 0.05 * (2**attempt) * (0.5 + random.random())
             logger.info(
