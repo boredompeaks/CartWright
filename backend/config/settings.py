@@ -306,6 +306,11 @@ def _databases_from_url(url, debug):
             f"DATABASE_URL (see backend/.env.example), or run with "
             f"DJANGO_DEBUG=true for local development."
         )
+    try:  # Persistent connections; a malformed int falls back to 60.
+        config["CONN_MAX_AGE"] = int(os.getenv("DB_CONN_MAX_AGE", "60"))
+    except ValueError:
+        config["CONN_MAX_AGE"] = 60
+    config["CONN_HEALTH_CHECKS"] = _env_bool("DB_CONN_HEALTH_CHECKS", True)
     return {"default": config}
 
 
