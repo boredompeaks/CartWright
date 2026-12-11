@@ -3,9 +3,12 @@
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand, CommandError
+from django.db.models import Q
 from django.utils import timezone
 
 from orders.models import PaymentEvent
+from orders.replay import recorded_capture_events
+from orders.state import WEBHOOK_REFUND_EVENTS
 
 
 class Command(BaseCommand):
@@ -30,7 +33,14 @@ class Command(BaseCommand):
             raise CommandError("--days must be zero or greater.")
 
         cutoff = timezone.now() - timedelta(days=days)
-        stale = PaymentEvent.objects.filter(created_at__lt=cutoff)
+        # RECORDED captures (replay queue) and unbound refunds are unfinished
+        # work, not history: purging them would lose acknowledged money.
+        pending = Q(pk__in=recorded_capture_events().values("pk")) | Q(
+            event_type__in=WEBHOOK_REFUND_EVENTS,
+            outcome=PaymentEvent.Outcome.RECORDED,
+            order__isnull=True,
+        )
+        stale = PaymentEvent.objects.filter(created_at__lt=cutoff).exclude(pending)
         matched = stale.count()
 
         if options["dry_run"]:

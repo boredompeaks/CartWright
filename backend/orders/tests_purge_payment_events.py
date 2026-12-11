@@ -12,11 +12,12 @@ from orders.models import PaymentEvent
 
 
 class PurgePaymentEventsTests(TestCase):
-    def _event(self, event_id, age):
+    def _event(self, event_id, age, *, event_type="payment.captured", outcome=None):
         event = PaymentEvent.objects.create(
             event_id=event_id,
-            event_type="payment.captured",
+            event_type=event_type,
             payload={},
+            outcome=outcome or PaymentEvent.Outcome.APPLIED,
         )
         PaymentEvent.objects.filter(pk=event.pk).update(created_at=timezone.now() - age)
         return event
@@ -44,6 +45,27 @@ class PurgePaymentEventsTests(TestCase):
 
         self.assertIn("would be deleted", out.getvalue())
         self.assertTrue(PaymentEvent.objects.filter(pk=old.pk).exists())
+
+    def test_purge_keeps_unfinished_recorded_work(self):
+        self.assertIn("purge_payment_events", get_commands())
+        # A maintenance-deferred capture is the replay queue, and an unbound
+        # refund has no ledger row yet: neither is history the purge may drop.
+        capture = self._event(
+            "evt_PURGE_PENDING1",
+            timedelta(days=31),
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+        refund = self._event(
+            "evt_PURGE_PENDING2",
+            timedelta(days=31),
+            event_type="refund.processed",
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+
+        call_command("purge_payment_events", days=30, stdout=StringIO())
+
+        self.assertTrue(PaymentEvent.objects.filter(pk=capture.pk).exists())
+        self.assertTrue(PaymentEvent.objects.filter(pk=refund.pk).exists())
 
     def test_purge_refuses_a_negative_window(self):
         self.assertIn("purge_payment_events", get_commands())
