@@ -1611,6 +1611,8 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
         self.assertEqual(hold.status, StockReservation.Status.RELEASED)
 
     def test_a_conflict_does_not_strand_the_order_as_paid(self):
+        # Fulfilment stays pending; the captured money is bound held-for-
+        # refund (task: GH-105/T3), so paid_at records the gateway capture.
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
         products.objects.filter(pk=product.pk).update(stock=1)
@@ -1619,7 +1621,66 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
 
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
-        self.assertIsNone(order.paid_at)
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        self.assertIsNotNone(order.paid_at)
+
+    def test_late_capture_blocked_by_rival_hold_binds_payment_for_refund(self):
+        # task: GH-105/T3 — gateway money is already captured, so a stock
+        # refusal must bind it (held, like the coupon path) rather than
+        # stranding an unrefundable pending order; stock is never sold.
+        from django.test import RequestFactory
+
+        from orders.refunds import reserve_refund
+
+        coupon = self.make_coupon(code="T3RACE", usage_limit=1)
+        order = self.make_pending_order(username="late-buyer")
+        product = self.add_item(order, quantity=1)
+        self.attach_coupon(order, coupon)
+        products.objects.filter(pk=product.pk).update(stock=1)
+        own_hold = self.hold_for(order, product, quantity=1)
+
+        rival = self.make_pending_order(
+            gateway_order="order_RIVAL", username="rival-buyer"
+        )
+        self.attach_coupon(rival, coupon)
+        rival_hold = self.hold_for(rival, product, quantity=1)
+
+        response = self.deliver(self.capture_event(order))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            PaymentEvent.objects.get().outcome, PaymentEvent.Outcome.REFUSED
+        )
+        product.refresh_from_db()
+        self.assertEqual(product.stock, 1)
+        self.assertEqual(StockMovement.objects.count(), 0)
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 0)
+        own_hold.refresh_from_db()
+        self.assertEqual(own_hold.status, StockReservation.Status.RELEASED)
+        rival_hold.refresh_from_db()
+        self.assertEqual(rival_hold.status, StockReservation.Status.ACTIVE)
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        self.assertIsNotNone(order.paid_at)
+
+        staff = self.make_user("t3-refund-staff")
+        staff.is_staff = True
+        staff.save(update_fields=["is_staff"])
+        request = RequestFactory().post("/")
+        request.user = staff
+        reservation = reserve_refund(
+            request,
+            order_id=order.pk,
+            reason="T3 held capture",
+            idempotency_key="t3-held-capture",
+        )
+        self.assertEqual(reservation.refund.status, Refund.Status.PENDING)
+        self.assertEqual(reservation.refund.amount, Decimal("1200.50"))
 
 
 class SharedSaleCommitIdempotencyTests(WebhookTestCase):

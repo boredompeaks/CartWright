@@ -701,7 +701,9 @@ def verify_payment(request):
                 )
 
         # The ONE sale writer (holds -> CONVERTED, stock decrement, ledger),
-        # shared with the webhook; its locked re-check prevents overselling.
+        # shared with the webhook. It locks Order -> products id ASC ->
+        # coupon and enforces canonical ATS as the late-capture backstop
+        # behind the locked pre-checks above.
         try:
             commit_order_sale(order)
         except StockUnavailable as unavailable:
@@ -753,6 +755,8 @@ def verify_payment(request):
                 exceeded.usage_limit,
             )
 
+            # Failed checkout precondition: release the holds; the order
+            # stays pending and retryable.
             order.stock_reservations.filter(
                 status=StockReservation.Status.ACTIVE
             ).update(status=StockReservation.Status.RELEASED)
