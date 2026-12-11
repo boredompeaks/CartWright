@@ -94,12 +94,41 @@ class HeldCaptureShipPreconditionTests(ApiTestCase):
         return order_state.precondition_failures(order, "shipped")
 
     def test_webhook_held_shape_fails_ship_precondition_with_named_reason(self):
-        # captured + bound + paid_at, holds released, no SALE movement: the
-        # exact row the stock/coupon-conflict webhook branches leave behind.
+        # Captured+bound+paid_at, holds released, no SALE: webhook-held row.
+        # PR172-merge: pending hits the #162 marker gate first at ship;
+        # confirmed marker-less isolates the #172 evidence gate.
         order = self._order(status="pending")
         self._hold(order, StockReservation.Status.RELEASED)
 
-        self.assertEqual(self._ship_reasons(order), [HELD_REASON])
+        self.assertEqual(
+            self._ship_reasons(order),
+            ["payment is held for refund and cannot ship"],
+        )
+        confirmed = self._order(payment_id="pay_HELDCONF")
+        self._hold(confirmed, StockReservation.Status.RELEASED)
+
+        self.assertEqual(self._ship_reasons(confirmed), [HELD_REASON])
+
+    def test_stale_marker_with_sale_is_refused_by_marker_gate_only(self):
+        # PR172-merge probe: SALE+CONVERTED passes the evidence gate, so
+        # only the stale #162 marker can refuse this ship.
+        from common.models import AuditEvent
+        from orders.models import _sale_committed
+
+        order = self._order(payment_id="pay_STALEMARKER")
+        self._hold(order, StockReservation.Status.CONVERTED)
+        self._movement(order)
+        AuditEvent.record(
+            "payment.stock_conflict",
+            order=order,
+            detail={"settlement": "held_for_refund"},
+        )
+
+        self.assertTrue(_sale_committed(order))
+        self.assertEqual(
+            self._ship_reasons(order),
+            ["payment is held for refund and cannot ship"],
+        )
 
     def test_held_capture_without_any_hold_rows_fails(self):
         # Directly constructed held shape: no sale evidence exists at all.
@@ -199,23 +228,29 @@ class HeldCaptureShipPreconditionTests(ApiTestCase):
         self._hold(order, StockReservation.Status.RELEASED)
         client = self._support_client()
 
-        # pending -> confirmed carries no shipped precondition...
+        # PR172-merge: #162 refuses pending->confirmed first (409, stays
+        # pending); confirmed marker-less then isolates the #172 gate.
         res = client.post(f"/api/admin/orders/{order.id}/fulfill/", {})
-        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.status_code, 409, res.data)
+        self.assertEqual(
+            res.data["details"]["preconditions"],
+            ["payment is held for refund and cannot be fulfilled"],
+        )
         order.refresh_from_db()
-        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(order.fulfilment_status, "unfulfilled")
 
-        # ...but confirmed -> shipped is refused: the goods must not move
-        # for money that is held for refund.
-        res = client.post(f"/api/admin/orders/{order.id}/fulfill/", {})
+        confirmed = self._order(payment_id="pay_HELDSEAM")
+        self._hold(confirmed, StockReservation.Status.RELEASED)
+        res = client.post(f"/api/admin/orders/{confirmed.id}/fulfill/", {})
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(
             res.data["details"]["preconditions"],
             [HELD_REASON],
         )
-        order.refresh_from_db()
-        self.assertEqual(order.status, "confirmed")
-        self.assertEqual(order.fulfilment_status, "unfulfilled")
+        confirmed.refresh_from_db()
+        self.assertEqual(confirmed.status, "confirmed")
+        self.assertEqual(confirmed.fulfilment_status, "unfulfilled")
 
     def test_sold_order_ships_through_the_fulfil_seam(self):
         order = self._order()
@@ -267,6 +302,8 @@ class HeldCaptureShipPreconditionTests(ApiTestCase):
         self.assertEqual(refund.gateway_refund_id, "rfnd_HELD1")
         gateway.refund.create.assert_called_once_with(
             {"payment_id": "pay_HELDREFUND", "amount": 90000},
-            headers={"Idempotency-Key": f"refund-{refund.pk}-order-{refund.order_id}"},
+            headers={
+                "X-Refund-Idempotency": f"refund-{refund.pk}-order-{refund.order_id}"
+            },
             timeout=10,
         )

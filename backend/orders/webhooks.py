@@ -10,7 +10,6 @@ into the refund ledger so an out-of-band provider refund reduces what a later
 return may refund instead of being refunded twice."""
 
 import hashlib
-import hmac
 import json
 import logging
 
@@ -47,12 +46,15 @@ from .inventory import (
 )
 from .maintenance import maintenance_active
 from .models import Order, OrderStatusEvent, PaymentEvent, Refund
+from .provider import get_provider_adapter
 from .refunds import apply_refund_to_payment
 from .state import (
     CAPTURED_SALE_PAYMENT_STATUSES,
     PAYMENT_CAPTURED,
     TRIGGER_PAYMENT_WEBHOOK,
     WEBHOOK_EVENT_CAPTURED,
+    WEBHOOK_EVENT_REFUND_DONE,
+    WEBHOOK_EVENT_REFUNDED,
     WEBHOOK_REFUND_EVENTS,
     fulfilment_for_status,
     payment_transition_allowed,
@@ -71,10 +73,6 @@ WEBHOOK_SIGNATURE_HEADER = "X-Razorpay-Signature"
 # PAYMENT_INTENT_ATTEMPTS: a safety net around the constraint, never a
 # substitute for it.
 PAYMENT_EVENT_INSERT_ATTEMPTS = 3
-
-# A hex-encoded SHA-256 digest has a fixed length; anything else is refused
-# before the comparison.
-WEBHOOK_SIGNATURE_HEX_LENGTH = hashlib.sha256().digest_size * 2
 
 # The money is already in for these; a second capture event is a duplicate
 # delivery of a fact already held. Derived from the state machine (the
@@ -305,23 +303,11 @@ def _currency_matches(order, captured_currency):
 def _signature_matches(raw_body, provided):
     """True when ``provided`` is the HMAC-SHA256 hex digest of the raw body.
 
-    ``hmac.compare_digest`` is constant-time; the candidate is length-checked
-    first because it raises ``TypeError`` on non-ASCII input, which on this
-    unauthenticated endpoint would be an attacker-reachable 500. The value is
-    compared verbatim, never stripped.
+    Delegates to the configured provider adapter (P1); the comparison itself
+    (constant-time, length-checked before it, verbatim) lives in
+    ``orders.provider.RazorpayAdapter.verify_webhook_signature``.
     """
-    try:
-        candidate = provided.encode("ascii")
-    except UnicodeEncodeError:
-        return False
-    if len(candidate) != WEBHOOK_SIGNATURE_HEX_LENGTH:
-        return False
-    expected = hmac.new(
-        settings.RAZORPAY_WEBHOOK_SECRET.encode("utf-8"),
-        raw_body,
-        hashlib.sha256,
-    ).hexdigest()
-    return hmac.compare_digest(expected.encode("ascii"), candidate)
+    return get_provider_adapter().verify_webhook_signature(raw_body, provided)
 
 
 # The delivery id is attacker-controlled until the signature proves otherwise,
@@ -898,9 +884,18 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
     for recorded in recorded_events:
         entity = _entity(recorded.payload, "refund")
         provider_refund_id = str(entity.get("id") or "")
-        amount = recorded.amount
+        # PR162-delta1: an unbound refund recorded at the default scale when
+        # its entity omits currency; the payload keeps raw minor units and
+        # the order's currency is knowable only here, so rescale from it.
+        entity_currency = entity.get("currency")
+        amount = _store_money(
+            entity.get("amount"),
+            entity_currency
+            if isinstance(entity_currency, str) and entity_currency
+            else order.currency,
+        )
         if amount is None:
-            amount = _store_money(entity.get("amount"))
+            amount = recorded.amount
         if not _bindable_refund(gateway_payment_id, provider_refund_id, amount):
             continue
         refund_row = _upsert_refund(
@@ -998,21 +993,43 @@ def _apply_refunded(event, body):
     return PaymentEvent.Outcome.RECORDED
 
 
+# The handler registry (P3): event type -> handler(event, body) -> Outcome.
+# Core owns the insert+apply transaction, dedup_key and replay, so a handler
+# must return an Outcome, must not mint its own dedup identity, and must be
+# total or return REFUSED: raising rolls back the whole delivery (the
+# PaymentEvent row included), so the provider redelivers and a fixed handler
+# can then succeed.
+WEBHOOK_HANDLERS = {}
+
+
+def register_webhook_handler(event_type, handler):
+    """Register ``handler`` for ``event_type`` (see the contract above)."""
+    WEBHOOK_HANDLERS[event_type] = handler
+
+
+register_webhook_handler(WEBHOOK_EVENT_CAPTURED, _apply_captured)
+register_webhook_handler(WEBHOOK_EVENT_REFUNDED, _apply_refunded)
+register_webhook_handler(WEBHOOK_EVENT_REFUND_DONE, _apply_refunded)
+
+# Snapshot of the core registrations at import: orders.E003 compares the live
+# registry against this, so re-registering a core type (displacing its
+# builtin) fails the boot check even though the type stays present.
+_CORE_WEBHOOK_HANDLERS = dict(WEBHOOK_HANDLERS)
+
+
 def _apply_event(event, body):
     """Dispatch a delivery to its handler; return the recorded outcome."""
-    if event.event_type == WEBHOOK_EVENT_CAPTURED:
-        return _apply_captured(event, body)
-    if event.event_type in WEBHOOK_REFUND_EVENTS:
-        return _apply_refunded(event, body)
-
-    # Genuine, recorded, unhandled: discarding a delivery the provider considers
-    # real would make this table an incomplete record of what happened.
-    logger.info(
-        "Payment webhook %s: event type %r has no handler; recorded only",
-        event.event_id,
-        event.event_type,
-    )
-    return PaymentEvent.Outcome.RECORDED
+    handler = WEBHOOK_HANDLERS.get(event.event_type)
+    if handler is None:
+        # Genuine, recorded, unhandled: discarding a delivery the provider
+        # considers real would make this table an incomplete record.
+        logger.info(
+            "Payment webhook %s: event type %r has no handler; recorded only",
+            event.event_id,
+            event.event_type,
+        )
+        return PaymentEvent.Outcome.RECORDED
+    return handler(event, body)
 
 
 def replay_recorded_event(event):

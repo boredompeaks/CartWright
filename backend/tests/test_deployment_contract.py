@@ -317,6 +317,23 @@ class ReleaseScriptTests(SimpleTestCase):
             self.code.index("manage migrate --noinput"),
         )
 
+    def test_migrate_step_emits_the_pause_writes_warning(self):
+        # task: #121 delta3 - the warning must be emitted (log/echo code line,
+        # not a comment) before migrate in both release scripts; a comment-only
+        # runbook is invisible at migrate time.
+        warning = "PAUSE catalogue/variant-admin writes NOW"
+        self.assertIn(f"log 'WARNING (#121): {warning}", self.code)
+        self.assertLess(
+            self.code.index(f"log 'WARNING (#121): {warning}"),
+            self.code.index("manage migrate --noinput"),
+        )
+        uat = read("scripts/release-uat.sh")
+        self.assertIn(f'echo "WARNING (#121): {warning}', uat)
+        self.assertLess(
+            uat.index(f'echo "WARNING (#121): {warning}'),
+            uat.index("run_manage migrate --noinput"),
+        )
+
     def test_management_commands_run_on_the_released_image(self):
         self.assertIn('compose run --rm -T "$SERVICE" python manage.py', self.code)
 
@@ -599,6 +616,36 @@ class BuildLayerSatisfiesTheNonDebugGuardsTests(SimpleTestCase):
                 )
                 self.assertNotEqual(res.returncode, 0, res.stdout)
                 self.assertIn(key, res.stderr)
+
+
+class ProdLockContractTests(SimpleTestCase):
+    # task: pony101 -- the prod image runs 3.15, where mutmut's pony refuses
+    # to install; every pinned invariant of the build layer stays untouched.
+    DEV_ONLY = ("pony", "mutmut", "mypy", "ruff", "coverage", "pre-commit", "pip-tools")
+
+    def test_dockerfile_installs_the_prod_lock_only(self):
+        code = "\n".join(code_lines(read("backend/Dockerfile")))
+        self.assertIn("COPY requirements-prod.lock ./", code)
+        self.assertIn("-r requirements-prod.lock", code)
+        self.assertNotIn("requirements.txt", code)
+        self.assertNotIn("requirements.lock", code)
+
+    def test_prod_lock_carries_no_dev_only_packages(self):
+        lock = "\n".join(code_lines(read("backend/requirements-prod.lock")))
+        names = {
+            m.group(1).lower()
+            for m in re.finditer(r"(?m)^([A-Za-z0-9_.-]+)(?:\[.*\])?==", lock)
+        }
+        for dev_only in self.DEV_ONLY:
+            with self.subTest(package=dev_only):
+                self.assertNotIn(dev_only, names)
+        self.assertIn("django", names)
+        self.assertIn("sentry-sdk", names)
+
+    def test_test_image_stays_on_314_with_the_full_lock(self):
+        code = "\n".join(code_lines(read("backend/Dockerfile.test")))
+        self.assertIn("python:3.14-slim@sha256:f57c4c23", code)
+        self.assertIn("-r requirements.lock", code)
 
 
 class FrontDoorRunbookTests(SimpleTestCase):

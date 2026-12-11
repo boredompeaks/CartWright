@@ -5,12 +5,37 @@ operator's manual run are one implementation.
 """
 
 from celery import shared_task
+from django.conf import settings
 from django.core.management import call_command
+
+from ops import alerts
 
 _VERBOSITY = 0
 
 
 @shared_task(name="orders.tasks.drain_recorded_captures")
 def drain_recorded_captures():
-    """Replay captures recorded during maintenance (one pass)."""
+    """Replay captures recorded during maintenance (one pass).
+
+    Afterwards, any capture still recorded past the backlog threshold (a
+    poison row, or maintenance still on) surfaces through the ops alert
+    channel instead of ageing silently in the replay queue.
+    """
     call_command("drain_recorded_captures", verbosity=_VERBOSITY)
+    alerts.check_recorded_capture_backlog()
+
+
+@shared_task(name="orders.tasks.sweep_refund_reservations")
+def sweep_refund_reservations():
+    """Settle lapsed PENDING refund reservations as FAILED (one pass)."""
+    call_command("sweep_refund_reservations", verbosity=_VERBOSITY)
+
+
+@shared_task(name="orders.tasks.purge_payment_events")
+def purge_payment_events():
+    """Delete payment events past the configured retention window."""
+    call_command(
+        "purge_payment_events",
+        days=settings.PAYMENT_EVENT_RETENTION_DAYS,
+        verbosity=_VERBOSITY,
+    )

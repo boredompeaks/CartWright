@@ -8,7 +8,6 @@ import hashlib
 import logging
 from functools import wraps
 
-import razorpay
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
@@ -37,6 +36,7 @@ from ..access import guest_token, order_not_found, owns_order, resolve_owned_ord
 from ..inventory import (
     CouponUsageExceeded,
     StockUnavailable,
+    bind_held_capture,
     commit_order_sale,
     coupon_capture_eligible,
     with_deadlock_retries,
@@ -45,8 +45,10 @@ from ..models import Coupon, Order, OrderStatusEvent
 from ..provider import (
     ProviderMismatch,
     ProviderPaymentNotFound,
+    ProviderSignatureRejected,
     ProviderUnavailable,
     confirm_payment,
+    get_provider_adapter,
 )
 
 # Failed-verify audit trigger and payment-dimension transition gate.
@@ -340,9 +342,7 @@ def create_payment(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    client = razorpay.Client(
-        auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET)
-    )
+    adapter = get_provider_adapter()
 
     # The provider counts in the order currency's minor unit; the order row
     # carries the currency it was minted with, so a historical row is scaled
@@ -364,19 +364,14 @@ def create_payment(request):
     else:
         try:
             # Charge the currency the order was minted with, read off the row.
-            razorpay_order = client.order.create(
-                {
-                    "amount": amount,
-                    "currency": order.currency,
-                    "receipt": f"order_{order.id}",
-                }
+            razorpay_order_id = adapter.create_order_intent(
+                amount, order.currency, f"order_{order.id}"
             )
         except Exception:
             # Log with the order reference, then re-raise to preserve the 500
             # semantics exactly.
             logger.exception("Payment intent creation failed for order %s", order.id)
             raise
-        razorpay_order_id = razorpay_order["id"]
         # Intent and its trail row commit together. The pre-check is an unlocked
         # read; the row is re-fetched under lock, unique constraint still final.
         for attempt in range(PAYMENT_INTENT_ATTEMPTS):
@@ -472,7 +467,7 @@ def _amount_scale_gate(view):
     return guarded
 
 
-def _provider_rejection(request, client, order, razorpay_payment_id):
+def _provider_rejection(request, adapter, order, razorpay_payment_id):
     """The refusal when the provider's own record does not bind to ``order``.
 
     #111: post-signature, pre-commit, and fail-closed — a mismatch answers
@@ -480,6 +475,16 @@ def _provider_rejection(request, client, order, razorpay_payment_id):
     refusal leaves an audit row while writing no stock, coupon or status.
     The confirm is bound to the order's stored gateway id; the claimed id's
     reference check still runs inside the sale transaction below.
+
+    Holds follow the refusal kind (#86 N4): a definitive refusal releases
+    the order's ACTIVE holds, so a claim the provider definitively disowns
+    cannot keep gating availability; a transient refusal preserves them, so
+    a retryable read failure does not strand a legitimate checkout. Two
+    transient shapes preserve: the 503 read failure, and a fetched payment
+    whose identity/amount/currency all bind but whose status is not yet
+    captured (``status_not_captured``) — that payment may still capture via
+    the webhook, and releasing its hold would hand the units to a rival
+    before capture. A terminal fetched status instead releases (PR162-delta1).
     """
     detail = {
         "razorpay_order_id": order.razorpay_order_id,
@@ -487,7 +492,7 @@ def _provider_rejection(request, client, order, razorpay_payment_id):
     }
     try:
         confirm_payment(
-            client,
+            adapter,
             razorpay_payment_id,
             claimed_payment_id=razorpay_payment_id,
             expected_order_id=order.razorpay_order_id,
@@ -503,14 +508,19 @@ def _provider_rejection(request, client, order, razorpay_payment_id):
         )
         status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         message = "Payment confirmation is unavailable; please retry"
+        release_holds = False
     except ProviderPaymentNotFound:
         reason = "provider_payment_not_found"
         status_code = status.HTTP_400_BAD_REQUEST
         message = "Payment does not match this order"
+        release_holds = True
     except ProviderMismatch as mismatch:
         reason = mismatch.reason
         status_code = status.HTTP_400_BAD_REQUEST
         message = "Payment does not match this order"
+        # PR162-delta1: terminal statuses can never capture again, so they
+        # release like other definitive mismatches; retryable ones preserve.
+        release_holds = mismatch.reason != "status_not_captured" or mismatch.terminal
     else:
         return None
 
@@ -520,10 +530,15 @@ def _provider_rejection(request, client, order, razorpay_payment_id):
         reason,
     )
     with transaction.atomic():
+        locked = Order.objects.select_for_update().get(pk=order.pk)
+        if release_holds:
+            locked.stock_reservations.filter(
+                status=StockReservation.Status.ACTIVE
+            ).update(status=StockReservation.Status.RELEASED)
         AuditEvent.record(
             AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
             actor=request.user,
-            order=order,
+            order=locked,
             detail={**detail, "reason": reason},
         )
     return Response({"error": message}, status=status_code)
@@ -553,12 +568,10 @@ def verify_payment(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    client = razorpay.Client(
-        auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET)
-    )
+    adapter = get_provider_adapter()
 
     try:
-        client.utility.verify_payment_signature(
+        adapter.verify_payment_signature(
             {
                 "razorpay_order_id": razorpay_order_id,
                 "razorpay_payment_id": razorpay_payment_id,
@@ -566,7 +579,7 @@ def verify_payment(request):
             }
         )
 
-    except razorpay.errors.SignatureVerificationError:
+    except ProviderSignatureRejected:
         # The audit row is the structured record; the log line keeps it
         # greppable for an operator. Write it only after the claimed order
         # has been resolved through the ownership rule, so an anonymous
@@ -640,7 +653,7 @@ def verify_payment(request):
         claimed_order = None
     if claimed_order is not None:
         rejection = _provider_rejection(
-            request, client, claimed_order, razorpay_payment_id
+            request, adapter, claimed_order, razorpay_payment_id
         )
         if rejection is not None:
             return rejection
@@ -720,6 +733,7 @@ def verify_payment(request):
                         "product_id": item.product_id,
                         "requested": item.quantity,
                         "available": product.stock if product else 0,
+                        "settlement": "held_for_refund",
                     },
                 )
 
@@ -733,11 +747,15 @@ def verify_payment(request):
                     product.stock if product else 0,
                 )
 
-                # The oversell race's loser: release this attempt's holds now,
-                # not at the TTL sweep; the order stays pending and retryable.
-                order.stock_reservations.filter(
-                    status=StockReservation.Status.ACTIVE
-                ).update(status=StockReservation.Status.RELEASED)
+                # The provider already captured this money, so bind it held
+                # for refund (#86): holds released by the bind, order stays
+                # pending as a refundable captured payment, never a sale.
+                bind_held_capture(
+                    order,
+                    gateway_payment_id=razorpay_payment_id,
+                    amount_minor=_expected_minor_units(order),
+                    source="verify_stock",
+                )
 
                 return Response(
                     {
@@ -757,7 +775,10 @@ def verify_payment(request):
                     AuditEvent.EventType.PAYMENT_COUPON_INVALID,
                     actor=request.user,
                     order=order,
-                    detail={"coupon_id": coupon.pk},
+                    detail={
+                        "coupon_id": coupon.pk,
+                        "settlement": "held_for_refund",
+                    },
                 )
 
                 # Same race shape as the stock conflict: INFO.
@@ -767,11 +788,14 @@ def verify_payment(request):
                     coupon.pk,
                 )
 
-                # Failed checkout precondition: release the holds; the order
-                # stays pending and retryable.
-                order.stock_reservations.filter(
-                    status=StockReservation.Status.ACTIVE
-                ).update(status=StockReservation.Status.RELEASED)
+                # Captured money over a refused coupon slot binds held for
+                # refund (#86), exactly like the stock refusal above.
+                bind_held_capture(
+                    order,
+                    gateway_payment_id=razorpay_payment_id,
+                    amount_minor=_expected_minor_units(order),
+                    source="verify_coupon",
+                )
 
                 return Response(
                     {"error": "The coupon is no longer valid"},
@@ -793,6 +817,7 @@ def verify_payment(request):
                     "product_id": unavailable.product_id,
                     "requested": unavailable.requested,
                     "available": unavailable.available,
+                    "settlement": "held_for_refund",
                 },
             )
 
@@ -805,9 +830,13 @@ def verify_payment(request):
                 unavailable.available,
             )
 
-            order.stock_reservations.filter(
-                status=StockReservation.Status.ACTIVE
-            ).update(status=StockReservation.Status.RELEASED)
+            # The summed-demand backstop refused after capture: held (#86).
+            bind_held_capture(
+                order,
+                gateway_payment_id=razorpay_payment_id,
+                amount_minor=_expected_minor_units(order),
+                source="verify_stock",
+            )
 
             return Response(
                 {"error": "An item is no longer available in the requested quantity"},
@@ -821,7 +850,10 @@ def verify_payment(request):
                 AuditEvent.EventType.PAYMENT_COUPON_INVALID,
                 actor=request.user,
                 order=order,
-                detail={"coupon_id": exceeded.coupon_id},
+                detail={
+                    "coupon_id": exceeded.coupon_id,
+                    "settlement": "held_for_refund",
+                },
             )
 
             logger.info(
@@ -833,11 +865,14 @@ def verify_payment(request):
                 exceeded.usage_limit,
             )
 
-            # Failed checkout precondition: release the holds; the order
-            # stays pending and retryable.
-            order.stock_reservations.filter(
-                status=StockReservation.Status.ACTIVE
-            ).update(status=StockReservation.Status.RELEASED)
+            # Defence in depth refused after capture: held (#86), answered
+            # exactly like the pre-check refusal above.
+            bind_held_capture(
+                order,
+                gateway_payment_id=razorpay_payment_id,
+                amount_minor=_expected_minor_units(order),
+                source="verify_coupon",
+            )
 
             return Response(
                 {"error": "The coupon is no longer valid"},

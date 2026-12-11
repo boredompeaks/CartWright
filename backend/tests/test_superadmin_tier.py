@@ -438,7 +438,6 @@ class InventoryFulfilmentAuthorityTests(ApiTestCase):
             quantity=1,
             subtotal=product.price,
         )
-        Order.objects.filter(pk=order.pk).update(payment_status="captured")
         return order
 
     def test_the_operator_can_pack_and_ship(self):
@@ -446,6 +445,9 @@ class InventoryFulfilmentAuthorityTests(ApiTestCase):
         self.client.force_authenticate(self.operator)
 
         for expected in ("confirmed", "shipped", "delivered"):
+            # PR162-delta2: capture lands after confirm (pending+captured = held).
+            if expected == "shipped":
+                Order.objects.filter(pk=order.pk).update(payment_status="captured")
             with self.subTest(status=expected):
                 res = self.client.post(f"/api/admin/orders/{order.id}/fulfill/")
                 self.assertEqual(res.status_code, 200, res.data)
@@ -539,7 +541,7 @@ class FulfilmentQueueSurfaceTests(ApiTestCase):
             quantity=2,
             subtotal=Decimal("1500.00"),
         )
-        Order.objects.filter(pk=self.queued.pk).update(payment_status="captured")
+        # PR162-delta2: queue fixture stays unpaid pending (pending+captured = held).
         self.settled = self._order("PACK-0002", status="delivered", total="250.00")
         self.cancelled = self._order("PACK-0003", status="cancelled", total="80.00")
 
@@ -759,7 +761,7 @@ class ScopedFulfilWritePathTests(ApiTestCase):
             quantity=1,
             subtotal=Decimal("750.00"),
         )
-        Order.objects.filter(pk=order.pk).update(payment_status="captured")
+        # PR162-delta2: fixture stays unpaid pending (pending+captured = held).
         return order
 
     def order_admin(self):
@@ -910,9 +912,7 @@ class ScopedFulfilWritePathTests(ApiTestCase):
 
     def test_a_cancel_holder_keeps_its_change_form_authority(self):
         self.client.force_login(self.support)
-        # task: T-20261210-006 — this pin exercises cancel authority on a
-        # genuinely unpaid order; the shared fixture is pending+captured
-        # (the held shape staff cancellation now refuses), so unpaid it.
+        # task: T-20261210-006 — cancel authority pin on a genuinely unpaid order.
         Order.objects.filter(pk=self.queued.pk).update(payment_status="pending")
 
         res = self.change_post(status="cancelled")

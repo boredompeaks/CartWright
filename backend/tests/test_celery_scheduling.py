@@ -524,6 +524,9 @@ class EnvDocumentationTests(SimpleTestCase):
         "CELERY_BEAT_EXPIRE_EVERY_MINUTES",
         "CELERY_BEAT_DRAIN_OUTBOX_SECONDS",
         "CELERY_BEAT_PURGE_HOUR",
+        "CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS",
+        "PAYMENT_EVENT_RETENTION_DAYS",
+        "RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS",
     )
 
     def test_every_new_key_is_documented(self):

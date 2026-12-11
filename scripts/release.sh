@@ -75,6 +75,9 @@ if ! manage makemigrations --check --dry-run; then
 fi
 
 log 'migrate: apply migrations'
+# task: #121 delta3 - emitted so the pause is seen at migrate time, not buried in a comment.
+log 'WARNING (#121): PAUSE catalogue/variant-admin writes NOW - migrate is about to run (old backend still serving). Rerun-safe/idempotent.'
+log 'WARNING (#121): a variant created mid-run can leave an extra Default variant - delete the unintended Default afterwards.'
 manage migrate --noinput
 
 # The image already collected at build time; this refreshes what the released
