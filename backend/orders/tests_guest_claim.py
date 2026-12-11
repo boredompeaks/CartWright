@@ -415,6 +415,21 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
         claimed = self.claim(order.order_number, code)
         self.assertEqual(claimed.status_code, 200, claimed.data)
 
+    def test_unicode_spellings_share_the_match_and_the_throttle_budget(self):
+        order = self.make_guest_order()
+        # Fullwidth spelling folds (NFKC) to the stored canonical email.
+        res = self.guest.post(
+            RECOVERY_URL,
+            {
+                "email": "ＧＵＥＳＴ@example.com",
+                "order_number": order.order_number,
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(len(mail.outbox), 1, mail.outbox)
+        self.assertEqual(mail.outbox[0].to, [GUEST_EMAIL])
+
     def test_recovery_to_a_corrected_inbox_supersedes_the_old_code(self):
         order = self.make_guest_order()
         _, old_code, _row = self.request_code(order)
@@ -478,15 +493,22 @@ class GuestClaimThrottleTests(GuestOrderRowTestBase):
         rates = self._rates(guest_recovery="1/min")
         payload = {"email": GUEST_EMAIL, "order_number": order.order_number}
         other = {"email": "other@example.com", "order_number": order.order_number}
+        # A fullwidth spelling of the same address folds to the same budget.
+        variant = {
+            "email": "ＧＵＥＳＴ@example.com",
+            "order_number": order.order_number,
+        }
         with mock.patch.object(SimpleRateThrottle, "THROTTLE_RATES", rates):
             cache.clear()
             first = self.guest.post(RECOVERY_URL, payload, format="json")
             blocked = self.guest.post(RECOVERY_URL, payload, format="json")
+            folded = self.guest.post(RECOVERY_URL, variant, format="json")
             # A different submitted email is a different budget.
             different = self.guest.post(RECOVERY_URL, other, format="json")
             cache.clear()
         self.assertEqual(first.status_code, 200, first.data)
         self.assertEqual(blocked.status_code, 429, blocked.data)
+        self.assertEqual(folded.status_code, 429, folded.data)
         self.assertEqual(different.status_code, 200, different.data)
         # Mails: the first hit sent one; the throttled retry sent none; the
         # other-email miss sent none.

@@ -16,6 +16,7 @@ the one uniform invalid body.
 import hashlib
 import logging
 import secrets
+import unicodedata
 
 from django.db import transaction
 from django.utils import timezone
@@ -53,10 +54,16 @@ def _text(body, field):
     return value.strip() if isinstance(value, str) else ""
 
 
+def _fold_email(value):
+    """One equivalence folding for throttle keys and the recovery match:
+    NFKC + casefold, so spellings the match accepts (fullwidth, Kelvin
+    sign, sharp-s) share one throttle budget instead of splitting it."""
+    return unicodedata.normalize("NFKC", value).casefold()
+
+
 def _canonical_email(body):
-    """The submitted email in the store's canonical guest form (the same
-    ``strip().lower()`` checkout stores), or ``""``."""
-    return _text(body, "email").lower()
+    """The submitted email folded by :func:`_fold_email`, or ``""``."""
+    return _fold_email(_text(body, "email"))
 
 
 class _GuestRecoveryThrottle(SimpleRateThrottle):
@@ -119,14 +126,16 @@ def guest_claim_recovery(request):
 
     order = None
     if email and order_number:
-        # iexact: checkout stores the canonical lowercase form, but a
-        # staff-edited guest_email may carry mixed case; the order number
-        # is unique, so no ambiguity opens up.
-        order = Order.objects.filter(
+        # Checkout stores the canonical lowercase form, but a staff-edited
+        # guest_email may carry mixed case; fold the stored spelling with
+        # the same folding the throttle uses, so the match and the budget
+        # share one equivalence class.
+        candidate = Order.objects.filter(
             order_number=order_number,
             user__isnull=True,
-            guest_email__iexact=email,
         ).first()
+        if candidate is not None and _fold_email(candidate.guest_email) == email:
+            order = candidate
 
     if order is not None:
         code = secrets.token_urlsafe(32)
