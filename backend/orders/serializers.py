@@ -63,9 +63,11 @@ class OrderSerializer(serializers.ModelSerializer):
     """The order read projection: the sequential ``id`` stays the internal key
     while ``order_number`` is the customer-facing reference.
 
-    The guest token is a field only so the checkout 201 can opt in through
-    ``context["include_guest_token"]``; every default-context read pops it, so
-    a list, detail or admin representation never discloses the credential.
+    The guest token is a field only so the checkout 201 and the claim-code
+    claim response (#82) can opt in through ``context["include_guest_token"]``
+    — the two enumerated disclosure sites; every default-context read pops
+    it, so a list, detail or admin representation never discloses the
+    credential.
     """
 
     # task: T-20261120-006

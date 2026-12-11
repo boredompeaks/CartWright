@@ -32,14 +32,15 @@ class PaymentEventDedupBackfillTests(TransactionTestCase):
     def _leaves(self):
         return MigrationExecutor(connection).loader.graph.leaf_nodes()
 
-    def test_orders_has_a_single_leaf_at_the_backfill(self):
+    def test_orders_has_a_single_leaf_at_the_guest_claim_code(self):
+        # The single-leaf invariant survives 0030 (GuestClaimCode, #82),
+        # which chains off the dedup backfill; the leaf name moves with it.
         graph = MigrationLoader(connection).graph
         self.assertIn(("orders", "0028_paymentevent_dedup_key"), graph.nodes)
         self.assertIn(("orders", "0029_backfill_paymentevent_dedup_key"), graph.nodes)
+        self.assertIn(("orders", "0030_guest_claim_code"), graph.nodes)
         orders_leaves = [node for node in graph.leaf_nodes() if node[0] == "orders"]
-        self.assertEqual(
-            orders_leaves, [("orders", "0029_backfill_paymentevent_dedup_key")]
-        )
+        self.assertEqual(orders_leaves, [("orders", "0030_guest_claim_code")])
 
     def test_backfill_keys_pre113_rows_so_redelivery_dedups(self):
         graph = MigrationLoader(connection).graph

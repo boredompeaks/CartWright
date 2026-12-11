@@ -205,6 +205,35 @@ ALLOWLIST.update(
         _GUEST_ORDER_REASON,
     )
 )
+ALLOWLIST.update(
+    _aliases(
+        "/api/orders/guest/recovery/",
+        "/api/v1/store/orders/guest/recovery/",
+        "Public: the caller lost the token; a code is mailed only to the "
+        "order's own guest inbox and the answer is uniform.",
+    )
+)
+ALLOWLIST.update(
+    _aliases(
+        "/api/orders/guest/claim/",
+        "/api/v1/store/orders/guest/claim/",
+        "Public: the emailed one-time claim code is the credential presented.",
+    )
+)
+ALLOWLIST.update(
+    _aliases(
+        "/api/orders/guest-recovery/",
+        "/api/v1/store/orders/guest-recovery/",
+        "Public: alias of guest/recovery/ - same view, same uniform answer.",
+    )
+)
+ALLOWLIST.update(
+    _aliases(
+        "/api/orders/guest-claim/",
+        "/api/v1/store/orders/guest-claim/",
+        "Public: alias of guest/claim/ - the emailed code is the credential.",
+    )
+)
 for _legacy_payment, _v1_payment in (
     ("/api/orders/payment/", "/api/v1/store/orders/payment/"),
     ("/api/orders/payment/verify/", "/api/v1/store/orders/payment/verify/"),
