@@ -16,11 +16,14 @@ distinguish "no such payment" (a claim mismatch) from "provider down"
 import razorpay
 from django.conf import settings
 
-from .state import CAPTURED_SALE_PAYMENT_STATUSES
-
-# Provider statuses that prove money was captured, derived from the machine
-# (captured, plus everything a capture can still become) rather than listed.
-ACCEPTED_PAYMENT_STATUSES = CAPTURED_SALE_PAYMENT_STATUSES
+# Provider (Razorpay fetch) statuses proving the full fetched amount is
+# currently held: only "captured". "partially_refunded"/"refunded" belong to
+# the was-captured family (reconcile's GATEWAY_CAPTURED_STATUSES), but net
+# held is below / no longer the fetched amount bound to the order, and the
+# app machine's CAPTURED_MONEY describes post-sale rows, not this pre-sale
+# confirmation. Explicit provider set, deliberately not a machine alias.
+# task: #159 F1 (#111)
+ACCEPTED_PAYMENT_STATUSES = frozenset({"captured"})
 
 
 class ProviderUnavailable(Exception):

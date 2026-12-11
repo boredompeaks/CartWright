@@ -31,17 +31,16 @@ def _fetched(order, payment_id="pay_TEST001", **overrides):
 @tag("orders")
 class ProviderVocabPinTests(SimpleTestCase):
     def test_captured_states_derivation_is_pinned(self):
-        # Hand-written oracle: the webhook's captured set is the machine's
-        # captured closure, nothing listed by hand.
+        # Hand-written oracles, deliberately different sets: the webhook's
+        # captured family is the machine's was-captured closure; the provider
+        # confirm accepts only the provider status whose full fetched amount
+        # is currently held (#159 F1).
         self.assertEqual(
             set(webhooks.CAPTURED_PAYMENT_STATES),
             {"captured", "partially_refunded", "refunded"},
         )
         self.assertIs(webhooks.CAPTURED_PAYMENT_STATES, CAPTURED_SALE_PAYMENT_STATUSES)
-        self.assertEqual(
-            set(provider.ACCEPTED_PAYMENT_STATUSES),
-            {"captured", "partially_refunded", "refunded"},
-        )
+        self.assertEqual(set(provider.ACCEPTED_PAYMENT_STATUSES), {"captured"})
 
 
 @tag("orders")
@@ -87,7 +86,7 @@ class DeadlockRetryHelperTests(SimpleTestCase):
 
 @tag("orders")
 class ProviderVerifyMismatchTests(OrderTestBase):
-    def _prepare(self, payment_id="pay_TEST001"):
+    def _prepare(self, payment_id="pay_TEST001", coupon=None):
         # A fresh buyer+cart per case: checkout dedups a repeat order, which
         # would leak one subTest's order into the next.
         from django.contrib.auth.models import User
@@ -101,7 +100,7 @@ class ProviderVerifyMismatchTests(OrderTestBase):
         )
         self.seed_session_cart([(self._case_product, 2)])
         client_mock = self.razorpay_mock(order_id=f"order_CASE{User.objects.count()}")
-        order = self.create_order()
+        order = self.create_order(coupon=coupon)
         res = self.client.post(
             "/api/orders/payment/", {"order_id": order.id}, format="json"
         )
@@ -219,13 +218,40 @@ class ProviderVerifyMismatchTests(OrderTestBase):
             1,
         )
 
-    def test_partially_refunded_status_is_accepted_per_vocab(self):
+    def test_refunded_provider_status_refuses_without_sale(self):
+        # #159 F1: a fully refunded payment holds no money; even with a valid
+        # signature and every other field bound, verify must write no sale.
+        coupon = self.make_coupon(code="REFUNDED10", discount_value="10", usage_limit=5)
+        client_mock, order, payload = self._prepare(coupon=coupon)
+        coupon.refresh_from_db()
+        used_before = coupon.used_count
+        self._stub_fetch(client_mock, _fetched(order, status="refunded"))
+        res = self._verify(payload)
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(res.data["error"], "Payment does not match this order")
+        self._assert_no_sale(order)
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, used_before)
+        audit = (
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                order=order,
+            )
+            .order_by("-created_at")
+            .first()
+        )
+        self.assertIsNotNone(audit)
+        self.assertEqual(audit.detail.get("reason"), "status_not_captured")
+
+    def test_partially_refunded_status_is_refused_without_sale(self):
+        # Net held is below the fetched amount bound to the order total, so
+        # partially_refunded is not a provider confirmation either (#159 F1).
         client_mock, order, payload = self._prepare()
         self._stub_fetch(client_mock, _fetched(order, status="partially_refunded"))
         res = self._verify(payload)
-        self.assertEqual(res.status_code, 200, res.data)
-        order.refresh_from_db()
-        self.assertEqual(order.razorpay_payment_id, "pay_TEST001")
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(res.data["error"], "Payment does not match this order")
+        self._assert_no_sale(order)
 
     def test_deadlock_once_then_success_commits_exactly_one_sale(self):
         from orders.inventory import commit_order_sale as real_commit
