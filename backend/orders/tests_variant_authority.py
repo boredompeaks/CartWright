@@ -1593,6 +1593,26 @@ class DevinFixPinTests(ApiTestCase):
         note.refresh_from_db()
         self.assertEqual(note.notified_at, stamped)
 
+    def test_first_variant_addition_at_same_stock_ledgers_no_phantom(self):
+        self.make_staff()
+        self.api_login("staff")
+        bare = Product.objects.create(
+            name="First Variant",
+            description="d",
+            price=Decimal("10.00"),
+            size=50,
+            stock=10,
+            category="Floral",
+        )
+        res = self.client.patch(
+            f"/api/products/{bare.slug}/",
+            {"variants": [{"name": "Default", "price": "10.00", "stock": 10}]},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(bare.variants.get().stock, 10)
+        self.assertEqual(StockMovement.objects.count(), 0)
+
     def test_price_only_nested_patch_omits_stock_without_phantom_movement(self):
         self.make_staff()
         self.api_login("staff")

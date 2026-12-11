@@ -284,7 +284,14 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         target_stock = self._requested_active_stock(variants, by_name)
 
         if not opening:
-            current_stock = sum(row.stock for row in existing if row.is_active)
+            # A variant-less product's sellable balance is its legacy
+            # column; adding its first variant at the same quantity is
+            # not a restock and must not ledger a phantom delta.
+            current_stock = (
+                sum(row.stock for row in existing if row.is_active)
+                if existing
+                else product.stock
+            )
             delta = target_stock - current_stock
             if delta:
                 request = self.context.get("request")

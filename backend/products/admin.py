@@ -382,9 +382,14 @@ class ProductVariantAdmin(RoleAwareModelAdmin):
             from django.http import HttpResponseRedirect
             from django.urls import reverse
 
+            obj = self.get_object(request, object_id) if object_id else None
+            # No oracle: staff without delete permission get Django's
+            # uniform denial from super().delete_view(), never the
+            # last-variant redirect that would leak single-variant status.
+            if not self.has_delete_permission(request, obj):
+                return super().delete_view(request, object_id, extra_context)
             blocked = False
             if object_id:
-                obj = self.get_object(request, object_id)
                 if obj is not None and obj.product.variants.count() <= 1:
                     blocked = True
             else:

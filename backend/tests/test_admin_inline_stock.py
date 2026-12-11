@@ -200,6 +200,20 @@ class VariantAdminGuardPinTests(ApiTestCase):
         self.assertEqual(res.status_code, 302, res.status_code)
         self.assertTrue(ProductVariant.objects.filter(pk=sole.pk).exists())
 
+    def test_last_variant_delete_without_permission_is_uniform_403(self):
+        from common.roles import ROLE_SUPPORT
+
+        catalogue = make_role_user(ROLE_SUPPORT, "variant-guard-scribe")
+        self.client.force_login(catalogue)
+        product = self.make_product(name="Guard Oracle", stock=3)
+        sole = product.variants.get()
+        res = self.client.post(
+            f"/admin/products/productvariant/{sole.pk}/delete/",
+            {"post": "yes"},
+        )
+        self.assertEqual(res.status_code, 403)
+        self.assertTrue(ProductVariant.objects.filter(pk=sole.pk).exists())
+
     def test_last_variant_delete_is_refused(self):
         from django.core.exceptions import ValidationError
 
