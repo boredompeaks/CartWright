@@ -904,6 +904,12 @@ REST_FRAMEWORK = {
         "username-probe": os.getenv("THROTTLE_USERNAME_PROBE_RATE", "5/min"),
         # Tighter than auth: each accepted request sends an email.
         "recovery": os.getenv("THROTTLE_RECOVERY_RATE", "5/min"),
+        # Guest claim-code recovery mails on a hit, so it carries the same
+        # mail-shaped budget, keyed per (IP, email) by its throttle class.
+        "guest_recovery": os.getenv("THROTTLE_GUEST_RECOVERY_RATE", "5/min"),
+        # Claim presentations; the per-order attempt lockout on the code row
+        # is the authority, this only bounds traffic per (IP, order).
+        "guest_claim": os.getenv("THROTTLE_GUEST_CLAIM_RATE", "10/min"),
         # Bounds gateway spend and order-id guessing.
         "payment": os.getenv("PAYMENT_THROTTLE_RATE", "10/min"),
         # Guest payment is keyed by client IP plus the presented token, so one

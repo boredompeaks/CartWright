@@ -1,0 +1,562 @@
+"""Guest claim-code recovery (#82): a lost guest token is recoverable from
+the order's inbox via a one-time code, and claiming rotates the token.
+
+The disclosure invariant (B04 as amended): the guest token appears in the
+minting checkout 201 and, after rotation, once in the claim response -
+never in a URL, an email body, a log line or a default serializer read.
+The recovery email carries the CODE, never a token.
+"""
+
+import hashlib
+import logging
+import re
+import threading
+from datetime import timedelta
+from decimal import Decimal
+from unittest import mock
+
+from django.core import mail
+from django.core.cache import cache
+from django.db import close_old_connections, connection
+from django.test import TransactionTestCase, tag
+from django.utils import timezone
+from rest_framework.settings import api_settings
+from rest_framework.test import APIClient
+from rest_framework.throttling import SimpleRateThrottle
+
+from orders.models import GuestClaimCode, Order
+from orders.tests_guest import GUEST_EMAIL, TOKEN_HEADER, GuestOrderRowTestBase
+from orders.views.guest_claim import (
+    _GuestClaimThrottle,
+    _GuestRecoveryThrottle,
+    guest_claim,
+    guest_claim_recovery,
+)
+from products.models import StockReservation
+
+RECOVERY_URL = "/api/orders/guest/recovery/"
+CLAIM_URL = "/api/orders/guest/claim/"
+GUEST_DETAIL_URL = "/api/orders/guest/"
+
+
+def _code_from_mail(message):
+    match = re.search(r"\n\n([A-Za-z0-9_-]{20,})\n", message.body)
+    assert match, message.body
+    return match.group(1)
+
+
+@tag("orders")
+class GuestClaimRecoveryTests(GuestOrderRowTestBase):
+    def request_code(self, order, email=GUEST_EMAIL):
+        """POST recovery for a matching pair; return (response, code, row)."""
+        res = self.guest.post(
+            RECOVERY_URL,
+            {"email": email, "order_number": order.order_number},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(len(mail.outbox), 1, mail.outbox)
+        code = _code_from_mail(mail.outbox[0])
+        row = GuestClaimCode.objects.filter(order=order).order_by("-id").first()
+        return res, code, row
+
+    def claim(self, order_number, code):
+        return self.guest.post(
+            CLAIM_URL,
+            {"order_number": order_number, "code": code},
+            format="json",
+        )
+
+    def test_recovery_mails_a_hashed_code_only_to_the_orders_inbox(self):
+        order = self.make_guest_order()
+        before = timezone.now()
+        res, code, row = self.request_code(order)
+        after = timezone.now()
+
+        self.assertEqual(
+            res.data,
+            {
+                "message": "If that order exists for this email, a claim code has been sent."
+            },
+        )
+        self.assertEqual(len(code), 43)
+        message = mail.outbox[0]
+        self.assertEqual(message.to, [GUEST_EMAIL])
+        self.assertEqual(
+            message.subject,
+            f"Your Cartwright order {order.order_number}: claim code",
+        )
+        self.assertIn(order.order_number, message.body)
+        self.assertIn("30 minutes", message.body)
+        self.assertIn(code, message.body)
+        # The email carries the code, never a token (old or new).
+        self.assertNotIn(order.guest_token, message.body)
+        self.assertNotIn("guest_token", res.data)
+        self.assertNotIn(code, res.content.decode())
+        # Hashed at rest: the digest is stored, the plaintext is nowhere.
+        self.assertEqual(
+            row.code_hash, hashlib.sha256(code.encode("utf-8")).hexdigest()
+        )
+        self.assertNotEqual(row.code_hash, code)
+        self.assertNotIn(code, repr(vars(row)))
+        # 30-minute expiry, bracketed by the request instant.
+        self.assertGreaterEqual(
+            row.expires_at, before + GuestClaimCode.TTL - timedelta(seconds=5)
+        )
+        self.assertLessEqual(
+            row.expires_at, after + GuestClaimCode.TTL + timedelta(seconds=5)
+        )
+        self.assertIsNone(row.consumed_at)
+        self.assertEqual(row.attempts, 0)
+        # The label carries no digest or code (it lands in admin grids/logs).
+        self.assertEqual(str(row), f"Guest claim code #{row.pk} for order {order.pk}")
+        self.assertEqual(GuestClaimCode.TTL, timedelta(minutes=30))
+        self.assertEqual(GuestClaimCode.MAX_FAILED_ATTEMPTS, 5)
+
+    def test_recovery_answers_identically_for_hit_miss_and_wrong_email(self):
+        order = self.make_guest_order()
+        hit = self.guest.post(
+            RECOVERY_URL,
+            {"email": GUEST_EMAIL, "order_number": order.order_number},
+            format="json",
+        )
+        self.assertEqual(len(mail.outbox), 1)
+
+        for payload in (
+            {"email": GUEST_EMAIL, "order_number": "ORD-1999-999999"},
+            {"email": "other@example.com", "order_number": order.order_number},
+            {"email": "", "order_number": order.order_number},
+            {"order_number": order.order_number},
+            {},
+            {"email": 42, "order_number": [order.order_number]},
+            ["not", "an", "object"],
+        ):
+            with self.subTest(payload=payload):
+                res = self.guest.post(RECOVERY_URL, payload, format="json")
+                self.assertEqual(res.status_code, 200, res.data)
+                self.assertEqual(res.content, hit.content)
+                self.assertEqual(len(mail.outbox), 1)
+
+    def test_recovery_for_an_account_order_sends_nothing(self):
+        self.make_user("buyer")
+        self.api_login("buyer")
+        self.seed_session_cart([(self.product, 1)])
+        res = self.client.post(
+            "/api/orders/checkout/", self.checkout_payload(), format="json"
+        )
+        self.assertEqual(res.status_code, 201, res.data)
+        account_order = Order.objects.get(id=res.data["id"])
+
+        probe = self.guest.post(
+            RECOVERY_URL,
+            {"email": "buyer@example.com", "order_number": account_order.order_number},
+            format="json",
+        )
+
+        self.assertEqual(probe.status_code, 200, probe.data)
+        self.assertEqual(len(mail.outbox), 0)
+        self.assertEqual(GuestClaimCode.objects.count(), 0)
+
+    def test_a_second_recovery_supersedes_the_first_code(self):
+        order = self.make_guest_order()
+        _, first_code, first_row = self.request_code(order)
+        mail.outbox.clear()
+        _, second_code, second_row = self.request_code(order)
+
+        first_row.refresh_from_db()
+        self.assertIsNotNone(first_row.consumed_at)
+        self.assertIsNone(second_row.consumed_at)
+
+        stale = self.claim(order.order_number, first_code)
+        self.assertEqual(stale.status_code, 400, stale.data)
+        fresh = self.claim(order.order_number, second_code)
+        self.assertEqual(fresh.status_code, 200, fresh.data)
+
+    def test_claim_rotates_the_token_and_kills_the_old_one(self):
+        order = self.make_guest_order()
+        old_token = order.guest_token
+        _, code, row = self.request_code(order)
+
+        res = self.claim(order.order_number, code)
+
+        self.assertEqual(res.status_code, 200, res.data)
+        new_token = res.data["guest_token"]
+        self.assertEqual(len(new_token), 43)
+        self.assertNotEqual(new_token, old_token)
+        # Disclosed exactly once in the claim response body.
+        self.assertEqual(res.content.decode().count(new_token), 1)
+        order.refresh_from_db()
+        self.assertEqual(order.guest_token, new_token)
+        row.refresh_from_db()
+        self.assertIsNotNone(row.consumed_at)
+
+        dead = self.guest.get(GUEST_DETAIL_URL, **{TOKEN_HEADER: old_token})
+        self.assertEqual(dead.status_code, 404, dead.data)
+        alive = self.guest.get(
+            f"{GUEST_DETAIL_URL}{order.order_number}/",
+            **{TOKEN_HEADER: new_token},
+        )
+        self.assertEqual(alive.status_code, 200, alive.data)
+        self.assertNotIn("guest_token", alive.data)
+
+    def test_the_rotated_token_pays_and_the_old_one_does_not(self):
+        order = self.make_guest_order()
+        old_token = order.guest_token
+        self.razorpay_mock(order_id="order_CLAIMROT")
+        _, code, _row = self.request_code(order)
+        claimed = self.claim(order.order_number, code)
+        self.assertEqual(claimed.status_code, 200, claimed.data)
+        new_token = claimed.data["guest_token"]
+
+        payload = {"order_id": order.id}
+        stale = self.guest.post(
+            "/api/orders/payment/", payload, format="json", **{TOKEN_HEADER: old_token}
+        )
+        self.assertEqual(stale.status_code, 404, stale.data)
+        fresh = self.guest.post(
+            "/api/orders/payment/", payload, format="json", **{TOKEN_HEADER: new_token}
+        )
+        self.assertEqual(fresh.status_code, 200, fresh.data)
+
+    def test_a_code_is_single_use_and_replay_discloses_nothing(self):
+        order = self.make_guest_order()
+        _, code, _row = self.request_code(order)
+        first = self.claim(order.order_number, code)
+        self.assertEqual(first.status_code, 200, first.data)
+        rotated = first.data["guest_token"]
+
+        replay = self.claim(order.order_number, code)
+
+        self.assertEqual(replay.status_code, 400, replay.data)
+        self.assertNotIn(rotated, replay.content.decode())
+        self.assertNotIn(order.guest_token, replay.content.decode())
+        order.refresh_from_db()
+        self.assertEqual(order.guest_token, rotated)
+
+    def test_an_expired_code_fails_and_the_token_is_unchanged(self):
+        order = self.make_guest_order()
+        old_token = order.guest_token
+        _, code, row = self.request_code(order)
+        GuestClaimCode.objects.filter(pk=row.pk).update(
+            expires_at=timezone.now() - timedelta(seconds=1)
+        )
+
+        res = self.claim(order.order_number, code)
+
+        self.assertEqual(res.status_code, 400, res.data)
+        order.refresh_from_db()
+        self.assertEqual(order.guest_token, old_token)
+
+    def test_every_claim_failure_answers_the_same_body(self):
+        order = self.make_guest_order()
+        account_user = self.make_user("buyer")
+        account_order = Order.objects.create(
+            user=account_user,
+            guest_email="",
+            order_number="ORD-2026-ACC001",
+            full_name="B",
+            phone="1",
+            address="a",
+            city="c",
+            state="s",
+            pincode="1",
+            total_amount=Decimal("10.00"),
+        )
+        _, code, row = self.request_code(order)
+
+        shapes = [
+            self.claim("ORD-1999-999999", code),  # unknown order
+            self.claim(account_order.order_number, code),  # account order
+            self.claim(order.order_number, "not-the-code"),  # wrong code
+            self.guest.post(CLAIM_URL, {}, format="json"),  # missing fields
+            self.guest.post(
+                CLAIM_URL,
+                {"order_number": 7, "code": ["x"]},
+                format="json",
+            ),  # non-string fields
+            self.guest.post(CLAIM_URL, ["junk"], format="json"),  # non-object
+        ]
+        # Expired shape: age the live row, then present the correct code.
+        GuestClaimCode.objects.filter(pk=row.pk).update(
+            expires_at=timezone.now() - timedelta(seconds=1)
+        )
+        shapes.append(self.claim(order.order_number, code))
+        # Consumed shape needs a fresh live code, spent once.
+        GuestClaimCode.objects.filter(pk=row.pk).update(
+            expires_at=timezone.now() + timedelta(minutes=5), consumed_at=None
+        )
+        spent = self.claim(order.order_number, code)
+        self.assertEqual(spent.status_code, 200, spent.data)
+        shapes.append(self.claim(order.order_number, code))
+
+        first = shapes[0]
+        self.assertEqual(first.data["error"], "Invalid or expired claim code")
+        for res in shapes:
+            self.assertEqual(res.status_code, 400, res.data)
+            self.assertEqual(res.content, first.content)
+
+    def test_a_missing_or_non_string_code_spends_no_attempt(self):
+        order = self.make_guest_order()
+        _, code, row = self.request_code(order)
+
+        for payload in (
+            {"order_number": order.order_number},
+            {"order_number": order.order_number, "code": 12345},
+            {"order_number": order.order_number, "code": None},
+            {"code": code},
+        ):
+            with self.subTest(payload=payload):
+                res = self.guest.post(CLAIM_URL, payload, format="json")
+                self.assertEqual(res.status_code, 400, res.data)
+                row.refresh_from_db()
+                self.assertEqual(row.attempts, 0)
+                self.assertIsNone(row.consumed_at)
+
+    def test_five_wrong_codes_lock_out_even_the_correct_code(self):
+        order = self.make_guest_order()
+        old_token = order.guest_token
+        _, code, row = self.request_code(order)
+
+        for attempt in range(1, 6):
+            res = self.claim(order.order_number, f"wrong-code-{attempt}")
+            self.assertEqual(res.status_code, 400, res.data)
+            row.refresh_from_db()
+            self.assertEqual(row.attempts, attempt)
+
+        locked = self.claim(order.order_number, code)
+        self.assertEqual(locked.status_code, 400, locked.data)
+        order.refresh_from_db()
+        self.assertEqual(order.guest_token, old_token)
+        row.refresh_from_db()
+        self.assertIsNone(row.consumed_at)
+
+        # Recovery is the way back: a fresh code supersedes the locked one.
+        mail.outbox.clear()
+        _, fresh_code, fresh_row = self.request_code(order)
+        res = self.claim(order.order_number, fresh_code)
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(fresh_row.attempts, 0)
+
+    def test_four_wrong_codes_do_not_lock_out_the_correct_code(self):
+        order = self.make_guest_order()
+        _, code, row = self.request_code(order)
+        for attempt in range(4):
+            res = self.claim(order.order_number, f"wrong-{attempt}")
+            self.assertEqual(res.status_code, 400, res.data)
+
+        res = self.claim(order.order_number, code)
+        self.assertEqual(res.status_code, 200, res.data)
+        row.refresh_from_db()
+        self.assertEqual(row.attempts, 4)
+        self.assertIsNotNone(row.consumed_at)
+
+    def test_the_code_and_token_never_reach_the_logs(self):
+        order = self.make_guest_order()
+        old_token = order.guest_token
+        records = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record):
+                records.append(record.getMessage())
+
+        logger = logging.getLogger("orders.views.guest_claim")
+        handler = _Capture()
+        logger.addHandler(handler)
+        self.addCleanup(logger.removeHandler, handler)
+        _res, code, _row = self.request_code(order)
+        claimed = self.claim(order.order_number, code)
+        self.assertEqual(claimed.status_code, 200, claimed.data)
+
+        joined = "\n".join(records)
+        self.assertIn(f"guest order {order.pk} token rotated via claim code", joined)
+        self.assertNotIn(code, joined)
+        self.assertNotIn(old_token, joined)
+        self.assertNotIn(claimed.data["guest_token"], joined)
+
+    def test_a_mail_failure_still_answers_the_uniform_200(self):
+        order = self.make_guest_order()
+        with (
+            mock.patch(
+                "orders.views.guest_claim.notifications.send_email",
+                side_effect=RuntimeError("smtp down"),
+            ),
+            self.assertLogs("orders.views.guest_claim", "WARNING") as logs,
+        ):
+            res = self.guest.post(
+                RECOVERY_URL,
+                {"email": GUEST_EMAIL, "order_number": order.order_number},
+                format="json",
+            )
+        self.assertTrue(
+            any(
+                f"guest claim email could not be sent for order {order.pk}" in line
+                for line in logs.output
+            ),
+            logs.output,
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(len(mail.outbox), 0)
+        # The hashed row stands; the owner simply requests a fresh code.
+        self.assertEqual(GuestClaimCode.objects.filter(order=order).count(), 1)
+
+    def test_recovery_and_claim_carry_throttle_scopes(self):
+        self.assertEqual(
+            guest_claim_recovery.view_class.throttle_scope, "guest_recovery"
+        )
+        self.assertIn(
+            _GuestRecoveryThrottle, guest_claim_recovery.view_class.throttle_classes
+        )
+        self.assertIn("guest_recovery", api_settings.DEFAULT_THROTTLE_RATES)
+        self.assertEqual(guest_claim.view_class.throttle_scope, "guest_claim")
+        self.assertIn(_GuestClaimThrottle, guest_claim.view_class.throttle_classes)
+        self.assertIn("guest_claim", api_settings.DEFAULT_THROTTLE_RATES)
+
+
+@tag("orders")
+class GuestClaimThrottleTests(GuestOrderRowTestBase):
+    def _rates(self, **overrides):
+        rates = dict(api_settings.DEFAULT_THROTTLE_RATES)
+        rates.update(overrides)
+        return rates
+
+    def test_recovery_is_throttled_per_email_and_ip(self):
+        order = self.make_guest_order()
+        rates = self._rates(guest_recovery="1/min")
+        payload = {"email": GUEST_EMAIL, "order_number": order.order_number}
+        other = {"email": "other@example.com", "order_number": order.order_number}
+        with mock.patch.object(SimpleRateThrottle, "THROTTLE_RATES", rates):
+            cache.clear()
+            first = self.guest.post(RECOVERY_URL, payload, format="json")
+            blocked = self.guest.post(RECOVERY_URL, payload, format="json")
+            # A different submitted email is a different budget.
+            different = self.guest.post(RECOVERY_URL, other, format="json")
+            cache.clear()
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(blocked.status_code, 429, blocked.data)
+        self.assertEqual(different.status_code, 200, different.data)
+        # Mails: the first hit sent one; the throttled retry sent none; the
+        # other-email miss sent none.
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_claim_is_throttled_per_ip_and_order(self):
+        order = self.make_guest_order()
+        rates = self._rates(guest_claim="1/min")
+        payload = {"order_number": order.order_number, "code": "whatever"}
+        other = {"order_number": "ORD-2026-OTHER1", "code": "whatever"}
+        with mock.patch.object(SimpleRateThrottle, "THROTTLE_RATES", rates):
+            cache.clear()
+            first = self.guest.post(CLAIM_URL, payload, format="json")
+            blocked = self.guest.post(CLAIM_URL, payload, format="json")
+            different = self.guest.post(CLAIM_URL, other, format="json")
+            cache.clear()
+        self.assertEqual(first.status_code, 400, first.data)
+        self.assertEqual(blocked.status_code, 429, blocked.data)
+        self.assertEqual(different.status_code, 400, different.data)
+
+
+@tag("orders")
+class GuestCheckoutRaceTests(TransactionTestCase):
+    """Two cross-session guest checkouts, same email + Idempotency-Key, fired
+    at the same barrier on two connections (#82): exactly one order commits,
+    the loser replays without the token or conflicts - never a 500, and no
+    duplicate stock holds."""
+
+    def setUp(self):
+        cache.clear()
+        from products.models import ProductVariant, products
+
+        self.product = products.objects.create(
+            name="Race Rose",
+            description="Contended guest checkout.",
+            price=Decimal("500.00"),
+            size=50,
+            stock=10,
+            category="Floral",
+        )
+        ProductVariant.objects.create(
+            product=self.product,
+            name="Default",
+            sku="RACE-001",
+            price=self.product.price,
+            stock=10,
+        )
+        self.clients = [APIClient(), APIClient()]
+        for client in self.clients:
+            res = client.get("/api/cart/")
+            self.assertEqual(res.status_code, 200, res.data)
+            res = client.post(
+                "/api/cart/",
+                {"product_id": self.product.id, "quantity": 2},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 201, res.data)
+
+    def _payload(self):
+        return {
+            "guest_email": "race-guest@example.com",
+            "full_name": "Race Buyer",
+            "phone": "9876543210",
+            "address": "12 Rose Lane",
+            "city": "Mumbai",
+            "state": "Maharashtra",
+            "pincode": "400001",
+        }
+
+    def test_concurrent_same_key_guest_checkouts_commit_exactly_one_order(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL for two-connection contention")
+
+        barrier = threading.Barrier(2)
+        results = {}
+        results_lock = threading.Lock()
+
+        def attempt(index, client):
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                response = client.post(
+                    "/api/orders/checkout/",
+                    self._payload(),
+                    format="json",
+                    HTTP_IDEMPOTENCY_KEY="shared-submission",
+                )
+                entry = (response.status_code, dict(response.data))
+            except Exception as exc:  # recorded, then asserted as a failure
+                entry = ("error", repr(exc))
+            finally:
+                connection.close()
+            with results_lock:
+                results[index] = entry
+
+        threads = [
+            threading.Thread(target=attempt, args=(index, client))
+            for index, client in enumerate(self.clients)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertFalse([t for t in threads if t.is_alive()], "a checkout thread hung")
+
+        outcomes = [results[index] for index in range(2)]
+        statuses = sorted(str(status) for status, _body in outcomes)
+        self.assertEqual(len(statuses), 2, outcomes)
+        self.assertNotIn("500", statuses, outcomes)
+        # Exactly one mint; the loser replays (200) or conflicts (409).
+        self.assertEqual(statuses.count("201"), 1, outcomes)
+        loser_status, loser_body = next(
+            outcome for outcome in outcomes if outcome[0] != 201
+        )
+        self.assertIn(loser_status, (200, 409), outcomes)
+        # The loser never re-discloses the credential.
+        self.assertNotIn("guest_token", loser_body)
+
+        orders = Order.objects.filter(guest_email="race-guest@example.com")
+        self.assertEqual(orders.count(), 1)
+        order = orders.get()
+        self.assertEqual(order.idempotency_key, "shared-submission")
+        # Exactly the winner's holds exist - no duplicates from the loser.
+        holds = StockReservation.objects.filter(product=self.product)
+        self.assertEqual(holds.count(), 1)
+        self.assertEqual(holds.get().order_id, order.id)
+        self.assertEqual(holds.get().quantity, 2)
