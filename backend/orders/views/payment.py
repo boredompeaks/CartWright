@@ -731,54 +731,18 @@ def verify_payment(request):
         product_ids = [item.product_id for item in order_items]
         # Ascending id is a total lock order: an unordered ``id__in`` let the
         # plan pick a sequence, so two carts sharing products could deadlock.
-        locked_products = {
-            product.id: product
-            for product in products.objects.select_for_update()
+        # Stock sufficiency is NOT pre-checked here any more (#108/#130
+        # slice E): the legacy product count is frozen, so a raw-stock
+        # pre-check would false-refuse restocked variants. The shared
+        # sale writer re-checks variant ATS under lock and its
+        # StockUnavailable branch below records the same stock-conflict
+        # audit and held-for-refund bind with the variant figure.
+        list(
+            products.objects.select_for_update()
             .filter(id__in=product_ids)
             .order_by("id")
-        }
-
-        for item in order_items:
-            product = locked_products.get(item.product_id)
-            if product is None or product.stock < item.quantity:
-                AuditEvent.record(
-                    AuditEvent.EventType.PAYMENT_STOCK_CONFLICT,
-                    actor=request.user,
-                    order=order,
-                    detail={
-                        "product_id": item.product_id,
-                        "requested": item.quantity,
-                        "available": product.stock if product else 0,
-                        "settlement": "held_for_refund",
-                    },
-                )
-
-                # A lost checkout race, not an attack: INFO.
-                logger.info(
-                    "Payment verify failed: order %s stock conflict "
-                    "(product %s requested %s, available %s)",
-                    order.id,
-                    item.product_id,
-                    item.quantity,
-                    product.stock if product else 0,
-                )
-
-                # The provider already captured this money, so bind it held
-                # for refund (#86): holds released by the bind, order stays
-                # pending as a refundable captured payment, never a sale.
-                bind_held_capture(
-                    order,
-                    gateway_payment_id=razorpay_payment_id,
-                    amount_minor=_expected_minor_units(order),
-                    source="verify_stock",
-                )
-
-                return Response(
-                    {
-                        "error": "An item is no longer available in the requested quantity"
-                    },
-                    status=status.HTTP_409_CONFLICT,
-                )
+            .values_list("id", flat=True)
+        )
 
         # Lock the coupon on its own row: ``coupon`` is nullable, so a joined
         # FOR UPDATE becomes an outer join PostgreSQL rejects (SQLite hides it).

@@ -175,12 +175,23 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         # task: T-20261206-001 — aggregate variant stock is the sellable
         # quantity, so changing it is an inventory adjustment, not a
-        # catalogue-metadata edit. Post-flip the comparison is against
-        # the live active-variant sum, never the frozen legacy column.
+        # catalogue-metadata edit. Post-flip the gate is PER VARIANT: a
+        # redistribution between variants at constant total still moves
+        # checkout sellable stock, so any active per-name stock change
+        # (add/remove/retire included) requires inventory.adjust.
         variants = attrs.get("variants")
         if self.instance is not None and variants is not None:
-            requested_stock = self._requested_active_stock(variants)
-            if requested_stock != self.instance.sellable_stock():
+            current = {
+                variant.name.strip().lower(): variant.stock
+                for variant in self.instance.variants.all()
+                if variant.is_active
+            }
+            requested = {
+                variant.get("name", "").strip().lower(): variant.get("stock", 0)
+                for variant in variants
+                if variant.get("is_active", True)
+            }
+            if requested != current:
                 request = self.context.get("request")
                 user = getattr(request, "user", None)
                 if not user_has_capability(user, "inventory.adjust"):
@@ -258,6 +269,37 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
                 elif target_stock == 0 and current_stock > 0:
                     products._rearm_restock_notifications(product)
 
-        product.variants.all().delete()
+        # Reconcile by case-insensitive name IN PLACE: retained rows keep
+        # their identity, so cart lines (CASCADE) and order/movement
+        # references stay valid across a catalogue edit. Rows the
+        # submitted set drops are retired (is_active=False) when still
+        # referenced, deleted only when nothing points at them.
+        existing = list(product.variants.all())
+        by_name = {row.name.strip().lower(): row for row in existing}
+        claimed_ids = set()
         for payload in variants:
-            ProductVariant.objects.create(product=product, **payload)
+            fields = {key: value for key, value in payload.items() if key != "id"}
+            key = fields.get("name", "").strip().lower()
+            target = by_name.get(key)
+            if target is not None and target.id not in claimed_ids:
+                claimed_ids.add(target.id)
+                for field_name, value in fields.items():
+                    setattr(target, field_name, value)
+                target.save()
+            else:
+                created = ProductVariant.objects.create(product=product, **fields)
+                claimed_ids.add(created.id)
+        for old in existing:
+            if old.id in claimed_ids:
+                continue
+            referenced = (
+                old.cart_items.exists()
+                or old.order_items.exists()
+                or old.stock_movements.exists()
+                or old.stock_reservations.exists()
+            )
+            if referenced:
+                old.is_active = False
+                old.save(update_fields=["is_active"])
+            else:
+                old.delete()

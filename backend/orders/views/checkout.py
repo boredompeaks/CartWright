@@ -555,9 +555,12 @@ def _scan_cart_lines(cart_items):
             delisted.append(product)
             continue
 
-        # A named variant charges its own price; a legacy line charges
-        # the product's displayed (active-variant-minimum) price.
-        price = _public_unit_price(product, cart_item.variant)
+        # The resolved variant supplies BOTH price and order identity:
+        # a second catalogue read here could charge a sibling's price
+        # for the reserved variant if the catalogue moved mid-scan.
+        # A legacy line with no resolution charges the product's
+        # displayed (active-variant-minimum) price.
+        price = _public_unit_price(product, resolved_variant)
         if price is None:
             delisted.append(product)
             continue

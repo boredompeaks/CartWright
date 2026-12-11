@@ -3,6 +3,7 @@ import csv
 
 from django import forms
 from django.contrib import admin, messages
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.http import HttpResponse
 from django.shortcuts import render
@@ -327,7 +328,11 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
 @admin.register(ProductVariant)
 class ProductVariantAdmin(RoleAwareModelAdmin):
     """Role-gated like ProductAdmin; ``stock`` excluded so variant stock
-    only moves through the ledger-keyed adjust_stock paths."""
+    only moves through the ledger-keyed adjust_stock paths. The parent
+    product is read-only on change (re-parenting would move sellable
+    stock between products without the inventory ledger), and the last
+    variant of a product cannot be deleted (retire it instead — a
+    variant-less product would resurrect its frozen legacy columns)."""
 
     capability_map = {
         "view": "products.read",
@@ -337,3 +342,34 @@ class ProductVariantAdmin(RoleAwareModelAdmin):
     }
 
     exclude = ("stock",)
+
+    def get_readonly_fields(self, request, obj=None):
+        fields = super().get_readonly_fields(request, obj)
+        if obj is not None:
+            return fields + ("product",)
+        return fields
+
+    @staticmethod
+    def _guard_not_last_variant(variant):
+        if variant.product.variants.count() <= 1:
+            raise ValidationError(
+                "Cannot delete the last variant of a product; "
+                "retire it (set active off) instead."
+            )
+
+    def delete_model(self, request, obj):
+        self._guard_not_last_variant(obj)
+        return super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset):
+        by_product = {}
+        for variant in queryset:
+            by_product.setdefault(variant.product_id, []).append(variant.id)
+        for product_id, variant_ids in by_product.items():
+            total = ProductVariant.objects.filter(product_id=product_id).count()
+            if len(variant_ids) >= total:
+                raise ValidationError(
+                    "Cannot delete the last variant of a product; "
+                    "retire it (set active off) instead."
+                )
+        return super().delete_queryset(request, queryset)

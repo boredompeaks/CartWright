@@ -484,13 +484,16 @@ class InventoryLockPinTests(ApiTestCase):
         self.assertEqual(caught.exception.product_id, product.id)
         self.assertEqual(caught.exception.available, 0)
 
-    def test_ambiguous_legacy_line_reports_zero_available(self):
+    def test_ambiguous_legacy_line_reports_best_single_variant_available(self):
+        # Pre-flip legacy allocation (Devin #3): demand above every
+        # single covering variant is refused with the best figure.
         product = self.make_product(name="Lock Matrix", price="10.00", stock=5)
         self.make_variant(product=product, name="Second", price="20.00", stock=5)
         with self.assertRaises(StockUnavailable) as caught:
-            lock_available_products([_line(product.id, None, 1)])
+            lock_available_products([_line(product.id, None, 6)])
         self.assertEqual(caught.exception.product_id, product.id)
-        self.assertEqual(caught.exception.available, 0)
+        self.assertEqual(caught.exception.requested, 6)
+        self.assertEqual(caught.exception.available, 5)
 
     def test_rival_hold_narrows_variant_availability_exactly(self):
         product = self.make_product(name="Held Rose", price="10.00", stock=3)
@@ -762,7 +765,7 @@ class VariantOversellRaceTests(TransactionTestCase):
         ProductVariant.objects.filter(pk=self.variant_b.pk).update(stock=1)
 
         gateway_ids = {"alice": "order_VRACE_A", "bob": "order_VRACE_B"}
-        with mock.patch("orders.views.payment.razorpay.Client") as client_cls:
+        with mock.patch("razorpay.Client") as client_cls:
             gateway = client_cls.return_value
             gateway.order.create.side_effect = [
                 {"id": gateway_ids[name]} for name in ("alice", "bob")
@@ -1361,6 +1364,254 @@ class ExpireVariantPinTests(ApiTestCase):
             .values_list("product_id", flat=True)
         )
         self.assertEqual(order, [low.id, high.id])
+
+
+@tag("orders")
+class DevinFixPinTests(ApiTestCase):
+    """Pins for the Devin review fixes on PR #174."""
+
+    def test_verify_succeeds_for_restocked_variant_with_frozen_legacy_zero(self):
+        self.make_user("buyer")
+        self.api_login("buyer")
+        product = self.make_product(name="Restocked", price="10.00", stock=0)
+        product.variants.update(stock=5)
+        self.seed_session_cart([(product, 1)])
+        placed = self.checkout()
+        self.assertEqual(placed.status_code, 201, placed.data)
+        order = Order.objects.get(pk=placed.data["id"])
+        self.razorpay_mock()
+        self.client.post("/api/orders/payment/", {"order_id": order.id}, format="json")
+        verified = self.client.post(
+            "/api/orders/payment/verify/",
+            {
+                "order_id": order.id,
+                "razorpay_order_id": "order_TEST0001",
+                "razorpay_payment_id": "pay_TEST0001",
+                "razorpay_signature": "sig",
+            },
+            format="json",
+        )
+        self.assertEqual(verified.status_code, 200, verified.data)
+        self.assertEqual(product.variants.get().stock, 4)
+        product.refresh_from_db()
+        self.assertEqual(product.stock, 0)
+
+    def test_scan_charges_resolved_variant_not_newly_activated_sibling(self):
+        from unittest.mock import patch as mock_patch
+
+        from orders.views import checkout as checkout_views
+
+        self.make_user("buyer")
+        self.api_login("buyer")
+        product = self.make_product(name="Sibling Price", price="50.00", stock=5)
+        sibling = self.make_variant(
+            product=product, name="Cheap", price="30.00", stock=5, is_active=False
+        )
+        self.client.get("/api/cart/")
+        cart = Cart.objects.get(user__username="buyer")
+        CartItem.objects.create(cart=cart, product=product, quantity=1)
+        original = checkout_views._public_unit_price
+
+        def activating(product_arg, variant=None):
+            ProductVariant.objects.filter(pk=sibling.pk).update(is_active=True)
+            return original(product_arg, variant)
+
+        with mock_patch.object(checkout_views, "_public_unit_price", activating):
+            placed = self.checkout()
+        self.assertEqual(placed.status_code, 201, placed.data)
+        item = OrderItem.objects.get(order_id=placed.data["id"])
+        self.assertEqual(item.price, Decimal("50.00"))
+
+    def test_preflip_legacy_order_allocates_to_first_covering_variant(self):
+        product = self.make_product(name="Preflip Matrix", price="10.00", stock=6)
+        variant_a = product.variants.get()
+        variant_a.stock = 1
+        variant_a.save(update_fields=["stock"])
+        variant_b = self.make_variant(
+            product=product, name="Large", price="10.00", stock=5
+        )
+        buyer = self.make_user("preflip-buyer")
+        order = Order.objects.create(
+            user=buyer,
+            full_name="Preflip Buyer",
+            phone="9876543210",
+            address="1 Test Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("20.00"),
+        )
+        OrderItem.objects.create(
+            order=order,
+            product=product,
+            product_name=product.name,
+            price=Decimal("10.00"),
+            quantity=2,
+            subtotal=Decimal("20.00"),
+        )
+        StockReservation.objects.create(
+            product=product,
+            variant=None,
+            order=order,
+            owner=buyer,
+            quantity=2,
+            expires_at=timezone.now() + timedelta(seconds=900),
+        )
+        commit_order_sale(order)
+        variant_a.refresh_from_db()
+        variant_b.refresh_from_db()
+        self.assertEqual(variant_a.stock, 1)
+        self.assertEqual(variant_b.stock, 3)
+        movement = StockMovement.objects.get(reason=StockMovement.Reason.SALE)
+        self.assertEqual(movement.variant_id, variant_b.id)
+        self.assertEqual(movement.stock_after, 3)
+
+    def test_catalogue_redistribution_without_inventory_permission_is_403(self):
+        from django.contrib.auth.models import Group
+
+        from common.roles import ROLE_CATALOGUE
+
+        product = self.make_product(name="Gate Matrix", price="10.00", stock=10)
+        variant_a = product.variants.get()
+        variant_a.stock = 5
+        variant_a.save(update_fields=["stock"])
+        self.make_variant(product=product, name="Large", price="10.00", stock=5)
+        payload = {
+            "variants": [
+                {"name": "Default", "price": "10.00", "stock": 8},
+                {"name": "Large", "price": "10.00", "stock": 2},
+            ]
+        }
+        catalogue_user = self.make_user("catalogue-only")
+        catalogue_user.groups.add(Group.objects.get_or_create(name=ROLE_CATALOGUE)[0])
+        catalogue_user.is_staff = True
+        catalogue_user.save(update_fields=["is_staff"])
+        self.api_login("catalogue-only")
+        res = self.client.patch(
+            f"/api/products/{product.slug}/", payload, format="json"
+        )
+        self.assertEqual(res.status_code, 403, res.data)
+        variant_a.refresh_from_db()
+        self.assertEqual(variant_a.stock, 5)
+
+    def test_put_with_nested_replacement_succeeds_and_audits(self):
+        self.make_staff()
+        self.api_login("staff")
+        product = self.make_product(name="Put Replace", price="10.00", stock=3)
+        res = self.client.put(
+            f"/api/products/{product.slug}/",
+            {
+                "name": "Put Replace",
+                "description": "d",
+                "price": "12.00",
+                "size": 50,
+                "stock": 3,
+                "category": "Floral",
+                "variants": [{"name": "Default", "price": "12.00", "stock": 3}],
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(product.variants.get().price, Decimal("12.00"))
+
+    def test_nested_edit_preserves_cart_line_and_retires_referenced(self):
+        self.make_staff()
+        self.api_login("staff")
+        product = self.make_product(name="Keep Cart", price="10.00", stock=10)
+        variant_b = self.make_variant(
+            product=product, name="Large", price="20.00", stock=5
+        )
+        self.make_user("cart-keeper")
+        self.api_login("cart-keeper")
+        self.client.get("/api/cart/")
+        cart = Cart.objects.get(user__username="cart-keeper")
+        CartItem.objects.create(
+            cart=cart, product=product, variant=variant_b, quantity=1
+        )
+        self.api_login("staff")
+        res = self.client.patch(
+            f"/api/products/{product.slug}/",
+            {
+                "variants": [
+                    {"name": "Default", "price": "10.00", "stock": 10},
+                    {"name": "Large", "price": "25.00", "stock": 5},
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(cart.items.count(), 1)
+        variant_b.refresh_from_db()
+        self.assertEqual(variant_b.price, Decimal("25.00"))
+        # Omitting the referenced variant retires it instead of deleting.
+        res = self.client.patch(
+            f"/api/products/{product.slug}/",
+            {"variants": [{"name": "Default", "price": "10.00", "stock": 10}]},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        variant_b.refresh_from_db()
+        self.assertIs(variant_b.is_active, False)
+        self.assertEqual(cart.items.count(), 1)
+
+    def test_adjust_crossing_is_aggregate_not_per_variant(self):
+        from django.core import mail
+
+        from products.models import RestockNotification
+
+        admin_user = self.make_staff()
+        buyer = self.make_user("agg-buyer")
+        product = self.make_product(name="Agg Cross", price="10.00", stock=1)
+        variant_a = product.variants.get()
+        variant_b = self.make_variant(
+            product=product, name="Second", price="10.00", stock=1
+        )
+        stamped = timezone.now()
+        note = RestockNotification.objects.create(
+            user=buyer, product=product, active=True, notified_at=stamped
+        )
+        product.adjust_stock(
+            admin_user, -1, StockMovement.Reason.DAMAGE, "a out", variant=variant_a
+        )
+        note.refresh_from_db()
+        self.assertEqual(note.notified_at, stamped)
+        product.adjust_stock(
+            admin_user, -1, StockMovement.Reason.DAMAGE, "b out", variant=variant_b
+        )
+        note.refresh_from_db()
+        self.assertIsNone(note.notified_at)
+        # Inactive variant restock crosses nothing.
+        RestockNotification.objects.filter(pk=note.pk).update(notified_at=stamped)
+        inactive = self.make_variant(
+            product=product, name="Dormant", price="10.00", stock=0, is_active=False
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            product.adjust_stock(
+                admin_user, 3, StockMovement.Reason.RESTOCK, "dormant", variant=inactive
+            )
+        self.assertEqual(mail.outbox, [])
+        note.refresh_from_db()
+        self.assertEqual(note.notified_at, stamped)
+
+    def test_sellable_queryset_uses_variants_not_frozen_legacy(self):
+        from ops.services import sellable_queryset
+
+        product = self.make_product(name="Ops Sellable", price="10.00", stock=10)
+        product.variants.update(stock=0)
+        row = sellable_queryset().get(pk=product.pk)
+        self.assertEqual(row.sellable, 0)
+        bare = Product.objects.create(
+            name="Ops Bare",
+            description="d",
+            price=Decimal("10.00"),
+            size=50,
+            stock=4,
+            category="Floral",
+        )
+        self.assertEqual(sellable_queryset().get(pk=bare.pk).sellable, 4)
+        dormant = self.make_product(name="Ops Dormant", price="10.00", stock=9)
+        dormant.variants.update(is_active=False)
+        self.assertEqual(sellable_queryset().get(pk=dormant.pk).sellable, 0)
 
 
 @tag("orders")

@@ -1443,6 +1443,7 @@ class VerifyPaymentTests(OrderTestBase):
         products.objects.filter(pk=self.product.pk).update(
             stock=1
         )  # sold out elsewhere meanwhile
+        self.product.variants.update(stock=1)
 
         payload = {
             "order_id": order.id,

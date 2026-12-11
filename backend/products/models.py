@@ -242,14 +242,30 @@ class products(models.Model):
                     else None,
                 )
                 current_stock = locked.stock
-            # Fires on the 0 -> positive crossing (inverse re-arms spent rows)
-            # and never raises: mail must not fail the write.
-            previous_stock = current_stock - delta
-            if current_stock > 0 and previous_stock <= 0:
+            # Product-wide notification crossing (restock opt-ins are
+            # product-scoped): compare the AGGREGATE sellable stock
+            # before/after, not the touched variant alone — a sibling
+            # still stocked means the product never sold out, and an
+            # inactive target changes no sellable stock at all.
+            if variants:
+                previous_stock = sum(row.stock for row in variants if row.is_active)
+                if target is not None and target.is_active:
+                    previous_stock -= delta
+            else:
+                previous_stock = current_stock - delta
+            aggregate_after = (
+                sum(row.stock for row in variants if row.is_active)
+                if variants
+                else current_stock
+            )
+            # Fires on the aggregate 0 -> positive crossing (inverse
+            # re-arms spent rows) and never raises: mail must not fail
+            # the write.
+            if aggregate_after > 0 and previous_stock <= 0:
                 # Register on commit, don't send here: N SMTP round trips while
                 # the row lock verify_payment shares is held; rollback drops it.
                 transaction.on_commit(partial(self._notify_back_in_stock, locked))
-            elif current_stock == 0 and previous_stock > 0:
+            elif aggregate_after == 0 and previous_stock > 0:
                 self._rearm_restock_notifications(locked)
 
     @staticmethod

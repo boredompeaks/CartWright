@@ -16,6 +16,7 @@ from .services import (
     get_health,
     get_sales_series,
     get_stats,
+    sellable_queryset,
 )
 
 # Page size for the audit-log table (presentation constant, not deployment
@@ -137,7 +138,7 @@ def dashboard(request):
     from django.contrib.auth.models import User
 
     from orders.models import Order
-    from products.models import StockMovement, products
+    from products.models import StockMovement
 
     # One batched pk -> username fetch (no N+1); a user that vanishes between
     # get_stats() and here degrades to a dash, never a 500.
@@ -152,10 +153,12 @@ def dashboard(request):
         :10
     ]
 
-    low_stock_items = products.objects.filter(
-        stock__gt=0, stock__lte=health["low_stock_threshold"]
-    ).order_by("stock")[:10]
-    out_of_stock_items = products.objects.filter(stock=0).order_by("name")[:10]
+    low_stock_items = (
+        sellable_queryset()
+        .filter(sellable__gt=0, sellable__lte=health["low_stock_threshold"])
+        .order_by("sellable")[:10]
+    )
+    out_of_stock_items = sellable_queryset().filter(sellable=0).order_by("name")[:10]
 
     return render(
         request,

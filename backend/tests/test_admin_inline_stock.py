@@ -15,7 +15,7 @@ from django.test import RequestFactory, tag
 from common.roles import ROLE_ADMIN, ROLE_INVENTORY
 from common.testing import ApiTestCase
 from products.admin import ProductAdmin
-from products.models import StockMovement, products
+from products.models import ProductVariant, StockMovement, products
 
 TEST_PASSWORD = "S3cure-Passphrase!"
 CHANGELIST = "/admin/products/products/"
@@ -169,6 +169,43 @@ class AdminFreezeSurfacePinTests(ApiTestCase):
             )
         self.assertEqual(res.status_code, 302, res.status_code)
         self.assertEqual([p.pk for p in registered], [one.pk])
+
+
+@tag("e2e")
+class VariantAdminGuardPinTests(ApiTestCase):
+    def setUp(self):
+        self.chief = make_role_user(ROLE_ADMIN, "variant-guard-chief")
+        self.client.force_login(self.chief)
+        self.variant_admin = admin.site._registry[ProductVariant]
+
+    def test_product_is_readonly_on_variant_change(self):
+        product = self.make_product(name="Guard Rose", stock=3)
+        variant = product.variants.get()
+        fields = self.variant_admin.get_readonly_fields(
+            type("R", (), {"user": self.chief})(), variant
+        )
+        self.assertIn("product", fields)
+        add_fields = self.variant_admin.get_readonly_fields(
+            type("R", (), {"user": self.chief})(), None
+        )
+        self.assertNotIn("product", add_fields)
+
+    def test_last_variant_delete_is_refused(self):
+        from django.core.exceptions import ValidationError
+
+        from products.models import ProductVariant
+
+        product = self.make_product(name="Guard Last", stock=3)
+        sole = product.variants.get()
+        request = type("R", (), {"user": self.chief})()
+        with self.assertRaises(ValidationError):
+            self.variant_admin.delete_model(request, sole)
+        self.assertTrue(ProductVariant.objects.filter(pk=sole.pk).exists())
+        second = self.make_variant(
+            product=product, name="Second", price="10.00", stock=1
+        )
+        self.variant_admin.delete_model(request, second)
+        self.assertFalse(ProductVariant.objects.filter(pk=second.pk).exists())
 
 
 @tag("e2e")

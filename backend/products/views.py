@@ -202,11 +202,22 @@ def _save_product_update(request, serializer):
     product = serializer.instance
     before = {name: getattr(product, name, None) for name in serializer.validated_data}
     # Post-flip a submitted price lands on the sole variant row, not the
-    # frozen legacy column, so its before-value is snapshot from there.
+    # frozen legacy column, so its before-value is snapshot from there —
+    # but ONLY on the direct route: when a nested ``variants`` set
+    # replaces the rows, the old sole row may be retired/deleted by the
+    # save, and the audit instead compares the displayed (derived)
+    # price before/after. Reloading a replaced row would 500 the edit.
     sole_variant = None
-    if "price" in serializer.validated_data and product.variants.count() == 1:
-        sole_variant = product.variants.get()
-        before["price"] = sole_variant.price
+    display_price_before = None
+    if "price" in serializer.validated_data and product.variants.exists():
+        if (
+            "variants" not in serializer.validated_data
+            and product.variants.count() == 1
+        ):
+            sole_variant = product.variants.get()
+            before["price"] = sole_variant.price
+        else:
+            display_price_before = ProductSerializer(product).data["price"]
     product = serializer.save()
     # The detail prefetch predates the write; the response must read the rows
     # this transaction just committed, not the cached pre-write variants.
@@ -217,6 +228,11 @@ def _save_product_update(request, serializer):
         sole_variant.refresh_from_db(fields=["price"])
         if sole_variant.price != before["price"]:
             changes.append(("price", before["price"], sole_variant.price))
+    elif display_price_before is not None:
+        changes = [triple for triple in changes if triple[0] != "price"]
+        display_price_after = ProductSerializer(product).data["price"]
+        if display_price_after != display_price_before:
+            changes.append(("price", display_price_before, display_price_after))
     log_api_action(request, product, CHANGE, "Updated via API.")
     log_mutation(
         request,

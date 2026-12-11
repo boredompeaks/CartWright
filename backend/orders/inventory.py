@@ -284,9 +284,34 @@ def lock_available_products(lines, *, exclude_order=None):
             variant = next(row for row in rows if row.is_active)
             target_key = (product_id, variant.pk)
         else:
-            # A legacy line on a multi-variant product has no variant
-            # authority to decrement; refused deterministically.
-            raise StockUnavailable(product_id, wanted, 0)
+            # Pre-flip legacy line on a multi-variant product (only
+            # reachable at capture for orders minted before the flip;
+            # new checkouts refuse ambiguous lines in the scan): the
+            # customer bought the product, not a variant, so allocate
+            # deterministically to the first active variant (id order)
+            # whose own stock covers the line on its own. No single
+            # covering variant -> refused with the best available figure.
+            covering = next(
+                (
+                    row
+                    for row in rows
+                    if row.is_active
+                    and row.stock - live_holds.get((product_id, row.pk), 0) >= wanted
+                ),
+                None,
+            )
+            if covering is None:
+                best = max(
+                    (
+                        row.stock - live_holds.get((product_id, row.pk), 0)
+                        for row in rows
+                        if row.is_active
+                    ),
+                    default=0,
+                )
+                raise StockUnavailable(product_id, wanted, best)
+            variant = covering
+            target_key = (product_id, variant.pk)
         resolved_variants[(product_id, variant_id)] = variant
         resolved_variants[target_key] = variant
         demanded[target_key] = demanded.get(target_key, 0) + wanted
