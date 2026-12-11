@@ -680,10 +680,10 @@ repository owes is the configuration contract, and `DEFAULT_FROM_EMAIL` /
 
 ## Backups (SPEC-22-02, closes R-22.9)
 
-`manage.py backup_db` takes the backup and applies the retention policy in the
-same run. `manage.py restore_drill` only *rehearses* a restore; the dump it
-rehearses is this command's output, and before SPEC-22-02 nothing in this
-repository produced one.
+`manage.py backup_db` takes the backup, writes the manifest that verifies it,
+and applies the retention policy in the same run. `manage.py restore_drill
+--from-backup` is what consumes that artifact: it restores the real dump and
+compares it against the manifest.
 
 ```bash
 # inside the app environment (never a bare `docker compose run` - see below)
@@ -699,6 +699,16 @@ What it does, per engine:
 | PostgreSQL (production) | `pg_dump --format=custom --no-owner --no-privileges --no-password`, stdout written straight to the dump file | the dump never passes through the app process's memory; `--no-password` makes a wrong password a fast failure instead of a prompt that hangs the scheduler |
 | sqlite (local/dev) | the stdlib **online backup** API | consistent page-by-page copy even while the app is writing; a file copy of a live sqlite database is not |
 
+The manifest is taken from the dump's own snapshot, not from a later read of a
+live database. On PostgreSQL the counts and foreign keys are read on the
+transaction that exports `pg_dump --snapshot`, so a write committed while
+`pg_dump` runs is in neither half. On sqlite the counts are read from the copy
+the backup just wrote, which is exactly the file the dump contains. This is
+what makes `restore_drill --from-backup` compare like with like. The
+manifest also records the dump's SHA-256, so a dump renamed together with its
+manifest still verifies, while a different file wearing the same name is
+refused.
+
 The connection identity (host, port, user, password, database, `sslmode`)
 travels to `pg_dump` in the child's environment as the libpq `PG*` variables and
 **never in argv**, which is world-readable through `ps`. `sslmode` comes from
@@ -708,7 +718,9 @@ password**: the command names the alias, the engine and the file, and anything
 `pg_dump` itself printed is redacted before it reaches the terminal, a cron mail
 or a ticket. A failed dump exits non-zero, keeps no dump, and removes the
 partial file - a backup that failed is loud, or the cadence silently produces
-nothing.
+nothing. A manifest that cannot be written is treated the same way: the dump
+and any partial manifest are removed, because an artifact the drill cannot
+verify is not a backup.
 
 The database is only ever **read** (the sqlite database is opened `mode=ro`;
 `pg_dump` is a client-side dump), the dump always lands on a fresh filename,
@@ -746,6 +758,11 @@ deleting every backup the moment it finishes making one. Anything the rules
 cannot vouch for is left in place for a human to judge; that is the safe
 direction for a deletion loop.
 
+Manifests follow their dump. Pruning a dump also removes
+`<dump>.manifest.json`, and a manifest whose dump is already gone is swept on
+the same run, so `--prune-only` cannot leave a growing pile of orphaned
+manifests behind. A manifest is only valid beside the dump it describes.
+
 Retention is a **count, not an age**. With the daily cadence below and the
 default of 7, that is seven daily dumps on the host. Dumps accumulate at the
 database's size per day, so the backup volume needs headroom sized for
@@ -781,6 +798,34 @@ only while the repository's Actions quota lasts, and a quota exhaustion or an
 expired secret would stop backups silently - a worse failure mode than a
 cron entry an operator can `crontab -l`.
 
+### Monthly verification
+
+A backup that has never been restored is an assumption. A second cron entry
+runs the real drill against the newest dump on the first of each month, using
+the committed `scripts/restore-drill.sh`:
+
+```cron
+# 03:30 on the 1st of every month: restore the newest dump and verify it.
+30 3 1 * * cd /srv/cartwright-store && BACKUP_DIR=/srv/cartwright-store/backups ./scripts/restore-drill.sh >> /var/log/cartwright-store-restore-drill.log 2>&1
+```
+
+The script picks the newest stamped `cartwright-<UTC timestamp>.dump` by the
+same fixed-width name scheme retention uses (including a same-second `-N`
+collision suffix). A renamed archive such as `cartwright-archive.dump` is not a
+candidate, so it cannot mask a newer backup. The selected dump's manifest is
+required, and the drill exits non-zero if the drill cannot run or the backup
+does not verify - cron mails that. It needs `pg_restore`, `createdb`, `dropdb`
+and `psql` in the backend image, the same `postgresql-client` prerequisite as
+`backup_db` (below); until the image carries it, the drill refuses by name
+rather than passing an unverified artifact.
+
+The drill runs in the same topology as the release. On a host with the UAT
+release's standalone `cartwright-pg` container it adds `compose.uat.yml` and
+`--no-deps`, so the one-shot backend joins `cartwright-net` and the bundled `db`
+service is not started. Hosts using the bundled database keep the base compose
+configuration. `RESTORE_DRILL_TOPOLOGY=base|uat|auto` (default `auto`) makes
+the choice explicit when needed.
+
 ### The prerequisite: the image has no `pg_dump`
 
 `backup_db` shells out to `pg_dump`, and the backend image (SPEC-2-10a)
@@ -810,7 +855,17 @@ producing nothing quietly. Either remedy, in order of preference:
 
    `--prune-only` is why it exists: the retention policy is the command's, so
    both routes keep exactly the newest `BACKUP_RETENTION` dumps and cannot
-   disagree about the filename scheme.
+   disagree about the filename scheme. It also removes the manifests of the
+   dumps it prunes, and any manifest whose dump is already gone.
+
+   **This route writes no manifest.** The manifest must be read from the same
+   snapshot `pg_dump` exports, and that snapshot belongs to the process that
+   takes the dump; `backup_db --prune-only` only applies retention. A dump taken
+   this way has no `<dump>.manifest.json`, so `restore_drill --from-backup`
+   refuses it rather than passing an unverified artifact. Use option 1 for
+   backups you intend to verify with the drill. Until then, restore these dumps
+   manually per `runbook-incident-recovery.md` §3a and verify the row counts
+   yourself; do not treat them as drill-verified.
 
 ### What this does and does not cover
 
@@ -821,8 +876,18 @@ producing nothing quietly. Either remedy, in order of preference:
   bucket name and credentials are deployment facts; this section does not
   claim otherwise.
 - **Verification.** A backup that has never been restored is an assumption.
-  `manage.py restore_drill` proves the *format* round-trips, and it is cheap -
-  run it on every release and after any change to the dump command.
+  `manage.py restore_drill --from-backup <dump>` restores the actual artifact
+  with `pg_restore` into an ephemeral database and verifies every table and
+  foreign key against the manifest `backup_db` writes beside it; it is cheap
+  enough to run on every release and after any change to the dump command.
+  The manifest names the artifact it describes and records its SHA-256, so
+  the drill refuses a manifest written for different bytes; renaming a dump is
+  safe when its manifest is renamed with it. `--from-backup ... --simulate-failure`
+  deletes one restored row so the failure path is exercised against the real
+  artifact. The bare `restore_drill` (no `--from-backup`)
+  still rehearses Django's own
+  serialisation round-trip, but it never opens the dump, so it says nothing
+  about whether this file is usable.
 - **Media is not in the dump.** Uploads live on the `media_data` volume
   (`DJANGO_MEDIA_ROOT`, above). Back up that volume too, or a restore returns
   a store with every product image missing.

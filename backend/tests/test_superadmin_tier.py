@@ -910,6 +910,10 @@ class ScopedFulfilWritePathTests(ApiTestCase):
 
     def test_a_cancel_holder_keeps_its_change_form_authority(self):
         self.client.force_login(self.support)
+        # task: T-20261210-006 — this pin exercises cancel authority on a
+        # genuinely unpaid order; the shared fixture is pending+captured
+        # (the held shape staff cancellation now refuses), so unpaid it.
+        Order.objects.filter(pk=self.queued.pk).update(payment_status="pending")
 
         res = self.change_post(status="cancelled")
 
@@ -942,6 +946,9 @@ class ScopedFulfilWritePathTests(ApiTestCase):
         grid = self.client.get(self.CHANGELIST)
         self.assertContains(grid, 'name="form-0-status"')
         self.assertContains(grid, '<option value="cancelled"')
+        # task: T-20261210-006 — unpaid shape for the cancel authority pin
+        # (see test_a_cancel_holder_keeps_its_change_form_authority).
+        Order.objects.filter(pk=self.queued.pk).update(payment_status="pending")
         committed = self.changelist_post(status="cancelled")
         self.assertEqual(committed.status_code, 302)
         self.queued.refresh_from_db()
@@ -957,6 +964,9 @@ class ScopedFulfilWritePathTests(ApiTestCase):
         ]
         self.assertIn("cancelled", offered)
         self.assertContains(form, 'name="address"')
+        # task: T-20261210-006 — unpaid shape for the cancel authority pin
+        # (see test_a_cancel_holder_keeps_its_change_form_authority).
+        Order.objects.filter(pk=self.queued.pk).update(payment_status="pending")
         committed = self.change_post(status="cancelled")
         self.assertEqual(committed.status_code, 302)
         self.queued.refresh_from_db()

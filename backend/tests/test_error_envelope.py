@@ -136,13 +136,19 @@ class ErrorEnvelopeWireTests(ApiTestCase):
         self._assert_envelope_once(body, code="permission_denied")
         self.assertEqual(body["error"], "Administrator access is required.")
 
-    def test_guest_refusal_403_bytes_are_envelope(self):
-        res = self.client.post("/api/orders/checkout/", {}, format="json")
-        self.assertEqual(res.status_code, 403)
+    def test_guest_email_400_bytes_are_envelope(self):
+        # [T-20261120-004] The guest refusal is gone; the guest-email gate is
+        # now a validation 400, pinned on the wire for the same byte-level
+        # reason: an ad-hoc body still has to reach the client enveloped once.
+        product = self.make_product()
+        self.seed_session_cart([(product, 1)])
+        res = self.client.post(
+            "/api/orders/checkout/", self.checkout_payload(), format="json"
+        )
+        self.assertEqual(res.status_code, 400)
         self.assertEqual(
             res.content,
-            b'{"error":"Guest checkout is not available. '
-            b'Sign in or create an account to place an order.",'
-            b'"code":"permission_denied","details":{}}',
+            b'{"error":"guest_email is required","code":"validation_error",'
+            b'"details":{}}',
         )
-        self._assert_envelope_once(self._wire_body(res), code="permission_denied")
+        self._assert_envelope_once(self._wire_body(res), code="validation_error")

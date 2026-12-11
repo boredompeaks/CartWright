@@ -875,31 +875,34 @@ class MFAEnrollmentPopulationTests(ApiTestCase):
                     )
 
     def test_admin_and_superuser_keep_their_existing_reach(self):
-        # The widening may never narrow: the population 13a carried over
-        # from is_privileged still enrolls and still logs in.
+        # The widening may never narrow: the admin still enrolls and logs in
+        # through the password bootstrap. The superuser stays inside the MFA
+        # population and can enroll from an authenticated session, but #109
+        # closes the password-only bootstrap for the trust anchor.
         with self.raise_auth_budget():
-            for username, superuser in (
-                ("reach-admin", False),
-                ("reach-root", True),
-            ):
-                with self.subTest(username=username):
-                    user = make_privileged(username, is_superuser=superuser)
-                    res = self.bootstrap(self.SETUP, username)
-                    self.assertEqual(res.status_code, 200, res.data)
-                    secret = res.data["secret"]
-                    res = self.bootstrap(
-                        self.CONFIRM,
-                        username,
-                        code=totp.hotp(secret, totp.now() // totp.STEP),
-                    )
-                    self.assertEqual(res.status_code, 200, res.data)
-                    device = TOTPDevice.objects.get(user=user)
-                    res = self.client.post(
-                        "/api/accounts/login/",
-                        login_payload(username, totp=code_after(device)),
-                        format="json",
-                    )
-                    self.assertEqual(res.status_code, 200, res.data)
+            admin = make_privileged("reach-admin", is_superuser=False)
+            res = self.bootstrap(self.SETUP, admin.username)
+            self.assertEqual(res.status_code, 200, res.data)
+            secret = res.data["secret"]
+            res = self.bootstrap(
+                self.CONFIRM,
+                admin.username,
+                code=totp.hotp(secret, totp.now() // totp.STEP),
+            )
+            self.assertEqual(res.status_code, 200, res.data)
+            device = TOTPDevice.objects.get(user=admin)
+            res = self.client.post(
+                "/api/accounts/login/",
+                login_payload(admin.username, totp=code_after(device)),
+                format="json",
+            )
+            self.assertEqual(res.status_code, 200, res.data)
+
+            root = make_privileged("reach-root", is_superuser=True)
+            res = self.bootstrap(self.SETUP, root.username)
+            self.assertEqual(res.status_code, 403, res.data)
+            self.assertNotIn("secret", res.data)
+            self.assertFalse(TOTPDevice.objects.filter(user=root).exists())
 
     def test_a_finance_user_can_enroll_then_log_in_with_totp(self):
         """The ordering dependency 13b declared, end to end: password-proven
