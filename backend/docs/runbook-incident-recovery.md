@@ -247,7 +247,8 @@ Three facts decide this procedure; do not improvise past them:
   added it inherits this same key and this procedure would **not** cover it —
   stop and extend the procedure before rotating.
 - **No rotation command exists.** `manage.py backfill_totp_encryption`
-  re-runs migration 0004's pass (`accounts/migrations/0004_...py`
+  re-runs migration 0004's pass
+  (`accounts/migrations/0004_totpdevice_secret_encrypted.py`
   `encrypt_existing_secrets`): it encrypts legacy plaintext, skips rows that
   decrypt under the current key, and **aborts on a token from a different
   key**. It cannot rotate old-key rows by itself. Rotation therefore uses
