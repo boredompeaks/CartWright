@@ -317,6 +317,23 @@ class ReleaseScriptTests(SimpleTestCase):
             self.code.index("manage migrate --noinput"),
         )
 
+    def test_migrate_step_emits_the_pause_writes_warning(self):
+        # task: #121 delta3 - the warning must be emitted (log/echo code line,
+        # not a comment) before migrate in both release scripts; a comment-only
+        # runbook is invisible at migrate time.
+        warning = "PAUSE catalogue/variant-admin writes NOW"
+        self.assertIn(f"log 'WARNING (#121): {warning}", self.code)
+        self.assertLess(
+            self.code.index(f"log 'WARNING (#121): {warning}"),
+            self.code.index("manage migrate --noinput"),
+        )
+        uat = read("scripts/release-uat.sh")
+        self.assertIn(f'echo "WARNING (#121): {warning}', uat)
+        self.assertLess(
+            uat.index(f'echo "WARNING (#121): {warning}'),
+            uat.index("run_manage migrate --noinput"),
+        )
+
     def test_management_commands_run_on_the_released_image(self):
         self.assertIn('compose run --rm -T "$SERVICE" python manage.py', self.code)
 

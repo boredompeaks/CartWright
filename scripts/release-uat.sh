@@ -29,6 +29,9 @@ run_manage() {
 }
 
 echo "==> migrate"
+# task: #121 delta3 - same emitted pause-writes warning as release.sh; this script also migrates live catalogue data.
+echo "WARNING (#121): PAUSE catalogue/variant-admin writes NOW - migrate is about to run. Rerun-safe/idempotent."
+echo "WARNING (#121): a variant created mid-run can leave an extra Default variant - delete the unintended Default afterwards."
 run_manage migrate --noinput
 echo "==> collectstatic"
 run_manage collectstatic --noinput
