@@ -123,11 +123,8 @@ class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
                     at_time=totp.now(),
                     last_used_counter=device.last_used_counter,
                 )
-                if counter is None:
+                if counter is None or not device.advance_watermark(counter):
                     raise serializers.ValidationError({"totp": [MFA_CODE_INVALID]})
-                # RFC 6238 §5.2: the consumed counter is the replay watermark.
-                device.last_used_counter = counter
-                device.save(update_fields=["last_used_counter"])
         return data
 
 
