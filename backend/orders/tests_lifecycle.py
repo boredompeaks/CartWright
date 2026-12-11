@@ -10,6 +10,7 @@ from django.test import RequestFactory, TransactionTestCase, tag
 
 from orders import lifecycle
 from orders.lifecycle import LifecycleEvent
+from orders.models import Order
 from orders.tests_webhooks import WebhookTestCase
 from products.models import products
 
@@ -110,9 +111,11 @@ class LifecycleRegistryTests(_RegistryCleanup, TransactionTestCase):
             with transaction.atomic():
                 lifecycle.emit("payment.verified", _payload())
         self.assertEqual(len(calls), 1)
-        joined = "\n".join(logs.output)
-        self.assertIn("Lifecycle hook failed: payment.verified order 42", joined)
-        self.assertIn("ValueError: kaboom", joined)
+        self.assertEqual(
+            logs.output[0].splitlines()[0],
+            "ERROR:orders.lifecycle:Lifecycle hook failed: payment.verified order 42",
+        )
+        self.assertIn("ValueError: kaboom", "\n".join(logs.output))
 
     def test_il4_payload_is_frozen_scalars_only(self):
         payload = _payload()
@@ -207,7 +210,11 @@ class LifecycleSiteTests(_RegistryCleanup, WebhookTestCase):
         self.assertEqual(order.status, "confirmed")
         self.assertEqual(order.payment_status, "captured")
         self.assertEqual(len(seen), 1)
-        self.assertIn("Lifecycle hook failed: payment.verified", "\n".join(logs.output))
+        self.assertEqual(
+            logs.output[0].splitlines()[0],
+            f"ERROR:orders.lifecycle:Lifecycle hook failed: payment.verified "
+            f"order {order.pk}",
+        )
 
     def test_verify_stock_refusal_fires_capture_held(self):
         order = self.make_pending_order()
@@ -294,6 +301,50 @@ class LifecycleSiteTests(_RegistryCleanup, WebhookTestCase):
             gateway="pay_TEST9",
             amount=120050,
             source="webhook_stock",
+        )
+
+    def test_sale_committed_carries_preset_gateway_payment_id(self):
+        # Direct writer call: both capture paths bind the payment id only
+        # after the sale commits, but a preset id must ride the payload.
+        from orders.inventory import commit_order_sale
+
+        order = self.make_pending_order()
+        product = self.add_item(order, quantity=1)
+        self.hold_for(order, product, quantity=1)
+        Order.objects.filter(pk=order.pk).update(
+            razorpay_payment_id="pay_PRESET1", razorpay_order_minor_units=120050
+        )
+        order.refresh_from_db()
+        sale_seen = self._collect("order.sale_committed")
+        with self.captureOnCommitCallbacks(execute=True):
+            commit_order_sale(order)
+        self.assertEqual(len(sale_seen), 1)
+        self._assert_payload(
+            sale_seen[0],
+            event="order.sale_committed",
+            order_pk=order.pk,
+            gateway="pay_PRESET1",
+            amount=120050,
+            source="commit_order_sale",
+        )
+
+    def test_webhook_coupon_refusal_fires_capture_held(self):
+        order = self.make_pending_order()
+        coupon = self.make_coupon(code="LIFECOUP", usage_limit=1, used_count=1)
+        self.add_item(order, quantity=1)
+        self.attach_coupon(order, coupon)
+        held_seen = self._collect("payment.capture_held")
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.deliver(self.capture_event(order), event_id="evt_LIFE3")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(len(held_seen), 1)
+        self._assert_payload(
+            held_seen[0],
+            event="payment.capture_held",
+            order_pk=order.pk,
+            gateway="pay_TEST9",
+            amount=120050,
+            source="webhook_coupon",
         )
 
     def test_refund_settled_fires(self):
