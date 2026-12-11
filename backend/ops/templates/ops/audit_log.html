@@ -26,19 +26,16 @@
         <tbody>
           {% for entry in entries %}
             <tr>
-              <td>{{ entry.action_time|date:"d M Y H:i" }}</td>
-              <td>{{ entry.user.username }}</td>
-              <td>{{ entry.get_action_flag_display }} — {{ entry.content_type.name|default:"—" }}</td>
+              <td>{{ entry.created_at|date:"d M Y H:i" }}</td>
+              <td>{{ entry.actor.username|default:"—" }}</td>
+              <td>{{ entry.get_event_type_display }} — {{ entry.get_category_display|default:"—" }}</td>
+              {# Never render the live order: its label carries the guest email. #}
+              {% if entry.detail.object_repr %}{{ entry.detail.object_repr }}{% elif entry.order_id %}Order #{{ entry.order_id }}{% else %}—{% endif %}
               <td>
-                {# Django's own LogEntry list links everything but deletions: #}
-                {# the change URL of a deleted row would only 404.          #}
-                {% if entry.is_deletion %}
-                  {{ entry.object_repr }}
-                {% else %}
-                  <a href="{{ entry.get_admin_url }}">{{ entry.object_repr }}</a>
-                {% endif %}
+                {% for key, value in entry.detail.items %}{{ key }}: {{ value }}; {% endfor %}
+                {% if entry.request_id %}{{ entry.request_id }}{% endif %}
+                {% if not entry.detail and not entry.request_id %}—{% endif %}
               </td>
-              <td>{{ entry.get_change_message|default:"—" }}</td>
             </tr>
           {% empty %}
             <tr><td colspan="5">No audit entries yet.</td></tr>
@@ -50,11 +47,11 @@
     {% if entries.has_previous or entries.has_next %}
       <p class="paginator">
         {% if entries.has_previous %}
-          <a href="?page={{ entries.previous_page_number }}">Previous</a>
+          <a href="?{% if filter_querystring %}{{ filter_querystring }}&{% endif %}page={{ entries.previous_page_number }}">Previous</a>
         {% endif %}
         Page {{ entries.number }} of {{ entries.paginator.num_pages }}
         {% if entries.has_next %}
-          <a href="?page={{ entries.next_page_number }}">Next</a>
+          <a href="?{% if filter_querystring %}{{ filter_querystring }}&{% endif %}page={{ entries.next_page_number }}">Next</a>
         {% endif %}
       </p>
     {% endif %}
