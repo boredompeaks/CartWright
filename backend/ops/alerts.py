@@ -39,18 +39,29 @@ def _in_cooldown(alert_key):
     """True when an alert of this type was sent within the cooldown window.
 
     The get-then-set is deliberately not atomic (a race costs one duplicate
-    mail) and fails open, so a cache outage never kills the alert.
+    mail). A cache exception on either step is logged and the caller still
+    attempts the alert, so a cache outage never silently suppresses it.
     """
+    cooldown_key = f"alerts:cooldown:{alert_key}"
     try:
-        if caches["alerts"].get(f"alerts:cooldown:{alert_key}") is not None:
+        if caches["alerts"].get(cooldown_key) is not None:
             return True
+    except Exception:
+        logger.exception(
+            "alert %s cooldown get failed; attempting alert despite cache failure",
+            alert_key,
+        )
+    try:
         caches["alerts"].set(
-            f"alerts:cooldown:{alert_key}",
+            cooldown_key,
             True,
             timeout=settings.ALERT_COOLDOWN_SECONDS,
         )
     except Exception:
-        logger.exception("alert %s cooldown check failed; failing open", alert_key)
+        logger.exception(
+            "alert %s cooldown set failed; attempting alert despite cache failure",
+            alert_key,
+        )
     return False
 
 
@@ -67,7 +78,7 @@ def _send(alert_key, context, subject, cooldown_key=None):
     """
     sent = False
     try:
-        # Fail-open cooldown: the suppression check runs inside the same
+        # Cooldown cache failure: the suppression check runs inside the same
         # try as the send, so a raisable cache backend degrades to an
         # attempted (worst case un-deduped) mail, never a 500 in the
         # dashboard/health flow that tripped the alert.

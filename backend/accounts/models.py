@@ -1,6 +1,8 @@
 from django.conf import settings
 from django.db import models
 
+from accounts.fields import LegacyTolerantEncryptedCharField
+
 # User-facing MFA messages, shared by the staff API and the admin login form so
 # both enforcement surfaces speak with one voice.
 MFA_ENROLLMENT_REQUIRED = (
@@ -24,8 +26,9 @@ class TOTPDevice(models.Model):
         on_delete=models.CASCADE,
         related_name="totp_device",
     )
-    # base32, unpadded (32 chars for the 20-byte secrets common.totp mints).
-    secret = models.CharField(max_length=64)
+    # base32, unpadded (32 chars for the 20-byte secrets common.totp mints),
+    # Fernet-encrypted at rest: max_length is the ciphertext (~120 chars).
+    secret = LegacyTolerantEncryptedCharField(max_length=255)
     enabled = models.BooleanField(default=False)
     confirmed_at = models.DateTimeField(null=True, blank=True)
     # RFC 6238 §5.2 replay guard: codes at or below this counter never verify again.
@@ -40,6 +43,27 @@ class TOTPDevice(models.Model):
 
     def __str__(self):
         return f"TOTP device for {self.user}"
+
+    def advance_watermark(self, counter):
+        """Atomically consume `counter` iff it beats the stored watermark.
+
+        One conditional UPDATE, so concurrent callers cannot both succeed;
+        returns True only for the caller that advanced it.
+        """
+        # #61: no secret=self.secret — Fernet get_prep_value re-encrypts, so
+        # exact-secret lookup never matches; rotation resets the watermark.
+        updated = (
+            type(self)
+            .objects.filter(pk=self.pk)
+            .filter(
+                models.Q(last_used_counter__isnull=True)
+                | models.Q(last_used_counter__lt=counter)
+            )
+            .update(last_used_counter=counter)
+        )
+        if updated:
+            self.last_used_counter = counter
+        return bool(updated)
 
     @classmethod
     def active_for(cls, user):

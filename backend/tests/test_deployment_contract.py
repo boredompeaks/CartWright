@@ -320,6 +320,21 @@ class ReleaseScriptTests(SimpleTestCase):
     def test_management_commands_run_on_the_released_image(self):
         self.assertIn('compose run --rm -T "$SERVICE" python manage.py', self.code)
 
+    def test_worker_beat_recreated_before_backend_health_wait(self):
+        # /health/ reports degraded while the notification outbox is stale, so
+        # the drain must be recreated before the backend --wait healthcheck is
+        # judged -- otherwise a stale outbox blocks the release that recovers
+        # it. Same order in the UAT script, which deploy.yml selects.
+        uat = "\n".join(code_lines(read("scripts/release-uat.sh")))
+        self.assertLess(
+            self.code.index('compose up -d "${ASYNC_SERVICES[@]}"'),
+            self.code.index('compose up -d --wait --wait-timeout "$APP_WAIT_SECONDS"'),
+        )
+        self.assertLess(
+            uat.index("$COMPOSE up -d --no-deps worker beat"),
+            uat.index("$COMPOSE up -d --no-deps --wait --wait-timeout 180 backend"),
+        )
+
     def test_uses_the_orchestration_from_spec_2_10b(self):
         self.assertIn("COMPOSE_FILE=docker-compose.yml", self.code)
         self.assertIn("SERVICE=backend", self.code)

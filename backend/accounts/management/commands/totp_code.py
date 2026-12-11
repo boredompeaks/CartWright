@@ -5,6 +5,7 @@ code would hand over the second factor. The secret and otpauth URI are
 deliberately never printed.
 """
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.management.base import BaseCommand, CommandError
 
@@ -25,6 +26,12 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        if not settings.DEBUG:
+            raise CommandError(
+                "[totp_code] refused: this helper prints a live second-factor "
+                "code and may only run in a development environment "
+                "(DJANGO_DEBUG=true). Point it at a local dev database instead."
+            )
         username = options["username"]
         user = User.objects.filter(username=username).first()
         if user is None:
