@@ -82,28 +82,44 @@ class ExtraScheduleShapeTests(SimpleTestCase):
                 )
 
     def test_extra_schedule_cadences_are_the_literal_defaults(self):
+        # Wall-clock anchored crontabs: a beat restart installs fresh
+        # entries, so an interval would restart its timer and frequent
+        # releases could postpone a daily sweep indefinitely.
         extra = settings.CELERY_BEAT_EXTRA_SCHEDULE
-        self.assertEqual(
-            extra["reconcile_payments"]["schedule"].run_every,
-            timedelta(seconds=3600),
-        )
-        self.assertEqual(
-            extra["sweep_refund_reservations"]["schedule"].run_every,
-            timedelta(seconds=86400),
-        )
-        self.assertEqual(
-            extra["purge_payment_events"]["schedule"].run_every,
-            timedelta(seconds=86400),
-        )
+        reconcile = extra["reconcile_payments"]["schedule"]
+        self.assertEqual(reconcile.minute, {11})
+        self.assertEqual(reconcile.hour, set(range(24)))
+        sweep = extra["sweep_refund_reservations"]["schedule"]
+        self.assertEqual(sweep.minute, {23})
+        self.assertEqual(sweep.hour, {3})
+        purge = extra["purge_payment_events"]["schedule"]
+        self.assertEqual(purge.minute, {37})
+        self.assertEqual(purge.hour, {3})
         self.assertEqual(
             extra["drain_recorded_captures"]["schedule"].run_every,
             timedelta(seconds=60),
         )
 
+    def test_a_fresh_entry_still_fires_at_the_wall_clock_slot(self):
+        # A beat restart installs fresh entries; crontab anchoring means
+        # the next fire is the next wall-clock slot, never restart+interval.
+        extra = settings.CELERY_BEAT_EXTRA_SCHEDULE
+        when = datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+        expected = {
+            "reconcile_payments": (6, 1, 10, 11),
+            "sweep_refund_reservations": (6, 2, 3, 23),
+            "purge_payment_events": (6, 2, 3, 37),
+        }
+        for key, want in expected.items():
+            with self.subTest(key=key):
+                schedule = extra[key]["schedule"]
+                with mock.patch.object(schedule, "nowfun", return_value=when):
+                    remaining = schedule.remaining_estimate(when).total_seconds()
+                fire = when + timedelta(seconds=remaining)
+                self.assertEqual((fire.month, fire.day, fire.hour, fire.minute), want)
+
     def test_setting_defaults_are_the_hand_written_literals(self):
-        self.assertEqual(settings.CELERY_BEAT_RECONCILE_PAYMENTS_SECONDS, 3600)
-        self.assertEqual(settings.CELERY_BEAT_SWEEP_REFUND_RESERVATIONS_SECONDS, 86400)
-        self.assertEqual(settings.CELERY_BEAT_PURGE_PAYMENT_EVENTS_SECONDS, 86400)
+        self.assertEqual(settings.CELERY_BEAT_PURGE_HOUR, 3)
         self.assertEqual(settings.PAYMENT_EVENT_RETENTION_DAYS, 30)
         self.assertEqual(settings.RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS, 900)
 
@@ -119,13 +135,12 @@ class ExtraScheduleShapeTests(SimpleTestCase):
 class ExtraScheduleEnvOverrideTests(SimpleTestCase):
     _SNIPPET = (
         "import config.settings as s; "
-        "print('RECONCILE', s.CELERY_BEAT_RECONCILE_PAYMENTS_SECONDS); "
-        "print('SWEEP', s.CELERY_BEAT_SWEEP_REFUND_RESERVATIONS_SECONDS); "
-        "print('PURGE', s.CELERY_BEAT_PURGE_PAYMENT_EVENTS_SECONDS); "
+        "print('PURGE_HOUR', s.CELERY_BEAT_PURGE_HOUR); "
         "print('RETENTION', s.PAYMENT_EVENT_RETENTION_DAYS); "
         "print('BACKLOG', s.RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS); "
-        "print('RECONCILE_RUN', s.CELERY_BEAT_EXTRA_SCHEDULE['reconcile_payments']['schedule'].run_every.total_seconds()); "
-        "print('SWEEP_RUN', s.CELERY_BEAT_EXTRA_SCHEDULE['sweep_refund_reservations']['schedule'].run_every.total_seconds())"
+        "print('RECONCILE_MIN', sorted(s.CELERY_BEAT_EXTRA_SCHEDULE['reconcile_payments']['schedule'].minute)); "
+        "print('SWEEP_HOUR', sorted(s.CELERY_BEAT_EXTRA_SCHEDULE['sweep_refund_reservations']['schedule'].hour)); "
+        "print('PURGE_HOUR_SET', sorted(s.CELERY_BEAT_EXTRA_SCHEDULE['purge_payment_events']['schedule'].hour))"
     )
 
     def test_env_overrides_are_respected(self):
@@ -134,35 +149,31 @@ class ExtraScheduleEnvOverrideTests(SimpleTestCase):
         res = run_settings_import(
             {
                 **_DEV_ENV,
-                "CELERY_BEAT_RECONCILE_PAYMENTS_SECONDS": "7200",
-                "CELERY_BEAT_SWEEP_REFUND_RESERVATIONS_SECONDS": "43200",
-                "CELERY_BEAT_PURGE_PAYMENT_EVENTS_SECONDS": "172800",
+                "CELERY_BEAT_PURGE_HOUR": "5",
                 "PAYMENT_EVENT_RETENTION_DAYS": "7",
                 "RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS": "123",
             },
             snippet=self._SNIPPET,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("RECONCILE 7200", res.stdout)
-        self.assertIn("SWEEP 43200", res.stdout)
-        self.assertIn("PURGE 172800", res.stdout)
+        self.assertIn("PURGE_HOUR 5", res.stdout)
         self.assertIn("RETENTION 7", res.stdout)
         self.assertIn("BACKLOG 123", res.stdout)
-        self.assertIn("RECONCILE_RUN 7200.0", res.stdout)
-        self.assertIn("SWEEP_RUN 43200.0", res.stdout)
+        self.assertIn("RECONCILE_MIN [11]", res.stdout)
+        self.assertIn("SWEEP_HOUR [5]", res.stdout)
+        self.assertIn("PURGE_HOUR_SET [5]", res.stdout)
 
     def test_defaults_without_env(self):
         from tests.test_settings_security import _DEV_ENV, run_settings_import
 
         res = run_settings_import(dict(_DEV_ENV), snippet=self._SNIPPET)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("RECONCILE 3600", res.stdout)
-        self.assertIn("SWEEP 86400", res.stdout)
-        self.assertIn("PURGE 86400", res.stdout)
+        self.assertIn("PURGE_HOUR 3", res.stdout)
         self.assertIn("RETENTION 30", res.stdout)
         self.assertIn("BACKLOG 900", res.stdout)
-        self.assertIn("RECONCILE_RUN 3600.0", res.stdout)
-        self.assertIn("SWEEP_RUN 86400.0", res.stdout)
+        self.assertIn("RECONCILE_MIN [11]", res.stdout)
+        self.assertIn("SWEEP_HOUR [3]", res.stdout)
+        self.assertIn("PURGE_HOUR_SET [3]", res.stdout)
 
 
 class TaskCallableTests(SimpleTestCase):

@@ -512,20 +512,13 @@ CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS = _env_positive_int(
     "CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS", 60
 )
 CELERY_BEAT_PURGE_HOUR = _env_int("CELERY_BEAT_PURGE_HOUR", 3)
-# Layer-D money-path sweeps (#86/#115 residuals, alert-only): reconciliation
-# hourly, so a divergence surfaces within an hour while its 24h default
-# window still covers a missed tick; the refund-reservation sweep and the
-# payment-event purge are forensic/retention jobs, for which the existing
-# daily purge cadence is the precedent.
-CELERY_BEAT_RECONCILE_PAYMENTS_SECONDS = _env_positive_int(
-    "CELERY_BEAT_RECONCILE_PAYMENTS_SECONDS", 3600
-)
-CELERY_BEAT_SWEEP_REFUND_RESERVATIONS_SECONDS = _env_positive_int(
-    "CELERY_BEAT_SWEEP_REFUND_RESERVATIONS_SECONDS", 86400
-)
-CELERY_BEAT_PURGE_PAYMENT_EVENTS_SECONDS = _env_positive_int(
-    "CELERY_BEAT_PURGE_PAYMENT_EVENTS_SECONDS", 86400
-)
+# Layer-D money-path sweeps (#86/#115 residuals, alert-only) are anchored
+# to wall-clock crontabs (below), reusing the daily purge precedent: an
+# interval entry installed at beat_init would restart its timer on every
+# beat recreation, so frequent releases could postpone a daily sweep
+# indefinitely, while a crontab always fires at its next wall-clock slot.
+# Reconciliation is hourly at :11 (its 24h default window covers a missed
+# tick); the sweep/purge are daily at CELERY_BEAT_PURGE_HOUR.
 # Retention passed to purge_payment_events by its beat task (the command
 # itself takes --days with no default, so scheduling must name a window).
 PAYMENT_EVENT_RETENTION_DAYS = _env_positive_int("PAYMENT_EVENT_RETENTION_DAYS", 30)
@@ -602,15 +595,33 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
     # scheduled or implied; divergences alert via ops.alerts as before.
     "reconcile_payments": {
         "task": "ops.tasks.reconcile_payments",
-        "schedule": _interval_schedule(CELERY_BEAT_RECONCILE_PAYMENTS_SECONDS),
+        "schedule": crontab(
+            minute="11",
+            hour="*",
+            day_of_week="*",
+            day_of_month="*",
+            month_of_year="*",
+        ),
     },
     "sweep_refund_reservations": {
         "task": "orders.tasks.sweep_refund_reservations",
-        "schedule": _interval_schedule(CELERY_BEAT_SWEEP_REFUND_RESERVATIONS_SECONDS),
+        "schedule": crontab(
+            minute="23",
+            hour=CELERY_BEAT_PURGE_HOUR,
+            day_of_week="*",
+            day_of_month="*",
+            month_of_year="*",
+        ),
     },
     "purge_payment_events": {
         "task": "orders.tasks.purge_payment_events",
-        "schedule": _interval_schedule(CELERY_BEAT_PURGE_PAYMENT_EVENTS_SECONDS),
+        "schedule": crontab(
+            minute="37",
+            hour=CELERY_BEAT_PURGE_HOUR,
+            day_of_week="*",
+            day_of_month="*",
+            month_of_year="*",
+        ),
     },
 }
 
