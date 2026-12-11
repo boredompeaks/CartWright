@@ -67,6 +67,7 @@ from common.money import (
     to_minor_units,
 )
 
+from .lifecycle import REFUND_SETTLED, LifecycleEvent, emit
 from .models import Order, Refund
 from .provider import (
     ProviderRefundRefused,
@@ -828,5 +829,15 @@ def _settle_refund(
                 refund.pk,
                 gateway_refund_id,
             )
+        emit(
+            REFUND_SETTLED,
+            LifecycleEvent(
+                REFUND_SETTLED,
+                order.pk,
+                order.razorpay_payment_id,
+                _minor_units(amount, order.currency),
+                source,
+            ),
+        )
 
     return RefundReceipt(refund=refund, order=order, replayed=False)
