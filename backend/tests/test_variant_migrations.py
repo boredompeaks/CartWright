@@ -398,6 +398,58 @@ class VariantBackfillMigrationTests(TransactionTestCase):
         finally:
             self._migrate(self._leaves())
 
+    def test_backfill_locks_product_row_and_copies_reread_values(self):
+        # Row-lock SHAPE pin (the test_postgres_row_locking idiom): the
+        # backfill must ask for select_for_update on the product row and copy
+        # price/stock re-read under that lock, so a payment or staff PATCH
+        # committing during deployment cannot leave stale copied values.
+        from unittest import mock
+
+        from django.db.models import QuerySet
+        from django.test.utils import CaptureQueriesContext
+
+        self._assert_backfill_node()
+        try:
+            ids = self._seed_pre_backfill()
+            # A writer commits after seeding: the copy must see these values.
+            LiveProduct.objects.filter(pk=ids["legacy"]).update(
+                price=Decimal("450.00"), stock=6
+            )
+            module = importlib.import_module(
+                "products.migrations.0019_backfill_default_variants"
+            )
+            apps = (
+                MigrationExecutor(connection).loader.project_state([PRE_BACKFILL]).apps
+            )
+            locked_labels = set()
+            original = QuerySet.select_for_update
+
+            def spy(queryset, *args, **kwargs):
+                locked_labels.add(queryset.model._meta.label_lower)
+                return original(queryset, *args, **kwargs)
+
+            with (
+                mock.patch.object(QuerySet, "select_for_update", spy),
+                CaptureQueriesContext(connection) as captured,
+            ):
+                module.backfill_default_variants(
+                    apps, SimpleNamespace(connection=connection)
+                )
+            self.assertIn("products.products", locked_labels)
+            if connection.features.has_select_for_update:
+                lock_sql = [
+                    q["sql"]
+                    for q in captured.captured_queries
+                    if "FOR UPDATE" in q["sql"].upper()
+                    and 'FROM "products_products"' in q["sql"]
+                ]
+                self.assertTrue(lock_sql, "backfill issued no product row lock")
+            variant = self._sole("legacy-aura")
+            self.assertEqual(variant.price, Decimal("450.00"))
+            self.assertEqual(variant.stock, 6)
+        finally:
+            self._migrate(self._leaves())
+
     def test_backfill_rerun_reverse_and_reapply_are_idempotent(self):
         self._assert_backfill_node()
         try:

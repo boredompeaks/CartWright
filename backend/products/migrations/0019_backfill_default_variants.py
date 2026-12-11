@@ -44,35 +44,50 @@ def backfill_default_variants(apps, schema_editor):
     blank-SKU candidate already taken elsewhere walks to the next suffix
     instead of aborting the migration. A duplicate case-insensitive name
     cannot occur: the product had no rows to collide with "Default".
+
+    Deployment race: migrations run before the old backend restarts, so a
+    payment or staff PATCH can commit between candidate selection and the
+    insert. Each product row is therefore locked (``select_for_update``,
+    in id order) and re-read under the lock — variants re-checked and
+    price/stock copied from the locked row — with the lock held through
+    the insert (to the migration commit). Writers that lock or update the
+    parent row (payment capture, product PATCH) serialise on it. A
+    standalone variant-admin write does not take the parent lock, so
+    pause catalogue writes for the migration window.
     """
     product_model = apps.get_model("products", "products")
     variant_model = apps.get_model("products", "ProductVariant")
     alias = schema_editor.connection.alias
-    zero_variant_products = list(
-        product_model.objects.using(alias).filter(variants__isnull=True).order_by("id")
+    candidate_ids = list(
+        product_model.objects.using(alias)
+        .filter(variants__isnull=True)
+        .order_by("id")
+        .values_list("pk", flat=True)
     )
-    for product in zero_variant_products:
-        if variant_model.objects.using(alias).filter(product=product).exists():
-            continue
-        for candidate in _sku_candidates(
-            variant_model, product, _BACKFILL_VARIANT_NAME
-        ):
-            variant = variant_model(
-                product=product,
-                name=_BACKFILL_VARIANT_NAME,
-                sku=candidate,
-                price=product.price,
-                stock=product.stock,
-                is_active=True,
-            )
-            try:
-                with transaction.atomic(using=alias):
-                    variant.save(using=alias)
-            except IntegrityError as exc:
-                if "sku" not in str(exc):
-                    raise
+    for pk in candidate_ids:
+        with transaction.atomic(using=alias):
+            product = product_model.objects.using(alias).select_for_update().get(pk=pk)
+            if variant_model.objects.using(alias).filter(product=product).exists():
                 continue
-            break
+            for candidate in _sku_candidates(
+                variant_model, product, _BACKFILL_VARIANT_NAME
+            ):
+                variant = variant_model(
+                    product=product,
+                    name=_BACKFILL_VARIANT_NAME,
+                    sku=candidate,
+                    price=product.price,
+                    stock=product.stock,
+                    is_active=True,
+                )
+                try:
+                    with transaction.atomic(using=alias):
+                        variant.save(using=alias)
+                except IntegrityError as exc:
+                    if "sku" not in str(exc):
+                        raise
+                    continue
+                break
 
 
 class Migration(migrations.Migration):
