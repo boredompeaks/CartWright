@@ -110,6 +110,7 @@ class AuditEvent(models.Model):
         AUTH_THROTTLED = "auth.throttled", "Authentication request throttled"
         AUTH_EMAIL_VERIFIED = "auth.email_verified", "Email verified"
         AUTH_PASSWORD_RESET = "auth.password_reset", "Password reset"
+        AUTH_ACCOUNT_ERASED = "auth.account_erased", "Account erased"
         CATALOGUE_CREATED = "catalogue.created", "Catalogue item created"
         CATALOGUE_UPDATED = "catalogue.updated", "Catalogue item updated"
         CATALOGUE_DELETED = "catalogue.deleted", "Catalogue item deleted"

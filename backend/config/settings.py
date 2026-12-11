@@ -306,6 +306,11 @@ def _databases_from_url(url, debug):
             f"DATABASE_URL (see backend/.env.example), or run with "
             f"DJANGO_DEBUG=true for local development."
         )
+    try:  # Persistent connections; a malformed int falls back to 60.
+        config["CONN_MAX_AGE"] = int(os.getenv("DB_CONN_MAX_AGE", "60"))
+    except ValueError:
+        config["CONN_MAX_AGE"] = 60
+    config["CONN_HEALTH_CHECKS"] = _env_bool("DB_CONN_HEALTH_CHECKS", True)
     return {"default": config}
 
 
@@ -875,6 +880,14 @@ REST_FRAMEWORK = {
     # Envelops DRF exceptions before rendering; the middleware above owns only
     # ad-hoc returns, so each response is wrapped once.
     "EXCEPTION_HANDLER": "common.errors.error_envelope_exception_handler",
+    # ObjectJSONParser is DRF's JSONParser plus the #72 central guard: a
+    # non-object JSON body on a write reads as {} for every endpoint,
+    # guarded or not. Form/multipart keep DRF's parsers untouched.
+    "DEFAULT_PARSER_CLASSES": [
+        "common.parsers.ObjectJSONParser",
+        "rest_framework.parsers.FormParser",
+        "rest_framework.parsers.MultiPartParser",
+    ],
     # Endpoints opt in with a ``throttle_scope``; views without one are
     # unthrottled.
     "DEFAULT_THROTTLE_CLASSES": ("rest_framework.throttling.ScopedRateThrottle",),
