@@ -45,7 +45,13 @@ from django.conf import settings
 from django.contrib.auth.models import AnonymousUser, Group, User
 from django.core import signing
 from django.core.cache import cache
-from django.test import RequestFactory, SimpleTestCase, override_settings
+from django.db import connection
+from django.test import (
+    RequestFactory,
+    SimpleTestCase,
+    TransactionTestCase,
+    override_settings,
+)
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.settings import api_settings
@@ -55,6 +61,7 @@ from accounts import mfa_trust
 from accounts.admin import ADMIN_LOGIN_THROTTLE_MESSAGE, AdminLoginThrottle
 from accounts.models import TOTPDevice
 from accounts.serializers import StorefrontTokenObtainPairSerializer
+from accounts.views import _consume_code
 from common import qr, totp
 from common.models import AuditEvent
 from common.permissions import IsPrivilegedRole, is_privileged, requires_mfa
@@ -2016,3 +2023,91 @@ class MfaEnrollmentThrottleTests(ApiTestCase):
             self.assertEqual(limited.status_code, 429, limited.data)
             confirm = self.client.post("/api/accounts/mfa/confirm/", {}, format="json")
             self.assertEqual(confirm.status_code, 429, confirm.data)
+
+
+class TOTPConsumeRaceTests(TransactionTestCase):
+    """#61 slice: the same code raced concurrently succeeds exactly once.
+
+    PostgreSQL runs two real threads whose verifies are barrier-synced (both
+    verify against the pre-race watermark before either writes); SQLite has no
+    row locks, so there two stale device instances run in sequence -- the
+    interleaving a race produces -- per CouponUsageReservationRaceTests.
+    """
+
+    def test_same_code_consumed_concurrently_succeeds_exactly_once(self):
+        import threading
+
+        user = make_privileged("race-boss")
+        device = enroll_via_model(user)
+        other = enroll_via_model(make_privileged("race-other"), secret=RFC_SECRET)
+        base_counter = totp.now() // totp.STEP
+        at_time = base_counter * totp.STEP + 15
+        race_counter = base_counter + 1
+        code = totp.hotp(device.secret, race_counter)
+        results = []
+        pairs = []
+
+        def consume_from_thread():
+            try:
+                fresh = TOTPDevice.objects.get(pk=device.pk)
+                outcome = _consume_code(fresh, code)
+                results.append(outcome)
+                pairs.append((fresh, outcome))
+            except Exception as exc:  # surfaced by the assertion below
+                results.append(exc)
+            finally:
+                connection.close()
+
+        with mock.patch.object(totp, "now", return_value=at_time):
+            if connection.vendor == "postgresql":
+                barrier = threading.Barrier(2)
+                real_verify = totp.verify_code
+
+                def synced_verify(*args, **kwargs):
+                    barrier.wait(timeout=10)
+                    return real_verify(*args, **kwargs)
+
+                with mock.patch.object(totp, "verify_code", synced_verify):
+                    threads = [
+                        threading.Thread(target=consume_from_thread) for _ in range(2)
+                    ]
+                    for thread in threads:
+                        thread.start()
+                    for thread in threads:
+                        thread.join(timeout=20)
+                self.assertFalse(
+                    [t for t in threads if t.is_alive()], "a race thread hung"
+                )
+            else:
+                stale_pair = [TOTPDevice.objects.get(pk=device.pk) for _ in range(2)]
+                pairs = [(stale, _consume_code(stale, code)) for stale in stale_pair]
+                results = [outcome for _, outcome in pairs]
+
+            self.assertEqual(results.count(race_counter), 1, results)
+            self.assertEqual(results.count(None), 1, results)
+            winner = [inst for inst, outcome in pairs if outcome == race_counter][0]
+            self.assertEqual(winner.last_used_counter, race_counter)
+            device.refresh_from_db()
+            self.assertEqual(device.last_used_counter, race_counter)
+
+            # Blind probes: replay and wrong code rejected, watermark unmoved.
+            fresh = TOTPDevice.objects.get(pk=device.pk)
+            self.assertIsNone(_consume_code(fresh, code))
+            fresh = TOTPDevice.objects.get(pk=device.pk)
+            wrong = totp.hotp(device.secret, race_counter + 5)
+            self.assertIsNone(_consume_code(fresh, wrong))
+            device.refresh_from_db()
+            self.assertEqual(device.last_used_counter, race_counter)
+
+            # Other device unaffected: its own code still consumes once.
+            other_code = totp.hotp(other.secret, race_counter)
+            fresh_other = TOTPDevice.objects.get(pk=other.pk)
+            self.assertEqual(_consume_code(fresh_other, other_code), race_counter)
+
+        # Watermark monotonic: the next step's code advances it, never back.
+        with mock.patch.object(totp, "now", return_value=at_time + totp.STEP):
+            next_code = totp.hotp(device.secret, race_counter + 1)
+            fresh = TOTPDevice.objects.get(pk=device.pk)
+            self.assertEqual(_consume_code(fresh, next_code), race_counter + 1)
+            device.refresh_from_db()
+            self.assertEqual(device.last_used_counter, race_counter + 1)
