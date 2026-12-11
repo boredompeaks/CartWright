@@ -317,9 +317,12 @@ def lock_available_products(lines, *, exclude_order=None):
         demanded[target_key] = demanded.get(target_key, 0) + wanted
 
     def variant_raw(variant):
+        # task: PR174-delta1
+        # A NULL hold belongs to the sole ACTIVE variant, never to a retired
+        # row: attributing it to both double-counts it in the aggregate.
         holds = live_holds.get((variant.product_id, variant.pk), 0)
         rows = variants_by_product.get(variant.product_id, [])
-        if len([row for row in rows if row.is_active]) == 1:
+        if variant.is_active and len([row for row in rows if row.is_active]) == 1:
             holds += live_holds.get((variant.product_id, None), 0)
         return variant.stock - holds
 
@@ -387,6 +390,14 @@ def commit_order_sale(order, *, actor=None):
                 locked_order.payment_status,
             )
             return
+
+        # task: PR174-delta1
+        # Empty the linked cart before locking products/variants: the sign-in
+        # merge takes cart-item rows then the variant FK (no retry -> 500).
+        # Scoped and idempotent; the sale's atomic block rolls it back together.
+        linked_cart = Cart.objects.filter(order=locked_order).first()
+        if linked_cart is not None:
+            linked_cart.items.all().delete()
 
         # Re-read here, not taken from the caller, so the line set and the
         # decrement set are the same list by construction.
@@ -474,16 +485,6 @@ def commit_order_sale(order, *, actor=None):
                 note=f"Order #{locked_order.id}",
                 created_by=actor,
             )
-
-        # Empty the linked cart in this transaction, only past the payment
-        # guard above. Deliberately NOT select_for_update: checkout holds the
-        # cart row and then waits for the coupon, so taking the cart lock here
-        # (after the coupon) is the ABBA deadlock. The delete is scoped to this
-        # order's cart and idempotent; cart writes do not all take the row lock
-        # anyway, and filter().first() makes a missing cart a no-op.
-        linked_cart = Cart.objects.filter(order=locked_order).first()
-        if linked_cart is not None:
-            linked_cart.items.all().delete()
 
     emit(
         ORDER_SALE_COMMITTED,

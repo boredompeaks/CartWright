@@ -4304,6 +4304,21 @@ class ReservationLifecycleTests(OrderTestBase):
         self.assertEqual(hold.status, StockReservation.Status.ACTIVE)
         self.assertGreater(hold.expires_at, timezone.now() + timedelta(seconds=800))
 
+    def test_mint_retargets_the_surviving_holds_variant(self):
+        """The survivor is keyed (order, product): a stale hold on another
+        variant is re-targeted, never a DoesNotExist 500."""
+        order = self.create_order()
+        hold = order.stock_reservations.get()
+        line = order.items.get()
+        StockReservation.objects.filter(pk=hold.pk).update(variant=None)
+        _mint_order_reservations(
+            order, order.items.select_related("product").all(), self.buyer
+        )
+        hold.refresh_from_db()
+        self.assertEqual(order.stock_reservations.count(), 1)
+        self.assertEqual(hold.variant_id, line.variant_id)
+        self.assertEqual(hold.status, StockReservation.Status.ACTIVE)
+
     def test_verify_converts_active_holds_into_committed_sales(self):
         """Confirmation converts the holds; the decrement and its SALE ledger row stay the stock authority, and a replayed verify cannot convert twice."""
         _, order, payload = self._checkout_and_pay()

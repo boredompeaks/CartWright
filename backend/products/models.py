@@ -374,6 +374,12 @@ class products(models.Model):
             status=StockReservation.Status.ACTIVE,
             expires_at__gt=now,
         )
+        # task: PR174-delta1
+        # A retired variant's stock is outside the active sum, so its hold
+        # must not narrow it too; NULL holds stay aggregate-attributed.
+        holds = holds.filter(
+            models.Q(variant__isnull=True) | models.Q(variant__is_active=True)
+        )
         if exclude_order is not None:
             holds = holds.exclude(order=exclude_order)
         reserved = holds.aggregate(total=models.Sum("quantity"))["total"] or 0
@@ -488,25 +494,26 @@ class ProductVariant(models.Model):
 
         ``safety_stock`` is deliberately not subtracted here — it stays a
         product-level aggregate (see ``products.available_to_sell``).
-        Pre-flip legacy holds (``variant`` NULL) on a sole-variant product
-        are attributed to that variant, since they reserved its units
-        before holds were variant-keyed; on a multi-variant product a
-        legacy hold belongs to no variant and only narrows the aggregate.
+        Pre-flip legacy holds (``variant`` NULL) are attributed to the sole
+        ACTIVE variant, since they reserved its units before holds were
+        variant-keyed; with no or several active variants a legacy hold
+        belongs to no variant and only narrows the aggregate.
         """
         now = at if at is not None else timezone.now()
-        if self.product.variants.count() == 1:
-            holds = StockReservation.objects.filter(
-                status=StockReservation.Status.ACTIVE,
-                expires_at__gt=now,
-            ).filter(
+        live = StockReservation.objects.filter(
+            status=StockReservation.Status.ACTIVE,
+            expires_at__gt=now,
+        )
+        # task: PR174-delta1
+        # Keys on the active count, the same rule the sale's lock check uses;
+        # a retired row never inherits a NULL hold.
+        if self.is_active and self.product.variants.filter(is_active=True).count() == 1:
+            holds = live.filter(
                 models.Q(variant=self)
                 | models.Q(variant__isnull=True, product=self.product)
             )
         else:
-            holds = self.stock_reservations.filter(
-                status=StockReservation.Status.ACTIVE,
-                expires_at__gt=now,
-            )
+            holds = live.filter(variant=self)
         if exclude_order is not None:
             holds = holds.exclude(order=exclude_order)
         reserved = holds.aggregate(total=models.Sum("quantity"))["total"] or 0

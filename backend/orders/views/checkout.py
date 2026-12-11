@@ -314,14 +314,17 @@ def _mint_order_reservations(order, lines, user):
                 )
         except IntegrityError:
             # The (order, product) unique constraint is the authority: a replay
-            # re-targets the existing hold instead of double-counting stock.
+            # re-targets the survivor, variant included, not just its quantity.
             reservation = StockReservation.objects.select_for_update().get(
-                order=order, product=line.product, variant=line.variant
+                order=order, product=line.product
             )
+            reservation.variant = line.variant
             reservation.quantity = line.quantity
             reservation.expires_at = StockReservation.expiry_from_now()
             reservation.status = StockReservation.Status.ACTIVE
-            reservation.save(update_fields=["quantity", "expires_at", "status"])
+            reservation.save(
+                update_fields=["variant", "quantity", "expires_at", "status"]
+            )
 
 
 def _resolve_checkout_cart(request):

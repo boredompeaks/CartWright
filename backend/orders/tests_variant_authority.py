@@ -16,6 +16,7 @@ Named invariants (literal oracles):
 """
 
 import threading
+import time
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -512,6 +513,22 @@ class InventoryLockPinTests(ApiTestCase):
             lock_available_products([_line(product.id, sole.id, 2)])
         self.assertEqual(caught.exception.available, 1)
 
+    def test_inactive_demanded_variant_does_not_inherit_legacy_null_hold(self):
+        """A NULL hold belongs to the sole ACTIVE variant, never to a retired
+        row the aggregate then counts twice (short ATS -> false 409 held)."""
+        product = self.make_product(name="Retired Held", price="10.00", stock=10)
+        active = product.variants.get()
+        active.stock = 5
+        active.save(update_fields=["stock"])
+        retired = self.make_variant(
+            product=product, name="Retired", price="10.00", stock=5, is_active=False
+        )
+        self._rival_hold(product, 3, variant=None)
+        with self.assertRaises(StockUnavailable) as caught:
+            lock_available_products([_line(product.id, retired.id, 6)])
+        self.assertEqual(caught.exception.requested, 6)
+        self.assertEqual(caught.exception.available, 5)
+
     def test_multi_variant_legacy_hold_narrows_aggregate_only(self):
         product = self.make_product(name="Agg Rose", price="10.00", stock=20)
         variant_a = product.variants.get()
@@ -630,6 +647,111 @@ class InventoryLockPinTests(ApiTestCase):
                 ]
             )
         self.assertEqual(caught.exception.product_id, lower.id)
+
+
+@tag("orders")
+class AvailableToSellAgreementTests(ApiTestCase):
+    """One attribution rule for the two public ATS readers.
+
+    A variant hold belongs to its variant row; a NULL-variant hold belongs
+    to the sole ACTIVE variant when there is exactly one, else to the
+    product aggregate; a retired variant's hold reserves nothing sellable.
+    """
+
+    _counter = 0
+
+    def _hold(self, product, quantity, variant=None):
+        type(self)._counter += 1
+        suffix = type(self)._counter
+        user = self.make_user(f"ats-{suffix}")
+        order = Order.objects.create(
+            user=user,
+            full_name="ATS Buyer",
+            phone="9876543210",
+            address="1 Test Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("10.00"),
+        )
+        return StockReservation.objects.create(
+            product=product,
+            variant=variant,
+            order=order,
+            owner=user,
+            quantity=quantity,
+            expires_at=timezone.now() + timedelta(seconds=900),
+        )
+
+    def test_null_hold_matrix_agrees_between_product_and_variant_ats(self):
+        for active_count in (0, 1, 2):
+            for retired_present in (False, True):
+                for null_hold in (0, 3):
+                    with self.subTest(
+                        active=active_count, retired=retired_present, null=null_hold
+                    ):
+                        product = self.make_product(
+                            name=f"M{active_count}{retired_present}{null_hold}",
+                            price="10.00",
+                            stock=0,
+                        )
+                        sole = product.variants.get()
+                        sole.stock = 5
+                        sole.save(update_fields=["stock"])
+                        for index in range(active_count - 1):
+                            self.make_variant(
+                                product=product,
+                                name=f"Active{index}",
+                                price="10.00",
+                                stock=4,
+                            )
+                        if active_count == 0:
+                            sole.is_active = False
+                            sole.save(update_fields=["is_active"])
+                        if retired_present:
+                            self.make_variant(
+                                product=product,
+                                name="Retired",
+                                price="1.00",
+                                stock=7,
+                                is_active=False,
+                            )
+                        if null_hold:
+                            self._hold(product, null_hold, None)
+
+                        active = list(product.variants.filter(is_active=True))
+                        self.assertEqual(
+                            product.available_to_sell(),
+                            sum(v.stock for v in active) - null_hold,
+                        )
+                        for variant in product.variants.all():
+                            attributed = (
+                                null_hold
+                                if variant.is_active and len(active) == 1
+                                else 0
+                            )
+                            self.assertEqual(
+                                variant.available_to_sell(),
+                                variant.stock - attributed,
+                                (variant.name, active_count),
+                            )
+                        variant_sum = sum(v.available_to_sell() for v in active)
+                        if len(active) != 1:
+                            variant_sum -= null_hold
+                        self.assertEqual(product.available_to_sell(), variant_sum)
+
+    def test_retired_variant_hold_does_not_narrow_the_active_pool(self):
+        product = self.make_product(name="Retired Hold", price="10.00", stock=10)
+        active = product.variants.get()
+        active.stock = 5
+        active.save(update_fields=["stock"])
+        retired = self.make_variant(
+            product=product, name="Retired", price="1.00", stock=7, is_active=False
+        )
+        self._hold(product, 4, retired)
+        self.assertEqual(product.available_to_sell(), 5)
+        self.assertEqual(active.available_to_sell(), 5)
+        self.assertEqual(retired.available_to_sell(), 3)
 
 
 @tag("orders")
@@ -853,6 +975,127 @@ class VariantOversellRaceTests(TransactionTestCase):
         self.assertEqual(movement.variant_id, self.variant_b.id)
         self.assertEqual(movement.delta, -1)
         self.assertEqual(movement.stock_after, 0)
+
+    def test_sale_and_sign_in_merge_do_not_deadlock(self):
+        """The real merge_session_cart_into_user_cart against the real sale.
+
+        The sale pauses at its linked-cart clear; the merge then adopts a
+        variant onto the target line (FK KEY SHARE) while holding the
+        cart-item row. If the sale already holds the product/variant locks,
+        the two form an ABBA cycle and the merge -- with no retry -- 500s on
+        sign-in. With one lock order (cart items before product/variant) the
+        merge finishes first and neither path errors.
+        """
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL row-lock contention")
+        from cart.services import merge_session_cart_into_user_cart
+
+        user = User.objects.create_user(
+            username="merge-race",
+            email="merge-race@example.com",
+            password="S3cure-Passphrase!",
+        )
+        order = Order.objects.create(
+            user=user,
+            full_name="Merge Buyer",
+            phone="9876543210",
+            address="1 Test Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("10.00"),
+        )
+        OrderItem.objects.create(
+            order=order,
+            product=self.product,
+            product_name=self.product.name,
+            variant=self.variant_a,
+            price=Decimal("10.00"),
+            quantity=1,
+            subtotal=Decimal("10.00"),
+        )
+        target = Cart.objects.create(user=user)
+        target.order = order
+        target.save(update_fields=["order"])
+        CartItem.objects.create(
+            cart=target, product=self.product, variant=None, quantity=1
+        )
+        session_key = "merge-race-session"
+        source = Cart.objects.create(session_id=session_key)
+        CartItem.objects.create(
+            cart=source, product=self.product, variant=self.variant_b, quantity=1
+        )
+        request = SimpleNamespace(
+            user=user, session=SimpleNamespace(session_key=session_key)
+        )
+
+        sale_ready = threading.Event()
+        release_sale = threading.Event()
+        errors = {}
+        real_filter = Cart.objects.filter
+
+        class PausedCart:
+            class objects:
+                @staticmethod
+                def filter(*args, **kwargs):
+                    sale_ready.set()
+                    release_sale.wait(timeout=15)
+                    return real_filter(*args, **kwargs)
+
+        def sale_side():
+            close_old_connections()
+            try:
+                with mock.patch("orders.inventory.Cart", PausedCart):
+                    commit_order_sale(order)
+            except Exception as exc:  # noqa: BLE001 - surfaced below
+                errors["sale"] = repr(exc)
+            finally:
+                close_old_connections()
+
+        def merge_side():
+            close_old_connections()
+            try:
+                merge_session_cart_into_user_cart(request, user)
+            except Exception as exc:  # noqa: BLE001 - surfaced below
+                errors["merge"] = repr(exc)
+            finally:
+                close_old_connections()
+
+        sale_thread = threading.Thread(target=sale_side)
+        merge_thread = threading.Thread(target=merge_side)
+        sale_thread.start()
+        self.assertTrue(
+            sale_ready.wait(timeout=15), "sale never reached its cart clear"
+        )
+        merge_thread.start()
+        # Release once the merge is done (consistent order) or observed
+        # blocked on a lock (the cycle), never on a sleep.
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and merge_thread.is_alive():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() "
+                    "AND wait_event_type = 'Lock'"
+                )
+                if cursor.fetchone()[0]:
+                    break
+            time.sleep(0.01)
+        release_sale.set()
+        sale_thread.join(timeout=30)
+        merge_thread.join(timeout=30)
+        self.assertFalse(
+            sale_thread.is_alive() or merge_thread.is_alive(), "a thread hung"
+        )
+        deadlocked = any(
+            "deadlock" in message.lower() or "40P01" in message
+            for message in errors.values()
+        )
+        self.assertFalse(deadlocked, f"REAL sale/merge deadlock: {errors}")
+        self.assertEqual(errors, {})
+        self.variant_a.refresh_from_db()
+        self.assertEqual(self.variant_a.stock, 4)
+        self.assertEqual(CartItem.objects.filter(cart=target).count(), 0)
 
 
 @tag("orders")
