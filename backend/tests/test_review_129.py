@@ -84,11 +84,20 @@ class ReviewDerivedPriceTests(ApiTestCase):
 
     def test_checkout_charges_the_public_minimum_active_variant_price(self):
         product = self.make_product(name="Review Matrix", price="30.00", stock=10)
-        self.make_variant(product=product, name="Small", price="10.00", stock=1)
+        small = self.make_variant(product=product, name="Small", price="10.00", stock=5)
         self.make_variant(product=product, name="Large", price="20.00", stock=1)
         # Product-only edit: the multi-variant rows stay the authority.
         products.objects.filter(pk=product.pk).update(price=Decimal("99.00"))
-        self.seed_session_cart([(product, 2)])
+        # Post-flip the line names the minimum-priced variant explicitly
+        # (a product-only legacy line on a multi-variant product is
+        # ambiguous); its own price is the displayed minimum.
+        self.client.get("/api/cart/")
+        res = self.client.post(
+            "/api/cart/",
+            {"product_id": product.id, "variant_id": small.id, "quantity": 2},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201, res.data)
 
         res = self.checkout()
 
@@ -209,7 +218,14 @@ class ReviewVariantGateTests(ApiTestCase):
 
     def test_a_single_variant_product_is_refused_when_its_variant_is_retired(self):
         self.product.variants.update(is_active=False)
-        self.seed_session_cart([(self.product, 1)])
+        # Seed the line directly: the cart gate now reads active-variant
+        # stock, so the API add itself would (correctly) refuse first.
+        self.client.get("/api/cart/")
+        from cart.models import CartItem
+
+        CartItem.objects.create(
+            cart=self.current_cart(), product=self.product, quantity=1
+        )
 
         res = self.checkout()
 

@@ -15,6 +15,7 @@ from common.testing import (
 )
 from orders.models import Order
 from orders.views import checkout as checkout_views
+from products.models import products
 
 
 class LogLevelEnvTests(SimpleTestCase):
@@ -190,8 +191,8 @@ class VerifyPaymentLogTests(ApiTestCase):
         self.razorpay_mock()
         self._start_payment(order_id)
         self.product.refresh_from_db()
-        self.product.stock = 0
-        self.product.save(update_fields=["stock"])
+        products.objects.filter(pk=self.product.pk).update(stock=0)
+        self.product.variants.update(stock=0)
         with self.assertLogs("orders.views", level="INFO") as logs:
             res = self._verify(order_id)
         self.assertEqual(res.status_code, 409, res.data)

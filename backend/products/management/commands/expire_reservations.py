@@ -10,7 +10,12 @@ from django.core.management.base import BaseCommand
 from django.db import transaction
 from django.utils import timezone
 
-from products.models import StockMovement, StockReservation, products
+from products.models import (
+    ProductVariant,
+    StockMovement,
+    StockReservation,
+    products,
+)
 
 
 class Command(BaseCommand):
@@ -45,20 +50,43 @@ class Command(BaseCommand):
             StockReservation.objects.filter(
                 status=StockReservation.Status.ACTIVE,
                 expires_at__lte=now,
-            ).values("id", "product_id", "order_id", "quantity")
+            ).values("id", "product_id", "variant_id", "order_id", "quantity")
         )
         if not stale:
             return 0
 
-        by_product = {}
+        by_sale_unit = {}
         for row in stale:
-            by_product.setdefault(row["product_id"], []).append(row)
+            key = (row["product_id"], row["variant_id"])
+            by_sale_unit.setdefault(key, []).append(row)
 
         released = 0
         with transaction.atomic():
-            for product_id in sorted(by_product):
-                rows = by_product[product_id]
+            for product_id, variant_id in sorted(
+                by_sale_unit, key=lambda key: (key[0], key[1] or 0)
+            ):
+                rows = by_sale_unit[(product_id, variant_id)]
                 product = products.objects.select_for_update().get(pk=product_id)
+                variant = None
+                if variant_id is not None:
+                    variant = (
+                        ProductVariant.objects.select_for_update()
+                        .filter(pk=variant_id, product_id=product_id)
+                        .first()
+                    )
+                else:
+                    # task: PR174-delta2
+                    # A NULL hold belongs to the sole ACTIVE variant (inventory's
+                    # rule); lock rows ascending to keep the product -> variant
+                    # order the sale writer takes, and attribute the release to it.
+                    variant_rows = list(
+                        ProductVariant.objects.select_for_update()
+                        .filter(product_id=product_id)
+                        .order_by("id")
+                    )
+                    active = [row for row in variant_rows if row.is_active]
+                    if len(active) == 1:
+                        variant = active[0]
                 flipped = StockReservation.objects.filter(
                     pk__in=[row["id"] for row in rows],
                     status=StockReservation.Status.ACTIVE,
@@ -66,24 +94,27 @@ class Command(BaseCommand):
                 ).update(status=StockReservation.Status.EXPIRED)
                 released += flipped
                 if flipped:
-                    self._record_release(product, rows)
+                    self._record_release(product, variant, rows)
         return released
 
     @staticmethod
-    def _record_release(product, rows):
-        """One ledger row per affected product, with delta 0 by design.
+    def _record_release(product, variant, rows):
+        """One ledger row per expired hold group, keyed by effective variant.
 
         A hold never left on-hand stock — it gated available-to-sell only —
         so the row records units returning to the pool, gated on the locked
-        on-hand, with no actor because the sweep is a system action.
+        on-hand (the variant's, post-flip; the product column only for a
+        variant-less legacy hold), with no actor because the sweep is a
+        system action.
         """
         refs = ", ".join(f"#{row['order_id']}" for row in rows)
         units = sum(row["quantity"] for row in rows)
         StockMovement.objects.create(
             product=product,
+            variant=variant,
             delta=0,
             reason=StockMovement.Reason.CORRECTION,
-            stock_after=product.stock,
+            stock_after=variant.stock if variant is not None else product.stock,
             note=(
                 f"Expired checkout holds released (orders {refs}): "
                 f"{units} unit(s) back to available-to-sell; on-hand "

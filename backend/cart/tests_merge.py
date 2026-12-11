@@ -89,8 +89,7 @@ class CartMergeOnLoginTests(ApiTestCase):
         self.assertEqual(cart.items.get(product=self.product).quantity, 1)
 
     def test_merge_caps_quantity_at_stock(self):
-        self.product.stock = 3
-        self.product.save(update_fields=["stock"])
+        self.product.variants.update(stock=3)
         _, token = self.api_login("buyer")
         self.seed_session_cart([(self.product, 2)])
         self.client.credentials()
@@ -143,8 +142,7 @@ class CartMergeOnLoginTests(ApiTestCase):
         sold_out = self.make_product(name="Sold Out", price="100.00", stock=0)
         _, token = self.api_login("buyer")
         self.seed_session_cart([(self.product, 1)])
-        self.product.stock = 0
-        self.product.save(update_fields=["stock"])
+        self.product.variants.update(stock=0)
         self.client.credentials()
         res = self.client.get("/api/cart/")
         self.assertEqual(res.status_code, 200, res.data)

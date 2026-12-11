@@ -45,22 +45,46 @@ def _merge_items(source, target):
 
     Quantities sum, capped at current stock; the cap is advisory (capture
     re-checks the sum), and a line capped to zero is dropped rather than stored.
+    Post-flip the cap is the bought variant's stock when the line names
+    one (falling back to the target line's variant, then the aggregate);
+    a same-product/different-variant collision folds into the existing
+    target line rather than minting a second line the unique constraint
+    would refuse.
     """
-    for item in source.items.select_related("product"):
-        existing = CartItem.objects.filter(cart=target, product=item.product).first()
+    for item in source.items.select_related("product", "variant"):
+        existing = CartItem.objects.filter(
+            cart=target, product=item.product, variant=item.variant
+        ).first()
+        if existing is None:
+            existing = CartItem.objects.filter(
+                cart=target, product=item.product
+            ).first()
         wanted = item.quantity + (existing.quantity if existing else 0)
-        quantity = min(wanted, item.product.stock)
+        if existing is not None and existing.variant_id is not None:
+            cap = existing.variant.stock
+        elif item.variant_id is not None:
+            cap = item.variant.stock
+        else:
+            cap = item.product.sellable_stock()
+        quantity = min(wanted, cap)
         if quantity <= 0:
             if existing is not None:
                 existing.delete()
             continue
         if existing is None:
             CartItem.objects.create(
-                cart=target, product=item.product, quantity=quantity
+                cart=target,
+                product=item.product,
+                variant=item.variant,
+                quantity=quantity,
             )
         else:
             existing.quantity = quantity
-            existing.save(update_fields=["quantity"])
+            if existing.variant_id is None and item.variant_id is not None:
+                existing.variant = item.variant
+                existing.save(update_fields=["quantity", "variant"])
+            else:
+                existing.save(update_fields=["quantity"])
 
 
 def merge_session_cart_into_user_cart(request, user):

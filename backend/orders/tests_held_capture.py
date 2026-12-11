@@ -135,6 +135,7 @@ class VerifyHeldBindTests(WebhookTestCase):
         product = self.add_item(order, quantity=4)
         hold = self.hold_for(order, product, quantity=4)
         products.objects.filter(pk=product.pk).update(stock=1)
+        product.variants.update(stock=1)
         self._login_and_mock(order)
 
         res = self._verify(order)
@@ -168,6 +169,7 @@ class VerifyHeldBindTests(WebhookTestCase):
         self.add_item(order, product=product, quantity=2)
         hold = self.hold_for(order, product, quantity=4)
         products.objects.filter(pk=product.pk).update(stock=3)
+        product.variants.update(stock=3)
         self._login_and_mock(order)
 
         res = self._verify(order)
@@ -177,7 +179,7 @@ class VerifyHeldBindTests(WebhookTestCase):
         hold.refresh_from_db()
         self.assertEqual(hold.status, StockReservation.Status.RELEASED)
         product.refresh_from_db()
-        self.assertEqual(product.stock, 3)
+        self.assertEqual(product.variants.get().stock, 3)
         self.assertEqual(StockMovement.objects.count(), 0)
         audit = AuditEvent.objects.get(
             event_type=AuditEvent.EventType.PAYMENT_STOCK_CONFLICT
@@ -317,6 +319,7 @@ class VerifyHeldBindTests(WebhookTestCase):
         product = self.add_item(order, quantity=4)
         self.hold_for(order, product, quantity=4)
         products.objects.filter(pk=product.pk).update(stock=1)
+        product.variants.update(stock=1)
         client_mock = self._login_and_mock(order)
         res = self._verify(order)
         self.assertEqual(res.status_code, 409, res.data)
@@ -417,6 +420,7 @@ class HeldFulfilmentGateTests(WebhookTestCase):
         product = self.add_item(order, quantity=4)
         hold = self.hold_for(order, product, quantity=4)
         products.objects.filter(pk=product.pk).update(stock=1)
+        product.variants.update(stock=1)
         self.api_login()
         client_mock = self.razorpay_mock(order_id=order.razorpay_order_id)
         res = self._verify(order)
@@ -568,6 +572,7 @@ class HeldBindRefundScaleTests(WebhookTestCase):
         product = self.add_item(order, quantity=4)
         self.hold_for(order, product, quantity=4)
         products.objects.filter(pk=product.pk).update(stock=1)
+        product.variants.update(stock=1)
         self.api_login(username)
         self.razorpay_mock(order_id=order.razorpay_order_id)
         self.deliver(

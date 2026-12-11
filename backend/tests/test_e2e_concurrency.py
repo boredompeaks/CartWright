@@ -75,6 +75,7 @@ class OversellRaceTests(ApiTestCase):
             expires_at=timezone.now() - timedelta(seconds=1)
         )
         Product.objects.filter(pk=product.pk).update(stock=1)
+        product.variants.update(stock=1)
 
         client_mock = self.razorpay_mock()
         client_mock.order.create.side_effect = [
@@ -121,7 +122,8 @@ class OversellRaceTests(ApiTestCase):
         self.assertEqual(statuses[order_ids["alice"]], "confirmed")
         self.assertEqual(statuses[order_ids["bob"]], "pending")
         product.refresh_from_db()
-        self.assertEqual(product.stock, 0)
+        self.assertEqual(product.variants.get().stock, 0)
+        self.assertEqual(product.stock, 1)
 
         alice_hold = Order.objects.get(id=order_ids["alice"]).stock_reservations.get()
         bob_hold = Order.objects.get(id=order_ids["bob"]).stock_reservations.get()
@@ -697,7 +699,7 @@ class CouponRaceTests(ApiTestCase):
         self.assertEqual(order.discount_amount, Decimal("100.00"))
         self.assertEqual(order.total_amount, Decimal("100.00"))
         product.refresh_from_db()
-        self.assertEqual(product.stock, 4)
+        self.assertEqual(product.variants.get().stock, 4)
 
 
 @tag("e2e")

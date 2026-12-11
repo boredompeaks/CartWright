@@ -101,7 +101,7 @@ class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
         self.assertEqual(order.status, "confirmed")
         self.assertEqual(order.payment_status, "captured")
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 8)
+        self.assertEqual(self.product.variants.get().stock, 8)
         coupon.refresh_from_db()
         self.assertEqual(coupon.used_count, 1)
         self.assertEqual(
@@ -572,7 +572,7 @@ class GuestOrderNullUserPathTests(GuestOrderRowTestBase):
         # guest order decrements stock and writes its ledger row exactly as a callback would.
         line = order.items.get()
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 10 - line.quantity)
+        self.assertEqual(self.product.variants.get().stock, 10 - line.quantity)
         movement = StockMovement.objects.get()
         self.assertEqual(movement.reason, StockMovement.Reason.SALE)
         self.assertEqual(movement.delta, -line.quantity)

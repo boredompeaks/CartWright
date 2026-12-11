@@ -221,6 +221,7 @@ class LifecycleSiteTests(_RegistryCleanup, WebhookTestCase):
         product = self.add_item(order, quantity=4)
         self.hold_for(order, product, quantity=4)
         products.objects.filter(pk=product.pk).update(stock=1)
+        product.variants.update(stock=1)
         order.razorpay_order_minor_units = 120050
         order.save(update_fields=["razorpay_order_minor_units"])
         held_seen = self._collect("payment.capture_held")
@@ -289,6 +290,7 @@ class LifecycleSiteTests(_RegistryCleanup, WebhookTestCase):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
         products.objects.filter(pk=product.pk).update(stock=1)
+        product.variants.update(stock=1)
         held_seen = self._collect("payment.capture_held")
         with self.captureOnCommitCallbacks(execute=True):
             res = self.deliver(self.capture_event(order), event_id="evt_LIFE2")
@@ -354,6 +356,7 @@ class LifecycleSiteTests(_RegistryCleanup, WebhookTestCase):
         product = self.add_item(order, quantity=4)
         self.hold_for(order, product, quantity=4)
         products.objects.filter(pk=product.pk).update(stock=1)
+        product.variants.update(stock=1)
         order.razorpay_order_minor_units = 120050
         order.save(update_fields=["razorpay_order_minor_units"])
         self.api_login()

@@ -303,9 +303,10 @@ class ProductVariantWriteContractTests(ApiTestCase):
         self.assertIsNone(large.price)
         self.assertEqual(large.stock, 3)
         self.assertTrue(large.sku)
-        # The legacy columns are a write-through cache of the variant rows now.
-        self.assertEqual(product.price, Decimal("5.50"))
-        self.assertEqual(product.stock, 5)
+        # Post-flip the legacy columns are frozen at the submitted
+        # opening values; the variant rows carry 5.50 / 5.
+        self.assertEqual(product.price, Decimal("99.00"))
+        self.assertEqual(product.stock, 9)
 
     def test_staff_patch_replaces_the_variant_set(self):
         product = self.make_product(name="Patch Rose", price="30.00", stock=3)
@@ -416,7 +417,8 @@ class ProductVariantWriteContractTests(ApiTestCase):
         self.assertEqual(res.data.get("variant_count"), 1)
         product = products.objects.get(slug=res.data.get("slug"))
         self.assertEqual(product.price, Decimal("88.00"))
-        self.assertEqual(product.stock, 0)
+        # Frozen at the submitted opening stock (4), not the variant's 0.
+        self.assertEqual(product.stock, 4)
 
     def test_duplicate_variant_names_are_rejected_with_400(self):
         payload = write_payload("Duplicate Rose")

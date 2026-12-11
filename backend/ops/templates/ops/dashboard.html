@@ -142,7 +142,7 @@
           <thead><tr><th>Product</th><th>Stock</th><th></th></tr></thead>
           <tbody>
             {% for p in low_stock_items %}
-              <tr><td>{{ p.name }}</td><td>{{ p.stock }}</td><td><a href="/admin/products/products/{{ p.pk }}/change/">edit</a></td></tr>
+              <tr><td>{{ p.name }}</td><td>{{ p.sellable }}</td><td><a href="/admin/products/products/{{ p.pk }}/change/">edit</a></td></tr>
             {% empty %}
               <tr><td colspan="3">Nothing running low.</td></tr>
             {% endfor %}

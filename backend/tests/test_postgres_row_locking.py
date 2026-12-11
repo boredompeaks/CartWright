@@ -273,5 +273,5 @@ class VerifyLocksWhatItMutatesTests(ApiTestCase):
         order.refresh_from_db()
         self.assertEqual(order.status, "confirmed")
         product.refresh_from_db()
-        self.assertEqual(product.stock, 1)
+        self.assertEqual(product.variants.get().stock, 1)
         self.assertEqual(Coupon.objects.count(), 0)

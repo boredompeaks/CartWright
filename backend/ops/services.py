@@ -5,12 +5,43 @@ from datetime import timedelta
 from decimal import Decimal
 
 from django.conf import settings
-from django.db.models import Count, F, OuterRef, Subquery, Sum, Value
+from django.db.models import (
+    Case,
+    Count,
+    F,
+    IntegerField,
+    OuterRef,
+    Q,
+    Subquery,
+    Sum,
+    Value,
+    When,
+)
 from django.db.models.functions import Coalesce, Greatest
 
 from common.money import quantize_money
 
 logger = logging.getLogger(__name__)
+
+
+def sellable_queryset():
+    """Products annotated with ``sellable``: active-variant stock summed
+    (#108/#130 post-flip authority), falling back to the legacy column
+    only for products with no variant rows at all. A product whose
+    variants are all inactive is sellable 0, never its frozen legacy
+    count."""
+    from products.models import products
+
+    return products.objects.annotate(
+        _variant_sum=Sum("variants__stock", filter=Q(variants__is_active=True)),
+        _variant_count=Count("variants"),
+    ).annotate(
+        sellable=Case(
+            When(_variant_count__gt=0, then=Coalesce(F("_variant_sum"), Value(0))),
+            default=F("stock"),
+            output_field=IntegerField(),
+        )
+    )
 
 
 def _low_stock_threshold() -> int:
@@ -197,7 +228,6 @@ def get_health() -> dict:
     """Cheap checks only — no network calls, safe to poll."""
     from cart.models import Cart
     from orders.models import Order
-    from products.models import products
 
     checks = _channel_status_checks()
     try:
@@ -227,8 +257,10 @@ def get_health() -> dict:
         _notification_pipeline_healthy() if checks["database"] else False
     )
     if checks["database"]:
-        low_stock = products.objects.filter(stock__gt=0, stock__lte=threshold).count()
-        out_of_stock = products.objects.filter(stock=0).count()
+        low_stock = (
+            sellable_queryset().filter(sellable__gt=0, sellable__lte=threshold).count()
+        )
+        out_of_stock = sellable_queryset().filter(sellable=0).count()
 
     return {
         "status": (
@@ -253,20 +285,18 @@ def get_health() -> dict:
 
 def _alert_rows(queryset):
     """Render low/out-of-stock products as the alert payload dicts."""
-    return [{"id": row.id, "name": row.name, "stock": row.stock} for row in queryset]
+    return [{"id": row.id, "name": row.name, "stock": row.sellable} for row in queryset]
 
 
 def check_stock_alerts():
     """Low/out-of-stock breach detection + admin alert, using the same threshold the dashboard renders; dispatch is cooldown-deduped and log-only."""
-    from products.models import products
-
     from .alerts import notify_low_stock, notify_out_of_stock
 
     threshold = _low_stock_threshold()
     notify_low_stock(
-        _alert_rows(products.objects.filter(stock__gt=0, stock__lte=threshold))
+        _alert_rows(sellable_queryset().filter(sellable__gt=0, sellable__lte=threshold))
     )
-    notify_out_of_stock(_alert_rows(products.objects.filter(stock=0)))
+    notify_out_of_stock(_alert_rows(sellable_queryset().filter(sellable=0)))
 
 
 def get_stats() -> dict:

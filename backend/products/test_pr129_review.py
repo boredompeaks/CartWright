@@ -181,7 +181,9 @@ class VariantStockWritePermissionTests(ApiTestCase):
         self.assertEqual(res.data["price"], "10.00")
         self.assertEqual(res.data["stock"], 15)
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 15)
+        # Post-flip: no legacy write-through — the column stays frozen
+        # at its creation value while the variant rows carry 15.
+        self.assertEqual(self.product.stock, 10)
         self.assertEqual(
             {variant.name: variant.stock for variant in self.product.variants.all()},
             {"Default": 12, "Large": 3},
@@ -192,6 +194,7 @@ class VariantStockWritePermissionTests(ApiTestCase):
         self.assertEqual(movement.delta, 5)
         self.assertEqual(movement.stock_after, 15)
         self.assertEqual(movement.reason, StockMovement.Reason.CORRECTION)
+        self.assertEqual(movement.note, "catalogue variant replacement")
         self.assertEqual(movement.created_by.username, "staff")
 
         reduced = self.client.patch(
@@ -208,7 +211,7 @@ class VariantStockWritePermissionTests(ApiTestCase):
         self.assertEqual(reduced.status_code, 200, reduced.data)
         self.assertEqual(reduced.data["stock"], 4)
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 4)
+        self.assertEqual(self.product.stock, 10)
         decrease = StockMovement.objects.get(product=self.product, delta=-11)
         self.assertEqual(decrease.stock_after, 4)
         self.assertEqual(decrease.created_by.username, "staff")
@@ -235,5 +238,7 @@ class VariantStockWritePermissionTests(ApiTestCase):
         self.assertEqual(created.status_code, 201, created.data)
         self.assertEqual(created.data["stock"], 5)
         opening = products.objects.get(slug=created.data["slug"])
-        self.assertEqual(opening.stock, 5)
+        # Post-flip: opening variants carry 5; the legacy column keeps
+        # the submitted opening value (9) and is never written through.
+        self.assertEqual(opening.stock, 9)
         self.assertEqual(StockMovement.objects.filter(product=opening).count(), 0)

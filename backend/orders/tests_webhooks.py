@@ -873,7 +873,7 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         self.assertEqual(OrderStatusEvent.objects.count(), 1)
         product.refresh_from_db()
         hold.refresh_from_db()
-        self.assertEqual(product.stock, 8)
+        self.assertEqual(product.variants.get().stock, 8)
         self.assertEqual(hold.status, StockReservation.Status.CONVERTED)
         movement = StockMovement.objects.get()
         self.assertEqual(movement.product, product)
@@ -1518,7 +1518,7 @@ class WebhookSaleCommitTests(WebhookTestCase):
         self.deliver(self.capture_event(order))
 
         product.refresh_from_db()
-        self.assertEqual(product.stock, 8)
+        self.assertEqual(product.variants.get().stock, 8)
 
     def test_capture_writes_a_sale_ledger_row_for_each_line(self):
         # stock_after is the REAL post-decrement quantity and the actor is the system, not the buyer:
@@ -1548,8 +1548,8 @@ class WebhookSaleCommitTests(WebhookTestCase):
 
         first.refresh_from_db()
         second.refresh_from_db()
-        self.assertEqual(first.stock, 9)
-        self.assertEqual(second.stock, 2)
+        self.assertEqual(first.variants.get().stock, 9)
+        self.assertEqual(second.variants.get().stock, 2)
         self.assertEqual(StockMovement.objects.count(), 2)
 
     def test_capture_commits_the_sale_of_a_line_whose_product_row_is_gone(self):
@@ -1572,6 +1572,7 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
         products.objects.filter(pk=product.pk).update(stock=1)
+        product.variants.update(stock=1)
 
         response = self.deliver(self.capture_event(order))
 
@@ -1580,13 +1581,14 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
             PaymentEvent.objects.get().outcome, PaymentEvent.Outcome.REFUSED
         )
         product.refresh_from_db()
-        self.assertEqual(product.stock, 1)
+        self.assertEqual(product.variants.get().stock, 1)
         self.assertEqual(StockMovement.objects.count(), 0)
 
     def test_the_stock_conflict_is_recorded_for_reconciliation(self):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
         products.objects.filter(pk=product.pk).update(stock=1)
+        product.variants.update(stock=1)
 
         self.deliver(self.capture_event(order), event_id="evt_RACE1")
 
@@ -1604,6 +1606,7 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
         product = self.add_item(order, quantity=4)
         hold = self.hold_for(order, product, quantity=4)
         products.objects.filter(pk=product.pk).update(stock=1)
+        product.variants.update(stock=1)
 
         self.deliver(self.capture_event(order))
 
@@ -1616,6 +1619,7 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
         products.objects.filter(pk=product.pk).update(stock=1)
+        product.variants.update(stock=1)
 
         self.deliver(self.capture_event(order))
 
@@ -1638,6 +1642,7 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
         product = self.add_item(order, quantity=1)
         self.attach_coupon(order, coupon)
         products.objects.filter(pk=product.pk).update(stock=1)
+        product.variants.update(stock=1)
         own_hold = self.hold_for(order, product, quantity=1)
 
         rival = self.make_pending_order(
@@ -1653,7 +1658,7 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
             PaymentEvent.objects.get().outcome, PaymentEvent.Outcome.REFUSED
         )
         product.refresh_from_db()
-        self.assertEqual(product.stock, 1)
+        self.assertEqual(product.variants.get().stock, 1)
         self.assertEqual(StockMovement.objects.count(), 0)
         coupon.refresh_from_db()
         self.assertEqual(coupon.used_count, 0)
@@ -1698,7 +1703,7 @@ class SharedSaleCommitIdempotencyTests(WebhookTestCase):
         self._capture_after_callback(order)
 
         product.refresh_from_db()
-        self.assertEqual(product.stock, 8)
+        self.assertEqual(product.variants.get().stock, 8)
         self.assertEqual(StockMovement.objects.count(), 1)
 
     def test_a_delivery_after_the_customer_callback_writes_no_second_ledger_row(
@@ -1724,7 +1729,7 @@ class SharedSaleCommitIdempotencyTests(WebhookTestCase):
         second = PaymentEvent.objects.get(event_id="evt_AFTER")
         self.assertEqual(second.outcome, PaymentEvent.Outcome.REFUSED)
         product.refresh_from_db()
-        self.assertEqual(product.stock, 8)
+        self.assertEqual(product.variants.get().stock, 8)
         self.assertEqual(StockMovement.objects.count(), 1)
 
     def test_the_callback_after_a_delivery_decrements_once(self):
@@ -1738,7 +1743,7 @@ class SharedSaleCommitIdempotencyTests(WebhookTestCase):
 
         self.assertEqual(verify.status_code, 400, verify.data)
         product.refresh_from_db()
-        self.assertEqual(product.stock, 8)
+        self.assertEqual(product.variants.get().stock, 8)
         self.assertEqual(StockMovement.objects.count(), 1)
 
 
@@ -2748,6 +2753,7 @@ class WebhookCouponUsageTests(WebhookTestCase):
         product = self.add_item(order, quantity=4)
         self.attach_coupon(order, coupon)
         products.objects.filter(pk=product.pk).update(stock=1)
+        product.variants.update(stock=1)
 
         self.deliver(self.capture_event(order))
 
@@ -2812,7 +2818,7 @@ class WebhookCouponUsageTests(WebhookTestCase):
         self.deliver(self.capture_event(order))
 
         product.refresh_from_db()
-        self.assertEqual(product.stock, 9)
+        self.assertEqual(product.variants.get().stock, 9)
         self.assertEqual(
             PaymentEvent.objects.get().outcome, PaymentEvent.Outcome.APPLIED
         )
@@ -3185,7 +3191,7 @@ class SaleCommitServiceTests(WebhookTestCase):
         commit_order_sale(order)
 
         product.refresh_from_db()
-        self.assertEqual(product.stock, 8)
+        self.assertEqual(product.variants.get().stock, 8)
         self.assertEqual(StockMovement.objects.count(), 1)
 
     def test_a_refunded_order_is_not_resold_by_a_later_commit(self):
@@ -3211,7 +3217,7 @@ class SaleCommitServiceTests(WebhookTestCase):
         commit_order_sale(order)
 
         product.refresh_from_db()
-        self.assertEqual(product.stock, 8)
+        self.assertEqual(product.variants.get().stock, 8)
         self.assertEqual(StockMovement.objects.count(), 1)
 
     def test_insufficient_stock_raises_and_writes_nothing(self):
@@ -3219,6 +3225,7 @@ class SaleCommitServiceTests(WebhookTestCase):
         product = self.add_item(order, quantity=5)
         hold = self.hold_for(order, product, quantity=5)
         products.objects.filter(pk=product.pk).update(stock=2)
+        product.variants.update(stock=2)
 
         with self.assertRaises(StockUnavailable) as caught:
             commit_order_sale(order)
@@ -3227,7 +3234,7 @@ class SaleCommitServiceTests(WebhookTestCase):
         self.assertEqual(caught.exception.requested, 5)
         self.assertEqual(caught.exception.available, 2)
         product.refresh_from_db()
-        self.assertEqual(product.stock, 2)
+        self.assertEqual(product.variants.get().stock, 2)
         hold.refresh_from_db()
         self.assertEqual(hold.status, StockReservation.Status.ACTIVE)
         self.assertEqual(StockMovement.objects.count(), 0)
@@ -3245,7 +3252,7 @@ class SaleCommitServiceTests(WebhookTestCase):
         hold.refresh_from_db()
         self.assertEqual(hold.status, StockReservation.Status.RELEASED)
         product.refresh_from_db()
-        self.assertEqual(product.stock, 8)
+        self.assertEqual(product.variants.get().stock, 8)
 
     def test_an_order_with_no_holds_commits_its_stock_unchanged_by_that(self):
         order = self.make_pending_order()
@@ -3254,7 +3261,7 @@ class SaleCommitServiceTests(WebhookTestCase):
         commit_order_sale(order)
 
         product.refresh_from_db()
-        self.assertEqual(product.stock, 8)
+        self.assertEqual(product.variants.get().stock, 8)
         self.assertFalse(StockReservation.objects.exists())
 
     def test_the_sale_guard_covers_exactly_the_captured_payment_values(self):
@@ -3294,8 +3301,13 @@ class SaleCommitServiceTests(WebhookTestCase):
         commit_order_sale(order)
 
         product.refresh_from_db()
-        self.assertEqual(product.stock, 1)
-        self.assertEqual(StockMovement.objects.count(), 2)
+        self.assertEqual(product.variants.get().stock, 1)
+        # Post-flip the twin lines group into one variant-keyed movement.
+        self.assertEqual(StockMovement.objects.count(), 1)
+        movement = StockMovement.objects.get()
+        self.assertEqual(movement.delta, -4)
+        self.assertEqual(movement.stock_after, 1)
+        self.assertEqual(movement.variant_id, product.variants.get().id)
 
     def test_the_service_locks_products_in_ascending_order(self):
         # Deadlock avoidance: ONE total order over the lock set (products first, coupon second) stops

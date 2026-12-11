@@ -125,7 +125,7 @@ class CartPersistenceTests(ApiTestCase):
         self.assertEqual(res.data["id"], cart_id)
         self.assertEqual(res.data["items"], [])
         product.refresh_from_db()
-        self.assertEqual(product.stock, 2)
+        self.assertEqual(product.variants.get().stock, 2)
 
 
 @tag("e2e")

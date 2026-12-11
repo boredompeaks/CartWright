@@ -434,7 +434,11 @@ class DelistWritePathScopeTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.delisted.refresh_from_db()
+        # This fixture is a variant-less legacy product, so the price
+        # fix writes the legacy column (variant products route it to
+        # the sole variant instead — see ProductWritePermissionTests).
         self.assertEqual(self.delisted.price, Decimal("399.99"))
+        self.assertEqual(res.data["price"], "399.99")
         self.assertIs(self.delisted.is_active, False)
 
     def test_privileged_put_addresses_delisted_row(self):
@@ -453,6 +457,7 @@ class DelistWritePathScopeTests(ApiTestCase):
         self.assertEqual(res.status_code, 200, res.data)
         self.delisted.refresh_from_db()
         self.assertEqual(self.delisted.price, Decimal("299.99"))
+        self.assertEqual(res.data["price"], "299.99")
         self.assertIs(self.delisted.is_active, False)
 
     def test_privileged_delete_of_delisted_row_is_204_by_design(self):

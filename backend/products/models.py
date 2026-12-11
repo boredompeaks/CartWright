@@ -97,22 +97,46 @@ class products(models.Model):
             yield f"{base_slug[: max_length - len(marker)]}{marker}"
             suffix += 1
 
+    # #108/#130 slice E — the flip: once variant rows exist they are the
+    # price/stock authority, so the legacy columns are frozen. Creation
+    # (no persisted row yet) still writes the opening balance; a product
+    # with no variant rows keeps the pre-variant legacy behaviour.
+    _LEGACY_FROZEN_FIELDS = ("price", "stock")
+
+    def _guard_legacy_frozen(self, update_fields):
+        """Reject a direct legacy price/stock mutation on a variant product.
+
+        Post-flip a ``save()`` (full or ``update_fields``) that moves
+        ``price``/``stock`` away from the persisted row is refused: the
+        variant rows carry the live values and every stock mutation must
+        land a variant-keyed StockMovement. Releasing this guard is the
+        code-only rollback path before soak completes. Queryset
+        ``update()`` bypasses ``save()`` by design (Django semantics);
+        writers in this codebase go through save/adjust_stock.
+        """
+        if self.pk is None:
+            return
+        persisted = products.objects.filter(pk=self.pk).values("price", "stock").first()
+        if persisted is None or not self.variants.exists():
+            return
+        fields = (
+            set(update_fields)
+            if update_fields is not None
+            else set(self._LEGACY_FROZEN_FIELDS)
+        )
+        for field in self._LEGACY_FROZEN_FIELDS:
+            if field in fields and getattr(self, field) != persisted[field]:
+                raise ValueError(
+                    f"products.{field} is frozen once variants exist "
+                    f"(#108/#130 variant authority); write the variant row "
+                    f"instead (field: {field})"
+                )
+
     def save(self, *args, **kwargs):
+        self._guard_legacy_frozen(kwargs.get("update_fields"))
 
         if self.slug:
-            # task: T-20261210-003 (#131) — capture price change before the
-            # write, so a stock-only save cannot materialise an unset
-            # (NULL = inherit) sole-variant price.
-            persisted_price = (
-                products.objects.filter(pk=self.pk)
-                .values_list("price", flat=True)
-                .first()
-            )
-            price_changed = (
-                persisted_price is not None and persisted_price != self.price
-            )
             super().save(*args, **kwargs)
-            self._sync_single_variant(price_changed=price_changed)
             return
 
         for candidate in self._slug_candidates():
@@ -132,66 +156,116 @@ class products(models.Model):
 
         raise AssertionError("slug candidate walk exhausted")  # pragma: no cover
 
-    # task: T-20261120-009
-    def _sync_single_variant(self, price_changed=True):
-        """Carry the legacy price/stock columns into a sole variant.
+    def sellable_stock(self):
+        """On-hand sellable units: active variants summed, or the legacy
+        column for a product with no variant rows (pre-variant shape)."""
+        variants = list(self.variants.all())
+        if not variants:
+            return self.stock
+        return sum(variant.stock for variant in variants if variant.is_active)
 
-        Until V8 moves the cart, checkout and admin stock writers onto
-        variants, ``products.stock`` is still written directly; a
-        single-variant product must take that value into its variant or the
-        variant-derived read model would go stale. Multi-variant products have
-        no unambiguous target and stay variant-authoritative.
-
-        The price half only runs when the product price actually changed
-        (task: T-20261210-003, #131): a stock-only save must not copy
-        ``products.price`` into a variant whose NULL price means "inherit
-        the product price", or the unset price becomes materialised.
-        """
-        if self.variants.count() != 1:
-            return
-        variant = self.variants.get()
-        variant.stock = self.stock
-        if price_changed:
-            variant.price = self.price
-            variant.save(update_fields=["price", "stock"])
-        else:
-            variant.save(update_fields=["stock"])
-
-    def adjust_stock(self, user, delta: int, reason: str, note: str = "") -> None:
+    def adjust_stock(
+        self, user, delta: int, reason: str, note: str = "", *, variant=None
+    ) -> None:
         """Admin-side manual inventory adjustment; raises ValueError below zero.
 
         Every stock mutation lands a StockMovement row — no silent inventory
-        edits.
+        edits. Post-flip (#108/#130) the movement is variant-keyed: an
+        explicit ``variant`` wins, else the product's sole variant row is
+        resolved; a multi-variant product without one is refused (no
+        unambiguous target), and a product with no variant rows keeps the
+        legacy column path.
         """
         with transaction.atomic():
-            # ``self.stock`` is stale once read (payment decrements under a
-            # lock): re-read locked so the guard and ledger see the real value.
+            # Locked re-reads: the instance snapshot is stale once payment
+            # decrements under a lock, so guard and ledger see real values.
+            # Lock order product -> variants id ASC matches the sale writer.
             locked = products.objects.select_for_update().get(pk=self.pk)
-            new_stock = locked.stock + delta
-            if new_stock < 0:
+            variants = list(locked.variants.select_for_update().order_by("id"))
+            if variant is not None:
+                target = next((row for row in variants if row.pk == variant.pk), None)
+                if target is None:
+                    raise ValueError(
+                        f"{locked.name}: variant {variant.pk} does not belong "
+                        f"to this product."
+                    )
+            elif len(variants) == 1:
+                target = variants[0]
+            elif len(variants) > 1:
                 raise ValueError(
-                    f"{locked.name}: adjustment of {delta:+d} would push stock "
-                    f"below zero (current: {locked.stock})."
+                    f"{locked.name}: adjustment requires an explicit variant; "
+                    f"the product has {len(variants)} variants."
                 )
-            locked.stock = new_stock
-            locked.save(update_fields=["stock"])
-            self.stock = locked.stock
-            StockMovement.objects.create(
-                product=locked,
-                delta=delta,
-                reason=reason,
-                note=note,
-                stock_after=locked.stock,
-                created_by=user if getattr(user, "is_authenticated", False) else None,
+            else:
+                target = None
+
+            if target is not None:
+                new_stock = target.stock + delta
+                if new_stock < 0:
+                    raise ValueError(
+                        f"{locked.name} ({target.name}): adjustment of "
+                        f"{delta:+d} would push stock below zero "
+                        f"(current: {target.stock})."
+                    )
+                target.stock = new_stock
+                target.save(update_fields=["stock"])
+                StockMovement.objects.create(
+                    product=locked,
+                    variant=target,
+                    delta=delta,
+                    reason=reason,
+                    note=note,
+                    stock_after=target.stock,
+                    created_by=user
+                    if getattr(user, "is_authenticated", False)
+                    else None,
+                )
+                current_stock = target.stock
+            else:
+                new_stock = locked.stock + delta
+                if new_stock < 0:
+                    raise ValueError(
+                        f"{locked.name}: adjustment of {delta:+d} would push stock "
+                        f"below zero (current: {locked.stock})."
+                    )
+                locked.stock = new_stock
+                locked.save(update_fields=["stock"])
+                self.stock = locked.stock
+                StockMovement.objects.create(
+                    product=locked,
+                    delta=delta,
+                    reason=reason,
+                    note=note,
+                    stock_after=locked.stock,
+                    created_by=user
+                    if getattr(user, "is_authenticated", False)
+                    else None,
+                )
+                current_stock = locked.stock
+            # Product-wide notification crossing (restock opt-ins are
+            # product-scoped): compare the AGGREGATE sellable stock
+            # before/after, not the touched variant alone — a sibling
+            # still stocked means the product never sold out, and an
+            # inactive target changes no sellable stock at all.
+            if variants:
+                previous_stock = sum(row.stock for row in variants if row.is_active)
+                if target is not None and target.is_active:
+                    previous_stock -= delta
+            else:
+                previous_stock = current_stock - delta
+            aggregate_after = (
+                sum(row.stock for row in variants if row.is_active)
+                if variants
+                else current_stock
             )
-            # Fires on the 0 -> positive crossing (inverse re-arms spent rows)
-            # and never raises: mail must not fail the write.
-            previous_stock = locked.stock - delta
-            if locked.stock > 0 and previous_stock <= 0:
+            # Fires on the aggregate 0 -> positive crossing (inverse
+            # re-arms spent rows) and never raises: mail must not fail
+            # the write.
+            if aggregate_after > 0 and previous_stock <= 0:
                 # Register on commit, don't send here: N SMTP round trips while
                 # the row lock verify_payment shares is held; rollback drops it.
                 transaction.on_commit(partial(self._notify_back_in_stock, locked))
-            elif locked.stock == 0 and previous_stock > 0:
+            elif aggregate_after == 0 and previous_stock > 0:
                 self._rearm_restock_notifications(locked)
 
     @staticmethod
@@ -276,29 +350,40 @@ class products(models.Model):
 
     @property
     def stock_health(self) -> str:
-        if self.stock == 0:
+        stock = self.sellable_stock()
+        if stock == 0:
             return "out"
-        if self.stock <= 5:
+        if stock <= 5:
             return "low"
         return "ok"
 
     def available_to_sell(self, *, at=None, exclude_order=None):
-        """The canonical ATS figure: on-hand minus safety stock and live holds.
+        """The canonical aggregate ATS: on-hand minus safety stock and holds.
 
-        A hold counts only while ACTIVE and unexpired; the expiry sweep owns
-        terminal status, so a lapsed hold stops narrowing ATS immediately.
-        ``exclude_order`` is the capture-time view: the order's own holds are
-        already its reservation, not competition for the units.
+        Post-flip on-hand is the active-variant sum (legacy column only for
+        a variant-less product). ``safety_stock`` stays product-level: it is
+        subtracted once from the aggregate, never per variant (#108/#130
+        slice E assumption, flagged in the PR). A hold counts only while
+        ACTIVE and unexpired; the expiry sweep owns terminal status, so a
+        lapsed hold stops narrowing ATS immediately. ``exclude_order`` is
+        the capture-time view: the order's own holds are already its
+        reservation, not competition for the units.
         """
         now = at if at is not None else timezone.now()
         holds = self.stock_reservations.filter(
             status=StockReservation.Status.ACTIVE,
             expires_at__gt=now,
         )
+        # task: PR174-delta1
+        # A retired variant's stock is outside the active sum, so its hold
+        # must not narrow it too; NULL holds stay aggregate-attributed.
+        holds = holds.filter(
+            models.Q(variant__isnull=True) | models.Q(variant__is_active=True)
+        )
         if exclude_order is not None:
             holds = holds.exclude(order=exclude_order)
         reserved = holds.aggregate(total=models.Sum("quantity"))["total"] or 0
-        return self.stock - self.safety_stock - reserved
+        return self.sellable_stock() - self.safety_stock - reserved
 
     def __str__(self):
         return self.name
@@ -307,10 +392,11 @@ class products(models.Model):
 class ProductVariant(models.Model):
     """A sellable variant of a product.
 
-    ``price`` NULL means the product's own price applies; ``stock`` is
-    deliberately inert — ``products.stock`` stays the only order-time
-    authority. A blank SKU is generated on save; the unique constraint is
-    still the concurrency authority.
+    ``price`` NULL means no variant price is exposed. Post-flip (#108/#130
+    slice E) ``stock`` is the order-time authority: sales decrement the
+    bought variant and ledger a variant-keyed movement. A blank SKU is
+    generated on save; the unique constraint is still the concurrency
+    authority.
     """
 
     # task: T-20261120-003
@@ -402,6 +488,36 @@ class ProductVariant(models.Model):
                 continue
 
         raise AssertionError("sku candidate walk exhausted")  # pragma: no cover
+
+    def available_to_sell(self, *, at=None, exclude_order=None):
+        """Per-variant ATS: this variant's stock minus its live holds.
+
+        ``safety_stock`` is deliberately not subtracted here — it stays a
+        product-level aggregate (see ``products.available_to_sell``).
+        Pre-flip legacy holds (``variant`` NULL) are attributed to the sole
+        ACTIVE variant, since they reserved its units before holds were
+        variant-keyed; with no or several active variants a legacy hold
+        belongs to no variant and only narrows the aggregate.
+        """
+        now = at if at is not None else timezone.now()
+        live = StockReservation.objects.filter(
+            status=StockReservation.Status.ACTIVE,
+            expires_at__gt=now,
+        )
+        # task: PR174-delta1
+        # Keys on the active count, the same rule the sale's lock check uses;
+        # a retired row never inherits a NULL hold.
+        if self.is_active and self.product.variants.filter(is_active=True).count() == 1:
+            holds = live.filter(
+                models.Q(variant=self)
+                | models.Q(variant__isnull=True, product=self.product)
+            )
+        else:
+            holds = live.filter(variant=self)
+        if exclude_order is not None:
+            holds = holds.exclude(order=exclude_order)
+        reserved = holds.aggregate(total=models.Sum("quantity"))["total"] or 0
+        return self.stock - reserved
 
     def __str__(self):
         return f"{self.product.name} - {self.name} ({self.sku})"
