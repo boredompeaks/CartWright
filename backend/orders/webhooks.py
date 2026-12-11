@@ -53,6 +53,8 @@ from .state import (
     PAYMENT_CAPTURED,
     TRIGGER_PAYMENT_WEBHOOK,
     WEBHOOK_EVENT_CAPTURED,
+    WEBHOOK_EVENT_REFUND_DONE,
+    WEBHOOK_EVENT_REFUNDED,
     WEBHOOK_REFUND_EVENTS,
     fulfilment_for_status,
     payment_transition_allowed,
@@ -991,21 +993,43 @@ def _apply_refunded(event, body):
     return PaymentEvent.Outcome.RECORDED
 
 
+# The handler registry (P3): event type -> handler(event, body) -> Outcome.
+# Core owns the insert+apply transaction, dedup_key and replay, so a handler
+# must return an Outcome, must not mint its own dedup identity, and must be
+# total or return REFUSED: raising rolls back the whole delivery (the
+# PaymentEvent row included), so the provider redelivers and a fixed handler
+# can then succeed.
+WEBHOOK_HANDLERS = {}
+
+
+def register_webhook_handler(event_type, handler):
+    """Register ``handler`` for ``event_type`` (see the contract above)."""
+    WEBHOOK_HANDLERS[event_type] = handler
+
+
+register_webhook_handler(WEBHOOK_EVENT_CAPTURED, _apply_captured)
+register_webhook_handler(WEBHOOK_EVENT_REFUNDED, _apply_refunded)
+register_webhook_handler(WEBHOOK_EVENT_REFUND_DONE, _apply_refunded)
+
+# Snapshot of the core registrations at import: orders.E003 compares the live
+# registry against this, so re-registering a core type (displacing its
+# builtin) fails the boot check even though the type stays present.
+_CORE_WEBHOOK_HANDLERS = dict(WEBHOOK_HANDLERS)
+
+
 def _apply_event(event, body):
     """Dispatch a delivery to its handler; return the recorded outcome."""
-    if event.event_type == WEBHOOK_EVENT_CAPTURED:
-        return _apply_captured(event, body)
-    if event.event_type in WEBHOOK_REFUND_EVENTS:
-        return _apply_refunded(event, body)
-
-    # Genuine, recorded, unhandled: discarding a delivery the provider considers
-    # real would make this table an incomplete record of what happened.
-    logger.info(
-        "Payment webhook %s: event type %r has no handler; recorded only",
-        event.event_id,
-        event.event_type,
-    )
-    return PaymentEvent.Outcome.RECORDED
+    handler = WEBHOOK_HANDLERS.get(event.event_type)
+    if handler is None:
+        # Genuine, recorded, unhandled: discarding a delivery the provider
+        # considers real would make this table an incomplete record.
+        logger.info(
+            "Payment webhook %s: event type %r has no handler; recorded only",
+            event.event_id,
+            event.event_type,
+        )
+        return PaymentEvent.Outcome.RECORDED
+    return handler(event, body)
 
 
 def replay_recorded_event(event):

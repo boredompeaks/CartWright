@@ -5,8 +5,8 @@ whose ``PAYMENT_PROVIDER_ADAPTER`` cannot be loaded, does not conform to
 ``orders.provider.PROVIDER_ADAPTER_METHODS``, or whose webhook builtins are
 missing must fail ``manage.py check`` (and therefore migrate/test boots)
 instead of failing later, mid-checkout, when money is already moving. The
-P3 webhook registry is deliberately not built here: until it lands, the
-existing webhook builtins are asserted present as they are today.
+existing webhook builtins are asserted present, and (P3) the webhook
+registry must still hold those builtins for the core event types.
 
 Messages name the setting and the missing pieces only — never a credential.
 A host may deliberately bypass these with ``SILENCED_SYSTEM_CHECKS`` or
@@ -19,9 +19,9 @@ from django.utils.module_loading import import_string
 
 from .provider import PROVIDER_ADAPTER_METHODS
 
-# The webhook surface that exists today, before any registry (P3): the
-# signature gate and the dispatch/handlers behind it. Asserted present so a
-# refactor that deletes one fails the boot, not a delivery.
+# The webhook surface that exists today: the signature gate and the
+# dispatch/handlers behind it. Asserted present so a refactor that deletes
+# one fails the boot, not a delivery.
 _WEBHOOK_BUILTINS = (
     "_signature_matches",
     "_apply_event",
@@ -102,6 +102,25 @@ def _provider_adapter_check(app_configs, **kwargs):
                 f"{', '.join(missing_builtins)}; webhook deliveries cannot "
                 "be verified or applied until they are restored.",
                 hint="Restore the named callables in orders.webhooks.",
+                id="orders.E003",
+            )
+        )
+
+    # P3 displacement guard: the registry must still map each core event
+    # type to its builtin handler (identity, not mere presence), so a
+    # re-registration that displaces a builtin fails the boot.
+    displaced = [
+        event_type
+        for event_type, handler in webhooks._CORE_WEBHOOK_HANDLERS.items()
+        if webhooks.WEBHOOK_HANDLERS.get(event_type) is not handler
+    ]
+    if displaced:
+        errors.append(
+            Error(
+                "The core webhook handlers are displaced: "
+                f"{', '.join(displaced)}; webhook deliveries cannot be "
+                "verified or applied until they are restored.",
+                hint="Restore the core webhook handlers in orders.webhooks.",
                 id="orders.E003",
             )
         )
