@@ -153,6 +153,11 @@ def refund_payment(*, payment_id, amount, idempotency_key, currency=None):
         # have moved. The writer must not touch the reservation for this
         # branch.
         raise RefundGatewayError(str(exc)) from exc
+    except Exception as exc:
+        # AMBIGUOUS (safe default, as pre-P1): conversion failures (evaluated
+        # inside the try) and unexpected adapter errors leave the reservation
+        # untouched rather than escaping raw.
+        raise RefundGatewayError(f"{type(exc).__name__}: {exc}") from exc
 
 
 class RefundRefused(Exception):
