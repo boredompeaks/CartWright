@@ -54,6 +54,24 @@ class PackageGuardTests(TempDirTest):
 
         self.assertEqual(guard_packages.find_missing(self.tmp), [self.tmp / "app"])
 
+    def test_parent_of_marked_child_package_needs_a_marker(self):
+        # Devin #145: only direct .py holders were checked, so deleting
+        # management/__init__.py (child commands/ stays marked) passed.
+        (self.tmp / "app" / "sub").mkdir(parents=True)
+        (self.tmp / "app" / "sub" / "__init__.py").write_text("", encoding="utf-8")
+        (self.tmp / "app" / "sub" / "module.py").write_text("", encoding="utf-8")
+
+        self.assertEqual(guard_packages.find_missing(self.tmp), [self.tmp / "app"])
+
+    def test_deleted_parent_marker_is_reported_despite_marked_child(self):
+        (self.tmp / "app" / "sub").mkdir(parents=True)
+        (self.tmp / "app" / "__init__.py").write_text("", encoding="utf-8")
+        (self.tmp / "app" / "sub" / "__init__.py").write_text("", encoding="utf-8")
+        (self.tmp / "app" / "sub" / "module.py").write_text("", encoding="utf-8")
+        (self.tmp / "app" / "__init__.py").unlink()
+
+        self.assertEqual(guard_packages.find_missing(self.tmp), [self.tmp / "app"])
+
     def test_nested_directory_missing_marker_is_reported(self):
         (self.tmp / "app" / "sub").mkdir(parents=True)
         (self.tmp / "app" / "__init__.py").write_text("", encoding="utf-8")
@@ -396,6 +414,40 @@ class DefaultDiscoveryCommandTests(TempDirTest):
 
         self.assertEqual(exit_code, 2)
         self.assertIn("exited 1", stderr.getvalue())
+
+
+class RealTreeInvariantTests(unittest.TestCase):
+    """The committed tree itself must satisfy the guards (issue #58).
+
+    Hermetic cases above prove the guards work on synthetic trees; these
+    pin the real tree so deleting the floor file, truncating a marker to
+    zero bytes (the empty-file-sweep shape), or dropping a marker in the
+    real checkout fails the scripts suite that CI runs.
+    """
+
+    REPO_ROOT = Path(__file__).resolve().parents[2]
+
+    def test_recorded_floor_file_loads(self):
+        # Issue #58 exact floor: tests must equal the recorded measurement,
+        # not merely clear a stale minimum (2685 != 2827 slipped through).
+        floor = guard_discovery.load_floor(guard_discovery.DEFAULT_FLOOR)
+        data = json.loads(guard_discovery.DEFAULT_FLOOR.read_text(encoding="utf-8"))
+
+        self.assertEqual(floor, data["measured"])
+
+    def test_no_package_marker_is_zero_bytes(self):
+        roots = [self.REPO_ROOT / "backend", self.REPO_ROOT / "scripts" / "tests"]
+        zero_byte = [
+            marker.as_posix()
+            for root in roots
+            for marker in root.rglob("__init__.py")
+            if "venv" not in marker.parts and marker.stat().st_size == 0
+        ]
+
+        self.assertEqual(zero_byte, [])
+
+    def test_every_backend_python_directory_is_a_package(self):
+        self.assertEqual(guard_packages.find_missing(self.REPO_ROOT / "backend"), [])
 
 
 if __name__ == "__main__":
