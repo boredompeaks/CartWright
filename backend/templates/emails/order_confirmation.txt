@@ -1,6 +1,6 @@
 Thank you for your order!
 
-Order number: #{{ order.id }}
+Order number: {{ order.order_number }}
 Total: {{ order.total_amount }}
 
 Track your orders at {{ frontend_url }}/orders/

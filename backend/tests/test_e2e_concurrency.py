@@ -1,17 +1,20 @@
 import threading
+from datetime import timedelta
 from decimal import Decimal
 from unittest import mock
 
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.db import close_old_connections, connection
+from django.core.cache import cache
+from django.core.management import call_command
+from django.db import close_old_connections, connection, transaction
 from django.test import TransactionTestCase, tag
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from cart.models import Cart, CartItem
 from common.testing import ApiTestCase
-from orders.models import Order
+from orders.models import Order, OrderItem
 from products.models import StockMovement, StockReservation
 from products.models import products as Product
 
@@ -25,10 +28,14 @@ class OversellRaceTests(ApiTestCase):
     the calls, produced the outcome. ``CaptureRaceTests`` below starts the same
     two verifies at once on two connections and asserts the same committed
     rows; that class is the contention proof.
+
+    Reservation-time ATS now refuses soft overbooking at checkout, so the
+    capture-time oversell is recreated by lapsing bob's hold and dropping
+    on-hand stock to alice's unit before either verify runs.
     """
 
     def test_oversell_allows_exactly_one_successful_verify(self):
-        product = self.make_product(price="100.00", stock=1)
+        product = self.make_product(price="100.00", stock=2)
         clients = {}
         for name in ("alice", "bob"):
             self.make_user(name)
@@ -36,7 +43,6 @@ class OversellRaceTests(ApiTestCase):
             self.api_login(name, client=clients[name])
             self.seed_session_cart([(product, 1)], client=clients[name])
 
-        # The checkout dedup guard collapses only same-user identical resubmissions; the oversell decision deliberately stays at verify_payment, where one row-locked verify wins.
         order_ids = {}
         for name, client in clients.items():
             res = client.post(
@@ -45,6 +51,11 @@ class OversellRaceTests(ApiTestCase):
             self.assertEqual(res.status_code, 201, res.data)
             order_ids[name] = res.data["id"]
         self.assertEqual(Order.objects.count(), 2)
+
+        StockReservation.objects.filter(order_id=order_ids["bob"]).update(
+            expires_at=timezone.now() - timedelta(seconds=1)
+        )
+        Product.objects.filter(pk=product.pk).update(stock=1)
 
         client_mock = self.razorpay_mock()
         client_mock.order.create.side_effect = [
@@ -93,7 +104,6 @@ class OversellRaceTests(ApiTestCase):
         product.refresh_from_db()
         self.assertEqual(product.stock, 0)
 
-        # The same race through the reservation lens: both checkouts hold the last unit (soft overbooking by design); the loser's hold is released by the 409 backstop.
         alice_hold = Order.objects.get(id=order_ids["alice"]).stock_reservations.get()
         bob_hold = Order.objects.get(id=order_ids["bob"]).stock_reservations.get()
         self.assertEqual(alice_hold.status, StockReservation.Status.CONVERTED)
@@ -106,6 +116,296 @@ class OversellRaceTests(ApiTestCase):
             ).count(),
             0,
         )
+
+
+@tag("e2e")
+class ReservationRaceTests(TransactionTestCase):
+    """Two real connections contend for the last unit at reservation time.
+
+    ``TransactionTestCase`` is required: a ``TestCase`` would put both workers
+    in the same transaction, so neither could observe the other's committed
+    hold. PostgreSQL is the engine with row locks; SQLite is skipped rather
+    than pretending its table-lock errors are a reservation outcome.
+    """
+
+    def setUp(self):
+        cache.clear()
+        self.product = Product.objects.create(
+            name="Contended Rose",
+            description="The last unit two buyers want.",
+            price=Decimal("100.00"),
+            size=50,
+            stock=1,
+            category="Floral",
+        )
+        self.clients = {}
+        for name in ("alice", "bob"):
+            user = User.objects.create_user(
+                username=name,
+                email=f"{name}@example.com",
+                password="S3cure-Passphrase!",
+            )
+            cart = Cart.objects.create(user=user)
+            CartItem.objects.create(cart=cart, product=self.product, quantity=1)
+            client = APIClient()
+            client.force_authenticate(user=user)
+            self.clients[name] = client
+
+    def _checkout(self, client):
+        return client.post(
+            "/api/orders/checkout/",
+            {
+                "full_name": "Race Buyer",
+                "phone": "9876543210",
+                "address": "12 Rose Lane",
+                "city": "Mumbai",
+                "state": "Maharashtra",
+                "pincode": "400001",
+            },
+            format="json",
+        )
+
+    def test_last_unit_contended_checkouts_have_exactly_one_winner(self):
+        if not connection.features.has_select_for_update:
+            self.skipTest("requires row-level locking to prove reservation contention")
+
+        barrier = threading.Barrier(2)
+        results = {}
+        results_lock = threading.Lock()
+
+        def attempt(name, client):
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                response = self._checkout(client)
+                entry = (response.status_code, dict(response.data))
+            except Exception as exc:
+                entry = ("error", repr(exc))
+            finally:
+                close_old_connections()
+            with results_lock:
+                results[name] = entry
+
+        threads = [
+            threading.Thread(target=attempt, args=(name, client))
+            for name, client in self.clients.items()
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertFalse(
+            [thread for thread in threads if thread.is_alive()],
+            "a concurrent checkout thread hung",
+        )
+
+        statuses = {name: entry[0] for name, entry in results.items()}
+        self.assertEqual(set(statuses.values()), {201, 409}, results)
+        winner = next(name for name, code in statuses.items() if code == 201)
+        loser = next(name for name, code in statuses.items() if code == 409)
+        self.assertEqual(
+            results[loser][1]["error"],
+            "An item is no longer available in the requested quantity",
+        )
+        self.assertNotIn("id", results[loser][1])
+
+        order = Order.objects.get()
+        self.assertEqual(order.user.username, winner)
+        self.assertFalse(Order.objects.filter(user__username=loser).exists())
+
+        holds = StockReservation.objects.filter(status=StockReservation.Status.ACTIVE)
+        self.assertEqual(holds.count(), 1)
+        hold = holds.get()
+        self.assertEqual(hold.order_id, order.id)
+        self.assertEqual(hold.quantity, 1)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 1)
+
+        # The refused checkout never became an order, so it cannot reach the
+        # payment endpoint; the expiry sweep still returns the winner's unit.
+        StockReservation.objects.filter(pk=hold.pk).update(
+            expires_at=timezone.now() - timedelta(seconds=1)
+        )
+        call_command("expire_reservations", verbosity=0)
+        expired = order.stock_reservations.get()
+        self.assertEqual(expired.status, StockReservation.Status.EXPIRED)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.available_to_sell(), 1)
+        self.assertEqual(self.product.stock, 1)
+
+
+@tag("e2e")
+class CaptureCartLockOrderTests(TransactionTestCase):
+    """Kept lock order: checkout Cart -> products id ASC -> coupon; capture
+    Order -> products id ASC -> coupon, with no cart row lock on capture.
+
+    Feat removed the capture cart lock because checkout holds the cart row
+    and then waits for the coupon, so a capture taking the cart after the
+    coupon is the ABBA cycle. The capture instead empties the linked cart
+    by a plain scoped delete past its gates, so it can finish while a
+    checkout still holds the cart row.
+    """
+
+    def setUp(self):
+        cache.clear()
+        self.user = User.objects.create_user(
+            username="capture-cart-lock",
+            email="capture-cart-lock@example.com",
+            password="S3cure-Passphrase!",
+        )
+        self.product = Product.objects.create(
+            name="Capture Lock Rose",
+            description="One unit with a cart waiting behind it.",
+            price=Decimal("100.00"),
+            size=50,
+            stock=1,
+            category="Floral",
+        )
+        self.order = Order.objects.create(
+            user=self.user,
+            full_name="Capture Buyer",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("100.00"),
+            razorpay_order_id="order_CARTLOCK",
+        )
+        OrderItem.objects.create(
+            order=self.order,
+            product=self.product,
+            product_name=self.product.name,
+            price=self.product.price,
+            quantity=1,
+            subtotal=self.product.price,
+        )
+        StockReservation.objects.create(
+            product=self.product,
+            order=self.order,
+            owner=self.user,
+            quantity=1,
+            status=StockReservation.Status.ACTIVE,
+            expires_at=timezone.now() + timedelta(minutes=5),
+        )
+        self.cart = Cart.objects.create(user=self.user, order=self.order)
+
+    def test_capture_completes_without_waiting_for_the_cart_lock(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL row-lock contention")
+
+        result = {}
+        started = threading.Event()
+
+        def verify():
+            client = APIClient()
+            client.force_authenticate(user=self.user)
+            try:
+                started.set()
+                result["response"] = client.post(
+                    "/api/orders/payment/verify/",
+                    {
+                        "order_id": self.order.id,
+                        "razorpay_order_id": "order_CARTLOCK",
+                        "razorpay_payment_id": "pay_CARTLOCK",
+                        "razorpay_signature": "sig",
+                    },
+                    format="json",
+                )
+            except Exception as exc:
+                result["error"] = exc
+            finally:
+                connection.close()
+
+        # task: GH-105 — valid mock target is the payment module's razorpay.
+        with mock.patch("orders.views.payment.razorpay.Client") as client_class:
+            client_class.return_value.utility.verify_payment_signature.return_value = (
+                None
+            )
+            thread = threading.Thread(target=verify)
+            finished_while_cart_held = False
+            try:
+                with transaction.atomic():
+                    Cart.objects.select_for_update().get(pk=self.cart.pk)
+                    thread.start()
+                    self.assertTrue(started.wait(timeout=5))
+                    thread.join(timeout=15)
+                    finished_while_cart_held = not thread.is_alive()
+            finally:
+                if thread.ident is not None:
+                    thread.join(timeout=15)
+
+        self.assertTrue(
+            finished_while_cart_held,
+            "capture waited for the cart lock checkout holds; the kept "
+            "capture path takes no cart row lock",
+        )
+        self.assertFalse(thread.is_alive(), "the capture thread hung")
+        self.assertNotIn("error", result)
+        self.assertEqual(result["response"].status_code, 200, result["response"].data)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 0)
+        self.assertEqual(
+            self.order.stock_reservations.get().status,
+            StockReservation.Status.CONVERTED,
+        )
+
+    def test_capture_refused_when_other_live_hold_exhausts_ats(self):
+        other_user = User.objects.create_user(
+            username="capture-ats-other",
+            email="capture-ats-other@example.com",
+            password="S3cure-Passphrase!",
+        )
+        other_order = Order.objects.create(
+            user=other_user,
+            full_name="Other Buyer",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("100.00"),
+            razorpay_order_id="order_ATS_OTHER",
+        )
+        other_hold = StockReservation.objects.create(
+            product=self.product,
+            order=other_order,
+            owner=other_user,
+            quantity=1,
+            status=StockReservation.Status.ACTIVE,
+            expires_at=timezone.now() + timedelta(minutes=5),
+        )
+
+        with mock.patch("orders.views.payment.razorpay.Client") as client_class:
+            client_class.return_value.utility.verify_payment_signature.return_value = (
+                None
+            )
+            client = APIClient()
+            client.force_authenticate(user=self.user)
+            res = client.post(
+                "/api/orders/payment/verify/",
+                {
+                    "order_id": self.order.id,
+                    "razorpay_order_id": "order_CARTLOCK",
+                    "razorpay_payment_id": "pay_CARTLOCK",
+                    "razorpay_signature": "sig",
+                },
+                format="json",
+            )
+
+        self.assertEqual(res.status_code, 409, res.data)
+        self.assertEqual(
+            res.data["error"],
+            "An item is no longer available in the requested quantity",
+        )
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 1)
+        self.assertEqual(
+            self.order.stock_reservations.get().status,
+            StockReservation.Status.RELEASED,
+        )
+        other_hold.refresh_from_db()
+        self.assertEqual(other_hold.status, StockReservation.Status.ACTIVE)
 
 
 @tag("e2e")
@@ -216,7 +516,7 @@ class CaptureRaceTests(TransactionTestCase):
             description="A fragrance raced by two payments.",
             price=Decimal("500.00"),
             size=50,
-            stock=1,
+            stock=2,
             category="Floral",
         )
         buyers = [
@@ -224,9 +524,15 @@ class CaptureRaceTests(TransactionTestCase):
             self._buyer("capture-race-b", product),
         ]
         gateway_ids = ["order_CAPTURE_A", "order_CAPTURE_B"]
-        # Both checkouts hold the last unit: soft overbooking by design, the
-        # capture's locked stock re-check is the backstop.
+        # Reservation-time ATS refuses soft overbooking at checkout, so the
+        # capture race is recreated by lapsing bob's hold and dropping
+        # on-hand stock to alice's unit; the locked ATS re-check in the
+        # sale writer is the backstop that lets exactly one verify win.
         self.assertEqual(Order.objects.count(), 2)
+        StockReservation.objects.filter(order_id=buyers[1][1]).update(
+            expires_at=timezone.now() - timedelta(seconds=1)
+        )
+        Product.objects.filter(pk=product.pk).update(stock=1)
 
         with mock.patch("orders.views.payment.razorpay.Client") as client_cls:
             gateway = client_cls.return_value
