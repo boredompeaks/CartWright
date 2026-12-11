@@ -133,7 +133,12 @@ class CurrencyStoreConfigTests(OrderTestBase):
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["currency"], "USD")
         client_mock.order.create.assert_called_once_with(
-            {"amount": 100000, "currency": "USD", "receipt": f"order_{order.id}"}
+            {
+                "amount": 100000,
+                "currency": "USD",
+                "receipt": f"order_{order.id}_100000",
+            },
+            timeout=settings.RAZORPAY_TIMEOUT,
         )
 
     def test_recorded_currency_is_frozen_against_later_setting_changes(self):
@@ -896,7 +901,12 @@ class CreatePaymentTests(OrderTestBase):
             res.data["key_id"], TEST_RAZORPAY_KEY_ID
         )  # dummy, never the real key
         client_mock.order.create.assert_called_once_with(
-            {"amount": 100000, "currency": "INR", "receipt": f"order_{order.id}"}
+            {
+                "amount": 100000,
+                "currency": "INR",
+                "receipt": f"order_{order.id}_100000",
+            },
+            timeout=settings.RAZORPAY_TIMEOUT,
         )
         order.refresh_from_db()
         self.assertEqual(order.razorpay_order_id, "order_TEST001")
@@ -917,7 +927,12 @@ class CreatePaymentTests(OrderTestBase):
         self.assertEqual(res.data["amount"], 1000)
         self.assertEqual(res.data["currency"], "JPY")
         client_mock.order.create.assert_called_once_with(
-            {"amount": 1000, "currency": "JPY", "receipt": f"order_{order.id}"}
+            {
+                "amount": 1000,
+                "currency": "JPY",
+                "receipt": f"order_{order.id}_1000",
+            },
+            timeout=settings.RAZORPAY_TIMEOUT,
         )
 
     def test_a_legacy_intent_in_a_non_two_decimal_currency_is_replaced(self):
@@ -942,7 +957,12 @@ class CreatePaymentTests(OrderTestBase):
         self.assertEqual(again.data["amount"], 1000)
         self.assertEqual(again.data["razorpay_order_id"], "order_JPY_NEW")
         client_mock.order.create.assert_called_once_with(
-            {"amount": 1000, "currency": "JPY", "receipt": f"order_{order.id}"}
+            {
+                "amount": 1000,
+                "currency": "JPY",
+                "receipt": f"order_{order.id}_1000",
+            },
+            timeout=settings.RAZORPAY_TIMEOUT,
         )
         order.refresh_from_db()
         self.assertEqual(order.razorpay_order_id, "order_JPY_NEW")
@@ -1093,7 +1113,7 @@ class CreatePaymentAtomicityTests(OrderTestBase):
         return save, calls
 
     def test_persist_retries_after_a_unique_violation(self):
-        self.razorpay_mock(order_id="order_RETRY01")
+        client_mock = self.razorpay_mock(order_id="order_RETRY01")
         order = self.create_order()
         flaky_save, calls = self._flaky_save(fail_times=1)
 
@@ -1105,6 +1125,16 @@ class CreatePaymentAtomicityTests(OrderTestBase):
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["razorpay_order_id"], "order_RETRY01")
         self.assertEqual(len(calls), 2)
+        # The retry reuses this request's mint instead of minting a second
+        # gateway order to orphan (#111 C2, Devin review on #178).
+        client_mock.order.create.assert_called_once_with(
+            {
+                "amount": 100000,
+                "currency": "INR",
+                "receipt": f"order_{order.id}_100000",
+            },
+            timeout=settings.RAZORPAY_TIMEOUT,
+        )
         order.refresh_from_db()
         self.assertEqual(order.razorpay_order_id, "order_RETRY01")
         self.assertEqual(
@@ -1151,7 +1181,10 @@ class CreatePaymentAtomicityTests(OrderTestBase):
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["razorpay_order_id"], "order_WINNER")
-        client_mock.order.create.assert_called_once()
+        # The mint moved under the row lock (#111 C2): the locked re-check
+        # adopts the winner before any gateway call, so the loser mints
+        # nothing instead of minting an orphan to discard.
+        client_mock.order.create.assert_not_called()
         self.assertEqual(
             AuditEvent.objects.filter(
                 order=order,

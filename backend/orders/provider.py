@@ -234,12 +234,18 @@ class RazorpayAdapter:
         return payment_record_from_raw(fetch_payment(self._client(), payment_id))
 
     def create_order_intent(self, amount_minor, currency, receipt):
+        # The SDK forwards ``timeout=`` verbatim to ``requests`` (the same
+        # per-request kwarg ``fetch_payment``/``create_refund`` use). The
+        # payment view mints under the order row lock, so bounding the call
+        # bounds the lock hold; the SDK's ``order.create`` documents no
+        # idempotency dedupe parameter, so none is claimed here.
         response = self._client().order.create(
             {
                 "amount": amount_minor,
                 "currency": currency,
                 "receipt": receipt,
-            }
+            },
+            timeout=settings.RAZORPAY_TIMEOUT,
         )
         return response["id"]
 

@@ -146,6 +146,30 @@ class _AnonymousVerifyThrottle(SimpleRateThrottle):
         }
 
 
+class _AuthenticatedVerifyThrottle(SimpleRateThrottle):
+    """Authenticated verify budget keyed by account pk (#111 residual).
+
+    Both guest throttles above return ``None`` for a logged-in caller, so
+    verify -- which now pays a provider fetch per attempt -- had no budget
+    at all for accounts. This reuses the existing ``payment`` rate config
+    (``PAYMENT_THROTTLE_RATE``, settings.py) under a per-account key: a
+    separate bucket from the scoped intent-create budget (DRF's
+    ``ScopedRateThrottle`` already keys intent creation by user pk, so
+    create needs no new throttle), and anonymous callers stay governed by
+    the two guest scopes above, unchanged.
+    """
+
+    scope = "payment"
+
+    def get_cache_key(self, request, view):
+        if not request.user.is_authenticated:
+            return None
+        return self.cache_format % {
+            "scope": self.scope,
+            "ident": f"user:{request.user.pk}",
+        }
+
+
 def _owned_order_by_gateway(request, razorpay_order_id):
     """The caller's own order bound to this gateway id, or ``None``.
 
@@ -368,18 +392,24 @@ def create_payment(request):
     if order.razorpay_order_id and stored_amount == amount:
         razorpay_order_id = order.razorpay_order_id
     else:
-        try:
-            # Charge the currency the order was minted with, read off the row.
-            razorpay_order_id = adapter.create_order_intent(
-                amount, order.currency, f"order_{order.id}"
-            )
-        except Exception:
-            # Log with the order reference, then re-raise to preserve the 500
-            # semantics exactly.
-            logger.exception("Payment intent creation failed for order %s", order.id)
-            raise
-        # Intent and its trail row commit together. The pre-check is an unlocked
-        # read; the row is re-fetched under lock, unique constraint still final.
+        # Mint under the order row lock (#111 C2): the pre-check above is an
+        # unlocked read, so two concurrent first-time calls could both pass
+        # it and both mint a gateway order -- the loser then adopted the
+        # winner's stored id at the locked write, but its gateway order was
+        # already minted and orphaned (``created``, unpaid). Holding
+        # ``select_for_update`` across check + mint + store serialises
+        # first-time creation per order: the loser blocks, re-checks under
+        # the lock, and reuses the winner's id with no second gateway call.
+        # The receipt is deterministic per (order, minor units) so both
+        # attempts name the same intent at the provider, and the adapter
+        # bounds the call with ``RAZORPAY_TIMEOUT`` so the lock is held for
+        # at most that long. The installed SDK (2.0.1) documents no
+        # create-order idempotency dedupe (unlike refunds'
+        # ``X-Refund-Idempotency``), so a crash between mint and commit can
+        # still leave one unpaid ``created`` orphan at the provider. A
+        # save retry reuses the mint already made by this request rather
+        # than minting again at the gateway.
+        minted_order_id = None
         for attempt in range(PAYMENT_INTENT_ATTEMPTS):
             try:
                 with transaction.atomic():
@@ -392,6 +422,25 @@ def create_payment(request):
                     if locked.razorpay_order_id and locked_amount == amount:
                         razorpay_order_id = locked.razorpay_order_id
                         break
+                    if minted_order_id is None:
+                        try:
+                            # Charge the currency the order was minted with,
+                            # read off the row.
+                            minted_order_id = adapter.create_order_intent(
+                                amount,
+                                order.currency,
+                                f"order_{order.id}_{amount}",
+                            )
+                        except Exception:
+                            # Log with the order reference, then re-raise to
+                            # preserve the 500 semantics exactly; the atomic
+                            # block rolls back with nothing written.
+                            logger.exception(
+                                "Payment intent creation failed for order %s",
+                                order.id,
+                            )
+                            raise
+                    razorpay_order_id = minted_order_id
                     locked.razorpay_order_id = razorpay_order_id
                     locked.razorpay_order_minor_units = amount
                     locked.save(
@@ -563,7 +612,9 @@ def _provider_rejection(request, adapter, order, razorpay_payment_id):
 @_maintenance_gated_before_auth
 @api_view(["POST"])
 @permission_classes([AllowAny])
-@throttle_classes([_GuestPaymentThrottle, _AnonymousVerifyThrottle])
+@throttle_classes(
+    [_GuestPaymentThrottle, _AnonymousVerifyThrottle, _AuthenticatedVerifyThrottle]
+)
 @_amount_scale_gate
 # The gate runs before signature verification, order lookup or any write:
 # a closed store records no payment attempt and confirms no order.
