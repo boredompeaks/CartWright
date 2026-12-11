@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Scheduled database backup: one entry point for cron, the rehearsed backup
 # and a manual run. Non-zero exit means no dump was kept (a refused run, a
-# missing pg_dump or a failed dump); cron mails that.
+# missing pg_dump, a failed dump, or a manifest that could not be written -
+# the dump is removed in that last case too); cron mails that.
 #
 # BACKUP_DIR is REQUIRED and absolute: the dumps are bind-mounted out of a
 # one-shot container, so a relative path or an unmounted `compose run` writes

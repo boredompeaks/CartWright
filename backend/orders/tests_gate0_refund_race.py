@@ -127,7 +127,7 @@ class ConcurrentPartialRefundTests(TransactionTestCase):
         calls: list[Decimal] = []
         calls_lock = threading.Lock()
 
-        def slow_gateway(*, payment_id, amount, idempotency_key=None):
+        def slow_gateway(*, payment_id, amount, idempotency_key=None, currency=None):
             with calls_lock:
                 calls.append(amount)
                 first = len(calls) == 1

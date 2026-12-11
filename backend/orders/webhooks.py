@@ -2,7 +2,8 @@
 so payment truth stops depending on the customer's browser returning.
 
 Signature verification is mandatory and fails closed; every delivery is recorded
-exactly once (unique ``event_id``) before the handler runs in the same commit;
+exactly once (unique ``event_id`` plus a ``dedup_key`` derived from the signed
+payload, #113) before the handler runs in the same commit;
 only the state machine writes payment state, with inventory committed through
 the shared ``commit_order_sale``; and refund events are recorded AND reconciled
 into the refund ledger so an out-of-band provider refund reduces what a later
@@ -12,7 +13,6 @@ import hashlib
 import hmac
 import json
 import logging
-from decimal import Decimal
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
@@ -28,11 +28,18 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from common import notifications
+from common.audit import is_excluded_field
 from common.models import AuditEvent
-from common.money import quantize_money
+from common.money import (
+    UnsupportedCurrencyError,
+    from_minor_units,
+    is_exact_minor_units,
+    quantize_money,
+    to_minor_units,
+)
 from products.models import StockReservation
 
-from .inventory import StockUnavailable, commit_order_sale
+from .inventory import CouponUsageExceeded, StockUnavailable, commit_order_sale
 from .maintenance import maintenance_active
 from .models import Order, OrderStatusEvent, PaymentEvent, Refund
 from .refunds import apply_refund_to_payment
@@ -59,10 +66,6 @@ WEBHOOK_SIGNATURE_HEADER = "X-Razorpay-Signature"
 # substitute for it.
 PAYMENT_EVENT_INSERT_ATTEMPTS = 3
 
-# The provider counts money in the currency's smallest unit; Decimal
-# arithmetic, never float.
-MINOR_UNITS_PER_MAJOR = Decimal(100)
-
 # A hex-encoded SHA-256 digest has a fixed length; anything else is refused
 # before the comparison.
 WEBHOOK_SIGNATURE_HEX_LENGTH = hashlib.sha256().digest_size * 2
@@ -72,18 +75,26 @@ WEBHOOK_SIGNATURE_HEX_LENGTH = hashlib.sha256().digest_size * 2
 CAPTURED_PAYMENT_STATES = ("captured", "partially_refunded", "refunded")
 
 
-def _store_money(amount_minor_units):
+def _store_money(amount_minor_units, currency=None):
     """Provider minor units -> the store's Decimal money, or ``None``.
 
     Deliberately strict: only a non-negative int is money, because guessing a
     Decimal out of a malformed provider value is how float money starts; a
     refused value still leaves the delivery recorded, just without an amount.
+    The provider's own currency decides the scale; a missing currency falls
+    back to the store default, and a currency with no minor unit is refused
+    rather than scaled.
     """
     if isinstance(amount_minor_units, bool) or not isinstance(amount_minor_units, int):
         return None
     if amount_minor_units < 0:
         return None
-    return quantize_money(Decimal(amount_minor_units) / MINOR_UNITS_PER_MAJOR)
+    if not isinstance(currency, str) or not currency:
+        currency = settings.DEFAULT_CURRENCY
+    try:
+        return from_minor_units(amount_minor_units, currency)
+    except UnsupportedCurrencyError:
+        return None
 
 
 def _entity(body, name):
@@ -97,6 +108,180 @@ def _entity(body, name):
     envelope = payload.get(name) if isinstance(payload, dict) else None
     entity = envelope.get("entity") if isinstance(envelope, dict) else None
     return entity if isinstance(entity, dict) else {}  # task: T-20261118-001
+
+
+# Stored payload (#113): whitelist only what handlers/replay need; the
+# audit credential denylist is applied on top.
+PAYMENT_EVENT_PAYLOAD_MAX_BYTES = 8192
+_STORED_PAYLOAD_STRING_MAX_LENGTH = 200
+_STORED_ENTITY_FIELDS = frozenset(
+    {
+        "amount",
+        "captured",
+        "created_at",
+        "currency",
+        "entity",
+        "id",
+        "order_id",
+        "payment_id",
+        "status",
+    }
+)
+# Skeleton keeps reconciliation fields first (#147): ids, amount, currency.
+_SKELETON_ENTITY_FIELDS = {
+    "payment": ("id", "order_id", "amount", "currency"),
+    "refund": ("id", "payment_id", "amount", "currency"),
+    "order": ("id", "amount", "currency"),
+}
+
+
+# #113: contact/free-text keys are dropped at any depth, not just credentials.
+_STORED_CONTACT_MARKERS = frozenset(
+    {"email", "phone", "mobile", "contact", "address", "note", "name"}
+)
+
+
+def _is_stored_excluded(key):
+    if is_excluded_field(key):
+        return True
+    normalized = "".join(char for char in str(key).lower() if char.isalnum())
+    return any(marker in normalized for marker in _STORED_CONTACT_MARKERS)
+
+
+def _bounded_stored_value(value):
+    """One stored value: strings capped, containers recursed/filtered."""
+    if isinstance(value, str):
+        return value[:_STORED_PAYLOAD_STRING_MAX_LENGTH]
+    if isinstance(value, dict):
+        return {
+            key: _bounded_stored_value(item)
+            for key, item in value.items()
+            if not _is_stored_excluded(key)
+        }
+    if isinstance(value, (list, tuple)):
+        return [_bounded_stored_value(item) for item in value]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return str(value)[:_STORED_PAYLOAD_STRING_MAX_LENGTH]
+
+
+def _clean_stored_entity(entity, fields=_STORED_ENTITY_FIELDS):
+    return {
+        key: _bounded_stored_value(entity[key])
+        for key in fields
+        if key in entity and not _is_stored_excluded(key)
+    }
+
+
+def _minimised_payload(body):
+    """Stored copy: whitelisted entity fields, capped at the byte bound."""
+    minimised = {}
+    event_name = body.get("event")
+    if isinstance(event_name, str) and event_name:
+        minimised["event"] = event_name[:_STORED_PAYLOAD_STRING_MAX_LENGTH]
+    entity_name = body.get("entity")
+    if isinstance(entity_name, str) and entity_name:
+        minimised["entity"] = entity_name[:_STORED_PAYLOAD_STRING_MAX_LENGTH]
+
+    payload = body.get("payload", {})
+    stored_payload = {}
+    if isinstance(payload, dict):
+        for name in ("payment", "refund", "order"):
+            entity = _entity(body, name)
+            if entity:
+                cleaned = _clean_stored_entity(entity)
+                if cleaned:
+                    stored_payload[name] = {"entity": cleaned}
+        for name, envelope in payload.items():
+            if name in ("payment", "refund", "order") or not isinstance(envelope, dict):
+                continue
+            inner = envelope.get("entity")
+            entity = inner if isinstance(inner, dict) else envelope
+            cleaned = _clean_stored_entity(entity)
+            if cleaned:
+                stored_payload[str(name)] = {"entity": cleaned}
+    if stored_payload:
+        minimised["payload"] = stored_payload
+
+    serialized = json.dumps(minimised, ensure_ascii=False, default=str).encode("utf-8")
+    if len(serialized) <= PAYMENT_EVENT_PAYLOAD_MAX_BYTES:
+        return minimised
+
+    skeleton = {}
+    if "event" in minimised:
+        skeleton["event"] = minimised["event"]
+    skeleton_payload = {}
+    for name, fields in _SKELETON_ENTITY_FIELDS.items():
+        entity = stored_payload.get(name, {}).get("entity", {})
+        kept = {}
+        for field in fields:
+            value = entity.get(field)
+            if value is None or value == "":
+                continue
+            if isinstance(value, str):
+                kept[field] = value[:100]
+            elif isinstance(value, bool) or isinstance(value, (dict, list)):
+                continue
+            elif isinstance(value, int) and not -(10**18) < value < 10**18:
+                continue
+            elif isinstance(value, (int, float)):
+                kept[field] = value
+        if kept:
+            skeleton_payload[name] = {"entity": kept}
+    if skeleton_payload:
+        skeleton["payload"] = skeleton_payload
+    return skeleton
+
+
+def _dedup_key(body):
+    """SHA-256 of event type + provider ids from the signed body (#113)."""
+    event_type = str(body.get("event") or "")
+    refund = _entity(body, "refund")
+    payment = _entity(body, "payment")
+    order_entity = _entity(body, "order")
+    refund_id = str(refund.get("id") or "")
+    refund_payment_id = str(refund.get("payment_id") or "")
+    payment_id = str(payment.get("id") or "")
+    payment_order_id = str(payment.get("order_id") or "")
+    order_id = str(order_entity.get("id") or "")
+
+    # Amount/currency included (#147): an amount-less notice must not block
+    # the complete one for the same provider id; payments match refunds here.
+    def money_parts(entity):
+        amount = entity.get("amount")
+        return (
+            "" if amount is None else str(amount),
+            str(entity.get("currency") or ""),
+        )
+
+    if refund_id:
+        parts = (event_type, "refund", refund_id, refund_payment_id) + money_parts(
+            refund
+        )
+    elif payment_id:
+        parts = (event_type, "payment", payment_id, payment_order_id) + money_parts(
+            payment
+        )
+    elif payment_order_id:
+        parts = (event_type, "payment-order", payment_order_id) + money_parts(payment)
+    elif refund_payment_id:
+        parts = (event_type, "refund-payment", refund_payment_id) + money_parts(refund)
+    elif order_id:
+        parts = (event_type, "order", order_id) + money_parts(order_entity)
+    else:
+        canonical = json.dumps(
+            _minimised_payload(body),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        parts = (
+            event_type,
+            "body",
+            hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        )
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
 
 
 def _currency_matches(order, captured_currency):
@@ -190,6 +375,16 @@ def _stored_reference(value):
     return value if _fits(value, "gateway_payment_id") else ""
 
 
+def _paid_at_or_now(order):
+    """The captured-at instant, written once.
+
+    task: T-20261206-002
+    Keeps the ``or`` out of the two capture writers' control-flow count while
+    preserving the or-guard that never moves an existing timestamp.
+    """
+    return order.paid_at or timezone.now()
+
+
 def _apply_captured(event, body):
     """Reconcile a captured payment onto its order; return the outcome.
 
@@ -200,9 +395,9 @@ def _apply_captured(event, body):
     payment = _entity(body, "payment")
     gateway_payment_id = str(payment.get("id") or "")
     gateway_order_id = str(payment.get("order_id") or "")
-    amount = _store_money(payment.get("amount"))
     currency = payment.get("currency")
     captured_currency = currency if isinstance(currency, str) else ""
+    amount = _store_money(payment.get("amount"), captured_currency)
     target_status = status_for_payment(PAYMENT_CAPTURED)
     # An oversized reference is refused like any other unbindable one, keeping
     # no reference rather than a truncated one.
@@ -313,7 +508,17 @@ def _apply_captured(event, body):
             )
             return PaymentEvent.Outcome.REFUSED
 
-        if amount != quantize_money(order.total_amount):
+        # Compare the raw provider integer, not the 2-dp stored amount: a
+        # three-decimal capture of 1015 rounds to 1.02 and would otherwise
+        # pass for an order totaling 1.02. A fractional zero-decimal total
+        # has no exact provider amount at all, so it cannot be captured.
+        expected_minor_units = None
+        if is_exact_minor_units(order.total_amount, order.currency):
+            expected_minor_units = to_minor_units(order.total_amount, order.currency)
+        if (
+            expected_minor_units is None
+            or payment.get("amount") != expected_minor_units
+        ):
             # Captured money that is not this order's money is the one number
             # this endpoint must never reconcile: the amount is the tie.
             logger.warning(
@@ -423,6 +628,63 @@ def _apply_captured(event, body):
                 status=StockReservation.Status.ACTIVE
             ).update(status=StockReservation.Status.RELEASED)
             return PaymentEvent.Outcome.REFUSED
+        except CouponUsageExceeded as exceeded:
+            # The checkout hold is the admission gate; this capture bypassed
+            # or outlived it. Refuse before the increment so the counter can
+            # never pass the limit.
+            #
+            # task: T-20261206-002 — the provider has already captured the
+            # money, so leaving the order's payment dimension ``pending``
+            # with no payment reference would hide a real charge and make
+            # the callback's verify look like a second payment. Record the
+            # capture as HELD: the payment is real and refundable through
+            # the existing refund seam, while fulfilment stays pending and
+            # no stock/coupon sale is committed. The order is deliberately
+            # not confirmed: an over-limit coupon is not a sale.
+            logger.info(
+                "Payment webhook %s: order %s coupon %s is at its usage "
+                "limit (%s/%s); the capture is held for refund and nothing "
+                "was sold",
+                event.event_id,
+                order.id,
+                exceeded.coupon_id,
+                exceeded.used_count,
+                exceeded.usage_limit,
+            )
+            AuditEvent.record(
+                AuditEvent.EventType.PAYMENT_COUPON_INVALID,
+                order=order,
+                detail={
+                    "event_id": event.event_id,
+                    "coupon_id": exceeded.coupon_id,
+                    "reason": "usage_limit_reached",
+                    "settlement": "held_for_refund",
+                    "used_count": exceeded.used_count,
+                    "usage_limit": exceeded.usage_limit,
+                },
+            )
+            order.payment_status = PAYMENT_CAPTURED
+            order.razorpay_payment_id = gateway_payment_id
+            order.paid_at = _paid_at_or_now(order)
+            order.razorpay_order_minor_units = payment.get("amount")
+            order.save(
+                update_fields=[
+                    "payment_status",
+                    "razorpay_payment_id",
+                    "paid_at",
+                    "razorpay_order_minor_units",
+                ]
+            )
+            order.stock_reservations.filter(
+                status=StockReservation.Status.ACTIVE
+            ).update(status=StockReservation.Status.RELEASED)
+            # task: T-20261210-006 — binding this payment is what a refund
+            # recorded before capture was waiting for; reconcile it here,
+            # inside the order transaction, exactly as the applied-capture
+            # path does. A refused event is never replayed, so skipping
+            # this would leave the refundable balance overstated.
+            _reconcile_recorded_refunds(order, gateway_payment_id)
+            return PaymentEvent.Outcome.REFUSED
 
         order.status = target_status
         order.fulfilment_status = fulfilment_for_status(target_status)
@@ -430,7 +692,8 @@ def _apply_captured(event, body):
         # Binding the reference makes the next delivery and callback verify
         # reconcile against this same payment.
         order.razorpay_payment_id = gateway_payment_id
-        order.paid_at = order.paid_at or timezone.now()
+        order.paid_at = _paid_at_or_now(order)
+        order.razorpay_order_minor_units = payment.get("amount")
         order.save(
             update_fields=[
                 "status",
@@ -438,6 +701,7 @@ def _apply_captured(event, body):
                 "payment_status",
                 "razorpay_payment_id",
                 "paid_at",
+                "razorpay_order_minor_units",
             ]
         )
 
@@ -653,8 +917,10 @@ def _apply_refunded(event, body):
     gateway_refund_id = str(refund.get("id") or "")
 
     event.gateway_payment_id = _stored_reference(gateway_payment_id)
-    event.amount = _store_money(refund.get("amount"))
+    refund_currency = refund.get("currency")
+    payload_currency = refund_currency if isinstance(refund_currency, str) else ""
 
+    event.amount = _store_money(refund.get("amount"), payload_currency)
     if not _bindable_refund(event.gateway_payment_id, gateway_refund_id, event.amount):
         # Nothing to bind the refund to; recorded, moved nothing.
         return PaymentEvent.Outcome.RECORDED
@@ -666,6 +932,17 @@ def _apply_refunded(event, body):
             .first()
         )
         event.order = order
+        # The bound order's currency is authoritative: the refund entity may
+        # omit it, and the store default is not necessarily the order's.
+        # task: T-20261210-003
+        event.amount = _store_money(
+            refund.get("amount"),
+            order.currency if order is not None else payload_currency,
+        )
+        if not _bindable_refund(
+            event.gateway_payment_id, gateway_refund_id, event.amount
+        ):
+            return PaymentEvent.Outcome.RECORDED
         if order is None:
             logger.warning(
                 "Refund webhook %s: no order is bound to payment %s; "
@@ -785,8 +1062,9 @@ def razorpay_webhook(request):
 
     event_id = (request.headers.get(WEBHOOK_EVENT_ID_HEADER) or "").strip()
     if not event_id:
-        # Without the provider's delivery id there is nothing to deduplicate on;
-        # the unique constraint is the replay defence.
+        # The header is still required as the row's delivery label, but it is
+        # unsigned and never the sole replay defence: dedup_key (below) is
+        # derived from the signed payload.
         logger.warning(
             "Payment webhook rejected: %s header missing", WEBHOOK_EVENT_ID_HEADER
         )
@@ -832,6 +1110,11 @@ def razorpay_webhook(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
+    # #113: dedup from the signed body, not the unsigned header; the
+    # handler still reads the verified body, only the minimised copy is stored.
+    dedup_key = _dedup_key(body)
+    stored_payload = _minimised_payload(body)
+
     for attempt in range(PAYMENT_EVENT_INSERT_ATTEMPTS):
         try:
             # The insert IS the replay defence, inside the same transaction as
@@ -840,8 +1123,9 @@ def razorpay_webhook(request):
             with transaction.atomic():
                 event = PaymentEvent.objects.create(
                     event_id=event_id,
+                    dedup_key=dedup_key,
                     event_type=event_type,
-                    payload=body,
+                    payload=stored_payload,
                 )
                 event.outcome = _apply_event(event, body)
                 event.save(
@@ -857,7 +1141,10 @@ def razorpay_webhook(request):
                     status=status.HTTP_200_OK,
                 )
         except IntegrityError:
-            existing = PaymentEvent.objects.filter(event_id=event_id).first()
+            existing = (
+                PaymentEvent.objects.filter(event_id=event_id).first()
+                or PaymentEvent.objects.filter(dedup_key=dedup_key).first()
+            )
             if existing is not None:
                 # A redelivery may be the retry that drains a capture
                 # recorded while maintenance was on. The replay is

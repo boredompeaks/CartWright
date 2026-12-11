@@ -1,0 +1,140 @@
+[
+  {
+    "test_id": "IdempotencyRaceAuthorityTests.test_unauthenticated_keyed_checkout_is_rejected",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "The anonymous 403 gate is gone: an anonymous keyed checkout is now admitted as its own guest order, so no test asserts the removed rejection."
+  },
+  {
+    "test_id": "CartOrderCaptureClearTests.test_guest_checkout_is_still_refused_and_links_nothing",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "The guest refusal is obsolete: checkout now creates the guest order and links the cart, so no test asserts a refusal that links nothing."
+  },
+  {
+    "test_id": "AuthenticatedCheckoutRegressionTests.test_the_refusal_does_not_burn_an_order_number",
+    "reason_code": "RENAMED_TEST",
+    "covered_by": "backend/orders/tests_guest.py::AuthenticatedCheckoutRegressionTests::test_a_refused_guest_submission_does_not_burn_an_order_number",
+    "reason": "The refusal is now the guest-email validation 400; the renamed successor posts three refusals and then asserts the next account checkout still receives a fresh order number."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_anonymous_checkout_is_refused_with_one_clear_error",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "The uniform anonymous 403 refusal is gone: guest checkout is admitted and the successor test asserts the 201 creation, so no test asserts the removed refusal."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_the_refusal_creates_no_order_row_reservation_or_trail",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/tests/test_guest_creation.py::GuestCheckoutCreationTests::test_missing_invalid_and_over_length_emails_are_refused_without_writes",
+    "reason": "The refusal is now an input-validation 400; the replacement test asserts zero checkout rows."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_stock_is_unchanged_by_a_refused_submission",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/tests/test_guest_creation.py::GuestCheckoutCreationTests::test_missing_invalid_and_over_length_emails_are_refused_without_writes",
+    "reason": "The replacement invalid-email test asserts the cart and product stock stay untouched."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_coupon_usage_is_unchanged_by_a_refused_submission",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/tests/test_guest_creation.py::GuestCheckoutCreationTests::test_an_invalid_guest_email_leaves_the_cart_and_coupon_untouched",
+    "reason": "The replacement invalid-email test asserts the cart coupon and usage count stay untouched."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_every_guest_reason_gets_the_byte_identical_refusal",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "The one uniform 403 body is gone; guest identity failures are one validation contract and no test compares refusal bodies across reasons."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_an_oversell_attempt_gets_the_same_refusal_not_a_stock_error",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "The anonymous door no longer refuses before stock runs; an oversell now returns the stock 400 the removed test forbade, so no test asserts the removed refusal."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_a_sessionless_caller_gets_the_same_refusal",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "The uniform refusal is gone and the cited validation test always runs on a seeded session cart; no test asserts the removed sessionless refusal."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_an_empty_cart_does_not_change_the_answer",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "Cart contents now change the answer (an empty cart has its own 400) and guest identity is validated first; no test asserts the removed unchanged answer."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_the_refusal_answers_the_v1_mirror_byte_identically",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "The byte-identical refusal mirror is gone: the v1 mirror now creates the same guest order and no test byte-compares the two mounts' refusal bodies."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_an_invalid_guest_email_is_refused_and_writes_nothing",
+    "reason_code": "RENAMED_TEST",
+    "covered_by": "backend/tests/test_guest_creation.py::GuestCheckoutCreationTests::test_missing_invalid_and_over_length_emails_are_refused_without_writes",
+    "reason": "The invalid-email refusal moved to the replacement test covering missing, invalid and over-length emails."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_an_empty_payload_gets_the_same_refusal",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "The uniform refusal for an empty payload is gone; the cited test posts a full payload with an invalid guest email and no test asserts the removed empty-body refusal."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_the_refusal_response_carries_no_order_fields",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "There is no refusal body any more; the creation response intentionally carries the order fields and the cited test covers only read-surface token secrecy."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_the_refusal_leaves_the_callers_cart_intact",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/tests/test_guest_creation.py::GuestCheckoutCreationTests::test_missing_invalid_and_over_length_emails_are_refused_without_writes",
+    "reason": "The replacement invalid-email test asserts the cart stays intact."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_the_cart_coupon_state_is_untouched_by_a_refused_checkout",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/tests/test_guest_creation.py::GuestCheckoutCreationTests::test_an_invalid_guest_email_leaves_the_cart_and_coupon_untouched",
+    "reason": "The replacement invalid-email test asserts cart coupon state and usage are untouched."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_an_anonymous_caller_can_still_cart_and_apply_a_coupon",
+    "reason_code": "RENAMED_TEST",
+    "covered_by": "backend/tests/test_guest_creation.py::GuestTokenDisclosureTests::test_an_anonymous_caller_can_still_cart_and_apply_a_coupon",
+    "reason": "The same assertion moved to the renamed guest disclosure test."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_an_invalid_bearer_token_gets_the_auth_stack_answer_not_the_refusal",
+    "reason_code": "RENAMED_TEST",
+    "covered_by": "backend/orders/tests_guest.py::AuthenticatedCheckoutRegressionTests::test_an_invalid_bearer_token_gets_the_auth_stack_answer_not_the_guest_gate",
+    "reason": "The refusal no longer pre-empts the auth stack; the renamed successor asserts the same auth-stack answer (401 not_authenticated, no order)."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_an_anonymous_keyed_replay_never_reaches_an_account_order",
+    "reason_code": "RENAMED_TEST",
+    "covered_by": "backend/tests/test_guest_creation.py::GuestCheckoutCreationTests::test_an_anonymous_keyed_replay_never_reaches_an_account_order",
+    "reason": "The same isolation assertion moved to the renamed guest creation test."
+  },
+  {
+    "test_id": "GuestCheckoutRefusalTests.test_checkout_is_still_throttled_for_anonymous_callers",
+    "reason_code": "RENAMED_TEST",
+    "covered_by": "backend/tests/test_guest_creation.py::GuestCheckoutThrottleTests::test_guest_checkout_has_a_dedicated_budget_that_429s_after_it_is_spent",
+    "reason": "The anonymous throttle assertion moved to the dedicated checkout_guest budget test."
+  },
+  {
+    "test_id": "UnverifiedUserChainTests.test_unverified_user_cannot_login_and_cannot_checkout",
+    "reason_code": "RENAMED_TEST",
+    "covered_by": "backend/tests/test_e2e_purchase_flow.py::UnverifiedUserChainTests::test_unverified_user_cannot_login_but_can_check_out_as_a_guest",
+    "reason": "The renamed chain test asserts the surviving login refusal and the new guest-checkout half in place of the removed 'cannot checkout' assertion."
+  },
+  {
+    "test_id": "ErrorEnvelopeWireTests.test_guest_refusal_403_bytes_are_envelope",
+    "reason_code": "RENAMED_TEST",
+    "covered_by": "backend/tests/test_error_envelope.py::ErrorEnvelopeWireTests::test_guest_email_400_bytes_are_envelope",
+    "reason": "The wire pin survives renamed for the new gate: the guest-email 400 body is asserted byte-for-byte as the same envelope."
+  }
+]
