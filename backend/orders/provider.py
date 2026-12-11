@@ -1,4 +1,4 @@
-"""Provider-side payment confirmation for the verify path (#111).
+"""The payment-provider seam: core binding logic plus a swappable adapter.
 
 A valid signature proves the gateway signed these ids; it does not prove the
 payment it names exists, is captured, or is for this order's amount. The
@@ -7,14 +7,28 @@ field before any sale commits. Confirmation fails closed: a mismatch is a
 :class:`ProviderMismatch`, a provider that cannot be read is
 :class:`ProviderUnavailable`, and the caller writes nothing on either.
 
+The provider-specific transport lives behind :class:`ProviderAdapter`
+(P1). :class:`RazorpayAdapter` wraps today's SDK code and translates its
+answers into the core shapes — :class:`PaymentRecord` for a fetched payment
+and the ``Provider*`` exception taxonomy for the wire. Adapters translate
+only: the binding rules in :func:`validate_payment` (exact integer minor
+units, captured-only) stay here in the core, so a misbehaving adapter
+cannot smuggle a float amount or an uncaptured status past them.
+
 ``ops.reconcile_payments._fetch`` is deliberately not reused: it returns
 ``None``/raises ``CommandError`` for a read-only report, while this seam must
 distinguish "no such payment" (a claim mismatch) from "provider down"
 (retryable) for a money-moving caller.
 """
 
+import hashlib
+import hmac
+from dataclasses import dataclass
+from typing import Protocol, runtime_checkable
+
 import razorpay
 from django.conf import settings
+from django.utils.module_loading import import_string
 
 # Provider (Razorpay fetch) statuses proving the full fetched amount is
 # currently held: only "captured". "partially_refunded"/"refunded" belong to
@@ -29,6 +43,21 @@ ACCEPTED_PAYMENT_STATUSES = frozenset({"captured"})
 # attempt is dead; refunded/partially_refunded already moved past capture),
 # unlike created/authorized, which may still capture via the webhook.
 TERMINAL_PAYMENT_STATUSES = frozenset({"failed", "refunded", "partially_refunded"})
+
+# A hex-encoded SHA-256 digest has a fixed length; anything else is refused
+# before the comparison. (Moved here from orders.webhooks with the signature
+# comparison itself, in the P1 adapter slice.)
+WEBHOOK_SIGNATURE_HEX_LENGTH = hashlib.sha256().digest_size * 2
+
+# The five methods every adapter must provide; the P5 boot check
+# (orders.checks) proves a configured adapter conforms before boot.
+PROVIDER_ADAPTER_METHODS = (
+    "verify_payment_signature",
+    "fetch_payment_record",
+    "create_order_intent",
+    "create_refund",
+    "verify_webhook_signature",
+)
 
 
 class ProviderUnavailable(Exception):
@@ -46,6 +75,61 @@ class ProviderMismatch(Exception):
         self.reason = reason
         self.terminal = terminal
         super().__init__(reason)
+
+
+class ProviderSignatureRejected(Exception):
+    """The provider rejected the payment signature as invalid."""
+
+
+class ProviderRefundRefused(Exception):
+    """The provider definitively refused a refund: no money moved."""
+
+
+@dataclass(frozen=True)
+class PaymentRecord:
+    """One provider payment, translated by an adapter and bound by the core.
+
+    ``amount_minor`` is typed ``int`` — the provider's minor units — but the
+    value is carried verbatim from the wire: :func:`validate_payment` refuses
+    a bool/float/str amount, so an adapter that coerces or rounds here would
+    be hiding exactly the malformed claim the core exists to reject. ``raw``
+    is the provider's own object, kept for reconciliation and debugging.
+    """
+
+    id: object
+    gateway_order_id: object
+    amount_minor: int
+    currency: object
+    status: object
+    raw: dict
+
+
+@runtime_checkable
+class ProviderAdapter(Protocol):
+    """The seam every payment provider must implement (structural).
+
+    ``fetch_payment_record`` raises :class:`ProviderPaymentNotFound` when the
+    provider has no such payment and :class:`ProviderUnavailable` when it
+    cannot be read; ``verify_payment_signature`` raises
+    :class:`ProviderSignatureRejected` on a bad signature and returns
+    ``None`` on a good one; ``create_refund`` raises
+    :class:`ProviderRefundRefused` on a definitive refusal and
+    :class:`ProviderUnavailable` on any ambiguous outcome.
+    """
+
+    def verify_payment_signature(self, payload: dict) -> None: ...
+
+    def fetch_payment_record(self, payment_id) -> PaymentRecord: ...
+
+    def create_order_intent(
+        self, amount_minor: int, currency: str, receipt: str
+    ) -> str: ...
+
+    def create_refund(
+        self, payment_id, amount_minor: int, idempotency_key: str
+    ) -> str: ...
+
+    def verify_webhook_signature(self, raw_body: bytes, signature: str) -> bool: ...
 
 
 def fetch_payment(client, payment_id):
@@ -66,24 +150,40 @@ def fetch_payment(client, payment_id):
     return fetched
 
 
+def payment_record_from_raw(raw):
+    """Translate a provider's raw payment object into a :class:`PaymentRecord`."""
+    return PaymentRecord(
+        id=raw.get("id"),
+        gateway_order_id=raw.get("order_id"),
+        amount_minor=raw.get("amount"),
+        currency=raw.get("currency"),
+        status=raw.get("status"),
+        raw=raw,
+    )
+
+
 def validate_payment(
-    fetched,
+    record,
     *,
     claimed_payment_id,
     expected_order_id,
     expected_minor_units,
     expected_currency,
 ):
-    """Bind ``fetched`` to this order, or raise :class:`ProviderMismatch`.
+    """Bind ``record`` to this order, or raise :class:`ProviderMismatch`.
 
-    The amount must be the provider's integer minor units exactly — a float
-    or string amount is a malformed claim, never a number to round into one.
+    ``record`` is a :class:`PaymentRecord` (a raw provider dict is accepted
+    for callers that still hold one and translated verbatim). The amount must
+    be the provider's integer minor units exactly — a float or string amount
+    is a malformed claim, never a number to round into one.
     """
-    if fetched.get("id") != claimed_payment_id:
+    if isinstance(record, dict):
+        record = payment_record_from_raw(record)
+    if record.id != claimed_payment_id:
         raise ProviderMismatch("payment_id_mismatch")
-    if fetched.get("order_id") != expected_order_id:
+    if record.gateway_order_id != expected_order_id:
         raise ProviderMismatch("order_id_mismatch")
-    amount = fetched.get("amount")
+    amount = record.amount_minor
     if (
         isinstance(amount, bool)
         or not isinstance(amount, int)
@@ -91,20 +191,124 @@ def validate_payment(
         or amount != expected_minor_units
     ):
         raise ProviderMismatch("amount_mismatch")
-    currency = fetched.get("currency")
+    currency = record.currency
     if (
         not isinstance(currency, str)
         or currency.upper() != str(expected_currency or "").upper()
     ):
         raise ProviderMismatch("currency_mismatch")
-    status = fetched.get("status")
+    status = record.status
     if status not in ACCEPTED_PAYMENT_STATUSES:
         raise ProviderMismatch(
             "status_not_captured", terminal=status in TERMINAL_PAYMENT_STATUSES
         )
-    return fetched
+    return record
 
 
-def confirm_payment(client, payment_id, **expectations):
-    """Fetch ``payment_id`` and bind it to the expectations, or raise."""
-    return validate_payment(fetch_payment(client, payment_id), **expectations)
+def confirm_payment(adapter, payment_id, **expectations):
+    """Fetch ``payment_id`` through ``adapter`` and bind it, or raise."""
+    return validate_payment(adapter.fetch_payment_record(payment_id), **expectations)
+
+
+class RazorpayAdapter:
+    """The default adapter: today's Razorpay SDK calls, unchanged in shape.
+
+    Instances are stateless on purpose: the SDK client is built per call from
+    the current settings, so ``override_settings`` and the test suite's
+    ``razorpay.Client`` patch both take effect on a cached instance, exactly
+    as they did when each view built its own client.
+    """
+
+    def _client(self):
+        return razorpay.Client(
+            auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET)
+        )
+
+    def verify_payment_signature(self, payload):
+        try:
+            self._client().utility.verify_payment_signature(payload)
+        except razorpay.errors.SignatureVerificationError as exc:
+            raise ProviderSignatureRejected(str(exc)) from exc
+
+    def fetch_payment_record(self, payment_id):
+        return payment_record_from_raw(fetch_payment(self._client(), payment_id))
+
+    def create_order_intent(self, amount_minor, currency, receipt):
+        response = self._client().order.create(
+            {
+                "amount": amount_minor,
+                "currency": currency,
+                "receipt": receipt,
+            }
+        )
+        return response["id"]
+
+    def create_refund(self, payment_id, amount_minor, idempotency_key):
+        try:
+            # The header rides THIS call only. Razorpay dedupes refunds on
+            # ``X-Refund-Idempotency`` (docs/changes.md NEW-P0-1a verified
+            # this against the installed SDK, which forwards ``headers=``
+            # verbatim to ``requests``); the generic ``Idempotency-Key`` the
+            # seam sent before this slice is not a header Razorpay dedupes
+            # on, so a retry after a lost response could pay twice. The
+            # timeout is the SDK's per-request kwarg, never a Client option.
+            response = self._client().refund.create(
+                {"payment_id": payment_id, "amount": amount_minor},
+                headers={"X-Refund-Idempotency": idempotency_key},
+                timeout=settings.RAZORPAY_TIMEOUT,
+            )
+        except razorpay.errors.BadRequestError as exc:
+            # The provider's own business rejection: it explicitly said no
+            # and no money moved — a definitive refusal, not an outage.
+            raise ProviderRefundRefused(f"BadRequestError: {exc}") from exc
+        except Exception as exc:
+            # Everything else is AMBIGUOUS: the request may have reached the
+            # provider and money may have moved.
+            raise ProviderUnavailable(f"{type(exc).__name__}: {exc}") from exc
+
+        refund_id = (response or {}).get("id")
+        if not refund_id:
+            # A success with no id is not a refund: nobody could look it up
+            # at the provider, and its outcome is unknown.
+            raise ProviderUnavailable("gateway refund response carried no id")
+        return refund_id
+
+    def verify_webhook_signature(self, raw_body, signature):
+        """True when ``signature`` is the HMAC-SHA256 hex digest of the body.
+
+        ``hmac.compare_digest`` is constant-time; the candidate is
+        length-checked first because it raises ``TypeError`` on non-ASCII
+        input, which on this unauthenticated endpoint would be an
+        attacker-reachable 500. The value is compared verbatim, never
+        stripped. (Byte-identical to the comparison this replaces in
+        ``orders.webhooks._signature_matches``.)
+        """
+        try:
+            candidate = signature.encode("ascii")
+        except (UnicodeEncodeError, AttributeError):
+            return False
+        if len(candidate) != WEBHOOK_SIGNATURE_HEX_LENGTH:
+            return False
+        expected = hmac.new(
+            settings.RAZORPAY_WEBHOOK_SECRET.encode("utf-8"),
+            raw_body,
+            hashlib.sha256,
+        ).hexdigest()
+        return hmac.compare_digest(expected.encode("ascii"), candidate)
+
+
+# Resolved lazily, never at settings import: PAYMENT_PROVIDER_ADAPTER is only
+# shape-checked in settings, and importing an operator-supplied module there
+# would run arbitrary code before Django's app registry exists. The cache is
+# keyed by the dotted path so an override resolves its own adapter.
+_adapter_cache = {}
+
+
+def get_provider_adapter():
+    """The configured adapter instance, resolved from settings and cached."""
+    path = settings.PAYMENT_PROVIDER_ADAPTER
+    adapter = _adapter_cache.get(path)
+    if adapter is None:
+        adapter = import_string(path)()
+        _adapter_cache[path] = adapter
+    return adapter
