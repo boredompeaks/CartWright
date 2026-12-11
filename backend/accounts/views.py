@@ -10,7 +10,6 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.signing import BadSignature, TimestampSigner
 from django.db import transaction
-from django.db.models import Q
 from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
@@ -1026,9 +1025,7 @@ def _consume_code(device, code):
     """Verify `code` against `device` and persist the replay watermark.
 
     Returns the matched counter, or None when wrong/expired/replayed (in which
-    case nothing is written). The watermark write is one conditional UPDATE
-    (fresh watermark still below the matched counter), so racing callers
-    cannot both succeed -- exactly once, on PostgreSQL and SQLite alike.
+    case nothing is written).
     """
     counter = totp.verify_code(
         device.secret,
@@ -1036,16 +1033,8 @@ def _consume_code(device, code):
         at_time=totp.now(),
         last_used_counter=device.last_used_counter,
     )
-    if counter is None:
+    if counter is None or not device.advance_watermark(counter):
         return None
-    updated = (
-        TOTPDevice.objects.filter(pk=device.pk, secret=device.secret)
-        .filter(Q(last_used_counter__isnull=True) | Q(last_used_counter__lt=counter))
-        .update(last_used_counter=counter)
-    )
-    if not updated:
-        return None
-    device.last_used_counter = counter
     return counter
 
 
@@ -1173,9 +1162,12 @@ class MFAConfirmView(APIView):
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
         with transaction.atomic():
+            if not device.advance_watermark(counter):
+                return Response(
+                    {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
+                )
             device.confirmed_at = timezone.now()
             device.enabled = True
-            device.last_used_counter = counter
             device.save(update_fields=["confirmed_at", "enabled", "last_used_counter"])
         return Response({"enabled": True})
 

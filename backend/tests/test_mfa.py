@@ -2111,3 +2111,199 @@ class TOTPConsumeRaceTests(TransactionTestCase):
             self.assertEqual(_consume_code(fresh, next_code), race_counter + 1)
             device.refresh_from_db()
             self.assertEqual(device.last_used_counter, race_counter + 1)
+
+    def test_staff_login_serializer_same_code_raced_succeeds_once(self):
+        from rest_framework.test import APIClient
+
+        user = make_privileged("race-login")
+        device = enroll_via_model(user)
+        base_counter = totp.now() // totp.STEP
+        at_time = base_counter * totp.STEP + 15
+        race_counter = base_counter + 1
+        code = totp.hotp(device.secret, race_counter)
+        client = APIClient()
+        cache.clear()
+        stale_pair = [TOTPDevice.objects.get(pk=device.pk) for _ in range(2)]
+        statuses = []
+        with mock.patch.object(totp, "now", return_value=at_time):
+            for stale in stale_pair:
+                with mock.patch.object(TOTPDevice, "active_for", return_value=stale):
+                    res = client.post(
+                        "/api/accounts/login/",
+                        login_payload(user.username, totp=code),
+                        format="json",
+                    )
+                statuses.append(res.status_code)
+            self.assertEqual(statuses.count(200), 1, statuses)
+            self.assertEqual(statuses.count(400), 1, statuses)
+            device.refresh_from_db()
+            self.assertEqual(device.last_used_counter, race_counter)
+            # Replay (fresh fetch) and wrong code rejected, watermark unmoved.
+            cache.clear()
+            res = client.post(
+                "/api/accounts/login/",
+                login_payload(user.username, totp=code),
+                format="json",
+            )
+            self.assertEqual(res.status_code, 400)
+            cache.clear()
+            wrong = totp.hotp(device.secret, race_counter + 5)
+            res = client.post(
+                "/api/accounts/login/",
+                login_payload(user.username, totp=wrong),
+                format="json",
+            )
+            self.assertEqual(res.status_code, 400)
+            device.refresh_from_db()
+            self.assertEqual(device.last_used_counter, race_counter)
+        with mock.patch.object(totp, "now", return_value=at_time + totp.STEP):
+            cache.clear()
+            next_code = totp.hotp(device.secret, race_counter + 1)
+            res = client.post(
+                "/api/accounts/login/",
+                login_payload(user.username, totp=next_code),
+                format="json",
+            )
+            self.assertEqual(res.status_code, 200, res.data)
+            device.refresh_from_db()
+            self.assertEqual(device.last_used_counter, race_counter + 1)
+
+    def test_admin_login_form_same_code_raced_succeeds_once(self):
+        from accounts.admin import MFAAdminAuthenticationForm
+
+        user = make_privileged("race-admin")
+        device = enroll_via_model(user)
+        base_counter = totp.now() // totp.STEP
+        at_time = base_counter * totp.STEP + 15
+        race_counter = base_counter + 1
+        code = totp.hotp(device.secret, race_counter)
+        cache.clear()
+        stale_pair = [TOTPDevice.objects.get(pk=device.pk) for _ in range(2)]
+
+        def attempt(stale, candidate):
+            request = RequestFactory().post("/admin/login/")
+            form = MFAAdminAuthenticationForm(
+                request=request,
+                data={
+                    "username": user.username,
+                    "password": PASSWORD,
+                    "totp": candidate,
+                },
+            )
+            with mock.patch.object(TOTPDevice, "active_for", return_value=stale):
+                return form.is_valid(), form
+
+        with mock.patch.object(totp, "now", return_value=at_time):
+            outcomes = [attempt(stale, code)[0] for stale in stale_pair]
+            self.assertEqual(outcomes.count(True), 1, outcomes)
+            self.assertEqual(outcomes.count(False), 1, outcomes)
+            device.refresh_from_db()
+            self.assertEqual(device.last_used_counter, race_counter)
+            fresh = TOTPDevice.objects.get(pk=device.pk)
+            cache.clear()
+            self.assertFalse(attempt(fresh, code)[0])
+            fresh = TOTPDevice.objects.get(pk=device.pk)
+            wrong = totp.hotp(device.secret, race_counter + 5)
+            cache.clear()
+            self.assertFalse(attempt(fresh, wrong)[0])
+            device.refresh_from_db()
+            self.assertEqual(device.last_used_counter, race_counter)
+        with mock.patch.object(totp, "now", return_value=at_time + totp.STEP):
+            cache.clear()
+            fresh = TOTPDevice.objects.get(pk=device.pk)
+            next_code = totp.hotp(device.secret, race_counter + 1)
+            self.assertTrue(attempt(fresh, next_code)[0])
+            device.refresh_from_db()
+            self.assertEqual(device.last_used_counter, race_counter + 1)
+
+    def test_mfa_confirm_same_code_raced_succeeds_once(self):
+        from rest_framework.test import APIClient
+
+        user = make_privileged("race-confirm")
+        pending = TOTPDevice.objects.create(user=user, secret=TEST_TOTP_SECRET)
+        base_counter = totp.now() // totp.STEP
+        at_time = base_counter * totp.STEP + 15
+        race_counter = base_counter + 1
+        code = totp.hotp(pending.secret, race_counter)
+        client = APIClient()
+        cache.clear()
+        stale_pair = [TOTPDevice.objects.get(pk=pending.pk) for _ in range(2)]
+        real_filter = TOTPDevice.objects.filter
+        statuses = []
+        with mock.patch.object(totp, "now", return_value=at_time):
+            for stale in stale_pair:
+
+                class FakeQS:
+                    def first(self):
+                        return stale
+
+                def fake_filter(*args, stale=stale, **kwargs):
+                    if kwargs.get("enabled") is False:
+                        return FakeQS()
+                    return real_filter(*args, **kwargs)
+
+                with (
+                    mock.patch.object(TOTPDevice, "active_for", return_value=None),
+                    mock.patch.object(
+                        TOTPDevice.objects, "filter", side_effect=fake_filter
+                    ),
+                ):
+                    res = client.post(
+                        "/api/accounts/mfa/confirm/",
+                        {
+                            "username": user.username,
+                            "password": PASSWORD,
+                            "code": code,
+                        },
+                        format="json",
+                    )
+                statuses.append(res.status_code)
+            self.assertEqual(statuses.count(200), 1, statuses)
+            self.assertEqual(statuses.count(400), 1, statuses)
+            pending.refresh_from_db()
+            self.assertTrue(pending.enabled)
+            self.assertEqual(pending.last_used_counter, race_counter)
+            # Replay after enrollment: bootstrap closed, watermark unmoved.
+            cache.clear()
+            res = client.post(
+                "/api/accounts/mfa/confirm/",
+                {
+                    "username": user.username,
+                    "password": PASSWORD,
+                    "code": code,
+                },
+                format="json",
+            )
+            self.assertIn(res.status_code, (400, 403))
+            pending.refresh_from_db()
+            self.assertEqual(pending.last_used_counter, race_counter)
+        # Blind probes on a fresh pending device: wrong rejected (still
+        # pending, no watermark), next-step code confirms and advances.
+        user2 = make_privileged("race-confirm2")
+        pending2 = TOTPDevice.objects.create(user=user2, secret=TEST_TOTP_SECRET)
+        cache.clear()
+        wrong = totp.hotp(pending2.secret, race_counter + 5)
+        res = client.post(
+            "/api/accounts/mfa/confirm/",
+            {"username": user2.username, "password": PASSWORD, "code": wrong},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400)
+        pending2.refresh_from_db()
+        self.assertFalse(pending2.enabled)
+        self.assertIsNone(pending2.last_used_counter)
+        cache.clear()
+        next_counter = totp.now() // totp.STEP
+        res = client.post(
+            "/api/accounts/mfa/confirm/",
+            {
+                "username": user2.username,
+                "password": PASSWORD,
+                "code": totp.hotp(pending2.secret, next_counter),
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        pending2.refresh_from_db()
+        self.assertTrue(pending2.enabled)
+        self.assertEqual(pending2.last_used_counter, next_counter)

@@ -168,12 +168,8 @@ class MFAAdminAuthenticationForm(AdminAuthenticationForm):
             at_time=totp.now(),
             last_used_counter=device.last_used_counter,
         )
-        if counter is None:
+        if counter is None or not device.advance_watermark(counter):
             raise forms.ValidationError(MFA_CODE_INVALID)
-        # RFC 6238 §5.2: consume the counter so the same code can never
-        # log in twice.
-        device.last_used_counter = counter
-        device.save(update_fields=["last_used_counter"])
         return cleaned_data
 
 
