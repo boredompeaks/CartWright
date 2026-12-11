@@ -1,0 +1,34 @@
+# Runtime direct pins -- the prod image's subset of requirements.in (#101).
+# Keep pins in sync with requirements.in; dev-only pins (coverage, ruff,
+# pre-commit, mypy, pip-tools, mutmut->pony requires <3.15) stay out so the
+# python:3.15 prod image builds. Regenerate after seeding from
+# requirements.lock so shared versions cannot drift from the full lock:
+#
+#     cp requirements.lock requirements-prod.lock
+#     pip-compile --generate-hashes --no-emit-index-url --no-emit-trusted-host \
+#         --allow-unsafe --output-file=requirements-prod.lock requirements-prod.in
+Django==6.1.4
+djangorestframework==3.18.3
+djangorestframework-simplejwt==5.5.1
+django-cors-headers==4.9.0
+# MFA QR enrollment (common/qr.py); pure Python, no runtime deps.
+segno==1.6.6
+# Fernet primitive for TOTP secrets at rest.
+cryptography==50.0.2
+razorpay==2.0.1
+# Postgres driver ([binary] ships prebuilt wheels, no compiler needed).
+psycopg[binary]==3.3.10
+# Imported only when SENTRY_DSN is set.
+sentry-sdk==2.78.0
+# WSGI server for config.wsgi (the Dockerfile CMD).
+gunicorn==26.2.0
+# Task queue/beat scheduler; redis is its broker client on the import path.
+celery==5.7.0
+redis==8.2.0
+# Serves STATIC_ROOT from the app process under DEBUG=false.
+whitenoise==6.12.0
+python-dotenv==1.2.4
+# S3/R2 media storage ([s3] pulls boto3 transitively).
+django-storages[s3]==1.14.6
+# ImageField validation only; no direct image manipulation.
+Pillow==13.0.0
