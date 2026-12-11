@@ -399,9 +399,12 @@ class StockMovement(models.Model):
         RETURNED = "returned", "Customer return"
         OTHER = "other", "Other"
 
+    # PROTECT (#112): the ledger is the audit trail for every stock change,
+    # so a product with movements cannot be hard-deleted out from under it —
+    # delist (is_active=False) removes it from sale without erasing history.
     product = models.ForeignKey(
         products,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="stock_movements",
     )
     # task: T-20261120-003 — additive during the variant train: the ledger is
