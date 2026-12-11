@@ -3,10 +3,18 @@
 # while the base file's services join the project-default network; without this
 # attachment the backend cannot resolve them and the health gate never passes.
 # Env contract and fail-closed guards stay in the base file: this overlay
-# carries no environment of its own, and db/redis/worker are never started here.
+# carries no environment of its own, and db/redis are never started here.
+# Worker/beat join cartwright-net for the same reason backend does: without it
+# the recreated pair cannot resolve cartwright-pg/cartwright-redis.
 
 services:
   backend:
+    networks:
+      - cartwright-net
+  worker:
+    networks:
+      - cartwright-net
+  beat:
     networks:
       - cartwright-net
 

@@ -8,10 +8,14 @@
 # Step 3 is fail-closed: `makemigrations --check` exits non-zero when a model
 # change has no committed migration, so a release can never generate one.
 #
-# Worker and beat are recreated after the app because compose replaces any
-# container whose image id changed. They are not in the `--wait` call because
-# compose refuses `--wait` for a service with no healthcheck, and the inherited
-# image healthcheck probes /health/, which a Celery container does not serve.
+# Worker and beat are recreated BEFORE the app's `--wait` restart because
+# compose replaces any container whose image id changed, and that wait gates
+# on /health/, which reports degraded while the notification outbox is stale
+# -- the drain must be running before the web healthcheck is judged, or a
+# stale outbox would block the very release that recovers it. They are not in
+# the `--wait` call because compose refuses `--wait` for a service with no
+# healthcheck, and the inherited image healthcheck probes /health/, which a
+# Celery container does not serve.
 #
 # deploy.yml runs scripts/release-uat.sh when it is executable (it is tracked
 # that way); this script is the fallback and the manual release path.
@@ -78,18 +82,20 @@ manage migrate --noinput
 log 'assets: collectstatic'
 manage collectstatic --noinput
 
+# Worker and beat are recreated in their own plain `up` BEFORE the app
+# restart below, so both land on the image built in step 1 and the drain is
+# already running when /health/ is judged. They are deliberately absent from
+# the `--wait` call: the inherited healthcheck probes gunicorn's /health/,
+# which a Celery container does not serve, and compose refuses `--wait` for a
+# service with no healthcheck. A real replacement probe does not exist for
+# beat, so the release gates on the app's /health/ and `compose ps` shows
+# the rest.
+log 'restart: recreate worker and beat on the released image'
+compose up -d "${ASYNC_SERVICES[@]}"
+
 # Recreating the container IS the gunicorn restart (the image CMD is
 # `exec gunicorn ...`, so PID 1 is gunicorn); `--wait` blocks until /health/
 # answers 200, so the release is only reported finished once the app serves.
 log 'restart: run the app on the released image and wait for /health/'
 compose up -d --wait --wait-timeout "$APP_WAIT_SECONDS" --remove-orphans "$SERVICE"
-
-# Worker and beat are recreated in their own `up` right after, so both land
-# on the image built in step 1. They are deliberately absent from the `--wait`
-# call above: the inherited healthcheck probes gunicorn's /health/, which a
-# Celery container does not serve, and compose refuses `--wait` for a service
-# with no healthcheck. A real replacement probe does not exist for beat, so
-# the release gates on the app's /health/ and `compose ps` shows the rest.
-log 'restart: recreate worker and beat on the released image'
-compose up -d "${ASYNC_SERVICES[@]}"
 compose ps

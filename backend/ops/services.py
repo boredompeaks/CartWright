@@ -164,6 +164,35 @@ def _channel_status_checks() -> dict:
     }
 
 
+def _notification_pipeline_healthy() -> bool:
+    """Beat/worker liveness from the outbox itself, no new heartbeat store: a
+    claimable row (the drain's own predicate) still unclaimed five beat ticks
+    after it came due, or more claimable rows than one drain pass claims, is
+    stale. An empty outbox is healthy -- it owes no mail and holds no evidence
+    of a dead worker, and degraded would fail every fresh deploy's health gate
+    until the first order arrives."""
+    from django.utils import timezone
+
+    from common.models import NotificationOutbox
+
+    now = timezone.now()
+    claimable = NotificationOutbox.objects.filter(
+        status__in=(
+            NotificationOutbox.Status.PENDING,
+            NotificationOutbox.Status.FAILED,
+        ),
+        next_attempt_at__lte=now,
+        expires_at__gt=now,
+    )
+    stale_before = now - timedelta(
+        seconds=5 * settings.CELERY_BEAT_DRAIN_OUTBOX_SECONDS
+    )
+    if claimable.filter(next_attempt_at__lt=stale_before).exists():
+        return False
+    limit = getattr(settings, "NOTIFICATION_OUTBOX_DRAIN_BATCH_SIZE", 100)
+    return claimable.count() <= limit
+
+
 def get_health() -> dict:
     """Cheap checks only — no network calls, safe to poll."""
     from cart.models import Cart
@@ -193,13 +222,21 @@ def get_health() -> dict:
     low_stock = 0
     out_of_stock = 0
     threshold = _low_stock_threshold()
+    # Staff-only (not whitelisted public); skipped when DB down, already degraded.
+    checks["notification_outbox_healthy"] = (
+        _notification_pipeline_healthy() if checks["database"] else False
+    )
     if checks["database"]:
         low_stock = products.objects.filter(stock__gt=0, stock__lte=threshold).count()
         out_of_stock = products.objects.filter(stock=0).count()
 
     return {
         "status": (
-            "ok" if checks["database"] and checks["media_writable"] else "degraded"
+            "ok"
+            if checks["database"]
+            and checks["media_writable"]
+            and checks["notification_outbox_healthy"]
+            else "degraded"
         ),
         "checks": checks,
         "pending_orders": pending_orders,

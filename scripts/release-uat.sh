@@ -32,6 +32,13 @@ echo "==> migrate"
 run_manage migrate --noinput
 echo "==> collectstatic"
 run_manage collectstatic --noinput
+# Worker+beat BEFORE the backend --wait: that wait gates on /health/, which
+# reports degraded while the outbox is stale, so the drain must be running
+# (and able to clear the stale row) before the web healthcheck is judged.
+# Plain up, no --wait: worker/beat have no healthcheck (their image
+# HEALTHCHECK probes /health/, which Celery containers do not serve).
+echo "==> worker+beat"
+$COMPOSE up -d --no-deps worker beat
 echo "==> up"
 $COMPOSE up -d --no-deps --wait --wait-timeout 180 backend
 echo "==> health"

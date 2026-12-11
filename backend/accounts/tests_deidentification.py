@@ -146,6 +146,18 @@ class AccountDeidentificationTests(ApiTestCase):
         self.assertFalse(row.is_active)
         self.assertFalse(row.has_usable_password())
 
+    def test_erasure_audit_row_uses_a_declared_event_type_choice(self):
+        # #61 residual: the row must be reachable via the choice-filtered
+        # audit surface, so its type must be a declared EventType member.
+        buyer = self.make_user("choice-erased", email="choice-erased@example.com")
+
+        erase_account(buyer)
+
+        member = AuditEvent.EventType.AUTH_ACCOUNT_ERASED
+        self.assertEqual(member.value, "auth.account_erased")
+        event = AuditEvent.objects.get(event_type=member)
+        self.assertIn(event.event_type, dict(AuditEvent.EventType.choices))
+
     def test_an_unsaved_account_is_refused_before_touching_the_database(self):
         unsaved = User(username="never-saved")
 
