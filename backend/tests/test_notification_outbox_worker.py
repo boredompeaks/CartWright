@@ -71,7 +71,13 @@ def make_order(user=None, total="499.99", **overrides):
         total_amount=Decimal(total),
     )
     fields.update(overrides)
-    return Order.objects.create(**fields)
+    order = Order.objects.create(**fields)
+    if not order.order_number:
+        # Direct ORM skips create_order's mint; customers see
+        # order_number, never the pk (PR #148).
+        order.order_number = f"ORD-2026-{order.pk:08d}"
+        order.save(update_fields=["order_number"])
+    return order
 
 
 @tag("notifications")
@@ -129,7 +135,10 @@ class OutboxDrainDeliveryTests(OutboxDrainTestCase):
         )
         notifications.drain_notifications()
         self.assertIn("750.25", mail.outbox[-1].body)
-        self.assertIn(str(self.order.pk), mail.outbox[-1].subject)
+        # PR #148: subject carries order_number, never the pk.
+        self.assertIn(self.order.order_number, mail.outbox[-1].subject)
+        self.assertNotIn(f"#{self.order.pk}", mail.outbox[-1].subject)
+        self.assertNotIn(f"#{self.order.pk}", mail.outbox[-1].body)
 
     def test_an_empty_table_sends_nothing_and_costs_one_query(self):
         result = notifications.drain_notifications()

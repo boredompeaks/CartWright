@@ -1,0 +1,7 @@
+Your order was cancelled.
+
+Order number: {{ order.order_number }}
+Total: {{ order.total_amount }}
+{% if not is_guest %}
+Track your orders at {{ frontend_url }}/orders/
+{% endif %}

@@ -88,9 +88,18 @@ class WebhookTestCase(ApiTestCase):
             pincode="400001",
             total_amount=Decimal(total),
         )
+        # Direct ORM skips create_order's mint; customers see
+        # order_number, never the pk (PR #148).
+        order.order_number = f"ORD-2026-{order.pk:08d}"
         order.razorpay_order_id = gateway_order
         order.razorpay_payment_id = gateway_payment
-        order.save(update_fields=["razorpay_order_id", "razorpay_payment_id"])
+        order.save(
+            update_fields=[
+                "order_number",
+                "razorpay_order_id",
+                "razorpay_payment_id",
+            ]
+        )
         return order
 
     def capture_event(
@@ -1338,7 +1347,9 @@ class CaptureReconciliationTests(WebhookTestCase):
         self.assertEqual(row.status, NotificationOutbox.Status.PENDING)
         notifications.drain_notifications()
         self.assertEqual(len(mail.outbox), 1)
-        self.assertIn(str(order.id), mail.outbox[0].subject)
+        # PR #148: confirmation subject carries order_number, never the pk.
+        self.assertIn(order.order_number, mail.outbox[0].subject)
+        self.assertNotIn(f"#{order.id}", mail.outbox[0].subject)
 
     def test_the_outbox_row_is_written_inside_the_capture_transaction(self):
         """Rollback-together: the outbox row is written inside the capture transaction, so it disappears with it."""
