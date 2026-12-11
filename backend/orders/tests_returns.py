@@ -327,14 +327,16 @@ class MalformedBodyTests(ReturnTestCase):
         self.assertEqual(ReturnRequest.objects.get(pk=res.data["id"]).reason_note, "")
 
     def test_a_body_that_is_not_an_object_is_refused_rather_than_crashed_on(self):
-        # A bare JSON list/scalar parses fine and has no .get to call, so it is refused on the
-        # same path as any other unreadable body.
+        # A bare JSON list/scalar parses fine and has no .get to call. The
+        # central ObjectJSONParser (#72) coerces it to {} before the view
+        # runs, so this endpoint's own missing-field 400 fires — still
+        # refused before any lookup, never a crash.
         for body in ([1, 2], "RET-2026-000001", 42):
             with self.subTest(body=body):
                 res = self._post(body)
 
                 self.assertEqual(res.status_code, 400, res.data)
-                self.assertEqual(res.data["error"], "A JSON object body is required")
+                self.assertEqual(res.data["error"], "order_number is required")
 
     def test_the_gate_is_listed_not_hand_written(self):
         with self.subTest():

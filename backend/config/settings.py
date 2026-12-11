@@ -875,6 +875,14 @@ REST_FRAMEWORK = {
     # Envelops DRF exceptions before rendering; the middleware above owns only
     # ad-hoc returns, so each response is wrapped once.
     "EXCEPTION_HANDLER": "common.errors.error_envelope_exception_handler",
+    # ObjectJSONParser is DRF's JSONParser plus the #72 central guard: a
+    # non-object JSON body on a write reads as {} for every endpoint,
+    # guarded or not. Form/multipart keep DRF's parsers untouched.
+    "DEFAULT_PARSER_CLASSES": [
+        "common.parsers.ObjectJSONParser",
+        "rest_framework.parsers.FormParser",
+        "rest_framework.parsers.MultiPartParser",
+    ],
     # Endpoints opt in with a ``throttle_scope``; views without one are
     # unthrottled.
     "DEFAULT_THROTTLE_CLASSES": ("rest_framework.throttling.ScopedRateThrottle",),
