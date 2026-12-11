@@ -1464,6 +1464,42 @@ class CartReaddPinTests(ApiTestCase):
         self.assertEqual(patched.status_code, 200, patched.data)
         self.assertEqual(patched.data["items"][0]["variant"], self.variant_b.id)
 
+    # task: PR174-delta2
+    # A retained variant retired after the add is refused by checkout
+    # (``_cart_line_variant_unavailable``); the cart mutation must answer
+    # the same uniform 404 instead of succeeding.
+    def _retire(self, variant):
+        ProductVariant.objects.filter(pk=variant.pk).update(is_active=False)
+
+    def test_patch_quantity_only_refuses_retired_retained_variant(self):
+        add = self._post(1, self.variant_b.id)
+        self.assertEqual(add.status_code, 201, add.data)
+        item_id = add.data["items"][0]["id"]
+        self._retire(self.variant_b)
+        res = self.client.patch(f"/api/cart/{item_id}/", {"quantity": 2}, format="json")
+        self.assertEqual(res.status_code, 404, res.data)
+        self.assertEqual(res.data["error"], "Product not found")
+        item = self.cart.items.get()
+        self.assertEqual(item.quantity, 1)
+
+    def test_readd_without_variant_refuses_retired_retained_variant(self):
+        add = self._post(1, self.variant_b.id)
+        self.assertEqual(add.status_code, 201, add.data)
+        self._retire(self.variant_b)
+        res = self._post(1)
+        self.assertEqual(res.status_code, 404, res.data)
+        self.assertEqual(res.data["error"], "Product not found")
+        item = self.cart.items.get()
+        self.assertEqual(item.quantity, 1)
+
+    def test_patch_quantity_only_active_retained_variant_still_succeeds(self):
+        add = self._post(1, self.variant_b.id)
+        self.assertEqual(add.status_code, 201, add.data)
+        item_id = add.data["items"][0]["id"]
+        res = self.client.patch(f"/api/cart/{item_id}/", {"quantity": 2}, format="json")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(self.cart.items.get().quantity, 2)
+
 
 @tag("orders")
 class MergeVariantPinTests(ApiTestCase):
@@ -1572,10 +1608,32 @@ class ExpireVariantPinTests(ApiTestCase):
         self.assertEqual(movement.stock_after, sole.stock)
         self.assertEqual(movement.delta, 0)
 
-    def test_expire_legacy_hold_lands_unkeyed_movement(self):
+    def test_expire_legacy_hold_attributes_to_the_sole_variant(self):
+        """A NULL hold on a sole-variant product is that variant's hold: the
+        release movement records its live stock, not the frozen product column."""
         from django.core.management import call_command
 
         product = self.make_product(name="Expire Legacy", price="10.00", stock=7)
+        sole = product.variants.get()
+        sole.stock = 5
+        sole.save(update_fields=["stock"])
+        self._expired_hold(product, None)
+        call_command("expire_reservations", verbosity=0)
+        movement = StockMovement.objects.get(product=product)
+        self.assertEqual(movement.variant_id, sole.id)
+        self.assertEqual(movement.stock_after, sole.stock)
+        self.assertEqual(movement.stock_after, 5)
+        self.assertNotEqual(movement.stock_after, product.stock)
+
+    def test_expire_legacy_hold_on_multi_variant_product_stays_unkeyed(self):
+        """Ambiguous NULL hold (several active variants) keeps the aggregate
+        attribution: no single variant owns it, so the product column stands."""
+        from django.core.management import call_command
+
+        product = self.make_product(name="Expire Ambiguous", price="10.00", stock=7)
+        self.make_variant(
+            product=product, name="Second", sku="EA-SECOND", price="10.00", stock=2
+        )
         self._expired_hold(product, None)
         call_command("expire_reservations", verbosity=0)
         movement = StockMovement.objects.get(product=product)
@@ -2050,11 +2108,15 @@ class VariantReplacementCrossingTests(ApiTestCase):
         note = RestockNotification.objects.create(
             user=self.buyer, product=product, active=True, notified_at=stamped
         )
-        res = self.client.patch(
-            f"/api/products/{product.slug}/",
-            {"variants": [{"name": "Default", "price": "10.00", "stock": 5}]},
-            format="json",
-        )
+        # task: PR174-delta2
+        # Execute on_commit callbacks: otherwise a wrongly registered restock
+        # fan-out would be invisible to the empty-outbox assertion below.
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.client.patch(
+                f"/api/products/{product.slug}/",
+                {"variants": [{"name": "Default", "price": "10.00", "stock": 5}]},
+                format="json",
+            )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(mail.outbox, [])
         note.refresh_from_db()

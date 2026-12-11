@@ -10,7 +10,12 @@ from django.core.management.base import BaseCommand
 from django.db import transaction
 from django.utils import timezone
 
-from products.models import StockMovement, StockReservation, products
+from products.models import (
+    ProductVariant,
+    StockMovement,
+    StockReservation,
+    products,
+)
 
 
 class Command(BaseCommand):
@@ -64,13 +69,24 @@ class Command(BaseCommand):
                 product = products.objects.select_for_update().get(pk=product_id)
                 variant = None
                 if variant_id is not None:
-                    from products.models import ProductVariant
-
                     variant = (
                         ProductVariant.objects.select_for_update()
                         .filter(pk=variant_id, product_id=product_id)
                         .first()
                     )
+                else:
+                    # task: PR174-delta2
+                    # A NULL hold belongs to the sole ACTIVE variant (inventory's
+                    # rule); lock rows ascending to keep the product -> variant
+                    # order the sale writer takes, and attribute the release to it.
+                    variant_rows = list(
+                        ProductVariant.objects.select_for_update()
+                        .filter(product_id=product_id)
+                        .order_by("id")
+                    )
+                    active = [row for row in variant_rows if row.is_active]
+                    if len(active) == 1:
+                        variant = active[0]
                 flipped = StockReservation.objects.filter(
                     pk__in=[row["id"] for row in rows],
                     status=StockReservation.Status.ACTIVE,
@@ -83,7 +99,7 @@ class Command(BaseCommand):
 
     @staticmethod
     def _record_release(product, variant, rows):
-        """One ledger row per affected (product, variant), delta 0 by design.
+        """One ledger row per expired hold group, keyed by effective variant.
 
         A hold never left on-hand stock — it gated available-to-sell only —
         so the row records units returning to the pool, gated on the locked

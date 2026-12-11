@@ -58,6 +58,21 @@ def _resolve_cart_variant(product, variant_id):
     return variant, None
 
 
+def _line_variant_unavailable(product, variant):
+    """The uniform 404 for a variant checkout would refuse on this line.
+
+    task: PR174-delta2
+    A re-add or quantity-only PATCH keeps the line's variant, so one retired
+    after the add must be refused here exactly as checkout refuses it
+    (``_cart_line_variant_unavailable``) instead of reporting success.
+    """
+    if variant is None:
+        return None
+    if variant.product_id != product.id or not variant.is_active:
+        return _product_not_found()
+    return None
+
+
 def _cart_available(product, variant):
     """Advisory on-hand for a cart gate, per bought variant.
 
@@ -178,6 +193,9 @@ def cart_detail(request):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             gate_variant = variant if variant is not None else cart_item.variant
+            refusal = _line_variant_unavailable(product, gate_variant)
+            if refusal is not None:
+                return refusal
             new_quantity = cart_item.quantity + quantity
 
             if new_quantity > _cart_available(product, gate_variant):
@@ -251,6 +269,10 @@ def cart_item_detail(request, item_id):
                 return refusal
         else:
             variant = cart_item.variant
+
+        refusal = _line_variant_unavailable(cart_item.product, variant)
+        if refusal is not None:
+            return refusal
 
         # Advisory like the add path: payment's summed re-check is the authority.
         if quantity > _cart_available(cart_item.product, variant):
