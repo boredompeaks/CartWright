@@ -399,6 +399,60 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
         # The hashed row stands; the owner simply requests a fresh code.
         self.assertEqual(GuestClaimCode.objects.filter(order=order).count(), 1)
 
+    def test_recovery_matches_a_staff_edited_mixed_case_guest_email(self):
+        order = self.make_guest_order()
+        Order.objects.filter(pk=order.pk).update(guest_email="Guest@Example.COM")
+        res = self.guest.post(
+            RECOVERY_URL,
+            {"email": GUEST_EMAIL, "order_number": order.order_number},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(len(mail.outbox), 1, mail.outbox)
+        # Mailed to the stored spelling; the code claims normally.
+        self.assertEqual(mail.outbox[0].to, ["Guest@Example.COM"])
+        code = _code_from_mail(mail.outbox[0])
+        claimed = self.claim(order.order_number, code)
+        self.assertEqual(claimed.status_code, 200, claimed.data)
+
+    def test_recovery_to_a_corrected_inbox_supersedes_the_old_code(self):
+        order = self.make_guest_order()
+        _, old_code, _row = self.request_code(order)
+        # Staff correct the guest email; recovery to the corrected inbox
+        # supersedes the code mailed to the old address.
+        Order.objects.filter(pk=order.pk).update(guest_email="corrected@example.com")
+        mail.outbox.clear()
+        res = self.guest.post(
+            RECOVERY_URL,
+            {"email": "corrected@example.com", "order_number": order.order_number},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(mail.outbox[0].to, ["corrected@example.com"])
+        new_code = _code_from_mail(mail.outbox[0])
+
+        stale = self.claim(order.order_number, old_code)
+        self.assertEqual(stale.status_code, 400, stale.data)
+        fresh = self.claim(order.order_number, new_code)
+        self.assertEqual(fresh.status_code, 200, fresh.data)
+
+    def test_a_stale_full_save_cannot_resurrect_a_rotated_token(self):
+        order = self.make_guest_order()
+        stale = Order.objects.get(pk=order.pk)
+        _, code, _row = self.request_code(order)
+        claimed = self.claim(order.order_number, code)
+        self.assertEqual(claimed.status_code, 200, claimed.data)
+        rotated = claimed.data["guest_token"]
+
+        # The stale instance still carries the pre-rotation token; a full
+        # save (the admin form's shape) must not write it back.
+        stale.full_name = "Edited Name"
+        stale.save()
+
+        order.refresh_from_db()
+        self.assertEqual(order.guest_token, rotated)
+        self.assertEqual(order.full_name, "Edited Name")
+
     def test_recovery_and_claim_carry_throttle_scopes(self):
         self.assertEqual(
             guest_claim_recovery.view_class.throttle_scope, "guest_recovery"

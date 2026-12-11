@@ -119,10 +119,13 @@ def guest_claim_recovery(request):
 
     order = None
     if email and order_number:
+        # iexact: checkout stores the canonical lowercase form, but a
+        # staff-edited guest_email may carry mixed case; the order number
+        # is unique, so no ambiguity opens up.
         order = Order.objects.filter(
             order_number=order_number,
             user__isnull=True,
-            guest_email=email,
+            guest_email__iexact=email,
         ).first()
 
     if order is not None:

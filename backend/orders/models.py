@@ -415,6 +415,21 @@ class Order(models.Model):
                     kwargs["update_fields"] = set(update_fields) | set(stamped)
         if self.pk is not None:
             self._preserve_committed_timestamps(kwargs.get("update_fields"))
+            # A full save must not resurrect a superseded guest token: the
+            # claim rotation (#82) writes via queryset update, so a stale
+            # instance (the admin form loaded before the claim) carrying
+            # the pre-rotation token would otherwise revive the revoked
+            # credential and kill its replacement. Explicit
+            # update_fields=["guest_token"] writes stay deliberate.
+            if update_fields is None:
+                committed_token = (
+                    type(self)
+                    ._default_manager.filter(pk=self.pk)
+                    .values_list("guest_token", flat=True)
+                    .first()
+                )
+                if committed_token != self.guest_token:
+                    self.guest_token = committed_token
         return super().save(*args, **kwargs)
 
     @property
