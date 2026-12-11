@@ -55,7 +55,8 @@ def _notify_order_paid(context):
             "order": order,
             "frontend_url": settings.FRONTEND_URL,
         },
-        f"Your Cartwright order #{order.id} is confirmed",
+        # PR #148: customer-facing reference is order_number, as in status mails.
+        f"Your Cartwright order {order.order_number} is confirmed",
         # Account email or guest address; ``order.user.email`` raises on guests.
         order.recipient,
         reference=order.pk,
@@ -77,7 +78,7 @@ def _send_order_status(context, template_name, subject, *, event_label):
             # token-bound tracking form instead (never the token itself).
             "is_guest": order.user_id is None,
         },
-        subject.format(order_number=order.order_number, order=order),
+        subject.format(order_number=order.order_number),
         order.recipient,
         reference=order.pk,
     )

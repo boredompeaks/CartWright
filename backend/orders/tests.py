@@ -1568,7 +1568,9 @@ class VerifyPaymentTests(OrderTestBase):
             notifications.drain_notifications()
         self.assertEqual(len(mail.outbox), 1)
         self.assertEqual(mail.outbox[0].to, [order.user.email])
-        self.assertIn(f"#{order.id}", mail.outbox[0].subject)
+        # PR #148: confirmation subject carries order_number, never the pk.
+        self.assertIn(order.order_number, mail.outbox[0].subject)
+        self.assertNotIn(f"#{order.id}", mail.outbox[0].subject)
         row.refresh_from_db()
         self.assertEqual(row.status, NotificationOutbox.Status.SENT)
 

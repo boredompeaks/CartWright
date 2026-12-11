@@ -13,7 +13,7 @@ from orders.models import Order
 
 
 def _make_order(user, total="499.99"):
-    return Order.objects.create(
+    order = Order.objects.create(
         user=user,
         full_name="Notify Buyer",
         phone="9876543210",
@@ -23,6 +23,11 @@ def _make_order(user, total="499.99"):
         pincode="400001",
         total_amount=Decimal(total),
     )
+    # Direct ORM skips create_order's mint; customers see order_number,
+    # never the pk (PR #148).
+    order.order_number = f"ORD-2026-{order.pk:08d}"
+    order.save(update_fields=["order_number"])
+    return order
 
 
 @tag("notifications")
@@ -147,8 +152,15 @@ class DispatchTests(ApiTestCase):
         self.assertEqual(len(mail.outbox), 1)
         message = mail.outbox[0]
         self.assertEqual(message.to, [order.user.email])
-        self.assertIn(f"#{order.id}", message.subject)
-        self.assertIn(f"Order number: #{order.id}", message.body)
+        # PR #148: confirmation references order_number, never the pk,
+        # consistent with shipped/delivered/cancelled mails.
+        self.assertEqual(
+            message.subject,
+            f"Your Cartwright order {order.order_number} is confirmed",
+        )
+        self.assertIn(f"Order number: {order.order_number}", message.body)
+        self.assertNotIn(f"#{order.id}", message.subject)
+        self.assertNotIn(f"#{order.id}", message.body)
         self.assertIn("499.99", message.body)
         self.assertIn(f"{settings.FRONTEND_URL}/orders/", message.body)
 
@@ -210,8 +222,14 @@ class OrderPaidProofEventTests(ApiTestCase):
         self.assertEqual(len(mail.outbox), 1)
         message = mail.outbox[0]
         self.assertEqual(message.to, [self.user.email])
-        self.assertIn(f"#{order.id}", message.subject)
-        self.assertIn(f"Order number: #{order.id}", message.body)
+        # PR #148: checkout-minted order_number, never the pk.
+        self.assertEqual(
+            message.subject,
+            f"Your Cartwright order {order.order_number} is confirmed",
+        )
+        self.assertIn(f"Order number: {order.order_number}", message.body)
+        self.assertNotIn(f"#{order.id}", message.subject)
+        self.assertNotIn(f"#{order.id}", message.body)
         self.assertIn("499.99", message.body)
 
     def test_enqueue_failure_does_not_break_the_payment(self):
