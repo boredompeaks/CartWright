@@ -75,6 +75,7 @@ if ! manage makemigrations --check --dry-run; then
 fi
 
 log 'migrate: apply migrations'
+# task: #121 — pause catalogue/variant writes while migrate runs; rerun-safe.
 manage migrate --noinput
 
 # The image already collected at build time; this refreshes what the released

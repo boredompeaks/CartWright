@@ -1,5 +1,6 @@
 import importlib
 import threading
+import time
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -542,9 +543,9 @@ class VariantBackfillMigrationTests(TransactionTestCase):
         try:
             self._assert_backfill_node()
             self._migrate([PRE_BACKFILL])
-            apps = MigrationExecutor(connection).loader.project_state(
-                [PRE_BACKFILL]
-            ).apps
+            apps = (
+                MigrationExecutor(connection).loader.project_state([PRE_BACKFILL]).apps
+            )
             product_model = apps.get_model("products", "products")
             product_model.objects.bulk_create(
                 [
@@ -659,8 +660,7 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             worker.join(15)
             self.assertEqual(result.get("a"), "ok")
             names = [
-                v.name
-                for v in LiveVariant.objects.filter(product_id=ids["legacy"])
+                v.name for v in LiveVariant.objects.filter(product_id=ids["legacy"])
             ]
             self.assertEqual(names, ["Staff"])
             self.assertEqual(self._sole("dormant-aura").name, "Default")
@@ -682,9 +682,9 @@ class VariantBackfillMigrationTests(TransactionTestCase):
         self._assert_backfill_node()
         try:
             ids = self._seed_pre_backfill()
-            apps = MigrationExecutor(connection).loader.project_state(
-                [PRE_BACKFILL]
-            ).apps
+            apps = (
+                MigrationExecutor(connection).loader.project_state([PRE_BACKFILL]).apps
+            )
             product_model = apps.get_model("products", "products")
             original = QuerySet.select_for_update
             state = {"deleted": False}
@@ -706,5 +706,239 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             self.assertIsNone(error)
             self.assertFalse(LiveProduct.objects.filter(pk=ids["legacy"]).exists())
             self.assertEqual(self._sole("dormant-aura").name, "Default")
+        finally:
+            self._migrate(self._leaves())
+
+    # task: #121 — poll lock state (not fixed sleeps) until a peer is visibly
+    # blocked, so the deadlock cycle is formed deterministically.
+    def _wait_until_lock_blocked(self, timeout=15):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with connection.cursor() as cur:
+                cur.execute("SELECT count(*) FROM pg_locks WHERE NOT granted")
+                if cur.fetchone()[0]:
+                    return True
+            time.sleep(0.005)
+        return False
+
+    # task: #121 — cart merge inserting high-then-low must not deadlock with
+    # the backfill: per-product locks mean the backfill never waits on high
+    # while holding low, and lock_timeout defers the contended product.
+    def test_backfill_cart_merge_reverse_order_no_deadlock(self):
+        if not connection.features.has_select_for_update:
+            self.skipTest("PG row locks required: SQLite cannot prove serialization")
+        from cart.models import Cart, CartItem
+
+        module = importlib.import_module(
+            "products.migrations.0019_backfill_default_variants"
+        )
+        try:
+            self._migrate([PRE_BACKFILL])
+            apps = (
+                MigrationExecutor(connection).loader.project_state([PRE_BACKFILL]).apps
+            )
+            product_model = apps.get_model("products", "products")
+            variant_model = apps.get_model("products", "ProductVariant")
+            low = product_model.objects.create(
+                name="Rev Low",
+                slug="rev-low",
+                description="d",
+                price=Decimal("3.00"),
+                size=1,
+                stock=3,
+                category="cartwright",
+            )
+            high = product_model.objects.create(
+                name="Rev High",
+                slug="rev-high",
+                description="d",
+                price=Decimal("4.00"),
+                size=1,
+                stock=4,
+                category="cartwright",
+            )
+            self.assertLess(low.pk, high.pk)
+            source = Cart.objects.create(session_id="rev-src")
+            target = Cart.objects.create(session_id="rev-dst")
+            paused, release_backfill = threading.Event(), threading.Event()
+            merge_ready, merge_go = threading.Event(), threading.Event()
+            result = {}
+            original_save = variant_model.save
+            state = {"n": 0}
+
+            def spy_save(instance, *args, **kwargs):
+                state["n"] += 1
+                if state["n"] == 1:
+                    paused.set()
+                    if not release_backfill.wait(20):
+                        raise RuntimeError("save gate timeout")
+                return original_save(instance, *args, **kwargs)
+
+            def merge():
+                try:
+                    with transaction.atomic(using="default"):
+                        list(
+                            Cart.objects.select_for_update()
+                            .filter(pk__in=[source.pk, target.pk])
+                            .order_by("pk")
+                        )
+                        CartItem.objects.using("default").create(
+                            cart_id=target.pk, product_id=high.pk, quantity=1
+                        )
+                        CartItem.objects.using("default").create(
+                            cart_id=target.pk, product_id=low.pk, quantity=1
+                        )
+                        merge_ready.set()
+                        if not merge_go.wait(20):
+                            raise RuntimeError("merge go timeout")
+                    result["m"] = "ok"
+                except Exception as exc:
+                    result["m"] = f"{type(exc).__name__}: {exc}"
+                finally:
+                    connections["default"].close()
+
+            def backfill():
+                try:
+                    module.backfill_default_variants(
+                        apps, SimpleNamespace(connection=connections["default"])
+                    )
+                    result["a"] = "ok"
+                except Exception as exc:
+                    result["a"] = f"{type(exc).__name__}: {exc}"
+                finally:
+                    connections["default"].close()
+
+            variant_model.save = spy_save
+            merger = threading.Thread(target=merge, name="delta2-merge")
+            worker = threading.Thread(target=backfill, name="delta2-backfill")
+            try:
+                merger.start()
+                self.assertTrue(merge_ready.wait(15), "merge never became ready")
+                worker.start()
+                self.assertTrue(paused.wait(15), "backfill never reached insert")
+                merge_go.set()
+                merge_blocked = self._wait_until_lock_blocked()
+                release_backfill.set()
+                worker.join(30)
+                merger.join(30)
+            finally:
+                release_backfill.set()
+                merge_go.set()
+                variant_model.save = original_save
+            print(f"PROBE delta2 cart-reverse result={result} blocked={merge_blocked}")
+            self.assertTrue(merge_blocked, "merge commit never blocked on low")
+            self.assertEqual(result.get("a"), "ok")
+            self.assertEqual(result.get("m"), "ok")
+            for product in (low, high):
+                variants = list(LiveVariant.objects.filter(product_id=product.pk))
+                self.assertEqual(len(variants), 1, "Default exactly once")
+                self.assertEqual(variants[0].name, "Default")
+            items = CartItem.objects.filter(cart_id=target.pk).order_by("product_id")
+            self.assertEqual(
+                [(item.product_id, item.quantity) for item in items],
+                [(low.pk, 1), (high.pk, 1)],
+            )
+        finally:
+            self._migrate(self._leaves())
+
+    # task: #121 — an uncommitted staff variant carrying the backfill's SKU
+    # must not deadlock the migration: the insert wait times out, the product
+    # defers, and the next pass sees the committed staff row (no Default).
+    def test_backfill_staff_same_sku_insert_no_deadlock(self):
+        if not connection.features.has_select_for_update:
+            self.skipTest("PG row locks required: SQLite cannot prove serialization")
+        module = importlib.import_module(
+            "products.migrations.0019_backfill_default_variants"
+        )
+        try:
+            self._migrate([PRE_BACKFILL])
+            apps = (
+                MigrationExecutor(connection).loader.project_state([PRE_BACKFILL]).apps
+            )
+            product_model = apps.get_model("products", "products")
+            variant_model = apps.get_model("products", "ProductVariant")
+            product = product_model.objects.create(
+                name="Race D",
+                slug="race-d",
+                description="d",
+                price=Decimal("5.00"),
+                size=1,
+                stock=5,
+                category="cartwright",
+            )
+            staff_inserted, staff_go = threading.Event(), threading.Event()
+            paused, release_backfill = threading.Event(), threading.Event()
+            result = {}
+            original_save = variant_model.save
+            state = {"gated": False}
+
+            def spy_save(instance, *args, **kwargs):
+                if (
+                    threading.current_thread().name == "delta2-sku-backfill"
+                    and not state["gated"]
+                ):
+                    state["gated"] = True
+                    paused.set()
+                    if not release_backfill.wait(20):
+                        raise RuntimeError("save gate timeout")
+                return original_save(instance, *args, **kwargs)
+
+            def staff():
+                try:
+                    with transaction.atomic(using="default"):
+                        variant_model.objects.using("default").create(
+                            product_id=product.pk,
+                            name="Default",
+                            sku="race-d-default",
+                            price=Decimal("9.00"),
+                            stock=5,
+                            is_active=True,
+                        )
+                        staff_inserted.set()
+                        if not staff_go.wait(20):
+                            raise RuntimeError("staff go timeout")
+                    result["s"] = "ok"
+                except Exception as exc:
+                    result["s"] = f"{type(exc).__name__}: {exc}"
+                finally:
+                    connections["default"].close()
+
+            def backfill():
+                try:
+                    module.backfill_default_variants(
+                        apps, SimpleNamespace(connection=connections["default"])
+                    )
+                    result["a"] = "ok"
+                except Exception as exc:
+                    result["a"] = f"{type(exc).__name__}: {exc}"
+                finally:
+                    connections["default"].close()
+
+            variant_model.save = spy_save
+            staffer = threading.Thread(target=staff, name="delta2-sku-staff")
+            worker = threading.Thread(target=backfill, name="delta2-sku-backfill")
+            try:
+                staffer.start()
+                self.assertTrue(staff_inserted.wait(15), "staff never inserted")
+                worker.start()
+                self.assertTrue(paused.wait(15), "backfill never reached insert")
+                staff_go.set()
+                staff_blocked = self._wait_until_lock_blocked()
+                release_backfill.set()
+                worker.join(30)
+                staffer.join(30)
+            finally:
+                release_backfill.set()
+                staff_go.set()
+                variant_model.save = original_save
+            print(f"PROBE delta2 staff-sku result={result} blocked={staff_blocked}")
+            self.assertTrue(staff_blocked, "staff commit never blocked on product")
+            self.assertEqual(result.get("a"), "ok")
+            # Lock timeout (500ms) yields before deadlock detection (1s):
+            # staff commits, the deferred pass sees it, no second Default.
+            self.assertEqual(result.get("s"), "ok")
+            variants = list(LiveVariant.objects.filter(product_id=product.pk))
+            self.assertEqual(len(variants), 1, "exactly one variant survives")
+            self.assertEqual(variants[0].price, Decimal("9.00"))
         finally:
             self._migrate(self._leaves())
