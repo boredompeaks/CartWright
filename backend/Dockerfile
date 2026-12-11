@@ -3,7 +3,7 @@
 # Multi-stage so the runtime image carries installed packages only, no build
 # residue. All configuration is environment-driven; no secret is baked in.
 
-FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS builder
+FROM python:3.15-slim@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381 AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -13,14 +13,13 @@ WORKDIR /build
 # Dependencies first, so ordinary source edits do not re-run pip. --prefix
 # installs into a private tree copied over /usr/local (where the base image's
 # interpreter lives), keeping shebangs and site-packages paths valid.
-# requirements.txt only points at requirements.lock (resolved relative to the
-# file), so the lock must be copied too; omitting it fails the build loudly
-# rather than installing unpinned.
-COPY requirements.txt requirements.lock ./
+# Prod lock only (#101): the full lock carries dev tools whose mutmut->pony
+# chain refuses Python 3.15, and no app code imports them.
+COPY requirements-prod.lock ./
 RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir --prefix=/install -r requirements.txt
+    && pip install --no-cache-dir --prefix=/install -r requirements-prod.lock
 
-FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
+FROM python:3.15-slim@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
