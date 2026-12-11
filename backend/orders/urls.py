@@ -8,6 +8,7 @@ from .views.checkout import (
     # The guest's own order, keyed on a token rather than a session.
     guest_order_detail,
 )
+from .views.guest_claim import guest_claim, guest_claim_recovery
 from .views.order import order_detail, order_list
 from .views.payment import create_payment, verify_payment
 from .views.refund import refund_request
@@ -28,6 +29,14 @@ urlpatterns = [
         name="refund-request",
     ),
     path("checkout/", create_order, name="create-order"),
+    # Lost-token recovery (#82): a one-time code mailed to the order's guest
+    # inbox, then claimed to rotate the token. Both spellings mount the same
+    # views; these patterns precede guest/<order_number>/ so "recovery" and
+    # "claim" are never read as an order number.
+    path("guest/recovery/", guest_claim_recovery, name="guest-claim-recovery"),
+    path("guest/claim/", guest_claim, name="guest-claim"),
+    path("guest-recovery/", guest_claim_recovery, name="guest-recovery"),
+    path("guest-claim/", guest_claim, name="guest-claim-alias"),
     # Guest reads take the globally unique token in the X-Guest-Order-Token
     # header, never the path or query; the number is only an extra cross-check.
     path("guest/", guest_order_detail, name="guest-order-detail"),
