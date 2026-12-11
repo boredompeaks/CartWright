@@ -61,6 +61,8 @@ _LEAKED_ENV_NAMES = frozenset(
         "CSRF_TRUSTED_ORIGINS",
         "DASHBOARD_SALES_WINDOW_DAYS",
         "DATABASE_URL",
+        "DB_CONN_HEALTH_CHECKS",
+        "DB_CONN_MAX_AGE",
         "DB_LOCAL_URL",
         "JWT_ACCESS_TOKEN_LIFETIME_SECONDS",
         "JWT_REFRESH_TOKEN_LIFETIME_SECONDS",
@@ -630,6 +632,22 @@ class DatabaseUrlImportTests(SimpleTestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("ENGINE django.db.backends.postgresql", res.stdout)
         self.assertIn("FIELDS db u h 5432", res.stdout)
+
+    def test_database_connection_persistence_defaults_and_env_override(self):
+        snippet = (
+            "import config.settings as s; d = s.DATABASES['default']; "
+            "print('CONN', repr(d['CONN_MAX_AGE']), repr(d['CONN_HEALTH_CHECKS']))"
+        )
+        cases = [
+            ({}, "CONN 60 True"),
+            ({"DB_CONN_MAX_AGE": "0", "DB_CONN_HEALTH_CHECKS": "false"}, "0 False"),
+            ({"DB_CONN_MAX_AGE": "bad"}, "CONN 60 True"),
+        ]
+        for extra, expected in cases:
+            with self.subTest(extra=extra):
+                res = run_settings_import({**self._BOOT_ENV, **extra}, snippet=snippet)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(expected, res.stdout)
 
     def test_postgres_sslmode_reaches_the_imported_database_options(self):
         res = run_settings_import(
