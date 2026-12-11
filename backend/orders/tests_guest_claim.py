@@ -368,7 +368,8 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
         self.assertEqual(claimed.status_code, 200, claimed.data)
 
         joined = "\n".join(records)
-        self.assertIn(f"guest order {order.pk} token rotated via claim code", joined)
+        # Exact phrase (the XX-wrapped mutant fails this), pk is the only var.
+        self.assertIn(f"guest order {order.pk} token rotated via claim code", records)
         self.assertNotIn(code, joined)
         self.assertNotIn(old_token, joined)
         self.assertNotIn(claimed.data["guest_token"], joined)
@@ -387,11 +388,10 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
                 {"email": GUEST_EMAIL, "order_number": order.order_number},
                 format="json",
             )
-        self.assertTrue(
-            any(
-                f"guest claim email could not be sent for order {order.pk}" in line
-                for line in logs.output
-            ),
+        # Exact phrase (the XX-wrapped mutant fails this), pk is the only var.
+        self.assertIn(
+            "WARNING:orders.views.guest_claim:"
+            f"guest claim email could not be sent for order {order.pk}",
             logs.output,
         )
         self.assertEqual(res.status_code, 200, res.data)
