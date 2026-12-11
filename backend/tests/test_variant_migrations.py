@@ -1,7 +1,16 @@
+import importlib
+from decimal import Decimal
+from types import SimpleNamespace
+
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.db.migrations.loader import MigrationLoader
 from django.test import TransactionTestCase, tag
+from rest_framework.test import APIClient
+
+from products.models import ProductVariant as LiveVariant
+from products.models import products as LiveProduct
+from products.serializers import ProductSerializer
 
 # task: T-20261120-003
 # The last migration state before the additive variant train. Reversing to
@@ -148,5 +157,273 @@ class VariantMigrationTests(TransactionTestCase):
                             f"{target[0]}.{target[1]}: "
                             f"{model_name}.{field_name}.{attr}",
                         )
+        finally:
+            self._migrate(self._leaves())
+
+
+# task: #121 — 0019 backfills one sole active variant for every product with
+# ZERO variant rows (the serializer legacy shape), mirroring legacy
+# price/stock explicitly; products that already have rows (even inactive
+# ones) are untouched.
+PRE_BACKFILL = ("products", "0018_products_safety_stock")
+BACKFILL = ("products", "0019_backfill_default_variants")
+
+
+@tag("migrations")
+class VariantBackfillMigrationTests(TransactionTestCase):
+    def _migrate(self, targets):
+        MigrationExecutor(connection).migrate(targets)
+
+    def _leaves(self):
+        return MigrationExecutor(connection).loader.graph.leaf_nodes()
+
+    def _assert_backfill_node(self):
+        graph = MigrationLoader(connection).graph
+        self.assertIn(BACKFILL, graph.nodes, f"{BACKFILL} must exist at head")
+        self.assertIn(
+            PRE_BACKFILL,
+            graph.node_map[BACKFILL].parents,
+            "0019 must run immediately after 0018",
+        )
+
+    def _seed_pre_backfill(self):
+        self._migrate([PRE_BACKFILL])
+        apps = MigrationExecutor(connection).loader.project_state([PRE_BACKFILL]).apps
+        product_model = apps.get_model("products", "products")
+        variant_model = apps.get_model("products", "ProductVariant")
+
+        def make(name, slug, price, stock, is_active=True):
+            return product_model.objects.create(
+                name=name,
+                slug=slug,
+                description=f"{name} description",
+                price=Decimal(price),
+                size=50,
+                stock=stock,
+                category="cartwright",
+                is_active=is_active,
+            )
+
+        legacy = make("Legacy Aura", "legacy-aura", "499.00", 7)
+        dormant = make("Dormant Aura", "dormant-aura", "299.00", 3, is_active=False)
+        slugless = make("Slugless Balm", None, "129.00", 2)
+        collision = make("Collision Aura", "collision-aura", "59.00", 1)
+        donor = make("Donor Aura", "donor-aura", "10.00", 1)
+        variant_model.objects.create(
+            product=donor,
+            name="Existing",
+            sku="collision-aura-default",
+            price=Decimal("10.00"),
+            stock=1,
+            is_active=True,
+        )
+        # Second collision forces the suffix walk past "-2" to "-3".
+        donor_two = make("Donor Two Aura", "donor-two-aura", "20.00", 1)
+        variant_model.objects.create(
+            product=donor_two,
+            name="Existing Two",
+            sku="collision-aura-default-2",
+            price=Decimal("20.00"),
+            stock=1,
+            is_active=True,
+        )
+        # Long base: first candidate truncates to 64 chars and is taken, so
+        # the retry must truncate the base again before appending "-2".
+        long_slug = "a" * 70
+        long_product = make("Long Aura", long_slug, "79.00", 6)
+        donor_three = make("Donor Three Aura", "donor-three-aura", "30.00", 1)
+        variant_model.objects.create(
+            product=donor_three,
+            name="Existing Three",
+            sku="a" * 64,
+            price=Decimal("30.00"),
+            stock=1,
+            is_active=True,
+        )
+        faded = make("Faded Aura", "faded-aura", "888.00", 5)
+        variant_model.objects.create(
+            product=faded,
+            name="Faded",
+            sku="faded-aura-faded",
+            price=Decimal("777.00"),
+            stock=4,
+            is_active=False,
+        )
+        duo = make("Duo Aura", "duo-aura", "200.00", 9)
+        variant_model.objects.create(
+            product=duo,
+            name="One",
+            sku="duo-aura-one",
+            price=Decimal("150.00"),
+            stock=2,
+            is_active=True,
+        )
+        variant_model.objects.create(
+            product=duo,
+            name="Two",
+            sku="duo-aura-two",
+            price=Decimal("200.00"),
+            stock=7,
+            is_active=True,
+        )
+        return {
+            "legacy": legacy.pk,
+            "dormant": dormant.pk,
+            "slugless": slugless.pk,
+            "collision": collision.pk,
+            "donor": donor.pk,
+            "donor_two": donor_two.pk,
+            "long": long_product.pk,
+            "donor_three": donor_three.pk,
+            "faded": faded.pk,
+            "duo": duo.pk,
+        }
+
+    def _displayed(self, slug):
+        data = ProductSerializer(LiveProduct.objects.get(slug=slug)).data
+        return (data["price"], data["stock"], data["in_stock"])
+
+    def _sole(self, slug):
+        variants = list(LiveProduct.objects.get(slug=slug).variants.all())
+        self.assertEqual(len(variants), 1, f"{slug} must have exactly one variant")
+        return variants[0]
+
+    def test_backfill_creates_sole_variant_and_preserves_displayed_payload(self):
+        self._assert_backfill_node()
+        try:
+            ids = self._seed_pre_backfill()
+            zero_ids = [
+                ids[key]
+                for key in ("legacy", "dormant", "slugless", "collision", "long")
+            ]
+            # Preflight: a duplicate case-insensitive name is impossible for a
+            # zero-row product — pin that premise rather than assuming it.
+            self.assertEqual(
+                LiveVariant.objects.filter(product_id__in=zero_ids).count(), 0
+            )
+            pre = {
+                slug: self._displayed(slug)
+                for slug in ("legacy-aura", "dormant-aura", "collision-aura")
+            }
+            self.assertEqual(pre["legacy-aura"], ("499.00", 7, True))
+            self.assertEqual(pre["dormant-aura"], ("299.00", 3, True))
+            self.assertEqual(pre["collision-aura"], ("59.00", 1, True))
+
+            self._migrate([BACKFILL])
+
+            # Every zero-variant product gains exactly one active sole variant
+            # mirroring legacy price (explicit, never NULL) and stock.
+            legacy = self._sole("legacy-aura")
+            self.assertEqual(legacy.name, "Default")
+            self.assertEqual(legacy.sku, "legacy-aura-default")
+            self.assertEqual(legacy.price, Decimal("499.00"))
+            self.assertEqual(legacy.stock, 7)
+            self.assertTrue(legacy.is_active)
+            self.assertEqual(legacy.position, 0)
+
+            dormant = self._sole("dormant-aura")
+            self.assertEqual(dormant.sku, "dormant-aura-default")
+            self.assertEqual(dormant.price, Decimal("299.00"))
+            self.assertEqual(dormant.stock, 3)
+            self.assertTrue(dormant.is_active)
+
+            slugless_variants = list(
+                LiveProduct.objects.get(pk=ids["slugless"]).variants.all()
+            )
+            self.assertEqual(len(slugless_variants), 1)
+            self.assertEqual(
+                slugless_variants[0].sku, f"product-{ids['slugless']}-default"
+            )
+            self.assertEqual(slugless_variants[0].price, Decimal("129.00"))
+            self.assertEqual(slugless_variants[0].stock, 2)
+            self.assertTrue(slugless_variants[0].is_active)
+
+            # Blank-SKU collisions with both donors retry past "-2" to "-3".
+            collision = self._sole("collision-aura")
+            self.assertEqual(collision.sku, "collision-aura-default-3")
+            self.assertEqual(collision.price, Decimal("59.00"))
+            self.assertEqual(collision.stock, 1)
+            self.assertTrue(collision.is_active)
+
+            long_variant = self._sole("a" * 70)
+            self.assertEqual(long_variant.sku, "a" * 62 + "-2")
+            self.assertEqual(len(long_variant.sku), 64)
+            self.assertEqual(long_variant.price, Decimal("79.00"))
+            self.assertEqual(long_variant.stock, 6)
+            self.assertTrue(long_variant.is_active)
+
+            # Products that already had rows — even inactive-only — untouched.
+            self.assertEqual(
+                [
+                    (v.name, v.sku, v.price, v.stock, v.is_active)
+                    for v in LiveProduct.objects.get(pk=ids["donor"]).variants.all()
+                ],
+                [("Existing", "collision-aura-default", Decimal("10.00"), 1, True)],
+            )
+            self.assertEqual(
+                [
+                    (v.name, v.sku, v.price, v.stock, v.is_active)
+                    for v in LiveProduct.objects.get(pk=ids["faded"]).variants.all()
+                ],
+                [("Faded", "faded-aura-faded", Decimal("777.00"), 4, False)],
+            )
+            self.assertEqual(
+                [
+                    (v.name, v.sku, v.stock)
+                    for v in LiveProduct.objects.get(pk=ids["duo"])
+                    .variants.all()
+                    .order_by("id")
+                ],
+                [("One", "duo-aura-one", 2), ("Two", "duo-aura-two", 7)],
+            )
+            self.assertEqual(LiveVariant.objects.count(), 11)
+
+            # Displayed price (min active variant) / stock (sum) identical.
+            post = {
+                slug: self._displayed(slug)
+                for slug in ("legacy-aura", "dormant-aura", "collision-aura")
+            }
+            self.assertEqual(post, pre)
+            self.assertEqual(self._displayed("duo-aura"), ("150.00", 9, True))
+            self.assertEqual(self._displayed("faded-aura"), (None, 0, False))
+
+            # The inactive product gains its variant but stays hidden.
+            client = APIClient()
+            self.assertEqual(client.get("/api/products/legacy-aura/").status_code, 200)
+            self.assertEqual(client.get("/api/products/dormant-aura/").status_code, 404)
+            listed = client.get("/api/products/", {"search": "Aura"}).data["results"]
+            listed_slugs = [row["slug"] for row in listed]
+            self.assertIn("legacy-aura", listed_slugs)
+            self.assertNotIn("dormant-aura", listed_slugs)
+        finally:
+            self._migrate(self._leaves())
+
+    def test_backfill_rerun_reverse_and_reapply_are_idempotent(self):
+        self._assert_backfill_node()
+        try:
+            self._seed_pre_backfill()
+            self._migrate([BACKFILL])
+            self.assertEqual(LiveVariant.objects.count(), 11)
+            skus_before = sorted(LiveVariant.objects.values_list("sku", flat=True))
+
+            # Direct forward rerun: the zero-variant guard creates nothing.
+            module = importlib.import_module(
+                "products.migrations.0019_backfill_default_variants"
+            )
+            apps = MigrationExecutor(connection).loader.project_state([BACKFILL]).apps
+            module.backfill_default_variants(
+                apps, SimpleNamespace(connection=connection)
+            )
+            self.assertEqual(LiveVariant.objects.count(), 11)
+
+            # Reverse is a documented no-op: rows (possibly staff-edited
+            # since) survive; reapplying still creates nothing new.
+            self._migrate([PRE_BACKFILL])
+            self.assertEqual(LiveVariant.objects.count(), 11)
+            self._migrate([BACKFILL])
+            self.assertEqual(LiveVariant.objects.count(), 11)
+            self.assertEqual(
+                sorted(LiveVariant.objects.values_list("sku", flat=True)), skus_before
+            )
         finally:
             self._migrate(self._leaves())
