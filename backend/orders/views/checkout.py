@@ -1290,6 +1290,7 @@ def _create_order_atomically(
     idempotency_key,
     request,
     unit_prices,
+    _race_retried=False,
 ):
     """Create the order and its rows, or return the collapse/refusal response.
 
@@ -1368,6 +1369,56 @@ def _create_order_atomically(
 
             _record_order_trail(user, order, cart_items, coupon, shipping)
 
+    except IntegrityError:
+        # #82: two cross-session guest checkouts carrying the same
+        # (guest_email, idempotency_key) can both pass the probes -- each
+        # locks only its own cart -- and collide at the key bind. The
+        # transaction rolled back whole; refetch the winner's committed
+        # order and collapse onto it (200 without the token for a
+        # proof-holding identical purchase, the deterministic key conflict
+        # otherwise), never a 500. When BOTH binds abort speculatively no
+        # winner is committed yet, so retry the placement once; a second
+        # collision with still no winner answers the same 409.
+        if idempotency_key is None:
+            raise
+        winner = (
+            Order.objects.filter(**owner, idempotency_key=idempotency_key)
+            .prefetch_related("items")
+            .first()
+        )
+        if winner is not None:
+            if _guest_replay_refused(user, request, winner, cart) or (
+                user is None and not _same_purchase(winner, cart_items, coupon, body)
+            ):
+                return Response(
+                    {"error": "idempotency_key_conflict"},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            logger.info(
+                "Checkout idempotency: order %s replayed (Idempotency-Key race)",
+                winner.id,
+            )
+            return _checkout_response(winner, status.HTTP_200_OK)
+        if not _race_retried:
+            return _create_order_atomically(
+                user,
+                guest_email,
+                owner,
+                cart,
+                cart_items,
+                body,
+                coupon,
+                discount_amount,
+                merchandise_total,
+                idempotency_key,
+                request,
+                unit_prices,
+                _race_retried=True,
+            )
+        return Response(
+            {"error": "idempotency_key_conflict"},
+            status=status.HTTP_409_CONFLICT,
+        )
     except ShippingUnavailable as exc:
         # The transaction rolled back whole: 400 with the reason, never a 500 and
         # never a silent free shipment.

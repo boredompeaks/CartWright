@@ -898,9 +898,18 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
     for recorded in recorded_events:
         entity = _entity(recorded.payload, "refund")
         provider_refund_id = str(entity.get("id") or "")
-        amount = recorded.amount
+        # PR162-delta1: an unbound refund recorded at the default scale when
+        # its entity omits currency; the payload keeps raw minor units and
+        # the order's currency is knowable only here, so rescale from it.
+        entity_currency = entity.get("currency")
+        amount = _store_money(
+            entity.get("amount"),
+            entity_currency
+            if isinstance(entity_currency, str) and entity_currency
+            else order.currency,
+        )
         if amount is None:
-            amount = _store_money(entity.get("amount"))
+            amount = recorded.amount
         if not _bindable_refund(gateway_payment_id, provider_refund_id, amount):
             continue
         refund_row = _upsert_refund(

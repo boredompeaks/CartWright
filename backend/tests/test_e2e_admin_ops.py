@@ -69,7 +69,6 @@ class AdminOrderLifecycleTests(ApiTestCase):
     def test_legal_lifecycle_pending_confirmed_shipped_delivered(self):
         order = make_order(self.buyer)
         _attach_order_item(order)
-        Order.objects.filter(pk=order.pk).update(payment_status="captured")
 
         res = self._change_status(order, "shipped")
         self.assertEqual(res.status_code, 200)
@@ -81,6 +80,8 @@ class AdminOrderLifecycleTests(ApiTestCase):
         order.refresh_from_db()
         self.assertEqual(order.status, "confirmed")
 
+        # PR162-delta2: capture lands after confirm (pending+captured = held).
+        Order.objects.filter(pk=order.pk).update(payment_status="captured")
         res = self._change_status(order, "shipped")
         self.assertEqual(res.status_code, 200)
         order.refresh_from_db()
