@@ -600,14 +600,15 @@ def _apply_captured(event, body):
         try:
             commit_order_sale(order)
         except StockUnavailable as unavailable:
-            # The gateway holds this money whatever this store decides, so the
-            # capture cannot be un-applied: refusing to move stock is the only
-            # honest answer, and the recorded event plus this audit row are what
-            # the finance operator reconciles the paid-but-unshipped order from.
+            # task: GH-105/T3 — the gateway already captured this money, so
+            # bind it held-for-refund exactly like the coupon handler below:
+            # an unbound pending order hides a real charge and can never
+            # pass reserve_refund. No sale is committed (no stock moved,
+            # fulfilment stays pending); the payment is refundable only.
             logger.info(
                 "Payment webhook %s: order %s has no stock for product %s "
-                "(requested %s, available %s); the capture is recorded but "
-                "nothing was sold",
+                "(requested %s, available %s); the capture is held for "
+                "refund and nothing was sold",
                 event.event_id,
                 order.id,
                 unavailable.product_id,
@@ -622,11 +623,25 @@ def _apply_captured(event, body):
                     "product_id": unavailable.product_id,
                     "requested": unavailable.requested,
                     "available": unavailable.available,
+                    "settlement": "held_for_refund",
                 },
+            )
+            order.payment_status = PAYMENT_CAPTURED
+            order.razorpay_payment_id = gateway_payment_id
+            order.paid_at = _paid_at_or_now(order)
+            order.razorpay_order_minor_units = payment.get("amount")
+            order.save(
+                update_fields=[
+                    "payment_status",
+                    "razorpay_payment_id",
+                    "paid_at",
+                    "razorpay_order_minor_units",
+                ]
             )
             order.stock_reservations.filter(
                 status=StockReservation.Status.ACTIVE
             ).update(status=StockReservation.Status.RELEASED)
+            _reconcile_recorded_refunds(order, gateway_payment_id)
             return PaymentEvent.Outcome.REFUSED
         except CouponUsageExceeded as exceeded:
             # The checkout hold is the admission gate; this capture bypassed
