@@ -21,6 +21,12 @@ from django.utils import timezone
 from cart.models import Cart
 from products.models import StockMovement, StockReservation, products
 
+from .lifecycle import (
+    ORDER_SALE_COMMITTED,
+    PAYMENT_CAPTURE_HELD,
+    LifecycleEvent,
+    emit,
+)
 from .models import Coupon, Order
 from .state import CAPTURED_SALE_PAYMENT_STATUSES, PAYMENT_CAPTURED
 
@@ -310,6 +316,17 @@ def commit_order_sale(order, *, actor=None):
         if linked_cart is not None:
             linked_cart.items.all().delete()
 
+    emit(
+        ORDER_SALE_COMMITTED,
+        LifecycleEvent(
+            ORDER_SALE_COMMITTED,
+            locked_order.pk,
+            locked_order.razorpay_payment_id or None,
+            locked_order.razorpay_order_minor_units,
+            "commit_order_sale",
+        ),
+    )
+
 
 def bind_held_capture(order, *, gateway_payment_id, amount_minor, source):
     """Bind already-captured gateway money to ``order`` as held for refund.
@@ -358,3 +375,9 @@ def bind_held_capture(order, *, gateway_payment_id, amount_minor, source):
     from .webhooks import _reconcile_recorded_refunds
 
     _reconcile_recorded_refunds(order, gateway_payment_id)
+    emit(
+        PAYMENT_CAPTURE_HELD,
+        LifecycleEvent(
+            PAYMENT_CAPTURE_HELD, order.pk, gateway_payment_id, amount_minor, source
+        ),
+    )

@@ -44,6 +44,12 @@ from .inventory import (
     commit_order_sale,
     with_deadlock_retries,
 )
+from .lifecycle import (
+    PAYMENT_CAPTURE_HELD,
+    WEBHOOK_RECORDED,
+    LifecycleEvent,
+    emit,
+)
 from .maintenance import maintenance_active
 from .models import Order, OrderStatusEvent, PaymentEvent, Refund
 from .provider import get_provider_adapter
@@ -635,6 +641,16 @@ def _apply_captured(event, body):
                 status=StockReservation.Status.ACTIVE
             ).update(status=StockReservation.Status.RELEASED)
             _reconcile_recorded_refunds(order, gateway_payment_id)
+            emit(
+                PAYMENT_CAPTURE_HELD,
+                LifecycleEvent(
+                    PAYMENT_CAPTURE_HELD,
+                    order.pk,
+                    gateway_payment_id,
+                    payment.get("amount"),
+                    "webhook_stock",
+                ),
+            )
             return PaymentEvent.Outcome.REFUSED
         except CouponUsageExceeded as exceeded:
             # The checkout hold is the admission gate; this capture bypassed
@@ -692,6 +708,16 @@ def _apply_captured(event, body):
             # path does. A refused event is never replayed, so skipping
             # this would leave the refundable balance overstated.
             _reconcile_recorded_refunds(order, gateway_payment_id)
+            emit(
+                PAYMENT_CAPTURE_HELD,
+                LifecycleEvent(
+                    PAYMENT_CAPTURE_HELD,
+                    order.pk,
+                    gateway_payment_id,
+                    payment.get("amount"),
+                    "webhook_coupon",
+                ),
+            )
             return PaymentEvent.Outcome.REFUSED
 
         order.status = target_status
@@ -1169,6 +1195,16 @@ def razorpay_webhook(request):
                 event.outcome = _apply_event(event, body)
                 event.save(
                     update_fields=["outcome", "order", "amount", "gateway_payment_id"]
+                )
+                emit(
+                    WEBHOOK_RECORDED,
+                    LifecycleEvent(
+                        WEBHOOK_RECORDED,
+                        event.order_id,
+                        event.gateway_payment_id or None,
+                        None,
+                        event.event_type,
+                    ),
                 )
                 return Response(
                     {
