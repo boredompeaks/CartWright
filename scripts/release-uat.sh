@@ -34,6 +34,10 @@ echo "==> collectstatic"
 run_manage collectstatic --noinput
 echo "==> up"
 $COMPOSE up -d --no-deps --wait --wait-timeout 180 backend
+echo "==> worker+beat"
+# Plain up, no --wait: worker/beat have no healthcheck (their image HEALTHCHECK
+# probes /health/, which Celery containers do not serve).
+$COMPOSE up -d --no-deps worker beat
 echo "==> health"
 curl -fsS -H "Host: api.boredompeaks.me" -H "X-Forwarded-Proto: https" http://127.0.0.1:8000/health/ | head -c 250
 echo

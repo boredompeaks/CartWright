@@ -46,6 +46,7 @@ STAFF_HEALTH_CHECKS = {
     "razorpay_mode",
     "alert_recipients_configured",
     "error_tracking_enabled",
+    "notification_outbox_healthy",
 }
 
 
@@ -106,6 +107,66 @@ class HealthEndpointTests(ApiTestCase):
         self.assertIsNone(data["carts"])
         self.assertEqual(data["low_stock"], 0)
         self.assertEqual(data["out_of_stock"], 0)
+
+    def _outbox_row(self, due_seconds_ago=0, status="pending", tag="row"):
+        from common.models import NotificationOutbox
+
+        row = NotificationOutbox.objects.create(
+            event_type="order.paid",
+            dedup_key=f"health-{tag}-{status}-{due_seconds_ago}-{timezone.now().isoformat()}",
+            payload={},
+            status=status,
+        )
+        NotificationOutbox.objects.filter(pk=row.pk).update(
+            next_attempt_at=timezone.now() - timedelta(seconds=due_seconds_ago)
+        )
+        return row
+
+    def test_health_ok_when_outbox_empty_or_fresh(self):
+        # No rows yet is healthy, deliberately: an empty outbox owes no mail and
+        # carries no evidence the worker is dead, while reporting degraded
+        # would fail every fresh deploy's health gate until the first order.
+        self.assertEqual(get_health()["status"], "ok")
+        self._outbox_row(due_seconds_ago=299, tag="fresh")
+        data = get_health()
+        self.assertEqual(data["status"], "ok")
+        self.assertTrue(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_degraded_when_outbox_row_stale(self):
+        # Beat drains every 60s by default, so a claimable row still unclaimed
+        # 301s after it came due proves worker/beat stale. Public shape pinned.
+        self._outbox_row(due_seconds_ago=301, tag="stale")
+        res = self.client.get("/health/")
+        self.assertEqual(res.status_code, 503, res.json())
+        data = res.json()
+        self.assertEqual(data["status"], "degraded")
+        self.assertEqual(set(data), {"status", "checks"})
+        self.assertEqual(
+            set(data["checks"]), {"database", "media_writable", "shipping_configured"}
+        )
+        staff = get_health()
+        self.assertFalse(staff["checks"]["notification_outbox_healthy"])
+
+    def test_health_degraded_when_backlog_exceeds_one_drain_batch(self):
+        with override_settings(NOTIFICATION_OUTBOX_DRAIN_BATCH_SIZE=3):
+            for i in range(3):
+                self._outbox_row(tag=f"at-limit-{i}")
+            self.assertEqual(get_health()["status"], "ok")
+            self._outbox_row(tag="over-limit")
+            data = get_health()
+        self.assertEqual(data["status"], "degraded")
+        self.assertFalse(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_backed_off_failed_row_is_not_stale_evidence(self):
+        # A FAILED row inside its retry backoff is not claimable, so its age
+        # says nothing about the worker; only past-due rows do.
+        row = self._outbox_row(status="failed", tag="backoff")
+        from common.models import NotificationOutbox
+
+        NotificationOutbox.objects.filter(pk=row.pk).update(
+            next_attempt_at=timezone.now() + timedelta(hours=1)
+        )
+        self.assertEqual(get_health()["status"], "ok")
 
     def test_razorpay_mode_reported_from_key_prefix(self):
         cases = {
