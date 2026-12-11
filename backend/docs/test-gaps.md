@@ -7,7 +7,8 @@ so the file records shipped work instead of advertising an open list: every
 enumerated gap is marked DELIVERED or CLOSED against the shipped tree, and the
 coverage floor carries **0 missed statements**.
 
-**Current floor** — cited from the committed artifact `scripts/figures/P0-2.json`
+**Floor at that measurement (HISTORICAL, not the current tree)** — cited from
+the committed artifact `scripts/figures/P0-2.json`
 (printed by `scripts/changelog_figures.py floor --task P0-2`, measured
 2026-10-23 on both engines of the two-engine floor, the PostgreSQL leg against
 lane B's `pg2b` container). The promoted PR #48 CI run (backend-tests
@@ -20,6 +21,11 @@ branches rather than code drift:
 sqlite:     Ran 2468 tests, OK (expected failures=2), cov 99.84% (14005 stmts, 0 missed, 1750 branches, 25 partial)
 postgresql: Ran 2468 tests, OK (expected failures=2), cov 99.84% (14005 stmts, 0 missed, 1750 branches, 25 partial)
 ```
+
+The block above is the floor **this file was written against**, not a live
+measurement of the current tree: it has not been re-measured since 2026-10-23,
+so treat these figures as historical evidence and not as the suite's current
+test count or coverage.
 
 The floor above was measured by `scripts/changelog_figures.py floor --task P0-2`
 onto the committed artifact, not by the wrapper; `scripts/test-evidence.ps1` is

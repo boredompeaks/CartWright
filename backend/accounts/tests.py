@@ -23,6 +23,10 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from accounts.models import Address
 from accounts.serializers import RegisterSerializer
+from accounts.tokens import (
+    email_verification_token_generator,
+    password_reset_token_generator,
+)
 from accounts.urls import urlpatterns as account_urlpatterns
 from accounts.views import (
     LoginView,
@@ -242,7 +246,7 @@ class RegisterSerializerTests(ApiTestCase):
             "/api/accounts/password-reset/confirm/",
             {
                 "uid": _encoded_user_id(reset_user),
-                "token": default_token_generator.make_token(reset_user),
+                "token": password_reset_token_generator.make_token(reset_user),
                 "password": "password",
             },
             format="json",
@@ -305,7 +309,7 @@ class VerifyEmailTests(ApiTestCase):
             "/api/accounts/verify-email/",
             {
                 "uid": _encoded_user_id(user),
-                "token": default_token_generator.make_token(user),
+                "token": email_verification_token_generator.make_token(user),
             },
             format="json",
         )
@@ -319,7 +323,7 @@ class VerifyEmailTests(ApiTestCase):
             "/api/accounts/verify-email/",
             {
                 "uid": _encoded_user_id(user),
-                "token": default_token_generator.make_token(user),
+                "token": email_verification_token_generator.make_token(user),
             },
             format="json",
         )
@@ -347,7 +351,7 @@ class VerifyEmailTests(ApiTestCase):
     def test_token_from_another_user_rejected(self):
         user_a = make_inactive_user("usera", "a@example.com")
         user_b = make_inactive_user("userb", "b@example.com")
-        token_b = default_token_generator.make_token(user_b)
+        token_b = email_verification_token_generator.make_token(user_b)
 
         res = self.client.post(
             "/api/accounts/verify-email/",
@@ -358,6 +362,51 @@ class VerifyEmailTests(ApiTestCase):
         self.assertEqual(res.status_code, 400, res.data)
         user_a.refresh_from_db()
         self.assertFalse(user_a.is_active)
+
+    def test_password_reset_token_rejected(self):
+        user = make_inactive_user("crosspurpose")
+        token = password_reset_token_generator.make_token(user)
+
+        res = self.client.post(
+            "/api/accounts/verify-email/",
+            {"uid": _encoded_user_id(user), "token": token},
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, 400, res.data)
+        user.refresh_from_db()
+        self.assertFalse(user.is_active)
+
+        # T-20261206-003: pair the cross-purpose refusal with the matching
+        # purpose's success, so a blanket rejection cannot satisfy the pin.
+        valid = self.client.post(
+            "/api/accounts/verify-email/",
+            {
+                "uid": _encoded_user_id(user),
+                "token": email_verification_token_generator.make_token(user),
+            },
+            format="json",
+        )
+        self.assertEqual(valid.status_code, 200, valid.data)
+        user.refresh_from_db()
+        self.assertTrue(user.is_active)
+
+    def test_shared_default_token_rejected(self):
+        # A token minted before purpose separation must not stay valid: the
+        # old shared generator is exactly the cross-flow credential this fix
+        # retires.
+        user = make_inactive_user("legacy")
+        token = default_token_generator.make_token(user)
+
+        res = self.client.post(
+            "/api/accounts/verify-email/",
+            {"uid": _encoded_user_id(user), "token": token},
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, 400, res.data)
+        user.refresh_from_db()
+        self.assertFalse(user.is_active)
 
     def test_get_user_helper_rejects_garbage(self):
         self.assertIsNone(_get_user("!!!"))
@@ -492,7 +541,7 @@ class PasswordResetTests(ApiTestCase):
         self.assertEqual(len(mail.outbox), 1)
         uid, token = extract_link_params(mail.outbox[0].body, "reset-password")
         self.assertEqual(uid, _encoded_user_id(user))
-        self.assertTrue(default_token_generator.check_token(user, token))
+        self.assertTrue(password_reset_token_generator.check_token(user, token))
 
     def test_uniform_response_regardless_of_account_state(self):
         known = self.client.post(
@@ -526,7 +575,7 @@ class PasswordResetTests(ApiTestCase):
         user = self.make_user("weakreset")
         payload = {
             "uid": _encoded_user_id(user),
-            "token": default_token_generator.make_token(user),
+            "token": password_reset_token_generator.make_token(user),
         }
 
         cases = {
@@ -567,10 +616,62 @@ class PasswordResetTests(ApiTestCase):
         user.refresh_from_db()
         self.assertTrue(user.check_password("S3cure-Passphrase!"))
 
+    def test_verification_token_rejected(self):
+        user = self.make_user("crosspurpose")
+        token = email_verification_token_generator.make_token(user)
+
+        res = self.client.post(
+            "/api/accounts/password-reset/confirm/",
+            {
+                "uid": _encoded_user_id(user),
+                "token": token,
+                "password": "N3w-Passphrase-99",
+            },
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, 400, res.data)
+        user.refresh_from_db()
+        self.assertTrue(user.check_password("S3cure-Passphrase!"))
+
+        # T-20261206-003: the reset purpose's own token must still succeed;
+        # otherwise rejecting every purpose would make this test vacuous.
+        valid = self.client.post(
+            "/api/accounts/password-reset/confirm/",
+            {
+                "uid": _encoded_user_id(user),
+                "token": password_reset_token_generator.make_token(user),
+                "password": "N3w-Passphrase-99",
+            },
+            format="json",
+        )
+        self.assertEqual(valid.status_code, 200, valid.data)
+        user.refresh_from_db()
+        self.assertTrue(user.check_password("N3w-Passphrase-99"))
+
+    def test_shared_default_token_rejected(self):
+        # The old shared generator is no longer a valid reset credential.
+        user = self.make_user("legacyreset")
+        token = default_token_generator.make_token(user)
+
+        res = self.client.post(
+            "/api/accounts/password-reset/confirm/",
+            {
+                "uid": _encoded_user_id(user),
+                "token": token,
+                "password": "N3w-Passphrase-99",
+            },
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, 400, res.data)
+        user.refresh_from_db()
+        self.assertTrue(user.check_password("S3cure-Passphrase!"))
+
     def test_valid_confirm_changes_password_and_invalidates_token(self):
         user = self.make_user("changer")
         uid = _encoded_user_id(user)
-        token = default_token_generator.make_token(user)
+        token = password_reset_token_generator.make_token(user)
 
         res = self.client.post(
             "/api/accounts/password-reset/confirm/",
@@ -582,7 +683,7 @@ class PasswordResetTests(ApiTestCase):
         self.assertTrue(user.check_password("N3w-Passphrase-99"))
         self.assertFalse(user.check_password("S3cure-Passphrase!"))
 
-        self.assertFalse(default_token_generator.check_token(user, token))
+        self.assertFalse(password_reset_token_generator.check_token(user, token))
         res = self.client.post(
             "/api/accounts/password-reset/confirm/",
             {"uid": uid, "token": token, "password": "An0ther-Pass-77"},
@@ -1069,7 +1170,7 @@ class AuthThrottleTests(ApiTestCase):
         user = make_inactive_user("verifyrate")
         payload = {
             "uid": _encoded_user_id(user),
-            "token": default_token_generator.make_token(user),
+            "token": email_verification_token_generator.make_token(user),
         }
         rates = dict(api_settings.DEFAULT_THROTTLE_RATES)
         rates["auth"] = "1/min"
@@ -1089,7 +1190,7 @@ class AuthThrottleTests(ApiTestCase):
         user = self.make_user("confirmrate")
         payload = {
             "uid": _encoded_user_id(user),
-            "token": default_token_generator.make_token(user),
+            "token": password_reset_token_generator.make_token(user),
             "password": "N3w-Passphrase-77",
         }
         rates = dict(api_settings.DEFAULT_THROTTLE_RATES)
@@ -1492,7 +1593,7 @@ class SessionInvalidationOnPasswordResetTests(ApiTestCase):
             "/api/accounts/password-reset/confirm/",
             {
                 "uid": _encoded_user_id(user),
-                "token": default_token_generator.make_token(user),
+                "token": password_reset_token_generator.make_token(user),
                 "password": password,
             },
             format="json",
