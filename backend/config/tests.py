@@ -86,6 +86,18 @@ class V1NamespacePinTests(TestCase):
         self.assertEqual(v1.status_code, 200)
         self.assertEqual(legacy.json(), v1.json())
 
+    def test_versioned_mount_body_is_byte_identical_to_the_legacy_alias(self):
+        # The parsed-JSON pin above is blind to the wire: key order, spacing
+        # and encoding all vanish through .json(). A versioned mount that
+        # re-serialised the same object would keep the alias equivalent while
+        # breaking byte-pinned clients, so the cross-mount contract is pinned
+        # on the response bytes themselves.
+        legacy = self.client.get("/api/settings/")
+        v1 = self.client.get("/api/v1/store/config/")
+        self.assertEqual(legacy.status_code, 200)
+        self.assertEqual(v1.status_code, 200)
+        self.assertEqual(legacy.content, v1.content)
+
     def test_webhooks_family_carries_the_payment_webhook_endpoint(self):
         # §9 line 2587 reserves /api/v1/webhooks/; SPEC-1-06 mounted the
         # gateway's endpoint there. Pin the path the provider is configured

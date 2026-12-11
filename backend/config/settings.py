@@ -26,7 +26,7 @@ from dotenv import load_dotenv
 
 # The repo's one money-rounding rule; common.money is pure decimal, so importing
 # it here cannot touch a model before the apps are ready.
-from common.money import quantize_money
+from common.money import currency_exponent, is_supported_currency, quantize_money
 
 load_dotenv()
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID")
@@ -826,10 +826,27 @@ _ISO_4217 = re.compile(r"^[A-Z]{3}$")
 
 
 def _env_currency(name, default):
-    """Resolve an ISO 4217 currency code; anything not three letters falls back
-    with a warning."""
+    """Resolve an ISO 4217 currency code.
+
+    A malformed code falls back with a warning. A well-formed code whose
+    minor-unit exponent the 2-dp money columns cannot represent is a
+    deployment error: booting would silently mis-scale every charge, so the
+    import fails with a message naming the currency and its exponent.
+    """
     raw = os.getenv(name, "").strip().upper()
     if _ISO_4217.fullmatch(raw):
+        if not is_supported_currency(raw):
+            exponent = currency_exponent(raw)
+            detail = (
+                "it has no minor unit"
+                if exponent is None
+                else f"its minor-unit exponent is {exponent}, not 2"
+            )
+            raise ImproperlyConfigured(
+                f"{name}={raw} is not a supported currency: {detail}. "
+                "The store's money columns are 2-dp, so only 2-decimal "
+                "ISO 4217 currencies can be configured."
+            )
         return raw
     if raw:
         logging.getLogger(__name__).warning(
@@ -864,6 +881,9 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_RATES": {
         "coupon": os.getenv("THROTTLE_COUPON_RATE", "10/min"),
         "cart": os.getenv("THROTTLE_CART_RATE", "60/min"),
+        # The guest checkout door gets its own budget, independent of the
+        # session-cart funnel it terminates (task: T-20261120-006).
+        "checkout_guest": os.getenv("THROTTLE_CHECKOUT_GUEST_RATE", "60/min"),
         "auth": os.getenv("THROTTLE_AUTH_RATE", "10/min"),
         # Dedicated scopes, each default tighter than the shared auth budget:
         # separate counters and knobs.
@@ -873,6 +893,14 @@ REST_FRAMEWORK = {
         "recovery": os.getenv("THROTTLE_RECOVERY_RATE", "5/min"),
         # Bounds gateway spend and order-id guessing.
         "payment": os.getenv("PAYMENT_THROTTLE_RATE", "10/min"),
+        # Guest payment is keyed by client IP plus the presented token, so one
+        # credential cannot spend another caller's budget (task: T-20261120-008).
+        "guest_payment": os.getenv("THROTTLE_GUEST_PAYMENT_RATE", "10/min"),
+        # Verification also needs a token-independent budget: an anonymous
+        # caller can vary or omit the guest token to mint a fresh
+        # (IP, token) key, so the verify budget is keyed by IP alone
+        # (task: T-20261206-002).
+        "guest_verify": os.getenv("THROTTLE_GUEST_VERIFY_RATE", "10/min"),
         # Same outbound-mail shape as the recovery bound.
         "restock": os.getenv("THROTTLE_RESTOCK_RATE", "5/min"),
         # Per-(IP + email) budget for anonymous opt-ins; separate from

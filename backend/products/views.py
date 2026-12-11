@@ -4,7 +4,17 @@ from django.conf import settings
 from django.contrib.admin.models import ADDITION, CHANGE, DELETION
 from django.core.paginator import Paginator
 from django.db import transaction
-from django.db.models import ProtectedError, Q
+from django.db.models import (
+    Case,
+    Exists,
+    F,
+    Min,
+    OuterRef,
+    Prefetch,
+    ProtectedError,
+    Q,
+    When,
+)
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
@@ -15,10 +25,42 @@ from common.audit import (
     model_field_changes,
 )
 from common.models import AuditEvent
-from common.permissions import HasInventoryAdjust, HasProductsWriteOrReadOnly
+from common.permissions import (
+    HasInventoryAdjust,
+    HasProductsWriteOrReadOnly,
+    user_has_capability,
+)
 
-from .models import StockMovement, products
-from .serializers import ProductSerializer
+from .models import ProductVariant, StockMovement, products
+from .serializers import ProductSerializer, _ProductWriteSerializer
+
+
+# task: T-20261206-001 — the catalogue is the on-sale products with an active
+# variant, plus legacy rows 0016 left without any variant. Those rows keep
+# selling from their product-level price/stock until the V8 cutover; a product
+# that does have variants still needs an active one to stay visible.
+def _catalogue_queryset():
+    variant_rows = ProductVariant.objects.filter(product=OuterRef("pk"))
+    active_variant = variant_rows.filter(is_active=True)
+    return (
+        products.objects.filter(is_active=True)
+        .annotate(_has_variants=Exists(variant_rows))
+        .filter(Q(_has_variants=False) | Q(Exists(active_variant)))
+        .annotate(
+            from_price=Case(
+                When(_has_variants=False, then=F("price")),
+                default=Min("variants__price", filter=Q(variants__is_active=True)),
+            )
+        )
+    )
+
+
+# task: T-20261206-001 — a product with no variant rows at all is the legacy
+# pre-V8 shape and stays publicly sellable; a product whose variants are all
+# inactive remains a 404, as before. Staff see every row.
+def _variants_visible_to(product, staff):
+    variants = list(product.variants.all())
+    return staff or not variants or any(variant.is_active for variant in variants)
 
 
 # Writes are staff/capability-gated via permission_classes (never inline
@@ -34,15 +76,22 @@ def product_list(request):
         max_price = request.query_params.get("max_price")
         ordering = request.query_params.get("ordering")
 
-        # Base queryset is the on-sale catalogue, so no downstream filter or
-        # search can reintroduce a delisted row; staff surfaces keep every row.
-        products_data = products.objects.filter(is_active=True)
+        # A public product with no active variant is not sellable, so it is not
+        # in the catalogue either.
+        products_data = _catalogue_queryset()
 
         if search:
             products_data = products_data.filter(
                 Q(name__icontains=search)
                 | Q(description__icontains=search)
                 | Q(category__icontains=search)
+                | Exists(
+                    ProductVariant.objects.filter(
+                        product=OuterRef("pk"),
+                        is_active=True,
+                        sku__icontains=search,
+                    )
+                )
             )
 
         if category:
@@ -60,11 +109,12 @@ def product_list(request):
             )
 
         # Tested against None, not truthiness: "0" is a valid floor and is falsy.
+        # Both bounds read the active-variant minimum, not the legacy column.
         if min_price is not None:
-            products_data = products_data.filter(price__gte=min_price)
+            products_data = products_data.filter(from_price__gte=min_price)
 
         if max_price is not None:
-            products_data = products_data.filter(price__lte=max_price)
+            products_data = products_data.filter(from_price__lte=max_price)
 
         allowed_ordering = [
             "price",
@@ -74,21 +124,34 @@ def product_list(request):
             "created_at",
             "-created_at",
         ]
+        price_ordering = {"price": "from_price", "-price": "-from_price"}
 
         if ordering in allowed_ordering:
-            products_data = products_data.order_by(ordering)
+            products_data = products_data.order_by(
+                price_ordering.get(ordering, ordering)
+            )
         else:
             # Paginator needs ordering: newest-first, with ``-id`` as the
             # tiebreaker so identical requests partition identically.
             products_data = products_data.order_by("-created_at", "-id")
 
-        page_number = request.query_params.get("page", 1)
+        paginator = Paginator(
+            products_data.prefetch_related(
+                Prefetch(
+                    "variants",
+                    queryset=ProductVariant.objects.order_by("position", "id"),
+                )
+            ),
+            settings.PRODUCTS_PAGE_SIZE,
+        )
 
-        paginator = Paginator(products_data, settings.PRODUCTS_PAGE_SIZE)
+        page = paginator.get_page(request.query_params.get("page", 1))
 
-        page = paginator.get_page(page_number)
-
-        serializer = ProductSerializer(page.object_list, many=True)
+        serializer = ProductSerializer(
+            page.object_list,
+            many=True,
+            context={"staff": user_has_capability(request.user, "products.read")},
+        )
 
         return Response(
             {
@@ -102,7 +165,7 @@ def product_list(request):
         )
 
     elif request.method == "POST":
-        serializer = ProductSerializer(data=request.data)
+        serializer = _ProductWriteSerializer(data=request.data)
 
         if serializer.is_valid():
             # [6.12.6] Write and LogEntry commit together, so the audit trail
@@ -121,7 +184,10 @@ def product_list(request):
                     changes=model_field_changes(product, serializer.validated_data),
                 )
 
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
+            return Response(
+                ProductSerializer(product, context={"staff": True}).data,
+                status=status.HTTP_201_CREATED,
+            )
 
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
@@ -136,6 +202,9 @@ def _save_product_update(request, serializer):
     product = serializer.instance
     before = {name: getattr(product, name, None) for name in serializer.validated_data}
     product = serializer.save()
+    # The detail prefetch predates the write; the response must read the rows
+    # this transaction just committed, not the cached pre-write variants.
+    product._prefetched_objects_cache = {}
     log_api_action(request, product, CHANGE, "Updated via API.")
     log_mutation(
         request,
@@ -153,7 +222,12 @@ def _save_product_update(request, serializer):
 def product_detail(request, slug):
 
     try:
-        product = products.objects.get(slug=slug)
+        product = products.objects.prefetch_related(
+            Prefetch(
+                "variants",
+                queryset=ProductVariant.objects.order_by("position", "id"),
+            )
+        ).get(slug=slug)
 
     except products.DoesNotExist:
         return Response(
@@ -168,31 +242,44 @@ def product_detail(request, slug):
                 {"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND
             )
 
-        serializer = ProductSerializer(product)
+        staff = user_has_capability(request.user, "products.read")
+        if not _variants_visible_to(product, staff):
+            return Response(
+                {"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND
+            )
+
+        serializer = ProductSerializer(product, context={"staff": staff})
 
         return Response(serializer.data)
 
     elif request.method == "PUT":
-        serializer = ProductSerializer(product, data=request.data)
+        serializer = _ProductWriteSerializer(
+            product, data=request.data, context={"request": request}
+        )
 
         if serializer.is_valid():
             # [6.12.6] write + audit record commit together (see POST).
             with transaction.atomic():
                 product = _save_product_update(request, serializer)
 
-            return Response(serializer.data)
+            return Response(ProductSerializer(product, context={"staff": True}).data)
 
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     elif request.method == "PATCH":
-        serializer = ProductSerializer(product, data=request.data, partial=True)
+        serializer = _ProductWriteSerializer(
+            product,
+            data=request.data,
+            partial=True,
+            context={"request": request},
+        )
 
         if serializer.is_valid():
             # [6.12.6] write + audit record commit together (see POST).
             with transaction.atomic():
                 product = _save_product_update(request, serializer)
 
-            return Response(serializer.data)
+            return Response(ProductSerializer(product, context={"staff": True}).data)
 
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 

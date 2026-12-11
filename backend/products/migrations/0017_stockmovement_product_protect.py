@@ -6,7 +6,7 @@ from django.db import migrations, models
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("products", "0015_product_free_shipping"),
+        ("products", "0016_variant_authority_fields"),
     ]
 
     operations = [
