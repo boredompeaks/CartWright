@@ -20,6 +20,7 @@ from rest_framework.decorators import (
     throttle_scope,
 )
 from rest_framework.permissions import AllowAny
+from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
 
@@ -38,8 +39,15 @@ from ..inventory import (
     StockUnavailable,
     commit_order_sale,
     coupon_capture_eligible,
+    with_deadlock_retries,
 )
 from ..models import Coupon, Order, OrderStatusEvent
+from ..provider import (
+    ProviderMismatch,
+    ProviderPaymentNotFound,
+    ProviderUnavailable,
+    confirm_payment,
+)
 
 # Failed-verify audit trigger and payment-dimension transition gate.
 from ..state import (
@@ -49,14 +57,37 @@ from ..state import (
     payment_transition_allowed,
 )
 
-# Checkout owns the maintenance gate both write doors share.
-from .checkout import _maintenance_gated
+# Checkout owns the HTTP adapter for the shared maintenance policy.
+from .checkout import _maintenance_gated, _maintenance_refusal
 
 logger = logging.getLogger(__name__)
 
 # The unique constraint on razorpay_order_id is the concurrency authority; the
 # bounded loop turns a lost race into reuse of the winner's committed id.
 PAYMENT_INTENT_ATTEMPTS = 3
+
+
+def _maintenance_gated_before_auth(view):
+    """Answer the store-wide maintenance refusal before DRF authenticates.
+
+    ``_maintenance_gated`` runs inside dispatch, after the permission classes,
+    so an anonymous payment request is a 401 before the maintenance state is
+    read. Maintenance is one store-wide answer, so this outer wrapper renders
+    the same refusal first; the error-envelope middleware wraps it exactly as
+    it wraps the inner one. task: T-20261206-005
+    """
+
+    @wraps(view)
+    def guarded(request, *args, **kwargs):
+        refusal = _maintenance_refusal()
+        if refusal is None:
+            return view(request, *args, **kwargs)
+        refusal.accepted_renderer = JSONRenderer()
+        refusal.accepted_media_type = JSONRenderer.media_type
+        refusal.renderer_context = {}
+        return refusal.render()
+
+    return guarded
 
 
 def _object_body(data):
@@ -256,6 +287,7 @@ def _amount_scale_rejection(request, order, payment_id):
     )
 
 
+@_maintenance_gated_before_auth
 @api_view(["POST"])
 @permission_classes([AllowAny])
 @throttle_classes([ScopedRateThrottle, _GuestPaymentThrottle])
@@ -440,10 +472,71 @@ def _amount_scale_gate(view):
     return guarded
 
 
+def _provider_rejection(request, client, order, razorpay_payment_id):
+    """The refusal when the provider's own record does not bind to ``order``.
+
+    #111: post-signature, pre-commit, and fail-closed — a mismatch answers
+    400, a provider that cannot be read answers retryable 503, and every
+    refusal leaves an audit row while writing no stock, coupon or status.
+    The confirm is bound to the order's stored gateway id; the claimed id's
+    reference check still runs inside the sale transaction below.
+    """
+    detail = {
+        "razorpay_order_id": order.razorpay_order_id,
+        "razorpay_payment_id": razorpay_payment_id,
+    }
+    try:
+        confirm_payment(
+            client,
+            razorpay_payment_id,
+            claimed_payment_id=razorpay_payment_id,
+            expected_order_id=order.razorpay_order_id,
+            expected_minor_units=_expected_minor_units(order),
+            expected_currency=order.currency,
+        )
+    except ProviderUnavailable as unavailable:
+        reason = "provider_unavailable"
+        logger.warning(
+            "Payment verify failed: provider read failed for order %s (%s)",
+            order.id,
+            unavailable,
+        )
+        status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        message = "Payment confirmation is unavailable; please retry"
+    except ProviderPaymentNotFound:
+        reason = "provider_payment_not_found"
+        status_code = status.HTTP_400_BAD_REQUEST
+        message = "Payment does not match this order"
+    except ProviderMismatch as mismatch:
+        reason = mismatch.reason
+        status_code = status.HTTP_400_BAD_REQUEST
+        message = "Payment does not match this order"
+    else:
+        return None
+
+    logger.warning(
+        "Payment verify failed: order %s provider confirmation refused (%s)",
+        order.id,
+        reason,
+    )
+    with transaction.atomic():
+        AuditEvent.record(
+            AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+            actor=request.user,
+            order=order,
+            detail={**detail, "reason": reason},
+        )
+    return Response({"error": message}, status=status_code)
+
+
+@_maintenance_gated_before_auth
 @api_view(["POST"])
 @permission_classes([AllowAny])
 @throttle_classes([_GuestPaymentThrottle, _AnonymousVerifyThrottle])
 @_amount_scale_gate
+# The gate runs before signature verification, order lookup or any write:
+# a closed store records no payment attempt and confirms no order.
+@_maintenance_gated
 def verify_payment(request):
 
     body = _object_body(request.data)
@@ -537,6 +630,20 @@ def verify_payment(request):
         return Response(
             {"error": "order_id is required"}, status=status.HTTP_400_BAD_REQUEST
         )
+
+    # The provider's own record must bind to this order before any sale can
+    # commit (#111); an unowned/unknown claim skips the fetch and takes the
+    # uniform 404 inside the transaction below, writing nothing.
+    try:
+        claimed_order = resolve_owned_order(request, order_id)
+    except Order.DoesNotExist:
+        claimed_order = None
+    if claimed_order is not None:
+        rejection = _provider_rejection(
+            request, client, claimed_order, razorpay_payment_id
+        )
+        if rejection is not None:
+            return rejection
 
     with transaction.atomic():
         try:
@@ -672,9 +779,11 @@ def verify_payment(request):
                 )
 
         # The ONE sale writer (holds -> CONVERTED, stock decrement, ledger),
-        # shared with the webhook; its locked re-check prevents overselling.
+        # shared with the webhook. It locks Order -> products id ASC ->
+        # coupon and enforces canonical ATS as the late-capture backstop
+        # behind the locked pre-checks above.
         try:
-            commit_order_sale(order)
+            with_deadlock_retries(commit_order_sale, order)
         except StockUnavailable as unavailable:
             AuditEvent.record(
                 AuditEvent.EventType.PAYMENT_STOCK_CONFLICT,
@@ -724,6 +833,8 @@ def verify_payment(request):
                 exceeded.usage_limit,
             )
 
+            # Failed checkout precondition: release the holds; the order
+            # stays pending and retryable.
             order.stock_reservations.filter(
                 status=StockReservation.Status.ACTIVE
             ).update(status=StockReservation.Status.RELEASED)

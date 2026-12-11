@@ -20,11 +20,11 @@ from rest_framework.throttling import ScopedRateThrottle
 from cart.models import Cart
 from common.models import AuditEvent
 from common.testing import ApiTestCase
+from orders.access import GUEST_TOKEN_HEADER
 from orders.admin import OrderAdmin
 from orders.models import Order, OrderItem, OrderStatusEvent
 from orders.serializers import OrderSerializer
 from orders.state import TRIGGER_ORDER_CREATE
-from orders.views import GUEST_TOKEN_HEADER
 from products.models import StockMovement, StockReservation
 from shipping.models import ShippingMethod, ShippingRate
 

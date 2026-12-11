@@ -16,7 +16,10 @@ Four classes are checked:
 - an amount/currency disagreement on a payment both sides know;
 - a refund disagreement in either direction (a processed local refund with
   no gateway reference, a local refund the gateway cannot find, a gateway
-  refund with no local row, or a refund amount/currency mismatch).
+  refund with no local row, or a refund amount/currency mismatch);
+- a held capture with an outstanding balance (captured money on an order
+  whose sale was never committed, with settled refunds not yet covering
+  its total) — task: T-20261210-006.
 
 Window bounds default to the last 24 hours. Local orders are selected by
 ``paid_at`` and local refunds by ``created_at``; the gateway listings use
@@ -47,7 +50,11 @@ from common.money import (
 )
 from ops import alerts
 from orders.models import Order, Refund
-from orders.state import CAPTURED_SALE_PAYMENT_STATUSES, PAYMENT_METHOD_COD
+from orders.state import (
+    CAPTURED_MONEY_PAYMENT_STATUSES,
+    CAPTURED_SALE_PAYMENT_STATUSES,
+    PAYMENT_METHOD_COD,
+)
 
 logger = logging.getLogger("ops.reconcile_payments")
 
@@ -72,6 +79,7 @@ LOCAL_CAPTURE_WITHOUT_GATEWAY = "local_capture_without_gateway"
 GATEWAY_CAPTURE_WITHOUT_LOCAL = "gateway_capture_without_local"
 AMOUNT_CURRENCY_MISMATCH = "amount_currency_mismatch"
 REFUND_MISMATCH = "refund_mismatch"
+HELD_CAPTURE_WITHOUT_REFUND = "held_capture_without_refund"
 
 # Declaration order is also report order, so an operator reading the summary
 # sees the classes in the same order every run.
@@ -80,6 +88,7 @@ DIVERGENCE_LABELS = {
     GATEWAY_CAPTURE_WITHOUT_LOCAL: "gateway capture without local captured order",
     AMOUNT_CURRENCY_MISMATCH: "amount or currency mismatch",
     REFUND_MISMATCH: "refund mismatch",
+    HELD_CAPTURE_WITHOUT_REFUND: "held capture without refund",
 }
 
 
@@ -237,7 +246,40 @@ class Command(BaseCommand):
             self._check_local_capture(client, order, divergences)
         self._check_gateway_captures(gateway_payments, divergences)
         self._check_refunds(client, since, until, divergences)
+        self._check_held_captures(local_orders, divergences)
         return divergences
+
+    def _check_held_captures(self, local_orders, divergences):
+        """Held money neither side can see as settled.
+
+        task: T-20261210-006
+        A coupon-refused capture binds the payment and sets ``paid_at`` but
+        commits no sale, leaving the order ``pending`` with captured money;
+        both capture checks above accept that shape, and the refund check
+        only compares refunds that exist, so without this class the charge
+        needs a refund that no sweep ever asks for. The durable shape is
+        pending plus a captured-money payment status (``captured`` /
+        ``partially_refunded``), and the outstanding balance is the total
+        less settled (PROCESSED) refunds: a successful capture is not
+        pending, and a fully refunded hold has no balance left, so neither
+        alerts here.
+        """
+        for order in local_orders:
+            if order.status != "pending":
+                continue
+            if order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES:
+                continue
+            outstanding = quantize_money(order.total_amount) - Refund.refunded_total(
+                order
+            )
+            if outstanding <= 0:
+                continue
+            divergences[HELD_CAPTURE_WITHOUT_REFUND].append(
+                f"order #{order.id} is pending locally with payment "
+                f"{order.payment_status} ({order.razorpay_payment_id}); "
+                f"held capture of {quantize_money(outstanding)} "
+                f"{order.currency} has not been refunded"
+            )
 
     def _check_local_capture(self, client, order, divergences):
         reference = order.razorpay_payment_id

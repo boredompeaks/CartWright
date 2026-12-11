@@ -99,6 +99,93 @@ class ReviewDerivedPriceTests(ApiTestCase):
         self.assertEqual(item.subtotal, Decimal("20.00"))
         self.assertEqual(order.total_amount, Decimal("20.00"))
 
+    def test_checkout_snapshot_keeps_the_scanned_price_when_it_changes_mid_checkout(
+        self,
+    ):
+        # task: T-20261210-006 — the variant price moves after the subtotal
+        # scan (the _price_delivery stage is the seam between scan and
+        # snapshot); the saved line must keep the scanned price the total
+        # was charged at, not the new catalogue price.
+        product = self.make_product(
+            name="Review Mid Checkout Price", price="100.00", stock=10
+        )
+        self.seed_session_cart([(product, 1)])
+        original_price_delivery = checkout_views._price_delivery
+
+        def price_delivery_changing_variant(*args, **kwargs):
+            variant = product.variants.first()
+            variant.price = Decimal("120.00")
+            variant.save(update_fields=["price"])
+            return original_price_delivery(*args, **kwargs)
+
+        with patch.object(
+            checkout_views, "_price_delivery", price_delivery_changing_variant
+        ):
+            res = self.checkout()
+
+        self.assertEqual(res.status_code, 201, res.data)
+        variant = product.variants.first()
+        variant.refresh_from_db()
+        self.assertEqual(variant.price, Decimal("120.00"))
+        order = Order.objects.get(id=res.data["id"])
+        item = order.items.get()
+        self.assertEqual(item.price, Decimal("100.00"))
+        self.assertEqual(item.subtotal, Decimal("100.00"))
+        self.assertEqual(order.total_amount, Decimal("100.00"))
+
+
+@tag("orders")
+class ReviewCouponSubtotalBoundaryTests(ApiTestCase):
+    """The shared coupon gate prices the public variant minimum exactly."""
+
+    def setUp(self):
+        self.product = self.make_product(
+            name="Review Coupon Boundary", price="99.00", stock=10
+        )
+        self.make_variant(
+            product=self.product,
+            name="Boundary Price",
+            price="10.00",
+            stock=10,
+        )
+        # Make the legacy column disagree with the public variant-derived
+        # price so the base implementation cannot satisfy these pins.
+        products.objects.filter(pk=self.product.pk).update(price=Decimal("99.00"))
+
+    def validate(self, coupon, cart):
+        return checkout_views.validate_redeemable_coupon(coupon.code, cart)
+
+    def test_coupon_minimum_accepts_equality_and_rejects_a_shortfall(self):
+        self.seed_session_cart([(self.product, 2)])
+        cart = self.current_cart()
+        at_minimum = self.make_coupon(
+            code="REVIEW-EXACT-20", minimum_order_amount="20.00"
+        )
+        coupon, subtotal, rejection = self.validate(at_minimum, cart)
+
+        self.assertIsNone(rejection)
+        self.assertEqual(coupon, at_minimum)
+        self.assertEqual(subtotal, Decimal("20.00"))
+
+        below_minimum = self.make_coupon(
+            code="REVIEW-MIN-20-01", minimum_order_amount="20.01"
+        )
+        coupon, subtotal, rejection = self.validate(below_minimum, cart)
+
+        self.assertIsNone(coupon)
+        self.assertIsNone(subtotal)
+        self.assertIsNotNone(rejection)
+
+    def test_coupon_subtotal_multiplies_public_price_by_quantity(self):
+        coupon = self.make_coupon(code="REVIEW-QTY-3", minimum_order_amount="30.00")
+        self.seed_session_cart([(self.product, 3)])
+
+        resolved, subtotal, rejection = self.validate(coupon, self.current_cart())
+
+        self.assertIsNone(rejection)
+        self.assertEqual(resolved, coupon)
+        self.assertEqual(subtotal, Decimal("30.00"))
+
 
 @tag("orders")
 class ReviewVariantGateTests(ApiTestCase):
@@ -208,6 +295,51 @@ class ReviewGuestReplayProofTests(ApiTestCase):
         earlier = self.post(self.guest, key="review-key-001")
         self.assertEqual(earlier.status_code, 200, earlier.data)
         self.assertEqual(earlier.data["id"], first.data["id"])
+
+    def test_a_different_key_from_another_session_creates_a_new_order(self):
+        # task: T-20261210-006 — a candidate bound to key A is a different
+        # submission from key B, so a cross-session B mints its own order
+        # instead of being refused as an unproven replay of A's order. A
+        # still-keyless candidate keeps the ownership guard, so a
+        # cross-session keyed replay of it stays a uniform miss.
+        with self.subTest(case="different key creates a new order"):
+            first = self.place(key="review-key-A01")
+
+            second = self.post(self.second_session(), key="review-key-B02")
+
+            self.assertEqual(second.status_code, 201, second.data)
+            self.assertNotEqual(second.data["id"], first.data["id"])
+            self.assertEqual(Order.objects.count(), 2)
+            first_order = Order.objects.get(id=first.data["id"])
+            self.assertEqual(first_order.idempotency_key, "review-key-A01")
+            second_order = Order.objects.get(id=second.data["id"])
+            self.assertEqual(second_order.idempotency_key, "review-key-B02")
+
+        with self.subTest(case="keyless candidate still needs ownership proof"):
+            product = self.make_product(
+                name="Review Keyless Guard", price="50.00", stock=5
+            )
+            first_client = self.fresh_client()
+            self.seed_session_cart([(product, 1)], client=first_client)
+            created = first_client.post(
+                "/api/orders/checkout/",
+                self.checkout_payload(guest_email=GUEST_EMAIL),
+                format="json",
+            )
+            self.assertEqual(created.status_code, 201, created.data)
+
+            second_client = self.fresh_client()
+            self.seed_session_cart([(product, 1)], client=second_client)
+            replay = second_client.post(
+                "/api/orders/checkout/",
+                self.checkout_payload(guest_email=GUEST_EMAIL),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="review-key-guard",
+            )
+
+            self.assertEqual(replay.status_code, 404, replay.data)
+            keyless_order = Order.objects.get(id=created.data["id"])
+            self.assertIsNone(keyless_order.idempotency_key)
 
     def test_a_keyless_cross_session_keyed_replay_does_not_bind_the_order(self):
         first = self.place()

@@ -10,7 +10,6 @@ from datetime import timedelta
 from decimal import Decimal
 from functools import wraps
 
-from django.apps import apps
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
@@ -45,7 +44,12 @@ from ..access import (
     owns_order,
     resolve_owned_order,
 )
-from ..inventory import valid_coupon_hold_count
+from ..inventory import (
+    StockUnavailable,
+    lock_available_products,
+    valid_coupon_hold_count,
+)
+from ..maintenance import maintenance_active
 from ..models import Coupon, Order, OrderItem, OrderStatusEvent
 from ..serializers import CouponPreviewSerializer, OrderSerializer, money_string
 
@@ -56,26 +60,17 @@ logger = logging.getLogger(__name__)
 
 
 def _maintenance_active():
-    """Whether the operator has put the store into maintenance.
+    """The view-layer name for the shared availability policy.
 
-    # task: T-20261118-006
-    Read on every call, never cached, so clearing the flag takes effect on the
-    next request without a restart. The ops model is resolved through the app
-    registry because the layer graph admits ``ops -> orders`` but not the
-    reverse, and this read must not add a static edge. ``SiteSettings.load()``
-    is deliberately not used: its ``get_or_create`` writes the singleton on a
-    store that has never saved settings, and this gate runs before any write.
+    Kept as a local seam so tests can pin the gate without the ops model; the
+    policy itself lives in ``orders.maintenance`` for the webhook and the
+    future event layer.
     """
-    site_settings = apps.get_model("ops", "SiteSettings")
-    return bool(
-        site_settings.objects.filter(pk=1)
-        .values_list("maintenance_mode", flat=True)
-        .first()
-    )
+    return maintenance_active()
 
 
 def _maintenance_refusal():
-    """The one refusal both write doors answer while maintenance is on.
+    """The one refusal every write door answers while maintenance is on.
 
     Constant and input-independent: a caller cannot distinguish an existing
     order from a missing one, or a valid submission from an invalid one,
@@ -90,18 +85,21 @@ def _maintenance_refusal():
 
 
 def _maintenance_gated(view):
-    """Refuse an authenticated write while the store is in maintenance.
+    """Refuse every write while the store is in maintenance.
 
-    Wraps the view so the gate runs inside DRF's dispatch. Anonymous callers
-    are skipped: checkout's uniform guest refusal must stay their first answer.
+    Wraps the view so the gate runs inside DRF's dispatch, before the view
+    reads a body, queries an order or calls the gateway. The refusal is
+    caller-independent for the callers the view admits: anonymous and
+    authenticated submissions get the same 503, so maintenance is one uniform
+    store state rather than a per-caller policy. Account-only views keep their
+    own auth checks.
     """
 
     @wraps(view)
     def guarded(request, *args, **kwargs):
-        if request.user.is_authenticated:
-            refusal = _maintenance_refusal()
-            if refusal is not None:
-                return refusal
+        refusal = _maintenance_refusal()
+        if refusal is not None:
+            return refusal
         return view(request, *args, **kwargs)
 
     return guarded
@@ -274,8 +272,9 @@ def _generate_order_number():
 
 def _mint_order_reservations(order, lines, user):
     """Mint one time-limited hold per order line inside the caller's atomic
-    block, so a rollback leaves no hold. Deliberately lock-free: verify_payment's
-    locked re-check remains the oversell authority."""
+    block, so a rollback leaves no hold. The caller has already locked the
+    products and enforced available-to-sell, so the mint itself is the
+    serialization point's write, not another check."""
     for line in lines:
         try:
             # Savepoint: a lost (order, product) mint race rolls back only this
@@ -441,9 +440,12 @@ def _scan_cart_lines(cart_items):
 
     SPEC-6-01 [6.2.22]: a cart line that outlasted its stock (stock can
     drop after the item was added) must not become an order the customer
-    can pay for. This gate is advisory and read-only -- stock can still
-    change between create and pay, so verify_payment re-checks under a
-    row lock before decrementing; that remains the authoritative backstop.
+    can pay for. This gate is advisory and read-only, and deliberately
+    reads raw on-hand only: the canonical ATS figure (net of holds and
+    safety stock) is decided under product row locks inside the creation
+    block, with the capture writer as the late-capture backstop. An
+    advisory 400 here still catches a line whose quantity exceeds physical
+    stock without making an unlocked holds read a second authority.
 
     MERCHANT-DELIST: a line whose product was taken off sale after it was
     added is not buyable at ANY quantity, so it is collected for its own
@@ -459,12 +461,18 @@ def _scan_cart_lines(cart_items):
     The subtotal uses the public variant-derived price, so the order total,
     coupon math, and the OrderItem snapshots cannot disagree with the
     catalogue/cart price.
+
+    task: T-20261210-006
+    The resolved unit price per cart line is returned beside the subtotal
+    so the order writer snapshots the price this scan charged at, never a
+    second read that a mid-checkout catalogue edit could move.
     """
     unavailable = []
 
     delisted = []
 
     subtotal_amount = Decimal("0.00")
+    unit_prices = {}
 
     for cart_item in cart_items:
         product = cart_item.product
@@ -492,8 +500,9 @@ def _scan_cart_lines(cart_items):
             )
 
         subtotal_amount += price * cart_item.quantity
+        unit_prices[cart_item.id] = price
 
-    return delisted, unavailable, subtotal_amount
+    return delisted, unavailable, subtotal_amount, unit_prices
 
 
 def _cart_line_rejection(delisted, unavailable):
@@ -806,6 +815,17 @@ def _collapse_onto_duplicate(
     # candidate. A candidate another key already owns is a
     # different submission, so it falls through to the keyed probe
     # (and creation) instead of resolving this key to that order.
+    #
+    # task: T-20261210-006
+    # That fall-through must happen before the ownership check: a
+    # candidate bound to a different key is never disclosed or adopted
+    # here, so a cross-session caller naming its own key needs no proof
+    # against it. The proof guard below still covers the keyless
+    # adoption and same-key replay cases, and _replay_by_key re-checks
+    # proof when the submitted key itself matches.
+    if duplicate.idempotency_key not in (None, idempotency_key):
+        return None
+
     if _guest_replay_refused(user, request, duplicate, cart):
         logger.info(
             "Checkout idempotency: guest replay of order %s refused (no proof)",
@@ -1097,7 +1117,7 @@ def _bind_order_key(order, idempotency_key):
         order.save(update_fields=["idempotency_key"])
 
 
-def _snapshot_order_items(order, cart_items):
+def _snapshot_order_items(order, cart_items, unit_prices):
     """Freeze each cart line onto the order as an OrderItem row.
 
     Inventory, coupon usage, and cart cleanup occur only after the payment
@@ -1107,13 +1127,18 @@ def _snapshot_order_items(order, cart_items):
     task: T-20261206-002
     The frozen price is the same variant-derived public price the checkout
     total used; a named cart variant is frozen as the line's identity.
+
+    task: T-20261210-006
+    ``unit_prices`` is the scan's resolved price per cart line: the line is
+    frozen at the price the total charged, even if the catalogue moved
+    between the scan and this snapshot.
     """
     for cart_item in cart_items:
         product = cart_item.product
         variant = cart_item.variant
         quantity = cart_item.quantity
 
-        price = _public_unit_price(product)
+        price = unit_prices[cart_item.id]
 
         item_subtotal = price * quantity
 
@@ -1219,7 +1244,7 @@ def _place_order(request, idempotency_key):
     if rejection is not None:
         return rejection
 
-    delisted, unavailable, subtotal_amount = _scan_cart_lines(cart_items)
+    delisted, unavailable, subtotal_amount, unit_prices = _scan_cart_lines(cart_items)
 
     rejection = _cart_line_rejection(delisted, unavailable)
     if rejection is not None:
@@ -1248,6 +1273,7 @@ def _place_order(request, idempotency_key):
         merchandise_total,
         idempotency_key,
         request,
+        unit_prices,
     )
 
 
@@ -1263,6 +1289,7 @@ def _create_order_atomically(
     merchandise_total,
     idempotency_key,
     request,
+    unit_prices,
 ):
     """Create the order and its rows, or return the collapse/refusal response.
 
@@ -1309,8 +1336,6 @@ def _create_order_atomically(
                 user, guest_email, body, coupon, discount_amount, shipping
             )
 
-            _reserve_coupon(coupon, order)
-
             # Bind the cart to the order in the same transaction so the capture
             # path (even a later webhook with no session) can find and empty it.
             cart.order = order
@@ -1325,10 +1350,21 @@ def _create_order_atomically(
 
             _bind_order_key(order, idempotency_key)
 
-            _snapshot_order_items(order, cart_items)
+            _snapshot_order_items(order, cart_items, unit_prices)
+
+            # Lock the products in id order and enforce the canonical ATS
+            # figure before any hold exists. This is the oversell gate:
+            # concurrent checkouts serialize on these rows, and the loser
+            # is refused before a payment intent can exist.
+            order_lines = list(order.items.select_related("product").all())
+            lock_available_products(order_lines, exclude_order=order)
 
             # Mint the checkout's holds in this same block (helper above).
-            _mint_order_reservations(order, cart_items, user)
+            _mint_order_reservations(order, order_lines, user)
+
+            # Product locks precede the coupon lock, preserving the shared
+            # Cart -> Order -> Product id ASC -> Coupon hierarchy.
+            _reserve_coupon(coupon, order)
 
             _record_order_trail(user, order, cart_items, coupon, shipping)
 
@@ -1338,6 +1374,19 @@ def _create_order_atomically(
         return Response(
             {"error": str(exc)},
             status=status.HTTP_400_BAD_REQUEST,
+        )
+    except StockUnavailable as exc:
+        # The product rows serialized the overlapping checkouts; the loser's
+        # order and holds rolled back, so no payment intent can be created.
+        logger.info(
+            "Checkout refused: product %s requested %s, available %s",
+            exc.product_id,
+            exc.requested,
+            exc.available,
+        )
+        return Response(
+            {"error": "An item is no longer available in the requested quantity"},
+            status=status.HTTP_409_CONFLICT,
         )
     except _CouponUsageUnavailable as exc:
         # The order row is the reservation and it rolled back with the block, so

@@ -306,6 +306,11 @@ def _databases_from_url(url, debug):
             f"DATABASE_URL (see backend/.env.example), or run with "
             f"DJANGO_DEBUG=true for local development."
         )
+    try:  # Persistent connections; a malformed int falls back to 60.
+        config["CONN_MAX_AGE"] = int(os.getenv("DB_CONN_MAX_AGE", "60"))
+    except ValueError:
+        config["CONN_MAX_AGE"] = 60
+    config["CONN_HEALTH_CHECKS"] = _env_bool("DB_CONN_HEALTH_CHECKS", True)
     return {"default": config}
 
 
@@ -501,6 +506,11 @@ CELERY_BEAT_EXPIRE_EVERY_MINUTES = _env_positive_int(
 CELERY_BEAT_DRAIN_OUTBOX_SECONDS = _env_positive_int(
     "CELERY_BEAT_DRAIN_OUTBOX_SECONDS", 60
 )
+# A capture recorded during maintenance waits for the first tick after the
+# store reopens; a minute keeps that backlog from sitting unnoticed.
+CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS = _env_positive_int(
+    "CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS", 60
+)
 CELERY_BEAT_PURGE_HOUR = _env_int("CELERY_BEAT_PURGE_HOUR", 3)
 
 
@@ -553,6 +563,20 @@ def _beat_schedule():
 
 
 CELERY_BEAT_SCHEDULE = _beat_schedule()
+
+# Money-path sweeps are installed into the live schedule by the beat process
+# at startup (config.celery.install_money_path_beat_schedule). Keeping them
+# out of the base sweep set means a web/worker process never carries
+# scheduling state it does not use; beat composes the complete schedule.
+CELERY_BEAT_EXTRA_SCHEDULE = {
+    # A signed capture recorded under maintenance is money already in; this
+    # tick replays it through the idempotent handler once the store reopens.
+    # task: T-20261206-005
+    "drain_recorded_captures": {
+        "task": "orders.tasks.drain_recorded_captures",
+        "schedule": _interval_schedule(CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS),
+    },
+}
 
 
 # Mandatory MFA refuses an unenrolled privileged login, so the blocked account
@@ -856,6 +880,14 @@ REST_FRAMEWORK = {
     # Envelops DRF exceptions before rendering; the middleware above owns only
     # ad-hoc returns, so each response is wrapped once.
     "EXCEPTION_HANDLER": "common.errors.error_envelope_exception_handler",
+    # ObjectJSONParser is DRF's JSONParser plus the #72 central guard: a
+    # non-object JSON body on a write reads as {} for every endpoint,
+    # guarded or not. Form/multipart keep DRF's parsers untouched.
+    "DEFAULT_PARSER_CLASSES": [
+        "common.parsers.ObjectJSONParser",
+        "rest_framework.parsers.FormParser",
+        "rest_framework.parsers.MultiPartParser",
+    ],
     # Endpoints opt in with a ``throttle_scope``; views without one are
     # unthrottled.
     "DEFAULT_THROTTLE_CLASSES": ("rest_framework.throttling.ScopedRateThrottle",),

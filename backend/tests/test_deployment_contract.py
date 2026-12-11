@@ -15,6 +15,7 @@ COMPOSE = "docker-compose.yml"
 PROCFILE = "Procfile"
 RELEASE = "scripts/release.sh"
 DEPLOY_WORKFLOW = ".github/workflows/deploy.yml"
+FRONTEND_DEPLOY_WORKFLOW = ".github/workflows/frontend-deploy.yml"
 BACKEND_TESTS_WORKFLOW = ".github/workflows/backend-tests.yml"
 RUNBOOK = "backend/docs/deploy-runbook.md"
 
@@ -319,6 +320,21 @@ class ReleaseScriptTests(SimpleTestCase):
     def test_management_commands_run_on_the_released_image(self):
         self.assertIn('compose run --rm -T "$SERVICE" python manage.py', self.code)
 
+    def test_worker_beat_recreated_before_backend_health_wait(self):
+        # /health/ reports degraded while the notification outbox is stale, so
+        # the drain must be recreated before the backend --wait healthcheck is
+        # judged -- otherwise a stale outbox blocks the release that recovers
+        # it. Same order in the UAT script, which deploy.yml selects.
+        uat = "\n".join(code_lines(read("scripts/release-uat.sh")))
+        self.assertLess(
+            self.code.index('compose up -d "${ASYNC_SERVICES[@]}"'),
+            self.code.index('compose up -d --wait --wait-timeout "$APP_WAIT_SECONDS"'),
+        )
+        self.assertLess(
+            uat.index("$COMPOSE up -d --no-deps worker beat"),
+            uat.index("$COMPOSE up -d --no-deps --wait --wait-timeout 180 backend"),
+        )
+
     def test_uses_the_orchestration_from_spec_2_10b(self):
         self.assertIn("COMPOSE_FILE=docker-compose.yml", self.code)
         self.assertIn("SERVICE=backend", self.code)
@@ -396,6 +412,108 @@ class DeployWorkflowTests(SimpleTestCase):
         self.assertIn("set -euo pipefail", self.code)
         self.assertIn("needs.gate.outputs.sha", self.code)
         self.assertIn("checkout --quiet --detach", self.code)
+
+    def test_workflow_run_gate_keeps_branch_and_conclusion_conditions(self):
+        # Regression guard (#60, deploy.yml half already fixed): a red
+        # backend-tests run and a non-release branch must both be refused.
+        self.assertIn("vars.DEPLOY_BRANCHES", self.code)
+        self.assertIn("RUN_EVENT: ${{ github.event.workflow_run.event }}", self.code)
+        self.assertIn('"$RUN_EVENT" != "push"', self.code)
+        self.assertIn(
+            "RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}", self.code
+        )
+        self.assertIn(
+            "RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}", self.code
+        )
+        self.assertIn('"$RUN_CONCLUSION" != "success"', self.code)
+        self.assertIn("needs.gate.outputs.allow == 'true'", self.code)
+
+
+class FrontendDeployWorkflowTests(SimpleTestCase):
+    # #60 invariant (+ Devin round): no push trigger at all. A prod deploy
+    # consumes the exact SHA approved by a successful frontend-tests run on a
+    # protected/release branch (spec-comp -- the release half of deploy.yml's
+    # RELEASE_BRANCHES default -- or main), or a manual workflow_dispatch
+    # from such a ref. feat/add-frontend appears nowhere in the workflow code.
+    PROTECTED_BRANCHES = ("spec-comp", "main")
+    PROTECTED_REFS = ("refs/heads/spec-comp", "refs/heads/main")
+
+    def setUp(self):
+        self.text = read(FRONTEND_DEPLOY_WORKFLOW)
+        self.code = "\n".join(code_lines(self.text))
+
+    def test_no_push_trigger_and_feature_branch_absent_everywhere(self):
+        self.assertNotRegex(self.code, r"(?m)^\s{2}push:\s*$")
+        self.assertNotIn("feat/add-frontend", self.code)
+
+    def test_workflow_run_gate_on_successful_frontend_tests(self):
+        self.assertIn("workflow_run:", self.code)
+        self.assertIn("workflows: [frontend-tests]", self.code)
+        self.assertIn("types: [completed]", self.code)
+        self.assertIn("github.event.workflow_run.conclusion == 'success'", self.code)
+        # Same-repo guard: a fork's run can never satisfy this, so fork code
+        # can never reach the privileged checkout (CodeQL control check).
+        self.assertIn(
+            "github.event.workflow_run.head_repository.full_name == github.repository",
+            self.code,
+        )
+        for branch in self.PROTECTED_BRANCHES:
+            with self.subTest(branch=branch):
+                self.assertIn(
+                    f"github.event.workflow_run.head_branch == '{branch}'", self.code
+                )
+
+    def test_workflow_run_gate_requires_a_push_event(self):
+        # pull_request runs carry head_branch but an unmerged head_sha.
+        # Mirrors deploy.yml's RUN_EVENT != "push" refusal.
+        self.assertIn("github.event.workflow_run.event == 'push'", self.code)
+        job_if = re.search(r"(?ms)^\s+if: >\s*\n(.*?)^\s+runs-on:", self.code)
+        self.assertIsNotNone(job_if, "deploy job-if not found")
+        self.assertIn("github.event.workflow_run.event == 'push'", job_if.group(1))
+
+    def test_concurrency_serializes_all_deploys_to_the_one_worker(self):
+        # Job-level only: workflow-level queues before job-if, so a skipped
+        # run evicts a pending deploy (queue:single replaces pending).
+        self.assertNotRegex(self.code, r"(?m)^concurrency:")
+        self.assertEqual(self.code.count("concurrency:"), 1)
+        match = re.search(
+            r"(?m)^    concurrency:\s*\n      group:\s*(.+?)\s*$", self.code
+        )
+        self.assertIsNotNone(match, "job-level concurrency group missing")
+        self.assertEqual(match.group(1), "frontend-deploy")
+        self.assertNotIn("${{", match.group(1))
+        self.assertRegex(self.code, r"(?m)^      cancel-in-progress:\s*false\s*$")
+
+    def test_manual_dispatch_gated_to_protected_refs(self):
+        self.assertIn("workflow_dispatch:", self.code)
+        for ref in self.PROTECTED_REFS:
+            with self.subTest(ref=ref):
+                self.assertIn(f"github.ref == '{ref}'", self.code)
+
+    def test_checkout_deploys_the_approved_sha_never_a_branch_tip(self):
+        # Manual dispatch must pin the dispatched SHA (github.sha), not
+        # re-resolve the branch tip (github.ref) at checkout time (#60-r2).
+        self.assertIn(
+            "ref: ${{ github.event.workflow_run.head_sha || github.sha }}", self.code
+        )
+        self.assertNotIn("head_sha || github.ref", self.code)
+
+    def test_deploy_job_targets_the_production_environment(self):
+        self.assertRegex(
+            self.code,
+            r"environment:\s*\n\s+name:\s*production|environment:\s*production",
+        )
+        self.assertIn("npx wrangler deploy", self.code)
+
+    def test_no_other_workflow_deploys_the_frontend(self):
+        workflows = REPO_ROOT / ".github" / "workflows"
+        offenders = [
+            path.name
+            for path in sorted(workflows.glob("*.yml"))
+            if path.name != "frontend-deploy.yml"
+            and "wrangler deploy" in path.read_text(encoding="utf-8")
+        ]
+        self.assertEqual(offenders, [], f"unexpected frontend deployers: {offenders}")
 
 
 class BackendTestsGateTests(SimpleTestCase):
@@ -481,6 +599,36 @@ class BuildLayerSatisfiesTheNonDebugGuardsTests(SimpleTestCase):
                 )
                 self.assertNotEqual(res.returncode, 0, res.stdout)
                 self.assertIn(key, res.stderr)
+
+
+class ProdLockContractTests(SimpleTestCase):
+    # task: pony101 -- the prod image runs 3.15, where mutmut's pony refuses
+    # to install; every pinned invariant of the build layer stays untouched.
+    DEV_ONLY = ("pony", "mutmut", "mypy", "ruff", "coverage", "pre-commit", "pip-tools")
+
+    def test_dockerfile_installs_the_prod_lock_only(self):
+        code = "\n".join(code_lines(read("backend/Dockerfile")))
+        self.assertIn("COPY requirements-prod.lock ./", code)
+        self.assertIn("-r requirements-prod.lock", code)
+        self.assertNotIn("requirements.txt", code)
+        self.assertNotIn("requirements.lock", code)
+
+    def test_prod_lock_carries_no_dev_only_packages(self):
+        lock = "\n".join(code_lines(read("backend/requirements-prod.lock")))
+        names = {
+            m.group(1).lower()
+            for m in re.finditer(r"(?m)^([A-Za-z0-9_.-]+)(?:\[.*\])?==", lock)
+        }
+        for dev_only in self.DEV_ONLY:
+            with self.subTest(package=dev_only):
+                self.assertNotIn(dev_only, names)
+        self.assertIn("django", names)
+        self.assertIn("sentry-sdk", names)
+
+    def test_test_image_stays_on_314_with_the_full_lock(self):
+        code = "\n".join(code_lines(read("backend/Dockerfile.test")))
+        self.assertIn("python:3.14-slim@sha256:f57c4c23", code)
+        self.assertIn("-r requirements.lock", code)
 
 
 class FrontDoorRunbookTests(SimpleTestCase):

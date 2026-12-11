@@ -20,9 +20,9 @@ from rest_framework.throttling import SimpleRateThrottle
 from common import notifications
 from common.models import AuditEvent, NotificationOutbox
 from common.testing import ApiTestCase
+from orders.access import GUEST_TOKEN_HEADER
 from orders.models import Order, PaymentEvent
 from orders.serializers import OrderSerializer
-from orders.views import GUEST_TOKEN_HEADER
 from products.models import StockMovement, StockReservation
 from shipping.models import ShippingMethod, ShippingRate
 

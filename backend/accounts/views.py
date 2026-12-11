@@ -1033,9 +1033,8 @@ def _consume_code(device, code):
         at_time=totp.now(),
         last_used_counter=device.last_used_counter,
     )
-    if counter is not None:
-        device.last_used_counter = counter
-        device.save(update_fields=["last_used_counter"])
+    if counter is None or not device.advance_watermark(counter):
+        return None
     return counter
 
 
@@ -1163,9 +1162,12 @@ class MFAConfirmView(APIView):
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
         with transaction.atomic():
+            if not device.advance_watermark(counter):
+                return Response(
+                    {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
+                )
             device.confirmed_at = timezone.now()
             device.enabled = True
-            device.last_used_counter = counter
             device.save(update_fields=["confirmed_at", "enabled", "last_used_counter"])
         return Response({"enabled": True})
 

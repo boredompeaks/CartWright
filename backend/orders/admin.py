@@ -48,9 +48,21 @@ from .models import (
     return_transition_allowed,
 )
 
+# The return lifecycle's write seam: hooks (including the approval refund)
+# run here rather than in the admin, so a future event layer can join the
+# same seam.
+from .returns import (
+    ReturnTransitionRefused,
+    ensure_refund_capability,
+    has_transition_hooks,
+    refund_due_for_return,
+    transition_return,
+)
+
 # The fulfilment-dimension mapping and the trigger vocabulary for the writers.
 from .state import (
     ALLOWED_TRANSITIONS,
+    CAPTURED_MONEY_PAYMENT_STATUSES,
     FULFILMENT_QUEUE_STATUSES,
     TRIGGER_ADMIN_BULK_ACTION,
     TRIGGER_ADMIN_CHANGE_FORM,
@@ -409,42 +421,69 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             return super().changelist_view(request, extra_context)
         return RoleAwareModelAdmin.changelist_view(self, request, extra_context)
 
+    def _status_change_blocked(self, request, obj, old):
+        """Whether the machine or its preconditions refuse this admin move.
+
+        The message and the abort stay in one place so the change form and
+        the bulk action cannot disagree about why a move was refused. A
+        legal cancellation stamps ``cancelled_at`` here, exactly once.
+        """
+        # task: T-20261210-006 — the change form must not cancel a
+        # pending-plus-captured order as unpaid either; its captured
+        # money returns through the refund seam, like the API door.
+        if (
+            old == "pending"
+            and obj.status == "cancelled"
+            and obj.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES
+        ):
+            self.message_user(
+                request,
+                f"Order #{obj.pk}: cannot cancel — a captured payment is "
+                f"held against this order. Issue a refund via "
+                f"POST /api/admin/orders/<id>/refund/.",
+                messages.ERROR,
+            )
+            return True
+        if not transition_allowed(old, obj.status):
+            allowed = ", ".join(sorted(ALLOWED_TRANSITIONS[old])) or "nothing"
+            self.message_user(
+                request,
+                f"Order #{obj.pk}: cannot move from '{old}' to '{obj.status}'. "
+                f"Allowed from '{old}': {allowed}. "
+                + (
+                    "Cancelling a paid order needs a refund — issue "
+                    "one via POST /api/admin/orders/<id>/refund/."
+                    if old in ("confirmed", "shipped", "delivered")
+                    else ""
+                ),
+                messages.ERROR,
+            )
+            return True
+        # The machine gate says the edge exists; the preconditions say the
+        # row qualifies. An unmet precondition aborts the save like an
+        # illegal edge.
+        precondition_reasons = precondition_failures(obj, obj.status)
+        if precondition_reasons:
+            self.message_user(
+                request,
+                f"Order #{obj.pk}: cannot move to '{obj.status}' — "
+                + "; ".join(precondition_reasons)
+                + ".",
+                messages.ERROR,
+            )
+            return True
+        # The is-none guard keeps an existing value: a set event time is
+        # never mutated.
+        if obj.status == "cancelled" and obj.cancelled_at is None:
+            obj.cancelled_at = timezone.now()
+        return False
+
     def save_model(self, request, obj, form, change):
         old = None
         if change:
             old = Order.objects.get(pk=obj.pk).status
-            if not transition_allowed(old, obj.status):
-                allowed = ", ".join(sorted(ALLOWED_TRANSITIONS[old])) or "nothing"
-                self.message_user(
-                    request,
-                    f"Order #{obj.pk}: cannot move from '{old}' to '{obj.status}'. "
-                    f"Allowed from '{old}': {allowed}. "
-                    + (
-                        "Cancelling a paid order needs a refund — issue "
-                        "one via POST /api/admin/orders/<id>/refund/."
-                        if old in ("confirmed", "shipped", "delivered")
-                        else ""
-                    ),
-                    messages.ERROR,
-                )
+            if self._status_change_blocked(request, obj, old):
                 return  # abort the save; status unchanged
-            # The machine gate says the edge exists; the preconditions say the
-            # row qualifies. An unmet precondition aborts the save like an
-            # illegal edge.
-            precondition_reasons = precondition_failures(obj, obj.status)
-            if precondition_reasons:
-                self.message_user(
-                    request,
-                    f"Order #{obj.pk}: cannot move to '{obj.status}' — "
-                    + "; ".join(precondition_reasons)
-                    + ".",
-                    messages.ERROR,
-                )
-                return  # abort the save; status unchanged
-            # The is-none guard keeps an existing value: a set event time is
-            # never mutated.
-            if obj.status == "cancelled" and obj.cancelled_at is None:
-                obj.cancelled_at = timezone.now()
         # The fulfilment dimension rides every legal status change; admin never
         # touches payment_status, which moves only with payment events.
         obj.fulfilment_status = fulfilment_for_status(obj.status)
@@ -589,7 +628,15 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         if action_name != "cancel_pending":
             return {}
         orders = list(objects)
-        cancelable = [order for order in orders if order.status == "pending"]
+        # task: T-20261210-006 — a pending order holding captured money is
+        # not cancelable as unpaid, so the confirmation must not promise
+        # its cancellation.
+        cancelable = [
+            order
+            for order in orders
+            if order.status == "pending"
+            and order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES
+        ]
         # Money stays Decimal end to end and is quantized before rendering;
         # currencies are listed rather than assumed (the denomination is a
         # setting, not a constant).
@@ -606,14 +653,24 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         }
 
     def _cancel_confirmation_row(self, order):
-        pending = order.status == "pending"
+        # task: T-20261210-006 — a pending row holding captured money is
+        # skipped like a paid row, with its own reason naming the refund.
+        held = (
+            order.status == "pending"
+            and order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES
+        )
+        pending = order.status == "pending" and not held
         # A row is skipped because it is NOT pending, and only one of those
         # reasons is "it is paid": an already-cancelled order must not be told
         # it was paid.
         unchanged_reason = (
             "(already cancelled)"
             if order.status == "cancelled"
-            else "(paid, never cancelled here)"
+            else (
+                "(captured payment held — refund it, never cancelled here)"
+                if held
+                else "(paid, never cancelled here)"
+            )
         )
         return {
             "label": str(order),
@@ -656,6 +713,12 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 # design, so it is skipped, never swept.
                 for order in self._locked_orders(queryset, unpaid_pks):
                     if order.status != "pending":
+                        continue
+                    # task: T-20261210-006 — pending-plus-captured holds
+                    # real money, so it is skipped here under the lock
+                    # (the skipped message routes it to the refund seam)
+                    # rather than cancelled as unpaid.
+                    if order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES:
                         continue
                     _append_status_event(
                         order,
@@ -1314,6 +1377,19 @@ class ReturnRequestAdminForm(forms.ModelForm):
         return status
 
 
+def _needs_unwrapped_changeform(request):
+    """Whether this changeform POST must run without Django's atomic wrapper.
+
+    Only a POST that moves the return into a status with a before-save hook
+    needs the unwrapped path: the hook may call a payment gateway, and an
+    outer transaction would reduce the refund reservation's commit to a
+    savepoint. Everything else keeps Django's normal wrapper.
+    """
+    if request.method == "POST":
+        return has_transition_hooks(request.POST.get("status"), phase="before_save")
+    return False
+
+
 @admin.register(ReturnRequest)
 class ReturnRequestAdmin(RoleAwareModelAdmin):
     """The staff half of a return: review it, then walk it.
@@ -1327,13 +1403,22 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
 
     form = ReturnRequestAdminForm
     capability_map = RETURN_CAPABILITY_MAP
-    list_display = ("id", "order", "status", "reason_code", "created_at", "updated_at")
+    list_display = (
+        "id",
+        "order",
+        "status",
+        "refund_label",
+        "reason_code",
+        "created_at",
+        "updated_at",
+    )
     list_filter = ("status", "reason_code", "created_at")
     # The order reference is how staff find the request; the pk is here for the
     # same reason RefundAdmin carries it.
     search_fields = ("id", "order__id", "order__order_number", "reason_code")
     readonly_fields = (
         "order",
+        "refund_label",
         "reason_code",
         "reason_note",
         "created_at",
@@ -1346,3 +1431,84 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False  # the review trail is never erased
+
+    @admin.display(description="Refund")
+    def refund_label(self, return_request):
+        """The refund's id, never its amount or kind.
+
+        ``Refund.__str__`` carries the money, and support has returns.write
+        without refunds.create; rendering the FK directly would widen what
+        this queue shows beyond the refund capability.
+        """
+        if return_request.refund_id is None:
+            return "—"
+        return f"Refund #{return_request.refund_id}"
+
+    def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
+        """Run hooked moves without Django's outer transaction.
+
+        Django wraps an admin POST in one ``transaction.atomic()``. The
+        approval hook calls the two-phase refund writer, whose PENDING
+        reservation must be committed BEFORE the gateway call; an outer
+        transaction would reduce that commit to a savepoint and let a later
+        rollback erase a refund the provider already moved. So a status
+        with a before-save hook runs the same view without the wrapper;
+        :func:`transition_return` keeps the status write itself atomic and
+        re-checks it under the row lock. Other statuses keep Django's
+        wrapper unchanged.
+        """
+        try:
+            if _needs_unwrapped_changeform(request):
+                return self._changeform_view(
+                    request, object_id, form_url, extra_context
+                )
+            return super().changeform_view(request, object_id, form_url, extra_context)
+        except ReturnTransitionRefused as refused:
+            self.message_user(request, str(refused), messages.ERROR)
+            return HttpResponseRedirect(request.path)
+
+    def save_model(self, request, obj, form, change):
+        """Route the status move through the lifecycle seam.
+
+        The form already checked the edge for the operator; the seam
+        re-checks it under the row lock, runs the target status's hooks
+        (the approval refund) and writes the status and its refund link
+        together.
+        """
+        old = None
+        if change:
+            old = (
+                ReturnRequest.objects.filter(pk=obj.pk)
+                .values_list("status", flat=True)
+                .first()
+            )
+        if old is None:
+            # Add is disabled, but keep the base behaviour if that ever
+            # changes rather than inventing a transition.
+            return super().save_model(request, obj, form, change)
+
+        if (
+            old != ReturnRequest.Status.APPROVED
+            and obj.status == ReturnRequest.Status.APPROVED
+            and refund_due_for_return(obj)
+        ):
+            # Approval is the money move now, so it carries the same
+            # capability as direct refund issuance; returns.write alone
+            # must not become a refund backdoor. The hook checks again at
+            # the seam, so a balance that changes between this early check
+            # and the refund call cannot slip past it.
+            ensure_refund_capability(request.user, obj)
+
+        saved = transition_return(
+            request,
+            obj,
+            from_status=old,
+            to_status=obj.status,
+        )
+        if saved.refund_id is not None and old != saved.status:
+            self.message_user(
+                request,
+                f"Return request #{saved.pk} is now '{saved.status}'; "
+                f"refund #{saved.refund_id} is linked.",
+                messages.SUCCESS,
+            )

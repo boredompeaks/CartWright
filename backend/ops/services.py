@@ -1,10 +1,16 @@
 """Shared logic for the admin dashboard and the /health/ endpoint."""
 
+import logging
 from datetime import timedelta
 from decimal import Decimal
 
 from django.conf import settings
-from django.db.models import Count, Sum
+from django.db.models import Count, F, OuterRef, Subquery, Sum, Value
+from django.db.models.functions import Coalesce, Greatest
+
+from common.money import quantize_money
+
+logger = logging.getLogger(__name__)
 
 
 def _low_stock_threshold() -> int:
@@ -21,10 +27,54 @@ REVENUE_STATUSES = ("confirmed", "shipped", "delivered")
 PENDING_FULFILMENT_STATUS = "confirmed"
 
 
+def _net_paid_orders(queryset):
+    """Annotate per-order net revenue: captured minus PROCESSED refunds, clamped at 0.00.
+
+    Attribution is by order created_at (existing period semantics): a late refund restates the order day rather than making the refund day negative."""
+    from orders.models import Refund
+
+    # Subquery (not a join-aggregate) so the clamped net can be Sum()ed by day.
+    refunded_subquery = (
+        Refund.objects.filter(order=OuterRef("pk"), status=Refund.Status.PROCESSED)
+        .values("order")
+        .annotate(total=Sum("amount"))
+        .values("total")[:1]
+    )
+    return queryset.annotate(
+        _refunded_total=Coalesce(Subquery(refunded_subquery), Decimal("0.00"))
+    ).annotate(
+        _net_revenue=Greatest(
+            F("total_amount") - F("_refunded_total"), Value(Decimal("0.00"))
+        )
+    )
+
+
+def _log_refund_over_capture(annotated_qs):
+    """Warn loudly when PROCESSED refunds exceed an order's captured total.
+
+    Such rows are clamped to 0.00 by :func:`_net_paid_orders`; this log is
+    what keeps that clamp from being silent.
+    """
+    bad_ids = list(
+        annotated_qs.filter(_refunded_total__gt=F("total_amount")).values_list(
+            "id", flat=True
+        )
+    )
+    if bad_ids:
+        logger.warning(
+            "dashboard revenue: PROCESSED refunds exceed captured total_amount "
+            "for %d paid order(s) %s; each order's net revenue clamped at 0.00",
+            len(bad_ids),
+            bad_ids,
+        )
+
+
 def get_sales_series(days=None):
     """Daily revenue + order counts over a trailing window of paid orders, zero-filling every day so the chart has no gaps.
 
-    Uses the same REVENUE_STATUSES set as the gross-sales KPI; revenue stays Decimal and is quantized to the paisa.
+    Uses the same REVENUE_STATUSES set as the gross-sales KPI; revenue is NET
+    of PROCESSED refunds attributed to the order's day (see
+    :func:`_net_paid_orders`), stays Decimal and is quantized to the paisa.
     """
     from django.db.models.functions import TruncDate
     from django.utils import timezone
@@ -39,15 +89,18 @@ def get_sales_series(days=None):
 
     today = timezone.localdate()
     start = today - timedelta(days=days - 1)
-    rows = (
+    paid_in_window = _net_paid_orders(
         Order.objects.filter(
             status__in=REVENUE_STATUSES,
             created_at__date__gte=start,
             created_at__date__lte=today,
         )
-        .annotate(day=TruncDate("created_at"))
+    )
+    _log_refund_over_capture(paid_in_window)
+    rows = (
+        paid_in_window.annotate(day=TruncDate("created_at"))
         .values("day")
-        .annotate(revenue=Sum("total_amount"), orders=Count("id"))
+        .annotate(revenue=Sum("_net_revenue"), orders=Count("id"))
         .order_by("day")
     )
     by_day = {row["day"]: row for row in rows}
@@ -111,6 +164,35 @@ def _channel_status_checks() -> dict:
     }
 
 
+def _notification_pipeline_healthy() -> bool:
+    """Beat/worker liveness from the outbox itself, no new heartbeat store: a
+    claimable row (the drain's own predicate) still unclaimed five beat ticks
+    after it came due, or more claimable rows than one drain pass claims, is
+    stale. An empty outbox is healthy -- it owes no mail and holds no evidence
+    of a dead worker, and degraded would fail every fresh deploy's health gate
+    until the first order arrives."""
+    from django.utils import timezone
+
+    from common.models import NotificationOutbox
+
+    now = timezone.now()
+    claimable = NotificationOutbox.objects.filter(
+        status__in=(
+            NotificationOutbox.Status.PENDING,
+            NotificationOutbox.Status.FAILED,
+        ),
+        next_attempt_at__lte=now,
+        expires_at__gt=now,
+    )
+    stale_before = now - timedelta(
+        seconds=5 * settings.CELERY_BEAT_DRAIN_OUTBOX_SECONDS
+    )
+    if claimable.filter(next_attempt_at__lt=stale_before).exists():
+        return False
+    limit = getattr(settings, "NOTIFICATION_OUTBOX_DRAIN_BATCH_SIZE", 100)
+    return claimable.count() <= limit
+
+
 def get_health() -> dict:
     """Cheap checks only — no network calls, safe to poll."""
     from cart.models import Cart
@@ -140,13 +222,21 @@ def get_health() -> dict:
     low_stock = 0
     out_of_stock = 0
     threshold = _low_stock_threshold()
+    # Staff-only (not whitelisted public); skipped when DB down, already degraded.
+    checks["notification_outbox_healthy"] = (
+        _notification_pipeline_healthy() if checks["database"] else False
+    )
     if checks["database"]:
         low_stock = products.objects.filter(stock__gt=0, stock__lte=threshold).count()
         out_of_stock = products.objects.filter(stock=0).count()
 
     return {
         "status": (
-            "ok" if checks["database"] and checks["media_writable"] else "degraded"
+            "ok"
+            if checks["database"]
+            and checks["media_writable"]
+            and checks["notification_outbox_healthy"]
+            else "degraded"
         ),
         "checks": checks,
         "pending_orders": pending_orders,
@@ -191,15 +281,14 @@ def get_stats() -> dict:
     for row in Order.objects.values("status").annotate(n=Count("id")):
         by_status[row["status"]] = row["n"]
 
-    paid = Order.objects.filter(status__in=REVENUE_STATUSES).aggregate(
-        total=Sum("total_amount"), n=Count("id")
-    )
+    paid_qs = _net_paid_orders(Order.objects.filter(status__in=REVENUE_STATUSES))
+    _log_refund_over_capture(paid_qs)
+    paid = paid_qs.aggregate(total=Sum("_net_revenue"), n=Count("id"))
     paid_orders = paid["n"]
-    revenue = paid["total"] or 0
-    # Quantize to the paisa; guard on the paid count, the only case where the
-    # division is invalid.
+    revenue = quantize_money(paid["total"]) if paid_orders else Decimal("0")
+    # AOV is net revenue per paid order; paid_orders guards the division.
     average_order_value = (
-        (paid["total"] / paid_orders).quantize(Decimal("0.01"))
+        (revenue / paid_orders).quantize(Decimal("0.01"))
         if paid_orders
         else Decimal("0.00")
     )

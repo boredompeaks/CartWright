@@ -13,7 +13,7 @@ from orders.models import Order
 
 
 def _make_order(user, total="499.99"):
-    return Order.objects.create(
+    order = Order.objects.create(
         user=user,
         full_name="Notify Buyer",
         phone="9876543210",
@@ -23,6 +23,11 @@ def _make_order(user, total="499.99"):
         pincode="400001",
         total_amount=Decimal(total),
     )
+    # Direct ORM skips create_order's mint; customers see order_number,
+    # never the pk (PR #148).
+    order.order_number = f"ORD-2026-{order.pk:08d}"
+    order.save(update_fields=["order_number"])
+    return order
 
 
 @tag("notifications")
@@ -104,15 +109,18 @@ class SendEmailPathTests(ApiTestCase):
 
 @tag("notifications")
 class DispatchTests(ApiTestCase):
-    def test_vocabulary_member_with_no_handler_is_a_debug_no_op(self):
-        with self.assertLogs("common.notifications", level="DEBUG") as logs:
-            notifications.dispatch(AuditEvent.EventType.ORDER_SHIPPED, {})
+    def test_vocabulary_member_with_no_handler_is_a_warning_no_op(self):
+        # Issue #110: handler-less must warn at >=WARNING, never silent DEBUG.
+        # ORDER_CREATED is a member with no customer handler.
+        with self.assertLogs("common.notifications", level="WARNING") as logs:
+            notifications.dispatch(AuditEvent.EventType.ORDER_CREATED, {})
         self.assertEqual(len(mail.outbox), 0)
         output = "\n".join(logs.output)
         self.assertIn("no notification registered", output)
-        # DEBUG is asserted by the absence of the warning wording: assertLogs(DEBUG)
-        # admits WARNING lines too, so the level alone cannot tell them apart.
         self.assertNotIn("not an AuditEvent.EventType member", output)
+        self.assertTrue(
+            any(r.levelname == "WARNING" for r in logs.records), logs.records
+        )
 
     def test_ordered_member_tuple_is_the_whole_vocabulary_in_declaration_order(self):
         # The module keeps its own ordered enumeration of the registry enum (mypy cannot model Django's metaclass __iter__); this pins it against the enum.
@@ -144,8 +152,15 @@ class DispatchTests(ApiTestCase):
         self.assertEqual(len(mail.outbox), 1)
         message = mail.outbox[0]
         self.assertEqual(message.to, [order.user.email])
-        self.assertIn(f"#{order.id}", message.subject)
-        self.assertIn(f"Order number: #{order.id}", message.body)
+        # PR #148: confirmation references order_number, never the pk,
+        # consistent with shipped/delivered/cancelled mails.
+        self.assertEqual(
+            message.subject,
+            f"Your Cartwright order {order.order_number} is confirmed",
+        )
+        self.assertIn(f"Order number: {order.order_number}", message.body)
+        self.assertNotIn(f"#{order.id}", message.subject)
+        self.assertNotIn(f"#{order.id}", message.body)
         self.assertIn("499.99", message.body)
         self.assertIn(f"{settings.FRONTEND_URL}/orders/", message.body)
 
@@ -207,13 +222,20 @@ class OrderPaidProofEventTests(ApiTestCase):
         self.assertEqual(len(mail.outbox), 1)
         message = mail.outbox[0]
         self.assertEqual(message.to, [self.user.email])
-        self.assertIn(f"#{order.id}", message.subject)
-        self.assertIn(f"Order number: #{order.id}", message.body)
+        # PR #148: checkout-minted order_number, never the pk.
+        self.assertEqual(
+            message.subject,
+            f"Your Cartwright order {order.order_number} is confirmed",
+        )
+        self.assertIn(f"Order number: {order.order_number}", message.body)
+        self.assertNotIn(f"#{order.id}", message.subject)
+        self.assertNotIn(f"#{order.id}", message.body)
         self.assertIn("499.99", message.body)
 
     def test_enqueue_failure_does_not_break_the_payment(self):
-        with mock.patch(
-            "orders.views.notifications.enqueue",
+        with mock.patch.object(
+            notifications,
+            "enqueue",
             side_effect=RuntimeError("outbox unavailable"),
         ):
             with self.assertLogs("orders.views.payment", level="ERROR"):

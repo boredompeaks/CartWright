@@ -2,9 +2,12 @@
 so payment truth stops depending on the customer's browser returning.
 
 Signature verification is mandatory and fails closed; every delivery is recorded
-exactly once (unique ``event_id``) before the handler runs in the same commit;
+exactly once (unique ``event_id`` plus a ``dedup_key`` derived from the signed
+payload, #113) before the handler runs in the same commit;
 only the state machine writes payment state, with inventory committed through
-the shared ``commit_order_sale``; and refund events are recorded, not replayed."""
+the shared ``commit_order_sale``; and refund events are recorded AND reconciled
+into the refund ledger so an out-of-band provider refund reduces what a later
+return may refund instead of being refunded twice."""
 
 import hashlib
 import hmac
@@ -25,6 +28,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from common import notifications
+from common.audit import is_excluded_field
 from common.models import AuditEvent
 from common.money import (
     UnsupportedCurrencyError,
@@ -35,9 +39,17 @@ from common.money import (
 )
 from products.models import StockReservation
 
-from .inventory import CouponUsageExceeded, StockUnavailable, commit_order_sale
-from .models import Order, OrderStatusEvent, PaymentEvent
+from .inventory import (
+    CouponUsageExceeded,
+    StockUnavailable,
+    commit_order_sale,
+    with_deadlock_retries,
+)
+from .maintenance import maintenance_active
+from .models import Order, OrderStatusEvent, PaymentEvent, Refund
+from .refunds import apply_refund_to_payment
 from .state import (
+    CAPTURED_SALE_PAYMENT_STATUSES,
     PAYMENT_CAPTURED,
     TRIGGER_PAYMENT_WEBHOOK,
     WEBHOOK_EVENT_CAPTURED,
@@ -65,8 +77,9 @@ PAYMENT_EVENT_INSERT_ATTEMPTS = 3
 WEBHOOK_SIGNATURE_HEX_LENGTH = hashlib.sha256().digest_size * 2
 
 # The money is already in for these; a second capture event is a duplicate
-# delivery of a fact already held.
-CAPTURED_PAYMENT_STATES = ("captured", "partially_refunded", "refunded")
+# delivery of a fact already held. Derived from the state machine (the
+# captured closure), never listed here (#66 vocab slice).
+CAPTURED_PAYMENT_STATES = CAPTURED_SALE_PAYMENT_STATUSES
 
 
 def _store_money(amount_minor_units, currency=None):
@@ -102,6 +115,180 @@ def _entity(body, name):
     envelope = payload.get(name) if isinstance(payload, dict) else None
     entity = envelope.get("entity") if isinstance(envelope, dict) else None
     return entity if isinstance(entity, dict) else {}  # task: T-20261118-001
+
+
+# Stored payload (#113): whitelist only what handlers/replay need; the
+# audit credential denylist is applied on top.
+PAYMENT_EVENT_PAYLOAD_MAX_BYTES = 8192
+_STORED_PAYLOAD_STRING_MAX_LENGTH = 200
+_STORED_ENTITY_FIELDS = frozenset(
+    {
+        "amount",
+        "captured",
+        "created_at",
+        "currency",
+        "entity",
+        "id",
+        "order_id",
+        "payment_id",
+        "status",
+    }
+)
+# Skeleton keeps reconciliation fields first (#147): ids, amount, currency.
+_SKELETON_ENTITY_FIELDS = {
+    "payment": ("id", "order_id", "amount", "currency"),
+    "refund": ("id", "payment_id", "amount", "currency"),
+    "order": ("id", "amount", "currency"),
+}
+
+
+# #113: contact/free-text keys are dropped at any depth, not just credentials.
+_STORED_CONTACT_MARKERS = frozenset(
+    {"email", "phone", "mobile", "contact", "address", "note", "name"}
+)
+
+
+def _is_stored_excluded(key):
+    if is_excluded_field(key):
+        return True
+    normalized = "".join(char for char in str(key).lower() if char.isalnum())
+    return any(marker in normalized for marker in _STORED_CONTACT_MARKERS)
+
+
+def _bounded_stored_value(value):
+    """One stored value: strings capped, containers recursed/filtered."""
+    if isinstance(value, str):
+        return value[:_STORED_PAYLOAD_STRING_MAX_LENGTH]
+    if isinstance(value, dict):
+        return {
+            key: _bounded_stored_value(item)
+            for key, item in value.items()
+            if not _is_stored_excluded(key)
+        }
+    if isinstance(value, (list, tuple)):
+        return [_bounded_stored_value(item) for item in value]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return str(value)[:_STORED_PAYLOAD_STRING_MAX_LENGTH]
+
+
+def _clean_stored_entity(entity, fields=_STORED_ENTITY_FIELDS):
+    return {
+        key: _bounded_stored_value(entity[key])
+        for key in fields
+        if key in entity and not _is_stored_excluded(key)
+    }
+
+
+def _minimised_payload(body):
+    """Stored copy: whitelisted entity fields, capped at the byte bound."""
+    minimised = {}
+    event_name = body.get("event")
+    if isinstance(event_name, str) and event_name:
+        minimised["event"] = event_name[:_STORED_PAYLOAD_STRING_MAX_LENGTH]
+    entity_name = body.get("entity")
+    if isinstance(entity_name, str) and entity_name:
+        minimised["entity"] = entity_name[:_STORED_PAYLOAD_STRING_MAX_LENGTH]
+
+    payload = body.get("payload", {})
+    stored_payload = {}
+    if isinstance(payload, dict):
+        for name in ("payment", "refund", "order"):
+            entity = _entity(body, name)
+            if entity:
+                cleaned = _clean_stored_entity(entity)
+                if cleaned:
+                    stored_payload[name] = {"entity": cleaned}
+        for name, envelope in payload.items():
+            if name in ("payment", "refund", "order") or not isinstance(envelope, dict):
+                continue
+            inner = envelope.get("entity")
+            entity = inner if isinstance(inner, dict) else envelope
+            cleaned = _clean_stored_entity(entity)
+            if cleaned:
+                stored_payload[str(name)] = {"entity": cleaned}
+    if stored_payload:
+        minimised["payload"] = stored_payload
+
+    serialized = json.dumps(minimised, ensure_ascii=False, default=str).encode("utf-8")
+    if len(serialized) <= PAYMENT_EVENT_PAYLOAD_MAX_BYTES:
+        return minimised
+
+    skeleton = {}
+    if "event" in minimised:
+        skeleton["event"] = minimised["event"]
+    skeleton_payload = {}
+    for name, fields in _SKELETON_ENTITY_FIELDS.items():
+        entity = stored_payload.get(name, {}).get("entity", {})
+        kept = {}
+        for field in fields:
+            value = entity.get(field)
+            if value is None or value == "":
+                continue
+            if isinstance(value, str):
+                kept[field] = value[:100]
+            elif isinstance(value, bool) or isinstance(value, (dict, list)):
+                continue
+            elif isinstance(value, int) and not -(10**18) < value < 10**18:
+                continue
+            elif isinstance(value, (int, float)):
+                kept[field] = value
+        if kept:
+            skeleton_payload[name] = {"entity": kept}
+    if skeleton_payload:
+        skeleton["payload"] = skeleton_payload
+    return skeleton
+
+
+def _dedup_key(body):
+    """SHA-256 of event type + provider ids from the signed body (#113)."""
+    event_type = str(body.get("event") or "")
+    refund = _entity(body, "refund")
+    payment = _entity(body, "payment")
+    order_entity = _entity(body, "order")
+    refund_id = str(refund.get("id") or "")
+    refund_payment_id = str(refund.get("payment_id") or "")
+    payment_id = str(payment.get("id") or "")
+    payment_order_id = str(payment.get("order_id") or "")
+    order_id = str(order_entity.get("id") or "")
+
+    # Amount/currency included (#147): an amount-less notice must not block
+    # the complete one for the same provider id; payments match refunds here.
+    def money_parts(entity):
+        amount = entity.get("amount")
+        return (
+            "" if amount is None else str(amount),
+            str(entity.get("currency") or ""),
+        )
+
+    if refund_id:
+        parts = (event_type, "refund", refund_id, refund_payment_id) + money_parts(
+            refund
+        )
+    elif payment_id:
+        parts = (event_type, "payment", payment_id, payment_order_id) + money_parts(
+            payment
+        )
+    elif payment_order_id:
+        parts = (event_type, "payment-order", payment_order_id) + money_parts(payment)
+    elif refund_payment_id:
+        parts = (event_type, "refund-payment", refund_payment_id) + money_parts(refund)
+    elif order_id:
+        parts = (event_type, "order", order_id) + money_parts(order_entity)
+    else:
+        canonical = json.dumps(
+            _minimised_payload(body),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        parts = (
+            event_type,
+            "body",
+            hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        )
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
 
 
 def _currency_matches(order, captured_currency):
@@ -378,6 +565,9 @@ def _apply_captured(event, body):
                     "payment_status": order.payment_status,
                 },
             )
+            # The capture fact is a duplicate, but a refund recorded before
+            # any capture bound this payment may still be unreconciled.
+            _reconcile_recorded_refunds(order, gateway_payment_id)
             return PaymentEvent.Outcome.REFUSED
 
         if not transition_allowed(order.status, target_status) or (
@@ -395,22 +585,37 @@ def _apply_captured(event, body):
             )
             return PaymentEvent.Outcome.REFUSED
 
+        if maintenance_active():
+            # Maintenance stops new money movement, not the record of money
+            # the provider has already captured. Every validation above has
+            # passed; the event row, its payload and the bound order are the
+            # durable queue, and reconciliation replays this same handler
+            # once the store reopens.
+            logger.info(
+                "Payment webhook %s: order %s capture deferred while the "
+                "store is in maintenance; recorded for reconciliation",
+                event.event_id,
+                order.id,
+            )
+            return PaymentEvent.Outcome.RECORDED
+
         previous_status = order.status
         # The sale belongs to orders.inventory, shared with the customer
         # callback, and runs BEFORE the capture state is written: the service's
         # idempotency guard IS the payment dimension, so writing "captured"
         # first would make this call skip its own sale.
         try:
-            commit_order_sale(order)
+            with_deadlock_retries(commit_order_sale, order)
         except StockUnavailable as unavailable:
-            # The gateway holds this money whatever this store decides, so the
-            # capture cannot be un-applied: refusing to move stock is the only
-            # honest answer, and the recorded event plus this audit row are what
-            # the finance operator reconciles the paid-but-unshipped order from.
+            # task: GH-105/T3 — the gateway already captured this money, so
+            # bind it held-for-refund exactly like the coupon handler below:
+            # an unbound pending order hides a real charge and can never
+            # pass reserve_refund. No sale is committed (no stock moved,
+            # fulfilment stays pending); the payment is refundable only.
             logger.info(
                 "Payment webhook %s: order %s has no stock for product %s "
-                "(requested %s, available %s); the capture is recorded but "
-                "nothing was sold",
+                "(requested %s, available %s); the capture is held for "
+                "refund and nothing was sold",
                 event.event_id,
                 order.id,
                 unavailable.product_id,
@@ -425,11 +630,25 @@ def _apply_captured(event, body):
                     "product_id": unavailable.product_id,
                     "requested": unavailable.requested,
                     "available": unavailable.available,
+                    "settlement": "held_for_refund",
                 },
+            )
+            order.payment_status = PAYMENT_CAPTURED
+            order.razorpay_payment_id = gateway_payment_id
+            order.paid_at = _paid_at_or_now(order)
+            order.razorpay_order_minor_units = payment.get("amount")
+            order.save(
+                update_fields=[
+                    "payment_status",
+                    "razorpay_payment_id",
+                    "paid_at",
+                    "razorpay_order_minor_units",
+                ]
             )
             order.stock_reservations.filter(
                 status=StockReservation.Status.ACTIVE
             ).update(status=StockReservation.Status.RELEASED)
+            _reconcile_recorded_refunds(order, gateway_payment_id)
             return PaymentEvent.Outcome.REFUSED
         except CouponUsageExceeded as exceeded:
             # The checkout hold is the admission gate; this capture bypassed
@@ -481,6 +700,12 @@ def _apply_captured(event, body):
             order.stock_reservations.filter(
                 status=StockReservation.Status.ACTIVE
             ).update(status=StockReservation.Status.RELEASED)
+            # task: T-20261210-006 — binding this payment is what a refund
+            # recorded before capture was waiting for; reconcile it here,
+            # inside the order transaction, exactly as the applied-capture
+            # path does. A refused event is never replayed, so skipping
+            # this would leave the refundable balance overstated.
+            _reconcile_recorded_refunds(order, gateway_payment_id)
             return PaymentEvent.Outcome.REFUSED
 
         order.status = target_status
@@ -541,27 +766,185 @@ def _apply_captured(event, body):
                 "applied order=%s",
                 order.id,
             )
+        # Binding this payment id is what stranded early refund deliveries
+        # were waiting for: reconcile them into the ledger now, inside the
+        # capture transaction, so the refundable balance is already true
+        # when the next writer (a return approval) reads it.
+        _reconcile_recorded_refunds(order, gateway_payment_id)
 
     return PaymentEvent.Outcome.APPLIED
 
 
-def _apply_refunded(event, body):
-    """Record a settled refund; return the outcome. Moves nothing.
+def _bindable_refund(gateway_payment_id, gateway_refund_id, amount):
+    """Whether a refund entity carries everything a ledger row needs.
 
-    The refund seam owns refunds, so a delivery here is its echo, an out-of-band
-    refund or an operator action at the provider: the row (and the order when we
-    can prove which one) is recorded for the finance operator to reconcile.
+    The payment reference binds the refund to an order, the provider's refund
+    id is the idempotent upsert key, and the amount must be real money. The
+    provider id must fit its column: SQLite would accept an oversized one
+    and Postgres would 500, so it is refused here like any other reference.
+    """
+    if not gateway_payment_id or amount is None:
+        return False
+    if not gateway_refund_id:
+        return False
+    return (
+        len(gateway_refund_id) <= Refund._meta.get_field("gateway_refund_id").max_length
+    )
+
+
+def _upsert_refund(*, order, gateway_refund_id, amount, event_id, adopt_pending=True):
+    """Record the provider's refund against ``order`` exactly once.
+
+    The provider refund id is the idempotency key. A repeat delivery (even
+    under a different webhook event id) finds the row and changes nothing.
+    If the refund belongs to an in-flight local attempt, that PENDING
+    reservation is adopted rather than duplicated: the gateway call has
+    already been made, so the reservation is the same money, not a second
+    refund. Otherwise a PROCESSED row is created for the out-of-band refund
+    the provider reports.
+
+    ``adopt_pending=False`` (the early-refund reconciliation path) skips
+    the amount match entirely: a refund recorded before the payment was
+    bound predates every reservation that exists at reconciliation time,
+    so adoption could only credit it to a later, unrelated request.
+    """
+    refund = Refund.objects.filter(gateway_refund_id=gateway_refund_id).first()
+    if refund is not None and refund.order_id != order.id:
+        # A provider refund id is globally unique; a delivery that names a
+        # different order is a reconciliation conflict, not a second refund.
+        logger.critical(
+            "Refund webhook event %s: gateway refund %s is already recorded "
+            "against order %s, not order %s; no second row written.",
+            event_id,
+            gateway_refund_id,
+            refund.order_id,
+            order.id,
+        )
+        return None
+
+    if refund is None and adopt_pending:
+        # Adopt the local reservation this delivery echoes. The seam writes
+        # its PENDING row before calling the provider, so the webhook can
+        # arrive before the gateway response; matching the amount keeps one
+        # row and one deduction from refundable_remaining.
+        refund = (
+            Refund.objects.filter(
+                order=order,
+                status=Refund.Status.PENDING,
+                gateway_refund_id__isnull=True,
+                amount=amount,
+            )
+            .order_by("created_at", "id")
+            .first()
+        )
+        if refund is not None:
+            refund.gateway_refund_id = gateway_refund_id
+
+    if refund is None:
+        remaining = order.refundable_remaining
+        kind = Refund.Kind.PARTIAL
+        if amount >= remaining:
+            kind = Refund.Kind.FULL
+        return Refund.objects.create(
+            order=order,
+            amount=amount,
+            reason=(
+                f"Provider refund {gateway_refund_id} reported by "
+                f"webhook event {event_id}"
+            ),
+            kind=kind,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id=gateway_refund_id,
+        )
+
+    if (
+        refund.status != Refund.Status.PROCESSED
+        or refund.gateway_refund_id != gateway_refund_id
+    ):
+        refund.status = Refund.Status.PROCESSED
+        refund.gateway_refund_id = gateway_refund_id
+        refund.reserved_until = None
+        refund.failure_code = None
+        refund.save(
+            update_fields=[
+                "status",
+                "gateway_refund_id",
+                "reserved_until",
+                "failure_code",
+                "updated_at",
+            ]
+        )
+    return refund
+
+
+def _reconcile_recorded_refunds(order, gateway_payment_id):
+    """Apply provider refunds recorded before this payment was bound.
+
+    A refund delivery that arrives before capture cannot find its order by
+    payment id and is recorded bare; the capture writers bind the payment
+    id but never revisit those rows, so the refund would stay invisible to
+    the ledger and a later approval would ask the provider for money it
+    already returned. Called under the order lock once capture binds the
+    payment: every recorded refund delivery for it upserts its ledger row
+    (idempotently, by provider refund id) and the payment dimension moves
+    once for whatever was reconciled.
+    """
+    recorded_events = PaymentEvent.objects.filter(
+        event_type__in=WEBHOOK_REFUND_EVENTS,
+        gateway_payment_id=gateway_payment_id,
+        outcome=PaymentEvent.Outcome.RECORDED,
+    ).order_by("id")
+    reconciled = False
+    for recorded in recorded_events:
+        entity = _entity(recorded.payload, "refund")
+        provider_refund_id = str(entity.get("id") or "")
+        amount = recorded.amount
+        if amount is None:
+            amount = _store_money(entity.get("amount"))
+        if not _bindable_refund(gateway_payment_id, provider_refund_id, amount):
+            continue
+        refund_row = _upsert_refund(
+            order=order,
+            gateway_refund_id=provider_refund_id,
+            amount=amount,
+            event_id=recorded.event_id,
+            adopt_pending=False,
+        )
+        if refund_row is None:
+            continue
+        reconciled = True
+        if recorded.order_id != order.id:
+            recorded.order = order
+            recorded.save(update_fields=["order"])
+    if reconciled:
+        payment_fields = apply_refund_to_payment(order, now=timezone.now())
+        if payment_fields:
+            order.save(update_fields=payment_fields)
+
+
+def _apply_refunded(event, body):
+    """Record a provider refund and move the order's refund dimension.
+
+    A delivery here is the refund seam's echo, an out-of-band refund or an
+    operator action at the provider. The provider refund id makes the local
+    row an idempotent upsert, and the order's payment dimension moves through
+    the same helper the refund writer uses, so an out-of-band refund is
+    visible to ``refundable_remaining`` and a later return approval refunds
+    only the true remainder. Duplicate deliveries and the seam's own PENDING
+    reservation collapse onto the one row. Other refund-adjacent events with
+    no bindable refund stay recorded only.
     """
     refund = _entity(body, "refund")
     gateway_payment_id = str(refund.get("payment_id") or "")
+    gateway_refund_id = str(refund.get("id") or "")
 
     event.gateway_payment_id = _stored_reference(gateway_payment_id)
     refund_currency = refund.get("currency")
     payload_currency = refund_currency if isinstance(refund_currency, str) else ""
 
-    if not event.gateway_payment_id:
+    event.amount = _store_money(refund.get("amount"), payload_currency)
+    if not _bindable_refund(event.gateway_payment_id, gateway_refund_id, event.amount):
         # Nothing to bind the refund to; recorded, moved nothing.
-        event.amount = _store_money(refund.get("amount"), payload_currency)
         return PaymentEvent.Outcome.RECORDED
 
     with transaction.atomic():
@@ -573,20 +956,44 @@ def _apply_refunded(event, body):
         event.order = order
         # The bound order's currency is authoritative: the refund entity may
         # omit it, and the store default is not necessarily the order's.
+        # task: T-20261210-003
         event.amount = _store_money(
             refund.get("amount"),
             order.currency if order is not None else payload_currency,
         )
-        if order is not None:
+        if not _bindable_refund(
+            event.gateway_payment_id, gateway_refund_id, event.amount
+        ):
+            return PaymentEvent.Outcome.RECORDED
+        if order is None:
             logger.warning(
-                "Refund webhook %s: gateway reports %s returned against "
-                "payment %s (order %s). Recorded only — no refund row is "
-                "written from a webhook; reconcile against the refund seam.",
+                "Refund webhook %s: no order is bound to payment %s; "
+                "refund %s recorded without a ledger row.",
                 event.event_id,
-                event.amount,
                 gateway_payment_id,
-                order.id,
+                gateway_refund_id,
             )
+            return PaymentEvent.Outcome.RECORDED
+
+        refund_row = _upsert_refund(
+            order=order,
+            gateway_refund_id=gateway_refund_id,
+            amount=event.amount,
+            event_id=event.event_id,
+        )
+        if refund_row is None:
+            return PaymentEvent.Outcome.RECORDED
+
+        payment_fields = apply_refund_to_payment(order, now=timezone.now())
+        if payment_fields:
+            order.save(update_fields=payment_fields)
+        logger.info(
+            "Refund webhook %s: recorded refund %s (%s) against order %s.",
+            event.event_id,
+            gateway_refund_id,
+            event.amount,
+            order.id,
+        )
 
     return PaymentEvent.Outcome.RECORDED
 
@@ -606,6 +1013,25 @@ def _apply_event(event, body):
         event.event_type,
     )
     return PaymentEvent.Outcome.RECORDED
+
+
+def replay_recorded_event(event):
+    """Apply one durably recorded delivery; return its outcome.
+
+    The queue-and-reconcile counterpart of the maintenance gate: a capture
+    recorded while the store was closed keeps its payload and is replayed
+    through the same idempotent handler when the store reopens. Locks the
+    event row so two reconcilers cannot drain one delivery twice; an event
+    already applied or refused is left as it is. The stored payload is the
+    authority, so the caller supplies none.
+    """
+    with transaction.atomic():
+        locked = PaymentEvent.objects.select_for_update().get(pk=event.pk)
+        if locked.outcome != PaymentEvent.Outcome.RECORDED:
+            return locked.outcome
+        locked.outcome = _apply_event(locked, locked.payload)
+        locked.save(update_fields=["outcome", "order", "amount", "gateway_payment_id"])
+        return locked.outcome
 
 
 @api_view(["POST"])
@@ -658,8 +1084,9 @@ def razorpay_webhook(request):
 
     event_id = (request.headers.get(WEBHOOK_EVENT_ID_HEADER) or "").strip()
     if not event_id:
-        # Without the provider's delivery id there is nothing to deduplicate on;
-        # the unique constraint is the replay defence.
+        # The header is still required as the row's delivery label, but it is
+        # unsigned and never the sole replay defence: dedup_key (below) is
+        # derived from the signed payload.
         logger.warning(
             "Payment webhook rejected: %s header missing", WEBHOOK_EVENT_ID_HEADER
         )
@@ -705,6 +1132,11 @@ def razorpay_webhook(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
+    # #113: dedup from the signed body, not the unsigned header; the
+    # handler still reads the verified body, only the minimised copy is stored.
+    dedup_key = _dedup_key(body)
+    stored_payload = _minimised_payload(body)
+
     for attempt in range(PAYMENT_EVENT_INSERT_ATTEMPTS):
         try:
             # The insert IS the replay defence, inside the same transaction as
@@ -713,8 +1145,9 @@ def razorpay_webhook(request):
             with transaction.atomic():
                 event = PaymentEvent.objects.create(
                     event_id=event_id,
+                    dedup_key=dedup_key,
                     event_type=event_type,
-                    payload=body,
+                    payload=stored_payload,
                 )
                 event.outcome = _apply_event(event, body)
                 event.save(
@@ -730,13 +1163,20 @@ def razorpay_webhook(request):
                     status=status.HTTP_200_OK,
                 )
         except IntegrityError:
-            if PaymentEvent.objects.filter(event_id=event_id).exists():
-                # A replay of an event already recorded: acknowledge it so the
-                # provider stops retrying, with no second order write or audit
-                # row.
+            existing = (
+                PaymentEvent.objects.filter(event_id=event_id).first()
+                or PaymentEvent.objects.filter(dedup_key=dedup_key).first()
+            )
+            if existing is not None:
+                # A redelivery may be the retry that drains a capture
+                # recorded while maintenance was on. The replay is
+                # idempotent, so an already-applied or refused row keeps
+                # its outcome and no second order write lands.
+                outcome = replay_recorded_event(existing)
                 logger.info(
-                    "Payment webhook %s: replay of an already-recorded event",
+                    "Payment webhook %s: replay of an already-recorded event (%s)",
                     event_id,
+                    outcome,
                 )
                 return Response(
                     {"status": "duplicate", "event_id": event_id},

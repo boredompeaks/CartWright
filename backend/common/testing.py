@@ -346,17 +346,62 @@ class ApiTestCase(TestCase):
     # ------------------------------------------------------------------
 
     def razorpay_mock(self, order_id="order_TEST0001"):
-        """Patch orders.views.razorpay.Client with a MagicMock.
+        """Patch the gateway SDK's ``razorpay.Client`` with a MagicMock.
 
         Returns the mock client *instance*. ``order.create`` yields
         ``{"id": order_id}`` and signature verification passes by default.
         """
-        patcher = patch("orders.views.razorpay.Client")
+        patcher = patch.object(razorpay, "Client")
         client_cls = patcher.start()
         self.addCleanup(patcher.stop)
         client = client_cls.return_value
         client.order.create.return_value = {"id": order_id}
         client.utility.verify_payment_signature.return_value = None
+
+        default_fetch_return = client.payment.fetch.return_value
+
+        def fake_fetch(payment_id, timeout=None):
+            # A test that sets ``payment.fetch.return_value`` gets exactly
+            # that back; the bound echo below is only the untouched default.
+            preset = client.payment.fetch.return_value
+            if preset is not default_fetch_return:
+                return preset
+            # Echo a captured payment bound to the mocked gateway order; when
+            # that order exists, its real total/currency are the amounts.
+            from django.conf import settings as dj_settings
+
+            from common.money import to_minor_units
+            from orders.models import Order
+
+            # Tests that mint specific gateway ids via ``order.create``
+            # side_effects still bind by the pay_<suffix>/order_<suffix>
+            # convention their fixtures use, and pay_order_<x> by stripping.
+            candidates = [order_id]
+            if isinstance(payment_id, str) and payment_id.startswith("pay_"):
+                candidates.append("order_" + payment_id[len("pay_") :])
+                candidates.append(payment_id[len("pay_") :])
+            order = None
+            for candidate in candidates:
+                order = Order.objects.filter(razorpay_order_id=candidate).first()
+                if order is not None:
+                    break
+            if order is not None:
+                amount = to_minor_units(order.total_amount, order.currency)
+                currency = order.currency
+                gateway_order_id = order.razorpay_order_id
+            else:
+                amount = 100000
+                currency = dj_settings.DEFAULT_CURRENCY
+                gateway_order_id = order_id
+            return {
+                "id": payment_id,
+                "order_id": gateway_order_id,
+                "amount": amount,
+                "currency": currency,
+                "status": "captured",
+            }
+
+        client.payment.fetch.side_effect = fake_fetch
         return client
 
     def razorpay_fail_signature(self, client_mock):

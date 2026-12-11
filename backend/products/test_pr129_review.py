@@ -6,6 +6,7 @@ from django.test import tag
 from common.roles import ROLE_CATALOGUE, sync_role_groups
 from common.testing import ApiTestCase
 from products.models import StockMovement, products
+from products.views import _catalogue_queryset
 
 
 def make_legacy_product(*, name="Legacy Musk", price="12.34", stock=7):
@@ -56,6 +57,40 @@ class VariantlessLegacyReadTests(ApiTestCase):
         self.assertTrue(detail.data["in_stock"])
         self.assertEqual(detail.data["variant_count"], 0)
         self.assertEqual(detail.data["variants"], [])
+
+    def test_catalogue_hides_all_inactive_variants_but_keeps_legacy_rows(self):
+        inactive = self.make_product(
+            name="Inactive Variant Only", price="9.00", stock=1
+        )
+        inactive.variants.update(is_active=False)
+
+        res = self.client.get("/api/products/")
+
+        self.assertEqual(res.status_code, 200, res.data)
+        slugs = {item["slug"] for item in res.data["results"]}
+        self.assertIn(self.product.slug, slugs)
+        self.assertNotIn(inactive.slug, slugs)
+
+    def test_from_price_uses_legacy_price_or_min_active_variant_price(self):
+        variant_product = self.make_product(
+            name="Variant Price Authority", price="99.00", stock=10
+        )
+        self.make_variant(product=variant_product, name="Mid", price="15.00")
+        self.make_variant(product=variant_product, name="Low", price="9.00")
+        self.make_variant(
+            product=variant_product,
+            name="Retired Low",
+            price="1.00",
+            is_active=False,
+        )
+        products.objects.filter(pk=variant_product.pk).update(price=Decimal("77.00"))
+
+        prices = {row.slug: row.from_price for row in _catalogue_queryset()}
+
+        self.assertIn(self.product.slug, prices)
+        self.assertIn(variant_product.slug, prices)
+        self.assertEqual(prices[self.product.slug], Decimal("12.34"))
+        self.assertEqual(prices[variant_product.slug], Decimal("9.00"))
 
     def test_cart_and_checkout_agree_with_the_legacy_columns(self):
         self.make_user("legacy-buyer")

@@ -8,10 +8,12 @@ CouponUsageExceeded before writing anything, and empties the linked cart only
 past those gates."""
 
 import logging
+import random
+import time
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import transaction
+from django.db import OperationalError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -26,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 class StockUnavailable(Exception):
-    """A line of the order cannot be sold from the stock that exists.
+    """A product's demand cannot be covered by canonical available-to-sell.
 
     Carries the product, requested and available counts (0 when the product row
     is gone) and is raised before any mutation, so the caller's transaction is
@@ -57,6 +59,44 @@ class CouponUsageExceeded(Exception):
         super().__init__(
             f"coupon {coupon_id}: {used_count} of {usage_limit} uses captured"
         )
+
+
+# Bounded sale-commit retries (#115 residual): only a PostgreSQL deadlock or
+# serialization failure is retryable — any other OperationalError propagates.
+SALE_COMMIT_ATTEMPTS = 3
+_DEADLOCK_CODES = frozenset({"40P01", "40001"})
+
+
+def _is_deadlock(exc):
+    cause = getattr(exc, "__cause__", None)
+    pgcode = getattr(exc, "pgcode", None) or getattr(cause, "pgcode", None)
+    if pgcode in _DEADLOCK_CODES:
+        return True
+    text = str(exc).lower()
+    return "deadlock" in text or "40p01" in text or "40001" in text
+
+
+def with_deadlock_retries(fn, /, *args, attempts=SALE_COMMIT_ATTEMPTS, **kwargs):
+    """Run ``fn(*args, **kwargs)``; on a PG deadlock, retry with backoff.
+
+    The sale writer runs under its own savepoint, so a deadlocked attempt
+    rolls back before this retry and the captured-state guard keeps a
+    successful retry a single sale. Non-deadlock errors propagate untouched.
+    """
+    for attempt in range(attempts):
+        try:
+            return fn(*args, **kwargs)
+        except OperationalError as exc:
+            if attempt == attempts - 1 or not _is_deadlock(exc):
+                raise
+            delay = 0.05 * (2**attempt) * (0.5 + random.random())
+            logger.info(
+                "Sale commit deadlocked (attempt %s/%s); retrying in %.3fs",
+                attempt + 1,
+                attempts,
+                delay,
+            )
+            time.sleep(delay)
 
 
 def coupon_hold_cutoff():
@@ -132,6 +172,42 @@ def coupon_capture_eligible(coupon, order, *, now=None):
     )
 
 
+def required_quantities(lines):
+    """Sum demand per product, so two lines cannot pass one at a time."""
+    required = {}
+    for line in lines:
+        required[line.product_id] = required.get(line.product_id, 0) + line.quantity
+    return required
+
+
+def lock_available_products(lines, *, exclude_order=None):
+    """Lock the demanded product rows in id order and enforce canonical ATS.
+
+    Returns the locked rows keyed by id. ``exclude_order`` is passed through
+    to the product's ATS calculation for capture, where the order's own holds
+    are already its reservation. Raises ``StockUnavailable`` before the
+    caller mints or converts anything.
+    """
+    required = required_quantities(lines)
+    locked_products = {
+        product.id: product
+        for product in products.objects.select_for_update()
+        .filter(id__in=set(required))
+        .order_by("id")
+    }
+    now = timezone.now()
+    for product_id, wanted in required.items():
+        product = locked_products.get(product_id)
+        available = (
+            product.available_to_sell(at=now, exclude_order=exclude_order)
+            if product is not None
+            else 0
+        )
+        if product is None or wanted > available:
+            raise StockUnavailable(product_id, wanted, available)
+    return locked_products
+
+
 def commit_order_sale(order, *, actor=None):
     """Commit ``order``'s sale: convert holds, decrement stock, ledger the rows.
 
@@ -157,31 +233,15 @@ def commit_order_sale(order, *, actor=None):
         # Re-read here, not taken from the caller, so the line set and the
         # decrement set are the same list by construction.
         order_items = list(locked_order.items.all())
-        product_ids = [item.product_id for item in order_items]
-
-        # Ascending pk: one total lock order, so two carts naming the same
-        # products cannot deadlock across the handoff.
-        locked_products = {
-            product.id: product
-            for product in products.objects.select_for_update()
-            .filter(id__in=product_ids)
-            .order_by("id")
-        }
 
         # Sufficiency re-check before the first mutation, with demand SUMMED per
         # product: a per-line check would wave two lines of 2 through against a
         # stock of 3 and then drive the unsigned column negative on PostgreSQL.
-        required = {}
-        for item in order_items:
-            required[item.product_id] = required.get(item.product_id, 0) + item.quantity
-        for product_id, wanted in required.items():
-            product = locked_products.get(product_id)
-            if product is None or product.stock < wanted:
-                raise StockUnavailable(
-                    product_id,
-                    wanted,
-                    product.stock if product else 0,
-                )
+        # The caller's reservation gate is the primary authority; this is the
+        # late-capture backstop, so it reads ATS net of other live holds.
+        locked_products = lock_available_products(
+            order_items, exclude_order=locked_order
+        )
 
         # Coupon usage is the capture record: increment once per captured order
         # under this row lock, and never past the limit. The checkout hold is

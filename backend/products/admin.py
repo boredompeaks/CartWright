@@ -365,12 +365,14 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
 
 
 @admin.register(ProductVariant)
-class ProductVariantAdmin(admin.ModelAdmin):
-    """Bare registration with one deliberate omission: ``stock`` is excluded.
+class ProductVariantAdmin(RoleAwareModelAdmin):
+    """Role-gated like ProductAdmin; ``stock`` excluded (inert, never read at checkout)."""
 
-    ``ProductVariant.stock`` is inert by design — checkout never reads it — so
-    an editable box would present a number as real inventory; default
-    ModelAdmin behaviour applies otherwise.
-    """
+    capability_map = {
+        "view": "products.read",
+        "add": "products.write",
+        "change": "products.write",
+        "delete": "products.publish",
+    }
 
     exclude = ("stock",)

@@ -51,6 +51,9 @@ class products(models.Model):
     price = models.DecimalField(max_digits=10, decimal_places=2)
     size = models.PositiveBigIntegerField()
     stock = models.PositiveBigIntegerField(default=0)
+    # Units withheld from available-to-sell; on-hand stock stays the ledger
+    # authority, safety stock only narrows what may be promised.
+    safety_stock = models.PositiveBigIntegerField(default=0)
     category = models.CharField(max_length=50)
     # Delist flips state only: never touch ``stock`` or write a StockMovement.
     # Default on-sale (a False default would empty the live catalogue).
@@ -97,8 +100,19 @@ class products(models.Model):
     def save(self, *args, **kwargs):
 
         if self.slug:
+            # task: T-20261210-003 (#131) — capture price change before the
+            # write, so a stock-only save cannot materialise an unset
+            # (NULL = inherit) sole-variant price.
+            persisted_price = (
+                products.objects.filter(pk=self.pk)
+                .values_list("price", flat=True)
+                .first()
+            )
+            price_changed = (
+                persisted_price is not None and persisted_price != self.price
+            )
             super().save(*args, **kwargs)
-            self._sync_single_variant()
+            self._sync_single_variant(price_changed=price_changed)
             return
 
         for candidate in self._slug_candidates():
@@ -119,7 +133,7 @@ class products(models.Model):
         raise AssertionError("slug candidate walk exhausted")  # pragma: no cover
 
     # task: T-20261120-009
-    def _sync_single_variant(self):
+    def _sync_single_variant(self, price_changed=True):
         """Carry the legacy price/stock columns into a sole variant.
 
         Until V8 moves the cart, checkout and admin stock writers onto
@@ -127,13 +141,21 @@ class products(models.Model):
         single-variant product must take that value into its variant or the
         variant-derived read model would go stale. Multi-variant products have
         no unambiguous target and stay variant-authoritative.
+
+        The price half only runs when the product price actually changed
+        (task: T-20261210-003, #131): a stock-only save must not copy
+        ``products.price`` into a variant whose NULL price means "inherit
+        the product price", or the unset price becomes materialised.
         """
         if self.variants.count() != 1:
             return
         variant = self.variants.get()
-        variant.price = self.price
         variant.stock = self.stock
-        variant.save(update_fields=["price", "stock"])
+        if price_changed:
+            variant.price = self.price
+            variant.save(update_fields=["price", "stock"])
+        else:
+            variant.save(update_fields=["stock"])
 
     def adjust_stock(self, user, delta: int, reason: str, note: str = "") -> None:
         """Admin-side manual inventory adjustment; raises ValueError below zero.
@@ -260,6 +282,24 @@ class products(models.Model):
             return "low"
         return "ok"
 
+    def available_to_sell(self, *, at=None, exclude_order=None):
+        """The canonical ATS figure: on-hand minus safety stock and live holds.
+
+        A hold counts only while ACTIVE and unexpired; the expiry sweep owns
+        terminal status, so a lapsed hold stops narrowing ATS immediately.
+        ``exclude_order`` is the capture-time view: the order's own holds are
+        already its reservation, not competition for the units.
+        """
+        now = at if at is not None else timezone.now()
+        holds = self.stock_reservations.filter(
+            status=StockReservation.Status.ACTIVE,
+            expires_at__gt=now,
+        )
+        if exclude_order is not None:
+            holds = holds.exclude(order=exclude_order)
+        reserved = holds.aggregate(total=models.Sum("quantity"))["total"] or 0
+        return self.stock - self.safety_stock - reserved
+
     def __str__(self):
         return self.name
 
@@ -380,9 +420,12 @@ class StockMovement(models.Model):
         RETURNED = "returned", "Customer return"
         OTHER = "other", "Other"
 
+    # PROTECT (#112): the ledger is the audit trail for every stock change,
+    # so a product with movements cannot be hard-deleted out from under it —
+    # delist (is_active=False) removes it from sale without erasing history.
     product = models.ForeignKey(
         products,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="stock_movements",
     )
     # task: T-20261120-003 — additive during the variant train: the ledger is

@@ -1,4 +1,3 @@
-import unittest
 from unittest.mock import patch
 
 from django.contrib.auth.models import AnonymousUser, User
@@ -108,37 +107,45 @@ class AuditEventModelTests(ApiTestCase):
 
 
 class AuditEventDatabaseImmutabilityTests(ApiTestCase):
-    """The PostgreSQL trigger is the backstop behind the ORM guard."""
+    """The ORM manager guards every engine; PostgreSQL adds a trigger."""
 
     def setUp(self):
         self.event = AuditEvent.record(AuditEvent.EventType.ORDER_CREATED)
 
-    @unittest.skipUnless(
-        connection.vendor == "postgresql", "database trigger is PostgreSQL-only"
-    )
-    def test_raw_sql_update_is_refused(self):
-        with self.assertRaises(DatabaseError):
-            with transaction.atomic():
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        "UPDATE common_auditevent SET detail = %s WHERE id = %s",
-                        ['{"tampered": true}', self.event.pk],
-                    )
-        self.event.refresh_from_db()
-        self.assertEqual(self.event.detail, {})
+    def assert_append_only_queryset(self):
+        # SQLite has no trigger backstop, so prove the cross-database ORM
+        # guard here. The import is local and guarded so this test still
+        # fails by assertion on a tree without the queryset guard.
+        try:
+            from common.querysets import AppendOnlyQuerySet
+        except ImportError:
+            self.fail("AuditEvent.objects is not an AppendOnlyQuerySet manager")
+        self.assertIsInstance(AuditEvent.objects.all(), AppendOnlyQuerySet)
 
-    @unittest.skipUnless(
-        connection.vendor == "postgresql", "database trigger is PostgreSQL-only"
-    )
+    def test_raw_sql_update_is_refused(self):
+        self.assert_append_only_queryset()
+        if connection.vendor == "postgresql":
+            with self.assertRaises(DatabaseError):
+                with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute(
+                            "UPDATE common_auditevent SET detail = %s WHERE id = %s",
+                            ['{"tampered": true}', self.event.pk],
+                        )
+            self.event.refresh_from_db()
+            self.assertEqual(self.event.detail, {})
+
     def test_raw_sql_delete_is_refused(self):
-        with self.assertRaises(DatabaseError):
-            with transaction.atomic():
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        "DELETE FROM common_auditevent WHERE id = %s",
-                        [self.event.pk],
-                    )
-        self.assertTrue(AuditEvent.objects.filter(pk=self.event.pk).exists())
+        self.assert_append_only_queryset()
+        if connection.vendor == "postgresql":
+            with self.assertRaises(DatabaseError):
+                with transaction.atomic():
+                    with connection.cursor() as cursor:
+                        cursor.execute(
+                            "DELETE FROM common_auditevent WHERE id = %s",
+                            [self.event.pk],
+                        )
+            self.assertTrue(AuditEvent.objects.filter(pk=self.event.pk).exists())
 
 
 class OrderPaymentTrailTests(ApiTestCase):
