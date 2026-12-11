@@ -39,6 +39,14 @@ export default function PaymentLauncher({
   const router = useRouter();
   const queryClient = useQueryClient();
   const [phase, setPhase] = useState<PayPhase>({ kind: "ready" });
+  // The signed gateway callback, kept so a retryable confirmation failure
+  // (e.g. a 503 while the provider record is re-read) resubmits verification
+  // instead of opening a second payment for an already-captured payment.
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    razorpay_order_id: string;
+    razorpay_payment_id: string;
+    razorpay_signature: string;
+  } | null>(null);
 
   const startPayment = () => {
     setPhase({ kind: "working", label: "Contacting payment gateway…" });
@@ -103,6 +111,7 @@ export default function PaymentLauncher({
     razorpay_payment_id: string;
     razorpay_signature: string;
   }) => {
+    setPendingConfirm(response);
     setPhase({ kind: "working", label: "Confirming your payment…" });
     verifyPayment({
       razorpay_order_id: response.razorpay_order_id,
@@ -215,15 +224,22 @@ export default function PaymentLauncher({
           <button
             type="button"
             data-testid="retry-payment"
-            onClick={startPayment}
+            onClick={
+              phase.kind === "verify-error" && pendingConfirm
+                ? () => confirmPayment(pendingConfirm)
+                : startPayment
+            }
             className="bg-ink px-6 py-3 text-sm text-paper transition-colors hover:bg-bronze"
           >
-            Retry payment
+            {phase.kind === "verify-error" && pendingConfirm
+              ? "Retry confirmation"
+              : "Retry payment"}
           </button>
         </div>
         <p className="mt-3 text-xs text-ink-secondary">
-          Retrying reuses this order&apos;s existing payment session — you
-          won&apos;t be charged twice for a completed payment.
+          {phase.kind === "verify-error" && pendingConfirm
+            ? "Retrying resubmits the confirmation for the payment already made — it does not charge you again."
+            : "Retrying reuses this order's existing payment session — you won't be charged twice for a completed payment."}
         </p>
       </div>
     );

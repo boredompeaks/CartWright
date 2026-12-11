@@ -373,7 +373,18 @@ class ApiTestCase(TestCase):
             from common.money import to_minor_units
             from orders.models import Order
 
-            order = Order.objects.filter(razorpay_order_id=order_id).first()
+            # Tests that mint specific gateway ids via ``order.create``
+            # side_effects still bind by the pay_<suffix>/order_<suffix>
+            # convention their fixtures use, and pay_order_<x> by stripping.
+            candidates = [order_id]
+            if isinstance(payment_id, str) and payment_id.startswith("pay_"):
+                candidates.append("order_" + payment_id[len("pay_") :])
+                candidates.append(payment_id[len("pay_") :])
+            order = None
+            for candidate in candidates:
+                order = Order.objects.filter(razorpay_order_id=candidate).first()
+                if order is not None:
+                    break
             if order is not None:
                 amount = to_minor_units(order.total_amount, order.currency)
                 currency = order.currency

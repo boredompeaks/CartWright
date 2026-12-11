@@ -1,0 +1,123 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "@/lib/api";
+import type { Order } from "@/lib/types";
+import PaymentLauncher from "./PaymentLauncher";
+
+/**
+ * A retryable confirmation failure (verify answers 503 while the provider
+ * record is re-read) must resubmit the signed callback on retry — never
+ * start a second payment for money already captured.
+ */
+
+const mocks = vi.hoisted(() => ({
+  createPayment: vi.fn(),
+  verifyPayment: vi.fn(),
+  push: vi.fn(),
+  razorpayHandler: null as null | ((response: {
+    razorpay_order_id: string;
+    razorpay_payment_id: string;
+    razorpay_signature: string;
+  }) => void),
+}));
+
+vi.mock("@/lib/orders-api", () => ({
+  createPayment: mocks.createPayment,
+  verifyPayment: mocks.verifyPayment,
+}));
+
+vi.mock("@/lib/razorpay", () => ({ loadRazorpay: vi.fn(async () => true) }));
+
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: mocks.push }),
+}));
+
+vi.mock("@tanstack/react-query", () => ({
+  useQueryClient: () => ({ invalidateQueries: vi.fn() }),
+}));
+
+const ORDER = { id: 42, total_amount: "1000.00" } as Order;
+const SIGNED = {
+  razorpay_order_id: "order_1",
+  razorpay_payment_id: "pay_1",
+  razorpay_signature: "sig_1",
+};
+
+let container: HTMLDivElement;
+let root: ReturnType<typeof createRoot>;
+
+function button(testid: string): HTMLButtonElement {
+  const el = container.querySelector(`[data-testid="${testid}"]`);
+  if (!(el instanceof HTMLButtonElement)) {
+    throw new Error(`no button ${testid}; html=${container.innerHTML}`);
+  }
+  return el;
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  mocks.createPayment.mockResolvedValue({
+    key_id: "rzp_test",
+    amount: 100000,
+    currency: "INR",
+    razorpay_order_id: "order_1",
+  });
+  class FakeRazorpay {
+    constructor(options: {
+      handler: typeof mocks.razorpayHandler;
+    }) {
+      mocks.razorpayHandler = options.handler;
+    }
+    open() {}
+  }
+  (window as unknown as { Razorpay: typeof FakeRazorpay }).Razorpay =
+    FakeRazorpay;
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+});
+
+describe("PaymentLauncher confirmation retry", () => {
+  it("resubmits the signed callback after a 503 instead of paying again", async () => {
+    mocks.verifyPayment
+      .mockRejectedValueOnce(
+        new ApiError(503, "Payment confirmation is unavailable; please retry"),
+      )
+      .mockResolvedValueOnce({ status: "confirmed" });
+
+    await act(async () => {
+      root.render(<PaymentLauncher order={ORDER} contact={{}} />);
+    });
+    await act(async () => {
+      button("pay-button").click();
+    });
+    expect(mocks.razorpayHandler).not.toBeNull();
+
+    // The gateway captures and hands back the signed callback; the first
+    // confirmation is refused retryably.
+    await act(async () => {
+      mocks.razorpayHandler!(SIGNED);
+    });
+    expect(mocks.verifyPayment).toHaveBeenCalledTimes(1);
+    expect(button("retry-payment").textContent).toContain("Retry confirmation");
+
+    await act(async () => {
+      button("retry-payment").click();
+    });
+
+    expect(mocks.verifyPayment).toHaveBeenCalledTimes(2);
+    expect(mocks.verifyPayment).toHaveBeenLastCalledWith({
+      ...SIGNED,
+      order_id: ORDER.id,
+    });
+    expect(mocks.createPayment).toHaveBeenCalledTimes(1);
+    expect(mocks.push).toHaveBeenCalledWith("/orders/42?payment=success");
+  });
+});
