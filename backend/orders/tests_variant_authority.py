@@ -1593,6 +1593,68 @@ class DevinFixPinTests(ApiTestCase):
         note.refresh_from_db()
         self.assertEqual(note.notified_at, stamped)
 
+    def test_price_only_nested_patch_omits_stock_without_phantom_movement(self):
+        self.make_staff()
+        self.api_login("staff")
+        product = self.make_product(name="Phantom Guard", price="10.00", stock=3)
+        res = self.client.patch(
+            f"/api/products/{product.slug}/",
+            {"variants": [{"name": "Default", "price": "12.00"}]},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        sole = product.variants.get()
+        sole.refresh_from_db()
+        self.assertEqual(sole.stock, 3)
+        self.assertEqual(sole.price, Decimal("12.00"))
+        self.assertEqual(StockMovement.objects.count(), 0)
+
+    def test_price_patch_routes_to_sole_active_despite_retired_row(self):
+        self.make_staff()
+        self.api_login("staff")
+        product = self.make_product(name="Retired Blocks", price="10.00", stock=3)
+        self.make_variant(
+            product=product, name="Retired", price="99.00", stock=2, is_active=False
+        )
+        res = self.client.patch(
+            f"/api/products/{product.slug}/", {"price": "15.00"}, format="json"
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["price"], "15.00")
+        self.assertEqual(product.variants.get(name="Default").price, Decimal("15.00"))
+
+    def test_allocated_variant_is_persisted_on_the_line(self):
+        product = self.make_product(name="Pack Matrix", price="10.00", stock=6)
+        variant_a = product.variants.get()
+        variant_a.stock = 1
+        variant_a.save(update_fields=["stock"])
+        variant_b = self.make_variant(
+            product=product, name="Large", price="10.00", stock=5
+        )
+        buyer = self.make_user("pack-buyer")
+        order = Order.objects.create(
+            user=buyer,
+            full_name="Pack Buyer",
+            phone="9876543210",
+            address="1 Test Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("20.00"),
+        )
+        item = OrderItem.objects.create(
+            order=order,
+            product=product,
+            product_name=product.name,
+            price=Decimal("10.00"),
+            quantity=2,
+            subtotal=Decimal("20.00"),
+        )
+        commit_order_sale(order)
+        item.refresh_from_db()
+        self.assertEqual(item.variant_id, variant_b.id)
+        self.assertEqual(item.sku, variant_b.sku)
+
     def test_sellable_queryset_uses_variants_not_frozen_legacy(self):
         from ops.services import sellable_queryset
 

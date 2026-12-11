@@ -228,6 +228,7 @@ def get_health() -> dict:
     """Cheap checks only — no network calls, safe to poll."""
     from cart.models import Cart
     from orders.models import Order
+
     checks = _channel_status_checks()
     try:
         pending_orders = Order.objects.filter(status="pending").count()

@@ -165,11 +165,20 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         return variants
 
     @staticmethod
-    def _requested_active_stock(variants):
+    def _requested_active_stock(variants, existing_by_name=None):
+        # An omitted ``stock`` on a name-matched existing variant means
+        # "unchanged" (a price-only edit), never zero: counting it as
+        # zero would ledger a phantom sellout in _replace_variants.
+        existing_by_name = existing_by_name or {}
+
+        def effective(payload):
+            if "stock" in payload:
+                return payload["stock"]
+            matched = existing_by_name.get(payload.get("name", "").strip().lower())
+            return matched.stock if matched is not None else 0
+
         return sum(
-            variant.get("stock", 0)
-            for variant in variants
-            if variant.get("is_active", True)
+            effective(variant) for variant in variants if variant.get("is_active", True)
         )
 
     def validate(self, attrs):
@@ -181,13 +190,24 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         # (add/remove/retire included) requires inventory.adjust.
         variants = attrs.get("variants")
         if self.instance is not None and variants is not None:
-            current = {
-                variant.name.strip().lower(): variant.stock
+            existing = {
+                variant.name.strip().lower(): variant
                 for variant in self.instance.variants.all()
+            }
+            current = {
+                name: variant.stock
+                for name, variant in existing.items()
                 if variant.is_active
             }
+
+            def effective_stock(payload):
+                if "stock" in payload:
+                    return payload["stock"]
+                matched = existing.get(payload.get("name", "").strip().lower())
+                return matched.stock if matched is not None else 0
+
             requested = {
-                variant.get("name", "").strip().lower(): variant.get("stock", 0)
+                variant.get("name", "").strip().lower(): effective_stock(variant)
                 for variant in variants
                 if variant.get("is_active", True)
             }
@@ -228,10 +248,14 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         instance = super().update(instance, validated_data)
         if variants is not None:
             self._replace_variants(instance, variants)
-        elif has_variants and price is not None and instance.variants.count() == 1:
-            sole = instance.variants.get()
-            sole.price = price
-            sole.save(update_fields=["price"])
+        elif has_variants and price is not None:
+            # Sole ACTIVE variant (retired rows may still exist and must
+            # not block the price write).
+            active = instance.variants.filter(is_active=True)
+            if active.count() == 1:
+                sole = active.get()
+                sole.price = price
+                sole.save(update_fields=["price"])
         return instance
 
     def _replace_variants(self, product, variants, *, opening=False):
@@ -246,10 +270,21 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         gate in ``validate`` already ran. Creation is the opening balance
         and stays ledger-exempt.
         """
-        target_stock = self._requested_active_stock(variants)
+        # Lock the existing variant rows first (id order): the reconcile
+        # below writes absolute stocks for rows the payload names, and
+        # an unlocked read-modify-write could resurrect units a sale
+        # committed between the view's prefetch and this save. Omitted
+        # stocks resolve against these locked rows ("unchanged").
+        existing = (
+            list(product.variants.select_for_update().order_by("id"))
+            if not opening
+            else list(product.variants.all())
+        )
+        by_name = {row.name.strip().lower(): row for row in existing}
+        target_stock = self._requested_active_stock(variants, by_name)
 
         if not opening:
-            current_stock = product.sellable_stock()
+            current_stock = sum(row.stock for row in existing if row.is_active)
             delta = target_stock - current_stock
             if delta:
                 request = self.context.get("request")
@@ -274,8 +309,6 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         # references stay valid across a catalogue edit. Rows the
         # submitted set drops are retired (is_active=False) when still
         # referenced, deleted only when nothing points at them.
-        existing = list(product.variants.all())
-        by_name = {row.name.strip().lower(): row for row in existing}
         claimed_ids = set()
         for payload in variants:
             fields = {key: value for key, value in payload.items() if key != "id"}

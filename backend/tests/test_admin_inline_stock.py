@@ -190,6 +190,16 @@ class VariantAdminGuardPinTests(ApiTestCase):
         )
         self.assertNotIn("product", add_fields)
 
+    def test_last_variant_delete_view_redirects_with_message_not_500(self):
+        product = self.make_product(name="Guard HTTP", stock=3)
+        sole = product.variants.get()
+        res = self.client.post(
+            f"/admin/products/productvariant/{sole.pk}/delete/",
+            {"post": "yes"},
+        )
+        self.assertEqual(res.status_code, 302, res.status_code)
+        self.assertTrue(ProductVariant.objects.filter(pk=sole.pk).exists())
+
     def test_last_variant_delete_is_refused(self):
         from django.core.exceptions import ValidationError
 

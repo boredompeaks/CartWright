@@ -373,3 +373,40 @@ class ProductVariantAdmin(RoleAwareModelAdmin):
                     "retire it (set active off) instead."
                 )
         return super().delete_queryset(request, queryset)
+
+    def delete_view(self, request, object_id, extra_context=None):
+        # Surface the last-variant guard as an admin message + redirect
+        # instead of an uncaught ValidationError 500 (single and bulk
+        # deletes both confirm through this view).
+        if request.method == "POST":
+            from django.http import HttpResponseRedirect
+            from django.urls import reverse
+
+            blocked = False
+            if object_id:
+                obj = self.get_object(request, object_id)
+                if obj is not None and obj.product.variants.count() <= 1:
+                    blocked = True
+            else:
+                selected = request.POST.getlist("_selected_action")
+                if selected:
+                    doomed = ProductVariant.objects.filter(pk__in=selected)
+                    by_product = {}
+                    for variant in doomed:
+                        by_product.setdefault(variant.product_id, []).append(variant.id)
+                    for product_id, variant_ids in by_product.items():
+                        total = ProductVariant.objects.filter(
+                            product_id=product_id
+                        ).count()
+                        if len(variant_ids) >= total:
+                            blocked = True
+            if blocked:
+                messages.error(
+                    request,
+                    "Cannot delete the last variant of a product; "
+                    "retire it (set active off) instead.",
+                )
+                return HttpResponseRedirect(
+                    reverse("admin:products_productvariant_changelist")
+                )
+        return super().delete_view(request, object_id, extra_context)

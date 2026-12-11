@@ -210,11 +210,9 @@ def _save_product_update(request, serializer):
     sole_variant = None
     display_price_before = None
     if "price" in serializer.validated_data and product.variants.exists():
-        if (
-            "variants" not in serializer.validated_data
-            and product.variants.count() == 1
-        ):
-            sole_variant = product.variants.get()
+        active_variants = product.variants.filter(is_active=True)
+        if "variants" not in serializer.validated_data and active_variants.count() == 1:
+            sole_variant = active_variants.get()
             before["price"] = sole_variant.price
         else:
             display_price_before = ProductSerializer(product).data["price"]

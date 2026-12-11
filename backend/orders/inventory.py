@@ -430,6 +430,19 @@ def commit_order_sale(order, *, actor=None):
             status=StockReservation.Status.ACTIVE
         ).update(status=StockReservation.Status.CONVERTED)
 
+        # Persist the resolved variant onto legacy lines (pre-flip orders
+        # whose line named no variant): packers read sku/variant from the
+        # line, and the ledger's variant must be the line's variant.
+        for item in order_items:
+            resolved = resolved_variants.get((item.product_id, item.variant_id))
+            if item.variant_id is None and resolved is not None:
+                item.variant = resolved
+                persist_fields = ["variant"]
+                if not item.sku:
+                    item.sku = resolved.sku
+                    persist_fields.append("sku")
+                item.save(update_fields=persist_fields)
+
         # Decrement the bought variant (resolved exactly as the lock step
         # resolved it), one ledger row per (product, variant) group with
         # ``stock_after`` the variant's post-sale on-hand. A variant-less
