@@ -16,7 +16,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: frontend-deploy-${{ github.event.workflow_run.head_sha || github.sha }}
+  # Constant group: serialize all deploys to the single Worker.
+  group: frontend-deploy
   cancel-in-progress: false
 
 permissions:
@@ -24,11 +25,12 @@ permissions:
 
 jobs:
   deploy:
-    # workflow_run: only a successful frontend-tests run from this repo on an
+    # workflow_run: only a successful push run from this repo on an
     # allowlisted head branch deploys (same-repo guard: forks can never pass).
     # workflow_dispatch: only from a protected ref.
     if: >
       (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       (github.event.workflow_run.head_branch == 'spec-comp' ||

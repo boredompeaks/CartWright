@@ -448,6 +448,23 @@ class FrontendDeployWorkflowTests(SimpleTestCase):
                     f"github.event.workflow_run.head_branch == '{branch}'", self.code
                 )
 
+    def test_workflow_run_gate_requires_a_push_event(self):
+        # pull_request runs carry head_branch but an unmerged head_sha.
+        # Mirrors deploy.yml's RUN_EVENT != "push" refusal.
+        self.assertIn("github.event.workflow_run.event == 'push'", self.code)
+        job_if = re.search(r"(?ms)^\s+if: >\s*\n(.*?)^\s+runs-on:", self.code)
+        self.assertIsNotNone(job_if, "deploy job-if not found")
+        self.assertIn("github.event.workflow_run.event == 'push'", job_if.group(1))
+
+    def test_concurrency_serializes_all_deploys_to_the_one_worker(self):
+        # Per-SHA groups let an older deploy roll the Worker back.
+        # cancel-in-progress stays false: queued deploys are not dropped.
+        match = re.search(r"(?m)^concurrency:\s*\n\s+group:\s*(.+?)\s*$", self.code)
+        self.assertIsNotNone(match, "frontend-deploy concurrency group missing")
+        self.assertEqual(match.group(1), "frontend-deploy")
+        self.assertNotIn("${{", match.group(1))
+        self.assertRegex(self.code, r"(?m)^\s+cancel-in-progress:\s*false\s*$")
+
     def test_manual_dispatch_gated_to_protected_refs(self):
         self.assertIn("workflow_dispatch:", self.code)
         for ref in self.PROTECTED_REFS:
