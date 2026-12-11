@@ -1,28 +1,55 @@
-# Deploy OpenNext frontend to Cloudflare Worker on push to feat/add-frontend.
+# Deploy OpenNext frontend to Cloudflare Worker (production environment).
+#
+# #60 + Devin round: no push trigger. A deploy consumes the exact SHA
+# approved by a successful frontend-tests run on a protected/release branch
+# (spec-comp -- the release half of deploy.yml's RELEASE_BRANCHES default --
+# or main), checked out via workflow_run.head_sha, or a manual
+# workflow_dispatch from such a ref (production-environment reviewers gate).
+# workflow_run has no paths filter; frontend-tests' own paths filter keeps
+# backend-only pushes from ever starting this chain.
 name: frontend-deploy
 
 on:
-  push:
-    branches: [feat/add-frontend]
-    paths: ["frontend/**", ".github/workflows/frontend-deploy.yml"]
+  workflow_run:
+    workflows: [frontend-tests]
+    types: [completed]
   workflow_dispatch:
-
-concurrency:
-  group: frontend-deploy-${{ github.ref }}
-  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   deploy:
+    # workflow_run: only a successful push run from this repo on an
+    # allowlisted head branch deploys (same-repo guard: forks can never pass).
+    # workflow_dispatch: only from a protected ref.
+    if: >
+      (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.head_branch == 'spec-comp' ||
+      github.event.workflow_run.head_branch == 'main')) ||
+      (github.event_name == 'workflow_dispatch' &&
+      (github.ref == 'refs/heads/spec-comp' || github.ref == 'refs/heads/main'))
+    # Job-level: if-skipped jobs never queue, so cannot evict a deploy.
+    concurrency:
+      group: frontend-deploy
+      cancel-in-progress: false
     runs-on: ubuntu-latest
-    environment: production
+    # Reviewers on this environment are the human gate for manual deploys;
+    # they are configured in repo settings, not in YAML.
+    environment:
+      name: production
     defaults:
       run:
         working-directory: frontend
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Deploy the exact SHA frontend-tests approved; a manual dispatch
+          # pins its dispatched SHA (github.sha), never the branch tip.
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
