@@ -41,6 +41,12 @@ from ..inventory import (
     coupon_capture_eligible,
     with_deadlock_retries,
 )
+from ..lifecycle import (
+    PAYMENT_CAPTURE_REFUSED,
+    PAYMENT_VERIFIED,
+    LifecycleEvent,
+    emit,
+)
 from ..models import Coupon, Order, OrderStatusEvent
 from ..provider import (
     ProviderMismatch,
@@ -541,6 +547,16 @@ def _provider_rejection(request, adapter, order, razorpay_payment_id):
             order=locked,
             detail={**detail, "reason": reason},
         )
+        emit(
+            PAYMENT_CAPTURE_REFUSED,
+            LifecycleEvent(
+                PAYMENT_CAPTURE_REFUSED,
+                locked.pk,
+                razorpay_payment_id,
+                _expected_minor_units(locked),
+                reason,
+            ),
+        )
     return Response({"error": message}, status=status_code)
 
 
@@ -927,6 +943,16 @@ def verify_payment(request):
                 "order_id": order.id,
                 "total_amount": str(order.total_amount),
             },
+        )
+        emit(
+            PAYMENT_VERIFIED,
+            LifecycleEvent(
+                PAYMENT_VERIFIED,
+                order.pk,
+                razorpay_payment_id,
+                _expected_minor_units(order),
+                "verify_payment",
+            ),
         )
         # Notification intent is written as an outbox row here, so no SMTP
         # socket opens; a failed enqueue is swallowed since money is captured.
