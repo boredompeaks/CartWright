@@ -117,6 +117,14 @@ class SiteSettingsAdmin(RoleAwareModelAdmin):
         # FieldFile.__eq__ compares by name, so stored path vs obj.logo diffs
         # only when the logo actually moved.
         changes = model_field_changes(obj, fields, before=before)
+        # Retention forbids email/phone in log output, and record() mirrors
+        # detail to the log: contact fields audit as moved-but-redacted.
+        changes = [
+            (name, "<redacted>", "<redacted>")
+            if name in ("support_email", "support_phone", "whatsapp_number")
+            else (name, before, after)
+            for name, before, after in changes
+        ]
         if changes:
             log_mutation(
                 request,

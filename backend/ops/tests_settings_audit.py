@@ -84,8 +84,8 @@ class SiteSettingsAuditTests(TestCase):
                 },
                 "support_email": {
                     "field": "support_email",
-                    "before": "care@maison.example",
-                    "after": "ops@maison.example",
+                    "before": "<redacted>",
+                    "after": "<redacted>",
                 },
             },
         )
@@ -114,7 +114,7 @@ class SiteSettingsAuditTests(TestCase):
         changes = {c["field"]: c for c in events[0].detail["changes"]}
         self.assertEqual(changes["name"]["before"], None)
         self.assertEqual(changes["name"]["after"], "Brand New")
-        self.assertEqual(changes["support_email"]["after"], "new@maison.example")
+        self.assertEqual(changes["support_email"]["after"], "<redacted>")
         self.assertEqual(events[0].actor, self.boss)
 
     # Same 1x1 transparent PNG ops/tests.py uses for the logo field.
@@ -212,9 +212,47 @@ class SiteSettingsAuditTests(TestCase):
         self.assertTrue(SiteSettings.objects.filter(pk=1).exists())
         self.assertEqual(self._events(), [])
 
+    def test_contact_values_never_reach_detail_or_log(self):
+        """Retention forbids email/phone in log output (docs/retention.md),
+        and AuditEvent.record mirrors detail to the common.audit log, so
+        contact fields must audit redacted, not verbatim."""
+        with self.assertLogs("common.audit", level="INFO") as logs:
+            res = self.client.post(
+                CHANGE_URL,
+                _payload(
+                    self.row,
+                    support_email="ops@maison.example",
+                    support_phone="+91 11111 22222",
+                    whatsapp_number="919999999999",
+                ),
+                follow=True,
+            )
+        self.assertEqual(res.status_code, 200)
+        events = self._events()
+        self.assertEqual(len(events), 1, events)
+        detail = str(events[0].detail)
+        logged = "\n".join(logs.output)
+        for raw in (
+            "care@maison.example",
+            "ops@maison.example",
+            "+91 11111 22222",
+            "919999999999",
+        ):
+            with self.subTest(raw=raw):
+                self.assertNotIn(raw, detail)
+                self.assertNotIn(raw, logged)
+        changes = {c["field"]: c for c in events[0].detail["changes"]}
+        self.assertEqual(
+            set(changes), {"support_email", "support_phone", "whatsapp_number"}
+        )
+        for change in changes.values():
+            self.assertEqual(change["before"], "<redacted>")
+            self.assertEqual(change["after"], "<redacted>")
+
     def test_no_settings_field_is_credential_bearing(self):
         """Sensitive-field probe: no SiteSettings field matches the audit
-        denylist, and record()'s sanitizer remains the backstop."""
+        denylist, and record()'s sanitizer remains the backstop (contact
+        redaction above covers the retention-forbidden values)."""
         excluded = [
             f.name
             for f in SiteSettings._meta.concrete_fields
