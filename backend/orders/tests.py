@@ -630,7 +630,7 @@ class CheckoutTests(OrderTestBase):
 
 @tag("orders")
 class CheckoutStockGateTests(OrderTestBase):
-    """The stock gate is advisory and read-only: the authoritative check stays in verify_payment because stock can change between create and pay."""
+    """The scan gate is advisory (raw on-hand, 400); reservation-time ATS under product locks is authoritative at checkout, and the sale writer re-checks ATS as the late-capture backstop."""
 
     def test_insufficient_stock_at_creation_returns_400_without_side_effects(self):
         products.objects.filter(pk=self.product.pk).update(stock=1)
@@ -671,6 +671,56 @@ class CheckoutStockGateTests(OrderTestBase):
         self.assertEqual(res.status_code, 201, res.data)
         order = Order.objects.get(id=res.data["id"])
         self.assertEqual(order.items.get().quantity, 2)
+
+    def test_safety_stock_narrows_available_to_sell_at_reservation(self):
+        products.objects.filter(pk=self.product.pk).update(stock=2, safety_stock=1)
+
+        res = self.checkout()
+
+        self.assertEqual(res.status_code, 409, res.data)
+        self.assertEqual(
+            res.data["error"],
+            "An item is no longer available in the requested quantity",
+        )
+        self.assertEqual(Order.objects.count(), 0)
+        self.assertEqual(StockReservation.objects.count(), 0)
+
+    def test_quantity_equal_to_available_with_safety_stock_succeeds(self):
+        # stock 3 - safety 1 = ATS 2, exactly the seeded cart quantity.
+        products.objects.filter(pk=self.product.pk).update(stock=3, safety_stock=1)
+
+        res = self.checkout()
+
+        self.assertEqual(res.status_code, 201, res.data)
+        order = Order.objects.get(id=res.data["id"])
+        self.assertEqual(order.items.get().quantity, 2)
+        hold = order.stock_reservations.get()
+        self.assertEqual(hold.status, StockReservation.Status.ACTIVE)
+        self.assertEqual(hold.quantity, 2)
+
+    def test_a_second_checkout_is_refused_when_holds_exhaust_ats(self):
+        products.objects.filter(pk=self.product.pk).update(stock=2)
+        first = self.checkout()
+        self.assertEqual(first.status_code, 201, first.data)
+
+        other = self.make_user("other")
+        client = self.fresh_client()
+        self.api_login("other", client=client)
+        self.seed_session_cart([(self.product, 2)], client=client)
+
+        res = client.post(
+            "/api/orders/checkout/", self.checkout_payload(), format="json"
+        )
+
+        self.assertEqual(res.status_code, 409, res.data)
+        self.assertEqual(Order.objects.count(), 1)
+        self.assertEqual(
+            StockReservation.objects.filter(
+                status=StockReservation.Status.ACTIVE
+            ).count(),
+            1,
+        )
+        self.assertFalse(Order.objects.filter(user=other).exists())
 
     def test_one_bad_line_names_only_the_bad_product(self):
         second = self.make_product(name="Oud Royale", price="250.00", stock=4)
@@ -1568,7 +1618,9 @@ class VerifyPaymentTests(OrderTestBase):
             notifications.drain_notifications()
         self.assertEqual(len(mail.outbox), 1)
         self.assertEqual(mail.outbox[0].to, [order.user.email])
-        self.assertIn(f"#{order.id}", mail.outbox[0].subject)
+        # PR #148: confirmation subject carries order_number, never the pk.
+        self.assertIn(order.order_number, mail.outbox[0].subject)
+        self.assertNotIn(f"#{order.id}", mail.outbox[0].subject)
         row.refresh_from_db()
         self.assertEqual(row.status, NotificationOutbox.Status.SENT)
 
@@ -4142,23 +4194,14 @@ class TransitionNotificationTests(OrderTestBase):
             notifications._EVENT_HANDLERS.get("order.shipped_via_telepathy")
         )
 
-    def test_no_handler_is_registered_for_the_three_lifecycle_names(self):
-        """Until a handler lands, dispatch for these names sends nothing; this pins the gap so it cannot quietly become a fiction."""
+    def test_a_handler_is_registered_for_every_lifecycle_name(self):
+        """Issue #110: every hooked transition must dispatch to a handler
+        so its enqueue writes an outbox row (see also the mechanical
+        AST completeness pin in tests.test_notification_transition_handlers)."""
         for transition, event_name in order_events.TRANSITION_EVENTS.items():
             with self.subTest(transition=transition):
-                self.assertIsNone(notifications._EVENT_HANDLERS.get(event_name))
-        self.assertIn(
-            AuditEvent.EventType.ORDER_SHIPPED,
-            notifications.events_without_handler(),
-        )
-        self.assertIn(
-            AuditEvent.EventType.ORDER_DELIVERED,
-            notifications.events_without_handler(),
-        )
-        self.assertIn(
-            AuditEvent.EventType.ORDER_CANCELLED,
-            notifications.events_without_handler(),
-        )
+                self.assertIsNotNone(notifications._EVENT_HANDLERS.get(event_name))
+                self.assertNotIn(event_name, notifications.events_without_handler())
         self.assertNotIn(
             AuditEvent.EventType.ORDER_PAID,
             notifications.events_without_handler(),
@@ -4286,6 +4329,69 @@ class ReservationLifecycleTests(OrderTestBase):
             order.stock_reservations.get().status,
             StockReservation.Status.CONVERTED,
         )
+
+    def test_late_capture_after_hold_expiry_cannot_take_another_orders_hold(self):
+        """A late callback for a lapsed hold must not steal the unit another
+        checkout has since reserved; the capture writer is the backstop."""
+        products.objects.filter(pk=self.product.pk).update(stock=2)
+        first = self.create_order()
+        StockReservation.objects.filter(order=first).update(
+            expires_at=timezone.now() - timedelta(seconds=1)
+        )
+
+        self.make_user("other")
+        client = self.fresh_client()
+        self.api_login("other", client=client)
+        self.seed_session_cart([(self.product, 2)], client=client)
+        res = client.post(
+            "/api/orders/checkout/", self.checkout_payload(), format="json"
+        )
+        self.assertEqual(res.status_code, 201, res.data)
+        second = Order.objects.get(id=res.data["id"])
+
+        Order.objects.filter(pk=first.pk).update(razorpay_order_id="order_LATE_A")
+        Order.objects.filter(pk=second.pk).update(razorpay_order_id="order_LATE_B")
+        self.razorpay_mock()
+
+        late = self.client.post(
+            "/api/orders/payment/verify/",
+            {
+                "order_id": first.id,
+                "razorpay_order_id": "order_LATE_A",
+                "razorpay_payment_id": "pay_LATE_A",
+                "razorpay_signature": "sig",
+            },
+            format="json",
+        )
+        self.assertEqual(late.status_code, 409, late.data)
+        self.assertEqual(
+            first.stock_reservations.get().status,
+            StockReservation.Status.RELEASED,
+        )
+        self.assertEqual(
+            second.stock_reservations.get().status,
+            StockReservation.Status.ACTIVE,
+        )
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 2)
+
+        captured = client.post(
+            "/api/orders/payment/verify/",
+            {
+                "order_id": second.id,
+                "razorpay_order_id": "order_LATE_B",
+                "razorpay_payment_id": "pay_LATE_B",
+                "razorpay_signature": "sig",
+            },
+            format="json",
+        )
+        self.assertEqual(captured.status_code, 200, captured.data)
+        self.assertEqual(
+            second.stock_reservations.get().status,
+            StockReservation.Status.CONVERTED,
+        )
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 0)
 
     def test_verify_succeeds_for_an_order_without_holds(self):
         """Legacy compatibility: an order minted before the reservation model verifies exactly as before -- the conversion filter simply matches nothing."""
@@ -5221,7 +5327,7 @@ class CouponUsageReservationRaceTests(TransactionTestCase):
             description="A fragrance raced by two buyers.",
             price=Decimal("500.00"),
             size=50,
-            stock=10,
+            stock=1000,
             category="Floral",
         )
 

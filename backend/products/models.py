@@ -51,6 +51,9 @@ class products(models.Model):
     price = models.DecimalField(max_digits=10, decimal_places=2)
     size = models.PositiveBigIntegerField()
     stock = models.PositiveBigIntegerField(default=0)
+    # Units withheld from available-to-sell; on-hand stock stays the ledger
+    # authority, safety stock only narrows what may be promised.
+    safety_stock = models.PositiveBigIntegerField(default=0)
     category = models.CharField(max_length=50)
     # Delist flips state only: never touch ``stock`` or write a StockMovement.
     # Default on-sale (a False default would empty the live catalogue).
@@ -279,6 +282,24 @@ class products(models.Model):
             return "low"
         return "ok"
 
+    def available_to_sell(self, *, at=None, exclude_order=None):
+        """The canonical ATS figure: on-hand minus safety stock and live holds.
+
+        A hold counts only while ACTIVE and unexpired; the expiry sweep owns
+        terminal status, so a lapsed hold stops narrowing ATS immediately.
+        ``exclude_order`` is the capture-time view: the order's own holds are
+        already its reservation, not competition for the units.
+        """
+        now = at if at is not None else timezone.now()
+        holds = self.stock_reservations.filter(
+            status=StockReservation.Status.ACTIVE,
+            expires_at__gt=now,
+        )
+        if exclude_order is not None:
+            holds = holds.exclude(order=exclude_order)
+        reserved = holds.aggregate(total=models.Sum("quantity"))["total"] or 0
+        return self.stock - self.safety_stock - reserved
+
     def __str__(self):
         return self.name
 
@@ -399,9 +420,12 @@ class StockMovement(models.Model):
         RETURNED = "returned", "Customer return"
         OTHER = "other", "Other"
 
+    # PROTECT (#112): the ledger is the audit trail for every stock change,
+    # so a product with movements cannot be hard-deleted out from under it —
+    # delist (is_active=False) removes it from sale without erasing history.
     product = models.ForeignKey(
         products,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="stock_movements",
     )
     # task: T-20261120-003 — additive during the variant train: the ledger is
