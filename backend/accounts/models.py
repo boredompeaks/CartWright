@@ -1,6 +1,8 @@
 from django.conf import settings
 from django.db import models
 
+from accounts.fields import LegacyTolerantEncryptedCharField
+
 # User-facing MFA messages, shared by the staff API and the admin login form so
 # both enforcement surfaces speak with one voice.
 MFA_ENROLLMENT_REQUIRED = (
@@ -24,8 +26,9 @@ class TOTPDevice(models.Model):
         on_delete=models.CASCADE,
         related_name="totp_device",
     )
-    # base32, unpadded (32 chars for the 20-byte secrets common.totp mints).
-    secret = models.CharField(max_length=64)
+    # base32, unpadded (32 chars for the 20-byte secrets common.totp mints),
+    # Fernet-encrypted at rest: max_length is the ciphertext (~120 chars).
+    secret = LegacyTolerantEncryptedCharField(max_length=255)
     enabled = models.BooleanField(default=False)
     confirmed_at = models.DateTimeField(null=True, blank=True)
     # RFC 6238 §5.2 replay guard: codes at or below this counter never verify again.
