@@ -214,6 +214,18 @@ jobs:
             exit 1
           fi
 
+      # Issue #58: missing markers silently shrink discovery while the runner exits 0; fail fast before the suite.
+      # pg_gate re-checks both guards against the finished log.
+      - name: Package-marker guard (every .py directory has __init__.py)
+        if: steps.changes.outputs.real == 'true'
+        working-directory: ${{ github.workspace }}
+        run: python scripts/guard_packages.py
+
+      - name: Discovery floor guard (discovered tests >= floor)
+        if: steps.changes.outputs.real == 'true'
+        working-directory: ${{ github.workspace }}
+        run: python scripts/guard_discovery.py --run
+
       # `--parallel 4` is MEASURED, not enabled: 27 test ids are red under
       # parallel that serial never reds (throttle budgets shared across
       # connections/processes, the whole-DB restore drill), and repo tags are

@@ -30,19 +30,26 @@ DEFAULT_ROOT = REPO_ROOT / "backend"
 
 
 def find_missing(root: Path) -> list[Path]:
-    """Return the Python-bearing directories under ``root`` with no marker."""
-    missing: list[Path] = []
+    """Return dirs lacking a marker that discovery needs (issue #58/Devin).
+
+    A dir needs a marker if it directly holds .py files OR is an ancestor
+    of one (e.g. management/ above commands/): discovery stops at the
+    first unmarked ancestor even when the leaf package is marked.
+    Root itself is exempt (manage.py runs as a script).
+    """
+    missing: set[Path] = set()
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(name for name in dirnames if name not in EXCLUDED_DIRS)
-        current = Path(dirpath)
-        if current == root:
-            # The Django project root runs manage.py as a script; it is not a
-            # package and adding a marker here would change import semantics.
+        if not any(name.endswith(".py") for name in filenames):
             continue
-        has_python = any(name.endswith(".py") for name in filenames)
-        if has_python and not (current / "__init__.py").is_file():
-            missing.append(current)
-    return missing
+        current = Path(dirpath)
+        while current != root:
+            if not (current / "__init__.py").is_file():
+                missing.add(current)
+            if current.parent == current:
+                break
+            current = current.parent
+    return sorted(missing)
 
 
 def main(argv: list[str] | None = None) -> int:
