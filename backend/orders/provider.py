@@ -25,6 +25,11 @@ from django.conf import settings
 # task: #159 F1 (#111)
 ACCEPTED_PAYMENT_STATUSES = frozenset({"captured"})
 
+# PR162-delta1: statuses that can never present as captured again (the failed
+# attempt is dead; refunded/partially_refunded already moved past capture),
+# unlike created/authorized, which may still capture via the webhook.
+TERMINAL_PAYMENT_STATUSES = frozenset({"failed", "refunded", "partially_refunded"})
+
 
 class ProviderUnavailable(Exception):
     """The provider could not be read; the caller may retry later."""
@@ -37,8 +42,9 @@ class ProviderPaymentNotFound(Exception):
 class ProviderMismatch(Exception):
     """The fetched payment does not bind to this order; ``reason`` names the field."""
 
-    def __init__(self, reason):
+    def __init__(self, reason, *, terminal=False):
         self.reason = reason
+        self.terminal = terminal
         super().__init__(reason)
 
 
@@ -91,8 +97,11 @@ def validate_payment(
         or currency.upper() != str(expected_currency or "").upper()
     ):
         raise ProviderMismatch("currency_mismatch")
-    if fetched.get("status") not in ACCEPTED_PAYMENT_STATUSES:
-        raise ProviderMismatch("status_not_captured")
+    status = fetched.get("status")
+    if status not in ACCEPTED_PAYMENT_STATUSES:
+        raise ProviderMismatch(
+            "status_not_captured", terminal=status in TERMINAL_PAYMENT_STATUSES
+        )
     return fetched
 
 

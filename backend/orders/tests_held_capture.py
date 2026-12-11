@@ -378,6 +378,269 @@ class VerifyHeldBindTests(WebhookTestCase):
         self.assertEqual(StockMovement.objects.count(), 0)
 
 
+def _refund_body(
+    payment_id="pay_TEST9", refund_id="rfnd_EARLY", amount=20000, currency=None
+):
+    entity = {
+        "id": refund_id,
+        "payment_id": payment_id,
+        "amount": amount,
+        "status": "processed",
+    }
+    if currency is not None:
+        entity["currency"] = currency
+    return {
+        "entity": "event",
+        "event": "payment.refunded",
+        "payload": {"refund": {"entity": entity}},
+    }
+
+
+@tag("orders")
+class HeldFulfilmentGateTests(WebhookTestCase):
+    """PR162-delta1 P1: a capture held for refund was never a sale, so no
+    fulfilment step may move it toward shipped (no StockMovement exists)."""
+
+    def _staff_client(self, username="held-gate-staff"):
+        client = getattr(self, "_gate_client", None)
+        if client is None:
+            client = APIClient()
+            client.force_authenticate(user=self.make_staff(username))
+            self._gate_client = client
+        return client
+
+    def _fulfil(self, order):
+        return self._staff_client().post(f"/api/admin/orders/{order.id}/fulfill/")
+
+    def _make_held(self):
+        order = self.make_pending_order()
+        product = self.add_item(order, quantity=4)
+        hold = self.hold_for(order, product, quantity=4)
+        products.objects.filter(pk=product.pk).update(stock=1)
+        self.api_login()
+        client_mock = self.razorpay_mock(order_id=order.razorpay_order_id)
+        res = self._verify(order)
+        self.assertEqual(res.status_code, 409, res.data)
+        order.refresh_from_db()
+        _assert_held_shape(self, order)
+        return order, product, hold, client_mock
+
+    def test_held_capture_is_refused_at_the_first_fulfil_step(self):
+        order, _product, hold, _mock = self._make_held()
+
+        first = self._fulfil(order)
+        second = self._fulfil(order)
+
+        self.assertEqual(first.status_code, 409, first.data)
+        self.assertEqual(second.status_code, 409, second.data)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(order.payment_status, "captured")
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, StockReservation.Status.RELEASED)
+        self.assertEqual(StockMovement.objects.count(), 0)
+
+    def test_partially_refunded_held_capture_still_cannot_ship(self):
+        order, _product, _hold, _mock = self._make_held()
+        self.deliver(
+            _refund_body(refund_id="rfnd_POSTBIND", amount=20000),
+            event_id="evt_POSTBIND",
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.status, "pending")
+
+        first = self._fulfil(order)
+        second = self._fulfil(order)
+
+        self.assertEqual(first.status_code, 409, first.data)
+        self.assertEqual(second.status_code, 409, second.data)
+        order.refresh_from_db()
+        self.assertNotEqual(order.status, "shipped")
+        self.assertEqual(StockMovement.objects.count(), 0)
+
+    def test_shipped_precondition_rejects_held_after_the_pending_step(self):
+        # The admin change form calls preconditions with the target already
+        # set on the instance; the settlement audit must still refuse.
+        from orders.state import precondition_failures
+
+        order, _product, _hold, _mock = self._make_held()
+        self.assertTrue(precondition_failures(order, "confirmed"))
+        order.status = "confirmed"
+        self.assertTrue(precondition_failures(order, "shipped"))
+        order.status = "shipped"
+        self.assertTrue(precondition_failures(order, "shipped"))
+
+    def _make_sold(self):
+        order = self.make_pending_order()
+        product = self.add_item(order, quantity=2)
+        self.hold_for(order, product, quantity=2)
+        self.api_login()
+        self.razorpay_mock(order_id=order.razorpay_order_id)
+        res = self._verify(order)
+        self.assertEqual(res.status_code, 200, res.data)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        return order
+
+    def test_normal_captured_order_still_ships(self):
+        order = self._make_sold()
+
+        res = self._fulfil(order)
+
+        self.assertEqual(res.status_code, 200, res.data)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(StockMovement.objects.count(), 1)
+
+    def test_normal_partially_refunded_order_still_ships(self):
+        order = self._make_sold()
+        self.deliver(
+            _refund_body(refund_id="rfnd_SOLDLEG", amount=20000),
+            event_id="evt_SOLDLEG",
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.status, "confirmed")
+
+        res = self._fulfil(order)
+
+        self.assertEqual(res.status_code, 200, res.data)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+
+    def test_held_refund_completes_exactly_once_and_never_ships(self):
+        from orders.refunds import issue_refund
+
+        order, _product, _hold, client_mock = self._make_held()
+        client_mock.refund.create.return_value = {"id": "rfnd_HELDGATE"}
+        staff = self.make_user("held-gate-refund-staff")
+        staff.is_staff = True
+        staff.save(update_fields=["is_staff"])
+        request = RequestFactory().post("/")
+        request.user = staff
+
+        receipt = issue_refund(
+            request,
+            order_id=order.pk,
+            reason="held capture refund",
+            idempotency_key="heldgate1",
+        )
+        replay = issue_refund(
+            request,
+            order_id=order.pk,
+            reason="held capture refund",
+            idempotency_key="heldgate1",
+        )
+
+        self.assertEqual(replay.refund.pk, receipt.refund.pk)
+        self.assertEqual(client_mock.refund.create.call_count, 1)
+        self.assertEqual(
+            Refund.objects.filter(order=order, status=Refund.Status.PROCESSED).count(),
+            1,
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+
+        self._fulfil(order)
+        denied = self._fulfil(order)
+        self.assertEqual(denied.status_code, 409, denied.data)
+        order.refresh_from_db()
+        self.assertNotEqual(order.status, "shipped")
+        self.assertEqual(StockMovement.objects.count(), 0)
+
+
+@tag("orders")
+class HeldBindRefundScaleTests(WebhookTestCase):
+    """PR162-delta1 P2: a pre-bind refund entity that omits currency is
+    rescaled at reconcile by the order's currency, not the store default."""
+
+    def _held_bind_with_early_refund(
+        self, *, currency, total, minor, refund_minor, refund_currency, username
+    ):
+        order = self.make_pending_order(
+            total=total, gateway_order=f"order_{username}", username=username
+        )
+        Order.objects.filter(pk=order.pk).update(
+            currency=currency, razorpay_order_minor_units=minor
+        )
+        order.refresh_from_db()
+        product = self.add_item(order, quantity=4)
+        self.hold_for(order, product, quantity=4)
+        products.objects.filter(pk=product.pk).update(stock=1)
+        self.api_login(username)
+        self.razorpay_mock(order_id=order.razorpay_order_id)
+        self.deliver(
+            _refund_body(
+                refund_id=f"rfnd_{username}",
+                amount=refund_minor,
+                currency=refund_currency,
+            ),
+            event_id=f"evt_{username}",
+        )
+        res = self._verify(order)
+        self.assertEqual(res.status_code, 409, res.data)
+        order.refresh_from_db()
+        return order
+
+    def test_jpy_early_refund_without_currency_uses_order_scale(self):
+        order = self._held_bind_with_early_refund(
+            currency="JPY",
+            total="1200",
+            minor=1200,
+            refund_minor=500,
+            refund_currency=None,
+            username="jpy-buyer",
+        )
+
+        refund = Refund.objects.get(order=order)
+        self.assertEqual(refund.amount, Decimal("500"))
+        self.assertEqual(order.refundable_remaining, Decimal("700"))
+        self.assertEqual(order.payment_status, "partially_refunded")
+
+    def test_kwd_early_refund_without_currency_uses_order_scale(self):
+        order = self._held_bind_with_early_refund(
+            currency="KWD",
+            total="1200.50",
+            minor=1200500,
+            refund_minor=500500,
+            refund_currency=None,
+            username="kwd-buyer",
+        )
+
+        refund = Refund.objects.get(order=order)
+        self.assertEqual(refund.amount, Decimal("500.50"))
+        self.assertEqual(order.refundable_remaining, Decimal("700.00"))
+
+    def test_inr_early_refund_without_currency_is_unchanged(self):
+        order = self._held_bind_with_early_refund(
+            currency="INR",
+            total="1200.50",
+            minor=120050,
+            refund_minor=20000,
+            refund_currency=None,
+            username="inr-buyer",
+        )
+
+        refund = Refund.objects.get(order=order)
+        self.assertEqual(refund.amount, Decimal("200.00"))
+        self.assertEqual(order.refundable_remaining, Decimal("1000.50"))
+
+    def test_jpy_early_refund_with_currency_is_unchanged(self):
+        order = self._held_bind_with_early_refund(
+            currency="JPY",
+            total="1200",
+            minor=1200,
+            refund_minor=500,
+            refund_currency="JPY",
+            username="jpy-explicit-buyer",
+        )
+
+        refund = Refund.objects.get(order=order)
+        self.assertEqual(refund.amount, Decimal("500"))
+        self.assertEqual(order.refundable_remaining, Decimal("700"))
+
+
 @tag("orders")
 @override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
 class ConcurrentHeldBindTests(TransactionTestCase):

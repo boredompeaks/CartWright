@@ -2440,8 +2440,11 @@ class AdminOrdersApiTests(ApiTestCase):
             name="Walk Rose", price="750.00", stock=5, category="Floral"
         )
         _attach_order_item(self.order, walk_product)
-        Order.objects.filter(pk=self.order.pk).update(payment_status="captured")
+        # PR162-delta1: pending+captured is the held shape, so the capture
+        # lands after the confirm step, as the sale writers leave it.
         for expected in ("confirmed", "shipped", "delivered"):
+            if expected == "shipped":
+                Order.objects.filter(pk=self.order.pk).update(payment_status="captured")
             res = self.client.post(f"{self.LIST_URL}{self.order.id}/fulfill/")
             self.assertEqual(res.status_code, 200, res.data)
             self.assertEqual(res.data["status"], expected)
@@ -3240,14 +3243,16 @@ class LifecycleWiringTests(OrderTestBase):
 
     def test_json_seam_fulfil_walk_syncs_fulfilment_dimension(self):
         order = self.create_order()
-        Order.objects.filter(pk=order.pk).update(payment_status="captured")
         support = self._staff_client("dimsupp")
 
+        # PR162-delta1: capture lands after confirm (pending+captured = held).
         for expected_status, expected_fulfilment in (
             ("confirmed", "unfulfilled"),
             ("shipped", "fulfilled"),
             ("delivered", "fulfilled"),
         ):
+            if expected_status == "shipped":
+                Order.objects.filter(pk=order.pk).update(payment_status="captured")
             res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
             self.assertEqual(res.status_code, 200, res.data)
             self.assertEqual(res.data["status"], expected_status)
@@ -3557,11 +3562,12 @@ class TransitionAuditTrailTests(OrderTestBase):
 
     def test_json_seam_fulfil_appends_events_with_the_staff_actor(self):
         order = self.create_order()
-        Order.objects.filter(pk=order.pk).update(payment_status="captured")
         support = self._staff_client("auditsupp")
 
         res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
         self.assertEqual(res.status_code, 200, res.data)
+        # PR162-delta1: capture lands after confirm (pending+captured = held).
+        Order.objects.filter(pk=order.pk).update(payment_status="captured")
         res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
         self.assertEqual(res.status_code, 200, res.data)
 

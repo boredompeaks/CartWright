@@ -235,6 +235,39 @@ class ProviderVerifyMismatchTests(OrderTestBase):
         hold = order.stock_reservations.get()
         self.assertEqual(hold.status, "active")
 
+    def test_ic6_terminal_provider_status_releases_holds(self):
+        # PR162-delta1 P3: failed/refunded/partially_refunded can never
+        # present as captured again, so their holds die now, not at TTL.
+        for name, provider_status in [
+            ("failed", "failed"),
+            ("refunded", "refunded"),
+            ("partially_refunded", "partially_refunded"),
+        ]:
+            with self.subTest(case=name):
+                client_mock, order, payload = self._prepare()
+                self._stub_fetch(client_mock, _fetched(order, status=provider_status))
+                res = self._verify(payload)
+                self.assertEqual(res.status_code, 400, res.data)
+                self._assert_no_sale(order)
+                hold = order.stock_reservations.get()
+                self.assertEqual(hold.status, "released")
+
+    def test_ic6_retryable_provider_status_still_preserves_holds(self):
+        # PR162-delta1 P3: created/authorized may still capture via the
+        # webhook, so their holds survive this refusal.
+        for name, provider_status in [
+            ("created", "created"),
+            ("authorized", "authorized"),
+        ]:
+            with self.subTest(case=name):
+                client_mock, order, payload = self._prepare()
+                self._stub_fetch(client_mock, _fetched(order, status=provider_status))
+                res = self._verify(payload)
+                self.assertEqual(res.status_code, 400, res.data)
+                self._assert_no_sale(order)
+                hold = order.stock_reservations.get()
+                self.assertEqual(hold.status, "active")
+
     def test_ic6_provider_unavailable_preserves_holds(self):
         # #86 N4: the transient 503 preserves ACTIVE holds for a retry.
         client_mock, order, payload = self._prepare()

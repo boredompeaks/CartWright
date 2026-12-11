@@ -490,7 +490,7 @@ def _provider_rejection(request, client, order, razorpay_payment_id):
     whose identity/amount/currency all bind but whose status is not yet
     captured (``status_not_captured``) — that payment may still capture via
     the webhook, and releasing its hold would hand the units to a rival
-    before capture.
+    before capture. A terminal fetched status instead releases (PR162-delta1).
     """
     detail = {
         "razorpay_order_id": order.razorpay_order_id,
@@ -524,7 +524,9 @@ def _provider_rejection(request, client, order, razorpay_payment_id):
         reason = mismatch.reason
         status_code = status.HTTP_400_BAD_REQUEST
         message = "Payment does not match this order"
-        release_holds = mismatch.reason != "status_not_captured"
+        # PR162-delta1: terminal statuses can never capture again, so they
+        # release like other definitive mismatches; retryable ones preserve.
+        release_holds = mismatch.reason != "status_not_captured" or mismatch.terminal
     else:
         return None
 

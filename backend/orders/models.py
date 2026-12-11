@@ -12,6 +12,7 @@ from products.models import ProductVariant, products
 # Named imports: a plain ``from . import state`` would be shadowed inside the
 # Order class body by its address ``state`` field.
 from .state import (
+    CAPTURED_MONEY_PAYMENT_STATUSES,
     FULFILMENT_STATUS_CHOICES,
     PAYMENT_METHOD_CHOICES,
     PAYMENT_METHOD_COD,
@@ -495,6 +496,28 @@ class OrderItem(models.Model):
 # of failure reasons (empty = met).
 
 
+def _is_held_for_refund(order):
+    # PR162-delta1: pending+captured-money is held by construction (sale
+    # writers confirm atomically); the settlement audit persists the marker
+    # past pending->confirmed and the change form's pre-set target status.
+    if order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES:
+        return False
+    if order.status == "pending":
+        return True
+    return (
+        bool(order.pk)
+        and order.audit_events.filter(detail__settlement="held_for_refund").exists()
+    )
+
+
+def _require_not_held_for_refund(order):
+    """PR162-delta1: fulfilment starts pending->confirmed, so the held gate
+    must refuse there too, not only at shipped (by then the row is confirmed)."""
+    if _is_held_for_refund(order):
+        return ["payment is held for refund and cannot be fulfilled"]
+    return []
+
+
 def _require_captured_payment(order):
     """Ship only after the money is real: a shipped order whose payment later
     fails is un-reconcilable.
@@ -507,6 +530,10 @@ def _require_captured_payment(order):
         return []
     if order.payment_status not in ("captured", "partially_refunded"):
         return [f"payment must be captured (is '{order.payment_status}')"]
+    # PR162-delta1: captured money held for refund was never a sale (no stock
+    # moved); shipping it would let goods leave and the money return.
+    if _is_held_for_refund(order):
+        return ["payment is held for refund and cannot ship"]
     return []
 
 
@@ -517,6 +544,7 @@ def _require_items_to_ship(order):
     return []
 
 
+register_transition_preconditions("confirmed", _require_not_held_for_refund)
 register_transition_preconditions(
     "shipped", _require_captured_payment, _require_items_to_ship
 )
