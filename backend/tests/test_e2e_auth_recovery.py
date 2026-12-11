@@ -87,13 +87,14 @@ class PasswordResetFlowTests(ApiTestCase):
 
     def test_reset_cannot_give_a_disabled_account_a_working_login(self):
         from django.contrib.auth.models import User
-        from django.contrib.auth.tokens import default_token_generator
         from django.utils.encoding import force_bytes
         from django.utils.http import urlsafe_base64_encode
 
+        from accounts.tokens import password_reset_token_generator
+
         user = self.make_user("deactivated")
         uid = urlsafe_base64_encode(force_bytes(user.pk))
-        token = default_token_generator.make_token(user)
+        token = password_reset_token_generator.make_token(user)
         User.objects.filter(pk=user.pk).update(
             is_active=False
         )  # staff disabled the account

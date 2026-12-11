@@ -63,11 +63,13 @@ class OrderSerializer(serializers.ModelSerializer):
     """The order read projection: the sequential ``id`` stays the internal key
     while ``order_number`` is the customer-facing reference.
 
-    The guest token is deliberately not a field: it is the guest's credential,
-    returned exactly once in the checkout response that minted it, never by a
-    list, detail or admin read.
+    The guest token is a field only so the checkout 201 can opt in through
+    ``context["include_guest_token"]``; every default-context read pops it, so
+    a list, detail or admin representation never discloses the credential.
     """
 
+    # task: T-20261120-006
+    guest_token = serializers.CharField(read_only=True)
     items = OrderItemSerializer(many=True, read_only=True)
     coupon = serializers.StringRelatedField(read_only=True)
     # The option by its client-facing code, so the storefront never learns a row
@@ -89,6 +91,8 @@ class OrderSerializer(serializers.ModelSerializer):
             "user",
             # Identity is settled at checkout; empty on an account order.
             "guest_email",
+            # The bearer credential, projected only by the minting 201 below.
+            "guest_token",
             "full_name",
             "phone",
             "address",
@@ -149,6 +153,13 @@ class OrderSerializer(serializers.ModelSerializer):
             "cancelled_at",
             "refunded_at",
         ]
+
+    # task: T-20261120-006
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if not self.context.get("include_guest_token"):
+            data.pop("guest_token", None)
+        return data
 
 
 class CouponPreviewSerializer(serializers.Serializer):

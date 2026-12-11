@@ -286,11 +286,19 @@ class OutboxDedupTests(ApiTestCase):
         self.assertIn("pending", str(row))
 
     def test_an_event_with_no_registered_handler_writes_no_row(self):
-        # The registry-hook events resolve no handler yet and dispatch no-ops on them; enqueue must agree.
-        with self.assertLogs("common.notifications", level="DEBUG") as logs:
-            self.assertIsNone(notifications.enqueue("order.shipped", {"order": None}))
+        # Issue #110: handler-less enqueue warns (>=WARNING) and writes no
+        # row; ORDER_CREATED is a member with no customer handler.
+        with self.assertLogs("common.notifications", level="WARNING") as logs:
+            self.assertIsNone(
+                notifications.enqueue(
+                    AuditEvent.EventType.ORDER_CREATED, {"order": None}
+                )
+            )
         self.assertEqual(NotificationOutbox.objects.count(), 0)
         self.assertIn("no notification registered", "\n".join(logs.output))
+        self.assertTrue(
+            any(r.levelname == "WARNING" for r in logs.records), logs.records
+        )
 
 
 @tag("notifications")

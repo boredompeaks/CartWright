@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import razorpay
 from django.apps import apps
+from django.conf import settings
 from django.core import mail
 from django.core.management import call_command
 from django.db import IntegrityError, transaction
@@ -19,7 +20,11 @@ from rest_framework.permissions import AllowAny
 from common import notifications
 from common.models import AuditEvent, NotificationOutbox
 from common.testing import ApiTestCase
-from orders.inventory import StockUnavailable, commit_order_sale
+from orders.inventory import (
+    CouponUsageExceeded,
+    StockUnavailable,
+    commit_order_sale,
+)
 from orders.models import (
     Coupon,
     Order,
@@ -83,9 +88,18 @@ class WebhookTestCase(ApiTestCase):
             pincode="400001",
             total_amount=Decimal(total),
         )
+        # Direct ORM skips create_order's mint; customers see
+        # order_number, never the pk (PR #148).
+        order.order_number = f"ORD-2026-{order.pk:08d}"
         order.razorpay_order_id = gateway_order
         order.razorpay_payment_id = gateway_payment
-        order.save(update_fields=["razorpay_order_id", "razorpay_payment_id"])
+        order.save(
+            update_fields=[
+                "order_number",
+                "razorpay_order_id",
+                "razorpay_payment_id",
+            ]
+        )
         return order
 
     def capture_event(
@@ -212,6 +226,87 @@ class SignatureVerificationTests(WebhookTestCase):
         self.assertEqual(event.order, order)
         self.assertEqual(event.amount, Decimal("1200.50"))
         self.assertEqual(str(event), "payment.captured evt_TEST0001 (applied)")
+
+    def test_zero_decimal_capture_uses_the_currency_minor_unit(self):
+        order = self.make_pending_order(total="1000.00")
+        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        order.refresh_from_db()
+        body = self.capture_event(order, amount_minor=1000)
+        body["payload"]["payment"]["entity"]["currency"] = "JPY"
+
+        response = self.deliver(body)
+
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        event = PaymentEvent.objects.get(event_id="evt_TEST0001")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.APPLIED)
+        self.assertEqual(event.amount, Decimal("1000.00"))
+        self.assertEqual(order.razorpay_order_minor_units, 1000)
+
+    def test_fractional_zero_decimal_total_cannot_be_captured(self):
+        order = self.make_pending_order(total="1000.49")
+        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        order.refresh_from_db()
+        body = self.capture_event(order, amount_minor=1000)
+        body["payload"]["payment"]["entity"]["currency"] = "JPY"
+
+        response = self.deliver(body)
+
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+        event = PaymentEvent.objects.get(event_id="evt_TEST0001")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
+        self.assertEqual(event.amount, Decimal("1000.00"))
+
+    def test_three_decimal_capture_uses_the_currency_minor_unit(self):
+        order = self.make_pending_order(total="1.00")
+        Order.objects.filter(pk=order.pk).update(currency="KWD")
+        order.refresh_from_db()
+        body = self.capture_event(order, amount_minor=1000)
+        body["payload"]["payment"]["entity"]["currency"] = "KWD"
+
+        response = self.deliver(body)
+
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        event = PaymentEvent.objects.get(event_id="evt_TEST0001")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.APPLIED)
+        self.assertEqual(event.amount, Decimal("1.00"))
+
+    def test_three_decimal_capture_with_inexact_minor_units_is_refused(self):
+        order = self.make_pending_order(total="1.02")
+        Order.objects.filter(pk=order.pk).update(currency="KWD")
+        order.refresh_from_db()
+        body = self.capture_event(order, amount_minor=1015)
+        body["payload"]["payment"]["entity"]["currency"] = "KWD"
+
+        response = self.deliver(body)
+
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+        event = PaymentEvent.objects.get(event_id="evt_TEST0001")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
+        self.assertEqual(event.amount, Decimal("1.02"))
+
+    def test_three_decimal_capture_accepts_exact_minor_units(self):
+        order = self.make_pending_order(total="1.02")
+        Order.objects.filter(pk=order.pk).update(currency="KWD")
+        order.refresh_from_db()
+        body = self.capture_event(order, amount_minor=1020)
+        body["payload"]["payment"]["entity"]["currency"] = "KWD"
+
+        response = self.deliver(body)
+
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        event = PaymentEvent.objects.get(event_id="evt_TEST0001")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.APPLIED)
+        self.assertEqual(event.amount, Decimal("1.02"))
 
     def test_invalid_signature_is_refused_and_moves_no_money(self):
         order = self.make_pending_order()
@@ -499,21 +594,121 @@ class ReplayProtectionTests(WebhookTestCase):
             1,
         )
 
-    def test_second_distinct_event_for_an_already_captured_order_is_refused(self):
+    def test_same_signed_body_with_a_fresh_event_id_is_recorded_once(self):
+        # #113 inverts the old pin asserting a 2nd REFUSED row: the event-id
+        # header is unsigned, so dedup derives from the signed payload.
         order = self.make_pending_order()
-        self.deliver(self.capture_event(order))
+        first = self.deliver(self.capture_event(order), event_id="evt_TEST0001")
         order.refresh_from_db()
         paid_at = order.paid_at
 
         response = self.deliver(self.capture_event(order), event_id="evt_TEST0002")
 
+        self.assertEqual(first.status_code, 200)
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "duplicate")
         order.refresh_from_db()
         self.assertEqual(order.paid_at, paid_at)
+        self.assertEqual(order.payment_status, "captured")
         self.assertEqual(OrderStatusEvent.objects.count(), 1)
-        second = PaymentEvent.objects.get(event_id="evt_TEST0002")
-        self.assertEqual(second.outcome, PaymentEvent.Outcome.REFUSED)
+        self.assertEqual(PaymentEvent.objects.count(), 1)
+        self.assertFalse(PaymentEvent.objects.filter(event_id="evt_TEST0002").exists())
+
+    def test_stored_payload_drops_secret_and_pii_fields_and_is_bounded(self):
+        order = self.make_pending_order()
+        body = self.capture_event(order)
+        entity = body["payload"]["payment"]["entity"]
+        entity["notes"] = {
+            "email": "buyer@example.com",
+            "phone": "9876543210",
+            "address": "12 Rose Lane",
+            "marker": "SENTINEL-NOTES",
+        }
+        entity["email"] = "buyer@example.com"
+        entity["contact"] = "+91-9876543210"
+        entity["signature"] = "SENTINEL-SIGNATURE"
+        entity["secret"] = "SENTINEL-SECRET"
+        entity["card_number"] = "SENTINEL-CARD"
+        entity["blob"] = "X" * 50000
+
+        response = self.deliver(body, event_id="evt_REDACT01")
+
+        self.assertEqual(response.status_code, 200)
+        event = PaymentEvent.objects.get(event_id="evt_REDACT01")
+        serialized = json.dumps(event.payload)
+        for forbidden in (
+            "SENTINEL-NOTES",
+            "SENTINEL-SIGNATURE",
+            "SENTINEL-SECRET",
+            "SENTINEL-CARD",
+            "buyer@example.com",
+            "9876543210",
+            "12 Rose Lane",
+            "X" * 1000,
+        ):
+            self.assertNotIn(forbidden, serialized)
+        from orders import webhooks as webhook_module
+
+        bound = getattr(webhook_module, "PAYMENT_EVENT_PAYLOAD_MAX_BYTES", 8192)
+        self.assertLessEqual(len(serialized.encode("utf-8")), bound)
+        # Fields the replay/reconciliation handlers need survive minimisation.
+        stored_entity = event.payload["payload"]["payment"]["entity"]
+        self.assertEqual(stored_entity["id"], "pay_TEST9")
+        self.assertEqual(stored_entity["order_id"], "order_TEST9")
+        self.assertEqual(stored_entity["amount"], 120050)
+        self.assertEqual(stored_entity["currency"], "INR")
+
+    def test_stored_payload_drops_nested_contact_fields_under_entity(self):
+        # #147: PII nested under the whitelisted "entity" key (dicts and lists
+        # inside them) must not reach storage either.
+        order = self.make_pending_order()
+        body = self.capture_event(order)
+        entity = body["payload"]["payment"]["entity"]
+        entity["entity"] = {
+            "email": "nested-buyer@example.com",
+            "phone": "9000000001",
+            "note": "NESTED-SECRET-NOTE",
+            "items": [{"email": "list-buyer@example.com"}],
+        }
+
+        response = self.deliver(body, event_id="evt_NESTED01")
+
+        self.assertEqual(response.status_code, 200)
+        event = PaymentEvent.objects.get(event_id="evt_NESTED01")
+        serialized = json.dumps(event.payload)
+        for forbidden in (
+            "nested-buyer@example.com",
+            "9000000001",
+            "NESTED-SECRET-NOTE",
+            "list-buyer@example.com",
+        ):
+            self.assertNotIn(forbidden, serialized)
+        stored_entity = event.payload["payload"]["payment"]["entity"]
+        self.assertEqual(stored_entity["id"], "pay_TEST9")
+        self.assertEqual(stored_entity["amount"], 120050)
+        self.assertEqual(stored_entity["currency"], "INR")
+
+    def test_same_payment_with_a_different_event_type_is_not_deduped(self):
+        order = self.make_pending_order()
+
+        first = self.deliver(
+            self.capture_event(order, event="payment.authorized"),
+            event_id="evt_AUTH_ONLY",
+        )
+        second = self.deliver(
+            self.capture_event(order, event="payment.captured"),
+            event_id="evt_CAP_AFTER_AUTH",
+        )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
         self.assertEqual(PaymentEvent.objects.count(), 2)
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_CAP_AFTER_AUTH").outcome,
+            PaymentEvent.Outcome.APPLIED,
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
 
 
 class MaintenanceModeWebhookTests(WebhookTestCase):
@@ -612,6 +807,41 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
             PaymentEvent.Outcome.APPLIED,
         )
         self.assertEqual(OrderStatusEvent.objects.count(), 1)
+
+    def test_oversized_deferred_capture_keeps_amount_and_replays(self):
+        # Devin #147: the >bound skeleton must retain amount/currency or the
+        # maintenance replay can never capture.
+        from orders import webhooks as webhook_module
+
+        self.assertTrue(hasattr(webhook_module, "replay_recorded_event"))
+        order = self.make_pending_order()
+        body = self.capture_event(order)
+        for index in range(60):
+            body["payload"][f"extra{index}"] = {
+                "entity": {"id": f"x{index}", "status": "y" * 200}
+            }
+        self._set_maintenance(True)
+
+        response = self.deliver(body, event_id="evt_MAINT_BIG")
+
+        self.assertEqual(response.status_code, 200, response.content)
+        event = PaymentEvent.objects.get(event_id="evt_MAINT_BIG")
+        self.assertLessEqual(
+            len(json.dumps(event.payload).encode("utf-8")),
+            webhook_module.PAYMENT_EVENT_PAYLOAD_MAX_BYTES,
+        )
+        stored = event.payload["payload"]["payment"]["entity"]
+        self.assertEqual(stored["amount"], 120050)
+        self.assertEqual(stored["currency"], "INR")
+
+        self._set_maintenance(False)
+        self.assertEqual(
+            webhook_module.replay_recorded_event(event),
+            PaymentEvent.Outcome.APPLIED,
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.status, "confirmed")
 
     def test_drain_command_replays_a_recorded_capture_once(self):
         from django.core.management import call_command, get_commands
@@ -1117,7 +1347,9 @@ class CaptureReconciliationTests(WebhookTestCase):
         self.assertEqual(row.status, NotificationOutbox.Status.PENDING)
         notifications.drain_notifications()
         self.assertEqual(len(mail.outbox), 1)
-        self.assertIn(str(order.id), mail.outbox[0].subject)
+        # PR #148: confirmation subject carries order_number, never the pk.
+        self.assertIn(order.order_number, mail.outbox[0].subject)
+        self.assertNotIn(f"#{order.id}", mail.outbox[0].subject)
 
     def test_the_outbox_row_is_written_inside_the_capture_transaction(self):
         """Rollback-together: the outbox row is written inside the capture transaction, so it disappears with it."""
@@ -1490,6 +1722,32 @@ class RefundEventTests(WebhookTestCase):
         self.assertIsNotNone(order.refunded_at)
         self.assertEqual(order.refundable_remaining, Decimal("0.00"))
 
+    def test_refund_amount_uses_the_bound_order_currency(self):
+        order = self.make_pending_order(gateway_payment="pay_TEST9")
+        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        order.refresh_from_db()
+
+        response = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_JPY1",
+                            "payment_id": "pay_TEST9",
+                            "amount": 1000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            }
+        )
+
+        self.assertEqual(response.status_code, 200)
+        event = PaymentEvent.objects.get()
+        self.assertEqual(event.order, order)
+        self.assertEqual(event.amount, Decimal("1000.00"))
+
     def test_real_envelope_refund_echo_binds_the_payment(self):
         order = self.make_pending_order(gateway_payment="pay_TEST9")
 
@@ -1628,7 +1886,10 @@ class RefundEventTests(WebhookTestCase):
 
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 200)
-        self.assertEqual(PaymentEvent.objects.count(), 2)
+        # #113: same signed refund body under a fresh unsigned event-id is
+        # recorded once (previously this asserted 2 PaymentEvents while the
+        # Refund ledger correctly kept one row).
+        self.assertEqual(PaymentEvent.objects.count(), 1)
         self.assertEqual(Refund.objects.count(), 1)
         refund = Refund.objects.get()
         self.assertEqual(refund.gateway_refund_id, "rfnd_DUP")
@@ -1636,6 +1897,83 @@ class RefundEventTests(WebhookTestCase):
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
         self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def test_incomplete_then_complete_refund_notice_both_record(self):
+        # Devin #147: amount/currency in the dedup key separates an
+        # amount-less notice from the complete one that supersedes it.
+        order = self.make_pending_order(gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+
+        def notice(with_amount):
+            entity = {
+                "id": "rfnd_COMP",
+                "payment_id": "pay_TEST9",
+                "status": "processed",
+            }
+            if with_amount:
+                entity.update({"amount": 120050, "currency": "INR"})
+            return {
+                "event": "payment.refunded",
+                "payload": {"refund": {"entity": entity}},
+            }
+
+        self.assertEqual(
+            self.deliver(notice(False), event_id="evt_RFND_INCOMPLETE").status_code, 200
+        )
+        self.assertEqual(Refund.objects.count(), 0)
+        self.assertEqual(
+            self.deliver(notice(True), event_id="evt_RFND_COMPLETE").status_code, 200
+        )
+
+        self.assertEqual(PaymentEvent.objects.count(), 2)
+        self.assertEqual(Refund.objects.count(), 1)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+        replay = self.deliver(notice(True), event_id="evt_RFND_COMPLETE2")
+        self.assertEqual(replay.json()["status"], "duplicate")
+        self.assertEqual(PaymentEvent.objects.count(), 2)
+        self.assertEqual(Refund.objects.count(), 1)
+
+    def test_distinct_refunds_for_the_same_payment_are_not_deduped(self):
+        # The dedup key includes the provider refund id: two different
+        # refunds against one payment are two facts, not a replay.
+        order = self.make_pending_order(gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+
+        def refund_body(refund_id):
+            return {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": refund_id,
+                            "payment_id": "pay_TEST9",
+                            "amount": 10000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            }
+
+        self.assertEqual(
+            self.deliver(refund_body("rfnd_PART_A"), event_id="evt_RFND_A").status_code,
+            200,
+        )
+        self.assertEqual(
+            self.deliver(refund_body("rfnd_PART_B"), event_id="evt_RFND_B").status_code,
+            200,
+        )
+
+        self.assertEqual(PaymentEvent.objects.count(), 2)
+        self.assertEqual(Refund.objects.count(), 2)
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("1000.50"))
 
     def test_a_webhook_echo_adopts_the_pending_refund_reservation(self):
         order = self.make_pending_order(gateway_payment="pay_TEST9")
@@ -2355,7 +2693,7 @@ class WebhookCouponUsageTests(WebhookTestCase):
         coupon.refresh_from_db()
         self.assertEqual(coupon.used_count, 0)
 
-    def test_two_webhook_confirmed_orders_consume_two_uses_of_one_code(self):
+    def test_two_webhook_captures_against_a_limit_of_one_increment_once(self):
         coupon = self.make_coupon(code="SINGLEUSE", usage_limit=1)
         first = self.make_pending_order()
         self.add_item(first, quantity=1)
@@ -2363,7 +2701,7 @@ class WebhookCouponUsageTests(WebhookTestCase):
         second = self.make_pending_order(
             gateway_order="order_TEST10", username="second-buyer"
         )
-        self.add_item(second, quantity=1)
+        second_product = self.add_item(second, quantity=1)
         self.attach_coupon(second, coupon)
 
         self.deliver(self.capture_event(first))
@@ -2373,8 +2711,22 @@ class WebhookCouponUsageTests(WebhookTestCase):
         )
 
         coupon.refresh_from_db()
-        self.assertEqual(coupon.used_count, 2)
-        self.assertEqual(PaymentEvent.objects.count(), 2)
+        self.assertEqual(coupon.used_count, 1)
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_TEST0001").outcome,
+            PaymentEvent.Outcome.APPLIED,
+        )
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_SECOND").outcome,
+            PaymentEvent.Outcome.REFUSED,
+        )
+        second.refresh_from_db()
+        # The money is captured and held for reconciliation/refund; it is
+        # no longer a silently pending, unreferenced charge.
+        self.assertEqual(second.payment_status, "captured")
+        self.assertEqual(second.razorpay_payment_id, "pay_TEST10")
+        second_product.refresh_from_db()
+        self.assertEqual(second_product.stock, 10)
 
     def test_an_order_without_a_coupon_consumes_nothing(self):
         order = self.make_pending_order()
@@ -2471,6 +2823,24 @@ class SaleCommitCouponTests(WebhookTestCase):
         coupon.refresh_from_db()
         self.assertEqual(coupon.used_count, 1)
 
+    def test_a_capture_past_the_limit_raises_before_any_mutation(self):
+        order = self.make_pending_order()
+        coupon = self.make_coupon(code="FULL", usage_limit=1, used_count=1)
+        product = self.add_item(order, quantity=2)
+        self.attach_coupon(order, coupon)
+
+        with self.assertRaises(CouponUsageExceeded) as caught:
+            commit_order_sale(order)
+
+        self.assertEqual(caught.exception.coupon_id, coupon.pk)
+        self.assertEqual(caught.exception.used_count, 1)
+        self.assertEqual(caught.exception.usage_limit, 1)
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 1)
+        product.refresh_from_db()
+        self.assertEqual(product.stock, 10)
+        self.assertEqual(StockMovement.objects.count(), 0)
+
     def test_a_reused_coupon_is_consumed_per_sale_not_once_ever(self):
         coupon = self.make_coupon(code="REUSABLE")
         first = self.make_pending_order()
@@ -2509,15 +2879,22 @@ class SaleCommitCouponTests(WebhookTestCase):
         )
 
 
-class CouponOverLimitAuditTests(WebhookTestCase):
-    """The consumption in commit_order_sale is deliberately not a gate; what is missing is a trace an operator can see for an over-limit redemption."""
+class CouponCaptureLimitTests(WebhookTestCase):
+    """A capture may never push a coupon past its usage limit: the sale
+    writer refuses it before the increment and the webhook records the
+    refusal instead of an over-limit redemption."""
 
     def over_limit_events(self):
         return AuditEvent.objects.filter(
             event_type=AuditEvent.EventType.PAYMENT_COUPON_OVER_LIMIT
         )
 
-    def test_a_capture_within_the_limit_writes_no_over_limit_audit_row(self):
+    def invalid_coupon_events(self):
+        return AuditEvent.objects.filter(
+            event_type=AuditEvent.EventType.PAYMENT_COUPON_INVALID
+        )
+
+    def test_a_capture_within_the_limit_writes_no_refusal_row(self):
         order = self.make_pending_order()
         coupon = self.make_coupon(code="WITHIN1", usage_limit=1)
         self.add_item(order, quantity=1)
@@ -2528,99 +2905,128 @@ class CouponOverLimitAuditTests(WebhookTestCase):
         self.assertEqual(response.status_code, 200)
         coupon.refresh_from_db()
         self.assertEqual(coupon.used_count, 1)
+        self.assertEqual(self.invalid_coupon_events().count(), 0)
         self.assertEqual(self.over_limit_events().count(), 0)
 
-    def test_a_capture_past_the_limit_records_exactly_one_audit_row(self):
-        # The limit was already spent when this capture landed: the increment pushes 1 -> 2 past a
-        # limit of 1, and the row carries everything an operator needs.
+    def test_a_capture_that_exactly_reaches_the_limit_is_allowed(self):
         order = self.make_pending_order()
-        coupon = self.make_coupon(code="OVER1", usage_limit=1, used_count=1)
+        coupon = self.make_coupon(code="EXACT2", usage_limit=2, used_count=1)
         self.add_item(order, quantity=1)
-        self.attach_coupon(order, coupon)
-
-        self.deliver(self.capture_event(order))
-
-        coupon.refresh_from_db()
-        self.assertEqual(coupon.used_count, 2)
-        event = self.over_limit_events().get()
-        self.assertEqual(event.category, AuditEvent.Category.PAYMENT)
-        self.assertEqual(event.order, order)
-        self.assertEqual(event.detail["coupon_code"], "OVER1")
-        self.assertEqual(event.detail["used_count"], 2)
-        self.assertEqual(event.detail["usage_limit"], 1)
-        self.assertEqual(event.detail["prevention"], "recorded_not_prevented")
-
-    def test_the_over_limit_capture_still_succeeds(self):
-        order = self.make_pending_order()
-        coupon = self.make_coupon(code="STILLGO", usage_limit=1, used_count=1)
-        product = self.add_item(order, quantity=2)
         self.attach_coupon(order, coupon)
 
         response = self.deliver(self.capture_event(order))
 
         self.assertEqual(response.status_code, 200)
-        order.refresh_from_db()
-        self.assertEqual(order.payment_status, "captured")
-        product.refresh_from_db()
-        self.assertEqual(product.stock, 8)
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 2)
         self.assertEqual(
             PaymentEvent.objects.get(event_id="evt_TEST0001").outcome,
             PaymentEvent.Outcome.APPLIED,
         )
-        self.assertEqual(self.over_limit_events().count(), 1)
+        self.assertEqual(self.invalid_coupon_events().count(), 0)
+        self.assertEqual(self.over_limit_events().count(), 0)
 
-    def test_the_over_limit_audit_row_rolls_back_with_the_capture(self):
+    def test_a_capture_past_the_limit_is_refused_and_audited(self):
         order = self.make_pending_order()
-        coupon = self.make_coupon(code="ROLLBK", usage_limit=1, used_count=1)
+        coupon = self.make_coupon(code="OVER1", usage_limit=1, used_count=1)
         product = self.add_item(order, quantity=1)
         self.attach_coupon(order, coupon)
 
-        class _CaptureRolledBack(Exception):
-            pass
+        response = self.deliver(self.capture_event(order))
 
-        with self.assertRaises(_CaptureRolledBack):
-            with transaction.atomic():
-                commit_order_sale(order)
-                raise _CaptureRolledBack
-
-        self.assertEqual(self.over_limit_events().count(), 0)
+        # The delivery itself is recorded; the capture is refused.
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_TEST0001").outcome,
+            PaymentEvent.Outcome.REFUSED,
+        )
         coupon.refresh_from_db()
         self.assertEqual(coupon.used_count, 1)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
         product.refresh_from_db()
         self.assertEqual(product.stock, 10)
 
-    def test_a_faulting_audit_write_never_breaks_the_capture(self):
-        # The never-raise contract: the audit sink going down is a monitoring failure, not a reason to
-        # roll back captured money.
-        order = self.make_pending_order()
-        coupon = self.make_coupon(code="SINKDOWN", usage_limit=1, used_count=1)
-        product = self.add_item(order, quantity=2)
-        self.attach_coupon(order, coupon)
-        original = AuditEvent.record
-
-        def selective_explode(event_type, *args, **kwargs):
-            if str(event_type) == str(AuditEvent.EventType.PAYMENT_COUPON_OVER_LIMIT):
-                raise RuntimeError("audit sink is down")
-            return original(event_type, *args, **kwargs)
-
-        with patch.object(AuditEvent, "record", staticmethod(selective_explode)):
-            with self.assertLogs("orders.inventory", level="ERROR") as logs:
-                response = self.deliver(self.capture_event(order))
-
-        self.assertIn(
-            "over-limit coupon redemption audit write failed",
-            "\n".join(logs.output),
-        )
-        self.assertEqual(response.status_code, 200)
-        order.refresh_from_db()
-        self.assertEqual(order.payment_status, "captured")
-        product.refresh_from_db()
-        self.assertEqual(product.stock, 8)
-        coupon.refresh_from_db()
-        self.assertEqual(coupon.used_count, 2)
+        event = self.invalid_coupon_events().get()
+        self.assertEqual(event.category, AuditEvent.Category.PAYMENT)
+        self.assertEqual(event.order, order)
+        self.assertEqual(event.detail["coupon_id"], coupon.pk)
+        self.assertEqual(event.detail["reason"], "usage_limit_reached")
+        self.assertEqual(event.detail["settlement"], "held_for_refund")
+        self.assertEqual(event.detail["used_count"], 1)
+        self.assertEqual(event.detail["usage_limit"], 1)
         self.assertEqual(self.over_limit_events().count(), 0)
 
-    def test_the_second_burn_of_a_single_use_code_records_the_over_limit(self):
+    def test_an_expired_hold_yields_the_slot_to_a_valid_hold(self):
+        """A lapsed hold is best-effort: the order admitted after it has
+        priority, so the late payment cannot take the freed slot."""
+        coupon = self.make_coupon(code="PRIORITY", usage_limit=1)
+        expired = self.make_pending_order(username="expired-buyer")
+        self.add_item(expired, quantity=1)
+        self.attach_coupon(expired, coupon)
+        Order.objects.filter(pk=expired.pk).update(
+            created_at=timezone.now() - timedelta(seconds=settings.RESERVATION_TTL + 1)
+        )
+        valid = self.make_pending_order(
+            gateway_order="order_TEST10", username="valid-buyer"
+        )
+        self.add_item(valid, quantity=1)
+        self.attach_coupon(valid, coupon)
+
+        self.deliver(self.capture_event(expired))
+        self.deliver(
+            self.capture_event(valid, payment_id="pay_TEST10"),
+            event_id="evt_SECOND",
+        )
+
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 1)
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_TEST0001").outcome,
+            PaymentEvent.Outcome.REFUSED,
+        )
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_SECOND").outcome,
+            PaymentEvent.Outcome.APPLIED,
+        )
+        expired.refresh_from_db()
+        self.assertEqual(expired.payment_status, "captured")
+        valid.refresh_from_db()
+        self.assertEqual(valid.payment_status, "captured")
+
+    def test_an_expired_hold_can_capture_when_no_valid_hold_took_the_slot(self):
+        coupon = self.make_coupon(code="LATEOK", usage_limit=1)
+        order = self.make_pending_order()
+        self.add_item(order, quantity=1)
+        self.attach_coupon(order, coupon)
+        Order.objects.filter(pk=order.pk).update(
+            created_at=timezone.now() - timedelta(seconds=settings.RESERVATION_TTL + 1)
+        )
+
+        self.deliver(self.capture_event(order))
+
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 1)
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_TEST0001").outcome,
+            PaymentEvent.Outcome.APPLIED,
+        )
+
+    def test_the_refused_capture_releases_the_stock_hold(self):
+        order = self.make_pending_order()
+        coupon = self.make_coupon(code="HOLDREL", usage_limit=1, used_count=1)
+        product = self.add_item(order, quantity=2)
+        self.attach_coupon(order, coupon)
+        hold = self.hold_for(order, product, quantity=2)
+
+        self.deliver(self.capture_event(order))
+
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, StockReservation.Status.RELEASED)
+
+    def test_the_second_capture_of_a_single_use_code_is_refused(self):
         coupon = self.make_coupon(code="DOUBLEBURN", usage_limit=1)
         first = self.make_pending_order()
         self.add_item(first, quantity=1)
@@ -2638,12 +3044,73 @@ class CouponOverLimitAuditTests(WebhookTestCase):
         )
 
         coupon.refresh_from_db()
-        self.assertEqual(coupon.used_count, 2)
-        event = self.over_limit_events().get()
+        self.assertEqual(coupon.used_count, 1)
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_TEST0001").outcome,
+            PaymentEvent.Outcome.APPLIED,
+        )
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_BURN2").outcome,
+            PaymentEvent.Outcome.REFUSED,
+        )
+        event = self.invalid_coupon_events().get()
         self.assertEqual(event.order, second)
-        self.assertEqual(event.detail["coupon_code"], "DOUBLEBURN")
-        self.assertEqual(event.detail["used_count"], 2)
-        self.assertEqual(event.detail["usage_limit"], 1)
+        self.assertEqual(event.detail["coupon_id"], coupon.pk)
+        self.assertEqual(self.over_limit_events().count(), 0)
+
+    def test_an_early_refund_is_reconciled_when_a_coupon_refused_capture_binds(self):
+        # task: T-20261210-006 — the refund delivery lands before the
+        # payment is bound, so it is recorded without a ledger row; the
+        # coupon-refused (held) capture binds the payment and must
+        # reconcile that recorded refund in the same transaction.
+        order = self.make_pending_order(
+            total="1000.00", gateway_order="order_HELD_EARLY", gateway_payment=None
+        )
+        coupon = self.make_coupon(code="HELDEARLY", usage_limit=1, used_count=1)
+        self.add_item(order, quantity=1)
+        self.attach_coupon(order, coupon)
+
+        early = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_HELD_EARLY",
+                            "payment_id": "pay_HELD_EARLY",
+                            "amount": 20000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_HELD_EARLY",
+        )
+
+        self.assertEqual(early.status_code, 200)
+        self.assertFalse(Refund.objects.exists())
+
+        captured = self.deliver(
+            self.capture_event(order, payment_id="pay_HELD_EARLY", amount_minor=100000),
+            event_id="evt_CAPTURE_HELD_EARLY",
+        )
+
+        self.assertEqual(captured.status_code, 200)
+        self.assertEqual(
+            PaymentEvent.objects.get(event_id="evt_CAPTURE_HELD_EARLY").outcome,
+            PaymentEvent.Outcome.REFUSED,
+        )
+        self.assertEqual(Refund.objects.count(), 1)
+        refund = Refund.objects.get()
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_HELD_EARLY")
+        self.assertEqual(refund.amount, Decimal("200.00"))
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(order.razorpay_payment_id, "pay_HELD_EARLY")
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("800.00"))
 
 
 class SaleCommitServiceTests(WebhookTestCase):

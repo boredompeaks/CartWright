@@ -1,7 +1,8 @@
 """Checkout: the order lifecycle's opening move, plus the guest order read and
-the public coupon preview. Checkout is account-only, so an anonymous submission
-gets one uniform refusal before anything is read or written; order creation owns
-both collapse guards (duplicate window and header-keyed idempotency)."""
+the public coupon preview. A signed-in customer checks out as themselves; an
+anonymous caller becomes a guest order identified by a canonical ``guest_email``
+and a one-time bearer token. Order creation owns both collapse guards (duplicate
+window and header-keyed idempotency)."""
 
 import logging
 import secrets
@@ -11,6 +12,8 @@ from functools import wraps
 
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -31,7 +34,21 @@ from products.models import StockReservation
 # cost stays out of the client's hands.
 from shipping.pricing import ShippingUnavailable, quote_shipping
 
-from ..inventory import StockUnavailable, lock_available_products
+from ..access import (
+    GUEST_TOKEN_HEADER as GUEST_TOKEN_HEADER,
+)
+from ..access import (
+    GUEST_TOKEN_MAX_LENGTH,
+    guest_token,
+    order_not_found,
+    owns_order,
+    resolve_owned_order,
+)
+from ..inventory import (
+    StockUnavailable,
+    lock_available_products,
+    valid_coupon_hold_count,
+)
 from ..maintenance import maintenance_active
 from ..models import Coupon, Order, OrderItem, OrderStatusEvent
 from ..serializers import CouponPreviewSerializer, OrderSerializer, money_string
@@ -100,6 +117,12 @@ class _CouponUsageUnavailable(Exception):
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 IDEMPOTENCY_KEY_MAX_LENGTH = 128
 
+# Guest orders placed by this browser session. Checkout stores the ids beside
+# the session cart so a retry from the same browser can prove it placed the
+# order without replaying the guest token; a fresh session cannot.
+GUEST_ORDER_SESSION_KEY = "guest_order_ids"
+GUEST_ORDER_SESSION_LIMIT = 20
+
 
 def _object_body(data):
     """The write body as a dict, or ``{}`` when it is not a JSON object. A
@@ -108,18 +131,17 @@ def _object_body(data):
     return data if isinstance(data, dict) else {}
 
 
-# The guest read credential is a header, never a query param: URLs leak into
-# access logs, history and Referer.
-GUEST_TOKEN_HEADER = "X-Guest-Order-Token"
-
-# Anything wider than the matched column (64) is refused before the index.
-GUEST_TOKEN_MAX_LENGTH = 64
+# The guest read credential lives in ``orders.access`` beside the ownership
+# rule; the header name and width are re-exported from this module because the
+# rest of the suite imports them here.
 
 
 def _guest_checkout_refused():
-    """The ONE answer every anonymous checkout submission gets. The gate runs
-    before any read or write, and one body for every reason keeps a caller from
-    probing which inputs a guest path accepts."""
+    """Retained for the ``orders.views`` package re-export.
+
+    The anonymous door now asks for a guest email instead of refusing every
+    submission, so nothing on the checkout path calls this.
+    """
     return Response(
         {
             "error": (
@@ -150,16 +172,14 @@ def _guest_lookup_miss():
     """The one answer every guest lookup failure gets: identical for a bad
     token, an unknown number and somebody else's order, so the endpoint is not
     an order-existence oracle."""
-    return Response(
-        {"error": "Order not found"},
-        status=status.HTTP_404_NOT_FOUND,
-    )
+    return order_not_found()
 
 
-def _checkout_response(order, status_code):
-    """The checkout body, with no guest credential to disclose:
-    ``OrderSerializer`` never carries ``guest_token``."""
-    return Response(OrderSerializer(order).data, status=status_code)
+def _checkout_response(order, status_code, include_guest_token=False):
+    """The checkout body. The guest credential is disclosed only when the
+    minting 201 opts in; every collapse/replay answer omits it."""
+    context = {"include_guest_token": True} if include_guest_token else {}
+    return Response(OrderSerializer(order, context=context).data, status=status_code)
 
 
 # Must stay in step with create_order's required_fields (same payload).
@@ -296,7 +316,7 @@ def _resolve_checkout_cart(request):
             Response({"error": "Cart not found"}, status=status.HTTP_404_NOT_FOUND),
         )
 
-    cart_items = cart.items.select_related("product").all()
+    cart_items = cart.items.select_related("product", "variant").all()
 
     if not cart_items.exists():
         return (
@@ -345,6 +365,76 @@ def _validate_checkout_payload(body):
     return None
 
 
+def _canonical_guest_email(body):
+    """The guest's canonical identity, or the 400 that refuses the submission.
+
+    task: T-20261120-006
+    The same whitespace/case shape must dedupe across sessions, so the identity
+    is ``strip().lower()`` before validation. The 254-char column is refused
+    here, otherwise SQLite accepts a value Postgres rejects at insert time.
+    """
+    raw = body.get("guest_email")
+    email = str(raw).strip().lower() if raw is not None else ""
+
+    if not email:
+        return None, Response(
+            {"error": "guest_email is required"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    length_rejection = _field_length_rejection("guest_email", email)
+    if length_rejection is not None:
+        return None, length_rejection
+
+    try:
+        validate_email(email)
+    except ValidationError:
+        return None, Response(
+            {"error": "Enter a valid email address."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    return email, None
+
+
+def _public_unit_price(product):
+    """The price the public product serializer derives for ``product``.
+
+    task: T-20261206-002
+    Checkout must charge what the catalogue/cart shows, so it reads the same
+    active-variant minimum as ``ProductSerializer.get_price`` instead of the
+    legacy ``products.price`` column. A product with no variant row at all is
+    the pre-variant legacy shape and keeps its column price; a product whose
+    variants exist but expose no price has no public price and is not
+    sellable.
+    """
+    variants = list(product.variants.all())
+    prices = [
+        variant.price
+        for variant in variants
+        if variant.is_active and variant.price is not None
+    ]
+    if prices:
+        return min(prices)
+    if not variants:
+        return product.price
+    return None
+
+
+def _cart_line_variant_unavailable(cart_item):
+    """True when the line names a retired or foreign variant.
+
+    task: T-20261206-002
+    A cart row may outlive the variant it was added for. The parent product can
+    still be on sale through another variant, so the line itself must be
+    refused; a legacy line with no variant keeps the product-level answer.
+    """
+    variant = cart_item.variant
+    if variant is None:
+        return False
+    return variant.product_id != cart_item.product_id or not variant.is_active
+
+
 def _scan_cart_lines(cart_items):
     """Collect delisted products, short lines and the merchandise subtotal.
 
@@ -365,17 +455,38 @@ def _scan_cart_lines(cart_items):
     line itself is deliberately left in the cart: removal is the customer's
     call -- they see the line and the refusal names it -- and a relist makes
     the line buyable again without the customer having to rebuild the cart.
+
+    task: T-20261206-002
+    A retired variant gets the same uniform refusal as a delisted product.
+    The subtotal uses the public variant-derived price, so the order total,
+    coupon math, and the OrderItem snapshots cannot disagree with the
+    catalogue/cart price.
+
+    task: T-20261210-006
+    The resolved unit price per cart line is returned beside the subtotal
+    so the order writer snapshots the price this scan charged at, never a
+    second read that a mid-checkout catalogue edit could move.
     """
     unavailable = []
 
     delisted = []
 
     subtotal_amount = Decimal("0.00")
+    unit_prices = {}
 
     for cart_item in cart_items:
         product = cart_item.product
 
         if not product.is_active:
+            delisted.append(product)
+            continue
+
+        if _cart_line_variant_unavailable(cart_item):
+            delisted.append(product)
+            continue
+
+        price = _public_unit_price(product)
+        if price is None:
             delisted.append(product)
             continue
 
@@ -388,9 +499,10 @@ def _scan_cart_lines(cart_items):
                 }
             )
 
-        subtotal_amount += product.price * cart_item.quantity
+        subtotal_amount += price * cart_item.quantity
+        unit_prices[cart_item.id] = price
 
-    return delisted, unavailable, subtotal_amount
+    return delisted, unavailable, subtotal_amount, unit_prices
 
 
 def _cart_line_rejection(delisted, unavailable):
@@ -570,6 +682,10 @@ def _reserve_coupon(coupon, order):
     still hold the coupon. Those rows ARE the reservations, so a rollback
     releases the slot without restoring a counter, and ``used_count`` stays
     the capture-time record of redemptions that the audit path reads.
+
+    A hold is bounded by the stock-reservation window and counts only orders
+    that can still capture: a captured order is already in ``used_count``,
+    and an abandoned pending one stops holding once its window lapses.
     """
     if coupon is None:
         return
@@ -580,26 +696,104 @@ def _reserve_coupon(coupon, order):
     if locked_coupon.usage_limit is None:
         return
 
-    held_by_other_orders = (
-        Order.objects.filter(coupon_id=locked_coupon.pk)
-        .exclude(pk=order.pk)
-        .exclude(status="cancelled")
-        .count()
-    )
-    if (
-        held_by_other_orders >= locked_coupon.usage_limit
-        or locked_coupon.used_count >= locked_coupon.usage_limit
-    ):
+    # A hold is an order that can still capture, so it has the same bounded
+    # life as the stock reservation minted beside it: an abandoned pending
+    # order stops consuming a slot once the window lapses, with no admin
+    # action. Captured orders are not holds -- used_count is their record --
+    # and a cancelled checkout holds nothing. The capture-time gate in
+    # commit_order_sale gives live holds priority over a lapsed one, so an
+    # aged order that later pays cannot take a slot a later checkout was
+    # admitted for.
+    held_by_other_orders = valid_coupon_hold_count(locked_coupon, exclude_order=order)
+    if locked_coupon.used_count + held_by_other_orders >= locked_coupon.usage_limit:
         raise _CouponUsageUnavailable
 
 
-def _collapse_onto_duplicate(duplicate, idempotency_key, user):
+def _remember_guest_order(request, order):
+    """Record that this browser session placed ``order``.
+
+    task: T-20261206-002
+    The guest token is the portable credential; this session-scoped list is
+    the equivalent proof for a same-browser retry that does not re-send it.
+    """
+    placed = list(request.session.get(GUEST_ORDER_SESSION_KEY, []))
+    if order.id not in placed:
+        placed.append(order.id)
+        request.session[GUEST_ORDER_SESSION_KEY] = placed[-GUEST_ORDER_SESSION_LIMIT:]
+
+
+def _guest_replay_proof(user, request, order, cart):
+    """Whether a guest replay may disclose ``order``.
+
+    task: T-20261206-002
+    The email in the body is not a credential: it only selects which guest
+    rows are candidates. Disclosure needs the order's token, or proof that
+    this browser session placed the order (the ids recorded at checkout, or
+    the cart binding for orders placed before the session list existed).
+    Account replays are authenticated by the user row.
+    """
+    if user is not None:
+        return True
+    if request is None:
+        # Compatibility for direct helper callers; production always passes
+        # the request whose ownership rule is being enforced.
+        return True
+    if owns_order(request, order):
+        return True
+    if cart is not None and cart.order_id == order.id:
+        return True
+    placed = request.session.get(GUEST_ORDER_SESSION_KEY, [])
+    return order.id in placed
+
+
+def _guest_replay_refused(user, request, order, cart):
+    """Whether a guest replay must be refused without disclosure.
+
+    task: T-20261206-002
+    One predicate so the dedup, adoption and keyed-replay guards cannot drift
+    apart on who may see an existing guest order.
+    """
+    return user is None and not _guest_replay_proof(user, request, order, cart)
+
+
+def _bind_key_if_keyless(duplicate, idempotency_key):
+    """Conditional UPDATE that binds a key only while the row is keyless.
+
+    task: T-20261206-002
+    """
+    bound = Order.objects.filter(pk=duplicate.pk, idempotency_key__isnull=True).update(
+        idempotency_key=idempotency_key
+    )
+    if bound:
+        duplicate.idempotency_key = idempotency_key
+
+
+def _collapse_onto_duplicate(
+    duplicate, idempotency_key, user, owner=None, request=None, cart=None
+):
     """The 200 collapse for a duplicate, and the key adoption it may need.
 
     Returns None when the submission must continue to the keyed probe and
     creation.
+
+    task: T-20261206-002
+    A guest duplicate is disclosed only to its token holder or to the session
+    that placed it; a cross-session caller with only the email gets the same
+    uniform miss as any other non-owner.
     """
+    if owner is None:
+        # Compatibility for a direct account-path caller (the train-2 log pin
+        # drives this helper with the account user); production callers pass
+        # the owner scope explicitly.
+        owner = {"user": user}
     if idempotency_key is None:
+        if _guest_replay_refused(user, request, duplicate, cart):
+            logger.info(
+                "Checkout dedup: guest replay of order %s refused (no proof)",
+                duplicate.id,
+            )
+            return order_not_found()
+
         # Benign double-submit retry, so INFO: a WARNING here would
         # spam the log on every impatient re-click (same judgement
         # as verify_payment's already-processed skip).
@@ -621,41 +815,77 @@ def _collapse_onto_duplicate(duplicate, idempotency_key, user):
     # candidate. A candidate another key already owns is a
     # different submission, so it falls through to the keyed probe
     # (and creation) instead of resolving this key to that order.
+    #
+    # task: T-20261210-006
+    # That fall-through must happen before the ownership check: a
+    # candidate bound to a different key is never disclosed or adopted
+    # here, so a cross-session caller naming its own key needs no proof
+    # against it. The proof guard below still covers the keyless
+    # adoption and same-key replay cases, and _replay_by_key re-checks
+    # proof when the submitted key itself matches.
+    if duplicate.idempotency_key not in (None, idempotency_key):
+        return None
+
+    if _guest_replay_refused(user, request, duplicate, cart):
+        logger.info(
+            "Checkout idempotency: guest replay of order %s refused (no proof)",
+            duplicate.id,
+        )
+        return order_not_found()
+
     if duplicate.idempotency_key is None:
-        User.objects.select_for_update().get(pk=user.pk)
+        # task: T-20261120-006
+        # An account serializes key adoption on its user row. A guest has no
+        # user row to lock (and must never lock one anonymously); its cart row
+        # is already locked, while the (guest_email, key) unique constraint is
+        # the cross-session authority.
+        if user is not None:
+            User.objects.select_for_update().get(pk=user.pk)
+
         duplicate.refresh_from_db(fields=["idempotency_key"])
 
         # task: IDEM-20261117-local-001
-        # The user-row lock excludes every other keyed writer, so
-        # a key that already owns an order is read here, never
-        # re-bound: the keyed probe that follows answers with that order.
+        # The user-row lock excludes every other keyed writer, so a key that
+        # already owns an order is read here, never re-bound: the keyed probe
+        # that follows answers with that order.
         if duplicate.idempotency_key is None and not (
-            Order.objects.filter(user=user, idempotency_key=idempotency_key).exists()
+            Order.objects.filter(**owner, idempotency_key=idempotency_key).exists()
         ):
-            duplicate.idempotency_key = idempotency_key
-            duplicate.save(update_fields=["idempotency_key"])
+            _bind_key_if_keyless(duplicate, idempotency_key)
 
     return None
 
 
-def _replay_by_key(user, owner, idempotency_key):
+def _replay_by_key(
+    user, owner, idempotency_key, cart_items, coupon, body, request=None, cart=None
+):
     """The keyed-replay collapse: the 200 when this key already owns an order.
 
-    [R-9.3.14]/[R-9.3.19] SPEC-9-01: key-based replay collapse. The user
-    row is locked first so two cross-session submissions carrying the same
-    key serialize here -- the loser's probe runs only after the winner
+    [R-9.3.14]/[R-9.3.19] SPEC-9-01: key-based replay collapse. An authenticated
+    caller's user row is locked first so two cross-session submissions carrying
+    the same key serialize here -- the loser's probe runs only after the winner
     committed, which makes the probe-then-bind race-free (the
-    (user, idempotency_key) unique constraint stays the last-resort
-    authority). This composes behind the SPEC-21-1 guard that runs before
-    it, which stays the first line of defence for keyless same-session
-    double-clicks: a keyed replay collapses onto the original order
-    regardless of payload drift, the dedup window, or a settled first
-    attempt, and never mints a second order_number.
+    (user, idempotency_key) unique constraint stays the last-resort authority).
+    This composes behind the SPEC-21-1 guard that runs before it, which stays
+    the first line of defence for keyless same-session double-clicks: an account
+    keyed replay collapses onto the original order regardless of payload drift,
+    the dedup window, or a settled first attempt, and never mints a second
+    order_number.
+
+    A guest key still names one purchase attempt, so a replay whose cart,
+    coupon, shipping payload or delivery option differs is a 409 conflict
+    instead of collapsing onto the original order. The caller already holds the
+    guest's cart-row lock, and there is no anonymous user row to lock.
+
+    task: T-20261206-002
+    For a guest, the key and email are not proof of ownership: disclosure
+    requires the token or the session whose cart was bound to the replay.
     """
     if idempotency_key is None:
         return None
 
-    User.objects.select_for_update().get(pk=user.pk)
+    if user is not None:
+        User.objects.select_for_update().get(pk=user.pk)
 
     replay = (
         Order.objects.filter(**owner, idempotency_key=idempotency_key)
@@ -664,12 +894,23 @@ def _replay_by_key(user, owner, idempotency_key):
     )
 
     if replay is not None:
-        # An authenticated caller proved who they are at login,
-        # so (user, key) is a strong pair and SPEC-9-01's
-        # "collapse regardless of payload drift" stands for
-        # them. (The keyed GUEST branch that additionally
-        # demanded whole-purchase agreement died with the
-        # TIER1-GUEST-DEADEND refusal.)
+        # task: T-20261206-002
+        if _guest_replay_refused(user, request, replay, cart):
+            logger.info(
+                "Checkout idempotency: guest replay of order %s refused (no proof)",
+                replay.id,
+            )
+            return order_not_found()
+
+        # task: T-20261120-006
+        if user is None and not _same_purchase(replay, cart_items, coupon, body):
+            return Response(
+                {"error": "idempotency_key_conflict"},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        # A guest's (email, key) pair proves no account identity, so only a
+        # whole-purchase match above makes this the same submission.
         #
         # Benign keyed retry, so INFO: same judgement as the dedup
         # guard's collapse log above.
@@ -765,7 +1006,8 @@ def _price_delivery(user, body, cart_items, coupon, merchandise_total):
             "Checkout priced with NO shipping charge for user=%s: the store "
             "has no active shipping method configured (seed one with "
             "`manage.py seed_shipping_methods` to start charging)",
-            user.pk,  # task: T-20261118-009: pk, not username
+            # task: T-20261118-009: pk, not username; a guest has no user row.
+            user.pk if user is not None else "guest",
         )
     total_amount = quantize_money(merchandise_total + shipping_amount)
 
@@ -779,14 +1021,14 @@ def _price_delivery(user, body, cart_items, coupon, merchandise_total):
 
 
 def _create_order_row(user, guest_email, body, coupon, discount_amount, shipping):
-    """Mint the order row, retrying lost order-number races in savepoints.
+    """Mint the order row, retrying lost number/token races in savepoints.
 
-    [R-8.4] The order number is minted inside the caller's atomic block, so
-    a rolled-back checkout never burns a number. Each attempt runs in a
-    savepoint: a lost race (another connection committed the same candidate
-    first) rolls back only the failed insert and the next turn regenerates
-    from committed state. Same-session replays never reach this loop -- the
-    dedup guard above returns first.
+    [R-8.4] The order number and, for a guest, the retrieval token are minted
+    inside the caller's atomic block, so a rolled-back checkout never burns
+    either. Each attempt runs in a savepoint: a lost race (another connection
+    committed the same candidate) rolls back only the failed insert and the next
+    turn regenerates from committed state. Same-session replays never reach this
+    loop -- the dedup guard above returns first.
     """
     (
         _quote,
@@ -797,15 +1039,21 @@ def _create_order_row(user, guest_email, body, coupon, discount_amount, shipping
     ) = shipping
     for attempt in range(ORDER_NUMBER_ATTEMPTS):
         candidate = _generate_order_number()
+        # task: T-20261120-006
+        # 32 random bytes -> a 43-char URL-safe bearer credential. Regenerated
+        # on every attempt, so a unique-token collision retries in the same
+        # savepoint that rolls back the failed insert.
+        guest_token = secrets.token_urlsafe(32) if user is None else None
         try:
             with transaction.atomic():
                 order = Order.objects.create(
                     user=user,
                     # The two-owner constraint: an account row carries
                     # the empty guest_email (never NULL) and no
-                    # guest_token (TIER1-GUEST-DEADEND: no token is
-                    # ever minted while the refusal stands).
+                    # guest_token; a guest row carries its canonical email
+                    # and the freshly minted token.
                     guest_email=guest_email,
+                    guest_token=guest_token,
                     full_name=body.get("full_name"),
                     phone=body.get("phone"),
                     address=body.get("address"),
@@ -821,9 +1069,9 @@ def _create_order_row(user, guest_email, body, coupon, discount_amount, shipping
                     order_number=candidate,
                 )
         except IntegrityError:
-            # Lost the number race: the unique constraint rejected the
-            # candidate, so the savepoint above rolled the failed
-            # insert back and this transaction stays usable for the
+            # Lost the number (or guest-token) race: a unique constraint
+            # rejected the candidate, so the savepoint above rolled the
+            # failed insert back and this transaction stays usable for the
             # retry. The bound is a safety net, not the expected path:
             # one retry converges because the collision window is a
             # single insert.
@@ -842,9 +1090,7 @@ def _record_order_status_event(user, order):
     here — inside the same outer atomic block as the order row, the
     minted number, the snapshots and the key binding. A rolled-back
     checkout leaves no order and no event; the actor is the customer
-    who placed the order (OrderStatusEvent.actor stays nullable for
-    the guest rows that predate the TIER1-GUEST-DEADEND refusal,
-    like StockMovement.created_by).
+    who placed the order (NULL for a guest, like StockMovement.created_by).
     """
     OrderStatusEvent.objects.create(
         order=order,
@@ -862,27 +1108,37 @@ def _bind_order_key(order, idempotency_key):
     minted order inside this same transaction, so a later replay's
     probe above finds it and collapses. The write is an UPDATE of the
     row this transaction just created, after the probe proved no
-    committed order holds (user, key) and with the user-row lock
-    excluding a concurrent keyed writer -- so the unique constraint
-    cannot reject here.
+    committed order holds (owner, key) and with the user-row (account) or
+    cart-row (guest) lock excluding a concurrent keyed writer on the same
+    session -- so the unique constraint cannot reject here on that path.
     """
     if idempotency_key is not None:
         order.idempotency_key = idempotency_key
         order.save(update_fields=["idempotency_key"])
 
 
-def _snapshot_order_items(order, cart_items):
+def _snapshot_order_items(order, cart_items, unit_prices):
     """Freeze each cart line onto the order as an OrderItem row.
 
     Inventory, coupon usage, and cart cleanup occur only after the payment
     provider confirms this specific order, so creation snapshots what was
     bought without touching any of them.
+
+    task: T-20261206-002
+    The frozen price is the same variant-derived public price the checkout
+    total used; a named cart variant is frozen as the line's identity.
+
+    task: T-20261210-006
+    ``unit_prices`` is the scan's resolved price per cart line: the line is
+    frozen at the price the total charged, even if the catalogue moved
+    between the scan and this snapshot.
     """
     for cart_item in cart_items:
         product = cart_item.product
+        variant = cart_item.variant
         quantity = cart_item.quantity
 
-        price = product.price
+        price = unit_prices[cart_item.id]
 
         item_subtotal = price * quantity
 
@@ -890,14 +1146,11 @@ def _snapshot_order_items(order, cart_items):
             order=order,
             product=product,
             product_name=product.name,
-            # [R-8.13] Freeze the catalogue identity the customer bought:
-            # no variant-selection input exists yet (CartItem is
-            # product-only, picking rides SPEC-3-21/SPEC-6-08) and the
-            # product carries no product-level SKU, so sku snapshots
-            # empty and variant_name mirrors the product name. Set once
-            # here; no later save path mutates them.
-            sku="",
-            variant_name=product.name,
+            # A legacy product-only line keeps the empty sku and the product
+            # name; a variant-selected line freezes the variant it bought.
+            sku=variant.sku if variant is not None else "",
+            variant_name=variant.name if variant is not None else product.name,
+            variant=variant,
             price=price,
             quantity=quantity,
             subtotal=item_subtotal,
@@ -937,22 +1190,15 @@ def _record_order_trail(user, order, cart_items, coupon, shipping):
 
 
 @api_view(["POST"])
-# AllowAny is deliberate: the refusal is ours to write, not DRF's generic 401.
-# An authenticated caller is still scoped to their own orders below.
+# AllowAny is deliberate: an anonymous caller is a guest checkout, not DRF's
+# generic 401. An authenticated caller is still scoped to their own orders.
 @permission_classes([AllowAny])
-# Public mutating endpoint sharing the cart budget: checkout is the terminal
-# mutation of that same session-cart funnel.
-@throttle_scope("cart")
+@throttle_scope("checkout_guest")
 @_maintenance_gated
 def create_order(request):
 
-    # FIRST line of the body: every anonymous submission gets the one uniform
-    # refusal, before any input is read.
-    if not request.user.is_authenticated:
-        return _guest_checkout_refused()
-
-    # Same key means the SAME submission; the atomic block dedupes on (user, key).
-    # Blank means no key, since an empty value carries no submission identity.
+    # Same key means the SAME submission; the atomic block dedupes on
+    # (owner, key). Blank means no key: an empty value carries no identity.
     idempotency_key = (
         request.headers.get(IDEMPOTENCY_KEY_HEADER) or ""
     ).strip() or None
@@ -971,28 +1217,34 @@ def create_order(request):
 def _place_order(request, idempotency_key):
     """Read and validate the submission, then hand it to the atomic writer."""
 
+    body = _object_body(request.data)
+
     # [R-1.13] Who this submission belongs to, settled once and reused by
     # every writer below (dedup probe, key binding, the row, the status
     # event and the stock holds), so no two of them can disagree about it.
-    # Only an account caller is past the gate, so the owner is just the
-    # user; a body-supplied guest_email is ignored outright rather than
-    # stored (the Meta constraint allows exactly one owner per row, and an
-    # account row carries the empty guest_email, never NULL).
-    user = request.user
-    guest_email = ""
-    owner = {"user": user}
+    # An account caller ignores a body-supplied guest_email; an anonymous
+    # caller's canonical guest_email is the guest half of the owner (the
+    # Meta constraint allows exactly one owner per row).
+    if request.user.is_authenticated:
+        user = request.user
+        guest_email = ""
+        owner = {"user": user}
+    else:
+        user = None
+        guest_email, rejection = _canonical_guest_email(body)
+        if rejection is not None:
+            return rejection
+        owner = {"user__isnull": True, "guest_email": guest_email}
 
     cart, cart_items, rejection = _resolve_checkout_cart(request)
     if rejection is not None:
         return rejection
 
-    body = _object_body(request.data)
-
     rejection = _validate_checkout_payload(body)
     if rejection is not None:
         return rejection
 
-    delisted, unavailable, subtotal_amount = _scan_cart_lines(cart_items)
+    delisted, unavailable, subtotal_amount, unit_prices = _scan_cart_lines(cart_items)
 
     rejection = _cart_line_rejection(delisted, unavailable)
     if rejection is not None:
@@ -1020,6 +1272,8 @@ def _place_order(request, idempotency_key):
         discount_amount,
         merchandise_total,
         idempotency_key,
+        request,
+        unit_prices,
     )
 
 
@@ -1034,6 +1288,8 @@ def _create_order_atomically(
     discount_amount,
     merchandise_total,
     idempotency_key,
+    request,
+    unit_prices,
 ):
     """Create the order and its rows, or return the collapse/refusal response.
 
@@ -1053,11 +1309,22 @@ def _create_order_atomically(
             duplicate = _find_duplicate_pending_order(owner, cart_items, coupon, body)
 
             if duplicate is not None:
-                rejection = _collapse_onto_duplicate(duplicate, idempotency_key, user)
+                rejection = _collapse_onto_duplicate(
+                    duplicate, idempotency_key, user, owner, request, cart
+                )
                 if rejection is not None:
                     return rejection
 
-            rejection = _replay_by_key(user, owner, idempotency_key)
+            rejection = _replay_by_key(
+                user,
+                owner,
+                idempotency_key,
+                cart_items,
+                coupon,
+                body,
+                request=request,
+                cart=cart,
+            )
             if rejection is not None:
                 return rejection
 
@@ -1074,11 +1341,16 @@ def _create_order_atomically(
             cart.order = order
             cart.save(update_fields=["order"])
 
+            # task: T-20261206-002 — remember the placing session so a
+            # same-browser retry can prove ownership without the token.
+            if user is None:
+                _remember_guest_order(request, order)
+
             _record_order_status_event(user, order)
 
             _bind_order_key(order, idempotency_key)
 
-            _snapshot_order_items(order, cart_items)
+            _snapshot_order_items(order, cart_items, unit_prices)
 
             # Lock the products in id order and enforce the canonical ATS
             # figure before any hold exists. This is the oversell gate:
@@ -1124,31 +1396,33 @@ def _create_order_atomically(
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    return _checkout_response(order, status.HTTP_201_CREATED)
+    return _checkout_response(
+        order,
+        status.HTTP_201_CREATED,
+        include_guest_token=user is None,
+    )
 
 
 @api_view(["GET"])
 # Opened deliberately: a guest has no session, so the 256-bit token is the
-# credential and the lookup below is a guard by possession.
+# credential and the lookup below only finds the candidate row.
 @permission_classes([AllowAny])
 def guest_order_detail(request, order_number=None):
-    """GET /api/orders/guest/[<order_number>/] — a guest's OWN order. A unique
-    token alone identifies one order; every miss gets the one uniform answer."""
-    token = (request.headers.get(GUEST_TOKEN_HEADER) or "").strip()
-
+    """GET /api/orders/guest/[<order_number>/] — a guest's own order."""
+    token = guest_token(request)
     if not token or len(token) > GUEST_TOKEN_MAX_LENGTH:
         return _guest_lookup_miss()
-
     lookup = Order.objects.filter(guest_token=token)
     if order_number is not None:
         lookup = lookup.filter(order_number=order_number)
-
     order = lookup.first()
     if order is None:
         return _guest_lookup_miss()
-
-    # The token is NULL on non-guest rows, so the filter IS the authorization.
-    return Response(OrderSerializer(order).data)
+    try:
+        resolved = resolve_owned_order(request, order.pk)
+    except Order.DoesNotExist:
+        return _guest_lookup_miss()
+    return Response(OrderSerializer(resolved).data)
 
 
 def _uniform_coupon_rejection():
@@ -1182,7 +1456,13 @@ def validate_redeemable_coupon(code, cart):
     subtotal = Decimal("0.00")
 
     for item in cart.items.select_related("product"):
-        subtotal += item.product.price * item.quantity
+        # task: T-20261206-002 — preview and checkout share the public
+        # variant-derived price, so a minimum-order or discount decision
+        # cannot be made against the stale product column.
+        price = _public_unit_price(item.product)
+        if price is None:
+            continue
+        subtotal += price * item.quantity
 
     if subtotal < coupon.minimum_order_amount:
         return None, None, _uniform_coupon_rejection()

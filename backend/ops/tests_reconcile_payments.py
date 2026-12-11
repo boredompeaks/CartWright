@@ -176,6 +176,32 @@ class CleanWindowTests(ReconcilePaymentsBase):
             refund.gateway_refund_id, timeout=settings.RAZORPAY_TIMEOUT
         )
 
+    def test_zero_decimal_currency_reconciles_in_its_own_minor_unit(self):
+        client = self.gateway()
+        order = self.order(total="1000.00")
+        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        client.payment.fetch.return_value = self.gateway_payment(
+            amount=1000, currency="JPY"
+        )
+
+        with alert_recipients():
+            self.run_command()
+
+        self.assertEqual(mail.outbox, [])
+
+    def test_three_decimal_currency_reconciles_in_its_own_minor_unit(self):
+        client = self.gateway()
+        order = self.order(total="1.00")
+        Order.objects.filter(pk=order.pk).update(currency="KWD")
+        client.payment.fetch.return_value = self.gateway_payment(
+            amount=1000, currency="KWD"
+        )
+
+        with alert_recipients():
+            self.run_command()
+
+        self.assertEqual(mail.outbox, [])
+
     def test_default_window_is_the_last_24_hours(self):
         client = self.gateway()
         self.order(paid_at=timezone.now() - timedelta(hours=25))
@@ -531,6 +557,118 @@ class GatewayOnlyCaptureTests(ReconcilePaymentsBase):
             self.run_command()
         self.assertIn("without an id", str(caught.exception))
         self.assertEqual(mail.outbox, [])
+
+
+@tag("ops")
+class HeldCaptureTests(ReconcilePaymentsBase):
+    def test_held_captures_alert_while_a_balance_remains_refundable(self):
+        # task: T-20261210-006 — a held capture (order still pending, money
+        # captured, no sale committed) must surface as a divergence until
+        # its settled refund balance covers the total. Clean rows run
+        # first because rows accumulate inside one test method.
+        client = self.gateway()
+        payments = {}
+        refunds = {}
+
+        def gateway_payment_for(payment_id, gateway_order_id, status="captured"):
+            payment = self.gateway_payment(
+                id=payment_id, order_id=gateway_order_id, status=status
+            )
+            payments[payment_id] = payment
+            return payment
+
+        # A successful capture (confirmed) is not a held capture.
+        with self.subTest(case="successful capture is clean"):
+            self.reset_alert_channel()
+            self.order(
+                payment_id="pay_OKHELD",
+                gateway_order_id="order_OKHELD",
+                status="confirmed",
+                payment_status="captured",
+            )
+            gateway_payment_for("pay_OKHELD", "order_OKHELD")
+            client.payment.fetch.side_effect = fetch_by_id(payments)
+            client.payment.all.return_value = {"items": list(payments.values())}
+            client.refund.all.return_value = {"items": []}
+            with alert_recipients():
+                self.run_command()
+            self.assertEqual(mail.outbox, [])
+
+        # A fully refunded hold has no outstanding compensation.
+        with self.subTest(case="fully refunded hold is clean"):
+            self.reset_alert_channel()
+            held = self.order(
+                payment_id="pay_HELDFULL",
+                gateway_order_id="order_HELDFULL",
+                status="pending",
+                payment_status="refunded",
+            )
+            self.refund(
+                held,
+                gateway_refund_id="rfnd_HELDFULL",
+                amount="900.00",
+                status=Refund.Status.PROCESSED,
+            )
+            refunds["rfnd_HELDFULL"] = {
+                "id": "rfnd_HELDFULL",
+                "amount": 90000,
+                "currency": "INR",
+            }
+            gateway_payment_for("pay_HELDFULL", "order_HELDFULL", status="refunded")
+            client.payment.fetch.side_effect = fetch_by_id(payments)
+            client.refund.fetch.side_effect = fetch_by_id(refunds)
+            client.payment.all.return_value = {"items": list(payments.values())}
+            client.refund.all.return_value = {"items": list(refunds.values())}
+            with alert_recipients():
+                self.run_command()
+            self.assertEqual(mail.outbox, [])
+
+        # A held capture with no refund alerts on the full balance.
+        with self.subTest(case="held capture without a refund alerts"):
+            self.reset_alert_channel()
+            held = self.order(
+                payment_id="pay_HELD900",
+                gateway_order_id="order_HELD900",
+                status="pending",
+                payment_status="captured",
+            )
+            gateway_payment_for("pay_HELD900", "order_HELD900")
+            client.payment.fetch.side_effect = fetch_by_id(payments)
+            client.payment.all.return_value = {"items": list(payments.values())}
+            message = self.assert_divergence("held capture without refund")
+            self.assertIn(f"order #{held.id}", message.body)
+            self.assertIn("900.00", message.body)
+
+        # A partially refunded hold alerts on the settled remainder.
+        with self.subTest(case="partially refunded hold alerts on the remainder"):
+            self.reset_alert_channel()
+            held = self.order(
+                payment_id="pay_HELDPART",
+                gateway_order_id="order_HELDPART",
+                status="pending",
+                payment_status="partially_refunded",
+            )
+            self.refund(
+                held,
+                gateway_refund_id="rfnd_HELDPART",
+                amount="100.00",
+                status=Refund.Status.PROCESSED,
+            )
+            refunds["rfnd_HELDPART"] = {
+                "id": "rfnd_HELDPART",
+                "amount": 10000,
+                "currency": "INR",
+            }
+            gateway_payment_for(
+                "pay_HELDPART", "order_HELDPART", status="partially_refunded"
+            )
+            client.payment.fetch.side_effect = fetch_by_id(payments)
+            client.refund.fetch.side_effect = fetch_by_id(refunds)
+            client.payment.all.return_value = {"items": list(payments.values())}
+            client.refund.all.return_value = {"items": list(refunds.values())}
+            message = self.assert_divergence("held capture without refund")
+            self.assertIn(f"order #{held.id}", message.body)
+            self.assertIn("800.00", message.body)
 
 
 @tag("ops")

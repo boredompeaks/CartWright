@@ -4,8 +4,8 @@ lifecycle's point of no return; the sale itself (stock decrement, ledger rows,
 coupon usage) belongs to ``orders.inventory.commit_order_sale``, shared with
 the gateway webhook."""
 
+import hashlib
 import logging
-from decimal import Decimal
 from functools import wraps
 
 import razorpay
@@ -13,21 +13,34 @@ from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.decorators import api_view, permission_classes, throttle_scope
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.decorators import (
+    api_view,
+    permission_classes,
+    throttle_classes,
+    throttle_scope,
+)
+from rest_framework.permissions import AllowAny
 from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
 
 from cart.models import Cart
 from common import notifications
 from common.models import AuditEvent
+from common.money import is_exact_minor_units, quantize_money, to_minor_units
 
 # verify_payment releases the holds create_order minted; the sale itself is
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
-from products.models import StockReservation
+from products.models import StockReservation, products
 
-from ..inventory import StockUnavailable, commit_order_sale
-from ..models import Order, OrderStatusEvent
+from ..access import guest_token, order_not_found, owns_order, resolve_owned_order
+from ..inventory import (
+    CouponUsageExceeded,
+    StockUnavailable,
+    commit_order_sale,
+    coupon_capture_eligible,
+)
+from ..models import Coupon, Order, OrderStatusEvent
 
 # Failed-verify audit trigger and payment-dimension transition gate.
 from ..state import (
@@ -45,26 +58,6 @@ logger = logging.getLogger(__name__)
 # The unique constraint on razorpay_order_id is the concurrency authority; the
 # bounded loop turns a lost race into reuse of the winner's committed id.
 PAYMENT_INTENT_ATTEMPTS = 3
-
-
-class _CouponUnavailable(Exception):
-    """The order's coupon no longer satisfies the callback's capture policy."""
-
-    def __init__(self, coupon):
-        self.coupon = coupon
-        super().__init__("The coupon is no longer valid")
-
-
-def _capture_coupon_guard(coupon):
-    """The customer callback's validity policy, run under the coupon row lock."""
-    now = timezone.now()
-    if (
-        not coupon.active
-        or now < coupon.valid_from
-        or now > coupon.valid_until
-        or (coupon.usage_limit is not None and coupon.used_count >= coupon.usage_limit)
-    ):
-        raise _CouponUnavailable(coupon)
 
 
 def _maintenance_gated_before_auth(view):
@@ -97,9 +90,200 @@ def _object_body(data):
     return data if isinstance(data, dict) else {}
 
 
+class _GuestPaymentThrottle(SimpleRateThrottle):
+    """Guest payment budget keyed by client IP plus the presented token.
+
+    The account budget stays the ``payment`` scope; this scope only bounds
+    anonymous callers. Hashing the token keeps the credential itself out of
+    cache keys and anything that dumps them. (task: T-20261120-008)
+    """
+
+    scope = "guest_payment"
+
+    def get_cache_key(self, request, view):
+        if request.user.is_authenticated:
+            return None
+        digest = hashlib.sha256(guest_token(request).encode("utf-8")).hexdigest()
+        return self.cache_format % {
+            "scope": self.scope,
+            "ident": f"{self.get_ident(request)}:{digest}",
+        }
+
+
+class _AnonymousVerifyThrottle(SimpleRateThrottle):
+    """Anonymous verify budget keyed by client IP alone.
+
+    task: T-20261206-002
+    ``_GuestPaymentThrottle`` includes the presented token in its key, so
+    varying or omitting that header would mint a fresh budget per request and
+    defeat verification throttling. Verification is the unauthenticated
+    brute-force surface, so it also gets a token-independent IP budget.
+    """
+
+    scope = "guest_verify"
+
+    def get_cache_key(self, request, view):
+        if request.user.is_authenticated:
+            return None
+        return self.cache_format % {
+            "scope": self.scope,
+            "ident": self.get_ident(request),
+        }
+
+
+def _owned_order_by_gateway(request, razorpay_order_id):
+    """The caller's own order bound to this gateway id, or ``None``.
+
+    A gateway id alone proves nothing: the same ownership rule as the payment
+    seams decides before the failed-attempt write can touch a row.
+    """
+    order = (
+        Order.objects.select_for_update()
+        .filter(razorpay_order_id=razorpay_order_id)
+        .first()
+    )
+    if order is None:
+        return None
+    return order if owns_order(request, order) else None
+
+
+def _owned_claim(request, order_id, gateway_order_id):
+    """The caller's own order named by either claim, or ``None``.
+
+    task: T-20261206-002
+    Verification's audit trail must not be writable by an unowned caller. This
+    resolves the same owner-scoped claim before any audit row is written; an
+    unknown or foreign order is not a claim the caller may record against.
+    """
+    if order_id not in (None, ""):
+        try:
+            return resolve_owned_order(request, order_id)
+        except Order.DoesNotExist:
+            pass
+    if gateway_order_id:
+        return _owned_order_by_gateway(request, gateway_order_id)
+    return None
+
+
+def _audit_claim_allowed(request, owned_order):
+    """Whether a verify audit row may be written for this caller.
+
+    task: T-20261206-002
+    An authenticated account is an identified actor and may have its own
+    failed attempt recorded. An anonymous caller must first prove ownership
+    of the order; a random guest token is not an audit-write capability.
+    """
+    return request.user.is_authenticated or owned_order is not None
+
+
+def _record_verify_audit(request, owned_order, event_type, detail):
+    """Write a verify audit row only for an identified/owned caller.
+
+    task: T-20261206-002
+    """
+    if not _audit_claim_allowed(request, owned_order):
+        return
+    AuditEvent.record(event_type, actor=request.user, detail=detail)
+
+
+def _stored_intent_minor_units(order):
+    """The provider amount the order's current intent represents.
+
+    task: T-20261206-002
+    ``razorpay_order_minor_units`` records intents created after the marker
+    existed. A NULL marker is the legacy x100 intent, which is still correct
+    for two-decimal currencies and exactly the mis-scaled case the capture
+    webhook refuses for any other exponent.
+    """
+    if order.razorpay_order_minor_units is not None:
+        return order.razorpay_order_minor_units
+    return int(quantize_money(order.total_amount) * 100)
+
+
+def _expected_minor_units(order):
+    """The amount the webhook would require for ``order``, or ``None``.
+
+    task: T-20261206-002
+    Mirrors ``_apply_captured``: the order's currency exponent is the scale,
+    and a total that is not an exact whole number of minor units has no
+    capturable amount at all.
+    """
+    if not is_exact_minor_units(order.total_amount, order.currency):
+        return None
+    return to_minor_units(order.total_amount, order.currency)
+
+
+def _reference_mismatch_response(request, order, gateway_order_id, payment_id):
+    """The refusal for a gateway order id that is not this order's.
+
+    task: T-20261206-002
+    """
+    AuditEvent.record(
+        AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+        actor=request.user,
+        order=order,
+        detail={
+            "claimed_razorpay_order_id": gateway_order_id,
+            "razorpay_payment_id": payment_id,
+        },
+    )
+
+    logger.warning(
+        "Payment verify failed: order %s is bound to gateway order %s, not %s",
+        order.id,
+        order.razorpay_order_id,
+        gateway_order_id,
+    )
+
+    return Response(
+        {"error": "Payment does not belong to this order"},
+        status=status.HTTP_400_BAD_REQUEST,
+    )
+
+
+def _amount_scale_rejection(request, order, payment_id):
+    """The refusal when the intent's minor units are not the order's, or None.
+
+    task: T-20261206-002
+    The capture webhook compares the raw provider amount; this applies the
+    same scale to the amount the order's intent represents.
+    """
+    expected_minor_units = _expected_minor_units(order)
+    intent_minor_units = _stored_intent_minor_units(order)
+    if expected_minor_units is not None and intent_minor_units == expected_minor_units:
+        return None
+
+    AuditEvent.record(
+        AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+        actor=request.user,
+        order=order,
+        detail={
+            "razorpay_order_id": order.razorpay_order_id,
+            "razorpay_payment_id": payment_id,
+            "reason": "amount_scale_mismatch",
+            "expected_minor_units": expected_minor_units,
+            "intent_minor_units": intent_minor_units,
+        },
+    )
+
+    logger.warning(
+        "Payment verify failed: order %s intent amount %s does not "
+        "match the expected minor units %s",
+        order.id,
+        intent_minor_units,
+        expected_minor_units,
+    )
+
+    return Response(
+        {"error": "Payment amount does not match this order"},
+        status=status.HTTP_400_BAD_REQUEST,
+    )
+
+
 @_maintenance_gated_before_auth
 @api_view(["POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
+@throttle_classes([ScopedRateThrottle, _GuestPaymentThrottle])
 @throttle_scope("payment")
 @_maintenance_gated
 def create_payment(request):
@@ -114,24 +298,61 @@ def create_payment(request):
         )
 
     try:
-        order = Order.objects.get(id=order_id, user=request.user)
+        order = resolve_owned_order(request, order_id)
 
     except Order.DoesNotExist:
-        return Response({"error": "Order not found"}, status=status.HTTP_404_NOT_FOUND)
+        return order_not_found()
 
     if order.status != "pending":
         return Response(
             {"error": "This order cannot be paid"}, status=status.HTTP_400_BAD_REQUEST
         )
 
+    # Do not let a buyer pay an order whose coupon can no longer be captured
+    # (a lapsed hold whose slot another checkout took, an exhausted limit, or
+    # a coupon that is no longer valid). The capture gate remains the
+    # authority; this keeps the gateway from taking money the store would
+    # have to refuse and reconcile.
+    if order.coupon_id is not None:
+        coupon = order.coupon
+        if coupon is not None and not coupon_capture_eligible(coupon, order):
+            return Response(
+                {"error": "The coupon is no longer valid"},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+    # A zero-decimal currency cannot charge a fractional total. Rounding it
+    # would take a different amount than the order records and leave the
+    # payment impossible to refund exactly, so the order needs repricing.
+    if not is_exact_minor_units(order.total_amount, order.currency):
+        return Response(
+            {
+                "error": "Order total is not a whole number of minor units; "
+                "reprice it before payment"
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
     client = razorpay.Client(
         auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET)
     )
 
-    # Amount must be in paise
-    amount = int(order.total_amount * Decimal("100"))
+    # The provider counts in the order currency's minor unit; the order row
+    # carries the currency it was minted with, so a historical row is scaled
+    # by its own exponent rather than an assumed two decimals.
+    amount = to_minor_units(order.total_amount, order.currency)
 
-    if order.razorpay_order_id:
+    # Intents created before the marker existed used 2-dp x100. That is
+    # still the right amount for two-decimal currencies; for any other
+    # exponent it is a legacy intent that must be replaced once, after which
+    # the stored marker makes repeat calls reuse the replacement.
+    legacy_amount = int(quantize_money(order.total_amount) * 100)
+    stored_amount = (
+        order.razorpay_order_minor_units
+        if order.razorpay_order_minor_units is not None
+        else legacy_amount
+    )
+    if order.razorpay_order_id and stored_amount == amount:
         razorpay_order_id = order.razorpay_order_id
     else:
         try:
@@ -155,11 +376,22 @@ def create_payment(request):
             try:
                 with transaction.atomic():
                     locked = Order.objects.select_for_update().get(pk=order.pk)
-                    if locked.razorpay_order_id:
+                    locked_amount = (
+                        locked.razorpay_order_minor_units
+                        if locked.razorpay_order_minor_units is not None
+                        else int(quantize_money(locked.total_amount) * 100)
+                    )
+                    if locked.razorpay_order_id and locked_amount == amount:
                         razorpay_order_id = locked.razorpay_order_id
                         break
                     locked.razorpay_order_id = razorpay_order_id
-                    locked.save(update_fields=["razorpay_order_id"])
+                    locked.razorpay_order_minor_units = amount
+                    locked.save(
+                        update_fields=[
+                            "razorpay_order_id",
+                            "razorpay_order_minor_units",
+                        ]
+                    )
                     AuditEvent.record(
                         AuditEvent.EventType.PAYMENT_INITIATED,
                         actor=request.user,
@@ -189,9 +421,55 @@ def create_payment(request):
     )
 
 
+def _amount_scale_guard(request, view, args, kwargs):
+    """The decorator's decision, kept at module scope.
+
+    task: T-20261206-002
+    """
+    body = _object_body(request.data)
+    order_id = body.get("order_id")
+    if order_id:
+        try:
+            order = resolve_owned_order(request, order_id)
+        except Order.DoesNotExist:
+            order = None
+        if (
+            order is not None
+            and order.status == "pending"
+            and not order.razorpay_payment_id
+            and order.razorpay_order_id == body.get("razorpay_order_id")
+        ):
+            rejection = _amount_scale_rejection(
+                request, order, body.get("razorpay_payment_id")
+            )
+            if rejection is not None:
+                return rejection
+    return view(request, *args, **kwargs)
+
+
+def _amount_scale_gate(view):
+    """Reject a legacy mis-scaled intent before the verify view runs.
+
+    task: T-20261206-002
+    This is a decorator so ``verify_payment`` keeps a single binding
+    decision (the gateway reference) and its existing complexity ceiling.
+    The caller must still prove ownership; an unowned request falls through
+    to the view's uniform 404, and a reference mismatch falls through to the
+    view's reference gate so the response order is unchanged.
+    """
+
+    @wraps(view)
+    def guarded(request, *args, **kwargs):
+        return _amount_scale_guard(request, view, args, kwargs)
+
+    return guarded
+
+
 @_maintenance_gated_before_auth
 @api_view(["POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
+@throttle_classes([_GuestPaymentThrottle, _AnonymousVerifyThrottle])
+@_amount_scale_gate
 # The gate runs before signature verification, order lookup or any write:
 # a closed store records no payment attempt and confirms no order.
 @_maintenance_gated
@@ -225,19 +503,11 @@ def verify_payment(request):
         )
 
     except razorpay.errors.SignatureVerificationError:
-        # No order relationship is proven yet, so the claimed gateway
-        # references ride in detail; the single insert is atomic on its own.
-        AuditEvent.record(
-            AuditEvent.EventType.PAYMENT_SIGNATURE_REJECTED,
-            actor=request.user,
-            detail={
-                "razorpay_order_id": razorpay_order_id,
-                "razorpay_payment_id": razorpay_payment_id,
-            },
-        )
-
         # The audit row is the structured record; the log line keeps it
-        # greppable for an operator.
+        # greppable for an operator. Write it only after the claimed order
+        # has been resolved through the ownership rule, so an anonymous
+        # caller cannot use a random token to write audit rows.
+        # task: T-20261206-002
         logger.warning(
             "Payment signature rejected (gateway order %s, payment %s)",
             razorpay_order_id,
@@ -245,16 +515,24 @@ def verify_payment(request):
         )
 
         # Mark the payment dimension failed while the order stays pending, so a
-        # later verify can retry; the response is identical either way.
+        # later verify can retry; the response is identical either way. The
+        # gateway id alone is not ownership: only the row this caller owns may
+        # be moved, so an account or guest token decides before the write.
         with transaction.atomic():
-            failed_order = (
-                Order.objects.select_for_update()
-                .filter(
-                    razorpay_order_id=razorpay_order_id,
-                    user=request.user,
-                )
-                .first()
+            claimed_order = _owned_claim(
+                request, body.get("order_id"), razorpay_order_id
             )
+            _record_verify_audit(
+                request,
+                claimed_order,
+                AuditEvent.EventType.PAYMENT_SIGNATURE_REJECTED,
+                {
+                    "razorpay_order_id": razorpay_order_id,
+                    "razorpay_payment_id": razorpay_payment_id,
+                },
+            )
+
+            failed_order = _owned_order_by_gateway(request, razorpay_order_id)
             if (
                 failed_order
                 and failed_order.status == "pending"
@@ -291,26 +569,26 @@ def verify_payment(request):
 
     with transaction.atomic():
         try:
-            order = Order.objects.select_for_update().get(
-                id=order_id, user=request.user
-            )
+            resolved = resolve_owned_order(request, order_id)
+            order = Order.objects.select_for_update().get(pk=resolved.pk)
         except Order.DoesNotExist:
             # No FK target (the caller does not own it), so the claimed id
-            # rides in detail.
-            AuditEvent.record(
+            # rides in detail. Anonymous callers write nothing: the ownership
+            # check just failed, and a random guest token must not be an
+            # audit-write capability. task: T-20261206-002
+            _record_verify_audit(
+                request,
+                None,
                 AuditEvent.EventType.PAYMENT_ORDER_NOT_FOUND,
-                actor=request.user,
-                detail={"order_id": order_id},
+                {"order_id": order_id},
             )
 
             logger.warning(
-                "Payment verify failed: order %s not found for this user",
+                "Payment verify failed: order %s not found for this caller",
                 order_id,
             )
 
-            return Response(
-                {"error": "Order not found"}, status=status.HTTP_404_NOT_FOUND
-            )
+            return order_not_found()
 
         if order.status != "pending" or order.razorpay_payment_id:
             AuditEvent.record(
@@ -338,35 +616,96 @@ def verify_payment(request):
             )
 
         if order.razorpay_order_id != razorpay_order_id:
-            AuditEvent.record(
-                AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
-                actor=request.user,
-                order=order,
-                detail={
-                    "claimed_razorpay_order_id": razorpay_order_id,
-                    "razorpay_payment_id": razorpay_payment_id,
-                },
+            return _reference_mismatch_response(
+                request, order, razorpay_order_id, razorpay_payment_id
             )
 
-            logger.warning(
-                "Payment verify failed: order %s is bound to gateway order %s, not %s",
-                order.id,
-                order.razorpay_order_id,
-                razorpay_order_id,
-            )
+        order_items = list(order.items.all())
+        product_ids = [item.product_id for item in order_items]
+        # Ascending id is a total lock order: an unordered ``id__in`` let the
+        # plan pick a sequence, so two carts sharing products could deadlock.
+        locked_products = {
+            product.id: product
+            for product in products.objects.select_for_update()
+            .filter(id__in=product_ids)
+            .order_by("id")
+        }
 
-            return Response(
-                {"error": "Payment does not belong to this order"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        for item in order_items:
+            product = locked_products.get(item.product_id)
+            if product is None or product.stock < item.quantity:
+                AuditEvent.record(
+                    AuditEvent.EventType.PAYMENT_STOCK_CONFLICT,
+                    actor=request.user,
+                    order=order,
+                    detail={
+                        "product_id": item.product_id,
+                        "requested": item.quantity,
+                        "available": product.stock if product else 0,
+                    },
+                )
+
+                # A lost checkout race, not an attack: INFO.
+                logger.info(
+                    "Payment verify failed: order %s stock conflict "
+                    "(product %s requested %s, available %s)",
+                    order.id,
+                    item.product_id,
+                    item.quantity,
+                    product.stock if product else 0,
+                )
+
+                # The oversell race's loser: release this attempt's holds now,
+                # not at the TTL sweep; the order stays pending and retryable.
+                order.stock_reservations.filter(
+                    status=StockReservation.Status.ACTIVE
+                ).update(status=StockReservation.Status.RELEASED)
+
+                return Response(
+                    {
+                        "error": "An item is no longer available in the requested quantity"
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+        # Lock the coupon on its own row: ``coupon`` is nullable, so a joined
+        # FOR UPDATE becomes an outer join PostgreSQL rejects (SQLite hides it).
+        coupon = None
+        if order.coupon_id is not None:
+            coupon = Coupon.objects.select_for_update().get(pk=order.coupon_id)
+            now = timezone.now()
+            if not coupon_capture_eligible(coupon, order, now=now):
+                AuditEvent.record(
+                    AuditEvent.EventType.PAYMENT_COUPON_INVALID,
+                    actor=request.user,
+                    order=order,
+                    detail={"coupon_id": coupon.pk},
+                )
+
+                # Same race shape as the stock conflict: INFO.
+                logger.info(
+                    "Payment verify failed: order %s coupon %s no longer valid",
+                    order.id,
+                    coupon.pk,
+                )
+
+                # Failed checkout precondition: release the holds; the order
+                # stays pending and retryable.
+                order.stock_reservations.filter(
+                    status=StockReservation.Status.ACTIVE
+                ).update(status=StockReservation.Status.RELEASED)
+
+                return Response(
+                    {"error": "The coupon is no longer valid"},
+                    status=status.HTTP_409_CONFLICT,
+                )
 
         # The ONE sale writer (holds -> CONVERTED, stock decrement, ledger),
         # shared with the webhook. It locks Order -> products id ASC ->
-        # coupon and enforces canonical ATS; this callback supplies only
-        # its own coupon validity policy.
-        product_ids = list(order.items.values_list("product_id", flat=True))
+        # coupon and enforces canonical ATS as the late-capture backstop
+        # behind the locked pre-checks above.
         try:
-            commit_order_sale(order, coupon_guard=_capture_coupon_guard)
+            commit_order_sale(order)
         except StockUnavailable as unavailable:
             AuditEvent.record(
                 AuditEvent.EventType.PAYMENT_STOCK_CONFLICT,
@@ -396,19 +735,24 @@ def verify_payment(request):
                 {"error": "An item is no longer available in the requested quantity"},
                 status=status.HTTP_409_CONFLICT,
             )
-        except _CouponUnavailable as unavailable:
+        except CouponUsageExceeded as exceeded:
+            # The pre-check above holds this same coupon row lock across the
+            # sale writer, so this is defence in depth; answer exactly like
+            # that refusal rather than surfacing a 500.
             AuditEvent.record(
                 AuditEvent.EventType.PAYMENT_COUPON_INVALID,
                 actor=request.user,
                 order=order,
-                detail={"coupon_id": unavailable.coupon.pk},
+                detail={"coupon_id": exceeded.coupon_id},
             )
 
-            # Same race shape as the stock conflict: INFO.
             logger.info(
-                "Payment verify failed: order %s coupon %s no longer valid",
+                "Payment verify failed: order %s coupon %s is at its usage "
+                "limit (%s/%s)",
                 order.id,
-                unavailable.coupon.pk,
+                exceeded.coupon_id,
+                exceeded.used_count,
+                exceeded.usage_limit,
             )
 
             # Failed checkout precondition: release the holds; the order

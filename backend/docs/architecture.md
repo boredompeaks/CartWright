@@ -30,7 +30,8 @@ Consequence: the cart lives in the anonymous session while orders attach to the 
 2. POST /api/orders/checkout/ server-side pricing, coupon validation,
                               Order + OrderItems snapshot created (status=pending)
 3. POST /api/orders/payment/  Razorpay order created (idempotent via
-                              order.razorpay_order_id), amount in paise
+                              order.razorpay_order_id), amount in the order
+                              currency's minor units
 4. Client pays via Razorpay Checkout
 5. POST /api/orders/payment/verify/
       HMAC signature verified  (razorpay.utility.verify_payment_signature)
@@ -47,7 +48,9 @@ Inventory, coupon usage, and cart cleanup happen **only** after payment verifica
 - `Decimal` everywhere; `OrderItem.price` snapshots the product price at checkout.
 - Discount: percentage (with optional `maximum_discount` cap) or fixed; clamped to subtotal.
 - `Order.total_amount` is computed server-side; the client never sends amounts.
-- Razorpay amount = `total_amount * 100` (paise).
+- Razorpay amount = `total_amount` converted to the order currency's minor
+  units by `common.money.to_minor_units`; the store's money columns are 2-dp,
+  so `DEFAULT_CURRENCY` must be a two-decimal ISO 4217 currency.
 
 ## Settings profile
 
@@ -60,7 +63,7 @@ Inventory, coupon usage, and cart cleanup happen **only** after payment verifica
 ## Known architectural constraints
 
 1. Payment truth is server-side too, not only client-supplied. `POST /api/v1/webhooks/razorpay/` (SPEC-1-06) verifies Razorpay's signature over the raw body, records every delivery in `PaymentEvent` (unique `event_id` = the replay defence), and reconciles a capture onto the order idempotently through the `orders/state.py` machine — so a dropped client callback no longer strands a paid order as `pending`. The client callback (`/api/orders/payment/verify/`) is still the surface that converts stock and clears the cart; an unconfigured webhook secret fails the endpoint closed (503). A refund event is recorded, never re-issued: the admin refund seam is the only writer of `Refund`.
-2. Stock *is* reserved between checkout and payment (`StockReservation`: minted at checkout, converted on confirmation, released on a failed verify or a cancel, expired by the TTL reconciler). Before minting, checkout locks the product rows in ascending id order and enforces the canonical available-to-sell figure (on-hand minus safety stock minus unexpired active holds), so an oversell is refused with 409 before a payment intent exists; `commit_order_sale`'s locked re-check remains the late-capture backstop. The sale writer locks the linked cart before the products, matching checkout's cart-first order so the two paths cannot deadlock.
+2. Stock *is* reserved between checkout and payment (`StockReservation`: minted at checkout, converted on confirmation, released on a failed verify or a cancel, expired by the TTL reconciler). Before minting, checkout locks the product rows in ascending id order and enforces the canonical available-to-sell figure (on-hand minus safety stock minus unexpired active holds), so an oversell is refused with 409 before a payment intent exists; `commit_order_sale`'s locked re-check remains the late-capture backstop. The capture path takes no cart row lock — checkout holds the cart and then waits for the coupon, so a capture locking the cart after the coupon would be the ABBA cycle; both paths instead lock products (id ASC) before the coupon, and capture empties the linked cart by a plain scoped delete past its gates.
 3. No cart ownership — carts are unguessable only by session id entropy (`Cart` has no user FK).
 4. Two URL families: `/api/...` (legacy) and `/api/v1/{store,account,admin,webhooks}/...`, which reuse the same view objects. Legacy paths stay alive as aliases until the frontend base-URL cutover.
 5. Media is served by an explicit `django.views.static.serve` route against `MEDIA_ROOT` (env-driven), deliberately last in the urlconf so an application route can never be shadowed by a media path. The old `static()` helper is gone because it returns an empty list when `DEBUG=False` — an upload would 404 in production with nothing logged.

@@ -4,7 +4,7 @@ from unittest import mock
 
 from django.contrib.auth.models import User
 from django.core.management import CommandError, call_command
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from accounts.models import TOTPDevice
@@ -24,6 +24,7 @@ def _run(username):
     return out.getvalue()
 
 
+@override_settings(DEBUG=True)
 class TOTPCodeCommandTests(TestCase):
     def _user(self, username="alice"):
         return User.objects.create_user(username=username, password="fixture")

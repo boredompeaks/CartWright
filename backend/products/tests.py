@@ -567,6 +567,9 @@ class ProductDetailTests(ApiTestCase):
                 "category",
                 "image",
                 "created_at",
+                "in_stock",
+                "variant_count",
+                "variants",
             },
         )
 
@@ -1120,6 +1123,9 @@ EXPECTED_PRODUCT_FIELDS = [
     "category",
     "image",
     "created_at",
+    "in_stock",
+    "variant_count",
+    "variants",
 ]
 
 # is_active, free_shipping and safety_stock are deliberately NOT exposed on the
@@ -1127,6 +1133,8 @@ EXPECTED_PRODUCT_FIELDS = [
 # no storefront badge consumes free_shipping, and safety stock is internal
 # inventory policy.
 SERIALIZER_EXCLUDED_FIELDS = {"is_active", "free_shipping", "safety_stock"}
+# task: T-20261120-009 — fields derived from ProductVariant, not columns on products.
+SERIALIZER_DERIVED_FIELDS = {"price", "stock", "in_stock", "variant_count", "variants"}
 
 
 @tag("products")
@@ -1320,22 +1328,103 @@ class ProductSerializerFieldsTests(ApiTestCase):
     def test_whitelist_covers_every_field_or_declares_its_exclusion(self):
         """The explicit list must equal what __all__ exposed minus the columns a written decision excludes; a new model column must force a conscious decision, never auto-leak."""
         concrete = {field.name for field in products._meta.concrete_fields}
+        expected = concrete.difference(SERIALIZER_EXCLUDED_FIELDS)
         self.assertEqual(
             set(ProductSerializer.Meta.fields),
-            concrete - SERIALIZER_EXCLUDED_FIELDS,
+            expected.union(SERIALIZER_DERIVED_FIELDS),
         )
         self.assertLessEqual(SERIALIZER_EXCLUDED_FIELDS, concrete)
+        self.assertLessEqual(
+            SERIALIZER_DERIVED_FIELDS, set(ProductSerializer.Meta.fields)
+        )
 
     def test_stock_writable_on_create_read_only_on_update(self):
         """A REST stock write on an existing row is a ledger-free inventory mutation, so updates expose stock read-only while creation keeps it writable as the opening balance."""
-        self.assertFalse(ProductSerializer().fields["stock"].read_only)
+        from products.serializers import _ProductWriteSerializer
+
+        self.assertFalse(_ProductWriteSerializer().fields["stock"].read_only)
         product = self.make_product()
-        self.assertTrue(ProductSerializer(product).fields["stock"].read_only)
+        self.assertTrue(_ProductWriteSerializer(product).fields["stock"].read_only)
         self.assertTrue(
-            ProductSerializer(product, data={"name": "Renamed"}, partial=True)
+            _ProductWriteSerializer(product, data={"name": "Renamed"})
             .fields["stock"]
             .read_only
         )
+
+
+@tag("products")
+class ProductVariantDerivedReadTests(ApiTestCase):
+    """task: T-20261120-009 — the API derives from the variant table while the
+    legacy writers still move the product columns."""
+
+    def test_api_create_without_variants_mints_one_default_variant(self):
+        self.make_staff()
+        self.api_login("staff")
+
+        res = self.client.post(
+            "/api/products/",
+            {
+                "name": "Legacy Rose",
+                "description": "d",
+                "price": "12.34",
+                "size": 50,
+                "stock": 4,
+                "category": "Floral",
+            },
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertEqual(res.data.get("stock"), 4)
+        self.assertEqual(res.data.get("price"), "12.34")
+        product = products.objects.get(name="Legacy Rose")
+        self.assertEqual(product.variants.count(), 1)
+        variant = product.variants.get()
+        self.assertEqual(variant.name, "Default")
+        self.assertEqual(variant.price, Decimal("12.34"))
+        self.assertEqual(variant.stock, 4)
+        self.assertTrue(variant.sku)
+
+    def test_a_single_variant_takes_the_legacy_price_and_stock_on_save(self):
+        product = self.make_product(name="Bridge Rose", price="10.00", stock=10)
+
+        product.price = Decimal("7.00")
+        product.stock = 4
+        product.save()
+        variant = product.variants.get()
+        self.assertEqual(variant.price, Decimal("7.00"))
+        self.assertEqual(variant.stock, 4)
+
+        product.stock = 2
+        product.save(update_fields=["stock"])
+        variant.refresh_from_db()
+        self.assertEqual(variant.stock, 2)
+
+        res = self.client.get(f"/api/products/{product.slug}/")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data.get("price"), "7.00")
+        self.assertEqual(res.data.get("stock"), 2)
+
+    def test_a_multi_variant_product_save_leaves_the_variant_rows_alone(self):
+        product = self.make_product(name="Matrix Oud", price="10.00", stock=10)
+        second = self.make_variant(
+            product=product, name="Second", price="20.00", stock=2
+        )
+
+        product.price = Decimal("99.00")
+        product.stock = 3
+        product.save()
+
+        first = product.variants.get(name="Default")
+        self.assertEqual(first.price, Decimal("10.00"))
+        self.assertEqual(first.stock, 10)
+        second.refresh_from_db()
+        self.assertEqual(second.stock, 2)
+
+        res = self.client.get(f"/api/products/{product.slug}/")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data.get("price"), "10.00")
+        self.assertEqual(res.data.get("stock"), 12)
 
 
 @tag("products")
@@ -1521,6 +1610,7 @@ class StockReservationModelTests(ApiTestCase):
             {
                 "id",
                 "product",
+                "variant",
                 "order",
                 "owner",
                 "quantity",

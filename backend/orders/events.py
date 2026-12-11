@@ -2,9 +2,8 @@
 notification through the shared outbox seam inside the transition's own
 transaction, so a rolled-back transition leaves no notification behind.
 
-The map is keyed on ``AuditEvent.EventType`` members; no handler is
-registered yet, so these enqueues write no outbox row and no customer
-notification is actually delivered."""
+Each member has a handler in ``common.notifications`` (pinned by
+``tests.test_notification_transition_handlers``)."""
 
 import logging
 

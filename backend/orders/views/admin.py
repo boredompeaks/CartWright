@@ -32,6 +32,7 @@ from ..serializers import OrderSerializer
 from ..state import (
     ADMIN_FULFILMENT_NEXT,
     ALLOWED_TRANSITIONS,
+    CAPTURED_MONEY_PAYMENT_STATUSES,
     FULFILMENT_QUEUE_STATUSES,
     TRIGGER_ADMIN_API_CANCEL,
     TRIGGER_ADMIN_API_FULFIL,
@@ -196,6 +197,27 @@ def admin_order_cancel(request, order_id):
                     "order_id": order.id,
                     "status": order.status,
                 }
+            )
+
+        # task: T-20261210-006 — a pending order can still hold captured
+        # money (a coupon-refused capture commits no sale but binds the
+        # payment). Cancelling it here would report an unpaid cancellation
+        # while the charge remains; route it to the refund seam instead,
+        # under the same lock that read the payment dimension. A fully
+        # refunded hold is outside CAPTURED_MONEY, so its cancellation
+        # still proceeds.
+        if (
+            order.status == "pending"
+            and order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES
+        ):
+            return Response(
+                {
+                    "error": f"Order cannot be cancelled as unpaid: payment "
+                    f"'{order.payment_status}' is held against order "
+                    f"'{order.status}'. Issue a refund instead "
+                    f"(POST /api/admin/orders/<id>/refund/).",
+                },
+                status=status.HTTP_409_CONFLICT,
             )
 
         if not transition_allowed(order.status, "cancelled"):

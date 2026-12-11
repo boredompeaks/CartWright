@@ -3,17 +3,20 @@ customer callback and the signed webhook so the two capture paths cannot
 disagree about what committing a sale means.
 
 It re-locks the order and products (ascending pk, for deadlock avoidance), is
-idempotent on the order's captured-payment state, raises StockUnavailable
-before writing anything, and empties the linked cart only past that gate."""
+idempotent on the order's captured-payment state, raises StockUnavailable or
+CouponUsageExceeded before writing anything, and empties the linked cart only
+past those gates."""
 
 import logging
+from datetime import timedelta
 
+from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 # The string FK on Cart.order ("orders.Order") means no import cycle.
 from cart.models import Cart
-from common.models import AuditEvent
 from products.models import StockMovement, StockReservation, products
 
 from .models import Coupon, Order
@@ -37,6 +40,96 @@ class StockUnavailable(Exception):
         super().__init__(
             f"product {product_id}: {requested} requested, {available} available"
         )
+
+
+class CouponUsageExceeded(Exception):
+    """One more capture would exceed the coupon's usage limit.
+
+    Carries the coupon, the captures already recorded and the limit. Raised
+    before any mutation, so the caller's transaction is untouched and the
+    counter can never pass the limit.
+    """
+
+    def __init__(self, coupon_id, used_count, usage_limit):
+        self.coupon_id = coupon_id
+        self.used_count = used_count
+        self.usage_limit = usage_limit
+        super().__init__(
+            f"coupon {coupon_id}: {used_count} of {usage_limit} uses captured"
+        )
+
+
+def coupon_hold_cutoff():
+    """Oldest order creation that still counts as a live coupon hold."""
+    return timezone.now() - timedelta(seconds=settings.RESERVATION_TTL)
+
+
+def _pending_coupon_holds(coupon):
+    """Orders that can still capture ``coupon``: not cancelled, not captured."""
+    return (
+        Order.objects.filter(coupon_id=coupon.pk)
+        .exclude(status="cancelled")
+        .exclude(payment_status__in=CAPTURED_SALE_PAYMENT_STATUSES)
+    )
+
+
+def valid_coupon_hold_count(coupon, *, exclude_order=None):
+    """Live holds for ``coupon``, optionally excluding one order."""
+    holds = _pending_coupon_holds(coupon).filter(created_at__gte=coupon_hold_cutoff())
+    if exclude_order is not None:
+        holds = holds.exclude(pk=exclude_order.pk)
+    return holds.count()
+
+
+def coupon_holds_ahead(coupon, order):
+    """How many pending holds rank ahead of ``order`` for a capture slot.
+
+    Live holds rank ahead of lapsed ones, and within live holds the earlier
+    order wins (a deterministic winner if legacy/direct rows ever
+    over-subscribe the limit). A lapsed order has no reservation left to
+    defend, so other lapsed orders do not count against it: once the live
+    holds are gone, the first lapsed order to capture takes the slot.
+    """
+    holds = _pending_coupon_holds(coupon).exclude(pk=order.pk)
+    cutoff = coupon_hold_cutoff()
+    if order.created_at >= cutoff:
+        return (
+            holds.filter(created_at__gte=cutoff)
+            .filter(
+                Q(created_at__lt=order.created_at)
+                | Q(created_at=order.created_at, pk__lt=order.pk)
+            )
+            .count()
+        )
+    return holds.filter(created_at__gte=cutoff).count()
+
+
+def coupon_capture_available(coupon, order):
+    """True when ``order`` may take one of the coupon's remaining captures.
+
+    The single definition shared by the customer-callback pre-check and the
+    sale writer. Captured orders are already in ``used_count``; pending holds
+    ahead of this order consume the rest of the limit.
+    """
+    if coupon.usage_limit is None:
+        return True
+    return coupon.used_count + coupon_holds_ahead(coupon, order) < coupon.usage_limit
+
+
+def coupon_capture_eligible(coupon, order, *, now=None):
+    """True when ``coupon`` can be captured for ``order`` right now.
+
+    Combines the coupon's own validity window with the capture-slot rule, so
+    payment initiation and the capture writers refuse the same coupons.
+    """
+    if coupon is None:
+        return True
+    now = now or timezone.now()
+    return (
+        coupon.active
+        and coupon.valid_from <= now <= coupon.valid_until
+        and coupon_capture_available(coupon, order)
+    )
 
 
 def required_quantities(lines):
@@ -75,16 +168,13 @@ def lock_available_products(lines, *, exclude_order=None):
     return locked_products
 
 
-def commit_order_sale(order, *, actor=None, coupon_guard=None):
+def commit_order_sale(order, *, actor=None):
     """Commit ``order``'s sale: convert holds, decrement stock, ledger the rows.
 
     Idempotent on the order's captured-payment state and must run inside the
     caller's atomic block that writes that state; raises StockUnavailable having
     written nothing. ``actor`` is the ``StockMovement.created_by`` (payment
-    captures are system mutations and pass none). ``coupon_guard`` is the
-    caller's validity policy, called with the locked coupon before redemption
-    is recorded; the customer callback passes one, while the webhook leaves it
-    none because that capture is already money in flight.
+    captures are system mutations and pass none).
     """
     with transaction.atomic():
         # Re-locked rather than trusting the caller's instance: the guard reads
@@ -100,14 +190,6 @@ def commit_order_sale(order, *, actor=None, coupon_guard=None):
             )
             return
 
-        # Lock the linked cart before the products: checkout holds the cart
-        # while it locks products, so taking the product first would let a
-        # checkout hold the cart and wait on this capture's product, and this
-        # capture hold the product and wait on that cart.
-        linked_cart = (
-            Cart.objects.select_for_update().filter(order=locked_order).first()
-        )
-
         # Re-read here, not taken from the caller, so the line set and the
         # decrement set are the same list by construction.
         order_items = list(locked_order.items.all())
@@ -121,50 +203,26 @@ def commit_order_sale(order, *, actor=None, coupon_guard=None):
             order_items, exclude_order=locked_order
         )
 
-        # Coupon usage is a RECORD by default, not a gate: the discount is
-        # already baked into total_amount. A caller whose flow still treats
-        # validity as a precondition supplies ``coupon_guard``, invoked here
-        # under the coupon lock after the product locks, so the shared
-        # Order -> products -> coupon order is preserved for both writers.
+        # Coupon usage is the capture record: increment once per captured order
+        # under this row lock, and never past the limit. The checkout hold is
+        # the admission gate; this is the backstop for captures that bypass it
+        # (the signed webhook) or whose hold aged out while the order sat
+        # pending. Live holds rank ahead of lapsed ones, so an expired order
+        # cannot take a slot that a later checkout was admitted for. Checked
+        # before the increment, so a refusal writes nothing. Taken after the
+        # product locks to keep the shared Order -> products -> coupon order
+        # both capture writers use.
         #
         # This get() cannot miss: Order.coupon is SET_NULL, so deleting the
         # coupon blocks on the Order row this transaction already holds locked.
         if locked_order.coupon_id is not None:
             coupon = Coupon.objects.select_for_update().get(pk=locked_order.coupon_id)
-            if coupon_guard is not None:
-                coupon_guard(coupon)
+            if not coupon_capture_available(coupon, locked_order):
+                raise CouponUsageExceeded(
+                    coupon.pk, coupon.used_count, coupon.usage_limit
+                )
             coupon.used_count += 1
             coupon.save(update_fields=["used_count"])
-            # When the above pushes usage past the limit, make the
-            # over-redemption visible in the audit trail; the savepoint keeps a
-            # failing audit sink from poisoning the transaction.
-            if (
-                coupon.usage_limit is not None
-                and coupon.used_count > coupon.usage_limit
-            ):
-                try:
-                    with transaction.atomic():
-                        AuditEvent.record(
-                            AuditEvent.EventType.PAYMENT_COUPON_OVER_LIMIT,
-                            order=locked_order,
-                            detail={
-                                "coupon_code": coupon.code,
-                                "used_count": coupon.used_count,
-                                "usage_limit": coupon.usage_limit,
-                                # Key is "prevention", not
-                                # "recorded_not_prevented": the audit sanitizer
-                                # drops keys containing "otp" ("notp"). The
-                                # value carries the phrase.
-                                "prevention": "recorded_not_prevented",
-                            },
-                        )
-                except Exception:
-                    logger.exception(
-                        "over-limit coupon redemption audit write failed; "
-                        "capture stays committed order=%s coupon=%s",
-                        locked_order.id,
-                        coupon.code,
-                    )
 
         # Filtering on ACTIVE makes the conversion retry-safe; a lapsed TTL is
         # deliberately not a gate (expiry belongs to the sweep), so a paid
@@ -187,8 +245,11 @@ def commit_order_sale(order, *, actor=None, coupon_guard=None):
             )
 
         # Empty the linked cart in this transaction, only past the payment
-        # guard above; it was locked before the products above to keep the
-        # Cart -> Product order checkout uses, and filter().first() made a
-        # missing or already-cleared cart a no-op.
+        # guard above. Deliberately NOT select_for_update: checkout holds the
+        # cart row and then waits for the coupon, so taking the cart lock here
+        # (after the coupon) is the ABBA deadlock. The delete is scoped to this
+        # order's cart and idempotent; cart writes do not all take the row lock
+        # anyway, and filter().first() makes a missing cart a no-op.
+        linked_cart = Cart.objects.filter(order=locked_order).first()
         if linked_cart is not None:
             linked_cart.items.all().delete()

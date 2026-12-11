@@ -2,6 +2,168 @@
 
 Running log of repo-level changes. Keep updated with every commit that matters. (Source-code behavior is unchanged as of this entry — audit only.)
 
+## 2026-12-06 — NEW-P1-12: review follow-up: lock-safe dumps and drill selection (#55)
+
+- `backup_db` reads the manifest on the exporting transaction before
+  `pg_dump`, so its table locks are held through the dump and a schema rewrite
+  cannot split the artifact from its counts. It passes `pg_dump` the native
+  `--lock-wait-timeout=1000`, and sets the same local bound on the exporting
+  transaction: a queued migration cannot leave the backup, pg_dump, or the
+  writes queued behind that migration waiting more than about a second. A
+  lock timeout fails the backup without publishing an artifact. A `PGOPTIONS`
+  `lock_timeout` is not a substitute - the PostgreSQL 17/18 client resets it
+  during connection setup.
+- `restore_drill --simulate-failure` tries tables no foreign key references
+  before parent tables, and continues after a foreign-key rejection (each
+  `psql` call is its own transaction). If no populated row can be removed it
+  fails rather than reporting a pass.
+- `scripts/restore-drill.sh` considers only the backup writer's stamped
+  filenames, including its same-second `-N` collision suffix, so an archived
+  `cartwright-archive.dump` cannot mask a newer dump. It also mirrors the release
+  topology: a host with the UAT `cartwright-pg` container uses `compose.uat.yml`
+  and `--no-deps` on `cartwright-net`; other hosts keep the bundled database.
+  `RESTORE_DRILL_TOPOLOGY=auto|base|uat` selects explicitly.
+
+Verified: 166 targeted ops tests pass; the full suite runs 2916 tests `OK`
+on SQLite (skipped=3, expected failures=2) and PostgreSQL (expected
+failures=2); the 181 doc-claims tests pass. The native lock wait was also
+checked against a real PostgreSQL 17 table lock: `pg_dump` exited non-zero
+after about one second instead of waiting for the lock.
+
+## 2026-12-05 — NEW-P1-12: monthly schedule and fail-closed cleanup (#55)
+
+The ticket's remaining acceptance items:
+
+- `scripts/restore-drill.sh` plus a monthly cron entry (03:30 on the 1st) in
+  the deploy runbook: it picks the newest dump, requires its manifest, runs
+  the real drill, and exits non-zero on any failure.
+- `_from_backup` drops the ephemeral target in a `finally` block, so
+  SIGINT/SystemExit cannot orphan it; `--keep-target` still applies only to
+  verification failures. A failed `dropdb` now raises and the drill exits
+  non-zero instead of printing PASSED.
+- Manifests must carry `artifact_sha256`; legacy/name-only manifests are
+  refused, and the hash is verified for every manifest.
+- `verify` compares the restored catalog's foreign-key constraints against
+  the manifest, so a restore that lost a constraint fails even when the row
+  data happens to satisfy it.
+- The branch is merged with current `spec-comp` (3880b4a), which carries the
+  #127 successor-map fix; the 181 doc-claims tests pass.
+
+Verified: 133 targeted tests pass; the full backend suite runs 2909 tests
+`OK (skipped=3, expected failures=2)`; the 181 doc-claims tests pass. On the
+pre-fix PR head `9c80ee3` the same test files produce 12 failures and 5 errors.
+
+## 2026-12-04 — NEW-P1-12 follow-up: the real failure path and renamed artifacts (#55)
+
+Two gaps reported after the first follow-up:
+
+- `restore_drill --from-backup --simulate-failure` passed unchanged because
+  `_from_backup` never read the flag. It now deletes one row from the restored
+  copy (using the counts the first verification read) and re-verifies, so the
+  documented failure path exercises the real artifact and exits non-zero.
+- A dump renamed away from the name in its manifest became unverifiable even
+  though the bytes were intact. Manifests now record `artifact_sha256`; the
+  drill verifies the content hash when present, so a dump renamed together
+  with its manifest still verifies, while a manifest from different bytes is
+  refused even if the filename matches. Manifests written before the hash
+  existed still fall back to the artifact name.
+
+Verified: 114 targeted tests pass; the full backend suite runs 2888 tests
+`OK (skipped=3, expected failures=2)`. On the unfixed PR head the same test
+files produce 17 failures and 7 errors.
+
+## 2026-12-04 — NEW-P1-12 follow-up: the manifest belongs to the dump (#55)
+
+Review of the real-artifact drill found correctness and operational gaps in
+the first version. Each is fixed with a test that fails on the unfixed head
+and passes here.
+
+- `backup_db` now holds a repeatable-read transaction, exports
+  `pg_export_snapshot()`, and passes `--snapshot` to `pg_dump`; the manifest's
+  table counts and foreign keys are read on that same transaction. sqlite
+  counts come from the copy the backup just wrote. A write committed while the
+  dump runs is now in neither half, so a live store cannot make a good backup
+  look short.
+- `prune` removes `<dump>.manifest.json` with its dump and sweeps manifests
+  whose dump is already gone, including through `--prune-only`. The tests now
+  list manifests explicitly instead of filtering them out of the directory.
+- `Manifest.load` records the `artifact` field and `restore_drill
+  --from-backup` refuses a manifest that does not name the dump it was given,
+  so a stale manifest cannot supply the expectations.
+- Malformed manifests (non-object JSON, non-integer counts, malformed or
+  unparseable foreign-key rows) raise `ArtifactError` instead of silently
+  yielding zero checks. `verify` no longer swallows a foreign-key query
+  failure or counts a check that did not run, and its count fallback asks
+  `pg_tables` what exists so a connection failure is not reported as "tables
+  missing from the restore".
+- A manifest write failure removes the dump, preserving
+  `scripts/backup.sh`'s "non-zero exit means no dump was kept" contract. The
+  runbook's manual-`pg_dump` workaround now states that it writes no manifest
+  and therefore cannot be verified by `--from-backup`.
+- The no-op cleanup test now patches the functions the command actually calls
+  and asserts one create and one drop.
+
+Verified: 109 targeted tests pass; the full backend suite runs 2883 tests
+`OK (skipped=3, expected failures=2)`. On the unfixed PR head the same test
+files produce 15 failures and 5 errors.
+
+## 2026-12-04 — NEW-P1-12: the restore drill finally opens the backup (#55)
+
+`restore_drill` rehearsed Django's serialisation round-trip — `dumpdata` into a
+freshly migrated throwaway database — so it could not detect a truncated or
+corrupt `pg_dump` artifact. Its own docstring claimed it did. The maintainer's
+re-verification narrowed the gap to exactly that: *"the remaining gap is that
+the rehearsal does not exercise the real backup file."*
+
+- `backend/ops/backup_artifact.py` (new) — the artifact half: `sniff` (refuses
+  a non-`PGDMP` or zero-byte file before any subprocess runs), `Manifest`
+  (refuses a missing or table-less manifest), `check_target_name` (a restore
+  target must start with `restore_drill_verify_`), `pg_restore_into`,
+  `verify`, and libpq `PG*` environment plumbing so the connection never
+  reaches an argv or a log line.
+- `backend/ops/management/commands/backup_db.py` — writes
+  `<dump>.manifest.json` beside every dump: exact `count(*)` per public table
+  from the same database at the moment the dump finished, plus every foreign
+  key with its `pg_get_constraintdef` text. Postgres counts come from `psql`;
+  the sqlite path counts through `sqlite3`.
+- `backend/ops/management/commands/restore_drill.py` — new `--from-backup`,
+  `--manifest` and `--keep-target`. It `pg_restore`s the real artifact into an
+  ephemeral database it creates and drops, then compares every table against
+  the manifest and checks every foreign key **from the manifest, not from the
+  restored copy** — an archive that lost a constraint would otherwise have that
+  check silently skipped, and a skipped check reads exactly like a pass.
+- `backend/tests/test_restore_drill_backup.py` (new, 28 tests) +
+  `tests/test_backup_db.py` harness updated for the manifest's three reads.
+
+Two defects this found in itself, both fixed and pinned:
+
+1. Counting NULL foreign keys as dangling. `MATCH SIMPLE` means a NULL FK is
+   satisfied; every guest order has a NULL `user_id` and most orders have no
+   coupon, so the first version failed almost every real archive. The SQL now
+   requires every child column to be non-NULL.
+2. Reading the constraint list from the restored database. A dump taken from a
+   schema missing a constraint, or a partial restore, then skipped the FK check
+   entirely. The list now comes from the manifest, which is where the
+   expectation belongs.
+
+Verified on PostgreSQL 18.6 against a real 288 KB custom-format dump of a
+seeded database (4 orders, 4 items, 1 product, 1 variant, 275-287 rows across
+38 tables, 49 foreign keys):
+
+| Case | Result |
+|:--|:--|
+| intact archive + its manifest | PASS, exit 0 |
+| truncated archive | FAIL, exit 1 — `pg_restore: end of file` |
+| zero-byte file | refused before any subprocess, exit 1 |
+| non-custom-format file | refused by the magic sniff |
+| missing manifest | refused, and it names `backup_db` |
+| manifest claiming 3 more orders | FAIL naming `orders_order: backup had 7, restore has 4` |
+| archive with a dangling coupon reference | FAIL naming the FK and the row count |
+
+No `restore_drill_verify_*` database survived any path, including the failures.
+API and runtime behaviour are unchanged; nothing in the request path was touched.
+
+
 ## 2026-09-18 — Phase 5 test suite (39 unit + 12 e2e implemented, coverage gate live)
 
 Per `docs/test-gaps.md` and `docs/fix-plan.md` Phase 5. Final state: **178 tests, all passing, 100.00% coverage** (`coverage report` gate at `fail_under = 90`).
@@ -1974,6 +2136,9 @@ name and configured become the same string and the drill refused the test DB it 
 | 2026-11-11 | GH-65 | builder | `backend/products/admin.py`, `backend/products/test_variant.py`, `backend/orders/tests_returns.py`, `backend/docs/decisions.md`, `backend/docs/evidence/GH-65/` (new), `scripts/figures/GH-65.json` (new), `backend/docs/changes.md` | #65 (option b): variant stock is deliberately inert -- `products.stock` is the only order-time authority and checkout/`verify_payment` never read the variant column -- but the bare `ProductVariantAdmin` change form still presented the count as editable inventory. `ProductVariantAdmin` now sets `exclude = ("stock",)`: the add/change forms carry no stock input, a POSTed value is discarded, and the changelist keeps no stock column. The column and its zero default stay in the schema unchanged for SPEC-6-13's variant-level inventory work; `backend/docs/decisions.md` records option (b) and the deferred option (a). Four new pins in `backend/products/test_variant.py` cover both forms (no `name="stock"`/`id_stock`), the changelist (no `column-stock`), the change POST (stored count unchanged), and the add POST (default 0); the existing zero-stock checkout boundary pin is unchanged. Also fixes a pre-existing date-dependent probe found by running the suite on 2026-11-11: `ReturnEligibilityWindowTests.test_a_request_filed_years_ago_is_still_readable_and_still_its_own` stamped the order against the class's fixed NOW but filed against wall-clock time, so it returned 409 once the real date passed NOW + 30 days; the filing now runs inside the class's existing `clock_frozen_at()` seam (test-only, unrelated to #65). Before/after admin captures are committed under `backend/docs/evidence/GH-65/`. | floor printed by `python scripts/changelog_figures.py floor --task GH-65` (artifact `scripts/figures/GH-65.json`, pair complete): sqlite: Ran 2542 tests, OK (expected failures=2), cov 99.77% (14440 stmts, 8 missed, 1864 branches, 29 partial), test exit 0, coverage exit 0; postgresql: Ran 2542 tests, OK (expected failures=2), cov 99.77% (14440 stmts, 8 missed, 1864 branches, 29 partial), test exit 0, coverage exit 0; both legs ran with REDIS_URL declared against a temporary local Redis 7, and the 8 missed statements are the pre-existing `os.name == "nt"` branches in `common/test_isolation.py` (not executable on Linux, untouched here), so coverage is 99.77% against the 90 gate; the pre-edit suite at e77e9ca failed only the date-dependent return probe named in this row, so this PR removes that failure and expected failures stay flat at 2; `makemigrations --check --dry-run` clean; `ruff check` and `ruff format --check` exit 0 on the changed Python files; `doc_claims.py --base e77e9ca` and `changelog_figures.py check --base e77e9ca` exit 0 after this row was appended. | in PR |
 | 2026-11-12 | GH-81 | builder | `backend/common/sentry.py`, `backend/config/settings.py`, `backend/tests/test_sentry.py`, `backend/.env.example`, `backend/docs/deploy-runbook.md`, `frontend/src/lib/sentry.ts`, `frontend/src/lib/sentry.test.ts`, `frontend/next.config.mjs`, `frontend/.env.local.example`, `.github/workflows/frontend-deploy.yml`, `scripts/figures/GH-81.json` (new), `backend/docs/changes.md` | #81: the hand-rolled free-tier quota guard is removed from both sides and spend is bounded by Sentry's own controls. The backend `before_send` no longer keeps Redis/process minute and hour counters or a 60-second duplicate window; the storefront no longer keeps the per-tab `sessionStorage` counter or its dedupe map. What both sides keep is the minimal denylist that was worth keeping (backend 404/403/DisallowedHost, health-check paths, BrokenPipeError and any DB OperationalError; storefront ResizeObserver, hydration, chunk-load and offline `Failed to fetch`), so known noise still does not spend quota. `SENTRY_SAMPLE_RATE` and the new `NEXT_PUBLIC_SENTRY_SAMPLE_RATE` (default 1.0, invalid values fall back rather than disabling reporting) use Sentry's own sampling, the frontend deploy workflow passes the storefront sample rate from a repository variable so the production bundle can use it, and `backend/docs/deploy-runbook.md` documents the spike behavior plus the project/client-key rate limits and inbound filters that now form the ceiling. The DSN gate, PII-off shape, PII options, Django/logging integrations and a refused-DSN warning are unchanged. The removed `SENTRY_MAX_EVENTS_PER_MINUTE`, `SENTRY_MAX_EVENTS_PER_HOUR` and `NEXT_PUBLIC_SENTRY_MAX_EVENTS_PER_HOUR` keys are called out in `.env.example` and the runbook so a deployment still setting one is not surprised silently. `SENTRY_SAMPLE_RATE` is validated before it reaches the SDK: a negative, above-1, NaN or infinite value falls back to 1.0 with a warning, while 0.0 remains an explicit disable. The runbook's volume-alert guidance now accounts for sampling, because project volume is the sampled fraction, not the full error count. | floor printed by `python scripts/changelog_figures.py floor --task GH-81` (artifact `scripts/figures/GH-81.json`, SINGLE-ENGINE: no PostgreSQL URL was available locally): sqlite: Ran 2545 tests, OK (expected failures=2), cov 99.77% (14350 stmts, 9 missed, 1840 branches, 29 partial), test exit 0, coverage exit 0; frontend `npm run test` green (31 files / 379 specs), `npx tsc --noEmit` exit 0, `next build` green both with and without a DSN after setting `NEXT_PUBLIC_ADMIN_ORIGIN`; `ruff check`, `ruff format --check` and `mypy common/sentry.py` exit 0; `doc_claims.py` and `changelog_figures.py check` are run against the PR base after the row is committed. | in PR |
 | 2026-11-12 | DOC-METRICS | builder | `scripts/doc_metrics.py` (new), `scripts/tests/test_doc_metrics.py` (new), `scripts/doc_metrics_baseline.json` (new), `backend/docs/conventions.md`, `backend/docs/adr/0000-template.md` (new), `.github/workflows/doc-claims-nightly.yml`, repo-wide comment prune across backend app and tests, scripts, frontend/src, templates, `.github/workflows` and Docker/compose/env config, `backend/docs/changes.md` | #80 measurement plus policy, then the owner-directed repo-wide comment prune. `scripts/doc_metrics.py` pins `doc-metrics-v1`: tracked files read from the git index (not the worktree; repository-location env vars stripped), app Python is `backend/**/*.py` minus migrations and test modules, every physical line is classified once as blank/docstring/comment/logic, docs are `backend/docs/**/*.md` bytes excluding the append-only ledger, three exact integer ratios are compared by cross-multiplication, and `baseline` refuses an increase without `--accept-increase`; the nightly `doc-metrics-trend` job checks the default branch. The prune removed narrative/history comments, banners, restated code and overlong docstrings across both languages and the configs, keeping only short why/invariant notes; directives, action-pin tags, gitleaks regexes, env keys and every code token and string are unchanged. Three comments pinned by `frontend/src/lib/pdp.test.ts` (GridSkeleton's `gap-y-8` note and globals.css's `NOT_A_COLOUR` / "Four such declarations" notes) were restored in a follow-up after the unit-build gate caught their removal; no test changed. | `python scripts/doc_metrics.py measure`: app Python 12,719 logic / 1,697 comment / 2,023 docstring / 2,834 blank lines across 115 files (0.2925 per logic line, 22.63% of non-blank), down from 4,429 comment + 6,074 docstring lines (0.8258, 45.23%) after #90. The docs:app byte ratio rose 0.686774 -> 1.141443 because the prune shrank the denominator; it is recorded with `baseline --accept-increase` and justified here (no doc was added; a later ruff-format blank-line removal moved the app byte denominator by one, recorded the same way). Independent `opencode run` verifier (GLM 5.3 Flash; the Nous endpoint returned 402 Payment Required, so the OpenCode Go route was used) verdict PASS: all 312 modified files are modifications only; all 167 .py are AST-identical with docstrings stripped and token-identical with comments/docstrings removed; 14 YAML files parse to equal objects; 4 shell scripts pass `bash -n`; `.env` keys/values, gitleaks TOML, coveragerc, gitignore and Procfile content are equal; the directive sets (noqa 22, pragma 3, shellcheck 2, ggignore 6, shebangs 10, 28 action pins with tags) are identical; 109 TS/TSX/JS token streams are identical apart from removed JSX comment containers (empty expressions), and CSS/HTML markup is identical; the scripts/tests suite (including four new edge-case cases) is green, and `doc_metrics.py check`, `doc_claims.py --base origin/feat/add-frontend` (0 errors) and `changelog_figures.py check --base origin/feat/add-frontend` exit 0. Three follow-up hardening fixes close the remaining baseline-validation edges: UTF-8 BOM Python sources are decoded with `utf-8-sig`, a baseline's Python line classes must sum to `total_lines`, and `record_baseline` falls back to the committed HEAD baseline when the indexed copy is staged for deletion; four new tests pin them. The post-prune line-reference audit re-anchored the live policy example and the OrderItem comment, and flagged `BACKEND_REQUESTS.md` plus the append-only `changes.md`/`run/`/`mutation/`/`compliance/` ledgers as historical anchors whose old line numbers are not rewritten. A one-paragraph note now carries the same warning in `spec-run-state.md`; its three added doc lines are the reason for the final docs-byte increase to 1.141443, recorded with `--accept-increase`. | n/a | in PR |
+| 2026-12-04 | GH-114 | builder | `backend/common/money.py`, `backend/config/settings.py`, `backend/orders/models.py`, `backend/orders/migrations/0025_order_razorpay_order_minor_units.py` (new), `backend/orders/views/payment.py`, `backend/orders/refunds.py`, `backend/orders/webhooks.py`, `backend/ops/management/commands/reconcile_payments.py`, `backend/.env.example`, `backend/orders/tests.py`, `backend/orders/tests_refunds.py`, `backend/orders/tests_refund_requests.py`, `backend/orders/tests_webhooks.py`, `backend/orders/tests_gate0_refund_race.py`, `backend/ops/tests_reconcile_payments.py`, `backend/tests/test_money.py` (new), `backend/tests/test_settings_security.py`, `backend/docs/architecture.md`, `backend/docs/api-contract.md`, `scripts/figures/GH-114.json` (new), `backend/docs/changes.md` | #114: money conversion no longer hard-codes two decimals and a factor of one hundred. `common/money.py` gains the ISO 4217 minor-unit exponent map plus `to_minor_units`/`from_minor_units`, and all five conversion sites (payment intent, refund, webhook capture, webhook refund, reconciliation) route through them, so a historical zero/three/four-decimal row converts at its own scale instead of being silently scaled by 100. `DEFAULT_CURRENCY` now refuses a well-formed code whose exponent the 2-dp money columns cannot represent at boot with a clear message; malformed codes still fall back, two-decimal codes and the default are unchanged, and migration `0025_order_razorpay_order_minor_units` adds the nullable intent marker. Refunds now refuse amounts that would require minor-unit rounding, webhook capture compares the raw provider integer, refund webhooks scale by the bound order's currency, and a persisted minor-unit marker makes a legacy non-2-decimal intent be replaced exactly once before repeat calls reuse it. Fractional zero-decimal totals are refused before payment or capture, and refunds for captures made under the legacy scale are refused for reconciliation instead of moving the wrong amount. | GH-114 floor -- printed by `python scripts/changelog_figures.py floor --task GH-114`, artifact `scripts/figures/GH-114.json`: sqlite: Ran 2808 tests, OK (expected failures=2), cov 99.59% (16961 stmts, 35 missed, 2116 branches, 44 partial), test exit 0, coverage exit 0; SINGLE-ENGINE: no PostgreSQL leg was measured, so this bullet is half the floor and must not be recorded as the whole of it; base-fail/head-pass verified on the same test selection (base red, head green); `makemigrations --check --dry-run` clean; `ruff check`, `ruff format --check` and `mypy common/money.py` clean. | n/a (backend-only) | in PR |
+| 2026-12-04 | GH-117 | builder | `backend/tests/test_e2e_concurrency.py`, `backend/config/tests.py`, `backend/tests/test_postgres_row_locking.py`, `test-removal-reasons.json`, `scripts/doc_claims_restructure_map.json`, `backend/docs/test-gaps.md`, `backend/docs/compliance/S22.md`, `backend/docs/spec-run-state.md`, `scripts/figures/GH-117.json` (new), `backend/docs/changes.md` | #117: the verification artifacts that claimed to prove the concurrency and security invariants now do, and the stale ledgers stop presenting themselves as live. `CaptureRaceTests` (a `TransactionTestCase`, because a `TestCase` wraps both threads in one transaction) reproduces the ordered oversell scenario on two connections: two buyers check out the same last unit, each gets an intent, then both verifies fire at once behind a `threading.Barrier`, and the assertions are committed rows -- exactly one 200 and one 409, one confirmed/captured order and one pending order, one CONVERTED and one RELEASED hold, stock 0 and a single SALE stock movement at `stock_after=0`. Falsifiability measured on PostgreSQL, not asserted: with `select_for_update()` neutralised on the two contended product reads (`verify_payment` and `commit_order_sale`), the test failed on all five runs with `[200, 200] != [200, 409]` and two committed sales; with the locks restored it passed on all five. The ordered tests keep their backstop role and now say so in their docstrings, and `test_postgres_row_locking.py` is labelled a shape pin (which statement asked for a lock, what SQL it carried) whose committed-outcome proof lives in the two contention tests. `V1NamespacePinTests.test_versioned_mount_body_is_byte_identical_to_the_legacy_alias` pins `response.content` equality between `/api/settings/` and `/api/v1/store/config/`; demonstrated against a re-serialised versioned mount, where the parsed-JSON pin stayed green while the byte pin failed on the two bodies. The removal ledger was audited entry by entry against the removed test bodies in git history: nine entries were accurate and unchanged, four misattributed references now name the renamed successor that asserts the behaviour (order-number, invalid bearer, unverified-user chain, guest-email byte envelope), ten obsolete tests cite no replacement instead of a test asserting the inverse, and two reason codes were corrected with their re-pointed references. Also unblocks the base branch's own red: `scripts/tests` failed on `origin/spec-comp` @ `2d13a71` (reproduced in a clean worktree) because six `doc_claims_restructure_map.json` successors pointed at tests the guest-creation refactor had already removed; each entry now resolves to the shipped test that asserts the surviving behaviour, and each reason says so. This is a cited scope expansion under GH-65's precedent -- an unrelated pre-existing red the suite and CI cannot be green without. The floors presented as current are marked historical in `test-gaps.md`, `S22.md` and `spec-run-state.md` rather than re-certified; `scripts/pg_baseline.json` stays with #77 and its owning gate. | GH-117 floor -- printed by `python scripts/changelog_figures.py floor --task GH-117`, artifact `scripts/figures/GH-117.json`: sqlite: Ran 2838 tests, OK (expected failures=2), cov 99.53% (17147 stmts, 43 missed, 2148 branches, 48 partial), test exit 0, coverage exit 0; postgresql: Ran 2838 tests, OK (expected failures=2), cov 99.54% (17147 stmts, 40 missed, 2148 branches, 47 partial), test exit 0, coverage exit 0 | in PR |
+| 2026-12-06 | GH-119 | builder | `backend/docs/adr/0001-spec-contract-addendum.md` (new), `backend/docs/spec-contracts.md` (new), `backend/docs/changes.md` | GH-119: one lean normative addendum for the six specification gaps, limited to the clauses the review found genuinely missing: post-capture exception ordering and refund-on-stockout, place of supply, tax-inclusive arithmetic, invoice/credit-note schema, rounding mode and an ISO-4217 exponent map, idempotency scope/TTL/fingerprint/replay/concurrent-loser/guest recovery, per-capability flags, shadow comparison, canary cohort, event-schema versioning and numeric rollback criteria, chargeback/out-of-band refund/partial allocation/event ordering/replay identity, and a concrete retention/token/key/webhook privacy schedule. Each clause carries stable SC ids, acceptance conditions and the existing requirement ids it completes; the already-specified items in each area are preserved by reference rather than duplicated. The ADR records why the docs growth earns its place and retires the addendum once the external specification absorbs it. No product code or behavior changed; implementation stays with the related tickets. | docs-only: `python scripts/doc_claims.py --base origin/spec-comp --head HEAD` and `python scripts/changelog_figures.py check --base origin/spec-comp` are run against the rebased commit; no product code changed, so no suite or floor run applies. | in PR |
 
 | task_id | date | paths | invariant | attack_class | tier |
 |---|---|---|---|---|---|
@@ -1994,4 +2159,11 @@ name and configured become the same string and the drill refused the test DB it 
 | T-20261119-007 | 2026-11-19 | frontend/src/lib/csp.ts, frontend/src/proxy.ts, frontend/next.config.mjs, frontend/src/lib/security-headers.test.ts | AUD-016 moves the storefront CSP into one nonce-based policy owned by frontend/src/proxy.ts and frontend/src/lib/csp.ts, report-only by default for every route with a CSP_ENFORCEMENT switch that can enforce on the nine interaction prefixes only after frontend/src/app/login/layout.tsx, frontend/src/app/register/layout.tsx, frontend/src/app/forgot-password/layout.tsx, frontend/src/app/forgot-username/layout.tsx, frontend/src/app/reset-password/layout.tsx, frontend/src/app/verify-email/layout.tsx, frontend/src/app/resend-verification/layout.tsx, frontend/src/app/checkout/layout.tsx and frontend/src/app/orders/layout.tsx export const dynamic = "force-dynamic" so static HTML never carries a stale nonce, while next.config.mjs stops writing CSP and the other security headers stay enforced. | SECURITY_FINDING | max |
 | T-20261119-008 | 2026-11-19 | backend/accounts/views.py, backend/accounts/tests.py | AUD-011: `username-available` answers the truthful `available` boolean only behind a valid, unspent, unexpired `ACCOUNT_CHALLENGE_SECRET` challenge while missing, forged, expired or replayed tokens all get one uniform 403 and over-limit callers get one uniform 429, the body keeps the same keys and constant message so only the boolean differs, the existing `username-probe` 5/min scope is backed by a hard 3/min per-IP layer (challenge issuance lives outside this service and must be throttled there), and an unset secret fails closed; registration and login are unchanged. | SECURITY_FINDING | max |
 | T-20261119-013 | 2026-11-19 | backend/accounts/views.py, backend/accounts/urls.py, backend/accounts/tests.py, backend/accounts/tests_deidentification.py, backend/docs/retention.md | AUD-005 part 1: the self-service erase route tombstones only the authenticated caller through the existing service and deletes the caller's TOTP device in the same transaction, the export route reads only the caller's profile, addresses, orders/items and refund/return summaries, both are IsAuthenticated and auth-throttled at 10/min with no body or query target, and financial rows plus the single append-only audit entry survive unchanged. | SECURITY_FINDING | high |
-| GH-105 | 2026-12-10 | backend/products/models.py, backend/products/migrations/0016_products_safety_stock.py (new), backend/products/tests.py, backend/orders/inventory.py, backend/orders/views/checkout.py, backend/orders/views/payment.py, backend/orders/tests.py, backend/tests/test_e2e_concurrency.py, backend/docs/architecture.md, backend/docs/changes.md | Reservation-time available-to-sell is now authoritative: checkout locks product rows in ascending id order and refuses on on-hand minus safety stock minus unexpired active holds before minting holds, so the last-unit race has one committed order and one 409 with no payment intent for the loser; the shared sale writer keeps the late-capture backstop net of other live holds and cannot drive stock negative, locks the linked cart before the products so checkout and capture cannot deadlock, and the expiry sweep returns lapsed holds to the pool. | RACE_CONDITION | high |
+| T-20261120-005 | 2026-11-20 | backend/products/models.py, backend/products/migrations/0016_variant_authority_fields.py, backend/cart/models.py, backend/cart/migrations/0006_cartitem_variant.py, backend/orders/models.py, backend/orders/migrations/0025_orderitem_variant.py, backend/common/testing.py, backend/products/test_variant.py, backend/products/tests.py, backend/tests/test_variant_migrations.py | V1 stays additive: ProductVariant gains active/position/size fields plus a case-insensitive per-product name key and bounded blank-SKU generation with a savepoint retry, while CartItem, OrderItem, StockMovement, StockReservation and RestockNotification gain nullable variant FKs with no stock or price authority moved. | RACE_CONDITION | max |
+| T-20261120-006 | 2026-11-20 | backend/orders/views/checkout.py, backend/orders/serializers.py, backend/orders/admin.py, backend/config/settings.py, backend/tests/test_guest_creation.py, backend/orders/tests_guest.py, backend/orders/test_idempotency.py, backend/orders/tests.py, backend/shipping/tests.py, backend/tests/test_e2e_purchase_flow.py, backend/tests/test_error_envelope.py, test-removal-reasons.json, backend/docs/changes.md | Guest checkout creates a canonicalised guest-owned order behind the existing CSRF gate, mints a one-time 43-character bearer token only in the 201 body, and requires whole-purchase agreement for a guest keyed replay while the account path, dedupe collapse and settled replays never disclose a token. | AUTHZ_BYPASS | max |
+| T-20261120-008 | 2026-11-20 | backend/orders/access.py, backend/orders/views/payment.py, backend/orders/views/checkout.py, backend/config/settings.py, backend/tests/test_guest_payment.py, backend/tests/test_permission_allowlist.py | Guest payment is payable only by the account on the order or the holder of its one-time token, compared in constant time, with every ownership miss returning the same 404 body while the token never reaches a URL, logs, audit detail or serializer output. | AUTHZ_BYPASS | max |
+| T-20261120-009 | 2026-11-20 | backend/products/serializers.py, backend/products/views.py, backend/products/models.py, backend/products/tests.py, backend/tests/test_product_contract.py | The product API renders price as the minimum active variant price and stock as the sum of active variant stock with the active variant set exposed publicly and every variant exposed to staff, while the public catalogue hides products with no active variant and staff writes accept a non-empty nested variant set whose rows drive the legacy columns as a write-through cache. | PRICE_TAMPER | high |
+| T-20261206-001 | 2026-12-06 | backend/products/views.py, backend/products/serializers.py, backend/products/test_pr129_review.py, backend/docs/changes.md | Products that 0016 left without variant rows stay visible and sell from their legacy price/stock across catalogue, cart and checkout, while a variant-set write that changes aggregate stock needs inventory.adjust and records the delta through adjust_stock instead of bypassing the ledger. | AUTHZ_BYPASS | max |
+| T-20261206-002 | 2026-12-06 | backend/config/settings.py, backend/orders/access.py, backend/orders/test_idempotency.py, backend/orders/tests_webhooks.py, backend/orders/views/checkout.py, backend/orders/views/payment.py, backend/orders/webhooks.py, backend/tests/test_guest_creation.py, backend/tests/test_review_129.py | Checkout prices each line from the same active-variant minimum the public product serializer shows, refuses retired variants with the delisted-product answer, adopts guest idempotency keys only through a conditional update that preserves the first binding, requires the guest token or same-session proof before replaying order details, throttles anonymous verification by IP independently of the presented token, writes no anonymous audit row before ownership is proven, and refuses non-ASCII guest credentials with the uniform miss; captured coupon-over-limit payments are recorded as held for refund instead of left pending, and browser verification applies the webhook's minor-unit scale gate. | SECURITY_FINDING | max |
+| T-20261210-006 | 2026-12-10 | backend/ops/management/commands/reconcile_payments.py, backend/ops/tests_reconcile_payments.py, backend/orders/admin.py, backend/orders/tests.py, backend/orders/tests_webhooks.py, backend/orders/views/admin.py, backend/orders/views/checkout.py, backend/orders/webhooks.py, backend/tests/test_review_129.py, backend/tests/test_superadmin_tier.py, backend/docs/changes.md | Checkout snapshots the unit price its scan charged, a coupon-refused held capture reconciles any refund recorded before it binds and surfaces in payment reconciliation while its settled balance remains outstanding, staff cancellation refuses pending orders holding captured money on every admin door, and a guest candidate bound to a different idempotency key no longer blocks a separate cross-session checkout. | REFUND_OVERSPEND | max |
+| GH-105 | 2026-12-10 | backend/products/models.py, backend/products/migrations/0017_products_safety_stock.py (new), backend/products/tests.py, backend/orders/inventory.py, backend/orders/views/checkout.py, backend/orders/views/payment.py, backend/orders/tests.py, backend/tests/test_e2e_concurrency.py, backend/docs/architecture.md, backend/docs/changes.md | Reservation-time available-to-sell is now authoritative: checkout locks product rows in ascending id order and refuses on on-hand minus safety stock minus unexpired active holds before minting holds, so the last-unit race has one committed order and one 409 with no payment intent for the loser; the shared sale writer keeps the late-capture backstop net of other live holds and cannot drive stock negative, takes no cart row lock on the capture path (checkout's cart-first lock cannot cycle with it), and the expiry sweep returns lapsed holds to the pool. | RACE_CONDITION | high |
