@@ -3,12 +3,24 @@
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand, CommandError
-from django.db.models import Q
 from django.utils import timezone
 
 from orders.models import PaymentEvent
 from orders.replay import recorded_capture_events
 from orders.state import WEBHOOK_REFUND_EVENTS
+from orders.webhooks import _bindable_refund, _entity, _store_money
+
+
+def _reconcilable_unbound_refund(event):
+    # Same inputs _reconcile_recorded_refunds needs: payment ref, refund id,
+    # and an amount (stored column, else the payload's).
+    entity = _entity(event.payload, "refund")
+    amount = event.amount
+    if amount is None:
+        amount = _store_money(entity.get("amount"))
+    return _bindable_refund(
+        event.gateway_payment_id, str(entity.get("id") or ""), amount
+    )
 
 
 class Command(BaseCommand):
@@ -33,14 +45,30 @@ class Command(BaseCommand):
             raise CommandError("--days must be zero or greater.")
 
         cutoff = timezone.now() - timedelta(days=days)
-        # RECORDED captures (replay queue) and unbound refunds are unfinished
-        # work, not history: purging them would lose acknowledged money.
-        pending = Q(pk__in=recorded_capture_events().values("pk")) | Q(
+        # RECORDED captures (replay queue) and reconcilable unbound refunds
+        # are unfinished work; incomplete notices past the window expire.
+        unbound_refunds = PaymentEvent.objects.filter(
+            created_at__lt=cutoff,
             event_type__in=WEBHOOK_REFUND_EVENTS,
             outcome=PaymentEvent.Outcome.RECORDED,
             order__isnull=True,
+        ).only("pk", "gateway_payment_id", "amount", "payload", "created_at")
+        pending = (
+            recorded_capture_events()
+            .values("pk")
+            .union(
+                PaymentEvent.objects.filter(
+                    pk__in=[
+                        event.pk
+                        for event in unbound_refunds
+                        if _reconcilable_unbound_refund(event)
+                    ]
+                ).values("pk")
+            )
         )
-        stale = PaymentEvent.objects.filter(created_at__lt=cutoff).exclude(pending)
+        stale = PaymentEvent.objects.filter(created_at__lt=cutoff).exclude(
+            pk__in=pending
+        )
         matched = stale.count()
 
         if options["dry_run"]:
