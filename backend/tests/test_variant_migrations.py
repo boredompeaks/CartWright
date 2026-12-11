@@ -1,8 +1,9 @@
 import importlib
+import threading
 from decimal import Decimal
 from types import SimpleNamespace
 
-from django.db import connection
+from django.db import connection, connections, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.db.migrations.loader import MigrationLoader
 from django.test import TransactionTestCase, tag
@@ -439,17 +440,27 @@ class VariantBackfillMigrationTests(TransactionTestCase):
                 module.backfill_default_variants(
                     apps, SimpleNamespace(connection=connection)
                 )
+            # task: #121 — preliminary NO KEY plus decisive plain FOR UPDATE.
             self.assertIn(("products.products", True), locked)
+            self.assertIn(("products.products", False), locked)
             if connection.features.has_select_for_update:
-                # FOR NO KEY UPDATE, not plain FOR UPDATE: the latter would
-                # deadlock against cart FK key-share checks during merge.
                 lock_sql = [
-                    q["sql"]
+                    q["sql"].upper()
                     for q in captured.captured_queries
-                    if "FOR NO KEY UPDATE" in q["sql"].upper()
-                    and 'FROM "products_products"' in q["sql"]
+                    if 'FROM "products_products"' in q["sql"]
+                    and (
+                        "FOR UPDATE" in q["sql"].upper()
+                        or "FOR NO KEY UPDATE" in q["sql"].upper()
+                    )
                 ]
-                self.assertTrue(lock_sql, "backfill issued no product row lock")
+                self.assertTrue(
+                    any("FOR NO KEY UPDATE" in sql for sql in lock_sql),
+                    f"backfill issued no preliminary product row lock: {lock_sql[:3]}",
+                )
+                self.assertTrue(
+                    any("FOR NO KEY UPDATE" not in sql for sql in lock_sql),
+                    "backfill issued no plain FOR UPDATE product row lock",
+                )
             variant = self._sole("legacy-aura")
             self.assertEqual(variant.price, Decimal("450.00"))
             self.assertEqual(variant.stock, 6)
@@ -483,5 +494,217 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             self.assertEqual(
                 sorted(LiveVariant.objects.values_list("sku", flat=True)), skus_before
             )
+        finally:
+            self._migrate(self._leaves())
+
+    # task: #121 — locks must release between batches while the (non-atomic)
+    # migration is still running later batches. PG-only: SQLite has no row
+    # locks, so the probe degrades to a skip there.
+    def test_backfill_releases_locks_between_batches(self):
+        if not connection.features.has_select_for_update:
+            self.skipTest("PG row locks required: SQLite cannot prove release")
+        module = importlib.import_module(
+            "products.migrations.0019_backfill_default_variants"
+        )
+        batch_size = getattr(module, "_BATCH_SIZE", 500)
+        total = batch_size + 2
+        paused = threading.Event()
+        release = threading.Event()
+        result = {}
+        original_sku = module._sku_candidates
+        calls = {"n": 0}
+
+        def gated(*args, **kwargs):
+            calls["n"] += 1
+            n = calls["n"]
+            gen = original_sku(*args, **kwargs)
+            first = next(gen)
+            if n == batch_size + 1:
+                paused.set()
+                if not release.wait(15):
+                    raise RuntimeError("batch gate timeout")
+
+            def wrapped():
+                yield first
+                yield from gen
+
+            return wrapped()
+
+        def run_migration():
+            try:
+                MigrationExecutor(connections["default"]).migrate([BACKFILL])
+                result["a"] = "ok"
+            except Exception as exc:
+                result["a"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                connections["default"].close()
+
+        try:
+            self._assert_backfill_node()
+            self._migrate([PRE_BACKFILL])
+            apps = MigrationExecutor(connection).loader.project_state(
+                [PRE_BACKFILL]
+            ).apps
+            product_model = apps.get_model("products", "products")
+            product_model.objects.bulk_create(
+                [
+                    product_model(
+                        name=f"Batch {i}",
+                        slug=f"batch-{i}",
+                        description="d",
+                        price=Decimal("1.00"),
+                        size=1,
+                        stock=1,
+                        category="cartwright",
+                    )
+                    for i in range(total)
+                ]
+            )
+            first_pk = (
+                LiveProduct.objects.order_by("id").values_list("pk", flat=True).first()
+            )
+
+            def update_first():
+                try:
+                    with transaction.atomic(using="default"):
+                        with connections["default"].cursor() as cur:
+                            cur.execute("SET LOCAL lock_timeout = '3s'")
+                        with connections["default"].cursor() as cur:
+                            cur.execute(
+                                "UPDATE products_products "
+                                "SET price = price + 1 WHERE id = %s",
+                                [first_pk],
+                            )
+                    result["b"] = "updated"
+                except Exception as exc:
+                    result["b"] = f"{type(exc).__name__}: {exc}"
+                finally:
+                    connections["default"].close()
+
+            module._sku_candidates = gated
+            worker = threading.Thread(target=run_migration, name="pr160-migrate")
+            worker.start()
+            self.assertTrue(paused.wait(15), "migration never reached batch 2")
+            updater = threading.Thread(target=update_first, name="pr160-update")
+            updater.start()
+            updater.join(10)
+            self.assertEqual(result.get("b"), "updated")
+            release.set()
+            worker.join(15)
+            self.assertEqual(result.get("a"), "ok")
+            self.assertEqual(LiveVariant.objects.count(), total)
+        finally:
+            release.set()
+            module._sku_candidates = original_sku
+            self._migrate(self._leaves())
+
+    # task: #121 — a staff variant committed after the preliminary exists
+    # check must be seen by the decisive re-check: no unwanted Default.
+    def test_backfill_skips_product_when_staff_variant_lands_after_check(self):
+        if not connection.features.has_select_for_update:
+            self.skipTest("PG row locks required: SQLite cannot prove serialization")
+        from django.db.models import QuerySet
+
+        module = importlib.import_module(
+            "products.migrations.0019_backfill_default_variants"
+        )
+        checked = threading.Event()
+        release = threading.Event()
+        result = {}
+        state = {"paused": False}
+        original_exists = QuerySet.exists
+        try:
+            self._assert_backfill_node()
+            ids = self._seed_pre_backfill()
+            apps = MigrationExecutor(connection).loader.project_state([BACKFILL]).apps
+            variant_model = apps.get_model("products", "ProductVariant")
+
+            def spy_exists(queryset):
+                outcome = original_exists(queryset)
+                if (
+                    threading.current_thread().name == "pr160-backfill"
+                    and queryset.model is variant_model
+                    and not state["paused"]
+                ):
+                    state["paused"] = True
+                    checked.set()
+                    if not release.wait(15):
+                        raise RuntimeError("exists gate timeout")
+                return outcome
+
+            def run_backfill():
+                try:
+                    module.backfill_default_variants(
+                        apps, SimpleNamespace(connection=connections["default"])
+                    )
+                    result["a"] = "ok"
+                except Exception as exc:
+                    result["a"] = f"{type(exc).__name__}: {exc}"
+                finally:
+                    connections["default"].close()
+
+            QuerySet.exists = spy_exists
+            worker = threading.Thread(target=run_backfill, name="pr160-backfill")
+            worker.start()
+            self.assertTrue(checked.wait(15), "backfill never ran its exists check")
+            LiveVariant.objects.create(
+                product_id=ids["legacy"],
+                name="Staff",
+                sku="legacy-aura-staff",
+                price=Decimal("450.00"),
+                stock=6,
+                is_active=True,
+            )
+            release.set()
+            worker.join(15)
+            self.assertEqual(result.get("a"), "ok")
+            names = [
+                v.name
+                for v in LiveVariant.objects.filter(product_id=ids["legacy"])
+            ]
+            self.assertEqual(names, ["Staff"])
+            self.assertEqual(self._sole("dormant-aura").name, "Default")
+        finally:
+            QuerySet.exists = original_exists
+            release.set()
+            self._migrate(self._leaves())
+
+    # task: #121 — a product deleted after the snapshot but before its lock
+    # is skipped; the rest of the migration still completes.
+    def test_backfill_skips_product_deleted_after_snapshot(self):
+        from unittest import mock
+
+        from django.db.models import QuerySet
+
+        module = importlib.import_module(
+            "products.migrations.0019_backfill_default_variants"
+        )
+        self._assert_backfill_node()
+        try:
+            ids = self._seed_pre_backfill()
+            apps = MigrationExecutor(connection).loader.project_state(
+                [PRE_BACKFILL]
+            ).apps
+            product_model = apps.get_model("products", "products")
+            original = QuerySet.select_for_update
+            state = {"deleted": False}
+
+            def spy(queryset, *args, **kwargs):
+                if not state["deleted"] and queryset.model is product_model:
+                    state["deleted"] = True
+                    LiveProduct.objects.filter(pk=ids["legacy"]).delete()
+                return original(queryset, *args, **kwargs)
+
+            error = None
+            with mock.patch.object(QuerySet, "select_for_update", spy):
+                try:
+                    module.backfill_default_variants(
+                        apps, SimpleNamespace(connection=connection)
+                    )
+                except Exception as exc:
+                    error = exc
+            self.assertIsNone(error)
+            self.assertFalse(LiveProduct.objects.filter(pk=ids["legacy"]).exists())
+            self.assertEqual(self._sole("dormant-aura").name, "Default")
         finally:
             self._migrate(self._leaves())

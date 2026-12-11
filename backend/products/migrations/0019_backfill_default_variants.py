@@ -13,11 +13,15 @@
 # after this ran, so deleting them on reverse would destroy those edits.
 # Rolling the code back keeps the rows harmless (legacy reads ignore them);
 # removing them is a deliberate, reviewed decision, not a migration reverse.
+# task: #121 — locks release per batch (see backfill_default_variants).
+
+import itertools
 
 from django.db import IntegrityError, migrations, transaction
 from django.utils.text import slugify
 
 _BACKFILL_VARIANT_NAME = "Default"
+_BATCH_SIZE = 500
 
 
 def _sku_candidates(variant_model, product, name):
@@ -35,10 +39,49 @@ def _sku_candidates(variant_model, product, name):
         suffix += 1
 
 
+def _backfill_one(product_model, variant_model, alias, pk):
+    # task: #121 — preliminary NO KEY freezes price/stock; decisive FOR UPDATE
+    # plus re-check sees staff variants committed before it.
+    try:
+        product = (
+            product_model.objects.using(alias)
+            .select_for_update(no_key=True)
+            .get(pk=pk)
+        )
+    except product_model.DoesNotExist:
+        return
+    if variant_model.objects.using(alias).filter(product=product).exists():
+        return
+    # Preliminary prep (pure, slug frozen by NO KEY) stays outside the strong
+    # lock; the decisive section is only upgrade + re-check + insert.
+    sku_candidates = _sku_candidates(variant_model, product, _BACKFILL_VARIANT_NAME)
+    first_candidate = next(sku_candidates)
+    product = product_model.objects.using(alias).select_for_update().get(pk=pk)
+    if variant_model.objects.using(alias).filter(product=product).exists():
+        return
+    for candidate in itertools.chain((first_candidate,), sku_candidates):
+        variant = variant_model(
+            product=product,
+            name=_BACKFILL_VARIANT_NAME,
+            sku=candidate,
+            price=product.price,
+            stock=product.stock,
+            is_active=True,
+        )
+        try:
+            with transaction.atomic(using=alias):
+                variant.save(using=alias)
+        except IntegrityError as exc:
+            if "sku" not in str(exc):
+                raise
+            continue
+        break
+
+
 def backfill_default_variants(apps, schema_editor):
     """Create the sole default variant for each zero-variant product.
 
-    Idempotent: the ``variants__isnull`` filter plus a per-product re-check
+    Idempotent: the ``variants__isnull`` filter plus per-product re-checks
     mean a rerun creates nothing. Each insert runs in its own savepoint and
     retries only SKU collisions, exactly like ProductVariant.save, so a
     blank-SKU candidate already taken elsewhere walks to the next suffix
@@ -46,14 +89,11 @@ def backfill_default_variants(apps, schema_editor):
     cannot occur: the product had no rows to collide with "Default".
 
     Deployment race: migrations run before the old backend restarts, so a
-    payment or staff PATCH can commit between candidate selection and the
-    insert. Each product row is therefore locked (``select_for_update``,
-    in id order) and re-read under the lock — variants re-checked and
-    price/stock copied from the locked row — with the lock held through
-    the insert (to the migration commit). Writers that lock or update the
-    parent row (payment capture, product PATCH) serialise on it. A
-    standalone variant-admin write does not take the parent lock, so
-    pause catalogue writes for the migration window.
+    payment, staff PATCH, or variant insert can commit between candidate
+    selection and the insert. ``_backfill_one`` locks in id order and
+    copies price/stock from the locked row. Cart merge locks Cart rows
+    first and KEY SHAREs the product only at commit (deferred FK), never
+    waiting on the preliminary NO KEY lock, so no lock cycle arises.
     """
     product_model = apps.get_model("products", "products")
     variant_model = apps.get_model("products", "ProductVariant")
@@ -64,40 +104,18 @@ def backfill_default_variants(apps, schema_editor):
         .order_by("id")
         .values_list("pk", flat=True)
     )
-    for pk in candidate_ids:
+    # task: #121 — atomic=False; each batch commits separately, releasing locks.
+    # Rerun is idempotent, so partial progress + rerun is safe.
+    for start in range(0, len(candidate_ids), _BATCH_SIZE):
         with transaction.atomic(using=alias):
-            # no_key: FOR NO KEY UPDATE still blocks price/stock writers and
-            # deletion, but does not conflict with FOR KEY SHARE taken by
-            # cart-row FK checks, avoiding a cart-merge lock cycle.
-            product = (
-                product_model.objects.using(alias)
-                .select_for_update(no_key=True)
-                .get(pk=pk)
-            )
-            if variant_model.objects.using(alias).filter(product=product).exists():
-                continue
-            for candidate in _sku_candidates(
-                variant_model, product, _BACKFILL_VARIANT_NAME
-            ):
-                variant = variant_model(
-                    product=product,
-                    name=_BACKFILL_VARIANT_NAME,
-                    sku=candidate,
-                    price=product.price,
-                    stock=product.stock,
-                    is_active=True,
-                )
-                try:
-                    with transaction.atomic(using=alias):
-                        variant.save(using=alias)
-                except IntegrityError as exc:
-                    if "sku" not in str(exc):
-                        raise
-                    continue
-                break
+            for pk in candidate_ids[start : start + _BATCH_SIZE]:
+                _backfill_one(product_model, variant_model, alias, pk)
 
 
 class Migration(migrations.Migration):
+    # task: #121 — no outer transaction; batches commit/release locks themselves.
+    atomic = False
+
     dependencies = [
         ("products", "0018_products_safety_stock"),
     ]
