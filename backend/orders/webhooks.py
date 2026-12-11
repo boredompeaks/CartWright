@@ -2,7 +2,8 @@
 so payment truth stops depending on the customer's browser returning.
 
 Signature verification is mandatory and fails closed; every delivery is recorded
-exactly once (unique ``event_id``) before the handler runs in the same commit;
+exactly once (unique ``event_id`` plus a ``dedup_key`` derived from the signed
+payload, #113) before the handler runs in the same commit;
 only the state machine writes payment state, with inventory committed through
 the shared ``commit_order_sale``; and refund events are recorded AND reconciled
 into the refund ledger so an out-of-band provider refund reduces what a later
@@ -27,6 +28,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from common import notifications
+from common.audit import is_excluded_field
 from common.models import AuditEvent
 from common.money import (
     UnsupportedCurrencyError,
@@ -106,6 +108,180 @@ def _entity(body, name):
     envelope = payload.get(name) if isinstance(payload, dict) else None
     entity = envelope.get("entity") if isinstance(envelope, dict) else None
     return entity if isinstance(entity, dict) else {}  # task: T-20261118-001
+
+
+# Stored payload (#113): whitelist only what handlers/replay need; the
+# audit credential denylist is applied on top.
+PAYMENT_EVENT_PAYLOAD_MAX_BYTES = 8192
+_STORED_PAYLOAD_STRING_MAX_LENGTH = 200
+_STORED_ENTITY_FIELDS = frozenset(
+    {
+        "amount",
+        "captured",
+        "created_at",
+        "currency",
+        "entity",
+        "id",
+        "order_id",
+        "payment_id",
+        "status",
+    }
+)
+# Skeleton keeps reconciliation fields first (#147): ids, amount, currency.
+_SKELETON_ENTITY_FIELDS = {
+    "payment": ("id", "order_id", "amount", "currency"),
+    "refund": ("id", "payment_id", "amount", "currency"),
+    "order": ("id", "amount", "currency"),
+}
+
+
+# #113: contact/free-text keys are dropped at any depth, not just credentials.
+_STORED_CONTACT_MARKERS = frozenset(
+    {"email", "phone", "mobile", "contact", "address", "note", "name"}
+)
+
+
+def _is_stored_excluded(key):
+    if is_excluded_field(key):
+        return True
+    normalized = "".join(char for char in str(key).lower() if char.isalnum())
+    return any(marker in normalized for marker in _STORED_CONTACT_MARKERS)
+
+
+def _bounded_stored_value(value):
+    """One stored value: strings capped, containers recursed/filtered."""
+    if isinstance(value, str):
+        return value[:_STORED_PAYLOAD_STRING_MAX_LENGTH]
+    if isinstance(value, dict):
+        return {
+            key: _bounded_stored_value(item)
+            for key, item in value.items()
+            if not _is_stored_excluded(key)
+        }
+    if isinstance(value, (list, tuple)):
+        return [_bounded_stored_value(item) for item in value]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return str(value)[:_STORED_PAYLOAD_STRING_MAX_LENGTH]
+
+
+def _clean_stored_entity(entity, fields=_STORED_ENTITY_FIELDS):
+    return {
+        key: _bounded_stored_value(entity[key])
+        for key in fields
+        if key in entity and not _is_stored_excluded(key)
+    }
+
+
+def _minimised_payload(body):
+    """Stored copy: whitelisted entity fields, capped at the byte bound."""
+    minimised = {}
+    event_name = body.get("event")
+    if isinstance(event_name, str) and event_name:
+        minimised["event"] = event_name[:_STORED_PAYLOAD_STRING_MAX_LENGTH]
+    entity_name = body.get("entity")
+    if isinstance(entity_name, str) and entity_name:
+        minimised["entity"] = entity_name[:_STORED_PAYLOAD_STRING_MAX_LENGTH]
+
+    payload = body.get("payload", {})
+    stored_payload = {}
+    if isinstance(payload, dict):
+        for name in ("payment", "refund", "order"):
+            entity = _entity(body, name)
+            if entity:
+                cleaned = _clean_stored_entity(entity)
+                if cleaned:
+                    stored_payload[name] = {"entity": cleaned}
+        for name, envelope in payload.items():
+            if name in ("payment", "refund", "order") or not isinstance(envelope, dict):
+                continue
+            inner = envelope.get("entity")
+            entity = inner if isinstance(inner, dict) else envelope
+            cleaned = _clean_stored_entity(entity)
+            if cleaned:
+                stored_payload[str(name)] = {"entity": cleaned}
+    if stored_payload:
+        minimised["payload"] = stored_payload
+
+    serialized = json.dumps(minimised, ensure_ascii=False, default=str).encode("utf-8")
+    if len(serialized) <= PAYMENT_EVENT_PAYLOAD_MAX_BYTES:
+        return minimised
+
+    skeleton = {}
+    if "event" in minimised:
+        skeleton["event"] = minimised["event"]
+    skeleton_payload = {}
+    for name, fields in _SKELETON_ENTITY_FIELDS.items():
+        entity = stored_payload.get(name, {}).get("entity", {})
+        kept = {}
+        for field in fields:
+            value = entity.get(field)
+            if value is None or value == "":
+                continue
+            if isinstance(value, str):
+                kept[field] = value[:100]
+            elif isinstance(value, bool) or isinstance(value, (dict, list)):
+                continue
+            elif isinstance(value, int) and not -(10**18) < value < 10**18:
+                continue
+            elif isinstance(value, (int, float)):
+                kept[field] = value
+        if kept:
+            skeleton_payload[name] = {"entity": kept}
+    if skeleton_payload:
+        skeleton["payload"] = skeleton_payload
+    return skeleton
+
+
+def _dedup_key(body):
+    """SHA-256 of event type + provider ids from the signed body (#113)."""
+    event_type = str(body.get("event") or "")
+    refund = _entity(body, "refund")
+    payment = _entity(body, "payment")
+    order_entity = _entity(body, "order")
+    refund_id = str(refund.get("id") or "")
+    refund_payment_id = str(refund.get("payment_id") or "")
+    payment_id = str(payment.get("id") or "")
+    payment_order_id = str(payment.get("order_id") or "")
+    order_id = str(order_entity.get("id") or "")
+
+    # Amount/currency included (#147): an amount-less notice must not block
+    # the complete one for the same provider id; payments match refunds here.
+    def money_parts(entity):
+        amount = entity.get("amount")
+        return (
+            "" if amount is None else str(amount),
+            str(entity.get("currency") or ""),
+        )
+
+    if refund_id:
+        parts = (event_type, "refund", refund_id, refund_payment_id) + money_parts(
+            refund
+        )
+    elif payment_id:
+        parts = (event_type, "payment", payment_id, payment_order_id) + money_parts(
+            payment
+        )
+    elif payment_order_id:
+        parts = (event_type, "payment-order", payment_order_id) + money_parts(payment)
+    elif refund_payment_id:
+        parts = (event_type, "refund-payment", refund_payment_id) + money_parts(refund)
+    elif order_id:
+        parts = (event_type, "order", order_id) + money_parts(order_entity)
+    else:
+        canonical = json.dumps(
+            _minimised_payload(body),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        parts = (
+            event_type,
+            "body",
+            hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        )
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
 
 
 def _currency_matches(order, captured_currency):
@@ -886,8 +1062,9 @@ def razorpay_webhook(request):
 
     event_id = (request.headers.get(WEBHOOK_EVENT_ID_HEADER) or "").strip()
     if not event_id:
-        # Without the provider's delivery id there is nothing to deduplicate on;
-        # the unique constraint is the replay defence.
+        # The header is still required as the row's delivery label, but it is
+        # unsigned and never the sole replay defence: dedup_key (below) is
+        # derived from the signed payload.
         logger.warning(
             "Payment webhook rejected: %s header missing", WEBHOOK_EVENT_ID_HEADER
         )
@@ -933,6 +1110,11 @@ def razorpay_webhook(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
+    # #113: dedup from the signed body, not the unsigned header; the
+    # handler still reads the verified body, only the minimised copy is stored.
+    dedup_key = _dedup_key(body)
+    stored_payload = _minimised_payload(body)
+
     for attempt in range(PAYMENT_EVENT_INSERT_ATTEMPTS):
         try:
             # The insert IS the replay defence, inside the same transaction as
@@ -941,8 +1123,9 @@ def razorpay_webhook(request):
             with transaction.atomic():
                 event = PaymentEvent.objects.create(
                     event_id=event_id,
+                    dedup_key=dedup_key,
                     event_type=event_type,
-                    payload=body,
+                    payload=stored_payload,
                 )
                 event.outcome = _apply_event(event, body)
                 event.save(
@@ -958,7 +1141,10 @@ def razorpay_webhook(request):
                     status=status.HTTP_200_OK,
                 )
         except IntegrityError:
-            existing = PaymentEvent.objects.filter(event_id=event_id).first()
+            existing = (
+                PaymentEvent.objects.filter(event_id=event_id).first()
+                or PaymentEvent.objects.filter(dedup_key=dedup_key).first()
+            )
             if existing is not None:
                 # A redelivery may be the retry that drains a capture
                 # recorded while maintenance was on. The replay is
