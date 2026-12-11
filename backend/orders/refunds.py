@@ -54,7 +54,6 @@ from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
 
-import razorpay
 from django.conf import settings
 from django.contrib.admin.models import ADDITION
 from django.db import transaction
@@ -68,7 +67,13 @@ from common.money import (
     to_minor_units,
 )
 
+from .lifecycle import REFUND_SETTLED, LifecycleEvent, emit
 from .models import Order, Refund
+from .provider import (
+    ProviderRefundRefused,
+    ProviderUnavailable,
+    get_provider_adapter,
+)
 from .state import payment_transition_allowed
 
 logger = logging.getLogger(__name__)
@@ -116,68 +121,44 @@ def _minor_units(amount, currency):
 
 
 def refund_payment(*, payment_id, amount, idempotency_key, currency=None):
-    """Refund ``amount`` of a captured Razorpay payment; return the refund id.
+    """Refund ``amount`` of a captured payment; return the refund id.
 
-    ``amount`` is the store's Decimal money, not provider units - the scaling
-    is this function's job, using ``currency`` (the order's own currency; the
-    store default when a direct caller omits it). ``idempotency_key`` is
-    required and rides the request as the provider's ``Idempotency-Key``
-    header, so a retry after a lost response cannot move the same money twice.
-    A provider business rejection raises :class:`RefundGatewayRefused`
-    (definitive, no money moved); every other failure and a 2xx response
-    without an id raise :class:`RefundGatewayError` (ambiguous, money state
-    unknown).
+    The provider transport is the configured adapter's (P1): this seam keeps
+    only the store's money scaling and the refund taxonomy. ``amount`` is the
+    store's Decimal money, not provider units - the scaling is this
+    function's job, using ``currency`` (the order's own currency; the store
+    default when a direct caller omits it). ``idempotency_key`` is required
+    and rides the request as the provider's refund-idempotency header
+    (``X-Refund-Idempotency`` for Razorpay — see
+    ``orders.provider.RazorpayAdapter.create_refund``), so a retry after a
+    lost response cannot move the same money twice. A provider business
+    rejection raises :class:`RefundGatewayRefused` (definitive, no money
+    moved); every other failure and a 2xx response without an id raise
+    :class:`RefundGatewayError` (ambiguous, money state unknown).
     """
     if not payment_id:
         raise RefundGatewayError("no captured payment reference to refund")
     if currency is None:
         currency = settings.DEFAULT_CURRENCY
 
-    # Keyword form, never positional: the SDK's __init__(session, auth,
-    # **options) would bind the KEY ID to session and the SECRET to auth, and
-    # every refund would die as an AttributeError.
-    client = razorpay.Client(
-        auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET),
-    )
-
     try:
-        # The timeout and headers are the SDK's per-request kwargs, which it
-        # forwards untouched to ``requests``. The timeout is NOT a Client
-        # option: ``__init__`` consumes only base_url and the retry knobs, so
-        # a ``timeout=`` passed to the constructor would be silently
-        # discarded. Without it the refund socket waits forever, parking a
-        # worker for as long as the provider stays silent. A tripped timeout
-        # raises ``requests.Timeout``, which the handler below classifies as
-        # AMBIGUOUS: the reservation is left held as PENDING (money may have
-        # moved) instead of being released by a blind rollback.
-        #
-        # The header rides THIS call only. The SDK's ``_update_request``
-        # preserves an existing headers dict and only adds Content-type, so
-        # the idempotency key reaches ``requests`` intact.
-        response = client.refund.create(
-            {"payment_id": payment_id, "amount": _minor_units(amount, currency)},
-            headers={"Idempotency-Key": idempotency_key},
-            timeout=settings.RAZORPAY_TIMEOUT,
+        return get_provider_adapter().create_refund(
+            payment_id, _minor_units(amount, currency), idempotency_key
         )
-    except razorpay.errors.BadRequestError as exc:
+    except ProviderRefundRefused as exc:
         # The provider's own business rejection: it explicitly said no and
         # no money moved, so the caller may release the reservation.
-        raise RefundGatewayRefused(f"BadRequestError: {exc}") from exc
+        raise RefundGatewayRefused(str(exc)) from exc
+    except ProviderUnavailable as exc:
+        # AMBIGUOUS: the request may have reached the provider and money may
+        # have moved. The writer must not touch the reservation for this
+        # branch.
+        raise RefundGatewayError(str(exc)) from exc
     except Exception as exc:
-        # Everything else - requests.Timeout / ConnectionError, razorpay's
-        # GatewayError / ServerError / SignatureVerificationError, and any
-        # unexpected transport failure - is AMBIGUOUS: the request may have
-        # reached the provider and money may have moved. The writer must not
-        # touch the reservation for this branch.
+        # AMBIGUOUS (safe default, as pre-P1): conversion failures (evaluated
+        # inside the try) and unexpected adapter errors leave the reservation
+        # untouched rather than escaping raw.
         raise RefundGatewayError(f"{type(exc).__name__}: {exc}") from exc
-
-    refund_id = (response or {}).get("id")
-    if not refund_id:
-        # A success with no id is not a refund: nobody could look it up at the
-        # provider.
-        raise RefundGatewayError("gateway refund response carried no id")
-
-    return refund_id
 
 
 class RefundRefused(Exception):
@@ -338,7 +319,15 @@ def reserve_refund(
                     # Retry in place: the unique index owns this key, so a
                     # second row is not an option. An explicit amount that
                     # disagrees with the stored one is a different request
-                    # wearing the same key, not a retry.
+                    # wearing the same key, not a retry. NOTE: a FAILED row
+                    # whose failure_code is reservation_expired reopens here
+                    # too, although its provider outcome was never verified
+                    # (the lost-response attempt may have moved money). The
+                    # deterministic X-Refund-Idempotency key now dedupes at
+                    # the provider for attempts sent under it; verifying the
+                    # provider outcome before reopening such a row needs an
+                    # adapter refund lookup and a gateway call outside this
+                    # lock — deferred follow-up, see the P1 PR.
                     if amount is not None:
                         explicit_amount = _parse_amount(amount)
                         if explicit_amount != quantize_money(reservation.amount):
@@ -840,5 +829,15 @@ def _settle_refund(
                 refund.pk,
                 gateway_refund_id,
             )
+        emit(
+            REFUND_SETTLED,
+            LifecycleEvent(
+                REFUND_SETTLED,
+                order.pk,
+                order.razorpay_payment_id,
+                _minor_units(amount, order.currency),
+                source,
+            ),
+        )
 
     return RefundReceipt(refund=refund, order=order, replayed=False)
