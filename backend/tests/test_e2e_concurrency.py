@@ -597,7 +597,11 @@ class CaptureRaceTests(TransactionTestCase):
         self.assertEqual(winner.status, "confirmed")
         self.assertEqual(winner.payment_status, "captured")
         self.assertEqual(loser.status, "pending")
-        self.assertEqual(loser.payment_status, "pending")
+        # #86: the loser's confirmed capture binds held-for-refund instead
+        # of the pre-#86 pending/unbound shape; still no sale for the loser.
+        self.assertEqual(loser.payment_status, "captured")
+        self.assertEqual(loser.razorpay_payment_id, f"pay_{gateway_ids[loser_index]}")
+        self.assertIsNotNone(loser.paid_at)
         self.assertEqual(
             winner.stock_reservations.get().status,
             StockReservation.Status.CONVERTED,

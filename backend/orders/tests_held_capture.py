@@ -1,0 +1,558 @@
+"""Slice C (#86): verify-held capture binds the gateway money.
+
+Invariants I-C1..I-C7. Hand-written literals throughout: the fixture order
+totals 1200.50 INR (120050 minor units) unless a test says otherwise.
+"""
+
+import hashlib
+import hmac
+import json
+import threading
+from decimal import Decimal
+from unittest import mock
+
+import razorpay
+from django.contrib.auth.models import User
+from django.db import connection, transaction
+from django.test import (
+    RequestFactory,
+    SimpleTestCase,
+    TransactionTestCase,
+    override_settings,
+    tag,
+)
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from common.models import AuditEvent
+from orders.inventory import CouponUsageExceeded
+from orders.models import Order, PaymentEvent, Refund
+from orders.tests_webhooks import WEBHOOK_SECRET, WebhookTestCase
+from products.models import StockMovement, StockReservation, products
+
+
+def _assert_held_shape(test, order, *, payment_id="pay_TEST9", minor=120050):
+    order.refresh_from_db()
+    test.assertEqual(order.status, "pending")
+    test.assertEqual(order.fulfilment_status, "unfulfilled")
+    test.assertEqual(order.payment_status, "captured")
+    test.assertEqual(order.razorpay_payment_id, payment_id)
+    test.assertIsNotNone(order.paid_at)
+    test.assertEqual(order.razorpay_order_minor_units, minor)
+
+
+@tag("orders")
+class InventoryHelperPinTests(SimpleTestCase):
+    def test_coupon_capture_eligible_none_coupon_is_eligible(self):
+        # No coupon attached: nothing to be ineligible about.
+        from orders.inventory import coupon_capture_eligible
+
+        self.assertTrue(coupon_capture_eligible(None, object()))
+
+    def test_coupon_capture_eligible_window_boundaries_are_inclusive(self):
+        # The validity window is inclusive at both ends (<= now <=).
+        from datetime import timedelta
+        from types import SimpleNamespace
+
+        from orders.inventory import coupon_capture_eligible
+
+        now = timezone.now()
+        coupon = SimpleNamespace(
+            active=True,
+            valid_from=now - timedelta(hours=1),
+            valid_until=now + timedelta(hours=1),
+            usage_limit=None,
+        )
+        self.assertTrue(coupon_capture_eligible(coupon, object(), now=now))
+        coupon.valid_from = now
+        self.assertTrue(coupon_capture_eligible(coupon, object(), now=now))
+        coupon.valid_from = now - timedelta(hours=1)
+        coupon.valid_until = now
+        self.assertTrue(coupon_capture_eligible(coupon, object(), now=now))
+        coupon.valid_until = now - timedelta(minutes=1)
+        self.assertFalse(coupon_capture_eligible(coupon, object(), now=now))
+        coupon.valid_until = now + timedelta(hours=1)
+        coupon.valid_from = now + timedelta(minutes=1)
+        self.assertFalse(coupon_capture_eligible(coupon, object(), now=now))
+
+
+@tag("orders")
+class InventoryCouponHoldPinTests(WebhookTestCase):
+    def test_cancelled_orders_do_not_count_as_coupon_holds(self):
+        from orders.inventory import valid_coupon_hold_count
+
+        coupon = self.make_coupon(code="HOLDX1", usage_limit=5)
+        live = self.make_pending_order(username="hold-live")
+        self.attach_coupon(live, coupon)
+        cancelled = self.make_pending_order(
+            gateway_order="order_CANCEL9", username="hold-cancelled"
+        )
+        self.attach_coupon(cancelled, coupon)
+        cancelled.status = "cancelled"
+        cancelled.save(update_fields=["status"])
+
+        self.assertEqual(valid_coupon_hold_count(coupon), 1)
+
+    def test_equal_timestamp_holds_rank_by_pk(self):
+        from orders.inventory import coupon_capture_available
+
+        coupon = self.make_coupon(code="HOLDTIE9", usage_limit=1)
+        first = self.make_pending_order(username="hold-first")
+        self.attach_coupon(first, coupon)
+        second = self.make_pending_order(
+            gateway_order="order_TIE9", username="hold-second"
+        )
+        self.attach_coupon(second, coupon)
+        stamp = timezone.now()
+        Order.objects.filter(pk__in=[first.pk, second.pk]).update(created_at=stamp)
+        first.refresh_from_db()
+        second.refresh_from_db()
+
+        self.assertTrue(coupon_capture_available(coupon, first))
+        self.assertFalse(coupon_capture_available(coupon, second))
+
+    def test_missing_product_reports_zero_available(self):
+        from types import SimpleNamespace
+
+        from orders.inventory import StockUnavailable, lock_available_products
+
+        line = SimpleNamespace(product_id=999999, quantity=2)
+        with self.assertRaises(StockUnavailable) as caught:
+            lock_available_products([line])
+        self.assertEqual(caught.exception.product_id, 999999)
+        self.assertEqual(caught.exception.requested, 2)
+        self.assertEqual(caught.exception.available, 0)
+
+
+@tag("orders")
+class VerifyHeldBindTests(WebhookTestCase):
+    def _login_and_mock(self, order):
+        self.api_login()
+        return self.razorpay_mock(order_id=order.razorpay_order_id)
+
+    def test_ic1_verify_stock_precheck_refusal_binds_held_for_refund(self):
+        order = self.make_pending_order()
+        product = self.add_item(order, quantity=4)
+        hold = self.hold_for(order, product, quantity=4)
+        products.objects.filter(pk=product.pk).update(stock=1)
+        self._login_and_mock(order)
+
+        res = self._verify(order)
+
+        # Response semantics unchanged by the bind: the same wire 409.
+        self.assertEqual(res.status_code, 409, res.data)
+        self.assertEqual(
+            res.data["error"],
+            "An item is no longer available in the requested quantity",
+        )
+        _assert_held_shape(self, order)
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, StockReservation.Status.RELEASED)
+        product.refresh_from_db()
+        self.assertEqual(product.stock, 1)
+        self.assertEqual(StockMovement.objects.count(), 0)
+        audit = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.PAYMENT_STOCK_CONFLICT
+        )
+        self.assertEqual(audit.order, order)
+        self.assertEqual(audit.detail["settlement"], "held_for_refund")
+        self.assertEqual(audit.detail["product_id"], product.id)
+        self.assertEqual(audit.detail["requested"], 4)
+        self.assertEqual(audit.detail["available"], 1)
+
+    def test_ic1_commit_stock_refusal_binds_held_for_refund(self):
+        # Twin lines (2 + 2) pass the per-line pre-check against stock 3 but
+        # the sale writer's summed demand (4) refuses.
+        order = self.make_pending_order()
+        product = self.add_item(order, quantity=2)
+        self.add_item(order, product=product, quantity=2)
+        hold = self.hold_for(order, product, quantity=4)
+        products.objects.filter(pk=product.pk).update(stock=3)
+        self._login_and_mock(order)
+
+        res = self._verify(order)
+
+        self.assertEqual(res.status_code, 409, res.data)
+        _assert_held_shape(self, order)
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, StockReservation.Status.RELEASED)
+        product.refresh_from_db()
+        self.assertEqual(product.stock, 3)
+        self.assertEqual(StockMovement.objects.count(), 0)
+        audit = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.PAYMENT_STOCK_CONFLICT
+        )
+        self.assertEqual(audit.detail["settlement"], "held_for_refund")
+        self.assertEqual(audit.detail["requested"], 4)
+        self.assertEqual(audit.detail["available"], 3)
+
+    def test_ic2_verify_coupon_precheck_refusal_binds_held_for_refund(self):
+        order = self.make_pending_order()
+        coupon = self.make_coupon(code="HELDCPN", usage_limit=1, used_count=1)
+        product = self.add_item(order, quantity=1)
+        self.attach_coupon(order, coupon)
+        hold = self.hold_for(order, product, quantity=1)
+        self._login_and_mock(order)
+
+        res = self._verify(order)
+
+        self.assertEqual(res.status_code, 409, res.data)
+        self.assertEqual(res.data["error"], "The coupon is no longer valid")
+        _assert_held_shape(self, order)
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, StockReservation.Status.RELEASED)
+        product.refresh_from_db()
+        self.assertEqual(product.stock, 10)
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 1)
+        self.assertEqual(StockMovement.objects.count(), 0)
+        audit = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.PAYMENT_COUPON_INVALID
+        )
+        self.assertEqual(audit.order, order)
+        self.assertEqual(audit.detail["settlement"], "held_for_refund")
+        self.assertEqual(audit.detail["coupon_id"], coupon.pk)
+
+    def test_ic2_commit_coupon_refusal_binds_held_for_refund(self):
+        order = self.make_pending_order()
+        coupon = self.make_coupon(code="HELDCPN2", usage_limit=1)
+        product = self.add_item(order, quantity=1)
+        self.attach_coupon(order, coupon)
+        hold = self.hold_for(order, product, quantity=1)
+        self._login_and_mock(order)
+
+        with mock.patch(
+            "orders.views.payment.commit_order_sale",
+            side_effect=CouponUsageExceeded(coupon.pk, 1, 1),
+        ):
+            res = self._verify(order)
+
+        self.assertEqual(res.status_code, 409, res.data)
+        self.assertEqual(res.data["error"], "The coupon is no longer valid")
+        _assert_held_shape(self, order)
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, StockReservation.Status.RELEASED)
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 0)
+        self.assertEqual(StockMovement.objects.count(), 0)
+        audit = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.PAYMENT_COUPON_INVALID
+        )
+        self.assertEqual(audit.detail["settlement"], "held_for_refund")
+        self.assertEqual(audit.detail["coupon_id"], coupon.pk)
+
+    def test_ic1_helper_binds_row_shape_and_preserves_existing_paid_at(self):
+        from orders.inventory import bind_held_capture
+
+        order = self.make_pending_order()
+        product = self.add_item(order, quantity=1)
+        hold = self.hold_for(order, product, quantity=1)
+        stamp = timezone.now()
+        Order.objects.filter(pk=order.pk).update(paid_at=stamp)
+
+        with transaction.atomic():
+            locked = Order.objects.select_for_update().get(pk=order.pk)
+            bind_held_capture(
+                locked,
+                gateway_payment_id="pay_DIRECT1",
+                amount_minor=120050,
+                source="verify_stock",
+            )
+
+        order.refresh_from_db()
+        self.assertEqual(order.paid_at, stamp)
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_DIRECT1")
+        self.assertEqual(order.razorpay_order_minor_units, 120050)
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, StockReservation.Status.RELEASED)
+
+    def test_ic1_helper_reconciles_a_recorded_early_refund(self):
+        from orders.inventory import bind_held_capture
+
+        order = self.make_pending_order(gateway_payment=None)
+        PaymentEvent.objects.create(
+            event_id="evt_EARLY_HELD",
+            dedup_key="early-held-dedup-key",
+            event_type="payment.refunded",
+            payload={
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_EARLY_HELD",
+                            "payment_id": "pay_HELD1",
+                            "amount": 20000,
+                            "currency": "INR",
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            gateway_payment_id="pay_HELD1",
+            amount=Decimal("200.00"),
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+
+        with transaction.atomic():
+            locked = Order.objects.select_for_update().get(pk=order.pk)
+            bind_held_capture(
+                locked,
+                gateway_payment_id="pay_HELD1",
+                amount_minor=120050,
+                source="verify_stock",
+            )
+
+        refund = Refund.objects.get()
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_EARLY_HELD")
+        self.assertEqual(refund.amount, Decimal("200.00"))
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("1000.50"))
+
+    def _make_stock_held(self):
+        order = self.make_pending_order()
+        product = self.add_item(order, quantity=4)
+        self.hold_for(order, product, quantity=4)
+        products.objects.filter(pk=product.pk).update(stock=1)
+        client_mock = self._login_and_mock(order)
+        res = self._verify(order)
+        self.assertEqual(res.status_code, 409, res.data)
+        return order, product, client_mock
+
+    def test_ic3_held_order_is_refund_admissible_end_to_end(self):
+        from orders.refunds import issue_refund
+
+        order, _product, client_mock = self._make_stock_held()
+        client_mock.refund.create.return_value = {"id": "rfnd_HELDC1"}
+        staff = self.make_user("held-refund-staff")
+        staff.is_staff = True
+        staff.save(update_fields=["is_staff"])
+        request = RequestFactory().post("/")
+        request.user = staff
+
+        refund_key = "ic3" + "ref"
+        receipt = issue_refund(
+            request,
+            order_id=order.pk,
+            reason="held capture refund",
+            idempotency_key=refund_key,
+        )
+
+        self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(receipt.refund.amount, Decimal("1200.50"))
+        self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_HELDC1")
+        _call_args = client_mock.refund.create.call_args
+        self.assertEqual(
+            _call_args.args[0], {"payment_id": "pay_TEST9", "amount": 120050}
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def test_ic4_reverify_after_bind_writes_no_second_sale(self):
+        order, product, _mock = self._make_stock_held()
+
+        res = self._verify(order)
+
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(res.data["error"], "This order has already been processed")
+        _assert_held_shape(self, order)
+        product.refresh_from_db()
+        self.assertEqual(product.stock, 1)
+        self.assertEqual(StockMovement.objects.count(), 0)
+
+    def test_ic4_webhook_after_bind_writes_no_second_sale(self):
+        order, product, _mock = self._make_stock_held()
+
+        response = self.deliver(self.capture_event(order), event_id="evt_IC4")
+
+        self.assertEqual(response.status_code, 200)
+        event = PaymentEvent.objects.get(event_id="evt_IC4")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
+        _assert_held_shape(self, order)
+        product.refresh_from_db()
+        self.assertEqual(product.stock, 1)
+        self.assertEqual(StockMovement.objects.count(), 0)
+
+
+@tag("orders")
+@override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
+class ConcurrentHeldBindTests(TransactionTestCase):
+    """I-C7: verify-held racing the webhook leaves exactly one terminal shape.
+
+    Two connections contend for the order row lock; whichever binds first
+    wins and the loser takes its already-processed path, so the terminal
+    shape is held (never sold, never double-bound) on PostgreSQL, whose row
+    locks make the property real. Skipped elsewhere with that reason stated.
+    """
+
+    reset_sequences = True
+
+    def test_ic7_concurrent_verify_held_and_webhook_leave_one_held_shape(self):
+        if connection.vendor != "postgresql":
+            self.skipTest(
+                "I-C7 is a two-connection row-lock race; only PostgreSQL "
+                "locks make the exactly-one-bind property real"
+            )
+        buyer = User.objects.create_user(
+            username="ic7-buyer", password="S3cure-Passphrase!"
+        )
+        product = products.objects.create(
+            name="Race Cartwright",
+            description="",
+            price=Decimal("600.25"),
+            size=50,
+            stock=1,
+            category="Floral",
+        )
+        order = Order.objects.create(
+            user=buyer,
+            full_name="Buyer Person",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("1200.50"),
+            razorpay_order_id="order_RACE9",
+        )
+        order.order_number = f"ORD-2026-{order.pk:08d}"
+        order.save(update_fields=["order_number"])
+        from orders.models import OrderItem
+
+        OrderItem.objects.create(
+            order=order,
+            product=product,
+            product_name=product.name,
+            price=product.price,
+            quantity=2,
+            subtotal=product.price * 2,
+        )
+        hold = StockReservation.objects.create(
+            product=product,
+            order=order,
+            owner=buyer,
+            quantity=2,
+            status=StockReservation.Status.ACTIVE,
+            expires_at=timezone.now() + timezone.timedelta(hours=1),
+        )
+
+        # The verify thread's provider fetch echoes a bound captured payment
+        # for the mocked gateway order (same fake the suites use elsewhere).
+        from unittest.mock import patch
+
+        patcher = patch.object(razorpay, "Client")
+        client_cls = patcher.start()
+        self.addCleanup(patcher.stop)
+        fake_client = client_cls.return_value
+        fake_client.order.create.return_value = {"id": "order_RACE9"}
+        fake_client.utility.verify_payment_signature.return_value = None
+
+        def fake_fetch(payment_id, timeout=None):
+            return {
+                "id": payment_id,
+                "order_id": "order_RACE9",
+                "amount": 120050,
+                "currency": "INR",
+                "status": "captured",
+            }
+
+        fake_client.payment.fetch.side_effect = fake_fetch
+
+        body = {
+            "entity": "event",
+            "event": "payment.captured",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": "pay_RACE9",
+                        "amount": 120050,
+                        "currency": "INR",
+                        "order_id": "order_RACE9",
+                        "captured": True,
+                        "status": "captured",
+                    }
+                }
+            },
+        }
+        raw = json.dumps(body).encode("utf-8")
+        signature = hmac.new(
+            WEBHOOK_SECRET.encode("utf-8"), raw, hashlib.sha256
+        ).hexdigest()
+
+        barrier = threading.Barrier(3)
+        results = {}
+        errors = {}
+
+        def run_verify():
+            client = APIClient()
+            client.force_authenticate(user=buyer)
+            try:
+                barrier.wait(timeout=10)
+                res = client.post(
+                    "/api/orders/payment/verify/",
+                    {
+                        "order_id": order.id,
+                        "razorpay_order_id": "order_RACE9",
+                        "razorpay_payment_id": "pay_RACE9",
+                        "razorpay_signature": "sig",
+                    },
+                    format="json",
+                )
+                results["verify"] = res.status_code
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                errors["verify"] = exc
+            finally:
+                connection.close()
+
+        def run_webhook():
+            client = APIClient()
+            try:
+                barrier.wait(timeout=10)
+                res = client.post(
+                    "/api/v1/webhooks/razorpay/",
+                    data=raw,
+                    content_type="application/json",
+                    HTTP_X_RAZORPAY_EVENT_ID="evt_IC7",
+                    HTTP_X_RAZORPAY_SIGNATURE=signature,
+                )
+                results["webhook"] = res.status_code
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                errors["webhook"] = exc
+            finally:
+                connection.close()
+
+        verify_thread = threading.Thread(target=run_verify)
+        webhook_thread = threading.Thread(target=run_webhook)
+        verify_thread.start()
+        webhook_thread.start()
+        barrier.wait(timeout=10)
+        verify_thread.join(timeout=30)
+        webhook_thread.join(timeout=30)
+
+        self.assertFalse(verify_thread.is_alive(), "verify thread hung")
+        self.assertFalse(webhook_thread.is_alive(), "webhook thread hung")
+        self.assertEqual(errors, {})
+        self.assertEqual(results.get("webhook"), 200)
+
+        # Exactly one terminal shape: held — bound, captured, unsold.
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_RACE9")
+        self.assertIsNotNone(order.paid_at)
+        self.assertEqual(order.razorpay_order_minor_units, 120050)
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, StockReservation.Status.RELEASED)
+        product.refresh_from_db()
+        self.assertEqual(product.stock, 1)
+        self.assertEqual(StockMovement.objects.count(), 0)
+
+        held_audits = AuditEvent.objects.filter(
+            event_type=AuditEvent.EventType.PAYMENT_STOCK_CONFLICT
+        )
+        self.assertEqual(held_audits.count(), 1)
+        self.assertEqual(held_audits.get().detail["settlement"], "held_for_refund")

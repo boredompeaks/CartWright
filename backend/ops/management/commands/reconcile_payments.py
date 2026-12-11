@@ -19,7 +19,10 @@ Four classes are checked:
   refund with no local row, or a refund amount/currency mismatch);
 - a held capture with an outstanding balance (captured money on an order
   whose sale was never committed, with settled refunds not yet covering
-  its total) — task: T-20261210-006.
+  its total) — task: T-20261210-006; detected from both sides (#86 N1):
+  locally bound held rows, and captured gateway payments matched to a
+  local order outside the captured-sale set (including paid_at-NULL
+  pre-bind orphans the local window cannot see), deduped by order id.
 
 Window bounds default to the last 24 hours. Local orders are selected by
 ``paid_at`` and local refunds by ``created_at``; the gateway listings use
@@ -244,12 +247,13 @@ class Command(BaseCommand):
         gateway_payments = self._pages(client.payment.all, since, until, "payments")
         for order in local_orders:
             self._check_local_capture(client, order, divergences)
-        self._check_gateway_captures(gateway_payments, divergences)
+        held_order_ids = set()
+        self._check_gateway_captures(gateway_payments, divergences, held_order_ids)
         self._check_refunds(client, since, until, divergences)
-        self._check_held_captures(local_orders, divergences)
+        self._check_held_captures(local_orders, divergences, held_order_ids)
         return divergences
 
-    def _check_held_captures(self, local_orders, divergences):
+    def _check_held_captures(self, local_orders, divergences, held_order_ids):
         """Held money neither side can see as settled.
 
         task: T-20261210-006
@@ -274,6 +278,9 @@ class Command(BaseCommand):
             )
             if outstanding <= 0:
                 continue
+            if order.id in held_order_ids:
+                continue
+            held_order_ids.add(order.id)
             divergences[HELD_CAPTURE_WITHOUT_REFUND].append(
                 f"order #{order.id} is pending locally with payment "
                 f"{order.payment_status} ({order.razorpay_payment_id}); "
@@ -311,7 +318,7 @@ class Command(BaseCommand):
                 f"order #{order.id} payment {reference}: {mismatch}"
             )
 
-    def _check_gateway_captures(self, gateway_payments, divergences):
+    def _check_gateway_captures(self, gateway_payments, divergences, held_order_ids):
         captured = [
             p for p in gateway_payments if p.get("status") in GATEWAY_CAPTURED_STATUSES
         ]
@@ -354,6 +361,37 @@ class Command(BaseCommand):
                 local.payment_method == PAYMENT_METHOD_COD
                 or local.payment_status not in CAPTURED_SALE_PAYMENT_STATUSES
             ):
+                # A captured gateway payment matched to a local order that is
+                # not in the captured-sale set is a held capture the local
+                # side cannot see (its window keys on paid_at, which a
+                # pre-bind orphan never got): the money is held against that
+                # order and still owed back, so it reports as held here too,
+                # deduped by order id against the local-side rows so exactly
+                # one held line names each order (#86 N1).
+                outstanding = None
+                # A mismatched capture (amount/currency are not this order's)
+                # is never reported with the order's balance: it stays in
+                # the gateway-without-local class below, whose description
+                # shows what the gateway actually charged.
+                if (
+                    local.payment_method != PAYMENT_METHOD_COD
+                    and _mismatch(local.total_amount, local.currency, payment) is None
+                ):
+                    outstanding = quantize_money(
+                        local.total_amount
+                    ) - Refund.refunded_total(local)
+                if outstanding is not None and outstanding > 0:
+                    if local.id not in held_order_ids:
+                        held_order_ids.add(local.id)
+                        divergences[HELD_CAPTURE_WITHOUT_REFUND].append(
+                            f"order #{local.id} matches gateway payment "
+                            f"{payment.get('id')} but is "
+                            f"{local.payment_status} locally "
+                            f"(payment_status={local.payment_status!r}); "
+                            f"held capture of {quantize_money(outstanding)} "
+                            f"{local.currency} has not been refunded"
+                        )
+                    continue
                 divergences[GATEWAY_CAPTURE_WITHOUT_LOCAL].append(
                     f"{description} matches order #{local.id} which is not "
                     f"locally captured (payment_status={local.payment_status!r})"

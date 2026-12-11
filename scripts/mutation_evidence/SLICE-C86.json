@@ -1,0 +1,259 @@
+{
+  "task": "SLICE-C86",
+  "title": "Recorded mutations for the #86 slice C held-capture bind (touched lines)",
+  "note": "Hand-written from the committed blob; every find occurs exactly once. Full-file mutmut 2.5.1 runs in the PR for inventory.py; this manifest records the touched-line evidence for views/payment.py and reconcile_payments.py (and the new helper lines) in the repo's recorded-evidence idiom. No claimed_count: replay must show the named tests among the failures.",
+  "mutations": [
+    {
+      "id": "P1",
+      "description": "ProviderMismatch branch releases holds even for status_not_captured (awaiting capture): the transient-arm exemption is removed",
+      "path": "backend/orders/views/payment.py",
+      "find": "    except ProviderMismatch as mismatch:\n        reason = mismatch.reason\n        status_code = status.HTTP_400_BAD_REQUEST\n        message = \"Payment does not match this order\"\n        release_holds = mismatch.reason != \"status_not_captured\"",
+      "replace": "    except ProviderMismatch as mismatch:\n        reason = mismatch.reason\n        status_code = status.HTTP_400_BAD_REQUEST\n        message = \"Payment does not match this order\"\n        release_holds = True",
+      "expected_failing_tests": ["test_ic6_status_not_captured_preserves_holds"],
+      "test_scope": ["orders.tests_provider_verify"]
+    },
+    {
+      "id": "P2",
+      "description": "ProviderPaymentNotFound branch stops releasing holds",
+      "path": "backend/orders/views/payment.py",
+      "find": "    except ProviderPaymentNotFound:\n        reason = \"provider_payment_not_found\"\n        status_code = status.HTTP_400_BAD_REQUEST\n        message = \"Payment does not match this order\"\n        release_holds = True",
+      "replace": "    except ProviderPaymentNotFound:\n        reason = \"provider_payment_not_found\"\n        status_code = status.HTTP_400_BAD_REQUEST\n        message = \"Payment does not match this order\"\n        release_holds = False",
+      "expected_failing_tests": ["test_ic6_payment_not_found_releases_holds"],
+      "test_scope": ["orders.tests_provider_verify"]
+    },
+    {
+      "id": "P3",
+      "description": "ProviderUnavailable (503) branch releases holds, stranding a retryable checkout",
+      "path": "backend/orders/views/payment.py",
+      "find": "        message = \"Payment confirmation is unavailable; please retry\"\n        release_holds = False",
+      "replace": "        message = \"Payment confirmation is unavailable; please retry\"\n        release_holds = True",
+      "expected_failing_tests": ["test_ic6_provider_unavailable_preserves_holds"],
+      "test_scope": ["orders.tests_provider_verify"]
+    },
+    {
+      "id": "P4",
+      "description": "The release itself is gated off: definitive refusals release nothing",
+      "path": "backend/orders/views/payment.py",
+      "find": "        if release_holds:\n            locked.stock_reservations.filter(",
+      "replace": "        if False:\n            locked.stock_reservations.filter(",
+      "expected_failing_tests": ["test_ic6_definitive_mismatch_releases_holds", "test_ic6_payment_not_found_releases_holds"],
+      "test_scope": ["orders.tests_provider_verify"]
+    },
+    {
+      "id": "P5",
+      "description": "Stock pre-check audit loses the held settlement marker",
+      "path": "backend/orders/views/payment.py",
+      "find": "\"available\": product.stock if product else 0,\n                        \"settlement\": \"held_for_refund\",",
+      "replace": "\"available\": product.stock if product else 0,\n                        \"settlement\": \"sold\",",
+      "expected_failing_tests": ["test_ic1_verify_stock_precheck_refusal_binds_held_for_refund"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "P6",
+      "description": "Coupon pre-check audit loses the held settlement marker",
+      "path": "backend/orders/views/payment.py",
+      "find": "\"coupon_id\": coupon.pk,\n                        \"settlement\": \"held_for_refund\",",
+      "replace": "\"coupon_id\": coupon.pk,\n                        \"settlement\": \"sold\",",
+      "expected_failing_tests": ["test_ic2_verify_coupon_precheck_refusal_binds_held_for_refund"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "P7",
+      "description": "Commit-time stock audit loses the held settlement marker",
+      "path": "backend/orders/views/payment.py",
+      "find": "\"available\": unavailable.available,\n                    \"settlement\": \"held_for_refund\",",
+      "replace": "\"available\": unavailable.available,\n                    \"settlement\": \"sold\",",
+      "expected_failing_tests": ["test_ic1_commit_stock_refusal_binds_held_for_refund"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "P8",
+      "description": "Commit-time coupon audit loses the held settlement marker",
+      "path": "backend/orders/views/payment.py",
+      "find": "\"coupon_id\": exceeded.coupon_id,\n                    \"settlement\": \"held_for_refund\",",
+      "replace": "\"coupon_id\": exceeded.coupon_id,\n                    \"settlement\": \"sold\",",
+      "expected_failing_tests": ["test_ic2_commit_coupon_refusal_binds_held_for_refund"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "P9",
+      "description": "Stock pre-check refusal no longer binds the capture held (bind call removed)",
+      "path": "backend/orders/views/payment.py",
+      "find": "                # The provider already captured this money, so bind it held\n                # for refund (#86): holds released by the bind, order stays\n                # pending as a refundable captured payment, never a sale.\n                bind_held_capture(\n                    order,\n                    gateway_payment_id=razorpay_payment_id,\n                    amount_minor=_expected_minor_units(order),\n                    source=\"verify_stock\",\n                )\n",
+      "replace": "",
+      "expected_failing_tests": ["test_ic1_verify_stock_precheck_refusal_binds_held_for_refund"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "P10",
+      "description": "Commit-time stock bind stores a wrong minor-units amount",
+      "path": "backend/orders/views/payment.py",
+      "find": "            # The summed-demand backstop refused after capture: held (#86).\n            bind_held_capture(\n                order,\n                gateway_payment_id=razorpay_payment_id,\n                amount_minor=_expected_minor_units(order),\n                source=\"verify_stock\",\n            )",
+      "replace": "            # The summed-demand backstop refused after capture: held (#86).\n            bind_held_capture(\n                order,\n                gateway_payment_id=razorpay_payment_id,\n                amount_minor=1,\n                source=\"verify_stock\",\n            )",
+      "expected_failing_tests": ["test_ic1_commit_stock_refusal_binds_held_for_refund"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "R1",
+      "description": "Gateway-side held detection stops exempting COD orders and mismatched captures (amount/currency are not this order's)",
+      "path": "backend/ops/management/commands/reconcile_payments.py",
+      "find": "                if (\n                    local.payment_method != PAYMENT_METHOD_COD\n                    and _mismatch(local.total_amount, local.currency, payment) is None\n                ):",
+      "replace": "                if True:",
+      "expected_failing_tests": ["test_ic5_cod_order_matched_at_gateway_is_not_reported_held", "test_ic5_mismatched_gateway_capture_is_not_reported_held"],
+      "test_scope": ["ops.tests_reconcile_payments"]
+    },
+    {
+      "id": "R2",
+      "description": "Zero outstanding is reported held (boundary > 0 becomes >= 0)",
+      "path": "backend/ops/management/commands/reconcile_payments.py",
+      "find": "                if outstanding is not None and outstanding > 0:",
+      "replace": "                if outstanding is not None and outstanding >= 0:",
+      "expected_failing_tests": ["test_ic5_fully_settled_orphan_is_not_reported_held"],
+      "test_scope": ["ops.tests_reconcile_payments"]
+    },
+    {
+      "id": "R3",
+      "description": "Dedupe guard removed: a second gateway payment for the same order reports a second held line",
+      "path": "backend/ops/management/commands/reconcile_payments.py",
+      "find": "                    if local.id not in held_order_ids:",
+      "replace": "                    if True:",
+      "expected_failing_tests": ["test_ic5_two_gateway_payments_for_one_orphan_report_one_held_line"],
+      "test_scope": ["ops.tests_reconcile_payments"]
+    },
+    {
+      "id": "R4",
+      "description": "Gateway-side held ids are never recorded, defeating the dedupe set",
+      "path": "backend/ops/management/commands/reconcile_payments.py",
+      "find": "                        held_order_ids.add(local.id)\n",
+      "replace": "                        pass\n",
+      "expected_failing_tests": ["test_ic5_two_gateway_payments_for_one_orphan_report_one_held_line"],
+      "test_scope": ["ops.tests_reconcile_payments"]
+    },
+    {
+      "id": "R5",
+      "description": "Gateway-side outstanding ignores settled refunds (reports the gross total)",
+      "path": "backend/ops/management/commands/reconcile_payments.py",
+      "find": ") - Refund.refunded_total(local)",
+      "replace": ") - Refund.refunded_total(local) * 0",
+      "expected_failing_tests": ["test_ic5_gateway_orphan_outstanding_is_net_of_processed_refunds"],
+      "test_scope": ["ops.tests_reconcile_payments"]
+    },
+    {
+      "id": "R6",
+      "description": "Held classification no longer continues: the same payment also reports gateway-without-local",
+      "path": "backend/ops/management/commands/reconcile_payments.py",
+      "find": "                        )\n                    continue\n                divergences[GATEWAY_CAPTURE_WITHOUT_LOCAL].append(",
+      "replace": "                        )\n                divergences[GATEWAY_CAPTURE_WITHOUT_LOCAL].append(",
+      "expected_failing_tests": ["test_ic5_gateway_side_paid_at_null_orphan_reports_one_held_line"],
+      "test_scope": ["ops.tests_reconcile_payments"]
+    },
+    {
+      "id": "R7",
+      "description": "Gateway-side held line reports the gross total instead of the outstanding balance",
+      "path": "backend/ops/management/commands/reconcile_payments.py",
+      "find": "f\"held capture of {quantize_money(outstanding)} \"\n                            f\"{local.currency} has not been refunded\"",
+      "replace": "f\"held capture of {quantize_money(local.total_amount)} \"\n                            f\"{local.currency} has not been refunded\"",
+      "expected_failing_tests": ["test_ic5_gateway_orphan_outstanding_is_net_of_processed_refunds"],
+      "test_scope": ["ops.tests_reconcile_payments"]
+    },
+    {
+      "id": "I1",
+      "description": "Helper no longer marks the payment captured",
+      "path": "backend/orders/inventory.py",
+      "find": "    order.payment_status = PAYMENT_CAPTURED\n    order.razorpay_payment_id = gateway_payment_id\n",
+      "replace": "    order.razorpay_payment_id = gateway_payment_id\n",
+      "expected_failing_tests": ["test_ic1_verify_stock_precheck_refusal_binds_held_for_refund", "test_ic1_helper_binds_row_shape_and_preserves_existing_paid_at"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "I2",
+      "description": "paid_at guard flips: an existing stamp is overwritten with now",
+      "path": "backend/orders/inventory.py",
+      "find": "    order.paid_at = order.paid_at or timezone.now()\n",
+      "replace": "    order.paid_at = order.paid_at and timezone.now()\n",
+      "expected_failing_tests": ["test_ic1_helper_binds_row_shape_and_preserves_existing_paid_at"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "I3",
+      "description": "Helper stores a wrong minor-units amount",
+      "path": "backend/orders/inventory.py",
+      "find": "    order.razorpay_order_minor_units = amount_minor\n",
+      "replace": "    order.razorpay_order_minor_units = 1\n",
+      "expected_failing_tests": ["test_ic1_helper_binds_row_shape_and_preserves_existing_paid_at", "test_ic1_verify_stock_precheck_refusal_binds_held_for_refund"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "I4",
+      "description": "Helper keeps holds ACTIVE instead of releasing them",
+      "path": "backend/orders/inventory.py",
+      "find": "        status=StockReservation.Status.RELEASED\n    )\n    logger.info(\n        \"Order %s capture held for refund via %s (payment %s); nothing sold\",",
+      "replace": "        status=StockReservation.Status.ACTIVE\n    )\n    logger.info(\n        \"Order %s capture held for refund via %s (payment %s); nothing sold\",",
+      "expected_failing_tests": ["test_ic1_verify_stock_precheck_refusal_binds_held_for_refund", "test_ic1_helper_binds_row_shape_and_preserves_existing_paid_at"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "I5",
+      "description": "Helper no longer reconciles refunds recorded before the bind",
+      "path": "backend/orders/inventory.py",
+      "find": "    _reconcile_recorded_refunds(order, gateway_payment_id)",
+      "replace": "    pass",
+      "expected_failing_tests": ["test_ic1_helper_reconciles_a_recorded_early_refund"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "S1",
+      "description": "Cancelled orders count as live coupon holds (status string mutated); round-2 pin from the inventory mutmut run",
+      "path": "backend/orders/inventory.py",
+      "find": "        .exclude(status=\"cancelled\")",
+      "replace": "        .exclude(status=\"XXcancelledXX\")",
+      "expected_failing_tests": ["test_cancelled_orders_do_not_count_as_coupon_holds"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "S2",
+      "description": "Equal-timestamp coupon holds rank by AND instead of OR tie-break (mutant 56, mutmut run 2)",
+      "path": "backend/orders/inventory.py",
+      "find": "                | Q(created_at=order.created_at, pk__lt=order.pk)",
+      "replace": "                & Q(created_at=order.created_at, pk__lt=order.pk)",
+      "expected_failing_tests": ["test_equal_timestamp_holds_rank_by_pk"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "S3",
+      "description": "Coupon validity window lower bound becomes strict (mutant 65)",
+      "path": "backend/orders/inventory.py",
+      "find": "        and coupon.valid_from <= now <= coupon.valid_until\n        and coupon_capture_available(coupon, order)",
+      "replace": "        and coupon.valid_from < now <= coupon.valid_until\n        and coupon_capture_available(coupon, order)",
+      "expected_failing_tests": ["test_coupon_capture_eligible_window_boundaries_are_inclusive"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "S4",
+      "description": "Coupon validity window upper bound becomes strict (mutant 66)",
+      "path": "backend/orders/inventory.py",
+      "find": "        and coupon.valid_from <= now <= coupon.valid_until\n        and coupon_capture_available(coupon, order)",
+      "replace": "        and coupon.valid_from <= now < coupon.valid_until\n        and coupon_capture_available(coupon, order)",
+      "expected_failing_tests": ["test_coupon_capture_eligible_window_boundaries_are_inclusive"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "S5",
+      "description": "Missing product reports one available unit instead of zero (mutant 77)",
+      "path": "backend/orders/inventory.py",
+      "find": "            if product is not None\n            else 0\n",
+      "replace": "            if product is not None\n            else 1\n",
+      "expected_failing_tests": ["test_missing_product_reports_zero_available"],
+      "test_scope": ["orders.tests_held_capture"]
+    },
+    {
+      "id": "I6",
+      "description": "Helper save drops paid_at from the persisted fields",
+      "path": "backend/orders/inventory.py",
+      "find": "            \"razorpay_payment_id\",\n            \"paid_at\",\n            \"razorpay_order_minor_units\",\n        ]\n    )\n    order.stock_reservations.filter(",
+      "replace": "            \"razorpay_payment_id\",\n            \"razorpay_order_minor_units\",\n        ]\n    )\n    order.stock_reservations.filter(",
+      "expected_failing_tests": ["test_ic1_verify_stock_precheck_refusal_binds_held_for_refund"],
+      "test_scope": ["orders.tests_held_capture"]
+    }
+  ]
+}

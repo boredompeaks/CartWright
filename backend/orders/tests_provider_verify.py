@@ -83,6 +83,37 @@ class DeadlockRetryHelperTests(SimpleTestCase):
         self.assertTrue(_is_deadlock(OperationalError("40P01")))
         self.assertFalse(_is_deadlock(OperationalError("database is locked")))
 
+    def test_is_deadlock_recognises_40001_text(self):
+        self.assertTrue(_is_deadlock(OperationalError("40001")))
+
+    def test_is_deadlock_recognises_pgcode_attribute_without_text(self):
+        for code in ("40P01", "40001"):
+            with self.subTest(pgcode=code):
+                exc = OperationalError("boom")
+                exc.pgcode = code
+                self.assertTrue(_is_deadlock(exc))
+        exc = OperationalError("boom")
+        exc.pgcode = "23505"
+        self.assertFalse(_is_deadlock(exc))
+
+    def test_is_deadlock_recognises_cause_pgcode(self):
+        cause = OperationalError("boom")
+        cause.pgcode = "40001"
+        exc = OperationalError("wrapped")
+        exc.__cause__ = cause
+        self.assertTrue(_is_deadlock(exc))
+
+    def test_default_attempts_is_three(self):
+        calls = []
+
+        def fn():
+            calls.append(1)
+            raise OperationalError("deadlock detected")
+
+        with self.assertRaises(OperationalError):
+            with_deadlock_retries(fn)
+        self.assertEqual(len(calls), 3)
+
 
 @tag("orders")
 class ProviderVerifyMismatchTests(OrderTestBase):
@@ -169,6 +200,50 @@ class ProviderVerifyMismatchTests(OrderTestBase):
                 )
                 self.assertIsNotNone(audit)
                 self.assertEqual(audit.detail.get("reason"), reason)
+
+    def test_ic6_definitive_mismatch_releases_holds(self):
+        # #86 N4: a definitive (400-class) provider mismatch releases the
+        # order's ACTIVE holds; the order itself stays pending and unbound.
+        client_mock, order, payload = self._prepare()
+        self._stub_fetch(client_mock, _fetched(order, amount=1))
+        res = self._verify(payload)
+        self.assertEqual(res.status_code, 400, res.data)
+        self._assert_no_sale(order)
+        hold = order.stock_reservations.get()
+        self.assertEqual(hold.status, "released")
+
+    def test_ic6_payment_not_found_releases_holds(self):
+        client_mock, order, payload = self._prepare()
+        client_mock.payment.fetch.side_effect = razorpay.errors.BadRequestError(
+            "no such payment"
+        )
+        res = self._verify(payload)
+        self.assertEqual(res.status_code, 400, res.data)
+        self._assert_no_sale(order)
+        hold = order.stock_reservations.get()
+        self.assertEqual(hold.status, "released")
+
+    def test_ic6_status_not_captured_preserves_holds(self):
+        # A fetched payment that binds on identity/amount/currency but is
+        # not yet captured may still capture via the webhook, so its holds
+        # survive this refusal (Devin review on #162; #86 N4 transient arm).
+        client_mock, order, payload = self._prepare()
+        self._stub_fetch(client_mock, _fetched(order, status="authorized"))
+        res = self._verify(payload)
+        self.assertEqual(res.status_code, 400, res.data)
+        self._assert_no_sale(order)
+        hold = order.stock_reservations.get()
+        self.assertEqual(hold.status, "active")
+
+    def test_ic6_provider_unavailable_preserves_holds(self):
+        # #86 N4: the transient 503 preserves ACTIVE holds for a retry.
+        client_mock, order, payload = self._prepare()
+        client_mock.payment.fetch.side_effect = razorpay.errors.ServerError("boom")
+        res = self._verify(payload)
+        self.assertEqual(res.status_code, 503, res.data)
+        self._assert_no_sale(order)
+        hold = order.stock_reservations.get()
+        self.assertEqual(hold.status, "active")
 
     def test_provider_exception_and_timeout_answer_retryable_503(self):
         for name, side_effect in [

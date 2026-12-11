@@ -22,7 +22,7 @@ from cart.models import Cart
 from products.models import StockMovement, StockReservation, products
 
 from .models import Coupon, Order
-from .state import CAPTURED_SALE_PAYMENT_STATUSES
+from .state import CAPTURED_SALE_PAYMENT_STATUSES, PAYMENT_CAPTURED
 
 logger = logging.getLogger(__name__)
 
@@ -293,3 +293,52 @@ def commit_order_sale(order, *, actor=None):
         linked_cart = Cart.objects.filter(order=locked_order).first()
         if linked_cart is not None:
             linked_cart.items.all().delete()
+
+
+def bind_held_capture(order, *, gateway_payment_id, amount_minor, source):
+    """Bind already-captured gateway money to ``order`` as held for refund.
+
+    The money is real and captured, but the sale was refused (stock or coupon
+    slot), so no stock moves, no coupon is consumed and fulfilment stays
+    pending — the order is pending with a captured payment, refundable
+    through the existing seam, exactly like the webhook's held branches.
+    This is the one writer for that shape on the verify path; the webhook's
+    own held branches stay verbatim in this slice because their held-shape
+    pins are thin (the webhook stock branch pins neither the settlement
+    audit nor the minor-units marker), so delegating them here now could
+    weaken a pin set that cannot prove the shape identical.
+
+    Must run inside the caller's atomic block with the order row already
+    locked, and mutates the caller's instance so the recorded-refund
+    reconciliation below sees the captured state. The caller records the
+    reason-specific refusal audit (stock conflict / coupon invalid) carrying
+    ``settlement="held_for_refund"`` beside this bind; ``source`` names the
+    refusing surface for the log line. Refunds recorded before the payment
+    was bound are reconciled here, inside the same transaction, via the
+    webhook module's reconciler (imported lazily: this module is imported
+    by that one).
+    """
+    order.payment_status = PAYMENT_CAPTURED
+    order.razorpay_payment_id = gateway_payment_id
+    order.paid_at = order.paid_at or timezone.now()
+    order.razorpay_order_minor_units = amount_minor
+    order.save(
+        update_fields=[
+            "payment_status",
+            "razorpay_payment_id",
+            "paid_at",
+            "razorpay_order_minor_units",
+        ]
+    )
+    order.stock_reservations.filter(status=StockReservation.Status.ACTIVE).update(
+        status=StockReservation.Status.RELEASED
+    )
+    logger.info(
+        "Order %s capture held for refund via %s (payment %s); nothing sold",
+        order.id,
+        source,
+        gateway_payment_id,
+    )
+    from .webhooks import _reconcile_recorded_refunds
+
+    _reconcile_recorded_refunds(order, gateway_payment_id)
