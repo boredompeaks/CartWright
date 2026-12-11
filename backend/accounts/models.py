@@ -50,9 +50,11 @@ class TOTPDevice(models.Model):
         One conditional UPDATE, so concurrent callers cannot both succeed;
         returns True only for the caller that advanced it.
         """
+        # #61: no secret=self.secret — Fernet get_prep_value re-encrypts, so
+        # exact-secret lookup never matches; rotation resets the watermark.
         updated = (
             type(self)
-            .objects.filter(pk=self.pk, secret=self.secret)
+            .objects.filter(pk=self.pk)
             .filter(
                 models.Q(last_used_counter__isnull=True)
                 | models.Q(last_used_counter__lt=counter)
