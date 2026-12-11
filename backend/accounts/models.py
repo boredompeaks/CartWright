@@ -44,6 +44,27 @@ class TOTPDevice(models.Model):
     def __str__(self):
         return f"TOTP device for {self.user}"
 
+    def advance_watermark(self, counter):
+        """Atomically consume `counter` iff it beats the stored watermark.
+
+        One conditional UPDATE, so concurrent callers cannot both succeed;
+        returns True only for the caller that advanced it.
+        """
+        # #61: no secret=self.secret — Fernet get_prep_value re-encrypts, so
+        # exact-secret lookup never matches; rotation resets the watermark.
+        updated = (
+            type(self)
+            .objects.filter(pk=self.pk)
+            .filter(
+                models.Q(last_used_counter__isnull=True)
+                | models.Q(last_used_counter__lt=counter)
+            )
+            .update(last_used_counter=counter)
+        )
+        if updated:
+            self.last_used_counter = counter
+        return bool(updated)
+
     @classmethod
     def active_for(cls, user):
         """The one verification-eligible device for ``user``, or None."""

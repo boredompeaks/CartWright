@@ -309,17 +309,39 @@ class SendFailureContractTests(ApiTestCase):
         self.assertFalse(sent)
         self.assertIn("smtp down", "\n".join(logs.output))
 
-    def test_cache_failure_fails_open_and_still_sends(self):
+    def test_cache_get_failure_attempts_alert_and_logs_exception(self):
         with alert_recipients("staff@x.com"):
             _clear_cooldowns()
             with mock.patch.object(
-                caches["alerts"], "get", side_effect=Exception("cache down")
+                caches["alerts"], "get", side_effect=Exception("cache get down")
             ):
-                sent = alerts.notify_low_stock(
-                    [{"id": 1, "name": "Rose Aurum", "stock": 2}]
-                )
+                with self.assertLogs("ops.alerts", level="ERROR") as logs:
+                    sent = alerts.notify_low_stock(
+                        [{"id": 1, "name": "Rose Aurum", "stock": 2}]
+                    )
         self.assertTrue(sent)
         self.assertEqual(len(mail.outbox), 1)
+        output = "\n".join(logs.output)
+        self.assertIn("cache get down", output)
+        self.assertIn("attempting alert despite cache failure", output)
+        # A failed get must not skip the marker write for a healthy set path.
+        self.assertIsNotNone(caches["alerts"].get("alerts:cooldown:low_stock"))
+
+    def test_cache_set_failure_attempts_alert_and_logs_exception(self):
+        with alert_recipients("staff@x.com"):
+            _clear_cooldowns()
+            with mock.patch.object(
+                caches["alerts"], "set", side_effect=Exception("cache set down")
+            ):
+                with self.assertLogs("ops.alerts", level="ERROR") as logs:
+                    sent = alerts.notify_low_stock(
+                        [{"id": 1, "name": "Rose Aurum", "stock": 2}]
+                    )
+        self.assertTrue(sent)
+        self.assertEqual(len(mail.outbox), 1)
+        output = "\n".join(logs.output)
+        self.assertIn("cache set down", output)
+        self.assertIn("attempting alert despite cache failure", output)
 
     def test_one_bad_recipient_does_not_abandon_the_staff_list(self):
         attempts = []
