@@ -819,8 +819,15 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         )
         self.assertEqual(final.status_code, 201, final.data)
         row = ReturnRequest.objects.get(pk=final.data["id"])
-        with self.assertRaises(ReturnTransitionRefused):
+        with self.assertRaises(ReturnTransitionRefused) as caught:
             self.walk(row, ReturnRequest.Status.APPROVED)
+        self.assertEqual(
+            str(caught.exception),
+            f"Return request #{row.pk} was not approved: Return request "
+            f"#{row.pk} cannot be approved yet: another refund reservation "
+            "is still in flight (30.00 held); approve again once it "
+            "settles or expires so this return is not shortchanged..",
+        )
         row.refresh_from_db()
         self.assertEqual(row.status, ReturnRequest.Status.REQUESTED)
 
@@ -831,6 +838,61 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         )
         approved = self.walk(row, ReturnRequest.Status.APPROVED)
         self.assertEqual(approved.refund.amount, Decimal("50.00"))
+
+    def test_a_pending_hold_on_another_order_or_a_lapsed_hold_does_not_block(self):
+        from orders.models import Refund
+
+        order = self._custom_order("QTY-2026-000017", "100.00")
+        item = self._item(order, "Only", "100.00", 1)
+        other = self._custom_order("QTY-2026-000018", "100.00")
+        Refund.objects.create(
+            order=other,
+            amount=Decimal("40.00"),
+            reason="Other order in flight",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=timezone.now() + timedelta(minutes=10),
+        )
+        # A lapsed (expired but still PENDING) hold on this order blocks
+        # nothing: it no longer reserves the balance.
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("25.00"),
+            reason="Lapsed hold",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=timezone.now() - timedelta(minutes=1),
+        )
+
+        res = self.ask(order, lines=[{"order_item": item.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        approved = self.walk(row, ReturnRequest.Status.APPROVED)
+        self.assertEqual(approved.refund.amount, Decimal("100.00"))
+
+    def test_this_returns_own_keyed_pending_refund_replays_through_the_seam(self):
+        from orders.models import Refund
+        from orders.returns import ReturnTransitionRefused
+
+        order = self._custom_order("QTY-2026-000019", "100.00")
+        item = self._item(order, "Only", "100.00", 1)
+        res = self.ask(order, lines=[{"order_item": item.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="Keyed attempt in flight",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PENDING,
+            reserved_until=timezone.now() + timedelta(minutes=10),
+            idempotency_key=f"return-request-{row.pk}",
+        )
+
+        with self.assertRaises(ReturnTransitionRefused) as caught:
+            self.walk(row, ReturnRequest.Status.APPROVED)
+        self.assertIn("already in progress", str(caught.exception))
+        self.assertNotIn("another refund reservation", str(caught.exception))
 
     def test_a_return_of_only_free_items_approves_without_a_refund(self):
         order = self._custom_order("QTY-2026-000011", "500.00")
