@@ -379,6 +379,58 @@ class DurableIntentReplayTests(ApiTestCase):
             "LookupError: no notification registered for 'order.teleported'",
         )
 
+    def test_crash_after_claim_at_bound_dead_letters_exactly_at_max(self):
+        # PR194-delta2 P3: claim spends attempt 5, crash before enqueue;
+        # entry cap dead-letters at 5 with no 6th claim/enqueue.
+        buyer = self.make_user("dur-bound-crash")
+        order = _order(buyer, number="ORD-110-BOUNDCRASH")
+        payload = notifications.serialize_context({"order": order})
+        intent = NotificationIntent.objects.create(
+            event_type=AuditEvent.EventType.ORDER_SHIPPED,
+            dedup_key=notifications._dedup_key(
+                AuditEvent.EventType.ORDER_SHIPPED, payload, None
+            ),
+            payload=payload,
+            attempts=4,
+            last_error="RuntimeError: outbox down",
+        )
+        with mock.patch.object(notifications, "enqueue", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                notifications.replay_pending_notification_intents()
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
+        self.assertEqual(intent.attempts, 5)
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("still down")
+        ) as enqueue:
+            with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+                with self.captureOnCommitCallbacks(execute=True):
+                    with self.assertLogs("common.notifications", level="ERROR") as logs:
+                        result = notifications.replay_pending_notification_intents()
+        self.assertEqual((result.examined, result.dead), (1, 1))
+        self.assertRegex("\n".join(logs.output), r"dead-lettered pk=\d+ .*attempts=5")
+        self.assertEqual(enqueue.call_count, 0)
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.DEAD)
+        self.assertEqual(intent.attempts, 5)
+        self.assertEqual(alert.call_count, 1)
+        # Success path at the bound: one claim delivers, attempts stay at MAX.
+        order2 = _order(buyer, number="ORD-110-BOUNDOK")
+        payload2 = notifications.serialize_context({"order": order2})
+        intent2 = NotificationIntent.objects.create(
+            event_type=AuditEvent.EventType.ORDER_SHIPPED,
+            dedup_key=notifications._dedup_key(
+                AuditEvent.EventType.ORDER_SHIPPED, payload2, None
+            ),
+            payload=payload2,
+            attempts=4,
+        )
+        ok = notifications.replay_pending_notification_intents()
+        self.assertEqual((ok.delivered, ok.dead), (1, 0))
+        intent2.refresh_from_db()
+        self.assertEqual(intent2.status, NotificationIntent.Status.DONE)
+        self.assertEqual(intent2.attempts, 5)
+
     def test_replay_counters_and_batch_bounds(self):
         from django.test import override_settings
 
@@ -664,7 +716,7 @@ class DurableIntentReplayTests(ApiTestCase):
         )
         NotificationIntent.objects.create(
             event_type="order.paid",
-            dedup_key="health-pending-intent-110",
+            dedup_key="health-pending-1",
             status="pending",
         )
         data = get_health()
@@ -747,10 +799,10 @@ class DurableIntentReplayTests(ApiTestCase):
         from ops.services import get_health
 
         NotificationIntent.objects.create(
-            event_type="order.paid", dedup_key="health-pending-194a"
+            event_type="order.paid", dedup_key="health-pending-a"
         )
         NotificationIntent.objects.create(
-            event_type="order.paid", dedup_key="health-pending-194b"
+            event_type="order.paid", dedup_key="health-pending-b"
         )
         NotificationIntent.objects.create(
             event_type="order.paid", dedup_key="health-dead-194", status="dead"

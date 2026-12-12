@@ -595,6 +595,16 @@ def replay_pending_notification_intents(batch_size=None):
     ).order_by("created_at", "pk")[:limit]
     for intent in list(pending):
         examined += 1
+        # PR194-delta2: cap on entry; crash-after-claim spent the last attempt.
+        if intent.attempts >= _intent_max_attempts():
+            outcome = _record_intent_failure_at(
+                intent,
+                RuntimeError("attempts exhausted"),
+                intent.attempts,
+                intent.attempts,
+            )
+            dead += outcome == "dead"
+            continue
         claimed_attempts = _claim_intent(intent)
         if claimed_attempts is None:
             continue
