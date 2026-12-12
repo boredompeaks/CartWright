@@ -422,10 +422,15 @@ def _record_intent_failure(intent, error):
     )
 
 
-def _record_intent_failure_at(intent, error, attempts, observed_attempts):
+def _record_intent_failure_at(
+    intent, error, attempts, observed_attempts, keep_error=False
+):
     # PR194-delta1: conditional on observed attempts+PENDING, so a racing
     # sweep/terminal stamp is never overwritten or double-counted.
     exhausted = attempts >= _intent_max_attempts()
+    error_text = _error_text(error)
+    if keep_error and intent.last_error:
+        error_text = intent.last_error
     try:
         with transaction.atomic():
             updated = NotificationIntent.objects.filter(
@@ -434,7 +439,7 @@ def _record_intent_failure_at(intent, error, attempts, observed_attempts):
                 attempts=observed_attempts,
             ).update(
                 attempts=attempts,
-                last_error=_error_text(error),
+                last_error=error_text,
                 status=(
                     NotificationIntent.Status.DEAD
                     if exhausted
@@ -519,6 +524,13 @@ def _mark_intent_done(intent):
     return bool(updated)
 
 
+# PR194-delta3: outbox dedup row (key derived as in enqueue) proves delivery.
+def _intent_enqueued(intent):
+    payload = serialize_context(intent.payload)
+    key = _dedup_key(intent.event_type, payload, intent.occurrence or None)
+    return NotificationOutbox.objects.filter(dedup_key=key).exists()
+
+
 def _attempt_intent(intent, context):
     """One enqueue attempt for an intent; raises on failure, None is dedup."""
     if intent.last_error.startswith("NotificationPayloadError:"):
@@ -596,12 +608,19 @@ def replay_pending_notification_intents(batch_size=None):
     for intent in list(pending):
         examined += 1
         # PR194-delta2: cap on entry; crash-after-claim spent the last attempt.
+        # PR194-delta3: enqueue landed but DONE stamp lost -> outbox row proves
+        # delivery; stamp DONE instead of a false DEAD + alert.
         if intent.attempts >= _intent_max_attempts():
+            if _intent_enqueued(intent):
+                if _mark_intent_done(intent):
+                    delivered += 1
+                continue
             outcome = _record_intent_failure_at(
                 intent,
                 RuntimeError("attempts exhausted"),
                 intent.attempts,
                 intent.attempts,
+                keep_error=True,
             )
             dead += outcome == "dead"
             continue

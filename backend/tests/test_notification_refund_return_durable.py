@@ -431,6 +431,108 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertEqual(intent2.status, NotificationIntent.Status.DONE)
         self.assertEqual(intent2.attempts, 5)
 
+    def test_final_enqueue_success_then_crash_stamps_done_not_dead(self):
+        # PR194-delta3: final claim enqueues, worker dies before DONE stamp;
+        # next sweep stamps DONE from the outbox row, never false-DEAD.
+        buyer = self.make_user("dur-final-crash")
+        order = _order(buyer, number="ORD-110-FINALCRASH")
+        payload = notifications.serialize_context({"order": order})
+        intent = NotificationIntent.objects.create(
+            event_type=AuditEvent.EventType.ORDER_SHIPPED,
+            dedup_key=notifications._dedup_key(
+                AuditEvent.EventType.ORDER_SHIPPED, payload, None
+            ),
+            payload=payload,
+            attempts=4,
+            last_error="RuntimeError: outbox down",
+        )
+        with mock.patch.object(
+            notifications, "_mark_intent_done", side_effect=KeyboardInterrupt
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                notifications.replay_pending_notification_intents()
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
+        self.assertEqual(intent.attempts, 5)
+        self.assertEqual(NotificationOutbox.objects.count(), 1)
+        with mock.patch.object(notifications, "enqueue") as enqueue:
+            with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+                result = notifications.replay_pending_notification_intents()
+        self.assertEqual((result.examined, result.delivered, result.dead), (1, 1, 0))
+        self.assertEqual(enqueue.call_count, 0)
+        self.assertEqual(alert.call_count, 0)
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.DONE)
+        self.assertEqual(intent.attempts, 5)
+        self.assertEqual(intent.last_error, "")
+        self.assertEqual(NotificationOutbox.objects.count(), 1)
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_overlapping_sweep_at_cap_does_not_false_dead_letter(self):
+        # PR194-delta3: concurrent sweep reads attempts==MAX while the final
+        # attempt's enqueue landed but its DONE stamp has not.
+        buyer = self.make_user("dur-overlap")
+        order = _order(buyer, number="ORD-110-OVERLAP")
+        payload = notifications.serialize_context({"order": order})
+        intent = NotificationIntent.objects.create(
+            event_type=AuditEvent.EventType.ORDER_SHIPPED,
+            dedup_key=notifications._dedup_key(
+                AuditEvent.EventType.ORDER_SHIPPED, payload, None
+            ),
+            payload=payload,
+            attempts=5,
+            last_error="RuntimeError: outbox down",
+        )
+        notifications.enqueue(str(AuditEvent.EventType.ORDER_SHIPPED), {"order": order})
+        self.assertEqual(NotificationOutbox.objects.count(), 1)
+        with mock.patch.object(notifications, "enqueue") as enqueue:
+            with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+                result = notifications.replay_pending_notification_intents()
+        self.assertEqual((result.examined, result.delivered, result.dead), (1, 1, 0))
+        self.assertEqual(enqueue.call_count, 0)
+        self.assertEqual(alert.call_count, 0)
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.DONE)
+        self.assertEqual(NotificationOutbox.objects.count(), 1)
+
+    def test_crash_after_claim_at_cap_preserves_final_error(self):
+        # PR194-delta3: entry-cap DEAD keeps the real final failure text,
+        # never overwrites it with "attempts exhausted".
+        buyer = self.make_user("dur-keep-error")
+        order = _order(buyer, number="ORD-110-KEEPERR")
+        payload = notifications.serialize_context({"order": order})
+        intent = NotificationIntent.objects.create(
+            event_type=AuditEvent.EventType.ORDER_SHIPPED,
+            dedup_key=notifications._dedup_key(
+                AuditEvent.EventType.ORDER_SHIPPED, payload, None
+            ),
+            payload=payload,
+            attempts=4,
+            last_error="RuntimeError: still down",
+        )
+        with mock.patch.object(notifications, "enqueue", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                notifications.replay_pending_notification_intents()
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
+        self.assertEqual(intent.attempts, 5)
+        self.assertEqual(intent.last_error, "RuntimeError: still down")
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("must not run")
+        ) as enqueue:
+            with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+                with self.captureOnCommitCallbacks(execute=True):
+                    result = notifications.replay_pending_notification_intents()
+        self.assertEqual((result.examined, result.dead), (1, 1))
+        self.assertEqual(enqueue.call_count, 0)
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.DEAD)
+        self.assertEqual(intent.attempts, 5)
+        self.assertEqual(intent.last_error, "RuntimeError: still down")
+        self.assertEqual(alert.call_count, 1)
+        self.assertEqual(NotificationOutbox.objects.count(), 0)
+
     def test_replay_counters_and_batch_bounds(self):
         from django.test import override_settings
 
