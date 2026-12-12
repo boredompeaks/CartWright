@@ -781,3 +781,13 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         page = self.client.get(f"/admin/orders/returnrequest/{row.pk}/change/")
         self.assertEqual(page.status_code, 200, page.content[:500])
         self.assertIn("Rose A", page.content.decode())
+
+        # The rendered form still drives a status move as that operator:
+        # the read-only inline submits nothing, so the one-field POST works.
+        posted = self.client.post(
+            f"/admin/orders/returnrequest/{row.pk}/change/",
+            {"status": ReturnRequest.Status.REJECTED, "_save": "Save"},
+        )
+        self.assertEqual(posted.status_code, 302, posted.content[:500])
+        row.refresh_from_db()
+        self.assertEqual(row.status, ReturnRequest.Status.REJECTED)

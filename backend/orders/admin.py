@@ -1457,6 +1457,15 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
     )
     date_hierarchy = "created_at"
 
+    def get_inline_instances(self, request, obj=None):
+        # The line inline is a read-only display: it has nothing to submit,
+        # so it joins only the rendered form. Excluding it on POST keeps
+        # the one-field status POST contract (and the transition seam it
+        # drives) free of inline management-form requirements.
+        if request.method == "POST":
+            return []
+        return super().get_inline_instances(request, obj)
+
     def has_add_permission(self, request):
         return False  # asked for by the customer, never hand-written
 
