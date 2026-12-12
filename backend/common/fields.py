@@ -39,16 +39,8 @@ def _fernet_for(key):
     return Fernet(key)
 
 
-def get_fernet():
-    """The Fernet for ``settings.TOTP_ENCRYPTION_KEY``.
-
-    The boot-time resolver fails closed outside development, so an empty or
-    malformed key here means the setting was overridden after boot (a test, a
-    plugin). It is refused rather than treated as "no encryption": a field
-    that silently stores plaintext when its key is missing is the defect the
-    field exists to prevent.
-    """
-    key = getattr(settings, KEY_SETTING, "")
+def fernet_for_key(key):
+    """Fernet for an explicit key value; empty/malformed refused, never echoed."""
     if not key:
         raise ImproperlyConfigured(
             f"{KEY_SETTING} is empty; field encryption cannot be silently "
@@ -61,6 +53,11 @@ def get_fernet():
             f"{KEY_SETTING} is not a Fernet key: expected exactly 32 random "
             "bytes, urlsafe-base64 encoded."
         ) from exc
+
+
+def get_fernet():
+    """The Fernet for ``settings.TOTP_ENCRYPTION_KEY`` (see fernet_for_key)."""
+    return fernet_for_key(getattr(settings, KEY_SETTING, ""))
 
 
 class EncryptedCharField(models.CharField):
