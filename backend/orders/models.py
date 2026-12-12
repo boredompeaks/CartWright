@@ -746,8 +746,20 @@ def _is_held_for_refund(order):
 
 def _require_not_held_for_refund(order):
     """PR162-delta1: fulfilment starts pending->confirmed, so the held gate
-    must refuse there too, not only at shipped (by then the row is confirmed)."""
+    must refuse there too, not only at shipped (by then the row is confirmed).
+
+    #86 auto-refund: a fully refunded hold leaves the captured-money statuses,
+    so `_is_held_for_refund` stops seeing it; the durable settlement marker
+    plus no-sale evidence still refuses confirmation. Cancellation guards
+    keep using `_is_held_for_refund` unchanged.
+    """
     if _is_held_for_refund(order):
+        return ["payment is held for refund and cannot be fulfilled"]
+    if (
+        bool(order.pk)
+        and order.audit_events.filter(detail__settlement="held_for_refund").exists()
+        and not _sale_committed(order)
+    ):
         return ["payment is held for refund and cannot be fulfilled"]
     return []
 
@@ -906,6 +918,8 @@ class Refund(models.Model):
     class FailureCode(models.TextChoices):
         PROVIDER_REFUSED = "provider_refused", "Provider refused"
         RESERVATION_EXPIRED = "reservation_expired", "Reservation expired"
+        # PR193-delta3: settle recheck found no local balance (provider moved).
+        SETTLE_OVERDRAWN = "settle_overdrawn", "Settle overdrawn"
 
     class Kind(models.TextChoices):
         FULL = "full", "Full"
@@ -931,6 +945,11 @@ class Refund(models.Model):
     # Cleared on the FAILED/PROCESSED transitions, so only active
     # reservations occupy this index.
     reserved_until = models.DateTimeField(null=True, blank=True)
+
+    # task: PR193-delta2 -- exclusive worker claim token for execute_reserved_refund:
+    # set by CAS (WHERE claim_token IS NULL) before the gateway call, cleared on
+    # settle/refuse/ambiguous-release; NULL row = unclaimed, claimable.
+    claim_token = models.CharField(max_length=64, null=True, blank=True)
 
     # Why a FAILED row failed. NULL for rows that failed before this field
     # existed (and for rows that are not FAILED), so an operator can tell a

@@ -39,12 +39,14 @@ EXPECTED_BASE_KEYS = {
 EXPECTED_EXTRA_KEYS = {
     "drain_recorded_captures",
     "reconcile_payments",
+    "reconcile_held_capture_refunds",  # task: PR193-delta2 (was delta1 omission)
     "sweep_refund_reservations",
     "purge_payment_events",
 }
 EXPECTED_EXTRA_TASKS = {
     "drain_recorded_captures": "orders.tasks.drain_recorded_captures",
     "reconcile_payments": "ops.tasks.reconcile_payments",
+    "reconcile_held_capture_refunds": "orders.tasks.reconcile_held_capture_refunds",
     "sweep_refund_reservations": "orders.tasks.sweep_refund_reservations",
     "purge_payment_events": "orders.tasks.purge_payment_events",
 }
@@ -66,7 +68,7 @@ class ExtraScheduleShapeTests(SimpleTestCase):
             "common.tasks.purge_notification_outbox",
         )
 
-    def test_extra_schedule_is_exactly_the_four_money_path_entries(self):
+    def test_extra_schedule_is_exactly_the_five_money_path_entries(self):
         self.assertEqual(set(settings.CELERY_BEAT_EXTRA_SCHEDULE), EXPECTED_EXTRA_KEYS)
         self.assertEqual(
             set(settings.CELERY_BEAT_EXTRA_SCHEDULE) - EXPECTED_BASE_KEYS,
@@ -99,6 +101,10 @@ class ExtraScheduleShapeTests(SimpleTestCase):
             extra["drain_recorded_captures"]["schedule"].run_every,
             timedelta(seconds=60),
         )
+        self.assertEqual(
+            extra["reconcile_held_capture_refunds"]["schedule"].run_every,
+            timedelta(seconds=60),
+        )
 
     def test_a_fresh_entry_still_fires_at_the_wall_clock_slot(self):
         # A beat restart installs fresh entries; crontab anchoring means
@@ -119,6 +125,7 @@ class ExtraScheduleShapeTests(SimpleTestCase):
                 self.assertEqual((fire.month, fire.day, fire.hour, fire.minute), want)
 
     def test_setting_defaults_are_the_hand_written_literals(self):
+        self.assertEqual(settings.CELERY_BEAT_HELD_CAPTURE_RECONCILE_SECONDS, 60)
         self.assertEqual(settings.CELERY_BEAT_PURGE_HOUR, 3)
         self.assertEqual(settings.PAYMENT_EVENT_RETENTION_DAYS, 30)
         self.assertEqual(settings.RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS, 900)

@@ -137,6 +137,13 @@ def admin_order_refund(request, order_id):
             status=status.HTTP_502_BAD_GATEWAY,
         )
 
+    if receipt.refund.status != Refund.Status.PROCESSED:
+        # task: PR193-delta4 -- an unprocessed receipt is not a success.
+        return Response(
+            {"error": "The payment gateway could not complete this refund"},
+            status=status.HTTP_502_BAD_GATEWAY,
+        )
+
     if receipt.replayed:
         return Response(
             {
