@@ -19,6 +19,7 @@ from common.admin import (
 )
 from common.audit import log_mutation, model_field_changes
 from common.models import AuditEvent
+from common.permissions import user_has_capability
 from common.saved_filters import SavedFilterMixin
 
 # The admin cancel writers release the checkout's stock holds with the same
@@ -1406,6 +1407,15 @@ class ReturnRequestLineInline(admin.TabularInline):
 
     def has_change_permission(self, request, obj=None):
         return False
+
+    def has_view_permission(self, request, obj=None):
+        # Django permission-checks inlines separately from the parent, and
+        # no role carries ReturnRequestLine model permissions: without this
+        # the rows would be invisible to the very staff the parent's
+        # returns.read capability admits. Visibility follows the parent's
+        # read capability; add/change/delete stay denied above.
+        user = request.user
+        return user.is_superuser or user_has_capability(user, RETURNS_READ)
 
 
 @admin.register(ReturnRequest)

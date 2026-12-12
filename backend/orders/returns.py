@@ -279,6 +279,14 @@ def refund_due_for_return(return_request):
     if return_request.refund_id is not None:
         return False
 
+    # A recorded partial return of zero-priced lines owes no money: the
+    # seam refuses a zero amount, so approval must take the no-refund
+    # path rather than dead-end in requested. (A keyed attempt can never
+    # exist for such a return, because no amount was ever submitted.)
+    lines_amount = refund_amount_for_return(return_request)
+    if lines_amount is not None and lines_amount == 0:
+        return False
+
     order = Order.objects.get(pk=return_request.order_id)
     existing = (
         Refund.objects.filter(order=order, idempotency_key=_refund_key(return_request))
@@ -305,10 +313,15 @@ def refund_amount_for_return(return_request):
     quantity coming back): in both cases the remaining balance IS the
     return's money, shipping and discount netting included. A partial
     return instead asks for its lines at their frozen unit prices -
-    ``quantity_returned`` x ``order_item.price`` per line, the same frozen
-    arithmetic the refund-request seam uses for named items. The seam
+    ``quantity_returned`` x ``order_item.price`` per line - with the
+    order's frozen coupon discount allocated pro-rata across the
+    merchandise subtotal: unit snapshots carry no discount allocation, so
+    a gross sum on a discounted order could exceed what the customer
+    paid and dead-end approval at the seam's balance gate. The seam
     still validates the amount against the refundable balance; nothing
-    here copies its money rules.
+    here copies its money rules. A partial return of zero-priced lines
+    asks for ``0.00``, which callers treat as no money due (the seam
+    refuses zero amounts outright).
     """
     lines = list(return_request.lines.select_related("order_item"))
     if not lines:
@@ -316,20 +329,29 @@ def refund_amount_for_return(return_request):
     by_item = {line.order_item_id: line for line in lines}
     order_items = list(
         OrderItem.objects.filter(order_id=return_request.order_id).values_list(
-            "pk", "quantity"
+            "pk", "quantity", "subtotal"
         )
     )
     if order_items and all(
         item_pk in by_item and by_item[item_pk].quantity_returned >= quantity
-        for item_pk, quantity in order_items
+        for item_pk, quantity, _subtotal in order_items
     ):
         return None
-    return quantize_money(
-        sum(
-            (line.quantity_returned * line.order_item.price for line in lines),
-            Decimal("0.00"),
-        )
+    gross = sum(
+        (line.quantity_returned * line.order_item.price for line in lines),
+        Decimal("0.00"),
     )
+    if gross == 0:
+        return quantize_money(gross)
+    merchandise = sum(
+        (subtotal for _pk, _quantity, subtotal in order_items), Decimal("0.00")
+    )
+    discount = Order.objects.filter(pk=return_request.order_id).values_list(
+        "discount_amount", flat=True
+    ).first() or Decimal("0.00")
+    if merchandise > 0 and discount > 0:
+        gross = gross * (merchandise - discount) / merchandise
+    return quantize_money(gross)
 
 
 def issue_refund_for_return(return_request, *, request):

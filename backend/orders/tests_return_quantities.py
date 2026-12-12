@@ -661,3 +661,93 @@ class GuardAndSchemaPinTests(ReturnQuantityTestCase):
         for name, field in ReturnRequestLineSerializer().fields.items():
             self.assertTrue(field.read_only, name)
         self.assertTrue(ReturnRequestSerializer().fields["lines"].read_only)
+
+
+class DevinRegressionTests(ReturnQuantityTestCase):
+    """The three PR #182 review findings, pinned behaviourally."""
+
+    def _custom_order(self, order_number, total, discount="0.00"):
+        order = Order.objects.create(
+            user=self.buyer,
+            order_number=order_number,
+            full_name="Qty Buyer",
+            phone="9876500099",
+            address="1 Qty Lane",
+            city="Indore",
+            state="MP",
+            pincode="452001",
+            status="delivered",
+            total_amount=Decimal(total),
+            discount_amount=Decimal(discount),
+            payment_status="captured",
+            fulfilment_status="fulfilled",
+        )
+        Order.objects.filter(pk=order.pk).update(
+            razorpay_payment_id=f"pay_{order_number}", delivered_at=timezone.now()
+        )
+        order.refresh_from_db()
+        return order
+
+    def _item(self, order, name, price, quantity):
+        return OrderItem.objects.create(
+            order=order,
+            product_name=name,
+            price=Decimal(price),
+            quantity=quantity,
+            subtotal=Decimal(price) * quantity,
+        )
+
+    def test_a_discounted_partial_return_allocates_the_discount_pro_rata(self):
+        # Gross lines are 800+200 with a 300 coupon: the customer paid 700.
+        # Returning the 800 line alone must ask for its net share (560),
+        # not the gross 800 the seam would refuse against the balance.
+        order = self._custom_order("QTY-2026-000010", "700.00", discount="300.00")
+        big = self._item(order, "Big", "800.00", 1)
+        self._item(order, "Small", "200.00", 1)
+
+        res = self.ask(order, lines=[{"order_item": big.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        self.assertEqual(refund_amount_for_return(row), Decimal("560.00"))
+
+        approved = self.walk(row, ReturnRequest.Status.APPROVED)
+        self.assertEqual(approved.refund.amount, Decimal("560.00"))
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("140.00"))
+
+    def test_a_return_of_only_free_items_approves_without_a_refund(self):
+        order = self._custom_order("QTY-2026-000011", "500.00")
+        self._item(order, "Paid", "500.00", 1)
+        free = self._item(order, "Free sample", "0.00", 1)
+
+        res = self.ask(order, lines=[{"order_item": free.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        self.assertEqual(refund_amount_for_return(row), Decimal("0.00"))
+
+        approved = self.walk(row, ReturnRequest.Status.APPROVED)
+        self.assertEqual(approved.status, ReturnRequest.Status.APPROVED)
+        self.assertIsNone(approved.refund_id)
+        self.gateway.refund.create.assert_not_called()
+
+    def test_support_staff_see_the_filed_lines_on_the_admin_change_form(self):
+        from django.contrib.auth.models import Group
+
+        res = self.ask(
+            self.order, lines=[{"order_item": self.item_a.pk, "quantity_returned": 1}]
+        )
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+
+        support = User.objects.create_user(
+            username="qty-support",
+            email="qty-support@example.com",
+            password="S3cure-Passphrase!",
+            is_staff=True,
+        )
+        support.groups.add(Group.objects.get_or_create(name="support")[0])
+        self.client.force_login(support)
+
+        page = self.client.get(f"/admin/orders/returnrequest/{row.pk}/change/")
+        self.assertEqual(page.status_code, 200, page.content[:500])
+        self.assertIn("Rose A", page.content.decode())
