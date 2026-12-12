@@ -177,7 +177,12 @@ def transition_return(request, return_request, *, from_status, to_status):
             # Re-saving an APPROVED return re-drives its stranded refund
             # (approval hook runs only on the REQUESTED edge); outside the
             # row lock so the gateway call never parks it.
-            redrive_approved_return_refund(locked, request=request)
+            try:
+                redrive_approved_return_refund(locked, request=request)
+            except (RefundGatewayError, RefundRefused) as exc:
+                raise _refund_failure_refusal(
+                    locked.pk, action="re-driven", exc=exc
+                ) from exc
             locked.refresh_from_db()
         return locked
 
@@ -298,9 +303,14 @@ def refund_due_for_return(return_request):
     )
     if existing is not None:
         if existing.status == Refund.Status.FAILED:
-            # A failed attempt has no money in flight; retry it only while
-            # there is still something left to refund.
-            return settled > 0
+            # Retry while money remains — or unconditionally for
+            # reservation_expired, whose money may already have moved
+            # (webhook echo consumed the settled balance; recovery in
+            # issue_refund coalesces it before any balance gate).
+            return (
+                settled > 0
+                or existing.failure_code == Refund.FailureCode.RESERVATION_EXPIRED
+            )
         return True
 
     # Zero-priced lines owe no money; the seam refuses a zero amount, so
@@ -471,7 +481,7 @@ def redrive_approved_return_refund(return_request, *, request):
     Legacy/admin races can strand APPROVED + ``refund_id`` NULL with money
     still owing; the approval hook only runs on the REQUESTED->APPROVED
     edge, so this re-runs the same seam path and links the result exactly
-    once (conditional update on still-APPROVED, still-unlinked).
+    once (conditional update on still-unlinked).
     """
     if return_request.status != ReturnStatus.APPROVED:
         raise ReturnTransitionRefused(
@@ -483,9 +493,11 @@ def redrive_approved_return_refund(return_request, *, request):
     refund = issue_refund_for_return(return_request, request=request)
     if refund is None:
         return None
+    # Link if still unlinked, whatever legal successor state a concurrent
+    # decision reached during the gateway call: never overwrite, never
+    # move status (the transition_return concurrent-link precedent).
     linked = ReturnRequest.objects.filter(
         pk=return_request.pk,
-        status=ReturnStatus.APPROVED,
         refund__isnull=True,
     ).update(refund=refund)
     if linked != 1:
@@ -500,6 +512,18 @@ def redrive_approved_return_refund(return_request, *, request):
     return refund
 
 
+def _refund_failure_refusal(return_pk, *, action, exc):
+    """The one operator-facing refusal for a failed approval/re-drive refund."""
+    if isinstance(exc, RefundRefused):
+        return ReturnTransitionRefused(
+            f"Return request #{return_pk} was not {action}: {exc.message}."
+        )
+    return ReturnTransitionRefused(
+        f"Return request #{return_pk} was not {action}: the payment "
+        "gateway could not complete the refund."
+    )
+
+
 def _refund_on_approval(transition):
     """The approval hook: issue the refund and attach it to the move.
 
@@ -511,15 +535,9 @@ def _refund_on_approval(transition):
         refund = issue_refund_for_return(
             transition.return_request, request=transition.request
         )
-    except RefundRefused as exc:
-        raise ReturnTransitionRefused(
-            f"Return request #{transition.return_request.pk} was not "
-            f"approved: {exc.message}."
-        ) from exc
-    except RefundGatewayError as exc:
-        raise ReturnTransitionRefused(
-            f"Return request #{transition.return_request.pk} was not "
-            "approved: the payment gateway could not complete the refund."
+    except (RefundGatewayError, RefundRefused) as exc:
+        raise _refund_failure_refusal(
+            transition.return_request.pk, action="approved", exc=exc
         ) from exc
     if refund is not None:
         transition.refund = refund

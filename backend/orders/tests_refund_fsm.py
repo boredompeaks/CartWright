@@ -1520,15 +1520,20 @@ class Round3PinTests(RefundFSMBase):
             reserved_until=timezone.now() + timedelta(minutes=10),
         )
         client = self.gateway()
-        with self.assertRaises(RefundRefused) as caught:
+        # Wired boundary translates seam refusals exactly like approval.
+        with self.assertRaises(ReturnTransitionRefused) as caught:
             transition_return(
                 self.request_by(),
                 ret,
                 from_status=ReturnRequest.Status.APPROVED,
                 to_status=ReturnRequest.Status.APPROVED,
             )
-        self.assertIn(
-            "another refund reservation is still in flight", caught.exception.message
+        self.assertEqual(
+            str(caught.exception),
+            f"Return request #{ret.pk} was not re-driven: Return request "
+            f"#{ret.pk} cannot be approved yet: another refund reservation "
+            "is still in flight (400.00 held); approve again once it settles "
+            "or expires so this return is not shortchanged..",
         )
         self.assertEqual(client.refund.create.call_count, 0)
         ret.refresh_from_db()
@@ -1545,3 +1550,112 @@ class Round3PinTests(RefundFSMBase):
         )
         self.assertIsNotNone(locked.refund_id)
         self.assertEqual(client.refund.create.call_count, 1)
+
+
+@tag("orders")
+class WiredRedriveBoundaryTests(RefundFSMBase):
+    def test_self_edge_gateway_failure_is_translated_for_the_admin(self):
+        from orders.refunds import RefundGatewayError
+
+        order = self.captured_order(total="900.00")
+        ret = ReturnRequest.objects.create(
+            order=order, reason_code="damaged", status=ReturnRequest.Status.APPROVED
+        )
+        with mock.patch(
+            "orders.refunds.refund_payment",
+            side_effect=RefundGatewayError("provider timed out"),
+        ):
+            with self.assertRaises(ReturnTransitionRefused) as caught:
+                transition_return(
+                    self.request_by(),
+                    ret,
+                    from_status=ReturnRequest.Status.APPROVED,
+                    to_status=ReturnRequest.Status.APPROVED,
+                )
+        self.assertEqual(
+            str(caught.exception),
+            f"Return request #{ret.pk} was not re-driven: the payment "
+            "gateway could not complete the refund.",
+        )
+        ret.refresh_from_db()
+        self.assertEqual(ret.status, "approved")
+        self.assertIsNone(ret.refund_id)
+
+    def test_self_edge_recovers_echo_consumed_expired_attempt(self):
+        order = self.captured_order(total="900.00")
+        ret = ReturnRequest.objects.create(
+            order=order, reason_code="damaged", status=ReturnRequest.Status.APPROVED
+        )
+        attempt = Refund.objects.create(
+            order=order,
+            amount=Decimal("900.00"),
+            reason="lost response",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
+            idempotency_key=f"return-request-{ret.pk}",
+            actor=self.finance,
+        )
+        echo = Refund.objects.create(
+            order=order,
+            amount=Decimal("900.00"),
+            reason="webhook echo",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_RETREC1",
+        )
+        adapter = _FetchStubAdapter(
+            RefundRecord(
+                id="rfnd_RETREC1",
+                payment_id=order.razorpay_payment_id,
+                amount_minor=90000,
+                currency="INR",
+                status="processed",
+                raw={},
+            )
+        )
+        with mock.patch("orders.refunds.get_provider_adapter", return_value=adapter):
+            locked = transition_return(
+                self.request_by(),
+                ret,
+                from_status=ReturnRequest.Status.APPROVED,
+                to_status=ReturnRequest.Status.APPROVED,
+            )
+        self.assertEqual(locked.refund_id, attempt.pk)
+        attempt.refresh_from_db()
+        self.assertEqual(attempt.status, "processed")
+        self.assertEqual(attempt.gateway_refund_id, "rfnd_RETREC1")
+        self.assertFalse(Refund.objects.filter(pk=echo.pk).exists())
+        self.assertEqual(adapter.create_calls, [])
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def test_redrive_links_even_if_return_received_during_settle(self):
+        from orders import returns as returns_module
+
+        order = self.captured_order(total="900.00")
+        ret = ReturnRequest.objects.create(
+            order=order, reason_code="damaged", status=ReturnRequest.Status.APPROVED
+        )
+        issued = self.refund_row(
+            order,
+            amount="900.00",
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_RACE1",
+        )
+
+        def fake_issue(return_request, *, request):
+            fresh = ReturnRequest.objects.get(pk=ret.pk)
+            fresh.status = ReturnRequest.Status.RECEIVED
+            fresh.save(update_fields=["status"])
+            return issued
+
+        with mock.patch.object(
+            returns_module, "issue_refund_for_return", side_effect=fake_issue
+        ):
+            result = redrive_approved_return_refund(ret, request=self.request_by())
+        self.assertEqual(result.pk, issued.pk)
+        ret.refresh_from_db()
+        self.assertEqual(ret.status, "received")
+        self.assertEqual(ret.refund_id, issued.pk)
