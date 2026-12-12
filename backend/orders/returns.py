@@ -341,15 +341,13 @@ def refund_amount_for_return(return_request):
         (line.quantity_returned * line.order_item.price for line in lines),
         Decimal("0.00"),
     )
-    if gross == 0:
-        return quantize_money(gross)
     merchandise = sum(
         (subtotal for _pk, _quantity, subtotal in order_items), Decimal("0.00")
     )
     discount = Order.objects.filter(pk=return_request.order_id).values_list(
         "discount_amount", flat=True
     ).first() or Decimal("0.00")
-    if merchandise > 0 and discount > 0:
+    if merchandise > 0:
         gross = gross * (merchandise - discount) / merchandise
     return quantize_money(gross)
 

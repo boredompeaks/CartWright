@@ -715,6 +715,36 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         order.refresh_from_db()
         self.assertEqual(order.refundable_remaining, Decimal("140.00"))
 
+    def test_the_discount_allocation_boundaries(self):
+        # A half-unit discount still allocates (799.60, not the gross 800).
+        order = self._custom_order("QTY-2026-000012", "999.50", discount="0.50")
+        big = self._item(order, "Big", "800.00", 1)
+        self._item(order, "Small", "200.00", 1)
+        res = self.ask(order, lines=[{"order_item": big.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        self.assertEqual(refund_amount_for_return(row), Decimal("799.60"))
+
+        # Merchandise of exactly one unit still allocates (0.25, not 0.50).
+        tiny = self._custom_order("QTY-2026-000013", "0.50", discount="0.50")
+        one = self._item(tiny, "One", "0.50", 1)
+        self._item(tiny, "Two", "0.50", 1)
+        res = self.ask(tiny, lines=[{"order_item": one.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        self.assertEqual(refund_amount_for_return(row), Decimal("0.25"))
+
+        # Zero merchandise never divides, whatever the discount row says.
+        free_order = self._custom_order("QTY-2026-000014", "0.00", discount="5.00")
+        sample = self._item(free_order, "Sample", "0.00", 1)
+        self._item(free_order, "Sample two", "0.00", 1)
+        res = self.ask(
+            free_order, lines=[{"order_item": sample.pk, "quantity_returned": 1}]
+        )
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        self.assertEqual(refund_amount_for_return(row), Decimal("0.00"))
+
     def test_a_return_of_only_free_items_approves_without_a_refund(self):
         order = self._custom_order("QTY-2026-000011", "500.00")
         self._item(order, "Paid", "500.00", 1)
