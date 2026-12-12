@@ -894,6 +894,33 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         self.assertIn("already in progress", str(caught.exception))
         self.assertNotIn("another refund reservation", str(caught.exception))
 
+    def test_even_a_half_unit_unrelated_hold_blocks_the_sweep(self):
+        from orders.models import Refund
+        from orders.refunds import RefundRefused
+        from orders.returns import ReturnTransitionRefused, issue_refund_for_return
+
+        order = self._custom_order("QTY-2026-000020", "100.00")
+        item = self._item(order, "Only", "100.00", 1)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("0.50"),
+            reason="Tiny hold in flight",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=timezone.now() + timedelta(minutes=10),
+        )
+        res = self.ask(order, lines=[{"order_item": item.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+
+        with self.assertRaises(RefundRefused) as caught:
+            issue_refund_for_return(row, request=self.staff_request())
+        self.assertEqual(caught.exception.code, "conflict")
+        self.assertIn("(0.50 held)", caught.exception.message)
+
+        with self.assertRaises(ReturnTransitionRefused):
+            self.walk(row, ReturnRequest.Status.APPROVED)
+
     def test_a_return_of_only_free_items_approves_without_a_refund(self):
         order = self._custom_order("QTY-2026-000011", "500.00")
         self._item(order, "Paid", "500.00", 1)
