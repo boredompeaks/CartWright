@@ -733,6 +733,21 @@ class SeedE2ECredentialTests(CredentialEnvMixin, TestCase):
         self.assertTrue(authenticate(username="superadmin", password=rotated))
         self.assertEqual(TOTPDevice.objects.get().secret, "ROTATEDTOTPFIXTURE")
 
+    def test_reseed_restores_payment_status_after_drift(self):
+        # task: PR178-delta4 -- re-seed writes gateway-owned payment_status
+        # explicitly; the old update_or_create full save would now raise.
+        _run()
+        order = (
+            Order.objects.filter(idempotency_key__startswith="seed-e2e-order-")
+            .order_by("pk")
+            .first()
+        )
+        expected = seed_e2e.payment_for_status(order.status)
+        drifted = "failed" if expected != "failed" else "captured"
+        Order.objects.filter(pk=order.pk).update(payment_status=drifted)
+        _run()
+        self.assertEqual(Order.objects.get(pk=order.pk).payment_status, expected)
+
 
 class SeedE2EGuardTests(CredentialEnvMixin, TestCase):
     def test_refuses_without_the_acknowledgement_flag(self):
