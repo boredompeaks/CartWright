@@ -470,16 +470,16 @@ class Order(models.Model):
     def _rebaseline_excluded_after_save(self, adding, update_fields):
         baseline = self.__dict__.setdefault("_loaded_excluded_values", {})
         if adding:
-            written = ORDER_FULL_SAVE_EXCLUDED_FIELDS
+            written: tuple[str, ...] = ORDER_FULL_SAVE_EXCLUDED_FIELDS
         elif update_fields is not None:
-            written = [
+            written = tuple(
                 name
                 for name in ORDER_FULL_SAVE_EXCLUDED_FIELDS
                 if name in update_fields
-            ]
+            )
         else:
             # Stripped on a full save; only a timestamp _preserve filled differs.
-            written = [
+            written = tuple(
                 name
                 for name in ORDER_FULL_SAVE_EXCLUDED_FIELDS
                 if name in self.__dict__
@@ -493,7 +493,7 @@ class Order(models.Model):
                         )
                     )
                 )
-            ]
+            )
         for name in written:
             if name in self.__dict__:
                 baseline[name] = self.__dict__[name]

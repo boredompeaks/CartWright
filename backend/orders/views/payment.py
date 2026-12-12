@@ -517,6 +517,12 @@ def _recover_stale_mint(
     asking the provider what exists for this receipt, never by guessing.
     Returns a gateway id, a refusal Response, or None to re-observe.
     """
+    # task: PR178-delta6 -- baseline before fetch1, so a heartbeat renewal
+    # during either fetch aborts takeover instead of being absorbed into it.
+    with transaction.atomic():
+        locked = Order.objects.select_for_update().get(pk=order.pk)
+        baseline_token = locked.payment_mint_token
+        baseline_started_at = locked.payment_mint_started_at
     try:
         fetched = fetch_order_intent_by_receipt(
             adapter, receipt, amount, order.currency
@@ -541,11 +547,6 @@ def _recover_stale_mint(
         )
     # task: PR178-delta5 -- fetch-None alone never proves absence: takeover
     # needs a second empty fetch with the sentinel unchanged across both.
-    with transaction.atomic():
-        locked = Order.objects.select_for_update().get(pk=order.pk)
-        if locked.payment_mint_token != stale_token:
-            return None
-        seen_started_at = locked.payment_mint_started_at
     try:
         fetched = fetch_order_intent_by_receipt(
             adapter, receipt, amount, order.currency
@@ -571,11 +572,24 @@ def _recover_stale_mint(
     with transaction.atomic():
         locked = Order.objects.select_for_update().get(pk=order.pk)
         if (
-            locked.payment_mint_token != stale_token
-            or locked.payment_mint_started_at != seen_started_at
+            locked.payment_mint_token != baseline_token
+            or locked.payment_mint_token != stale_token
         ):
             return None
-        _claim_mint_sentinel(locked, token, receipt)
+        # task: PR178-delta6 -- silent >30s holder completing later may leave an
+        # untracked unpaid provider intent; never handed to client; reconcile lists captured only.
+        claimed = Order.objects.filter(
+            pk=locked.pk,
+            payment_mint_token=baseline_token,
+            payment_mint_receipt=receipt,
+            payment_mint_started_at=baseline_started_at,
+        ).update(
+            payment_mint_token=token,
+            payment_mint_receipt=receipt,
+            payment_mint_started_at=timezone.now(),
+        )
+        if not claimed:
+            return None
     return _create_and_finalize_mint(
         request, adapter, order=order, amount=amount, receipt=receipt, token=token
     )

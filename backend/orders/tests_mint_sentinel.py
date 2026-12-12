@@ -99,6 +99,7 @@ class InvisibleInflightAdapter:
     release = None
     block_first = False
     reveal_on_fetch = 0
+    fetch_hook = None
     _lock = threading.Lock()
 
     @classmethod
@@ -110,6 +111,7 @@ class InvisibleInflightAdapter:
         cls.release = threading.Event()
         cls.block_first = False
         cls.reveal_on_fetch = 0
+        cls.fetch_hook = None
         cls._lock = threading.Lock()
 
     def create_order_intent(self, amount_minor, currency, receipt):
@@ -128,6 +130,8 @@ class InvisibleInflightAdapter:
 
     def fetch_order_intent_by_receipt(self, receipt, amount_minor, currency):
         type(self).fetch_calls.append((receipt, amount_minor, currency))
+        if type(self).fetch_hook is not None:
+            type(self).fetch_hook(len(type(self).fetch_calls))
         if (
             type(self).reveal_on_fetch
             and len(type(self).fetch_calls) < type(self).reveal_on_fetch
@@ -629,6 +633,46 @@ class MintSentinelTests(TransactionTestCase):
         self.assertTrue(
             ok and all(v[1]["razorpay_order_id"] == "order_MINT_1" for v in ok)
         )
+
+    def _assert_renewal_during_fetch_blocks_takeover(self, at_fetch):
+        # task: PR178-delta6 -- a live holder heartbeat-renewing started_at
+        # during a takeover fetch must abort the takeover: no mint, 409 poll.
+        InvisibleInflightAdapter.reset()
+        self._seed_stale_sentinel()
+
+        def renew(idx):
+            if idx == at_fetch:
+                Order.objects.filter(pk=self.order.pk).update(
+                    payment_mint_started_at=timezone.now()
+                )
+
+        InvisibleInflightAdapter.fetch_hook = renew
+        with self._invisible_ctx():
+            res = self._sync_post()
+        self.assertEqual(res.status_code, 409, getattr(res, "data", None))
+        self.assertEqual(InvisibleInflightAdapter.calls, [])
+        self.assertEqual(
+            InvisibleInflightAdapter.fetch_calls,
+            [(self.receipt, EXPECTED_MINOR, "INR")] * 2,
+        )
+        fresh = Order.objects.get(pk=self.order.pk)
+        self.assertEqual(fresh.payment_mint_token, "stale-token-123")
+        self.assertIsNone(fresh.razorpay_order_id)
+        self.assertGreater(
+            fresh.payment_mint_started_at,
+            timezone.now()
+            - timedelta(seconds=payment_views.PAYMENT_MINT_STALE_SECONDS),
+        )
+
+    def test_takeover_aborts_when_holder_renews_during_first_fetch(self):
+        # task: PR178-delta6 -- baseline is pre-fetch1; a renewal there is
+        # never absorbed into the baseline (delta5 minted here).
+        self._assert_renewal_during_fetch_blocks_takeover(1)
+
+    def test_takeover_aborts_when_holder_renews_during_second_fetch_cas(self):
+        # task: PR178-delta6 -- kills the started_at CAS: dropping its
+        # condition mints instead of the 409 asserted here.
+        self._assert_renewal_during_fetch_blocks_takeover(2)
 
 
 @tag("orders")
