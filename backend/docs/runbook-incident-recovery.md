@@ -248,7 +248,13 @@ Three facts decide this procedure; do not improvise past them:
   stop and extend the procedure before rotating.
 - **Prefer `manage.py rotate_totp_encryption_key`** (dry-run default; `--apply`
   writes; old/new keys via `TOTP_ROTATION_OLD_KEY`/`TOTP_ROTATION_NEW_KEY` env
-  only, per-row and resumable), then Verification below. `manage.py backfill_totp_encryption`
+  only, per-row and resumable), then Verification below. **After a successful
+  `--apply`, set `TOTP_ENCRYPTION_KEY` to the NEW key in the repo-root `.env`
+  and restart backend/worker/beat before Verification** — Precondition 4
+  deliberately leaves the OLD key configured for the rotation itself, so until
+  this step the rotated rows raise `FieldDecryptionError` under the
+  still-configured old key; verification must run in a fresh process/shell on
+  the new key. `manage.py backfill_totp_encryption`
   re-runs migration 0004's pass
   (`accounts/migrations/0004_totpdevice_secret_encrypted.py`
   `encrypt_existing_secrets`): it encrypts legacy plaintext, skips rows that
@@ -307,6 +313,19 @@ under new, re-encrypt under old). Restoring the precondition backup (§3a) is
 the fallback; after reopening it would discard writes made under the new
 key, so prefer the reverse pair. **Never** roll back by swapping env alone —
 new-key tokens under the old key raise on every read.
+
+If the forward rotation used `manage.py rotate_totp_encryption_key`, reverse
+it with the same command and the rotation keys swapped —
+`TOTP_ROTATION_OLD_KEY`=<new key>, `TOTP_ROTATION_NEW_KEY`=<old key>: rows
+now under the new key classify as rotatable under the swapped old key and are
+re-encrypted to the old key, while rows never rotated classify as already-new
+under the swapped new key and stay put. Check the dry-run counts first, run
+`--apply`, then restore `TOTP_ENCRYPTION_KEY` to the OLD key and restart
+before verifying (the mirror of the forward env step above). The 0003/0004
+pair remains a valid fallback for a command rotation only in this order:
+`TOTP_ENCRYPTION_KEY`=<new key> → `migrate accounts 0003` (decrypts under the
+configured new key) → `TOTP_ENCRYPTION_KEY`=<old key> →
+`migrate accounts 0004` (re-encrypts under the old key).
 
 **Key custody after rotation.** Retire the old key from env, but keep it in
 the secret store until the last pre-rotation backup expires

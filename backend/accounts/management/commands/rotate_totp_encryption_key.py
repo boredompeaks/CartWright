@@ -100,10 +100,16 @@ class Command(BaseCommand):
         for pk, expected_raw, token, kind in plan:
             try:
                 written = self._write_row(pk, expected_raw, token)
-            except Exception:
+            except Exception as exc:
                 counts[kind] -= 1
                 counts["failed"] += 1
-                logger.exception("TOTPDevice id=%s rotation write failed.", pk)
+                # task PR197-delta1: no exc_info — Sentry would capture frame
+                # locals (plaintext/ciphertext secret material). Type+pk only.
+                logger.error(
+                    "TOTPDevice id=%s rotation write failed (%s).",
+                    pk,
+                    type(exc).__name__,
+                )
                 continue
             if not written:
                 counts[kind] -= 1

@@ -2,6 +2,8 @@
 (env-only keys, dry-run default, per-row conditional writes)."""
 
 import base64
+import json
+import logging
 import os
 from io import StringIO
 from unittest import mock
@@ -18,6 +20,7 @@ from accounts.management.commands.rotate_totp_encryption_key import Command
 from accounts.models import TOTPDevice
 from common import totp
 from common.fields import get_fernet
+from common.sentry import init_sentry
 
 OLD_KEY = Fernet.generate_key().decode("ascii")
 NEW_KEY = Fernet.generate_key().decode("ascii")
@@ -338,7 +341,18 @@ class RotateSafetyRailTests(RotationFixtureMixin, TestCase):
                 self._run("--apply", "--dry-run")
 
 
-class RotateEmptyDatabaseTests(TestCase):
+class RotateEmptyDatabaseTests(RotationFixtureMixin, TestCase):
+    def test_all_rows_empty_is_successful_noop(self):
+        self._device("allempty1", "")
+        self._device("allempty2", "")
+        with self._env():
+            out = self._run("--apply")
+        self.assertIn(
+            "mode=apply total=2 already_new=0 rotated=0 legacy=0 "
+            "corrupt=0 empty=2 failed=0",
+            out,
+        )
+
     def test_no_rows_is_successful_noop(self):
         out = StringIO()
         with mock.patch.dict(
@@ -351,3 +365,62 @@ class RotateEmptyDatabaseTests(TestCase):
             "corrupt=0 empty=0 failed=0",
             out.getvalue(),
         )
+
+
+class RotateWriteFailureSentryTests(TestCase):
+    def test_write_failure_event_carries_no_secret_locals(self):
+        # task PR197-delta1: exc_info would ship _execute_plan frame locals
+        # (expected_raw plaintext / token ciphertext) to Sentry.
+        import sentry_sdk
+
+        plaintext = "JBSWY3DPEHPK3PXPTOP-SECRET"
+        token = "gAAAAABm-fake-ciphertext-token-value"
+        events = []
+
+        class CaptureTransport:
+            def __call__(self, event):
+                events.append(event)
+
+            def flush(self, *args, **kwargs):
+                pass
+
+        def reset_sdk():
+            sentry_sdk.get_client().close()
+            sentry_sdk.init(dsn="")
+
+        self.addCleanup(reset_sdk)
+        self.assertTrue(
+            init_sentry(
+                dsn="http://public@example.invalid/1",
+                environment="probe",
+                transport=CaptureTransport(),
+            )
+        )
+        records = []
+
+        class CaptureHandler(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        log = logging.getLogger(Command.__module__)
+        handler = CaptureHandler(level=logging.ERROR)
+        log.addHandler(handler)
+        self.addCleanup(log.removeHandler, handler)
+
+        def failing(self_, pk, expected_raw, new_token):
+            raise RuntimeError("simulated write failure")
+
+        counts = {"legacy": 1, "failed": 0}
+        with mock.patch.object(Command, "_write_row", failing):
+            Command()._execute_plan([(42, plaintext, token, "legacy")], counts)
+        sentry_sdk.flush()
+        self.assertEqual(counts, {"legacy": 0, "failed": 1})
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].levelno, logging.ERROR)
+        self.assertIsNone(records[0].exc_info)
+        message = records[0].getMessage()
+        self.assertIn("id=42", message)
+        self.assertIn("RuntimeError", message)
+        blob = json.dumps(events)
+        self.assertNotIn(plaintext, blob)
+        self.assertNotIn(token, blob)
