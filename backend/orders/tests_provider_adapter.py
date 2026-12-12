@@ -39,10 +39,12 @@ from orders.provider import (
     ProviderAdapter,
     ProviderMismatch,
     ProviderPaymentNotFound,
+    ProviderRefundNotFound,
     ProviderRefundRefused,
     ProviderSignatureRejected,
     ProviderUnavailable,
     RazorpayAdapter,
+    RefundRecord,
     confirm_payment,
     get_provider_adapter,
     validate_payment,
@@ -95,6 +97,10 @@ class FakeAdapter:
         )
         return "rfnd_FAKE1"
 
+    def fetch_refund(self, payment_id, refund_id):
+        type(self).calls.append(("fetch_refund", payment_id, refund_id))
+        return type(self).record
+
     def verify_webhook_signature(self, raw_body, signature):
         type(self).calls.append(("verify_webhook_signature", raw_body, signature))
         return signature == "good-sig"
@@ -118,6 +124,9 @@ class UninstantiableAdapter:
     def create_refund(self, payment_id, amount_minor, idempotency_key):
         return "rfnd_FAKE1"
 
+    def fetch_refund(self, payment_id, refund_id):
+        return _record()
+
     def verify_webhook_signature(self, raw_body, signature):
         return True
 
@@ -129,6 +138,9 @@ class TwoMethodMissingAdapter:
         pass
 
     def fetch_payment_record(self, payment_id):
+        return _record()
+
+    def fetch_refund(self, payment_id, refund_id):
         return _record()
 
     def verify_webhook_signature(self, raw_body, signature):
@@ -147,6 +159,9 @@ class PartialAdapter:
     def create_order_intent(self, amount_minor, currency, receipt):
         return "order_FAKE1"
 
+    def fetch_refund(self, payment_id, refund_id):
+        return _record()
+
     def verify_webhook_signature(self, raw_body, signature):
         return True
 
@@ -163,7 +178,7 @@ class AdapterResolutionTests(SimpleTestCase):
         self.assertIsInstance(adapter, RazorpayAdapter)
         self.assertIs(adapter, get_provider_adapter())
 
-    def test_the_adapter_surface_is_exactly_the_five_methods(self):
+    def test_the_adapter_surface_is_exactly_the_six_methods(self):
         self.assertEqual(
             provider.PROVIDER_ADAPTER_METHODS,
             (
@@ -171,6 +186,7 @@ class AdapterResolutionTests(SimpleTestCase):
                 "fetch_payment_record",
                 "create_order_intent",
                 "create_refund",
+                "fetch_refund",
                 "verify_webhook_signature",
             ),
         )
@@ -449,6 +465,62 @@ class RazorpayAdapterFakeSdkTests(SimpleTestCase):
         with self.assertRaises(ProviderUnavailable) as caught:
             self.adapter.create_refund("pay_1", 1000, "k-1234567890")
         self.assertEqual(str(caught.exception), "GatewayError: down")
+
+    def test_the_refund_record_is_frozen(self):
+        record = RefundRecord(
+            id="rfnd_1",
+            payment_id="pay_1",
+            amount_minor=1000,
+            currency="INR",
+            status="processed",
+            raw={},
+        )
+        with self.assertRaises(FrozenInstanceError):
+            record.status = "pending"
+
+    def test_fetch_refund_translates_the_raw_object_verbatim(self):
+        raw = {
+            "id": "rfnd_1",
+            "payment_id": "pay_1",
+            "amount": 1000,
+            "currency": "INR",
+            "status": "processed",
+        }
+        self.client.refund.fetch.return_value = raw
+        with override_settings(RAZORPAY_TIMEOUT=7):
+            record = self.adapter.fetch_refund("pay_1", "rfnd_1")
+        self.client.refund.fetch.assert_called_once_with("rfnd_1", timeout=7)
+        self.assertEqual(record.id, "rfnd_1")
+        self.assertEqual(record.payment_id, "pay_1")
+        self.assertEqual(record.amount_minor, 1000)
+        self.assertEqual(record.currency, "INR")
+        self.assertEqual(record.status, "processed")
+        self.assertIs(record.raw, raw)
+
+    def test_fetch_refund_taxonomy_not_found_unavailable_and_no_id(self):
+        self.client.refund.fetch.side_effect = razorpay.errors.BadRequestError("no")
+        with self.assertRaises(ProviderRefundNotFound):
+            self.adapter.fetch_refund("pay_1", "rfnd_gone")
+
+        self.client.refund.fetch.side_effect = razorpay.errors.ServerError("boom")
+        with self.assertRaises(ProviderUnavailable) as caught:
+            self.adapter.fetch_refund("pay_1", "rfnd_1")
+        self.assertEqual(str(caught.exception), "ServerError: boom")
+
+        self.client.refund.fetch.side_effect = None
+        self.client.refund.fetch.return_value = ["not", "a", "refund"]
+        with self.assertRaises(ProviderUnavailable) as caught:
+            self.adapter.fetch_refund("pay_1", "rfnd_1")
+        self.assertEqual(str(caught.exception), "non-object refund response for rfnd_1")
+
+        # No id recorded is NotFound verbatim (nothing to find); the SDK is
+        # not asked about an id that does not exist.
+        self.client.refund.fetch.reset_mock()
+        for refund_id in (None, ""):
+            with self.subTest(refund_id=refund_id):
+                with self.assertRaises(ProviderRefundNotFound):
+                    self.adapter.fetch_refund("pay_1", refund_id)
+        self.client.refund.fetch.assert_not_called()
 
     def test_create_refund_without_a_refund_id_is_unavailable(self):
         for response in ({}, None, {"id": ""}, {"id": None}):

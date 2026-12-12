@@ -70,6 +70,7 @@ from common.money import (
 from .lifecycle import REFUND_SETTLED, LifecycleEvent, emit
 from .models import Order, Refund
 from .provider import (
+    ProviderRefundNotFound,
     ProviderRefundRefused,
     ProviderUnavailable,
     get_provider_adapter,
@@ -319,15 +320,12 @@ def reserve_refund(
                     # Retry in place: the unique index owns this key, so a
                     # second row is not an option. An explicit amount that
                     # disagrees with the stored one is a different request
-                    # wearing the same key, not a retry. NOTE: a FAILED row
-                    # whose failure_code is reservation_expired reopens here
-                    # too, although its provider outcome was never verified
-                    # (the lost-response attempt may have moved money). The
-                    # deterministic X-Refund-Idempotency key now dedupes at
-                    # the provider for attempts sent under it; verifying the
-                    # provider outcome before reopening such a row needs an
-                    # adapter refund lookup and a gateway call outside this
-                    # lock — deferred follow-up, see the P1 PR.
+                    # wearing the same key, not a retry. A FAILED row whose
+                    # failure_code is reservation_expired is reopened here
+                    # too — but only after _verify_expired_reopen (called by
+                    # issue_refund BEFORE this lock is taken) fetched the
+                    # refund from the provider outside the lock and found it
+                    # absent; this writer is never called directly in prod.
                     if amount is not None:
                         explicit_amount = _parse_amount(amount)
                         if explicit_amount != quantize_money(reservation.amount):
@@ -477,6 +475,150 @@ def _run_on_settled(on_settled, receipt):
         )
 
 
+def _audit_expired_reopen_blocked(request, refund, order, detail):
+    """Savepoint-guarded audit for a blocked expired-row reopen."""
+    try:
+        with transaction.atomic():
+            log_api_action(
+                request,
+                refund,
+                ADDITION,
+                f"Refund {refund.amount} {order.currency} for order #{order.pk} "
+                f"was not reopened from reservation_expired: {detail}.",
+            )
+    except Exception:
+        logger.exception(
+            "Failed to record audit trail for blocked refund reopen %s.",
+            refund.pk,
+        )
+
+
+def _verify_expired_reopen(*, request, order_id, idempotency_key, source, on_settled):
+    """Verify a reservation_expired row at the provider before any reopen.
+
+    Runs OUTSIDE every transaction and lock (the network call must never park
+    the order row). Returns ``None`` when there is no expired candidate or
+    the provider definitively has no such refund (NotFound) — the caller
+    proceeds into :func:`reserve_refund`'s existing locked reopen. Returns a
+    receipt when the provider refund is cleanly settled (processed, exact
+    amount/currency/payment binding): the row is flipped FAILED->PENDING
+    with the gateway id attached in one short write, then the existing
+    :func:`_settle_refund` idiom settles it — no new gateway refund call.
+    Every other outcome fails closed as ambiguous (:class:`RefundGatewayError`,
+    the existing taxonomy): an existing-but-not-clean refund keeps the row
+    FAILED with the gateway id attached where possible, and an unavailable
+    lookup leaves the row expired. (No gateway id recorded answers
+    NotFound — nothing to find — and the reopen rides the row-derived
+    provider idempotency key, the pre-existing dedupe for that shape.)
+    """
+    order = Order.objects.filter(pk=order_id).first()
+    if order is None:
+        return None
+    expired = (
+        Refund.objects.filter(
+            order=order,
+            idempotency_key=idempotency_key,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
+        )
+        .order_by("id")
+        .first()
+    )
+    if expired is None:
+        return None
+    try:
+        record = get_provider_adapter().fetch_refund(
+            order.razorpay_payment_id, expired.gateway_refund_id
+        )
+    except ProviderRefundNotFound:
+        logger.info(
+            "Refund %s (order %s) reservation_expired verified absent at "
+            "provider; reopen allowed.",
+            expired.pk,
+            order.pk,
+        )
+        return None
+    except ProviderUnavailable as exc:
+        detail = f"provider refund lookup unavailable ({exc})"
+        _audit_expired_reopen_blocked(request, expired, order, detail)
+        raise RefundGatewayError(str(exc)) from exc
+    except Exception as exc:
+        detail = f"provider refund lookup failed ({type(exc).__name__}: {exc})"
+        _audit_expired_reopen_blocked(request, expired, order, detail)
+        raise RefundGatewayError(f"{type(exc).__name__}: {exc}") from exc
+
+    gateway_refund_id = record.id or expired.gateway_refund_id
+    try:
+        clean = (
+            bool(gateway_refund_id)
+            and record.status == "processed"
+            and not isinstance(record.amount_minor, bool)
+            and isinstance(record.amount_minor, int)
+            and record.amount_minor == _minor_units(expired.amount, order.currency)
+            and isinstance(record.currency, str)
+            and record.currency.upper() == str(order.currency).upper()
+            and (
+                not record.payment_id or record.payment_id == order.razorpay_payment_id
+            )
+        )
+    except Exception:
+        clean = False
+    if clean:
+        now = timezone.now()
+        with transaction.atomic():
+            updated = Refund.objects.filter(
+                pk=expired.pk,
+                status=Refund.Status.FAILED,
+                failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
+            ).update(
+                status=Refund.Status.PENDING,
+                gateway_refund_id=gateway_refund_id,
+                reserved_until=now + RESERVATION_TTL,
+                failure_code=None,
+                updated_at=now,
+            )
+        if updated != 1:
+            detail = "the expired row changed concurrently during verification"
+            _audit_expired_reopen_blocked(request, expired, order, detail)
+            raise RefundGatewayError(detail)
+        expired.refresh_from_db()
+        return _settle_refund(
+            reservation=_Reservation(
+                refund=expired,
+                order=order,
+                remaining=order.refundable_remaining,
+                replayed=False,
+            ),
+            gateway_refund_id=gateway_refund_id,
+            request=request,
+            source=source,
+            on_settled=on_settled,
+        )
+
+    # Exists at the provider but not cleanly settleable from this fetch
+    # (still pending there, or amount/currency/payment does not bind to the
+    # local row): minimal safe attach — keep FAILED, record the gateway id
+    # when it is free, and surface ambiguous rather than reopening.
+    if (
+        gateway_refund_id
+        and expired.gateway_refund_id != gateway_refund_id
+        and not Refund.objects.filter(gateway_refund_id=gateway_refund_id)
+        .exclude(pk=expired.pk)
+        .exists()
+    ):
+        Refund.objects.filter(pk=expired.pk, status=Refund.Status.FAILED).update(
+            gateway_refund_id=gateway_refund_id,
+            updated_at=timezone.now(),
+        )
+    detail = (
+        f"gateway refund {gateway_refund_id} exists at the provider "
+        f"(status {record.status!r}) but does not cleanly bind to the "
+        f"expired row"
+    )
+    _audit_expired_reopen_blocked(request, expired, order, detail)
+    raise RefundGatewayError(detail)
+
+
 def issue_refund(
     request,
     *,
@@ -548,6 +690,19 @@ def issue_refund(
         # explain later, so the operator's words are required input, not an
         # optional nicety (the admin cancel path asks for the same reason).
         raise RefundRefused("A refund reason is required", code="invalid")
+
+    # Expired-reservation reopen verification, outside every lock: a
+    # reservation_expired row may trace to a lost gateway response that
+    # already moved money, so it is never reopened blind (see helper).
+    verified = _verify_expired_reopen(
+        request=request,
+        order_id=order_id,
+        idempotency_key=idempotency_key,
+        source=source,
+        on_settled=on_settled,
+    )
+    if verified is not None:
+        return verified
 
     reservation = reserve_refund(
         request,
