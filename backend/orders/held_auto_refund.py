@@ -81,7 +81,11 @@ def auto_refund_held_capture(event):
         existing is not None
         and existing.status == Refund.Status.FAILED
         and existing.failure_code
-        in (Refund.FailureCode.RESERVATION_EXPIRED, Refund.FailureCode.SETTLE_OVERDRAWN)
+        in (
+            Refund.FailureCode.RESERVATION_EXPIRED,
+            Refund.FailureCode.SETTLE_OVERDRAWN,
+            Refund.FailureCode.PROVIDER_REFUSED,  # task: PR193-delta4
+        )
     ):
         _enqueue_safely(event.order_pk, event.gateway_payment_id)
         return
@@ -158,6 +162,7 @@ def execute_held_capture_refund(order_pk, gateway_payment_id):
             if refund.failure_code in (
                 Refund.FailureCode.RESERVATION_EXPIRED,
                 Refund.FailureCode.SETTLE_OVERDRAWN,  # PR193-delta3 self-heal
+                Refund.FailureCode.PROVIDER_REFUSED,  # task: PR193-delta4
             ):
                 # #179/#189: verify at the provider, then reopen/settle the
                 # same row — never a blind second attempt.
@@ -225,6 +230,9 @@ def reconcile_held_capture_refunds():
         failure_code__in=(
             Refund.FailureCode.RESERVATION_EXPIRED,
             Refund.FailureCode.SETTLE_OVERDRAWN,
+            # task: PR193-delta4 -- refused re-create must not strand the
+            # held intent; held-key prefix + one enqueue/tick is the bound.
+            Refund.FailureCode.PROVIDER_REFUSED,
         ),
     ).order_by("pk")
     targets.extend(failed.values_list("pk", "order_id", "idempotency_key"))

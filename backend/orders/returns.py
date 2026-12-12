@@ -475,6 +475,12 @@ def issue_refund_for_return(return_request, *, request):
         idempotency_key=_refund_key(return_request),
         source="admin",
     )
+    if receipt.refund.status != Refund.Status.PROCESSED:
+        # task: PR193-delta4 -- unprocessed (e.g. blocked settle_overdrawn
+        # replay) must not link/advance the return; it stays re-drivable.
+        raise RefundGatewayError(
+            "Refund for return could not be completed; operator review required."
+        )
     return receipt.refund
 
 

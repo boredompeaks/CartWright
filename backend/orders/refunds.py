@@ -618,6 +618,21 @@ def _echo_candidate(order, expired):
     return echo.pk, echo.gateway_refund_id
 
 
+def _raise_if_settle_overdrawn(receipt):
+    # task: PR193-delta4 -- at the issue_refund seam a fresh settle_overdrawn
+    # surfaces as failure, not a success receipt (returns/admin/API).
+    refund = receipt.refund
+    if (
+        not receipt.replayed
+        and refund.status == Refund.Status.FAILED
+        and refund.failure_code == Refund.FailureCode.SETTLE_OVERDRAWN
+    ):
+        raise RefundGatewayError(
+            "Refund settled at the gateway but exceeds the available "
+            "balance (settle_overdrawn); operator review required."
+        )
+
+
 def _recover_and_settle(
     *, expired, order, echo_pk, gateway_refund_id, request, source, on_settled
 ):
@@ -1039,6 +1054,7 @@ def issue_refund(
         amount=amount,
     )
     if verified_receipt is not None:
+        _raise_if_settle_overdrawn(verified_receipt)  # task: PR193-delta4
         return verified_receipt
 
     reservation = reserve_refund(
@@ -1055,9 +1071,11 @@ def issue_refund(
             order=reservation.order,
             replayed=True,
         )
-    return _execute_reservation(
+    receipt = _execute_reservation(
         reservation, request, source=source, on_settled=on_settled
     )
+    _raise_if_settle_overdrawn(receipt)  # task: PR193-delta4
+    return receipt
 
 
 def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None):
@@ -1237,21 +1255,75 @@ def _settle_refund(
                 )
             else:
                 echoed.delete()
-        # PR193-delta3: balance recheck under order lock; never exceed total.
-        if Refund.objects.filter(
+        # PR193-delta4: balance recheck under order lock, counting each
+        # gateway money once (a PROCESSED echo already represents its
+        # still-PENDING reservation, so that reservation must not deduct
+        # again). PR193-delta3: never exceed total.
+        is_pending = Refund.objects.filter(
             pk=refund.pk, status=Refund.Status.PENDING
-        ).exists() and quantize_money(amount) > (
-            available := quantize_money(order.total_amount)
-            - Refund.refunded_total(order)
-            - quantize_money(
+        ).exists()
+        available = None
+        if is_pending:
+            pending_others = list(
                 Refund.objects.filter(order=order, status=Refund.Status.PENDING)
                 .exclude(pk=refund.pk)
                 .exclude(pk=echoed.pk if echoed is not None else refund.pk)
                 .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
-                .aggregate(total=Sum("amount"))["total"]
-                or Decimal("0.00")
+                .order_by("pk")
             )
-        ):
+            echoes = list(
+                Refund.objects.filter(
+                    order=order,
+                    status=Refund.Status.PROCESSED,
+                    idempotency_key__isnull=True,
+                    gateway_refund_id__isnull=False,
+                ).order_by("pk")
+            )
+            processed_gw = set(
+                Refund.objects.filter(
+                    order=order,
+                    status=Refund.Status.PROCESSED,
+                    gateway_refund_id__isnull=False,
+                ).values_list("gateway_refund_id", flat=True)
+            )
+            # task: PR193-delta4 -- one-to-one pairing: a gateway-id match,
+            # else a keyless echo of equal amount created while the
+            # reservation was live (the _echo_candidate lineage window).
+            used_echo_pks = set()
+            represented_pks = set()
+            for pending in pending_others:
+                gw = pending.gateway_refund_id or None
+                if gw is not None and gw in processed_gw:
+                    represented_pks.add(pending.pk)
+                    processed_gw.discard(gw)
+                    used_echo_pks.update(
+                        e.pk for e in echoes if e.gateway_refund_id == gw
+                    )
+                    continue
+                for echo in echoes:
+                    if echo.pk in used_echo_pks:
+                        continue
+                    if (
+                        quantize_money(echo.amount) == quantize_money(pending.amount)
+                        and echo.created_at >= pending.created_at
+                    ):
+                        used_echo_pks.add(echo.pk)
+                        represented_pks.add(pending.pk)
+                        break
+            reserved_others = sum(
+                (
+                    quantize_money(p.amount)
+                    for p in pending_others
+                    if p.pk not in represented_pks
+                ),
+                Decimal("0.00"),
+            )
+            available = (
+                quantize_money(order.total_amount)
+                - Refund.refunded_total(order)
+                - reserved_others
+            )
+        if is_pending and quantize_money(amount) > available:
             overdrawn = _transition_refund(
                 refund,
                 Refund.Status.FAILED,

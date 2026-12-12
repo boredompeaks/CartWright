@@ -930,6 +930,41 @@ class HeldAutoRefundTests(WebhookTestCase):
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
 
+    def test_provider_refused_after_notfound_reopen_heals_via_reconcile(self):
+        # PR193-delta4 (P3): NotFound reopen refused at create rewrites to
+        # provider_refused; the held reconcile must still re-enqueue it.
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        with override_settings(
+            PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
+            PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER,
+        ):
+            with self._capture_enqueue():
+                auto_refund_held_capture(_event(order.pk))
+            refund = Refund.objects.get(order=order)
+            Refund.objects.filter(pk=refund.pk).update(
+                reserved_until=timezone.now() - timedelta(seconds=1)
+            )
+            call_command("sweep_refund_reservations", verbosity=0)
+            refund.refresh_from_db()
+            self.assertEqual(
+                refund.failure_code, Refund.FailureCode.RESERVATION_EXPIRED
+            )
+            CountingAdapter.mode = "refuse"
+            self._drain(order.pk)  # fetch NotFound -> reopen -> create refused
+            refund.refresh_from_db()
+            self.assertEqual(refund.status, Refund.Status.FAILED)
+            self.assertEqual(refund.failure_code, Refund.FailureCode.PROVIDER_REFUSED)
+            CountingAdapter.mode = "ok"
+            with self._capture_enqueue():
+                self.assertEqual(reconcile_held_capture_refunds(), 1)
+            self.assertEqual(self.enqueued[-1], (order.pk, "pay_TEST9"))
+            self._drain(order.pk)
+        refund.refresh_from_db()
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        self.assertIsNone(refund.failure_code)
+        self.assertEqual(Refund.refunded_total(order), Decimal("1200.50"))
+        self.assertEqual(len(CountingAdapter.created), 1)
+
     def test_reconcile_drives_lapsed_claimless_and_leaves_live_claim(self):
         crashed_order, _m1 = self._stock_held_via_verify(flag=False)
         with override_settings(
