@@ -1,12 +1,13 @@
 from decimal import Decimal
 
-from django.contrib.admin.models import LogEntry
 from django.core.paginator import Paginator
 from django.http import JsonResponse
 from django.shortcuts import render
+from django.utils.dateparse import parse_date
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
+from common.models import AuditEvent
 from common.permissions import HasReportsRead, capability_required
 
 from . import alerts
@@ -181,14 +182,52 @@ def dashboard(request):
 
 @capability_required("staff.manage")
 def audit_log(request):
-    """Audit-log route: the single staff-gated reader for the privileged-action trail, behind ``staff.manage`` (admin only) because it names actors across every domain."""
-    entries = LogEntry.objects.select_related("user", "content_type").order_by(
-        "-action_time"
-    )
+    """Audit-log route: the staff-gated reader for the privileged-action trail, behind ``staff.manage`` (admin only) because it names actors across every domain.
+
+    Reads the append-only ``AuditEvent`` ledger (not Django's ``LogEntry``):
+    ``created_at`` is When, ``actor`` is Actor, ``event_type``/``category`` is
+    Action, ``detail`` (incl. ``object_repr``) and ``request_id`` are Details.
+    Filters: ``actor`` (exact username), ``type`` (exact ``event_type`` value),
+    ``date`` (``YYYY-MM-DD`` on ``created_at``; malformed/impossible dates are ignored).
+    """
+    # Only ``actor`` is joined: rendering never touches the live ``order``
+    # row, whose label carries the guest email (see the template).
+    entries = AuditEvent.objects.select_related("actor").order_by("-created_at", "-id")
+    actor = request.GET.get("actor")
+    if actor:
+        entries = entries.filter(actor__username=actor)
+    event_type = request.GET.get("type")
+    if event_type:
+        entries = entries.filter(event_type=event_type)
+    raw_date = request.GET.get("date")
+    if raw_date:
+        # ``parse_date`` raises for impossible dates (2026-02-30), not just
+        # malformed ones; both are ignored like the absent filter.
+        try:
+            day = parse_date(raw_date)
+        except ValueError:
+            pass
+        else:
+            if day:
+                entries = entries.filter(created_at__date=day)
+    # Active filters ride the pagination links: page is the one param the
+    # links replace, so ``?type=...&page=2`` stays within the filtered set.
+    filter_params = request.GET.copy()
+    filter_params.pop("page", None)
     paginator = Paginator(entries, AUDIT_PAGE_SIZE)
     page = paginator.get_page(request.GET.get("page"))
+    # PR177-delta1: template lookup of detail.items resolves a detail key
+    # named "items" first, so precompute its items here instead.
+    for entry in page:
+        entry.detail_items = (
+            list(entry.detail.items()) if isinstance(entry.detail, dict) else []
+        )
     return render(
         request,
         "ops/audit_log.html",
-        {"title": "Audit log", "entries": page},
+        {
+            "title": "Audit log",
+            "entries": page,
+            "filter_querystring": filter_params.urlencode(),
+        },
     )
