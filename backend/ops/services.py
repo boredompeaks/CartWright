@@ -236,6 +236,15 @@ def notifications_dead_letter_count() -> int:
     )
 
 
+def notifications_pending_intent_count() -> int:
+    """Pending durable intents awaiting replay (PR194-delta1, reported only)."""
+    from common.models import NotificationIntent
+
+    return NotificationIntent.objects.filter(
+        status=NotificationIntent.Status.PENDING
+    ).count()
+
+
 def get_health() -> dict:
     """Cheap checks only — no network calls, safe to poll."""
     from cart.models import Cart
@@ -270,6 +279,9 @@ def get_health() -> dict:
     )
     checks["notification_dead_letters"] = (
         notifications_dead_letter_count() if checks["database"] else 0
+    )
+    checks["notification_pending_intents"] = (
+        notifications_pending_intent_count() if checks["database"] else 0
     )
     if checks["database"]:
         low_stock = (

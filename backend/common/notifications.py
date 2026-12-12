@@ -14,7 +14,7 @@ from enum import Enum
 from django.apps import apps
 from django.conf import settings
 from django.core.mail import send_mail
-from django.db import IntegrityError, models, transaction
+from django.db import IntegrityError, connection, models, transaction
 from django.db.models import Count
 from django.template.loader import render_to_string
 from django.utils import timezone
@@ -417,11 +417,22 @@ def _record_intent_failure(intent, error):
     """Count one failed attempt; dead-letter at the bound + alert. Never raises
     into the caller's money transaction (Devin #194): a bookkeeping failure is
     logged and the intent simply stays PENDING for the next replay."""
-    attempts = intent.attempts + 1
+    return _record_intent_failure_at(
+        intent, error, intent.attempts + 1, intent.attempts
+    )
+
+
+def _record_intent_failure_at(intent, error, attempts, observed_attempts):
+    # PR194-delta1: conditional on observed attempts+PENDING, so a racing
+    # sweep/terminal stamp is never overwritten or double-counted.
     exhausted = attempts >= _intent_max_attempts()
     try:
         with transaction.atomic():
-            NotificationIntent.objects.filter(pk=intent.pk).update(
+            updated = NotificationIntent.objects.filter(
+                pk=intent.pk,
+                status=NotificationIntent.Status.PENDING,
+                attempts=observed_attempts,
+            ).update(
                 attempts=attempts,
                 last_error=_error_text(error),
                 status=(
@@ -435,6 +446,10 @@ def _record_intent_failure(intent, error):
             "notification intent failure could not be recorded pk=%s", intent.pk
         )
         return "failed"
+    if not updated:
+        logger.warning("notification intent failure lost race pk=%s", intent.pk)
+        return "failed"
+    intent.attempts = attempts
     if exhausted:
         logger.error(
             "notification intent dead-lettered pk=%s event=%s attempts=%d error=%s",
@@ -443,12 +458,21 @@ def _record_intent_failure(intent, error):
             attempts,
             _error_text(error),
         )
-        try:
-            _alert_dead_letter(intent.pk, intent.event_type, attempts, error)
-        except Exception:
-            logger.exception(
-                "notification intent dead-letter alert failed pk=%s", intent.pk
-            )
+
+        # PR194-delta1: never SMTP inside atomic; on_commit may lose this
+        # ops-only alert, but the DEAD row + error log above remain.
+        def send_alert():
+            try:
+                _alert_dead_letter(intent.pk, intent.event_type, attempts, error)
+            except Exception:
+                logger.exception(
+                    "notification intent dead-letter alert failed pk=%s", intent.pk
+                )
+
+        if connection.in_atomic_block:
+            transaction.on_commit(send_alert)
+        else:
+            send_alert()
         return "dead"
     logger.warning(
         "notification intent enqueue failed, will replay pk=%s event=%s attempt=%d error=%s",
@@ -460,18 +484,39 @@ def _record_intent_failure(intent, error):
     return "failed"
 
 
-def _mark_intent_done(intent):
-    """Stamp DONE; never raises. A failed stamp leaves PENDING, and replay's
-    outbox dedup makes the retry harmless (no second mail)."""
+def _claim_intent(intent):
+    # PR194-delta1: the conditional attempts increment IS the claim; exactly
+    # one concurrent sweep can win it, the rest skip this row.
     try:
         with transaction.atomic():
-            NotificationIntent.objects.filter(pk=intent.pk).update(
-                status=NotificationIntent.Status.DONE, last_error=""
-            )
+            claimed = NotificationIntent.objects.filter(
+                pk=intent.pk,
+                status=NotificationIntent.Status.PENDING,
+                attempts=intent.attempts,
+            ).update(attempts=intent.attempts + 1)
+    except Exception:
+        logger.exception("notification intent claim failed pk=%s", intent.pk)
+        return None
+    if not claimed:
+        return None
+    intent.attempts += 1
+    return intent.attempts
+
+
+def _mark_intent_done(intent):
+    """Stamp DONE; never raises. Conditional (PR194-delta1) so a racing DEAD
+    stamp is never overwritten. A failed stamp leaves PENDING for replay."""
+    try:
+        with transaction.atomic():
+            updated = NotificationIntent.objects.filter(
+                pk=intent.pk,
+                status=NotificationIntent.Status.PENDING,
+                attempts=intent.attempts,
+            ).update(status=NotificationIntent.Status.DONE, last_error="")
     except Exception:
         logger.exception("notification intent DONE stamp failed pk=%s", intent.pk)
         return False
-    return True
+    return bool(updated)
 
 
 def _attempt_intent(intent, context):
@@ -550,10 +595,15 @@ def replay_pending_notification_intents(batch_size=None):
     ).order_by("created_at", "pk")[:limit]
     for intent in list(pending):
         examined += 1
+        claimed_attempts = _claim_intent(intent)
+        if claimed_attempts is None:
+            continue
         try:
             _attempt_intent(intent, intent.payload)
         except Exception as exc:
-            outcome = _record_intent_failure(intent, exc)
+            outcome = _record_intent_failure_at(
+                intent, exc, claimed_attempts, claimed_attempts
+            )
             if outcome == "dead":
                 dead += 1
             else:
