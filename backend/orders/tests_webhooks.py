@@ -1474,15 +1474,12 @@ class CaptureReconciliationTests(WebhookTestCase):
         self.hold_for(order, product, quantity=2)
 
         with self.assertLogs("orders.webhooks", level="WARNING") as logs:
-            response = self.deliver(
-                self.capture_event(order, status="authorized")
-            )
+            response = self.deliver(self.capture_event(order, status="authorized"))
 
         self.assertEqual(response.status_code, 200)
         self.assertTrue(
             any(
-                "payment entity status 'authorized' is not 'captured'"
-                in line
+                "payment entity status 'authorized' is not 'captured'" in line
                 for line in logs.output
             )
         )

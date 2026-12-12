@@ -1151,9 +1151,7 @@ class RefundExpiredReopenTests(RefundTestBase):
         return RefundRecord(**fields)
 
     def attempt(self, adapter, order):
-        with mock.patch(
-            "orders.refunds.get_provider_adapter", return_value=adapter
-        ):
+        with mock.patch("orders.refunds.get_provider_adapter", return_value=adapter):
             return issue_refund(
                 self.request_by(self.finance),
                 order_id=order.pk,
@@ -1178,9 +1176,7 @@ class RefundExpiredReopenTests(RefundTestBase):
         self.assertEqual(adapter.create_calls, [])
         row.refresh_from_db()
         self.assertEqual(row.status, Refund.Status.FAILED)
-        self.assertEqual(
-            row.failure_code, Refund.FailureCode.RESERVATION_EXPIRED
-        )
+        self.assertEqual(row.failure_code, Refund.FailureCode.RESERVATION_EXPIRED)
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "captured")
         self.assertEqual(order.refundable_remaining, Decimal("900.00"))
@@ -1192,9 +1188,7 @@ class RefundExpiredReopenTests(RefundTestBase):
 
         receipt = self.attempt(adapter, order)
 
-        self.assertEqual(
-            adapter.fetch_calls, [("pay_CAPTURED1", "rfnd_EXPIRED1")]
-        )
+        self.assertEqual(adapter.fetch_calls, [("pay_CAPTURED1", "rfnd_EXPIRED1")])
         self.assertEqual(adapter.create_calls, [])
         self.assertFalse(receipt.replayed)
         self.assertEqual(receipt.refund.pk, row.pk)
@@ -1207,9 +1201,7 @@ class RefundExpiredReopenTests(RefundTestBase):
     def test_gateway_refund_pending_keeps_failed_attached_no_new_call(self):
         order = self.captured_order()
         row = self.expired_row(order, gateway_refund_id=None)
-        adapter = _ReopenStubAdapter(
-            record=self.record(order, status="pending")
-        )
+        adapter = _ReopenStubAdapter(record=self.record(order, status="pending"))
 
         with self.assertRaises(RefundGatewayError) as caught:
             self.attempt(adapter, order)
@@ -1229,9 +1221,7 @@ class RefundExpiredReopenTests(RefundTestBase):
     def test_processed_but_amount_mismatch_is_not_cleanly_settled(self):
         order = self.captured_order()
         row = self.expired_row(order)
-        adapter = _ReopenStubAdapter(
-            record=self.record(order, amount_minor=1)
-        )
+        adapter = _ReopenStubAdapter(record=self.record(order, amount_minor=1))
 
         with self.assertRaises(RefundGatewayError):
             self.attempt(adapter, order)
@@ -1252,9 +1242,7 @@ class RefundExpiredReopenTests(RefundTestBase):
             any("verified absent at provider" in line for line in logs.output)
         )
 
-        self.assertEqual(
-            adapter.fetch_calls, [("pay_CAPTURED1", "rfnd_EXPIRED1")]
-        )
+        self.assertEqual(adapter.fetch_calls, [("pay_CAPTURED1", "rfnd_EXPIRED1")])
         self.assertEqual(len(adapter.create_calls), 1)
         self.assertEqual(receipt.refund.pk, row.pk)
         self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
@@ -1265,17 +1253,13 @@ class RefundExpiredReopenTests(RefundTestBase):
     def test_lookup_unavailable_fails_closed_no_reopen_no_new_call(self):
         order = self.captured_order()
         row = self.expired_row(order)
-        adapter = _ReopenStubAdapter(
-            fetch_error=ProviderUnavailable("gateway down")
-        )
+        adapter = _ReopenStubAdapter(fetch_error=ProviderUnavailable("gateway down"))
 
         with self.assertRaises(RefundGatewayError) as caught:
             self.attempt(adapter, order)
 
         self.assertNotIsInstance(caught.exception, RefundGatewayRefused)
-        self.assertEqual(
-            adapter.fetch_calls, [("pay_CAPTURED1", "rfnd_EXPIRED1")]
-        )
+        self.assertEqual(adapter.fetch_calls, [("pay_CAPTURED1", "rfnd_EXPIRED1")])
         self.assert_not_reopened(adapter, order, row)
         self.assert_blocked_audit(
             order, row, "provider refund lookup unavailable (gateway down)"
@@ -1284,9 +1268,7 @@ class RefundExpiredReopenTests(RefundTestBase):
     def test_processed_for_another_payment_is_not_cleanly_settled(self):
         order = self.captured_order()
         row = self.expired_row(order)
-        adapter = _ReopenStubAdapter(
-            record=self.record(order, payment_id="pay_OTHER")
-        )
+        adapter = _ReopenStubAdapter(record=self.record(order, payment_id="pay_OTHER"))
 
         with self.assertRaises(RefundGatewayError):
             self.attempt(adapter, order)
@@ -1311,9 +1293,7 @@ class RefundExpiredReopenTests(RefundTestBase):
     def test_audit_failure_does_not_unblock_the_reopen(self):
         order = self.captured_order()
         row = self.expired_row(order)
-        adapter = _ReopenStubAdapter(
-            fetch_error=ProviderUnavailable("gateway down")
-        )
+        adapter = _ReopenStubAdapter(fetch_error=ProviderUnavailable("gateway down"))
 
         with (
             mock.patch(
@@ -1328,8 +1308,7 @@ class RefundExpiredReopenTests(RefundTestBase):
         self.assertTrue(
             any(
                 line.split("orders.refunds:", 1)[-1].startswith(
-                    "Failed to record audit trail for blocked refund reopen "
-                    f"{row.pk}."
+                    f"Failed to record audit trail for blocked refund reopen {row.pk}."
                 )
                 for line in logs.output
             )
@@ -1341,9 +1320,7 @@ class RefundExpiredReopenTests(RefundTestBase):
         Order.objects.filter(pk=order.pk).update(currency="XAG")
         order.refresh_from_db()
         row = self.expired_row(order)
-        adapter = _ReopenStubAdapter(
-            record=self.record(order, currency="XAG")
-        )
+        adapter = _ReopenStubAdapter(record=self.record(order, currency="XAG"))
 
         with self.assertRaises(RefundGatewayError):
             self.attempt(adapter, order)
@@ -1365,9 +1342,7 @@ class RefundExpiredReopenTests(RefundTestBase):
             idempotency_key="other-attempt-1",
         )
         adapter = _ReopenStubAdapter(
-            record=self.record(
-                order, id="rfnd_OWNED", status="pending"
-            )
+            record=self.record(order, id="rfnd_OWNED", status="pending")
         )
 
         with self.assertRaises(RefundGatewayError):
@@ -1385,9 +1360,7 @@ class RefundExpiredReopenTests(RefundTestBase):
         # the provider dedupes on (P1) - the returns-lifecycle pin.
         order = self.captured_order()
         row = self.expired_row(order, gateway_refund_id=None)
-        adapter = _ReopenStubAdapter(
-            fetch_error=ProviderRefundNotFound(None)
-        )
+        adapter = _ReopenStubAdapter(fetch_error=ProviderRefundNotFound(None))
 
         receipt = self.attempt(adapter, order)
 

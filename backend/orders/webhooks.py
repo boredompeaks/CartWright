@@ -1042,9 +1042,7 @@ def _apply_refunded(event, body):
         # recorded, no ledger write. An absent currency keeps the
         # bound-order-currency rescale above (the entity may omit it).
         if payload_currency and not _currency_matches(order, payload_currency):
-            event.amount = _store_money(
-                refund.get("amount"), payload_currency
-            )
+            event.amount = _store_money(refund.get("amount"), payload_currency)
             logger.warning(
                 "Refund webhook %s: refund currency %r does not match order "
                 "%s currency %r; nothing booked",

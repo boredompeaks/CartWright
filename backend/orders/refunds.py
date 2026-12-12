@@ -493,9 +493,7 @@ def _audit_expired_reopen_blocked(request, refund, order, detail):
         )
 
 
-def _verify_expired_reopen(
-    *, request, order_id, idempotency_key, source, on_settled
-):
+def _verify_expired_reopen(*, request, order_id, idempotency_key, source, on_settled):
     """Verify a reservation_expired row at the provider before any reopen.
 
     Runs OUTSIDE every transaction and lock (the network call must never park
@@ -556,13 +554,11 @@ def _verify_expired_reopen(
             and record.status == "processed"
             and not isinstance(record.amount_minor, bool)
             and isinstance(record.amount_minor, int)
-            and record.amount_minor
-            == _minor_units(expired.amount, order.currency)
+            and record.amount_minor == _minor_units(expired.amount, order.currency)
             and isinstance(record.currency, str)
             and record.currency.upper() == str(order.currency).upper()
             and (
-                not record.payment_id
-                or record.payment_id == order.razorpay_payment_id
+                not record.payment_id or record.payment_id == order.razorpay_payment_id
             )
         )
     except Exception:
@@ -606,13 +602,11 @@ def _verify_expired_reopen(
     if (
         gateway_refund_id
         and expired.gateway_refund_id != gateway_refund_id
-        and not Refund.objects.filter(
-            gateway_refund_id=gateway_refund_id
-        ).exclude(pk=expired.pk).exists()
+        and not Refund.objects.filter(gateway_refund_id=gateway_refund_id)
+        .exclude(pk=expired.pk)
+        .exists()
     ):
-        Refund.objects.filter(
-            pk=expired.pk, status=Refund.Status.FAILED
-        ).update(
+        Refund.objects.filter(pk=expired.pk, status=Refund.Status.FAILED).update(
             gateway_refund_id=gateway_refund_id,
             updated_at=timezone.now(),
         )

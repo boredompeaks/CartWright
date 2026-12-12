@@ -37,7 +37,6 @@ from orders import provider, webhooks
 from orders.provider import (
     PaymentRecord,
     ProviderAdapter,
-    RefundRecord,
     ProviderMismatch,
     ProviderPaymentNotFound,
     ProviderRefundNotFound,
@@ -45,6 +44,7 @@ from orders.provider import (
     ProviderSignatureRejected,
     ProviderUnavailable,
     RazorpayAdapter,
+    RefundRecord,
     confirm_payment,
     get_provider_adapter,
     validate_payment,
@@ -511,9 +511,7 @@ class RazorpayAdapterFakeSdkTests(SimpleTestCase):
         self.client.refund.fetch.return_value = ["not", "a", "refund"]
         with self.assertRaises(ProviderUnavailable) as caught:
             self.adapter.fetch_refund("pay_1", "rfnd_1")
-        self.assertEqual(
-            str(caught.exception), "non-object refund response for rfnd_1"
-        )
+        self.assertEqual(str(caught.exception), "non-object refund response for rfnd_1")
 
         # No id recorded is NotFound verbatim (nothing to find); the SDK is
         # not asked about an id that does not exist.
