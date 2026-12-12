@@ -421,13 +421,15 @@ def commit_order_sale(order, *, actor=None):
         # cannot take a slot that a later checkout was admitted for. Checked
         # before the increment, so a refusal writes nothing. Taken after the
         # product locks to keep the shared Order -> products -> coupon order
-        # both capture writers use.
+        # both capture writers use. Eligibility is the one initiation truth
+        # (active + window + slot) evaluated here on this locked fresh row,
+        # so a coupon expiring between initiation and capture is refused.
         #
         # This get() cannot miss: Order.coupon is SET_NULL, so deleting the
         # coupon blocks on the Order row this transaction already holds locked.
         if locked_order.coupon_id is not None:
             coupon = Coupon.objects.select_for_update().get(pk=locked_order.coupon_id)
-            if not coupon_capture_available(coupon, locked_order):
+            if not coupon_capture_eligible(coupon, locked_order):
                 raise CouponUsageExceeded(
                     coupon.pk, coupon.used_count, coupon.usage_limit
                 )
