@@ -417,6 +417,29 @@ class DurableIntentReplayTests(ApiTestCase):
             if row.status == NotificationIntent.Status.DONE:
                 self.assertEqual(row.last_error, "")
 
+    def test_replay_command_delivers_pending_intent(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        buyer = self.make_user("dur-cmd")
+        order = _order(buyer, number="ORD-110-CMD")
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("outbox down")
+        ):
+            intent = notifications.enqueue_durable(
+                AuditEvent.EventType.ORDER_SHIPPED, {"order": order}
+            )
+        out = StringIO()
+        call_command("replay_notification_intents", stdout=out)
+        self.assertIn("delivered 1", out.getvalue())
+        self.assertIn("examined 1", out.getvalue())
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.DONE)
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="order.shipped").count(), 1
+        )
+
     def test_replay_default_cap_and_created_at_tiebreak(self):
         buyer = self.make_user("dur-cap")
         order = _order(buyer, number="ORD-110-CAP")
