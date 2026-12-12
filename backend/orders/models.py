@@ -431,6 +431,46 @@ class Order(models.Model):
                 )
                 if committed_token != self.guest_token:
                     self.guest_token = committed_token
+                # Full saves must not regress committed gateway fields (mint/
+                # bind writers use update_fields on locked rows). task: PR178-delta1
+                committed_gateway = (
+                    type(self)
+                    ._default_manager.filter(pk=self.pk)
+                    .values_list(
+                        "razorpay_order_id",
+                        "razorpay_order_minor_units",
+                        "razorpay_payment_id",
+                        "payment_status",
+                    )
+                    .first()
+                )
+                if committed_gateway is not None:
+                    (
+                        committed_order_id,
+                        committed_minor_units,
+                        committed_payment_id,
+                        committed_payment_status,
+                    ) = committed_gateway
+                    if (
+                        committed_order_id
+                        and committed_order_id != self.razorpay_order_id
+                    ):
+                        self.razorpay_order_id = committed_order_id
+                    if (
+                        committed_minor_units is not None
+                        and committed_minor_units != self.razorpay_order_minor_units
+                    ):
+                        self.razorpay_order_minor_units = committed_minor_units
+                    if (
+                        committed_payment_id
+                        and committed_payment_id != self.razorpay_payment_id
+                    ):
+                        self.razorpay_payment_id = committed_payment_id
+                    if (
+                        committed_payment_status != "pending"
+                        and committed_payment_status != self.payment_status
+                    ):
+                        self.payment_status = committed_payment_status
         return super().save(*args, **kwargs)
 
     @property

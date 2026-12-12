@@ -403,7 +403,9 @@ def create_payment(request):
         # The receipt is deterministic per (order, minor units) so both
         # attempts name the same intent at the provider, and the adapter
         # bounds the call with ``RAZORPAY_TIMEOUT`` so the lock is held for
-        # at most that long. The installed SDK (2.0.1) documents no
+        # at most that long. Residual (accepted, owner decision): the timeout
+        # is per socket op, so a trickling provider can hold it past that. task: PR178-delta1
+        # The installed SDK (2.0.1) documents no
         # create-order idempotency dedupe (unlike refunds'
         # ``X-Refund-Idempotency``), so a crash between mint and commit can
         # still leave one unpaid ``created`` orphan at the provider. A
