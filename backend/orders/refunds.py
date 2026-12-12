@@ -684,6 +684,10 @@ def _verify_expired_reopen(
 
         def _recover_and_settle():
             with transaction.atomic():
+                # Order lock first, matching reserve_refund's lock order
+                # (order, then refund rows) so concurrent reservations
+                # cannot deadlock against the echo delete below.
+                locked_order = Order.objects.select_for_update().get(pk=order.pk)
                 expired.refresh_from_db()
                 if echo_pk is not None:
                     logger.info(
@@ -708,8 +712,8 @@ def _verify_expired_reopen(
                 return _settle_refund(
                     reservation=_Reservation(
                         refund=expired,
-                        order=order,
-                        remaining=order.refundable_remaining,
+                        order=locked_order,
+                        remaining=locked_order.refundable_remaining,
                         replayed=False,
                     ),
                     gateway_refund_id=gateway_refund_id,
