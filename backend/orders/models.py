@@ -1058,8 +1058,6 @@ class Refund(models.Model):
                 .first()
             )
             if stored is not None and self.status != stored:
-                from .refunds import REFUND_ALLOWED_TRANSITIONS
-
                 if self.status not in REFUND_ALLOWED_TRANSITIONS.get(stored, set()):
                     raise ValueError(
                         f"Refund #{self.pk} cannot move from '{stored}' to "
@@ -1067,6 +1065,15 @@ class Refund(models.Model):
                         f"{', '.join(sorted(REFUND_ALLOWED_TRANSITIONS.get(stored, set()))) or 'nothing'}."
                     )
         return super().save(*args, **kwargs)
+
+
+# The refund FSM table (asserted by orders.refunds._transition_refund and
+# by Refund.save above); lives beside the model like RETURN_ALLOWED_TRANSITIONS.
+REFUND_ALLOWED_TRANSITIONS = {
+    Refund.Status.PENDING: {Refund.Status.PROCESSED, Refund.Status.FAILED},
+    Refund.Status.FAILED: {Refund.Status.PENDING},
+    Refund.Status.PROCESSED: set(),
+}
 
 
 # ==================================

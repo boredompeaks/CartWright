@@ -69,7 +69,7 @@ from common.money import (
 
 from .inventory import with_deadlock_retries
 from .lifecycle import REFUND_SETTLED, LifecycleEvent, emit
-from .models import Order, Refund
+from .models import REFUND_ALLOWED_TRANSITIONS, Order, Refund
 from .provider import (
     ProviderRefundNotFound,
     ProviderRefundRefused,
@@ -200,15 +200,10 @@ class _Reservation:
 
 
 # The refund FSM (#167/#168/#183): every status write goes through
-# _transition_refund, which asserts this table. Named conditions:
-# FAILED->PENDING needs attestation "provider_refused_locked_retry" or
-# "expired_reopen_verified"; ->FAILED(reservation_expired) needs "sweep".
-REFUND_ALLOWED_TRANSITIONS = {
-    Refund.Status.PENDING: {Refund.Status.PROCESSED, Refund.Status.FAILED},
-    Refund.Status.FAILED: {Refund.Status.PENDING},
-    Refund.Status.PROCESSED: set(),
-}
-
+# _transition_refund, which asserts REFUND_ALLOWED_TRANSITIONS (models.py,
+# re-exported above). Named conditions: FAILED->PENDING needs attestation
+# "provider_refused_locked_retry" or "expired_reopen_verified";
+# ->FAILED(reservation_expired) needs "sweep".
 _REFUND_CREATE_STATUSES = {Refund.Status.PENDING, Refund.Status.PROCESSED}
 
 
@@ -610,9 +605,32 @@ def _verify_expired_reopen(
     )
     if expired is None:
         return None, False
+    # Lost-response recovery (#189 Devin): with #168 the webhook echo lands
+    # as its own PROCESSED row while this reservation never learned the
+    # provider id. A same-amount PROCESSED echo at/after the attempt is a
+    # candidate only — the fetch + clean binding below verify it at the
+    # provider before any coalesce, never amount alone.
+    echo_pk = None
+    echo_gateway_id = None
+    if not expired.gateway_refund_id:
+        echo = (
+            Refund.objects.filter(
+                order=order,
+                status=Refund.Status.PROCESSED,
+                amount=expired.amount,
+                gateway_refund_id__isnull=False,
+                created_at__gte=expired.created_at,
+            )
+            .order_by("id")
+            .first()
+        )
+        if echo is not None:
+            echo_pk = echo.pk
+            echo_gateway_id = echo.gateway_refund_id
     try:
         record = get_provider_adapter().fetch_refund(
-            order.razorpay_payment_id, expired.gateway_refund_id
+            order.razorpay_payment_id,
+            expired.gateway_refund_id or echo_gateway_id,
         )
     except ProviderRefundNotFound:
         logger.info(
@@ -631,7 +649,7 @@ def _verify_expired_reopen(
         _audit_expired_reopen_blocked(request, expired, order, detail)
         raise RefundGatewayError(f"{type(exc).__name__}: {exc}") from exc
 
-    gateway_refund_id = record.id or expired.gateway_refund_id
+    gateway_refund_id = record.id or expired.gateway_refund_id or echo_gateway_id
     try:
         clean = (
             bool(gateway_refund_id)
@@ -659,6 +677,17 @@ def _verify_expired_reopen(
                 )
         now = timezone.now()
         with transaction.atomic():
+            if echo_pk is not None:
+                # Coalesce the verified echo onto this attempt (same money,
+                # one ledger row) before the unique provider id moves.
+                logger.info(
+                    "Refund %s recovery coalescing webhook echo %s "
+                    "(gateway %s) onto the expired attempt.",
+                    expired.pk,
+                    echo_pk,
+                    gateway_refund_id,
+                )
+                Refund.objects.filter(pk=echo_pk).delete()
             updated = _transition_refund(
                 expired,
                 Refund.Status.PENDING,

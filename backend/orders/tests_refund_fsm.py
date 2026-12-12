@@ -28,6 +28,7 @@ from orders.refunds import (
     _transition_refund,
     _verify_expired_reopen,
     issue_refund,
+    reserve_refund,
 )
 from orders.returns import (
     ReturnTransitionRefused,
@@ -972,3 +973,105 @@ class Round2PinTests(RefundFSMBase):
             f"Return request #{ret.pk} is not APPROVED; "
             "only an approved return can be re-driven.",
         )
+
+
+@tag("orders")
+class LostResponseRecoveryTests(RefundFSMBase):
+    """Devin #189: lost gateway response + webhook echo + sweep must still
+    recover the original key (verified at the provider, not amount alone)."""
+
+    def _lost_full_attempt(self, *, echo_amount="900.00"):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        order = self.captured_order(total="900.00")
+        reservation = reserve_refund(
+            self.request_by(),
+            order_id=order.pk,
+            amount=Decimal("900.00"),
+            reason="Full refund lost response",
+            idempotency_key="lost-full-1",
+        ).refund
+        echo = Refund.objects.create(
+            order=order,
+            amount=Decimal(echo_amount),
+            reason="Provider refund rfnd_LOST1 reported by webhook",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_LOST1",
+        )
+        Refund.objects.filter(pk=reservation.pk).update(
+            reserved_until=timezone.now() - timedelta(seconds=1)
+        )
+        with self.assertLogs(
+            "orders.management.commands.sweep_refund_reservations", level="WARNING"
+        ):
+            call_command("sweep_refund_reservations", stdout=StringIO())
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, "failed")
+        self.assertEqual(reservation.failure_code, "reservation_expired")
+        return order, reservation, echo
+
+    def test_verified_echo_coalesces_onto_the_original_key_after_sweep(self):
+        order, reservation, echo = self._lost_full_attempt()
+        adapter = _FetchStubAdapter(
+            RefundRecord(
+                id="rfnd_LOST1",
+                payment_id=order.razorpay_payment_id,
+                amount_minor=90000,
+                currency="INR",
+                status="processed",
+                raw={},
+            )
+        )
+        with mock.patch("orders.refunds.get_provider_adapter", return_value=adapter):
+            receipt = issue_refund(
+                self.request_by(),
+                order_id=order.pk,
+                reason="Retry after lost response",
+                source="test",
+                idempotency_key="lost-full-1",
+            )
+        self.assertEqual(
+            adapter.fetch_calls, [(order.razorpay_payment_id, "rfnd_LOST1")]
+        )
+        self.assertEqual(adapter.create_calls, [])
+        self.assertEqual(receipt.refund.pk, reservation.pk)
+        self.assertEqual(receipt.refund.status, "processed")
+        self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_LOST1")
+        self.assertEqual(Refund.objects.filter(order=order).count(), 1)
+        self.assertFalse(Refund.objects.filter(pk=echo.pk).exists())
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def test_unverified_echo_amount_does_not_recover(self):
+        order, reservation, echo = self._lost_full_attempt(echo_amount="500.00")
+
+        class NotFoundForNoneAdapter:
+            def fetch_refund(self, payment_id, gateway_refund_id):
+                if gateway_refund_id is None:
+                    raise ProviderRefundNotFound("none")
+                raise AssertionError("echo id must not be fetched on amount mismatch")
+
+        with mock.patch(
+            "orders.refunds.get_provider_adapter",
+            return_value=NotFoundForNoneAdapter(),
+        ):
+            with self.assertRaises(RefundRefused) as caught:
+                issue_refund(
+                    self.request_by(),
+                    order_id=order.pk,
+                    reason="Retry after lost response",
+                    source="test",
+                    idempotency_key="lost-full-1",
+                )
+        self.assertEqual(
+            caught.exception.message,
+            "Refund of 900.00 exceeds the refundable balance of 400.00",
+        )
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, "failed")
+        echo.refresh_from_db()
+        self.assertEqual(echo.status, "processed")
