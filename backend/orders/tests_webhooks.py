@@ -2508,6 +2508,13 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.payment_status, "partially_refunded")
         self.assertIsNotNone(order.refunded_at)
         self.assertEqual(order.refundable_remaining, Decimal("800.00"))
+        # Issue #110 (Devin #194): the reconciled early refund mails once.
+        from common.models import NotificationOutbox
+
+        settled = NotificationOutbox.objects.filter(event_type="refund.settled")
+        self.assertEqual(settled.count(), 1)
+        self.assertEqual(settled.get().payload["order"]["pk"], order.pk)
+        self.assertTrue(settled.get().payload["refund_amount"].startswith("200.00 "))
 
     def test_an_early_wrong_currency_refund_is_never_reconciled_into_the_ledger(
         self,
