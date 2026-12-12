@@ -11,13 +11,16 @@ anchors on, snapshotted at filing) is never conflated with ``received_at``
 from decimal import Decimal
 
 from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.test import RequestFactory
 from django.utils import timezone
 
 from common.testing import ApiTestCase
 from orders.models import Order, OrderItem, ReturnRequest, ReturnRequestLine
-from orders.returns import transition_return
+from orders.returns import refund_amount_for_return, transition_return
+from orders.serializers import ReturnRequestLineSerializer, ReturnRequestSerializer
 from orders.state import (
     CAPTURED_MONEY_PAYMENT_STATUSES,
     fulfilment_for_status,
@@ -147,7 +150,10 @@ class LineRecordingTests(ReturnQuantityTestCase):
 
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(
-            {line["order_item"]: line["quantity_returned"] for line in res.data["lines"]},
+            {
+                line["order_item"]: line["quantity_returned"]
+                for line in res.data["lines"]
+            },
             {self.item_a.pk: 2, self.item_b.pk: 1},
         )
 
@@ -365,3 +371,293 @@ class RefundAmountFromLinesTests(ReturnQuantityTestCase):
         approved = self.walk(row, ReturnRequest.Status.APPROVED)
 
         self.assertEqual(approved.refund.amount, Decimal("1300.00"))
+
+
+class GuardAndSchemaPinTests(ReturnQuantityTestCase):
+    """Boundary pins for the guards the behaviour tests above exercise only
+    in passing: exact refusal wording, the cumulative boundary, bulk-update
+    refusal, schema shape, and the stale-writer receipt race."""
+
+    def test_bulk_paths_refuse_the_stamps_with_the_operator_message(self):
+        row = ReturnRequest.objects.create(order=self.order, reason_code=REASON)
+        row.received_at = timezone.now()
+        expected = (
+            "ReturnRequest.received_at is immutable once set and is "
+            "stamped only by the return lifecycle; a bulk update "
+            "cannot write it."
+        )
+        with self.assertRaises(ValueError) as caught:
+            ReturnRequest.objects.filter(pk=row.pk).update(received_at=row.received_at)
+        self.assertEqual(str(caught.exception), expected)
+        with self.assertRaises(ValueError) as caught:
+            ReturnRequest.objects.bulk_update([row], ["received_at"])
+        self.assertEqual(str(caught.exception), expected)
+        with self.assertRaises(ValueError) as caught:
+            ReturnRequest.objects.bulk_update([row], ["delivered_at"])
+        self.assertEqual(
+            str(caught.exception),
+            expected.replace("received_at", "delivered_at"),
+        )
+
+    def test_the_transition_refusal_message_is_exact(self):
+        row = ReturnRequest.objects.create(
+            order=self.order, reason_code=REASON, status=ReturnRequest.Status.REJECTED
+        )
+        row.status = ReturnRequest.Status.APPROVED
+        with self.assertRaises(ValueError) as caught:
+            row.save()
+        self.assertEqual(
+            str(caught.exception),
+            f"ReturnRequest #{row.pk} cannot move from 'rejected' to "
+            f"'approved'. Allowed from 'rejected': nothing.",
+        )
+
+    def test_a_negative_quantity_is_refused_by_the_line_guard(self):
+        row = ReturnRequest.objects.create(order=self.order, reason_code=REASON)
+        with self.assertRaises(ValueError) as caught:
+            ReturnRequestLine.objects.create(
+                return_request=row, order_item=self.item_a, quantity_returned=-1
+            )
+        self.assertEqual(str(caught.exception), "quantity_returned must be at least 1")
+
+    def test_the_immutability_refusal_names_the_committed_instant(self):
+        row = ReturnRequest.objects.create(order=self.order, reason_code=REASON)
+        committed = timezone.now()
+        row.received_at = committed
+        row.save(update_fields=["received_at"])
+        row.received_at = timezone.now()
+        with self.assertRaises(ValueError) as caught:
+            row.save(update_fields=["received_at"])
+        self.assertEqual(
+            str(caught.exception),
+            f"ReturnRequest.received_at is immutable once set "
+            f"({committed!r}); refusing to rewrite it.",
+        )
+
+    def test_line_guard_messages_are_exact(self):
+        row = ReturnRequest.objects.create(order=self.order, reason_code=REASON)
+        with self.assertRaises(ValueError) as caught:
+            ReturnRequestLine.objects.create(
+                return_request=row, order_item=self.item_a, quantity_returned=0
+            )
+        self.assertEqual(str(caught.exception), "quantity_returned must be at least 1")
+        with self.assertRaises(ValueError) as caught:
+            ReturnRequestLine.objects.create(
+                return_request=row, order_item=self.other_item, quantity_returned=1
+            )
+        self.assertEqual(
+            str(caught.exception),
+            "order_item does not belong to the return request's order",
+        )
+        with self.assertRaises(ValueError) as caught:
+            ReturnRequestLine.objects.create(
+                return_request=row, order_item=self.item_a, quantity_returned=3
+            )
+        self.assertEqual(
+            str(caught.exception),
+            "quantity_returned (3) exceeds the ordered quantity (2) for this line",
+        )
+
+    def test_the_cumulative_refusal_message_and_boundary(self):
+        closed = ReturnRequest.objects.create(
+            order=self.order, reason_code=REASON, status=ReturnRequest.Status.CLOSED
+        )
+        ReturnRequestLine.objects.create(
+            return_request=closed, order_item=self.item_a, quantity_returned=1
+        )
+        # Exactly the ordered quantity across returns is allowed...
+        second = ReturnRequest.objects.create(
+            order=self.order, reason_code=REASON, status=ReturnRequest.Status.CLOSED
+        )
+        ReturnRequestLine.objects.create(
+            return_request=second, order_item=self.item_a, quantity_returned=1
+        )
+        # ...one more is the cumulative refusal, worded exactly.
+        third = ReturnRequest.objects.create(
+            order=self.order, reason_code=REASON, status=ReturnRequest.Status.CLOSED
+        )
+        with self.assertRaises(ValueError) as caught:
+            ReturnRequestLine.objects.create(
+                return_request=third, order_item=self.item_a, quantity_returned=1
+            )
+        self.assertEqual(
+            str(caught.exception),
+            "cumulative quantity_returned (3) exceeds the "
+            "ordered quantity (2) for this line",
+        )
+
+    def test_updating_a_line_does_not_count_itself_towards_the_cumulative(self):
+        row = ReturnRequest.objects.create(order=self.order, reason_code=REASON)
+        line = ReturnRequestLine.objects.create(
+            return_request=row, order_item=self.item_a, quantity_returned=1
+        )
+        line.quantity_returned = 2
+        line.save()
+        self.assertEqual(line.quantity_returned, 2)
+
+    def test_clean_validates_a_line_for_forms(self):
+        row = ReturnRequest.objects.create(order=self.order, reason_code=REASON)
+        bad = ReturnRequestLine(
+            return_request=row, order_item=self.item_a, quantity_returned=3
+        )
+        with self.assertRaises(ValidationError):
+            bad.full_clean()
+
+    def test_the_delivered_snapshot_is_taken_only_at_filing(self):
+        pending = self._order("QTY-2026-000003", status="confirmed")
+        item = OrderItem.objects.create(
+            order=pending,
+            product_name="X",
+            price=Decimal("10.00"),
+            quantity=1,
+            subtotal=Decimal("10.00"),
+        )
+        res = self.ask(pending, lines=[{"order_item": item.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertIsNone(res.data["delivered_at"])
+
+        Order.objects.filter(pk=pending.pk).update(delivered_at=timezone.now())
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        row.reason_note = "updated after the order was delivered"
+        row.save(update_fields=["reason_note"])
+        self.assertIsNone(row.delivered_at)
+
+    def test_a_receipt_committed_by_another_writer_wins_over_a_stale_stamp(self):
+        res = self.ask(
+            self.order, lines=[{"order_item": self.item_a.pk, "quantity_returned": 1}]
+        )
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        approved = self.walk(row, ReturnRequest.Status.APPROVED)
+
+        committed = timezone.now()
+        other = ReturnRequest.objects.get(pk=row.pk)
+        other.received_at = committed
+        other.save(update_fields=["received_at"])
+
+        stale = ReturnRequest.objects.get(pk=row.pk)
+        stale.received_at = None
+        transition_return(
+            self.staff_request(),
+            stale,
+            from_status=ReturnRequest.Status.APPROVED,
+            to_status=ReturnRequest.Status.RECEIVED,
+        )
+        row.refresh_from_db()
+        self.assertEqual(row.received_at, committed)
+        self.assertEqual(approved.status, ReturnRequest.Status.APPROVED)
+
+    def test_a_full_return_amount_is_the_remaining_balance_not_the_subtotal(self):
+        # total (1500) deliberately differs from the merchandise subtotal
+        # (1300): a full return must refund the balance (shipping included
+        # in the seam's None rule), a partial the lines at frozen prices.
+        order = Order.objects.create(
+            user=self.buyer,
+            order_number="QTY-2026-000004",
+            full_name="Qty Buyer",
+            phone="9876500099",
+            address="1 Qty Lane",
+            city="Indore",
+            state="MP",
+            pincode="452001",
+            status="delivered",
+            total_amount=Decimal("1500.00"),
+            payment_status="captured",
+            fulfilment_status="fulfilled",
+        )
+        Order.objects.filter(pk=order.pk).update(
+            razorpay_payment_id="pay_QTY-2026-000004", delivered_at=timezone.now()
+        )
+        item_a = OrderItem.objects.create(
+            order=order,
+            product_name="Rose A",
+            price=Decimal("500.00"),
+            quantity=2,
+            subtotal=Decimal("1000.00"),
+        )
+        item_b = OrderItem.objects.create(
+            order=order,
+            product_name="Oud B",
+            price=Decimal("300.00"),
+            quantity=1,
+            subtotal=Decimal("300.00"),
+        )
+        full = self.ask(
+            order,
+            lines=[
+                {"order_item": item_a.pk, "quantity_returned": 2},
+                {"order_item": item_b.pk, "quantity_returned": 1},
+            ],
+        )
+        self.assertEqual(full.status_code, 201, full.data)
+        self.assertIsNone(
+            refund_amount_for_return(ReturnRequest.objects.get(pk=full.data["id"]))
+        )
+
+        partial_order = Order.objects.create(
+            user=self.buyer,
+            order_number="QTY-2026-000005",
+            full_name="Qty Buyer",
+            phone="9876500099",
+            address="1 Qty Lane",
+            city="Indore",
+            state="MP",
+            pincode="452001",
+            status="delivered",
+            total_amount=Decimal("1500.00"),
+            payment_status="captured",
+            fulfilment_status="fulfilled",
+        )
+        Order.objects.filter(pk=partial_order.pk).update(
+            razorpay_payment_id="pay_QTY-2026-000005", delivered_at=timezone.now()
+        )
+        item = OrderItem.objects.create(
+            order=partial_order,
+            product_name="Rose A",
+            price=Decimal("500.00"),
+            quantity=2,
+            subtotal=Decimal("1000.00"),
+        )
+        partial = self.ask(
+            partial_order, lines=[{"order_item": item.pk, "quantity_returned": 1}]
+        )
+        self.assertEqual(partial.status_code, 201, partial.data)
+        self.assertEqual(
+            refund_amount_for_return(ReturnRequest.objects.get(pk=partial.data["id"])),
+            Decimal("500.00"),
+        )
+
+    def test_the_line_and_stamp_schema_shape_is_pinned(self):
+        for field_name in ("delivered_at", "received_at"):
+            field = ReturnRequest._meta.get_field(field_name)
+            self.assertTrue(field.null, field_name)
+            self.assertTrue(field.blank, field_name)
+        meta = ReturnRequestLine._meta
+        self.assertEqual(meta.ordering, ("id",))
+        self.assertEqual(meta.verbose_name, "return request line")
+        self.assertEqual(meta.verbose_name_plural, "return request lines")
+        self.assertEqual(
+            meta.get_field("return_request").remote_field.related_name, "lines"
+        )
+        self.assertEqual(
+            meta.get_field("order_item").remote_field.related_name, "return_lines"
+        )
+        names = {constraint.name for constraint in meta.constraints}
+        self.assertEqual(
+            names, {"orders_returnline_req_item_uidx", "orders_returnline_qty_ck"}
+        )
+        check = next(
+            c for c in meta.constraints if c.name == "orders_returnline_qty_ck"
+        )
+        self.assertEqual(check.condition, Q(quantity_returned__gte=1))
+        row = ReturnRequest.objects.create(order=self.order, reason_code=REASON)
+        line = ReturnRequestLine.objects.create(
+            return_request=row, order_item=self.item_a, quantity_returned=1
+        )
+        self.assertEqual(
+            str(line), f"Return line #{line.pk}: 1 of order item #{self.item_a.pk}"
+        )
+
+    def test_the_line_projection_is_read_only(self):
+        for name, field in ReturnRequestLineSerializer().fields.items():
+            self.assertTrue(field.read_only, name)
+        self.assertTrue(ReturnRequestSerializer().fields["lines"].read_only)
