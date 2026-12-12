@@ -19,6 +19,7 @@ from common.admin import (
 )
 from common.audit import log_mutation, model_field_changes
 from common.models import AuditEvent
+from common.permissions import user_has_capability
 from common.saved_filters import SavedFilterMixin
 
 # The admin cancel writers release the checkout's stock holds with the same
@@ -44,6 +45,7 @@ from .models import (
     Refund,
     RefundRequest,
     ReturnRequest,
+    ReturnRequestLine,
     _allowed_from,
     return_transition_allowed,
 )
@@ -1390,6 +1392,32 @@ def _needs_unwrapped_changeform(request):
     return False
 
 
+class ReturnRequestLineInline(admin.TabularInline):
+    """The recorded quantities, read-only: the customer filed them through
+    the API seam, and staff review them here rather than rewriting them."""
+
+    model = ReturnRequestLine
+    extra = 0
+    fields = ("order_item", "quantity_returned", "created_at")
+    readonly_fields = fields
+    can_delete = False
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_view_permission(self, request, obj=None):
+        # Django permission-checks inlines separately from the parent, and
+        # no role carries ReturnRequestLine model permissions: without this
+        # the rows would be invisible to the very staff the parent's
+        # returns.read capability admits. Visibility follows the parent's
+        # read capability; add/change/delete stay denied above.
+        user = request.user
+        return user.is_superuser or user_has_capability(user, RETURNS_READ)
+
+
 @admin.register(ReturnRequest)
 class ReturnRequestAdmin(RoleAwareModelAdmin):
     """The staff half of a return: review it, then walk it.
@@ -1402,6 +1430,7 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
     """
 
     form = ReturnRequestAdminForm
+    inlines = (ReturnRequestLineInline,)
     capability_map = RETURN_CAPABILITY_MAP
     list_display = (
         "id",
@@ -1421,10 +1450,21 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
         "refund_label",
         "reason_code",
         "reason_note",
+        "delivered_at",
+        "received_at",
         "created_at",
         "updated_at",
     )
     date_hierarchy = "created_at"
+
+    def get_inline_instances(self, request, obj=None):
+        # The line inline is a read-only display: it has nothing to submit,
+        # so it joins only the rendered form. Excluding it on POST keeps
+        # the one-field status POST contract (and the transition seam it
+        # drives) free of inline management-form requirements.
+        if request.method == "POST":
+            return []
+        return super().get_inline_instances(request, obj)
 
     def has_add_permission(self, request):
         return False  # asked for by the customer, never hand-written

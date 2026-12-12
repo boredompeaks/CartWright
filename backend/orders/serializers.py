@@ -2,7 +2,14 @@ from rest_framework import serializers
 
 from common.money import quantize_money
 
-from .models import Coupon, Order, OrderItem, RefundRequest, ReturnRequest
+from .models import (
+    Coupon,
+    Order,
+    OrderItem,
+    RefundRequest,
+    ReturnRequest,
+    ReturnRequestLine,
+)
 
 
 def money_string(value):
@@ -177,6 +184,20 @@ class CouponPreviewSerializer(serializers.Serializer):
     final_total = MoneyField()
 
 
+class ReturnRequestLineSerializer(serializers.ModelSerializer):
+    """One returned line: which order item, and how many of it came back."""
+
+    class Meta:
+        model = ReturnRequestLine
+        fields = [
+            "id",
+            "order_item",
+            "quantity_returned",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+
 class ReturnRequestSerializer(serializers.ModelSerializer):
     """The single customer-facing projection of a return request (list, detail,
     and create confirmation).
@@ -184,10 +205,13 @@ class ReturnRequestSerializer(serializers.ModelSerializer):
     The order FK and money fields are deliberately omitted, and every field
     is read-only, so ownership stays server-side and a client can never
     write a status or reason. ``refund`` is the one link the customer needs
-    after approval: the refund row the lifecycle issued, if any.
+    after approval: the refund row the lifecycle issued, if any. ``lines``
+    is empty for a legacy return filed before quantities were recorded -
+    an explicit empty list, never an implied full return.
     """
 
     order_number = serializers.CharField(source="order.order_number", read_only=True)
+    lines = ReturnRequestLineSerializer(many=True, read_only=True)
 
     class Meta:
         model = ReturnRequest
@@ -198,6 +222,9 @@ class ReturnRequestSerializer(serializers.ModelSerializer):
             "refund",
             "reason_code",
             "reason_note",
+            "lines",
+            "delivered_at",
+            "received_at",
             "created_at",
             "updated_at",
         ]
