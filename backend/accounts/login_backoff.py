@@ -7,9 +7,10 @@ from django.core.cache import cache as default_cache
 
 
 def submitted_username(data):
-    # Mirrors LoginView._record_login: non-dict bodies have no username.
+    # Non-dict bodies have no username. DRF's CharField trims whitespace
+    # before authenticating, so the bucket key uses that trimmed name.
     payload = data if isinstance(data, dict) else {}
-    return str(payload.get("username", "") or "")
+    return str(payload.get("username", "") or "").strip()
 
 
 class AccountLoginBackoff:

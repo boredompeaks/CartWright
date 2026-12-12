@@ -79,6 +79,7 @@ class BackoffUnitTests(BackoffCase):
 
     def test_submitted_username_shapes(self):
         self.assertEqual(submitted_username({"username": "alice"}), "alice")
+        self.assertEqual(submitted_username({"username": "  alice\t"}), "alice")
         self.assertEqual(submitted_username({"username": 123}), "123")
         self.assertEqual(submitted_username({"username": None}), "")
         self.assertEqual(submitted_username({"username": ""}), "")
@@ -150,9 +151,7 @@ class BackoffApiTests(BackoffCase):
         failed = AuditEvent.objects.filter(event_type="auth.login_failed")
         self.assertEqual(failed.count(), 4)
         self.assertEqual(self.login("bob", ip="1.1.1.1").status_code, 401)
-        self.assertEqual(
-            self.login("bob", PASSWORD, ip="1.1.1.1").status_code, 200
-        )
+        self.assertEqual(self.login("bob", PASSWORD, ip="1.1.1.1").status_code, 200)
 
     def test_blocked_attempt_neither_counts_nor_extends(self):
         self.make_user("alice", password=PASSWORD)
@@ -217,16 +216,18 @@ class BackoffApiTests(BackoffCase):
     def test_failed_second_factor_counts_toward_the_backoff(self):
         self.make_staff("officer", password=PASSWORD)
         for _ in range(4):
-            self.assertEqual(
-                self.login("officer", PASSWORD).status_code, 400
-            )
+            self.assertEqual(self.login("officer", PASSWORD).status_code, 400)
         self.assertEqual(self.login("officer", PASSWORD).status_code, 429)
+
+    def test_whitespace_padded_username_shares_the_bucket(self):
+        self.make_user("alice", password=PASSWORD)
+        for _ in range(4):
+            self.assertEqual(self.login("  alice  ").status_code, 401)
+        self.assertEqual(self.login("alice", PASSWORD).status_code, 429)
 
     def test_malformed_logins_are_never_account_bucketed(self):
         for _ in range(5):
-            response = self.client.post(
-                "/api/accounts/login/", {}, format="json"
-            )
+            response = self.client.post("/api/accounts/login/", {}, format="json")
             self.assertEqual(response.status_code, 400, response.data)
             response = self.login("")
             self.assertEqual(response.status_code, 400, response.data)
