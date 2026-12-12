@@ -1344,7 +1344,10 @@ def create_order(request):
             {"error": "Idempotency-Key is too long"}, status=status.HTTP_400_BAD_REQUEST
         )
 
-    return _place_order(request, idempotency_key)
+    # Deadlock retry (#115) wraps the whole placement so each attempt
+    # re-resolves and revalidates the cart: a concurrent payment capture
+    # may have emptied the cart while a deadlocked attempt rolled back.
+    return with_deadlock_retries(_place_order, request, idempotency_key, attempts=3)
 
 
 def _place_order(request, idempotency_key):
@@ -1401,10 +1404,7 @@ def _place_order(request, idempotency_key):
 
     merchandise_total = subtotal_amount - discount_amount
 
-    # Deadlock retry (#115): the atomic block rolls back whole before the
-    # retry, and dedup/keyed replay plus unique constraints keep it one order.
-    return with_deadlock_retries(
-        _create_order_atomically,
+    return _create_order_atomically(
         user,
         guest_email,
         owner,
@@ -1418,7 +1418,6 @@ def _place_order(request, idempotency_key):
         request,
         unit_prices,
         line_variants,
-        attempts=3,
     )
 
 

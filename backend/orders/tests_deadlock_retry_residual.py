@@ -13,6 +13,7 @@ from unittest import mock
 from django.db import OperationalError
 from django.test import tag
 
+from cart.models import CartItem
 from orders import refunds as refund_module
 from orders.models import Order, Refund
 from orders.refunds import issue_refund
@@ -47,6 +48,44 @@ class CheckoutDeadlockRetryTests(OrderTestBase):
         self.assertEqual(
             StockReservation.objects.filter(order=order, status="active").count(), 1
         )
+
+    def test_retry_after_cart_cleared_refuses_instead_of_ordering_stale_lines(self):
+        # Devin review on PR181: the retry must re-resolve the cart, not
+        # reuse lines evaluated before the deadlocked attempt. A concurrent
+        # capture empties the linked cart when it commits; the retry then
+        # answers the empty-cart refusal instead of minting a second order
+        # from the stale snapshot.
+        real_mint = checkout_module._mint_order_reservations
+        real_resolve = checkout_module._resolve_checkout_cart
+        mint_calls = []
+        resolve_calls = []
+
+        def flaky_mint(order, lines, user):
+            mint_calls.append(order.pk)
+            if len(mint_calls) == 1:
+                raise OperationalError("deadlock detected (40P01)")
+            return real_mint(order, lines, user)
+
+        def clearing_resolve(request):
+            resolve_calls.append(1)
+            if len(resolve_calls) == 2:
+                CartItem.objects.filter(cart__user=self.buyer).delete()
+            return real_resolve(request)
+
+        with (
+            mock.patch.object(
+                checkout_module, "_mint_order_reservations", side_effect=flaky_mint
+            ),
+            mock.patch.object(
+                checkout_module, "_resolve_checkout_cart", side_effect=clearing_resolve
+            ),
+        ):
+            res = self.checkout()
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(res.data["error"], "Cart is empty")
+        self.assertEqual(len(mint_calls), 1)
+        self.assertEqual(Order.objects.filter(user=self.buyer).count(), 0)
+        self.assertEqual(StockReservation.objects.filter(owner=self.buyer).count(), 0)
 
     def test_non_deadlock_error_is_not_retried_and_writes_nothing(self):
         calls = []
