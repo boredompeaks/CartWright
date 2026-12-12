@@ -71,6 +71,9 @@ class AuditEvent(models.Model):
         ORDER_SHIPPED = "order.shipped", "Order shipped"
         ORDER_DELIVERED = "order.delivered", "Order delivered"
         ORDER_CANCELLED = "order.cancelled", "Order cancelled"
+        REFUND_SETTLED = "refund.settled", "Refund settled"
+        RETURN_APPROVED = "return.approved", "Return approved"
+        RETURN_RECEIVED = "return.received", "Return received"
         PAYMENT_INITIATED = "payment.initiated", "Payment intent created"
         PAYMENT_SIGNATURE_REJECTED = (
             "payment.signature_rejected",
@@ -260,6 +263,43 @@ class NotificationOutbox(models.Model):
         ordering = ("created_at", "pk")
         verbose_name = "Notification outbox row"
         verbose_name_plural = "Notification outbox rows"
+
+    def __str__(self):
+        return f"{self.created_at:%Y-%m-%d %H:%M:%S} {self.event_type} ({self.status})"
+
+
+class NotificationIntent(models.Model):
+    """Durable promise to enqueue one notification (issue #110 R2).
+
+    Written in the money/order transaction before the outbox enqueue is
+    attempted; a failed enqueue leaves the row PENDING for the replay sweep
+    instead of vanishing. ``dedup_key`` mirrors the outbox identity, DONE is
+    terminal, and attempts past the bound dead-letter loudly.
+    """
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        DONE = "done", "Done"
+        DEAD = "dead", "Dead-lettered"
+
+    event_type = models.CharField(max_length=50, db_index=True)
+    dedup_key = models.TextField(unique=True)
+    payload = models.JSONField(default=dict, blank=True)
+    status = models.CharField(
+        max_length=10,
+        choices=Status.choices,
+        default=Status.PENDING,
+        db_index=True,
+    )
+    attempts = models.PositiveIntegerField(default=0)
+    last_error = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("created_at", "pk")
+        verbose_name = "Notification intent"
+        verbose_name_plural = "Notification intents"
 
     def __str__(self):
         return f"{self.created_at:%Y-%m-%d %H:%M:%S} {self.event_type} ({self.status})"

@@ -29,6 +29,8 @@ from django.db import transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 
+from common import notifications
+from common.models import AuditEvent
 from common.money import quantize_money
 from common.permissions import user_has_capability
 
@@ -45,6 +47,13 @@ from .refunds import RefundGatewayError, RefundRefused, _echo_candidate, issue_r
 from .state import CAPTURED_MONEY_PAYMENT_STATUSES
 
 logger = logging.getLogger("orders.returns")
+
+# Issue #110 R1: customer milestones worth mail (approved = accepted,
+# received = goods in warehouse); inspected/closed add noise only.
+RETURN_NOTIFICATION_EVENTS = {
+    ReturnStatus.APPROVED: AuditEvent.EventType.RETURN_APPROVED,
+    ReturnStatus.RECEIVED: AuditEvent.EventType.RETURN_RECEIVED,
+}
 
 
 class ReturnTransitionRefused(Exception):
@@ -241,6 +250,13 @@ def transition_return(request, return_request, *, from_status, to_status):
             locked.status = to_status
             locked.save()
             transition.return_request = locked
+            # Issue #110 R1/R2: durable intent inside this same transaction;
+            # a failed enqueue replays and can never refuse the move.
+            _event = RETURN_NOTIFICATION_EVENTS.get(to_status)
+            if _event is not None:
+                notifications.enqueue_durable(
+                    _event, {"order": locked.order, "return_request": locked}
+                )
 
     if concurrent_status is not None:
         _log_concurrent_refund(return_request.pk, concurrent_status, linked_refund_id)

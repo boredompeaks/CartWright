@@ -19,7 +19,7 @@ from django.db.models import Count
 from django.template.loader import render_to_string
 from django.utils import timezone
 
-from common.models import AuditEvent, NotificationOutbox
+from common.models import AuditEvent, NotificationIntent, NotificationOutbox
 
 # Dedicated channel so deployments can route notification output in log tooling.
 logger = logging.getLogger("common.notifications")
@@ -77,6 +77,8 @@ def _send_order_status(context, template_name, subject, *, event_label):
             # Guests have no account history; templates point them at the
             # token-bound tracking form instead (never the token itself).
             "is_guest": order.user_id is None,
+            "refund": context.get("refund"),
+            "return_request": context.get("return_request"),
         },
         subject.format(order_number=order.order_number),
         order.recipient,
@@ -114,12 +116,45 @@ def _notify_order_cancelled(context):
     )
 
 
+def _notify_refund_settled(context):
+    """refund.settled -> refund-settled email (issue #110)."""
+    _send_order_status(
+        context,
+        "refund_settled",
+        "Your Cartwright order {order_number} refund has been settled",
+        event_label="refund.settled",
+    )
+
+
+def _notify_return_approved(context):
+    """return.approved -> return-approved email (issue #110)."""
+    _send_order_status(
+        context,
+        "return_approved",
+        "Your Cartwright order {order_number} return was approved",
+        event_label="return.approved",
+    )
+
+
+def _notify_return_received(context):
+    """return.received -> return-received email (issue #110)."""
+    _send_order_status(
+        context,
+        "return_received",
+        "Your Cartwright order {order_number} return was received",
+        event_label="return.received",
+    )
+
+
 # One handler per event that carries a customer notification.
 _EVENT_HANDLERS = {
     AuditEvent.EventType.ORDER_PAID: _notify_order_paid,
     AuditEvent.EventType.ORDER_SHIPPED: _notify_order_shipped,
     AuditEvent.EventType.ORDER_DELIVERED: _notify_order_delivered,
     AuditEvent.EventType.ORDER_CANCELLED: _notify_order_cancelled,
+    AuditEvent.EventType.REFUND_SETTLED: _notify_refund_settled,
+    AuditEvent.EventType.RETURN_APPROVED: _notify_return_approved,
+    AuditEvent.EventType.RETURN_RECEIVED: _notify_return_received,
 }
 
 # The vocabulary in declaration order: ``__members__`` because mypy does not
@@ -360,6 +395,149 @@ def enqueue(event_type, context=None, occurrence=None):
             dedup_key,
         )
         return None
+
+
+# --- Durable intent + replay (issue #110 R2) --------------------------------
+# enqueue_durable persists intent in the caller's transaction FIRST, then
+# attempts the outbox enqueue; failure leaves PENDING, never lost, never
+# rolled back. Replay (drain tick + replay_notification_intents command)
+# retries until DONE or the attempt bound dead-letters loudly via ops.alerts.
+DEFAULT_INTENT_MAX_ATTEMPTS = 5
+IntentReplayResult = namedtuple(
+    "IntentReplayResult", ["examined", "delivered", "failed", "dead"]
+)
+
+
+def _intent_max_attempts():
+    return _setting("NOTIFICATION_INTENT_MAX_ATTEMPTS", DEFAULT_INTENT_MAX_ATTEMPTS)
+
+
+def _record_intent_failure(intent, error):
+    """Count one failed enqueue attempt; dead-letter at the bound + alert."""
+    attempts = intent.attempts + 1
+    exhausted = attempts >= _intent_max_attempts()
+    with transaction.atomic():
+        NotificationIntent.objects.filter(pk=intent.pk).update(
+            attempts=attempts,
+            last_error=_error_text(error),
+            status=(
+                NotificationIntent.Status.DEAD
+                if exhausted
+                else NotificationIntent.Status.PENDING
+            ),
+        )
+    if exhausted:
+        logger.error(
+            "notification intent dead-lettered pk=%s event=%s attempts=%d error=%s",
+            intent.pk,
+            intent.event_type,
+            attempts,
+            _error_text(error),
+        )
+        _alert_dead_letter(intent.pk, intent.event_type, attempts, error)
+        return "dead"
+    logger.warning(
+        "notification intent enqueue failed, will replay pk=%s event=%s attempt=%d error=%s",
+        intent.pk,
+        intent.event_type,
+        attempts,
+        _error_text(error),
+    )
+    return "failed"
+
+
+def _attempt_intent(intent, context):
+    """One enqueue attempt for an intent; raises on failure, None is dedup."""
+    if intent.last_error.startswith("NotificationPayloadError:"):
+        # Deterministic poison: the stored payload could never serialize, so
+        # replaying it would loop forever without the bound below.
+        raise NotificationPayloadError(intent.last_error)
+    if _EVENT_HANDLERS.get(intent.event_type) is None:
+        raise LookupError(f"no notification registered for {intent.event_type!r}")
+    enqueue(intent.event_type, context)
+
+
+def enqueue_durable(event_type, context=None, occurrence=None):
+    """Persist intent, then enqueue; never raises for an enqueue failure.
+
+    Returns the intent row, or None only when the intent write itself fails
+    (logged critical: the DB that must hold both rows is refusing writes).
+    Callers inside money transactions rely on this to commit the operation
+    while the notification stays replayable.
+    """
+    context = context or {}
+    try:
+        payload = serialize_context(context)
+        poison = ""
+    except Exception as exc:
+        payload, poison = {}, _error_text(exc)
+    dedup_key = _dedup_key(event_type, payload, occurrence)
+    try:
+        with transaction.atomic():
+            intent, _created = NotificationIntent.objects.get_or_create(
+                dedup_key=dedup_key,
+                defaults={
+                    "event_type": str(event_type),
+                    "payload": payload,
+                    "last_error": poison,
+                },
+            )
+    except Exception:
+        logger.exception(
+            "notification intent could not be persisted event=%s", event_type
+        )
+        return None
+    if poison:
+        _record_intent_failure(intent, NotificationPayloadError(poison))
+        return intent
+    try:
+        _attempt_intent(intent, context)
+    except Exception as exc:
+        logger.exception(
+            "notification enqueue failed; intent persisted for replay event=%s",
+            event_type,
+        )
+        _record_intent_failure(intent, exc)
+        return intent
+    with transaction.atomic():
+        NotificationIntent.objects.filter(pk=intent.pk).update(
+            status=NotificationIntent.Status.DONE, last_error=""
+        )
+    return intent
+
+
+def replay_pending_notification_intents(batch_size=None):
+    """Replay PENDING intents into the outbox, oldest first, bounded.
+
+    A successful attempt marks DONE (outbox dedup makes a crash after the
+    enqueue harmless); failures count toward the dead-letter bound.
+    """
+    limit = batch_size or _setting(
+        "NOTIFICATION_OUTBOX_DRAIN_BATCH_SIZE", DEFAULT_DRAIN_BATCH_SIZE
+    )
+    examined = delivered = failed = dead = 0
+    pending = NotificationIntent.objects.filter(
+        status=NotificationIntent.Status.PENDING
+    ).order_by("created_at", "pk")[:limit]
+    for intent in list(pending):
+        examined += 1
+        try:
+            _attempt_intent(intent, intent.payload)
+        except Exception as exc:
+            outcome = _record_intent_failure(intent, exc)
+            if outcome == "dead":
+                dead += 1
+            else:
+                failed += 1
+            continue
+        delivered += 1
+        with transaction.atomic():
+            NotificationIntent.objects.filter(pk=intent.pk).update(
+                status=NotificationIntent.Status.DONE, last_error=""
+            )
+    return IntentReplayResult(
+        examined=examined, delivered=delivered, failed=failed, dead=dead
+    )
 
 
 # FAILED is claimable and DEAD is not: that one line IS the dead-letter, so a

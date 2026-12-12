@@ -788,21 +788,13 @@ def _apply_captured(event, body):
                 "total_amount": str(order.total_amount),
             },
         )
-        # Same notification the customer-callback writer queues: the outbox row
-        # is written inside this transaction, the drain worker sends it, and the
-        # dedup_key collapses the second enqueue for one payment. A failed
-        # enqueue is logged and swallowed so it never breaks the capture.
-        try:
-            notifications.enqueue(
-                AuditEvent.EventType.ORDER_PAID,
-                {"order": order},
-            )
-        except Exception:
-            logger.exception(
-                "order.paid notification enqueue failed; capture stays "
-                "applied order=%s",
-                order.id,
-            )
+        # Same notification the customer-callback writer queues, durably
+        # (issue #110 R2): intent first, dedup collapses the second enqueue,
+        # a failed enqueue replays instead of breaking the capture.
+        notifications.enqueue_durable(
+            AuditEvent.EventType.ORDER_PAID,
+            {"order": order},
+        )
         # Binding this payment id is what stranded early refund deliveries
         # were waiting for: reconcile them into the ledger now, inside the
         # capture transaction, so the refundable balance is already true
