@@ -7,6 +7,7 @@ from unittest import mock
 
 from cryptography.fernet import Fernet, InvalidToken
 from django.contrib.auth.models import User
+from django.core.exceptions import ImproperlyConfigured
 from django.core.management import CommandError, call_command
 from django.db import connection
 from django.test import TestCase, override_settings
@@ -16,7 +17,6 @@ from accounts.management.commands.rotate_totp_encryption_key import Command
 from accounts.models import TOTPDevice
 from common import totp
 from common.fields import get_fernet
-from django.core.exceptions import ImproperlyConfigured
 
 OLD_KEY = Fernet.generate_key().decode("ascii")
 NEW_KEY = Fernet.generate_key().decode("ascii")
