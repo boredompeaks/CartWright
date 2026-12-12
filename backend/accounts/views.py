@@ -20,7 +20,11 @@ from rest_framework.decorators import (
     throttle_classes,
     throttle_scope,
 )
-from rest_framework.exceptions import AuthenticationFailed, PermissionDenied
+from rest_framework.exceptions import (
+    AuthenticationFailed,
+    PermissionDenied,
+    Throttled,
+)
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.permissions import AllowAny, BasePermission, IsAuthenticated
 from rest_framework.response import Response
@@ -42,8 +46,10 @@ from common.permissions import requires_mfa
 from ops import alerts
 
 from . import mfa_trust
+from .login_backoff import AccountLoginBackoff, submitted_username
 from .models import (
     MFA_CODE_INVALID,
+    MFA_ENROLLMENT_REQUIRED,
     Address,
     TOTPDevice,
 )
@@ -273,13 +279,29 @@ class LoginView(TokenObtainPairView):
     serializer_class = MFATokenObtainPairSerializer
 
     def post(self, request, *args, **kwargs):
+        # Per-account backoff before any credential check: a backed-off
+        # attempt is not authenticated, counted, or audited (the IP-throttled
+        # refusal precedent). Blocked attempts never extend the delay, so an
+        # attacker cannot keep a victim locked out beyond the capped delay.
+        backoff = AccountLoginBackoff()
+        username = submitted_username(request.data)
+        retry_after = backoff.retry_after(username)
+        if retry_after > 0:
+            raise Throttled(retry_after)
         try:
             response = super().post(request, *args, **kwargs)
-        except (AuthenticationFailed, DRFValidationError, PermissionDenied):
-            # super().post signals every rejection by raising; record the failed
-            # attempt, then re-raise so the response is unchanged.
+        except (AuthenticationFailed, DRFValidationError, PermissionDenied) as exc:
+            # Enrollment follows a proven password; only genuine failures feed
+            # the bucket (PR191-delta2). The refusal is still audited below.
+            details = exc.detail if isinstance(exc, DRFValidationError) else {}
+            if not (
+                isinstance(details, dict)
+                and details.get("totp") == [MFA_ENROLLMENT_REQUIRED]
+            ):
+                backoff.record_failure(username)
             self._record_login(request, succeeded=False)
             raise
+        backoff.record_success(username)
         self._record_login(request, succeeded=True)
         # The guest basket follows the account it just signed into; with none,
         # nothing is minted and no key is added.
@@ -985,18 +1007,28 @@ def _authorize_enrollment(request):
     user = request.user
     if not user.is_authenticated:
         payload = request.data if isinstance(request.data, dict) else {}
+        # PR191-delta1: same gate as LoginView, before any credential check;
+        # a blocked attempt is neither authenticated nor counted.
+        backoff = AccountLoginBackoff()
+        username = submitted_username(request.data)
+        retry_after = backoff.retry_after(username)
+        if retry_after > 0:
+            raise Throttled(retry_after)
         user = authenticate(
             request=request,
             username=str(payload.get("username", "") or ""),
             password=str(payload.get("password", "") or ""),
         )
         if user is None:
+            backoff.record_failure(username)
             # Uniform rejection: no signal whether username, password or both
             # were wrong.
             return None, Response(
                 {"error": "Invalid credentials."},
                 status=status.HTTP_401_UNAUTHORIZED,
             )
+        # No reset here: password-only proof must not clear the lockout that
+        # also bounds TOTP guessing; a full login success remains the reset.
         if TOTPDevice.active_for(user) is not None:
             # Credentials alone must never reach an account with an active device.
             return None, Response(
