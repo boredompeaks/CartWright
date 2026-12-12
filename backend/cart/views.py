@@ -1,4 +1,4 @@
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.views.decorators.csrf import ensure_csrf_cookie
 from rest_framework import status
 from rest_framework.decorators import (
@@ -173,26 +173,38 @@ def cart_detail(request):
                 {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
             )
 
-        cart_item, created = CartItem.objects.get_or_create(
-            cart=cart,
-            product=product,
-            defaults={"quantity": quantity, "variant": variant},
-        )
+        # One line per (product, variant): an exact variant merges into its
+        # line, a legacy line adopts an explicit variant, and a
+        # variant-less re-add merges into its legacy line or the sole
+        # existing line; any other variant mints its own line.
+        lines = CartItem.objects.filter(cart=cart, product=product)
+        cart_item = None
+        if explicit_variant:
+            cart_item = lines.filter(variant=variant).first()
+            if cart_item is None:
+                cart_item = lines.filter(variant__isnull=True).first()
+        else:
+            cart_item = lines.filter(variant__isnull=True).first()
+            if cart_item is None and lines.count() == 1:
+                cart_item = lines.first()
+        created = cart_item is None
+        if created:
+            try:
+                with transaction.atomic():
+                    cart_item = CartItem.objects.create(
+                        cart=cart,
+                        product=product,
+                        variant=variant,
+                        quantity=quantity,
+                    )
+            except IntegrityError:
+                created = False
+                cart_item = CartItem.objects.get(
+                    cart=cart, product=product, variant=variant
+                )
 
         if not created:
-            # One line per product in a cart: re-adding under a different
-            # named variant is refused deterministically (remove the line
-            # and re-add), never a silent variant swap.
-            if (
-                explicit_variant
-                and cart_item.variant_id is not None
-                and cart_item.variant_id != variant.pk
-            ):
-                return Response(
-                    {"error": "Product already in cart with a different variant"},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            gate_variant = variant if variant is not None else cart_item.variant
+            gate_variant = variant if explicit_variant else cart_item.variant
             refusal = _line_variant_unavailable(product, gate_variant)
             if refusal is not None:
                 return refusal
@@ -204,7 +216,7 @@ def cart_detail(request):
                 )
 
             cart_item.quantity = new_quantity
-            if explicit_variant or cart_item.variant_id is None:
+            if explicit_variant:
                 cart_item.variant = variant
             cart_item.save()
 
@@ -273,6 +285,18 @@ def cart_item_detail(request, item_id):
         refusal = _line_variant_unavailable(cart_item.product, variant)
         if refusal is not None:
             return refusal
+
+        if (
+            CartItem.objects.filter(
+                cart=cart, product=cart_item.product, variant=variant
+            )
+            .exclude(pk=cart_item.pk)
+            .exists()
+        ):
+            return Response(
+                {"error": "Product already in cart with a different variant"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         # Advisory like the add path: payment's summed re-check is the authority.
         if quantity > _cart_available(cart_item.product, variant):

@@ -46,19 +46,22 @@ def _merge_items(source, target):
     Quantities sum, capped at current stock; the cap is advisory (capture
     re-checks the sum), and a line capped to zero is dropped rather than stored.
     Post-flip the cap is the bought variant's stock when the line names
-    one (falling back to the target line's variant, then the aggregate);
-    a same-product/different-variant collision folds into the existing
-    target line rather than minting a second line the unique constraint
-    would refuse.
+    one (falling back to the target line's variant, then the aggregate).
+    Distinct variants never merge: only a legacy target line adopts a
+    named variant, and a legacy source folds into a sole existing line.
     """
     for item in source.items.select_related("product", "variant"):
         existing = CartItem.objects.filter(
             cart=target, product=item.product, variant=item.variant
         ).first()
-        if existing is None:
+        if existing is None and item.variant_id is not None:
             existing = CartItem.objects.filter(
-                cart=target, product=item.product
+                cart=target, product=item.product, variant__isnull=True
             ).first()
+        if existing is None and item.variant_id is None:
+            siblings = CartItem.objects.filter(cart=target, product=item.product)
+            if siblings.count() == 1:
+                existing = siblings.first()
         wanted = item.quantity + (existing.quantity if existing else 0)
         if existing is not None and existing.variant_id is not None:
             cap = existing.variant.stock
