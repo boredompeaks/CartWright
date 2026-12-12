@@ -522,6 +522,9 @@ CELERY_BEAT_PURGE_HOUR = _env_int("CELERY_BEAT_PURGE_HOUR", 3)
 # Retention passed to purge_payment_events by its beat task (the command
 # itself takes --days with no default, so scheduling must name a window).
 PAYMENT_EVENT_RETENTION_DAYS = _env_positive_int("PAYMENT_EVENT_RETENTION_DAYS", 30)
+# Held-capture auto-refund writer (#86): OFF by default (alert-only); ON is
+# the owner's separate activation call, not this setting's problem to make.
+PAYMENT_HELD_CAPTURE_AUTO_REFUND = _env_bool("PAYMENT_HELD_CAPTURE_AUTO_REFUND", False)
 # A recorded capture undrained past this age alerts: the drain ticks every
 # minute, so 900s is fifteen missed ticks, not one maintenance pause.
 RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS = _env_positive_int(

@@ -746,8 +746,20 @@ def _is_held_for_refund(order):
 
 def _require_not_held_for_refund(order):
     """PR162-delta1: fulfilment starts pending->confirmed, so the held gate
-    must refuse there too, not only at shipped (by then the row is confirmed)."""
+    must refuse there too, not only at shipped (by then the row is confirmed).
+
+    #86 auto-refund: a fully refunded hold leaves the captured-money statuses,
+    so `_is_held_for_refund` stops seeing it; the durable settlement marker
+    plus no-sale evidence still refuses confirmation. Cancellation guards
+    keep using `_is_held_for_refund` unchanged.
+    """
     if _is_held_for_refund(order):
+        return ["payment is held for refund and cannot be fulfilled"]
+    if (
+        bool(order.pk)
+        and order.audit_events.filter(detail__settlement="held_for_refund").exists()
+        and not _sale_committed(order)
+    ):
         return ["payment is held for refund and cannot be fulfilled"]
     return []
 
