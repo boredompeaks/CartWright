@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 
 from common.money import quantize_money
@@ -36,6 +37,7 @@ from .models import (
     OrderItem,
     Refund,
     ReturnRequest,
+    ReturnRequestLine,
     ReturnStatus,
     return_transition_allowed,
 )
@@ -310,7 +312,11 @@ def refund_amount_for_return(return_request):
 
     ``None`` keeps the seam's remaining-balance rule, and is the answer for
     a legacy return with no lines and for a full return (every ordered
-    quantity coming back): in both cases the remaining balance IS the
+    quantity coming back, in this return or cumulatively across the
+    order's non-rejected returns - the completing return sweeps the
+    remaining balance, so per-return rounding of the discount allocation
+    can neither overrun the balance on the last split return nor strand
+    a rounding remainder): in those cases the remaining balance IS the
     return's money, shipping and discount netting included. A partial
     return instead asks for its lines at their frozen unit prices -
     ``quantity_returned`` x ``order_item.price`` per line - with the
@@ -332,8 +338,22 @@ def refund_amount_for_return(return_request):
             "pk", "quantity", "subtotal"
         )
     )
+    prior_by_item = {
+        row["order_item_id"]: row["total"]
+        for row in (
+            ReturnRequestLine.objects.filter(
+                return_request__order_id=return_request.order_id,
+            )
+            .exclude(return_request_id=return_request.pk)
+            .exclude(return_request__status=ReturnStatus.REJECTED)
+            .values("order_item_id")
+            .annotate(total=Sum("quantity_returned"))
+        )
+    }
     if order_items and all(
-        item_pk in by_item and by_item[item_pk].quantity_returned >= quantity
+        prior_by_item.get(item_pk, 0)
+        + (by_item[item_pk].quantity_returned if item_pk in by_item else 0)
+        >= quantity
         for item_pk, quantity, _subtotal in order_items
     ):
         return None

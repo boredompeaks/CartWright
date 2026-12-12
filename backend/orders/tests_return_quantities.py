@@ -745,6 +745,35 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         row = ReturnRequest.objects.get(pk=res.data["id"])
         self.assertEqual(refund_amount_for_return(row), Decimal("0.00"))
 
+    def test_split_returns_sweep_the_rounding_remainder_on_completion(self):
+        # Three 10.00 lines, 10.00 discount, paid 20.00. Each single-line
+        # return allocates 10 x 20/30 = 6.67 (rounded); the completing
+        # return must sweep the remaining 6.66 instead of asking 6.67
+        # against a 6.66 balance and dead-ending at the seam.
+        order = self._custom_order("QTY-2026-000015", "20.00", discount="10.00")
+        items = [self._item(order, f"Part {n}", "10.00", 1) for n in "ABC"]
+
+        amounts = []
+        for item in items:
+            res = self.ask(
+                order, lines=[{"order_item": item.pk, "quantity_returned": 1}]
+            )
+            self.assertEqual(res.status_code, 201, res.data)
+            row = ReturnRequest.objects.get(pk=res.data["id"])
+            approved = self.walk(
+                row,
+                ReturnRequest.Status.APPROVED,
+                ReturnRequest.Status.RECEIVED,
+                ReturnRequest.Status.INSPECTED,
+                ReturnRequest.Status.CLOSED,
+            )
+            amounts.append(approved.refund.amount)
+
+        self.assertEqual(amounts, [Decimal("6.67"), Decimal("6.67"), Decimal("6.66")])
+        self.assertEqual(sum(amounts, Decimal("0.00")), Decimal("20.00"))
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
     def test_a_return_of_only_free_items_approves_without_a_refund(self):
         order = self._custom_order("QTY-2026-000011", "500.00")
         self._item(order, "Paid", "500.00", 1)
