@@ -794,6 +794,52 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         order.refresh_from_db()
         self.assertEqual(order.refundable_remaining, Decimal("0.00"))
 
+    def test_a_non_completing_partial_is_capped_at_the_remaining_balance(self):
+        # Merchandise 4.76, discount 0.58, paid 4.18. Five prior single-line
+        # returns allocate 0.52+0.40+0.60+1.61+0.54=3.67, leaving 0.51; the
+        # next line allocates 0.52, but a 0.01 line stays unreturned, so this
+        # partial cannot sweep and must ask for exactly the 0.51 remaining.
+        self.gateway.refund.create.side_effect = [
+            {"id": f"rfnd_CAP_{n}"} for n in range(6)
+        ]
+        order = self._custom_order("QTY-2026-000021", "4.18", discount="0.58")
+        prices = ["0.59", "0.45", "0.68", "1.83", "0.61", "0.59", "0.01"]
+        items = [
+            self._item(order, f"Part {n}", price, 1) for n, price in enumerate(prices)
+        ]
+
+        amounts = []
+        for item in items[:5]:
+            res = self.ask(
+                order, lines=[{"order_item": item.pk, "quantity_returned": 1}]
+            )
+            self.assertEqual(res.status_code, 201, res.data)
+            approved = self.walk(
+                ReturnRequest.objects.get(pk=res.data["id"]),
+                ReturnRequest.Status.APPROVED,
+                ReturnRequest.Status.RECEIVED,
+                ReturnRequest.Status.INSPECTED,
+                ReturnRequest.Status.CLOSED,
+            )
+            amounts.append(approved.refund.amount)
+        self.assertEqual(
+            amounts,
+            [Decimal(x) for x in ("0.52", "0.40", "0.60", "1.61", "0.54")],
+        )
+
+        res = self.ask(
+            order, lines=[{"order_item": items[5].pk, "quantity_returned": 1}]
+        )
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        self.assertEqual(refund_amount_for_return(row), Decimal("0.51"))
+        approved = self.walk(row, ReturnRequest.Status.APPROVED)
+        self.assertEqual(approved.refund.amount, Decimal("0.51"))
+        amounts.append(approved.refund.amount)
+        self.assertEqual(sum(amounts, Decimal("0.00")), Decimal("4.18"))
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
     def test_a_completing_return_waits_for_an_unrelated_pending_reservation(self):
         from orders.models import Refund
         from orders.returns import ReturnTransitionRefused

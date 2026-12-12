@@ -364,12 +364,15 @@ def refund_amount_for_return(return_request):
     merchandise = sum(
         (subtotal for _pk, _quantity, subtotal in order_items), Decimal("0.00")
     )
-    discount = Order.objects.filter(pk=return_request.order_id).values_list(
-        "discount_amount", flat=True
-    ).first() or Decimal("0.00")
+    order = Order.objects.filter(pk=return_request.order_id).first()
+    discount = order.discount_amount if order is not None else Decimal("0.00")
     if merchandise > 0:
         gross = gross * (merchandise - discount) / merchandise
-    return quantize_money(gross)
+    amount = quantize_money(gross)
+    if order is None:
+        return amount
+    # PR182-delta2: independent rounding can exceed the balance; cap it.
+    return min(amount, max(order.refundable_remaining, Decimal("0.00")))
 
 
 def issue_refund_for_return(return_request, *, request):
