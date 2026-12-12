@@ -9,3 +9,6 @@ class OrdersConfig(AppConfig):
         # checks with django.core.checks.register when this module loads
         # (the ops.apps precedent).
         from . import checks  # noqa: F401
+        from .held_auto_refund import register
+
+        register()

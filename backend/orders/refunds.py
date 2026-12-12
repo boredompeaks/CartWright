@@ -50,6 +50,7 @@ about one amount.
 """
 
 import logging
+import uuid
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
@@ -57,9 +58,11 @@ from decimal import Decimal
 from django.conf import settings
 from django.contrib.admin.models import ADDITION
 from django.db import transaction
+from django.db.models import Q, Sum
 from django.utils import timezone
 
 from common.audit import log_api_action
+from common.models import AuditEvent
 from common.money import (
     currency_exponent,
     is_exact_minor_units,
@@ -197,6 +200,8 @@ class _Reservation:
     order: Order
     remaining: Decimal
     replayed: bool
+    # task: PR193-delta2 -- worker claim token; None on the sync path (ungated).
+    claim_token: str | None = None
 
 
 # The refund FSM (#167/#168/#183): every status write goes through
@@ -207,7 +212,15 @@ class _Reservation:
 _REFUND_CREATE_STATUSES = {Refund.Status.PENDING, Refund.Status.PROCESSED}
 
 
-def _transition_refund(refund, target, *, expected_from, attestation=None, **fields):
+def _transition_refund(
+    refund,
+    target,
+    *,
+    expected_from,
+    attestation=None,
+    expected_claim_token=None,
+    **fields,
+):
     """Move ``refund`` to ``target`` by conditional update; return rowcount.
 
     ``expected_from=None`` creates the (unsaved) row at ``target``.
@@ -259,9 +272,10 @@ def _transition_refund(refund, target, *, expected_from, attestation=None, **fie
     updates = dict(fields)
     updates["status"] = target
     updates.setdefault("updated_at", timezone.now())
-    updated = Refund.objects.filter(pk=refund.pk, status=expected_from).update(
-        **updates
-    )
+    claim_qs = Refund.objects.filter(pk=refund.pk, status=expected_from)
+    if expected_claim_token is not None:  # task: PR193-delta2 settle/refuse gate
+        claim_qs = claim_qs.filter(claim_token=expected_claim_token)
+    updated = claim_qs.update(**updates)
     if updated == 1:
         for name, value in updates.items():
             setattr(refund, name, value)
@@ -516,6 +530,7 @@ def reserve_refund(
                 failure_code=None,
                 reason=reason,
                 actor=request.user,
+                claim_token=None,  # task: PR193-delta2 clear any stuck worker claim
             )
 
         return _Reservation(
@@ -603,6 +618,21 @@ def _echo_candidate(order, expired):
     return echo.pk, echo.gateway_refund_id
 
 
+def _raise_if_settle_overdrawn(receipt):
+    # task: PR193-delta4 -- at the issue_refund seam a fresh settle_overdrawn
+    # surfaces as failure, not a success receipt (returns/admin/API).
+    refund = receipt.refund
+    if (
+        not receipt.replayed
+        and refund.status == Refund.Status.FAILED
+        and refund.failure_code == Refund.FailureCode.SETTLE_OVERDRAWN
+    ):
+        raise RefundGatewayError(
+            "Refund settled at the gateway but exceeds the available "
+            "balance (settle_overdrawn); operator review required."
+        )
+
+
 def _recover_and_settle(
     *, expired, order, echo_pk, gateway_refund_id, request, source, on_settled
 ):
@@ -682,13 +712,27 @@ def _verify_expired_reopen(
             order=order,
             idempotency_key=idempotency_key,
             status=Refund.Status.FAILED,
-            failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
+            failure_code__in=(
+                Refund.FailureCode.RESERVATION_EXPIRED,
+                Refund.FailureCode.SETTLE_OVERDRAWN,  # PR193-delta3 self-heal
+            ),
         )
         .order_by("id")
         .first()
     )
     if expired is None:
         return None, False
+    if expired.failure_code == Refund.FailureCode.SETTLE_OVERDRAWN:
+        # PR193-delta3: still overdrawn stays FAILED quietly (INFO, no fetch).
+        if quantize_money(expired.amount) > order.refundable_remaining:
+            logger.info(
+                "Refund %s settle_overdrawn still exceeds available %s "
+                "for order %s; stays FAILED for a later reconcile.",
+                expired.pk,
+                order.refundable_remaining,
+                order.pk,
+            )
+            return RefundReceipt(refund=expired, order=order, replayed=True), True
     # Lost-response recovery (#189 Devin): with #168 the webhook echo lands
     # as its own PROCESSED row while this reservation never learned the
     # provider id. A keyless same-amount echo is a candidate only — the
@@ -787,6 +831,145 @@ def _verify_expired_reopen(
     raise RefundGatewayError(detail)
 
 
+def _execute_reservation(reservation, request, *, source, on_settled):
+    """Gateway call + settlement for one committed PENDING reservation.
+
+    This is the tail of :func:`issue_refund`, shared verbatim with
+    :func:`execute_reserved_refund` so the synchronous writer and the
+    durable-enqueue worker cannot drift about refusal/ambiguous handling.
+    ``reservation`` must already be committed PENDING; the gateway key is
+    derived from its row, so any re-execution presents the same key.
+    """
+    order = reservation.order
+    refund = reservation.refund
+    amount = refund.amount
+    order_id = order.pk
+
+    try:
+        # Outside every transaction and outside the order lock. The gateway
+        # key is derived from the reservation row, so a retry of the SAME row
+        # presents the same key even if the response to the first call was
+        # lost, and the provider can collapse it rather than pay twice. The
+        # `-order-<id>` tail keeps the key inside Razorpay's documented
+        # alphabet floor (>=10 chars of [A-Za-z0-9_-]) for low row numbers -
+        # the integration reconcile adopted the lane/a derivation format for
+        # exactly that reason (its alphabet pin failed on `refund-<pk>`).
+        gateway_refund_id = refund_payment(
+            payment_id=order.razorpay_payment_id,
+            amount=amount,
+            idempotency_key=f"refund-{refund.pk}-order-{refund.order_id}",
+            currency=order.currency,
+        )
+    except RefundGatewayRefused as exc:
+        # Definitive provider refusal: no money moved, so release the
+        # reservation in its own committed transaction (never a rollback of
+        # the attempt) and record why. The subclass is caught first so this
+        # branch cannot be swallowed by the ambiguous handler below.
+        with transaction.atomic():
+            updated = _transition_refund(
+                refund,
+                Refund.Status.FAILED,
+                expected_from=Refund.Status.PENDING,
+                failure_code=Refund.FailureCode.PROVIDER_REFUSED,
+                reserved_until=None,
+                expected_claim_token=reservation.claim_token,  # PR193-delta2
+                claim_token=None,
+            )
+            if updated != 1:
+                # Settlement/state divergence: this writer owns the only path
+                # that should be moving a PENDING row here. Money did not
+                # move, so the RESERVATION is still released above only if it
+                # matched; make the divergence loud rather than silent.
+                logger.critical(
+                    "Refund %s was refused at the gateway but its reservation "
+                    "was not PENDING when settling FAILED (matched %s rows).",
+                    refund.pk,
+                    updated,
+                )
+            try:
+                # savepoint: audit failure must not roll back the money move
+                with transaction.atomic():
+                    log_api_action(
+                        request,
+                        refund,
+                        ADDITION,
+                        f"Refund {amount} {order.currency} for order #{order.pk} "
+                        f"failed at the gateway; the provider refused; "
+                        f"no money moved.",
+                    )
+            except Exception:
+                # The FAILED row is the money invariant; losing the audit
+                # insert must not roll that back into a live reservation.
+                logger.exception(
+                    "Failed to record the audit trail for refused refund %s.",
+                    refund.pk,
+                )
+        # The provider's own text goes to the log; the caller gets the fact
+        # and nothing about the provider's internals. The attempt's PENDING
+        # row is deliberately left alone: it is what reconciliation reads.
+        logger.warning(
+            "Refund gateway refusal for refund %s (order %s, amount %s): %s",
+            refund.pk,
+            order_id,
+            amount,
+            exc,
+        )  # task: T-20261118-008
+        raise
+    except RefundGatewayError as exc:
+        # AMBIGUOUS: the call may have reached the provider and money may have
+        # moved. Do NOT touch the row: it stays PENDING with the exact
+        # reserved_until it was committed with, so the reservation continues
+        # to block a second refund of the same money until it lapses. The
+        # sweep command records a lapse later; only then may the balance be
+        # reused. The audit trail records that the outcome is unknown.
+        held_until = refund.reserved_until
+        logger.warning(
+            "Refund gateway outcome UNKNOWN for refund %s (order %s, "
+            "amount %s): %s. Reservation is held until %s and the row stays "
+            "PENDING for reconciliation.",
+            refund.pk,
+            order_id,
+            amount,
+            exc,
+            held_until,
+        )
+        try:
+            # savepoint: audit failure must not disturb the held reservation
+            with transaction.atomic():
+                log_api_action(
+                    request,
+                    refund,
+                    ADDITION,
+                    f"Refund {amount} {order.currency} for order #{order.pk} "
+                    f"has an unknown gateway outcome; reservation held until "
+                    f"{held_until} and the row stays PENDING.",
+                )
+        except Exception:
+            logger.exception(
+                "Failed to record the audit trail for the unknown-outcome refund %s.",
+                refund.pk,
+            )
+        # task: PR193-delta2 -- release only our claim; reserved_until is NOT
+        # renewed, so the sweep still expires this attempt on schedule.
+        if reservation.claim_token is not None:
+            Refund.objects.filter(
+                pk=refund.pk, claim_token=reservation.claim_token
+            ).update(claim_token=None, updated_at=timezone.now())
+        raise
+
+    # Deadlock retry (#115) wraps only the settlement txn — placed after the
+    # gateway call above, so a settle retry never re-calls the gateway.
+    return with_deadlock_retries(
+        _settle_refund,
+        reservation=reservation,
+        gateway_refund_id=gateway_refund_id,
+        request=request,
+        source=source,
+        on_settled=on_settled,
+        attempts=3,
+    )
+
+
 def issue_refund(
     request,
     *,
@@ -871,6 +1054,7 @@ def issue_refund(
         amount=amount,
     )
     if verified_receipt is not None:
+        _raise_if_settle_overdrawn(verified_receipt)  # task: PR193-delta4
         return verified_receipt
 
     reservation = reserve_refund(
@@ -887,125 +1071,83 @@ def issue_refund(
             order=reservation.order,
             replayed=True,
         )
+    receipt = _execute_reservation(
+        reservation, request, source=source, on_settled=on_settled
+    )
+    _raise_if_settle_overdrawn(receipt)  # task: PR193-delta4
+    return receipt
 
-    order = reservation.order
-    refund = reservation.refund
-    amount = refund.amount
 
-    try:
-        # Outside every transaction and outside the order lock. The gateway
-        # key is derived from the reservation row, so a retry of the SAME row
-        # presents the same key even if the response to the first call was
-        # lost, and the provider can collapse it rather than pay twice. The
-        # `-order-<id>` tail keeps the key inside Razorpay's documented
-        # alphabet floor (>=10 chars of [A-Za-z0-9_-]) for low row numbers -
-        # the integration reconcile adopted the lane/a derivation format for
-        # exactly that reason (its alphabet pin failed on `refund-<pk>`).
-        gateway_refund_id = refund_payment(
-            payment_id=order.razorpay_payment_id,
-            amount=amount,
-            idempotency_key=f"refund-{refund.pk}-order-{refund.order_id}",
-            currency=order.currency,
+def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None):
+    """Execute one already-committed PENDING reservation (worker entry, PR193-delta2).
+
+    Exclusivity: a short transaction (order lock, no gateway call inside)
+    re-admits the row against the CURRENT balance excluding itself, resizes
+    it down if the balance shrank, and CAS-claims ``claim_token`` — only the
+    claim holder may call the gateway or settle; every later executor sees a
+    non-NULL token and returns ``None`` with no provider call. The claim
+    sets one lease ``reserved_until=max(existing, now+2*RAZORPAY_TIMEOUT+60s)``
+    covering the call (reconcile cycles never renew it); a reservation
+    already lapsed at claim is refused (returns ``None``) to sweep + #179.
+    Raises the gateway taxonomy of :func:`issue_refund`, plus
+    :class:`RefundRefused` when re-admission finds no balance left.
+    """
+    refund = Refund.objects.filter(pk=refund_id).first()
+    if refund is None or refund.status != Refund.Status.PENDING:
+        return None
+    if refund.reserved_until is not None and refund.reserved_until <= timezone.now():
+        return None  # lapsed: sweep -> FAILED reservation_expired -> #179 verify
+    token = uuid.uuid4().hex
+    with transaction.atomic():
+        order = Order.objects.select_for_update().get(pk=refund.order_id)
+        row = Refund.objects.select_for_update().get(pk=refund.pk)
+        if row.status != Refund.Status.PENDING:
+            return None
+        now = timezone.now()
+        if row.reserved_until is not None and row.reserved_until <= now:
+            return None
+        # PR193-delta3: one lease covering the gateway call, never shortened.
+        lease_until = max(
+            row.reserved_until or now,
+            now + timedelta(seconds=2 * settings.RAZORPAY_TIMEOUT + 60),
         )
-    except RefundGatewayRefused as exc:
-        # Definitive provider refusal: no money moved, so release the
-        # reservation in its own committed transaction (never a rollback of
-        # the attempt) and record why. The subclass is caught first so this
-        # branch cannot be swallowed by the ambiguous handler below.
-        with transaction.atomic():
-            updated = _transition_refund(
-                refund,
-                Refund.Status.FAILED,
-                expected_from=Refund.Status.PENDING,
-                failure_code=Refund.FailureCode.PROVIDER_REFUSED,
-                reserved_until=None,
-            )
-            if updated != 1:
-                # Settlement/state divergence: this writer owns the only path
-                # that should be moving a PENDING row here. Money did not
-                # move, so the RESERVATION is still released above only if it
-                # matched; make the divergence loud rather than silent.
-                logger.critical(
-                    "Refund %s was refused at the gateway but its reservation "
-                    "was not PENDING when settling FAILED (matched %s rows).",
-                    refund.pk,
-                    updated,
-                )
-            try:
-                # savepoint: audit failure must not roll back the money move
-                with transaction.atomic():
-                    log_api_action(
-                        request,
-                        refund,
-                        ADDITION,
-                        f"Refund {amount} {order.currency} for order #{order.pk} "
-                        f"failed at the gateway; the provider refused; "
-                        f"no money moved.",
-                    )
-            except Exception:
-                # The FAILED row is the money invariant; losing the audit
-                # insert must not roll that back into a live reservation.
-                logger.exception(
-                    "Failed to record the audit trail for refused refund %s.",
-                    refund.pk,
-                )
-        # The provider's own text goes to the log; the caller gets the fact
-        # and nothing about the provider's internals. The attempt's PENDING
-        # row is deliberately left alone: it is what reconciliation reads.
-        logger.warning(
-            "Refund gateway refusal for refund %s (order %s, amount %s): %s",
-            refund.pk,
-            order_id,
-            amount,
-            exc,
-        )  # task: T-20261118-008
-        raise
-    except RefundGatewayError as exc:
-        # AMBIGUOUS: the call may have reached the provider and money may have
-        # moved. Do NOT touch the row: it stays PENDING with the exact
-        # reserved_until it was committed with, so the reservation continues
-        # to block a second refund of the same money until it lapses. The
-        # sweep command records a lapse later; only then may the balance be
-        # reused. The audit trail records that the outcome is unknown.
-        held_until = refund.reserved_until
-        logger.warning(
-            "Refund gateway outcome UNKNOWN for refund %s (order %s, "
-            "amount %s): %s. Reservation is held until %s and the row stays "
-            "PENDING for reconciliation.",
-            refund.pk,
-            order_id,
-            amount,
-            exc,
-            held_until,
+        claimed = Refund.objects.filter(
+            pk=row.pk, status=Refund.Status.PENDING, claim_token__isnull=True
+        ).update(claim_token=token, reserved_until=lease_until, updated_at=now)
+        if claimed != 1:
+            return None  # another executor owns the row (live claim)
+        others = (
+            Refund.objects.filter(order=order, status=Refund.Status.PENDING)
+            .exclude(pk=row.pk)
+            .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
+            .aggregate(total=Sum("amount"))["total"]
         )
-        try:
-            # savepoint: audit failure must not disturb the held reservation
-            with transaction.atomic():
-                log_api_action(
-                    request,
-                    refund,
-                    ADDITION,
-                    f"Refund {amount} {order.currency} for order #{order.pk} "
-                    f"has an unknown gateway outcome; reservation held until "
-                    f"{held_until} and the row stays PENDING.",
-                )
-        except Exception:
-            logger.exception(
-                "Failed to record the audit trail for the unknown-outcome refund %s.",
-                refund.pk,
-            )
-        raise
-
-    # Deadlock retry (#115) wraps only the settlement txn — placed after the
-    # gateway call above, so a settle retry never re-calls the gateway.
-    return with_deadlock_retries(
-        _settle_refund,
-        reservation=reservation,
-        gateway_refund_id=gateway_refund_id,
-        request=request,
+        available = (
+            quantize_money(order.total_amount)
+            - Refund.refunded_total(order)
+            - quantize_money(others or Decimal("0.00"))
+        )
+        if available <= Decimal("0.00"):
+            raise RefundRefused("Order has no refundable balance left")
+        if quantize_money(row.amount) > available:
+            # Re-admission resize: settle what is actually left, never stale.
+            row.amount = available
+            row.kind = Refund.Kind.FULL
+            row.reserved_until = lease_until
+            row.save(update_fields=["amount", "kind", "reserved_until", "updated_at"])
+        row.claim_token = token
+        row.reserved_until = lease_until
+    return _execute_reservation(
+        _Reservation(
+            refund=row,
+            order=order,
+            remaining=available,
+            replayed=False,
+            claim_token=token,
+        ),
+        request,
         source=source,
         on_settled=on_settled,
-        attempts=3,
     )
 
 
@@ -1057,6 +1199,23 @@ def _settle_refund(
     with transaction.atomic():
         order = Order.objects.select_for_update().get(pk=reservation.order.pk)
         now = timezone.now()
+        # PR193-delta3: claim ownership first, so a claim-lost settle never
+        # deletes the webhook echo (below) before discovering it lost.
+        if (
+            reservation.claim_token is not None
+            and not Refund.objects.filter(
+                pk=refund.pk,
+                status=Refund.Status.PENDING,
+                claim_token=reservation.claim_token,
+            ).exists()
+        ):
+            logger.info(
+                "Refund %s settle dropped: worker claim token no longer owns "
+                "the row; the owning path accounts for the money.",
+                refund.pk,
+            )
+            current = Refund.objects.filter(pk=refund.pk).first()
+            return RefundReceipt(refund=current or refund, order=order, replayed=True)
         # A webhook for this very refund may already have bound the provider
         # id to another row: the oldest same-amount pending reservation
         # (which need not be this attempt) or a fresh echo row. Coalesce
@@ -1091,18 +1250,159 @@ def _settle_refund(
                     gateway_refund_id=None,
                     reserved_until=now + RESERVATION_TTL,
                     failure_code=None,
+                    claim_token=None,  # task: PR193-delta2 restored row is reclaimable
                     updated_at=now,
                 )
             else:
                 echoed.delete()
+        # PR193-delta4: balance recheck under order lock, counting each
+        # gateway money once (a PROCESSED echo already represents its
+        # still-PENDING reservation, so that reservation must not deduct
+        # again). PR193-delta3: never exceed total.
+        is_pending = Refund.objects.filter(
+            pk=refund.pk, status=Refund.Status.PENDING
+        ).exists()
+        available = None
+        if is_pending:
+            pending_others = list(
+                Refund.objects.filter(order=order, status=Refund.Status.PENDING)
+                .exclude(pk=refund.pk)
+                .exclude(pk=echoed.pk if echoed is not None else refund.pk)
+                .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
+                .order_by("pk")
+            )
+            echoes = list(
+                Refund.objects.filter(
+                    order=order,
+                    status=Refund.Status.PROCESSED,
+                    idempotency_key__isnull=True,
+                    gateway_refund_id__isnull=False,
+                ).order_by("pk")
+            )
+            processed_gw = set(
+                Refund.objects.filter(
+                    order=order,
+                    status=Refund.Status.PROCESSED,
+                    gateway_refund_id__isnull=False,
+                ).values_list("gateway_refund_id", flat=True)
+            )
+            # task: PR193-delta4 -- one-to-one pairing: a gateway-id match,
+            # else a keyless echo of equal amount created while the
+            # reservation was live (the _echo_candidate lineage window).
+            used_echo_pks = set()
+            represented_pks = set()
+            for pending in pending_others:
+                gw = pending.gateway_refund_id or None
+                if gw is not None and gw in processed_gw:
+                    represented_pks.add(pending.pk)
+                    processed_gw.discard(gw)
+                    used_echo_pks.update(
+                        e.pk for e in echoes if e.gateway_refund_id == gw
+                    )
+                    continue
+                for echo in echoes:
+                    if echo.pk in used_echo_pks:
+                        continue
+                    if (
+                        quantize_money(echo.amount) == quantize_money(pending.amount)
+                        and echo.created_at >= pending.created_at
+                    ):
+                        used_echo_pks.add(echo.pk)
+                        represented_pks.add(pending.pk)
+                        break
+            reserved_others = sum(
+                (
+                    quantize_money(p.amount)
+                    for p in pending_others
+                    if p.pk not in represented_pks
+                ),
+                Decimal("0.00"),
+            )
+            available = (
+                quantize_money(order.total_amount)
+                - Refund.refunded_total(order)
+                - reserved_others
+            )
+        if is_pending and quantize_money(amount) > available:
+            overdrawn = _transition_refund(
+                refund,
+                Refund.Status.FAILED,
+                expected_from=Refund.Status.PENDING,
+                failure_code=Refund.FailureCode.SETTLE_OVERDRAWN,
+                gateway_refund_id=gateway_refund_id,
+                reserved_until=None,
+                expected_claim_token=reservation.claim_token,
+                claim_token=None,
+                updated_at=now,
+            )
+            if overdrawn == 1:
+                logger.critical(
+                    "Refund %s settled at gateway %s but exceeds available "
+                    "balance %s for order %s; FAILED settle_overdrawn, "
+                    "operator review required.",
+                    refund.pk,
+                    gateway_refund_id,
+                    available,
+                    order.pk,
+                )
+                try:
+                    with transaction.atomic():
+                        log_api_action(
+                            request,
+                            refund,
+                            ADDITION,
+                            f"Refund {amount} {order.currency} for order "
+                            f"#{order.pk} settled at the gateway "
+                            f"(gateway refund {gateway_refund_id}) but "
+                            f"exceeds available {available}; FAILED "
+                            "settle_overdrawn, operator review required.",
+                        )
+                except Exception:
+                    logger.exception(
+                        "Refund %s settle_overdrawn audit could not be written.",
+                        refund.pk,
+                    )
+                try:
+                    # PR193-delta3: system actor has no LogEntry user_id.
+                    with transaction.atomic():
+                        AuditEvent.record(
+                            "payment.settle_overdrawn",
+                            actor=getattr(request, "user", None),
+                            order=order,
+                            detail={
+                                "refund_id": refund.pk,
+                                "gateway_refund_id": gateway_refund_id,
+                                "amount": str(amount),
+                                "available": str(available),
+                                "failure_code": "settle_overdrawn",
+                            },
+                        )
+                except Exception:
+                    logger.exception(
+                        "Refund %s settle_overdrawn AuditEvent failed.",
+                        refund.pk,
+                    )
+                return RefundReceipt(refund=refund, order=order, replayed=False)
         updated = _transition_refund(
             refund,
             Refund.Status.PROCESSED,
             expected_from=Refund.Status.PENDING,
             gateway_refund_id=gateway_refund_id,
             reserved_until=None,
+            expected_claim_token=reservation.claim_token,  # PR193-delta2
+            claim_token=None,
             updated_at=now,
         )
+        if updated != 1 and reservation.claim_token is not None:
+            # task: PR193-delta2 claim lost (settled/swept/reopened by another
+            # path): drop this settle entirely -- no audit, payment move, emit.
+            logger.info(
+                "Refund %s settle dropped: worker claim token no longer owns "
+                "the row; the owning path accounts for the money.",
+                refund.pk,
+            )
+            current = Refund.objects.filter(pk=refund.pk).first()
+            return RefundReceipt(refund=current or refund, order=order, replayed=True)
         if updated != 1:
             # The gateway moved the money; never drop the settlement on the
             # floor. Force whatever the row says now (attested) and make
@@ -1128,6 +1428,7 @@ def _settle_refund(
                     attestation="force_settle",
                     gateway_refund_id=gateway_refund_id,
                     reserved_until=None,
+                    claim_token=None,
                     updated_at=now,
                 )
                 if current_status is not None
