@@ -24,6 +24,7 @@ from rest_framework.test import APIClient
 from common.models import AuditEvent
 from orders.models import Order
 from orders.provider import ProviderUnavailable, RazorpayAdapter
+from orders.views import payment as payment_views
 
 EXPECTED_MINOR = 1000  # total 10.00 INR
 
@@ -73,6 +74,68 @@ class SentinelAdapter:
             and record[2].upper() == currency.upper()
         ):
             return record[0]
+        return None
+
+    def verify_payment_signature(self, payload):
+        raise AssertionError("create_payment must not verify signatures")
+
+    def fetch_payment_record(self, payment_id):
+        raise AssertionError("create_payment must not fetch payments")
+
+    def create_refund(self, payment_id, amount_minor, idempotency_key):
+        raise AssertionError("create_payment must not create refunds")
+
+    def verify_webhook_signature(self, raw_body, signature):
+        raise AssertionError("create_payment must not verify webhooks")
+
+
+class InvisibleInflightAdapter:
+    """task: PR178-delta5 -- first create becomes provider-visible only on completion."""
+
+    calls = []
+    fetch_calls = []
+    provider_orders = {}
+    entered = None
+    release = None
+    block_first = False
+    reveal_on_fetch = 0
+    _lock = threading.Lock()
+
+    @classmethod
+    def reset(cls):
+        cls.calls = []
+        cls.fetch_calls = []
+        cls.provider_orders = {}
+        cls.entered = threading.Event()
+        cls.release = threading.Event()
+        cls.block_first = False
+        cls.reveal_on_fetch = 0
+        cls._lock = threading.Lock()
+
+    def create_order_intent(self, amount_minor, currency, receipt):
+        with type(self)._lock:
+            type(self).calls.append((amount_minor, currency, receipt))
+            gateway_id = f"order_MINT_{len(type(self).calls)}"
+            first = len(type(self).calls) == 1
+        type(self).entered.set()
+        if first and type(self).block_first:
+            type(self).release.wait(timeout=15)
+        with type(self)._lock:
+            type(self).provider_orders.setdefault(receipt, []).append(
+                (gateway_id, amount_minor, currency)
+            )
+        return gateway_id
+
+    def fetch_order_intent_by_receipt(self, receipt, amount_minor, currency):
+        type(self).fetch_calls.append((receipt, amount_minor, currency))
+        if (
+            type(self).reveal_on_fetch
+            and len(type(self).fetch_calls) < type(self).reveal_on_fetch
+        ):
+            return None
+        for gid, amt, cur in type(self).provider_orders.get(receipt, []):
+            if amt == amount_minor and cur.upper() == currency.upper():
+                return gid
         return None
 
     def verify_payment_signature(self, payload):
@@ -300,8 +363,10 @@ class MintSentinelTests(TransactionTestCase):
             res = self._sync_post()
         self.assertEqual(res.status_code, 200, getattr(res, "data", None))
         self.assertEqual(res.data["razorpay_order_id"], "order_MINT_1")
+        # task: PR178-delta5 -- takeover needs two empty fetches, sentinel unchanged.
         self.assertEqual(
-            SentinelAdapter.fetch_calls, [(self.receipt, EXPECTED_MINOR, "INR")]
+            SentinelAdapter.fetch_calls,
+            [(self.receipt, EXPECTED_MINOR, "INR")] * 2,
         )
         self.assertEqual(SentinelAdapter.calls, [(EXPECTED_MINOR, "INR", self.receipt)])
         fresh = Order.objects.get(pk=self.order.pk)
@@ -449,6 +514,121 @@ class MintSentinelTests(TransactionTestCase):
         self.assertEqual(fresh.payment_status, "captured")
         self.assertEqual(fresh.razorpay_payment_id, "pay_CAP1")
         self.assertEqual(fresh.address, "88 Racing Street")
+
+    def _invisible_ctx(self):
+        return override_settings(
+            PAYMENT_PROVIDER_ADAPTER=f"{__name__}.InvisibleInflightAdapter"
+        )
+
+    def test_late_holder_returns_winner_never_stores_own_id(self):
+        # task: PR178-delta5 -- heartbeat stalled (3600s) so takeover wins; the
+        # late holder must surface the winner id, never store its own mint.
+        InvisibleInflightAdapter.reset()
+        InvisibleInflightAdapter.block_first = True
+        results = {}
+        with (
+            self._invisible_ctx(),
+            mock.patch.object(
+                payment_views, "PAYMENT_MINT_HEARTBEAT_SECONDS", 3600, create=True
+            ),
+        ):
+            holder = self._post_thread(results, "holder")
+            holder.start()
+            self.assertTrue(InvisibleInflightAdapter.entered.wait(timeout=5))
+            Order.objects.filter(pk=self.order.pk).update(
+                payment_mint_started_at=timezone.now() - timedelta(seconds=31)
+            )
+            res = self._sync_post()
+            self.assertEqual(res.status_code, 200, getattr(res, "data", None))
+            self.assertEqual(res.data["razorpay_order_id"], "order_MINT_2")
+            InvisibleInflightAdapter.release.set()
+            holder.join(timeout=20)
+        fresh = Order.objects.get(pk=self.order.pk)
+        self.assertEqual(fresh.razorpay_order_id, "order_MINT_2")
+        self.assertEqual(results["holder"][0], 200, results)
+        self.assertEqual(results["holder"][1]["razorpay_order_id"], "order_MINT_2")
+
+    def test_live_holder_heartbeat_blocks_stale_takeover_remint(self):
+        # task: PR178-delta5 -- backdating cannot make a live holder stale:
+        # its heartbeat renews started_at, so retry polls then 409s, one mint.
+        InvisibleInflightAdapter.reset()
+        InvisibleInflightAdapter.block_first = True
+        results = {}
+        with (
+            self._invisible_ctx(),
+            mock.patch.object(
+                payment_views, "PAYMENT_MINT_HEARTBEAT_SECONDS", 0.2, create=True
+            ),
+        ):
+            holder = self._post_thread(results, "holder")
+            holder.start()
+            self.assertTrue(InvisibleInflightAdapter.entered.wait(timeout=5))
+            Order.objects.filter(pk=self.order.pk).update(
+                payment_mint_started_at=timezone.now() - timedelta(seconds=31)
+            )
+            time.sleep(0.7)  # >=2 heartbeat beats renew the claim
+            res = self._sync_post()
+            self.assertEqual(res.status_code, 409, getattr(res, "data", None))
+            self.assertEqual(len(InvisibleInflightAdapter.calls), 1)
+            self.assertEqual(InvisibleInflightAdapter.fetch_calls, [])
+            InvisibleInflightAdapter.release.set()
+            holder.join(timeout=20)
+        self.assertEqual(results["holder"][0], 200, results)
+        self.assertEqual(results["holder"][1]["razorpay_order_id"], "order_MINT_1")
+        fresh = Order.objects.get(pk=self.order.pk)
+        self.assertEqual(fresh.razorpay_order_id, "order_MINT_1")
+        self.assertEqual(
+            [gid for gid, *_ in InvisibleInflightAdapter.provider_orders[self.receipt]],
+            ["order_MINT_1"],
+        )
+
+    def test_takeover_adopts_order_visible_only_on_second_fetch(self):
+        # task: PR178-delta5 -- first fetch misses (list lag), second adopts:
+        # no re-mint for an order the first holder already created.
+        InvisibleInflightAdapter.reset()
+        self._seed_stale_sentinel()
+        InvisibleInflightAdapter.provider_orders[self.receipt] = [
+            ("order_LATE1", EXPECTED_MINOR, "INR")
+        ]
+        InvisibleInflightAdapter.reveal_on_fetch = 2
+        with self._invisible_ctx():
+            res = self._sync_post()
+        self.assertEqual(res.status_code, 200, getattr(res, "data", None))
+        self.assertEqual(res.data["razorpay_order_id"], "order_LATE1")
+        self.assertEqual(InvisibleInflightAdapter.calls, [])
+        self.assertEqual(len(InvisibleInflightAdapter.fetch_calls), 2)
+        fresh = Order.objects.get(pk=self.order.pk)
+        self.assertEqual(fresh.razorpay_order_id, "order_LATE1")
+
+    @unittest.skipUnless(connection.vendor == "postgresql", "row-lock proof")
+    def test_two_concurrent_takeovers_mint_once(self):
+        # task: PR178-delta5 -- both retries race the same stale sentinel;
+        # lock + token CAS admits exactly one takeover mint.
+        InvisibleInflightAdapter.reset()
+        self._seed_stale_sentinel()
+        InvisibleInflightAdapter.block_first = True
+        results = {}
+        barrier = threading.Barrier(2)
+        threads = [self._post_thread(results, i, barrier) for i in range(2)]
+        with self._invisible_ctx():
+            for thread in threads:
+                thread.start()
+            self.assertTrue(InvisibleInflightAdapter.entered.wait(timeout=5))
+            time.sleep(0.5)
+            InvisibleInflightAdapter.release.set()
+            for thread in threads:
+                thread.join(timeout=20)
+        self.assertEqual(
+            [gid for gid, *_ in InvisibleInflightAdapter.provider_orders[self.receipt]],
+            ["order_MINT_1"],
+        )
+        self.assertEqual(len(InvisibleInflightAdapter.calls), 1)
+        fresh = Order.objects.get(pk=self.order.pk)
+        self.assertEqual(fresh.razorpay_order_id, "order_MINT_1")
+        ok = [v for v in results.values() if v[0] == 200]
+        self.assertTrue(
+            ok and all(v[1]["razorpay_order_id"] == "order_MINT_1" for v in ok)
+        )
 
 
 @tag("orders")

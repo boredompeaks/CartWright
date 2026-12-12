@@ -6,13 +6,14 @@ the gateway webhook."""
 
 import hashlib
 import logging
+import threading
 import time
 import uuid
 from datetime import timedelta
 from functools import wraps
 
 from django.conf import settings
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import (
@@ -79,6 +80,9 @@ logger = logging.getLogger(__name__)
 # bound is recovered by receipt fetch before any re-mint.
 PAYMENT_MINT_POLL_SECONDS = 1.5
 PAYMENT_MINT_STALE_SECONDS = 30
+# task: PR178-delta5 -- a live holder renews started_at at this cadence, so
+# stale means silent, never merely old while the provider call still runs.
+PAYMENT_MINT_HEARTBEAT_SECONDS = PAYMENT_MINT_STALE_SECONDS // 3
 PAYMENT_INTENT_ATTEMPTS = 3
 _MINT_SENTINEL_FIELDS = [
     "payment_mint_token",
@@ -462,14 +466,37 @@ def _release_mint_sentinel(order_pk, token, receipt):
     )
 
 
+def _renew_mint_sentinel(order_pk, token, receipt, stop):
+    """Renew started_at while our provider call runs. task: PR178-delta5"""
+    while not stop.wait(PAYMENT_MINT_HEARTBEAT_SECONDS):
+        try:
+            Order.objects.filter(
+                pk=order_pk, payment_mint_token=token, payment_mint_receipt=receipt
+            ).update(payment_mint_started_at=timezone.now())
+        except Exception:  # noqa: BLE001 -- next beat retries; silence goes stale
+            logger.warning("Payment mint heartbeat failed for order %s", order_pk)
+        finally:
+            connection.close()
+
+
 def _create_and_finalize_mint(request, adapter, *, order, amount, receipt, token):
     """Provider call with NO lock held, then the short finalize. task: PR178-delta3"""
+    stop = threading.Event()
+    beat = threading.Thread(
+        target=_renew_mint_sentinel,
+        args=(order.pk, token, receipt, stop),
+        daemon=True,
+    )
+    beat.start()
     try:
         gateway_id = adapter.create_order_intent(amount, order.currency, receipt)
     except Exception:
         _release_mint_sentinel(order.pk, token, receipt)
         logger.exception("Payment intent creation failed for order %s", order.id)
         raise
+    finally:
+        stop.set()
+        beat.join(timeout=PAYMENT_MINT_HEARTBEAT_SECONDS)
     return _finalize_mint(
         request,
         order_pk=order.pk,
@@ -495,22 +522,41 @@ def _recover_stale_mint(
             adapter, receipt, amount, order.currency
         )
     except ProviderUnavailable as unavailable:
-        logger.warning(
-            "Payment mint recovery unavailable for order %s (%s)", order.id, unavailable
+        return _mint_recovery_unavailable(
+            request,
+            order=order,
+            stale_token=stale_token,
+            receipt=receipt,
+            unavailable=unavailable,
         )
-        with transaction.atomic():
-            locked = Order.objects.select_for_update().get(pk=order.pk)
-            if locked.payment_mint_token != stale_token:
-                return None
-            AuditEvent.record(
-                AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
-                actor=request.user,
-                order=locked,
-                detail={"receipt": receipt, "reason": "mint_recovery_unavailable"},
-            )
-        return Response(
-            {"error": "Payment intent creation is unavailable; please retry"},
-            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+    if fetched:
+        return _finalize_mint(
+            request,
+            order_pk=order.pk,
+            amount=amount,
+            receipt=receipt,
+            owner_token=stale_token,
+            gateway_id=fetched,
+            recovered=True,
+        )
+    # task: PR178-delta5 -- fetch-None alone never proves absence: takeover
+    # needs a second empty fetch with the sentinel unchanged across both.
+    with transaction.atomic():
+        locked = Order.objects.select_for_update().get(pk=order.pk)
+        if locked.payment_mint_token != stale_token:
+            return None
+        seen_started_at = locked.payment_mint_started_at
+    try:
+        fetched = fetch_order_intent_by_receipt(
+            adapter, receipt, amount, order.currency
+        )
+    except ProviderUnavailable as unavailable:
+        return _mint_recovery_unavailable(
+            request,
+            order=order,
+            stale_token=stale_token,
+            receipt=receipt,
+            unavailable=unavailable,
         )
     if fetched:
         return _finalize_mint(
@@ -524,11 +570,35 @@ def _recover_stale_mint(
         )
     with transaction.atomic():
         locked = Order.objects.select_for_update().get(pk=order.pk)
-        if locked.payment_mint_token != stale_token:
+        if (
+            locked.payment_mint_token != stale_token
+            or locked.payment_mint_started_at != seen_started_at
+        ):
             return None
         _claim_mint_sentinel(locked, token, receipt)
     return _create_and_finalize_mint(
         request, adapter, order=order, amount=amount, receipt=receipt, token=token
+    )
+
+
+def _mint_recovery_unavailable(request, *, order, stale_token, receipt, unavailable):
+    """task: PR178-delta5 -- fail-closed 503+audit when receipt fetch is unreadable."""
+    logger.warning(
+        "Payment mint recovery unavailable for order %s (%s)", order.id, unavailable
+    )
+    with transaction.atomic():
+        locked = Order.objects.select_for_update().get(pk=order.pk)
+        if locked.payment_mint_token != stale_token:
+            return None
+        AuditEvent.record(
+            AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+            actor=request.user,
+            order=locked,
+            detail={"receipt": receipt, "reason": "mint_recovery_unavailable"},
+        )
+    return Response(
+        {"error": "Payment intent creation is unavailable; please retry"},
+        status=status.HTTP_503_SERVICE_UNAVAILABLE,
     )
 
 

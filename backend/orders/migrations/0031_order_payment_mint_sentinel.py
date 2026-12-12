@@ -4,25 +4,24 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('orders', '0030_guest_claim_code'),
+        ("orders", "0030_guest_claim_code"),
     ]
 
     operations = [
         migrations.AddField(
-            model_name='order',
-            name='payment_mint_receipt',
+            model_name="order",
+            name="payment_mint_receipt",
             field=models.CharField(blank=True, max_length=64, null=True),
         ),
         migrations.AddField(
-            model_name='order',
-            name='payment_mint_started_at',
+            model_name="order",
+            name="payment_mint_started_at",
             field=models.DateTimeField(blank=True, null=True),
         ),
         migrations.AddField(
-            model_name='order',
-            name='payment_mint_token',
+            model_name="order",
+            name="payment_mint_token",
             field=models.CharField(blank=True, max_length=64, null=True),
         ),
     ]
