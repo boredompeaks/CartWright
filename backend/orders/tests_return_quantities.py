@@ -8,6 +8,7 @@ anchors on, snapshotted at filing) is never conflated with ``received_at``
 (stamped only by the ->received transition), both immutable once set.
 """
 
+from datetime import timedelta
 from decimal import Decimal
 
 from django.contrib.auth.models import User
@@ -750,6 +751,11 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         # return allocates 10 x 20/30 = 6.67 (rounded); the completing
         # return must sweep the remaining 6.66 instead of asking 6.67
         # against a 6.66 balance and dead-ending at the seam.
+        self.gateway.refund.create.side_effect = [
+            {"id": "rfnd_SPLIT_A"},
+            {"id": "rfnd_SPLIT_B"},
+            {"id": "rfnd_SPLIT_C"},
+        ]
         order = self._custom_order("QTY-2026-000015", "20.00", discount="10.00")
         items = [self._item(order, f"Part {n}", "10.00", 1) for n in "ABC"]
 
@@ -773,6 +779,58 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         self.assertEqual(sum(amounts, Decimal("0.00")), Decimal("20.00"))
         order.refresh_from_db()
         self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def test_a_completing_return_waits_for_an_unrelated_pending_reservation(self):
+        from orders.models import Refund
+        from orders.returns import ReturnTransitionRefused
+
+        self.gateway.refund.create.side_effect = [
+            {"id": "rfnd_PEND_FIRST"},
+            {"id": "rfnd_PEND_FINAL"},
+        ]
+        order = self._custom_order("QTY-2026-000016", "100.00")
+        first_item = self._item(order, "First", "50.00", 1)
+        final_item = self._item(order, "Final", "50.00", 1)
+
+        first = self.ask(
+            order, lines=[{"order_item": first_item.pk, "quantity_returned": 1}]
+        )
+        self.assertEqual(first.status_code, 201, first.data)
+        self.walk(
+            ReturnRequest.objects.get(pk=first.data["id"]),
+            ReturnRequest.Status.APPROVED,
+            ReturnRequest.Status.RECEIVED,
+            ReturnRequest.Status.INSPECTED,
+            ReturnRequest.Status.CLOSED,
+        )
+
+        # An unrelated in-flight refund holds 30.00 of the balance.
+        hold = Refund.objects.create(
+            order=order,
+            amount=Decimal("30.00"),
+            reason="Separate refund in flight",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=timezone.now() + timedelta(minutes=10),
+        )
+
+        final = self.ask(
+            order, lines=[{"order_item": final_item.pk, "quantity_returned": 1}]
+        )
+        self.assertEqual(final.status_code, 201, final.data)
+        row = ReturnRequest.objects.get(pk=final.data["id"])
+        with self.assertRaises(ReturnTransitionRefused):
+            self.walk(row, ReturnRequest.Status.APPROVED)
+        row.refresh_from_db()
+        self.assertEqual(row.status, ReturnRequest.Status.REQUESTED)
+
+        # Once the hold lapses unpaid (FAILED, reservation released), the
+        # same approval sweeps the full outstanding 50.00.
+        Refund.objects.filter(pk=hold.pk).update(
+            status=Refund.Status.FAILED, reserved_until=None
+        )
+        approved = self.walk(row, ReturnRequest.Status.APPROVED)
+        self.assertEqual(approved.refund.amount, Decimal("50.00"))
 
     def test_a_return_of_only_free_items_approves_without_a_refund(self):
         order = self._custom_order("QTY-2026-000011", "500.00")

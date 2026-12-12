@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from django.utils import timezone
 
 from common.money import quantize_money
@@ -396,6 +396,32 @@ def issue_refund_for_return(return_request, *, request):
     ensure_refund_capability(getattr(request, "user", None), return_request)
 
     order = Order.objects.get(pk=return_request.order_id)
+    amount = refund_amount_for_return(return_request)
+    if amount is None:
+        # A sweep pays the seam's remaining balance, which deducts active
+        # PENDING reservations - money held, not money moved. If an
+        # unrelated reservation (another operator's in-flight refund)
+        # later expires unpaid, this approval would already have attached
+        # the smaller refund and the difference would strand. Refuse the
+        # approval until the hold settles or lapses; this return's own
+        # keyed reservation is excluded so replay semantics stay intact.
+        now = timezone.now()
+        unrelated_reserved = Refund.objects.filter(
+            order=order,
+            status=Refund.Status.PENDING,
+        ).exclude(idempotency_key=_refund_key(return_request)).filter(
+            Q(reserved_until__isnull=True) | Q(reserved_until__gt=now)
+        ).aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
+        if unrelated_reserved > 0:
+            raise RefundRefused(
+                f"Return request #{return_request.pk} cannot be approved "
+                "yet: another refund reservation is still in flight "
+                f"({quantize_money(unrelated_reserved)} held); approve "
+                "again once it settles or expires so this return is not "
+                "shortchanged.",
+                code="conflict",
+            )
+
     reason = (
         f"Return request #{return_request.pk}: "
         f"{return_request.get_reason_code_display()}"
@@ -406,7 +432,7 @@ def issue_refund_for_return(return_request, *, request):
     receipt = issue_refund(
         request,
         order_id=order.pk,
-        amount=refund_amount_for_return(return_request),
+        amount=amount,
         reason=reason,
         idempotency_key=_refund_key(return_request),
         source="admin",
