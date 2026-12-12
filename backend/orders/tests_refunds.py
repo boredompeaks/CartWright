@@ -1162,15 +1162,17 @@ class RefundExpiredReopenTests(RefundTestBase):
                 idempotency_key=self.KEY,
             )
 
-    def assert_blocked_audit(self, order, row, detail_part):
+    def assert_blocked_audit(self, order, row, detail):
         entry = LogEntry.objects.get(
             content_type=ContentType.objects.get_for_model(Refund),
             object_id=str(row.pk),
         )
         self.assertEqual(entry.action_flag, ADDITION)
-        self.assertIn("was not reopened from reservation_expired", entry.change_message)
-        self.assertIn(detail_part, entry.change_message)
-        self.assertIn(f"order #{order.id}", entry.change_message)
+        self.assertEqual(
+            entry.change_message,
+            f"Refund {row.amount} {order.currency} for order #{order.id} "
+            f"was not reopened from reservation_expired: {detail}.",
+        )
 
     def assert_not_reopened(self, adapter, order, row):
         self.assertEqual(adapter.create_calls, [])
@@ -1221,7 +1223,7 @@ class RefundExpiredReopenTests(RefundTestBase):
             order,
             row,
             "gateway refund rfnd_EXPIRED1 exists at the provider "
-            "(status 'pending') but does not cleanly bind",
+            "(status 'pending') but does not cleanly bind to the expired row",
         )
 
     def test_processed_but_amount_mismatch_is_not_cleanly_settled(self):
@@ -1325,8 +1327,10 @@ class RefundExpiredReopenTests(RefundTestBase):
 
         self.assertTrue(
             any(
-                "Failed to record audit trail for blocked refund reopen"
-                in line
+                line.split("orders.refunds:", 1)[-1].startswith(
+                    "Failed to record audit trail for blocked refund reopen "
+                    f"{row.pk}."
+                )
                 for line in logs.output
             )
         )

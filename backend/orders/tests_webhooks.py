@@ -1859,8 +1859,11 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(
             any(
-                "refund currency 'USD' does not match order" in line
-                and "nothing booked" in line
+                line.split("orders.webhooks:", 1)[-1].startswith(
+                    "Refund webhook evt_REFUND_WRONGCUR: refund currency "
+                    f"'USD' does not match order {order.id} currency 'INR'; "
+                    "nothing booked"
+                )
                 for line in logs.output
             )
         )
@@ -2484,8 +2487,11 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(captured.status_code, 200)
         self.assertTrue(
             any(
-                "does not match order" in line
-                and "not reconciled into the ledger" in line
+                line.split("orders.webhooks:", 1)[-1].startswith(
+                    "Recorded refund evt_REFUND_EARLY_WRONGCUR currency "
+                    f"'USD' does not match order {order.id} currency 'INR'; "
+                    "not reconciled into the ledger"
+                )
                 for line in logs.output
             )
         )
