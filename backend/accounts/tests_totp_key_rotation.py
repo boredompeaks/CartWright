@@ -1,6 +1,7 @@
 """Issue #62 partial: rotate_totp_encryption_key re-encrypts TOTP secrets
 (env-only keys, dry-run default, per-row conditional writes)."""
 
+import base64
 import os
 from io import StringIO
 from unittest import mock
@@ -311,6 +312,11 @@ class RotateSafetyRailTests(RotationFixtureMixin, TestCase):
         _, d1 = self._device("eq1", _token(OLD_KEY, S_OLD))
         before = _raw(d1.pk)
         with self._env(old=OLD_KEY, new=OLD_KEY):
+            with self.assertRaises(CommandError):
+                self._run("--apply")
+        # Same key bytes in standard (not urlsafe) base64 are still equal keys.
+        standard = base64.b64encode(base64.urlsafe_b64decode(OLD_KEY.encode()))
+        with self._env(old=standard.decode("ascii"), new=OLD_KEY):
             with self.assertRaises(CommandError):
                 self._run("--apply")
         self.assertEqual(_raw(d1.pk), before)
