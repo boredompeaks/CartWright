@@ -1001,18 +1001,28 @@ def _authorize_enrollment(request):
     user = request.user
     if not user.is_authenticated:
         payload = request.data if isinstance(request.data, dict) else {}
+        # PR191-delta1: same gate as LoginView, before any credential check;
+        # a blocked attempt is neither authenticated nor counted.
+        backoff = AccountLoginBackoff()
+        username = submitted_username(request.data)
+        retry_after = backoff.retry_after(username)
+        if retry_after > 0:
+            raise Throttled(retry_after)
         user = authenticate(
             request=request,
             username=str(payload.get("username", "") or ""),
             password=str(payload.get("password", "") or ""),
         )
         if user is None:
+            backoff.record_failure(username)
             # Uniform rejection: no signal whether username, password or both
             # were wrong.
             return None, Response(
                 {"error": "Invalid credentials."},
                 status=status.HTTP_401_UNAUTHORIZED,
             )
+        # No reset here: password-only proof must not clear the lockout that
+        # also bounds TOTP guessing; a full login success remains the reset.
         if TOTPDevice.active_for(user) is not None:
             # Credentials alone must never reach an account with an active device.
             return None, Response(

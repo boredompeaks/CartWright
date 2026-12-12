@@ -13,6 +13,8 @@ from django.test import SimpleTestCase, override_settings
 from rest_framework.throttling import ScopedRateThrottle
 
 from accounts.login_backoff import AccountLoginBackoff, submitted_username
+from accounts.models import TOTPDevice
+from common import totp
 from common.models import AuditEvent
 from common.testing import ApiTestCase
 
@@ -231,3 +233,110 @@ class BackoffApiTests(BackoffCase):
             self.assertEqual(response.status_code, 400, response.data)
             response = self.login("")
             self.assertEqual(response.status_code, 400, response.data)
+
+
+class EnrollmentBackoffTests(BackoffCase):
+    # PR191-delta1: the MFA setup/confirm password door shares the bucket.
+    SETUP = "/api/accounts/mfa/setup/"
+    CONFIRM = "/api/accounts/mfa/confirm/"
+
+    def enroll(self, path, username, password=PASSWORD, ip=None, **extra):
+        payload = {"username": username, "password": password}
+        payload.update(extra)
+        kwargs = {"REMOTE_ADDR": ip} if ip else {}
+        return self.client.post(path, payload, format="json", **kwargs)
+
+    def test_backed_off_setup_refuses_correct_password_cross_ip(self):
+        officer = self.make_staff("officer", password=PASSWORD)
+        other = self.make_staff("other-officer", password=PASSWORD)
+        for _ in range(4):
+            self.assertEqual(self.login("officer", ip="1.1.1.1").status_code, 401)
+        blocked = self.enroll(self.SETUP, "officer", ip="2.2.2.2")
+        self.assertEqual(blocked.status_code, 429, blocked.data)
+        self.assertEqual(blocked.data["code"], "throttled")
+        self.assertIn("60 seconds", blocked.data["error"])
+        self.assertNotIn("secret", blocked.data)
+        self.assertFalse(TOTPDevice.objects.filter(user=officer).exists())
+        unaffected = self.enroll(self.SETUP, "other-officer", ip="2.2.2.2")
+        self.assertEqual(unaffected.status_code, 200, unaffected.data)
+        self.assertIn("secret", unaffected.data)
+        self.assertTrue(TOTPDevice.objects.filter(user=other).exists())
+
+    def test_backed_off_confirm_refuses_correct_password(self):
+        officer = self.make_staff("officer", password=PASSWORD)
+        setup = self.enroll(self.SETUP, "officer")
+        self.assertEqual(setup.status_code, 200, setup.data)
+        for _ in range(4):
+            self.assertEqual(self.login("officer").status_code, 401)
+        code = totp.hotp(setup.data["secret"], totp.now() // totp.STEP)
+        blocked = self.enroll(self.CONFIRM, "officer", code=code)
+        self.assertEqual(blocked.status_code, 429, blocked.data)
+        self.assertEqual(blocked.data["code"], "throttled")
+        self.assertNotIn("secret", blocked.data)
+        self.assertFalse(TOTPDevice.objects.get(user=officer).enabled)
+
+    def test_wrong_enrollment_password_counts_toward_the_bucket(self):
+        officer = self.make_staff("officer", password=PASSWORD)
+        for _ in range(4):
+            self.assertEqual(
+                self.enroll(self.SETUP, "officer", "wrong-password").status_code, 401
+            )
+        blocked = self.enroll(self.SETUP, "officer")
+        self.assertEqual(blocked.status_code, 429, blocked.data)
+        self.assertFalse(TOTPDevice.objects.filter(user=officer).exists())
+
+    def test_blocked_enrollment_attempt_neither_counts_nor_extends(self):
+        self.make_staff("officer", password=PASSWORD)
+        for _ in range(4):
+            self.assertEqual(self.login("officer").status_code, 401)
+        self.clock[0] = 1030.0
+        blocked = self.enroll(self.SETUP, "officer")
+        self.assertEqual(blocked.status_code, 429, blocked.data)
+        self.assertIn("30 seconds", blocked.data["error"])
+        self.clock[0] = 1059.2
+        last_second = self.enroll(self.SETUP, "officer")
+        self.assertEqual(last_second.status_code, 429, last_second.data)
+        self.assertIn("in 1 second.", last_second.data["error"])
+        self.clock[0] = 1060.0
+        self.assertEqual(self.enroll(self.SETUP, "officer").status_code, 200)
+
+    def test_successful_enrollment_does_not_clear_the_bucket(self):
+        # Password-only proof is not a full login: the bucket survives a
+        # successful setup, so one more failure still crosses the threshold.
+        self.make_staff("officer", password=PASSWORD)
+        for _ in range(3):
+            self.assertEqual(self.login("officer").status_code, 401)
+        self.assertEqual(self.enroll(self.SETUP, "officer").status_code, 200)
+        self.assertEqual(
+            self.enroll(self.SETUP, "officer", "wrong-password").status_code, 401
+        )
+        self.assertEqual(self.enroll(self.SETUP, "officer").status_code, 429)
+
+    def test_enrollment_refusals_are_byte_equal_for_ghost_and_officer(self):
+        self.make_staff("officer", password=PASSWORD)
+        officer_first = self.enroll(self.SETUP, "officer", "wrong-password")
+        ghost_first = self.enroll(self.SETUP, "ghost", "wrong-password")
+        self.assertEqual(officer_first.status_code, 401)
+        self.assertEqual(ghost_first.status_code, 401)
+        self.assertEqual(ghost_first.content, officer_first.content)
+        for _ in range(3):
+            self.assertEqual(
+                self.enroll(self.SETUP, "officer", "wrong-password").status_code, 401
+            )
+            self.assertEqual(
+                self.enroll(self.SETUP, "ghost", "wrong-password").status_code, 401
+            )
+        officer_blocked = self.enroll(self.SETUP, "officer")
+        ghost_blocked = self.enroll(self.SETUP, "ghost", "wrong-password")
+        self.assertEqual(officer_blocked.status_code, 429, officer_blocked.data)
+        self.assertEqual(ghost_blocked.status_code, 429, ghost_blocked.data)
+        self.assertEqual(ghost_blocked.content, officer_blocked.content)
+
+    def test_whitespace_padded_enrollment_failures_share_the_bucket(self):
+        self.make_staff("officer", password=PASSWORD)
+        for _ in range(4):
+            self.assertEqual(
+                self.enroll(self.SETUP, "  officer  ", "wrong-password").status_code,
+                401,
+            )
+        self.assertEqual(self.enroll(self.SETUP, "officer").status_code, 429)
