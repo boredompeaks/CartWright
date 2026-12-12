@@ -49,12 +49,16 @@ class Command(BaseCommand):
             raise CommandError(
                 f"{OLD_ENV} and {NEW_ENV} must both be set in the environment."
             )
-        if old_key == new_key:
-            raise CommandError("old and new rotation keys must differ.")
         try:
-            return fernet_for_key(old_key), fernet_for_key(new_key)
+            old_fernet, new_fernet = fernet_for_key(old_key), fernet_for_key(new_key)
         except ImproperlyConfigured as exc:
             raise CommandError("a rotation key is not a valid Fernet key.") from exc
+        # Same key bytes under a different encoding (e.g. standard vs urlsafe
+        # base64) must also be refused: probe-decrypt instead of comparing strings.
+        probe = old_fernet.encrypt(b"rotation-probe").decode("ascii")
+        if _try_decrypt(new_fernet, probe) is not None:
+            raise CommandError("old and new rotation keys must differ.")
+        return old_fernet, new_fernet
 
     def _rows(self):
         table = connection.ops.quote_name(TOTPDevice._meta.db_table)
