@@ -22,6 +22,7 @@ from orders.models import Order, OrderItem, Refund, ReturnRequest, ReturnRequest
 from orders.provider import ProviderRefundNotFound, RefundRecord
 from orders.refunds import (
     REFUND_ALLOWED_TRANSITIONS,
+    RefundGatewayError,
     RefundRefused,
     _Reservation,
     _settle_refund,
@@ -543,7 +544,8 @@ class SettleRecheckAndForceTests(RefundFSMBase):
             on_settled=None,
         )
 
-    def test_settle_recheck_logs_critical_when_processed_exceeds_total(self):
+    def test_settle_overdrawn_refused_when_processed_would_exceed_total(self):
+        # PR193-delta3 (supersedes #183 log-only): never PROCESSED over total.
         order = self.captured_order(total="900.00")
         other = self.refund_row(
             order,
@@ -554,15 +556,152 @@ class SettleRecheckAndForceTests(RefundFSMBase):
         pending = self.refund_row(order, amount="300.00")
         with self.assertLogs("orders.refunds", level="CRITICAL") as logs:
             receipt = self._settle(pending, order, "rfnd_OVER1")
-        expected = (
-            f"Refund {pending.pk} settled but PROCESSED total 1100.00 now "
-            f"exceeds order {order.pk} total 900.00; operator review required."
+        self.assertTrue(
+            any(
+                f"Refund {pending.pk} settled at gateway rfnd_OVER1 but exceeds "
+                "available balance 100.00"
+                in line
+                and "FAILED settle_overdrawn" in line
+                for line in logs.output
+            )
         )
-        self.assertTrue(any(line.endswith(":" + expected) for line in logs.output))
-        self.assertEqual(receipt.refund.status, "processed")
-        self.assertEqual(Refund.refunded_total(order), Decimal("1100.00"))
+        self.assertEqual(receipt.refund.status, "failed")
+        self.assertEqual(receipt.refund.failure_code, "settle_overdrawn")
+        self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_OVER1")
+        self.assertIsNone(receipt.refund.reserved_until)
+        self.assertEqual(Refund.refunded_total(order), Decimal("800.00"))
         other.refresh_from_db()
         self.assertEqual(other.status, "processed")
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        entry = LogEntry.objects.get(
+            content_type=ContentType.objects.get_for_model(Refund),
+            object_id=str(pending.pk),
+        )
+        self.assertIn("settle_overdrawn", entry.change_message)
+
+    def test_settle_dedupes_reservation_represented_by_echo(self):
+        # PR193-delta4 (Devin thread 1): echo+reservation are one money.
+        order = self.captured_order(total="100.00")
+        res_a = self.refund_row(order, amount="60.00")
+        res_b = self.refund_row(order, amount="40.00")
+        echo_a = self.refund_row(
+            order,
+            amount="60.00",
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_D4ECHO60",
+        )
+        echo_b = self.refund_row(
+            order,
+            amount="40.00",
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_D4ECHO40",
+        )
+        receipt_b = self._settle(res_b, order, "rfnd_D4ECHO40")
+        self.assertEqual(receipt_b.refund.status, Refund.Status.PROCESSED)
+        # B's own echo coalesces onto B; A's echo is untouched, money once.
+        self.assertFalse(Refund.objects.filter(pk=echo_b.pk).exists())
+        echo_a.refresh_from_db()
+        self.assertEqual(echo_a.status, Refund.Status.PROCESSED)
+        self.assertEqual(Refund.refunded_total(order), Decimal("100.00"))
+        receipt_a = self._settle(res_a, order, "rfnd_D4ECHO60")
+        self.assertEqual(receipt_a.refund.status, Refund.Status.PROCESSED)
+        # Provider paid 60+40=100 exactly once: no second counting.
+        self.assertEqual(Refund.refunded_total(order), Decimal("100.00"))
+        processed = Refund.objects.filter(order=order, status=Refund.Status.PROCESSED)
+        self.assertEqual(processed.count(), 2)
+        self.assertEqual(
+            {r.gateway_refund_id for r in processed},
+            {"rfnd_D4ECHO60", "rfnd_D4ECHO40"},
+        )
+
+    def test_settle_recheck_still_blocks_when_deduped_balance_short(self):
+        # PR193-delta4: dedupe must not disable the overdraw guard.
+        order = self.captured_order(total="100.00")
+        self.refund_row(order, amount="60.00")  # res A, represented below
+        self.refund_row(
+            order,
+            amount="60.00",
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_D4BLOCK60",
+        )
+        pending = self.refund_row(order, amount="70.00")
+        with self.assertLogs("orders.refunds", level="CRITICAL"):
+            receipt = self._settle(pending, order, "rfnd_D4OVER70")
+        self.assertEqual(receipt.refund.status, Refund.Status.FAILED)
+        self.assertEqual(receipt.refund.failure_code, "settle_overdrawn")
+        self.assertEqual(Refund.refunded_total(order), Decimal("60.00"))
+
+    def test_issue_overdrawn_raises_instead_of_success_receipt(self):
+        # PR193-delta4 (P3): issue_refund callers must not link/advance.
+        order = self.captured_order(total="900.00")
+        client = self.gateway()
+
+        def spend_midflight(*_args, **_kwargs):
+            self.refund_row(
+                order,
+                amount="800.00",
+                status=Refund.Status.PROCESSED,
+                gateway_refund_id="rfnd_D4OTHER800",
+            )
+            return {"id": "rfnd_D4OVER300"}
+
+        client.refund.create.side_effect = spend_midflight
+        with self.assertLogs("orders.refunds", level="CRITICAL"):
+            with self.assertRaises(RefundGatewayError):
+                issue_refund(
+                    self.request_by(),
+                    order_id=order.pk,
+                    amount=Decimal("300.00"),
+                    reason="d4 overdrawn",
+                    idempotency_key="d4-overdrawn-raise",
+                    source="test",
+                )
+        pending = Refund.objects.get(idempotency_key="d4-overdrawn-raise")
+        self.assertEqual(pending.status, Refund.Status.FAILED)
+        self.assertEqual(pending.failure_code, "settle_overdrawn")
+        self.assertEqual(pending.gateway_refund_id, "rfnd_D4OVER300")
+        self.assertEqual(Refund.refunded_total(order), Decimal("800.00"))
+
+    def test_claim_lost_settle_leaves_keyless_echo_intact(self):
+        # PR193-delta3: ownership gate precedes echo delete, ledger survives.
+        order = self.captured_order(total="900.00")
+        echo = self.refund_row(
+            order,
+            amount="200.00",
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_ECHOX1",
+        )
+        pending = self.refund_row(order, amount="200.00", claim_token="owner-token-d3")
+        receipt = _settle_refund(
+            reservation=_Reservation(
+                refund=pending,
+                order=order,
+                remaining=order.refundable_remaining,
+                replayed=False,
+                claim_token="stale-token-d3",
+            ),
+            gateway_refund_id="rfnd_ECHOX1",
+            request=self.request_by(),
+            source="test",
+            on_settled=None,
+        )
+        self.assertTrue(receipt.replayed)
+        self.assertTrue(Refund.objects.filter(pk=echo.pk).exists())
+        echo.refresh_from_db()
+        self.assertEqual(echo.status, "processed")
+        self.assertEqual(echo.gateway_refund_id, "rfnd_ECHOX1")
+        pending.refresh_from_db()
+        self.assertEqual(pending.status, "pending")
+        self.assertEqual(pending.claim_token, "owner-token-d3")
+        self.assertEqual(Refund.refunded_total(order), Decimal("200.00"))
+        self.assertEqual(
+            LogEntry.objects.filter(
+                content_type=ContentType.objects.get_for_model(Refund),
+                object_id=str(pending.pk),
+            ).count(),
+            0,
+        )
 
     def test_force_settle_from_failed_writes_audit(self):
         order = self.captured_order(total="900.00")
@@ -644,6 +783,33 @@ class RedriveApprovedReturnTests(RefundFSMBase):
         )
         self.assertEqual(client.refund.create.call_count, 1)
         self.assertEqual(Refund.objects.filter(order=order).count(), 1)
+
+    def test_redrive_blocked_settle_overdrawn_stays_unlinked(self):
+        # PR193-delta4 (P3): still-blocked settle_overdrawn replay must not
+        # link the FAILED refund (which would block re-drive forever).
+        order = self.captured_order(total="900.00")
+        ret = self._approved_return(order)
+        self.refund_row(
+            order,
+            amount="800.00",
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_D4RET800",
+        )
+        self.refund_row(
+            order,
+            amount="900.00",
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.SETTLE_OVERDRAWN,
+            gateway_refund_id="rfnd_D4RET900",
+            idempotency_key=f"return-request-{ret.pk}",
+        )
+        client = self.gateway()
+        with self.assertRaises(RefundGatewayError):
+            redrive_approved_return_refund(ret, request=self.request_by())
+        ret.refresh_from_db()
+        self.assertEqual(ret.status, "approved")
+        self.assertIsNone(ret.refund_id)
+        self.assertEqual(client.refund.create.call_count, 0)
 
     def test_redrive_refuses_non_approved_and_linked_returns(self):
         order = self.captured_order(total="900.00")

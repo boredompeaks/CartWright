@@ -34,9 +34,9 @@ class PaymentEventDedupBackfillTests(TransactionTestCase):
 
     def test_orders_has_a_single_leaf_at_the_guest_claim_code(self):
         # The single-leaf invariant survives 0030 (GuestClaimCode, #82), 0031
-        # (mint sentinel, PR178), 0032 (return lines/stamps, #106) and 0033
-        # (authorized vocab removal, #66 C3), each chaining off the previous
-        # leaf; the leaf name moves with each.
+        # (mint sentinel, PR178), 0032 (return lines/stamps, #106), 0033
+        # (authorized vocab removal, #66 C3) and 0034 (refund claim token,
+        # PR193), each chaining off the previous leaf; the name moves on.
         graph = MigrationLoader(connection).graph
         self.assertIn(("orders", "0028_paymentevent_dedup_key"), graph.nodes)
         self.assertIn(("orders", "0029_backfill_paymentevent_dedup_key"), graph.nodes)
@@ -44,10 +44,9 @@ class PaymentEventDedupBackfillTests(TransactionTestCase):
         self.assertIn(("orders", "0031_order_payment_mint_sentinel"), graph.nodes)
         self.assertIn(("orders", "0032_return_lines_timestamps"), graph.nodes)
         self.assertIn(("orders", "0033_remove_authorized_payment_status"), graph.nodes)
+        self.assertIn(("orders", "0034_refund_claim_token"), graph.nodes)
         orders_leaves = [node for node in graph.leaf_nodes() if node[0] == "orders"]
-        self.assertEqual(
-            orders_leaves, [("orders", "0033_remove_authorized_payment_status")]
-        )
+        self.assertEqual(orders_leaves, [("orders", "0034_refund_claim_token")])
 
     def test_backfill_keys_pre113_rows_so_redelivery_dedups(self):
         graph = MigrationLoader(connection).graph

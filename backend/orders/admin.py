@@ -839,6 +839,14 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                         messages.ERROR,
                     )
                     return HttpResponseRedirect(request.path)
+                if receipt.refund.status != Refund.Status.PROCESSED:
+                    # task: PR193-delta4 -- unprocessed is not issued.
+                    self.message_user(
+                        request,
+                        "The payment gateway could not complete this refund",
+                        messages.ERROR,
+                    )
+                    return HttpResponseRedirect(request.path)
                 self.message_user(
                     request,
                     f"Refund #{receipt.refund.id} of {receipt.refund.amount} "
@@ -1299,6 +1307,11 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             source="admin",
             on_settled=on_settled,
         )
+        if receipt.refund.status != Refund.Status.PROCESSED:
+            # task: PR193-delta4 -- never approve on an unprocessed receipt.
+            raise refunds_core.RefundGatewayError(
+                "Refund could not be completed; operator review required."
+            )
         if receipt.replayed:
             # A replay did not settle anything, so the settle hook did not
             # run; the refund already exists and only the request's own

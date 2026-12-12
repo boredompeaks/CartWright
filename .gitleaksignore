@@ -6,3 +6,5 @@
 # credential, and is not a provider key. The fingerprint below pins only this
 # historical finding (commit:file:rule:line); nothing else is masked.
 87461631c0a83d4a9c7782e1825e6e9fe8d8156c:backend/orders/tests_gate0_refund_race.py:generic-api-key:105
+# PR193-delta4: docstring token in parent 638490e only; head tree clean.
+638490ef6ddc7e074b49b8090e82b28f30c7d6bf:backend/orders/held_auto_refund.py:generic-api-key:8
