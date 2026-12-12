@@ -4,23 +4,30 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('cart', '0006_cartitem_variant'),
-        ('products', '0019_backfill_default_variants'),
+        ("cart", "0006_cartitem_variant"),
+        ("products", "0019_backfill_default_variants"),
     ]
 
     operations = [
         migrations.RemoveConstraint(
-            model_name='cartitem',
-            name='unique_cart_product',
+            model_name="cartitem",
+            name="unique_cart_product",
         ),
         migrations.AddConstraint(
-            model_name='cartitem',
-            constraint=models.UniqueConstraint(condition=models.Q(('variant__isnull', True)), fields=('cart', 'product'), name='unique_cart_product_legacy'),
+            model_name="cartitem",
+            constraint=models.UniqueConstraint(
+                condition=models.Q(("variant__isnull", True)),
+                fields=("cart", "product"),
+                name="unique_cart_product_legacy",
+            ),
         ),
         migrations.AddConstraint(
-            model_name='cartitem',
-            constraint=models.UniqueConstraint(condition=models.Q(('variant__isnull', False)), fields=('cart', 'product', 'variant'), name='unique_cart_product_variant'),
+            model_name="cartitem",
+            constraint=models.UniqueConstraint(
+                condition=models.Q(("variant__isnull", False)),
+                fields=("cart", "product", "variant"),
+                name="unique_cart_product_variant",
+            ),
         ),
     ]

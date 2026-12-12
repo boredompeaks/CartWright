@@ -58,6 +58,26 @@ class MultiVariantLineTests(ApiTestCase):
             [(self.variant_a.id, 3), (self.variant_b.id, 3)],
         )
 
+    def test_variantless_add_beside_two_variants_refused_checkout_intact(self):
+        self.assertEqual(self._add(self.variant_a.id, 2).status_code, 201)
+        self.assertEqual(self._add(self.variant_b.id, 1).status_code, 201)
+        res = self.client.post(
+            "/api/cart/",
+            {"product_id": self.product.id, "quantity": 1},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(res.data["error"], "variant_id is required")
+        cart = Cart.objects.get(user__username="buyer")
+        self.assertEqual(
+            self._lines(cart),
+            [(self.variant_a.id, 2), (self.variant_b.id, 1)],
+        )
+        placed = self.checkout()
+        self.assertEqual(placed.status_code, 201, placed.data)
+        order = Order.objects.get(pk=placed.data["id"])
+        self.assertEqual(order.items.count(), 2)
+
     def test_db_constraint_keyed_by_cart_product_variant(self):
         cart = Cart.objects.create(session_id="vl-constraint")
         CartItem.objects.create(
