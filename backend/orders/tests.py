@@ -871,9 +871,10 @@ class CheckoutDedupTests(OrderTestBase):
     def test_settled_order_does_not_block_a_new_identical_checkout(self):
         first = self.checkout()
         self.assertEqual(first.status_code, 201, first.data)
-        Order.objects.filter(pk=first.data["id"]).update(
-            status="confirmed", razorpay_payment_id="pay_SETTLED"
-        )
+        settled = Order.objects.get(pk=first.data["id"])
+        settled.status = "confirmed"
+        settled.razorpay_payment_id = "pay_SETTLED"
+        settled.save(update_fields=["status", "razorpay_payment_id"])
 
         res = self.checkout()
 
@@ -2058,11 +2059,10 @@ class BusinessEventTimestampTests(OrderTestBase):
         # unpaid order, so the bulk unpaid-cancel must skip it under the
         # lock and leave it for the refund seam.
         order = self.create_order()
-        Order.objects.filter(pk=order.pk).update(
-            payment_status="captured",
-            razorpay_payment_id="pay_HELD_BULK",
-            paid_at=timezone.now(),
-        )
+        order.payment_status = "captured"
+        order.razorpay_payment_id = "pay_HELD_BULK"
+        order.paid_at = timezone.now()
+        order.save(update_fields=["payment_status", "razorpay_payment_id", "paid_at"])
 
         res = self._run_admin_action("cancel_pending", [order])
 
@@ -2078,11 +2078,10 @@ class BusinessEventTimestampTests(OrderTestBase):
         # move exactly like the API and bulk doors.
         self._admin_login()
         order = self.create_order()
-        Order.objects.filter(pk=order.pk).update(
-            payment_status="captured",
-            razorpay_payment_id="pay_HELD_FORM",
-            paid_at=timezone.now(),
-        )
+        order.payment_status = "captured"
+        order.razorpay_payment_id = "pay_HELD_FORM"
+        order.paid_at = timezone.now()
+        order.save(update_fields=["payment_status", "razorpay_payment_id", "paid_at"])
         res = self.client.post(
             f"/admin/orders/order/{order.id}/change/",
             {
@@ -2350,10 +2349,8 @@ class AdminOrdersApiTests(ApiTestCase):
             total_amount=Decimal("750.00"),
         )
         fields.update(overrides)
+        fields.setdefault("status", status)
         order = Order.objects.create(**fields)
-        if status != "pending":
-            Order.objects.filter(pk=order.pk).update(status=status)
-            order.refresh_from_db()
         return order
 
     @staticmethod
@@ -2481,7 +2478,8 @@ class AdminOrdersApiTests(ApiTestCase):
         # lands after the confirm step, as the sale writers leave it.
         for expected in ("confirmed", "shipped", "delivered"):
             if expected == "shipped":
-                Order.objects.filter(pk=self.order.pk).update(payment_status="captured")
+                self.order.payment_status = "captured"
+                self.order.save(update_fields=["payment_status"])
             res = self.client.post(f"{self.LIST_URL}{self.order.id}/fulfill/")
             self.assertEqual(res.status_code, 200, res.data)
             self.assertEqual(res.data["status"], expected)
@@ -2666,7 +2664,8 @@ class BulkSetStatusRaceGuardTests(ApiTestCase):
                     RacingQuerySet.raced = True
                     # The pk snapshot is taken, then a concurrent actor legally flips the victim before the UPDATE
                     # runs.
-                    Order.objects.filter(pk=victim.pk).update(status="cancelled")
+                    victim.status = "cancelled"
+                    victim.save(update_fields=["status"])
                 return pks
 
         admin._bulk_set_status(request, RacingQuerySet(Order), "confirmed")
@@ -2950,13 +2949,10 @@ class LifecycleWiringTests(OrderTestBase):
             state="s",
             pincode="1",
             total_amount=Decimal("10.00"),
-        )
-        Order.objects.filter(pk=order.pk).update(
             status=status,
             payment_status=order_state.payment_for_status(status),
             fulfilment_status=order_state.fulfilment_for_status(status),
         )
-        order.refresh_from_db()
         return order
 
     def test_verify_payment_captures_the_payment_dimension(self):
@@ -3288,7 +3284,8 @@ class LifecycleWiringTests(OrderTestBase):
             ("delivered", "fulfilled"),
         ):
             if expected_status == "shipped":
-                Order.objects.filter(pk=order.pk).update(payment_status="captured")
+                order.payment_status = "captured"
+                order.save(update_fields=["payment_status"])
             res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
             self.assertEqual(res.status_code, 200, res.data)
             self.assertEqual(res.data["status"], expected_status)
@@ -3397,13 +3394,10 @@ class TransitionAuditTrailTests(OrderTestBase):
             state="s",
             pincode="1",
             total_amount=Decimal("10.00"),
-        )
-        Order.objects.filter(pk=order.pk).update(
             status=status,
             payment_status=order_state.payment_for_status(status),
             fulfilment_status=order_state.fulfilment_for_status(status),
         )
-        order.refresh_from_db()
         return order
 
     def test_checkout_appends_the_creation_event(self):
@@ -3603,7 +3597,8 @@ class TransitionAuditTrailTests(OrderTestBase):
         res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
         self.assertEqual(res.status_code, 200, res.data)
         # PR162-delta1: capture lands after confirm (pending+captured = held).
-        Order.objects.filter(pk=order.pk).update(payment_status="captured")
+        order.payment_status = "captured"
+        order.save(update_fields=["payment_status"])
         res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
         self.assertEqual(res.status_code, 200, res.data)
 
@@ -3678,7 +3673,8 @@ class TransitionAuditTrailTests(OrderTestBase):
                 if not CancellingQuerySet.raced:
                     CancellingQuerySet.raced = True
                     # The snapshot saw both rows pending; the victim gets paid before the write runs.
-                    Order.objects.filter(pk=victim.pk).update(status="confirmed")
+                    victim.status = "confirmed"
+                    victim.save(update_fields=["status"])
                 return pks
 
         admin.cancel_pending(request, CancellingQuerySet(Order))
@@ -3794,9 +3790,9 @@ class ShippedPreconditionTests(OrderTestBase):
     def _confirmed_row(self, *, paid, with_item):
         """A confirmed row as its writers leave it; with_item=False deletes the checkout lines to simulate the bare ORM rows no production writer produces."""
         order = self.create_order()
-        updates = {"status": "confirmed"}
-        updates["payment_status"] = "captured" if paid else "pending"
-        Order.objects.filter(pk=order.pk).update(**updates)
+        order.status = "confirmed"
+        order.payment_status = "captured" if paid else "pending"
+        order.save(update_fields=["status", "payment_status"])
         if not with_item:
             order.items.all().delete()
         order.refresh_from_db()
@@ -3919,7 +3915,8 @@ class ShippedPreconditionTests(OrderTestBase):
     def test_change_form_delivers_itemless_order_without_preconditions(self):
         """Only the shipped edge carries preconditions: delivered registers none, so the registry is per-status, never a global gate."""
         order = self._confirmed_row(paid=True, with_item=False)
-        Order.objects.filter(pk=order.pk).update(status="shipped")
+        order.status = "shipped"
+        order.save(update_fields=["status"])
         order.refresh_from_db()
         self._admin_login()
 
@@ -3955,9 +3952,9 @@ class ShippedPreconditionTests(OrderTestBase):
     def _cod_row(self, *, with_item=True, status_value="confirmed"):
         """A cash-on-delivery row: payment dimension still pending -- nothing captured, the money arrives at delivery."""
         order = self.create_order()
-        Order.objects.filter(pk=order.pk).update(
-            status=status_value, payment_method=order_state.PAYMENT_METHOD_COD
-        )
+        order.status = status_value
+        order.payment_method = order_state.PAYMENT_METHOD_COD
+        order.save(update_fields=["status", "payment_method"])
         if not with_item:
             order.items.all().delete()
         order.refresh_from_db()
@@ -4063,9 +4060,9 @@ class TransitionNotificationTests(OrderTestBase):
     def _paid_itemful_confirmed(self):
         """A confirmed row as verify_payment leaves it: captured payment and checkout lines, eligible for the shipped edge."""
         order = self.create_order()
-        Order.objects.filter(pk=order.pk).update(
-            status="confirmed", payment_status="captured"
-        )
+        order.status = "confirmed"
+        order.payment_status = "captured"
+        order.save(update_fields=["status", "payment_status"])
         order.refresh_from_db()
         return order
 

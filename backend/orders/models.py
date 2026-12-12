@@ -22,7 +22,9 @@ from .state import (
     PAYMENT_STATUS_CHOICES,
     STATUS_CHOICES,
     STATUS_EVENT_TRIGGERS,
+    payment_transition_allowed,
     register_transition_preconditions,
+    transition_allowed,
 )
 
 
@@ -116,6 +118,38 @@ ORDER_FULL_SAVE_EXCLUDED_FIELDS = (
     ORDER_GATEWAY_FIELDS + ORDER_SENTINEL_FIELDS + ("paid_at",)
 )
 
+# The three lifecycle columns a queryset write cannot machine-check (#66
+# slice): refused in update()/bulk_update(); instance save() edge-checks
+# status/payment_status, and fulfilment edges stay writer-side.
+ORDER_QS_REFUSED_COLUMNS = ("status", "payment_status", "fulfilment_status")
+
+
+class OrderQuerySet(models.QuerySet):
+    """Refuse bulk writes to the lifecycle columns (ReturnRequest precedent)."""
+
+    def update(self, **kwargs):
+        refused = [c for c in ORDER_QS_REFUSED_COLUMNS if c in kwargs]
+        if refused:
+            raise ValueError(
+                "Order queryset update() refuses lifecycle column(s) "
+                + ", ".join(refused)
+                + "; move them through an instance save() on a locked row, "
+                "which checks the state machine."
+            )
+        return super().update(**kwargs)
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        fields = list(fields)
+        refused = [c for c in ORDER_QS_REFUSED_COLUMNS if c in fields]
+        if refused:
+            raise ValueError(
+                "Order queryset bulk_update() refuses lifecycle column(s) "
+                + ", ".join(refused)
+                + "; move them through an instance save() on a locked row, "
+                "which checks the state machine."
+            )
+        return super().bulk_update(objs, fields, batch_size=batch_size)
+
 
 class Order(models.Model):
     """A checkout-created purchase.
@@ -128,6 +162,8 @@ class Order(models.Model):
 
     # Single-sourced in orders.state; kept for existing consumers.
     STATUS_CHOICES = STATUS_CHOICES
+
+    objects = OrderQuerySet.as_manager()
 
     # Minted inside create_order's atomic block; nullable by design (the 0006
     # backfill fills existing rows), and the unique index doubles as the
@@ -525,6 +561,37 @@ class Order(models.Model):
                     + " would silently discard them; use explicit "
                     "update_fields including the field(s) to persist them"
                 )
+        # Edge guard (#66 slice): only a column this save actually writes is
+        # checked; create/self-transition pass, preconditions stay writer-side.
+        # A full save strips payment_status below, so it counts as written
+        # only when explicitly listed in update_fields.
+        _payment_written = (
+            update_fields is not None and "payment_status" in update_fields
+        )
+        _status_written = update_fields is None or "status" in update_fields
+        if self.pk is not None and not adding and (_status_written or _payment_written):
+            stored_row = (
+                type(self)
+                ._default_manager.filter(pk=self.pk)
+                .values_list("status", "payment_status")
+                .first()
+            )
+            if stored_row is not None:
+                stored_status, stored_payment = stored_row
+                if _status_written and not transition_allowed(
+                    stored_status, self.status
+                ):
+                    raise ValueError(
+                        f"Order #{self.pk} cannot move status from "
+                        f"'{stored_status}' to '{self.status}'."
+                    )
+                if _payment_written and not payment_transition_allowed(
+                    stored_payment, self.payment_status
+                ):
+                    raise ValueError(
+                        f"Order #{self.pk} cannot move payment_status from "
+                        f"'{stored_payment}' to '{self.payment_status}'."
+                    )
         status_is_written = update_fields is None or "status" in update_fields
         if self.pk is not None and status_is_written:
             previous_status = (
@@ -967,6 +1034,39 @@ class Refund(models.Model):
 
     def __str__(self):
         return f"Refund #{self.pk} {self.amount} ({self.kind})"
+
+    def save(self, *args, **kwargs):
+        # Instance-write guard mirroring ReturnRequest.save(): create and
+        # self-transitions pass; legal writers use _transition_refund.
+        update_fields = kwargs.get("update_fields")
+        if (
+            self.pk is not None
+            and not self._state.adding
+            and (update_fields is None or "status" in update_fields)
+        ):
+            stored = (
+                type(self)
+                ._default_manager.filter(pk=self.pk)
+                .values_list("status", flat=True)
+                .first()
+            )
+            if stored is not None and self.status != stored:
+                if self.status not in REFUND_ALLOWED_TRANSITIONS.get(stored, set()):
+                    raise ValueError(
+                        f"Refund #{self.pk} cannot move from '{stored}' to "
+                        f"'{self.status}'. Allowed from '{stored}': "
+                        f"{', '.join(sorted(REFUND_ALLOWED_TRANSITIONS.get(stored, set()))) or 'nothing'}."
+                    )
+        return super().save(*args, **kwargs)
+
+
+# The refund FSM table (asserted by orders.refunds._transition_refund and
+# by Refund.save above); lives beside the model like RETURN_ALLOWED_TRANSITIONS.
+REFUND_ALLOWED_TRANSITIONS = {
+    Refund.Status.PENDING: {Refund.Status.PROCESSED, Refund.Status.FAILED},
+    Refund.Status.FAILED: {Refund.Status.PENDING},
+    Refund.Status.PROCESSED: set(),
+}
 
 
 # ==================================

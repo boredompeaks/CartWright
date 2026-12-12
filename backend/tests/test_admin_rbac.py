@@ -342,7 +342,8 @@ class RoleAwareAdminSurfaceTests(ApiTestCase):
             quantity=1,
             subtotal=self.confirmed.total_amount,
         )
-        Order.objects.filter(pk=self.confirmed.pk).update(payment_status="captured")
+        self.confirmed.payment_status = "captured"
+        self.confirmed.save(update_fields=["payment_status"])
 
     def test_view_only_role_browses_but_cannot_change(self):
         self.client.force_login(make_role_user("support", "surf-support"))
