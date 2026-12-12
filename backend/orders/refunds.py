@@ -1205,7 +1205,11 @@ def _settle_refund(
         # crash window would lose the mail). Intent-first; cannot roll back.
         notifications.enqueue_durable(
             AuditEvent.EventType.REFUND_SETTLED,
-            {"order": order, "refund": refund},
+            {
+                "order": order,
+                "refund_amount": f"{refund.amount} {order.currency}",
+            },
+            occurrence=gateway_refund_id,
         )
         emit(
             REFUND_SETTLED,

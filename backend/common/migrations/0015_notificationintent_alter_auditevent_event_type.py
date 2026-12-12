@@ -4,34 +4,86 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('common', '0014_alter_auditevent_event_type_erased'),
+        ("common", "0014_alter_auditevent_event_type_erased"),
     ]
 
     operations = [
         migrations.CreateModel(
-            name='NotificationIntent',
+            name="NotificationIntent",
             fields=[
-                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
-                ('event_type', models.CharField(db_index=True, max_length=50)),
-                ('dedup_key', models.TextField(unique=True)),
-                ('payload', models.JSONField(blank=True, default=dict)),
-                ('status', models.CharField(choices=[('pending', 'Pending'), ('done', 'Done'), ('dead', 'Dead-lettered')], db_index=True, default='pending', max_length=10)),
-                ('attempts', models.PositiveIntegerField(default=0)),
-                ('last_error', models.TextField(blank=True, default='')),
-                ('created_at', models.DateTimeField(auto_now_add=True)),
-                ('updated_at', models.DateTimeField(auto_now=True)),
+                (
+                    "id",
+                    models.BigAutoField(
+                        auto_created=True,
+                        primary_key=True,
+                        serialize=False,
+                        verbose_name="ID",
+                    ),
+                ),
+                ("event_type", models.CharField(db_index=True, max_length=50)),
+                ("dedup_key", models.TextField(unique=True)),
+                ("payload", models.JSONField(blank=True, default=dict)),
+                (
+                    "status",
+                    models.CharField(
+                        choices=[
+                            ("pending", "Pending"),
+                            ("done", "Done"),
+                            ("dead", "Dead-lettered"),
+                        ],
+                        db_index=True,
+                        default="pending",
+                        max_length=10,
+                    ),
+                ),
+                ("attempts", models.PositiveIntegerField(default=0)),
+                ("last_error", models.TextField(blank=True, default="")),
+                ("created_at", models.DateTimeField(auto_now_add=True)),
+                ("updated_at", models.DateTimeField(auto_now=True)),
             ],
             options={
-                'verbose_name': 'Notification intent',
-                'verbose_name_plural': 'Notification intents',
-                'ordering': ('created_at', 'pk'),
+                "verbose_name": "Notification intent",
+                "verbose_name_plural": "Notification intents",
+                "ordering": ("created_at", "pk"),
             },
         ),
         migrations.AlterField(
-            model_name='auditevent',
-            name='event_type',
-            field=models.CharField(choices=[('order.created', 'Order created'), ('order.paid', 'Order paid'), ('order.shipped', 'Order shipped'), ('order.delivered', 'Order delivered'), ('order.cancelled', 'Order cancelled'), ('refund.settled', 'Refund settled'), ('return.approved', 'Return approved'), ('return.received', 'Return received'), ('payment.initiated', 'Payment intent created'), ('payment.signature_rejected', 'Payment signature rejected'), ('payment.order_not_found', 'Payment order not found'), ('payment.already_processed', 'Payment already processed'), ('payment.reference_mismatch', 'Payment reference mismatch'), ('payment.stock_conflict', 'Payment stock conflict'), ('payment.coupon_invalid', 'Payment coupon invalid'), ('payment.coupon_over_limit', 'Payment coupon over limit'), ('payment.verified', 'Payment verified'), ('auth.registered', 'Account registered'), ('auth.login', 'Login succeeded'), ('auth.login_failed', 'Login failed'), ('auth.throttled', 'Authentication request throttled'), ('auth.email_verified', 'Email verified'), ('auth.password_reset', 'Password reset'), ('auth.account_erased', 'Account erased'), ('catalogue.created', 'Catalogue item created'), ('catalogue.updated', 'Catalogue item updated'), ('catalogue.deleted', 'Catalogue item deleted'), ('staff.roles_updated', 'Staff roles updated')], db_index=True, max_length=50),
+            model_name="auditevent",
+            name="event_type",
+            field=models.CharField(
+                choices=[
+                    ("order.created", "Order created"),
+                    ("order.paid", "Order paid"),
+                    ("order.shipped", "Order shipped"),
+                    ("order.delivered", "Order delivered"),
+                    ("order.cancelled", "Order cancelled"),
+                    ("refund.settled", "Refund settled"),
+                    ("return.approved", "Return approved"),
+                    ("return.received", "Return received"),
+                    ("payment.initiated", "Payment intent created"),
+                    ("payment.signature_rejected", "Payment signature rejected"),
+                    ("payment.order_not_found", "Payment order not found"),
+                    ("payment.already_processed", "Payment already processed"),
+                    ("payment.reference_mismatch", "Payment reference mismatch"),
+                    ("payment.stock_conflict", "Payment stock conflict"),
+                    ("payment.coupon_invalid", "Payment coupon invalid"),
+                    ("payment.coupon_over_limit", "Payment coupon over limit"),
+                    ("payment.verified", "Payment verified"),
+                    ("auth.registered", "Account registered"),
+                    ("auth.login", "Login succeeded"),
+                    ("auth.login_failed", "Login failed"),
+                    ("auth.throttled", "Authentication request throttled"),
+                    ("auth.email_verified", "Email verified"),
+                    ("auth.password_reset", "Password reset"),
+                    ("auth.account_erased", "Account erased"),
+                    ("catalogue.created", "Catalogue item created"),
+                    ("catalogue.updated", "Catalogue item updated"),
+                    ("catalogue.deleted", "Catalogue item deleted"),
+                    ("staff.roles_updated", "Staff roles updated"),
+                ],
+                db_index=True,
+                max_length=50,
+            ),
         ),
     ]

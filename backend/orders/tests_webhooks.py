@@ -1856,6 +1856,51 @@ class RefundEventTests(WebhookTestCase):
         self.assertIsNotNone(order.refunded_at)
         self.assertEqual(order.refundable_remaining, Decimal("0.00"))
 
+    def test_refund_webhook_enqueues_settled_mail_once(self):
+        # Issue #110 (Devin #194): a webhook-recorded (out-of-band) refund
+        # mails the customer too, exactly once across redeliveries.
+        from common import notifications as _notifications
+        from common.models import NotificationOutbox
+        from django.core import mail as _mail
+
+        order = self.make_pending_order(gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+        body = {
+            "event": "payment.refunded",
+            "payload": {
+                "refund": {
+                    "entity": {
+                        "id": "rfnd_TEST1",
+                        "payment_id": "pay_TEST9",
+                        "amount": 120050,
+                        "status": "processed",
+                    }
+                }
+            },
+        }
+        self.deliver(body)
+        rows = NotificationOutbox.objects.filter(event_type="refund.settled")
+        self.assertEqual(rows.count(), 1)
+        self.assertEqual(rows.get().payload["order"]["pk"], order.pk)
+        # Redelivery under a new event id (payload varied so the handler
+        # re-runs): still one row (gateway-id dedup).
+        import copy
+
+        body2 = copy.deepcopy(body)
+        body2["payload"]["refund"]["entity"]["created_at"] = 1893456000
+        self.deliver(body2, event_id="evt_TEST0002")
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="refund.settled").count(), 1
+        )
+        self.assertEqual(_notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(_mail.outbox), 1)
+        self.assertEqual(
+            _mail.outbox[0].subject,
+            f"Your Cartwright order {order.order_number} refund has been settled",
+        )
+
     def test_a_refund_in_the_wrong_currency_is_refused_and_books_nothing(self):
         # C6: a present entity currency that is not the order's is a
         # different debt - REFUSED recorded, zero Refund rows.

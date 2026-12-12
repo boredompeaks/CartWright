@@ -1,7 +1,7 @@
 Your refund has been settled!
 
 Order number: {{ order.order_number }}
-{% if refund %}Refund amount: {{ refund.amount }} {{ order.currency }}
+{% if refund_amount %}Refund amount: {{ refund_amount }}
 {% endif %}{% if is_guest %}
 Track your order at {{ frontend_url }}/track-order using your order number and the guest token from checkout.
 {% else %}

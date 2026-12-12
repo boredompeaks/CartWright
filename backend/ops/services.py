@@ -228,11 +228,12 @@ def notifications_dead_letter_count() -> int:
     """Dead outbox rows + dead durable intents (issue #110 R3, reported only)."""
     from common.models import NotificationIntent, NotificationOutbox
 
-    return NotificationOutbox.objects.filter(
-        status=NotificationOutbox.Status.DEAD
-    ).count() + NotificationIntent.objects.filter(
-        status=NotificationIntent.Status.DEAD
-    ).count()
+    return (
+        NotificationOutbox.objects.filter(status=NotificationOutbox.Status.DEAD).count()
+        + NotificationIntent.objects.filter(
+            status=NotificationIntent.Status.DEAD
+        ).count()
+    )
 
 
 def get_health() -> dict:

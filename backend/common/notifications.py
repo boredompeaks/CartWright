@@ -78,6 +78,7 @@ def _send_order_status(context, template_name, subject, *, event_label):
             # token-bound tracking form instead (never the token itself).
             "is_guest": order.user_id is None,
             "refund": context.get("refund"),
+            "refund_amount": context.get("refund_amount"),
             "return_request": context.get("return_request"),
         },
         subject.format(order_number=order.order_number),
@@ -413,19 +414,27 @@ def _intent_max_attempts():
 
 
 def _record_intent_failure(intent, error):
-    """Count one failed enqueue attempt; dead-letter at the bound + alert."""
+    """Count one failed attempt; dead-letter at the bound + alert. Never raises
+    into the caller's money transaction (Devin #194): a bookkeeping failure is
+    logged and the intent simply stays PENDING for the next replay."""
     attempts = intent.attempts + 1
     exhausted = attempts >= _intent_max_attempts()
-    with transaction.atomic():
-        NotificationIntent.objects.filter(pk=intent.pk).update(
-            attempts=attempts,
-            last_error=_error_text(error),
-            status=(
-                NotificationIntent.Status.DEAD
-                if exhausted
-                else NotificationIntent.Status.PENDING
-            ),
+    try:
+        with transaction.atomic():
+            NotificationIntent.objects.filter(pk=intent.pk).update(
+                attempts=attempts,
+                last_error=_error_text(error),
+                status=(
+                    NotificationIntent.Status.DEAD
+                    if exhausted
+                    else NotificationIntent.Status.PENDING
+                ),
+            )
+    except Exception:
+        logger.exception(
+            "notification intent failure could not be recorded pk=%s", intent.pk
         )
+        return "failed"
     if exhausted:
         logger.error(
             "notification intent dead-lettered pk=%s event=%s attempts=%d error=%s",
@@ -434,7 +443,12 @@ def _record_intent_failure(intent, error):
             attempts,
             _error_text(error),
         )
-        _alert_dead_letter(intent.pk, intent.event_type, attempts, error)
+        try:
+            _alert_dead_letter(intent.pk, intent.event_type, attempts, error)
+        except Exception:
+            logger.exception(
+                "notification intent dead-letter alert failed pk=%s", intent.pk
+            )
         return "dead"
     logger.warning(
         "notification intent enqueue failed, will replay pk=%s event=%s attempt=%d error=%s",
@@ -444,6 +458,20 @@ def _record_intent_failure(intent, error):
         _error_text(error),
     )
     return "failed"
+
+
+def _mark_intent_done(intent):
+    """Stamp DONE; never raises. A failed stamp leaves PENDING, and replay's
+    outbox dedup makes the retry harmless (no second mail)."""
+    try:
+        with transaction.atomic():
+            NotificationIntent.objects.filter(pk=intent.pk).update(
+                status=NotificationIntent.Status.DONE, last_error=""
+            )
+    except Exception:
+        logger.exception("notification intent DONE stamp failed pk=%s", intent.pk)
+        return False
+    return True
 
 
 def _attempt_intent(intent, context):
@@ -499,10 +527,7 @@ def enqueue_durable(event_type, context=None, occurrence=None):
         )
         _record_intent_failure(intent, exc)
         return intent
-    with transaction.atomic():
-        NotificationIntent.objects.filter(pk=intent.pk).update(
-            status=NotificationIntent.Status.DONE, last_error=""
-        )
+    _mark_intent_done(intent)
     return intent
 
 
@@ -530,11 +555,8 @@ def replay_pending_notification_intents(batch_size=None):
             else:
                 failed += 1
             continue
-        delivered += 1
-        with transaction.atomic():
-            NotificationIntent.objects.filter(pk=intent.pk).update(
-                status=NotificationIntent.Status.DONE, last_error=""
-            )
+        if _mark_intent_done(intent):
+            delivered += 1
     return IntentReplayResult(
         examined=examined, delivered=delivered, failed=failed, dead=dead
     )

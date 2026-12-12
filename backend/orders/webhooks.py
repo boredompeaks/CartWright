@@ -965,6 +965,16 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
         )
         if refund_row is None:
             continue
+        # Issue #110 (Devin #194): early-recorded refunds mail once their
+        # payment binds; gateway-id occurrence dedups vs the seam/webhook.
+        notifications.enqueue_durable(
+            AuditEvent.EventType.REFUND_SETTLED,
+            {
+                "order": order,
+                "refund_amount": f"{refund_row.amount} {order.currency}",
+            },
+            occurrence=provider_refund_id,
+        )
         reconciled = True
         if recorded.order_id != order.id:
             recorded.order = order
@@ -1068,6 +1078,16 @@ def _apply_refunded(event, body):
         payment_fields = apply_refund_to_payment(order, now=timezone.now())
         if payment_fields:
             order.save(update_fields=payment_fields)
+        # Issue #110 (Devin #194): webhook-recorded refunds mail too; the
+        # gateway id occurrence dedups against the seam's own settlement.
+        notifications.enqueue_durable(
+            AuditEvent.EventType.REFUND_SETTLED,
+            {
+                "order": order,
+                "refund_amount": f"{refund_row.amount} {order.currency}",
+            },
+            occurrence=gateway_refund_id,
+        )
         logger.info(
             "Refund webhook %s: recorded refund %s (%s) against order %s.",
             event.event_id,

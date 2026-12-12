@@ -92,7 +92,7 @@ class RefundSettledNotificationTests(ApiTestCase):
         rows = NotificationOutbox.objects.filter(event_type="refund.settled")
         self.assertEqual(rows.count(), 1)
         row = rows.get()
-        self.assertEqual(row.payload["refund"]["pk"], receipt.refund.pk)
+        self.assertTrue(row.payload["refund_amount"].startswith("100.00 "))
         self.assertEqual(row.payload["order"]["pk"], order.pk)
         self.assertEqual(
             NotificationIntent.objects.get().status, NotificationIntent.Status.DONE
@@ -228,7 +228,9 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertEqual(
             notifications.replay_pending_notification_intents().delivered, 1
         )
-        self.assertEqual(notifications.replay_pending_notification_intents().examined, 0)
+        self.assertEqual(
+            notifications.replay_pending_notification_intents().examined, 0
+        )
         self.assertEqual(NotificationOutbox.objects.count(), 1)
         self.assertEqual(notifications.drain_notifications().sent, 1)
         self.assertEqual(len(mail.outbox), 1)
@@ -252,7 +254,9 @@ class DurableIntentReplayTests(ApiTestCase):
             self.assertTrue(row.last_error.startswith("NotificationPayloadError:"))
         self.assertEqual(NotificationOutbox.objects.count(), 0)
         with mock.patch("ops.alerts.notify_background_job_failure") as alert:
-            results = [notifications.replay_pending_notification_intents() for _ in range(3)]
+            results = [
+                notifications.replay_pending_notification_intents() for _ in range(3)
+            ]
             self.assertEqual([r.dead for r in results], [0, 0, 0])
             with self.assertLogs("common.notifications", level="ERROR") as logs:
                 final = notifications.replay_pending_notification_intents()
@@ -270,7 +274,9 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertEqual(alert.call_count, 2)
         self.assertIn("dead-lettered", alert.call_args.args[0])
         self.assertEqual(NotificationOutbox.objects.count(), 0)
-        self.assertEqual(notifications.replay_pending_notification_intents().examined, 0)
+        self.assertEqual(
+            notifications.replay_pending_notification_intents().examined, 0
+        )
 
     def test_intent_bound_setting_and_write_failure(self):
         from django.test import override_settings
@@ -371,9 +377,7 @@ class DurableIntentReplayTests(ApiTestCase):
         done_pass = notifications.replay_pending_notification_intents()
         self.assertEqual(done_pass.delivered, done_pass.examined)
         self.assertEqual(done_pass.failed, 0)
-        for row in NotificationIntent.objects.filter(
-            event_type="order.shipped"
-        ):
+        for row in NotificationIntent.objects.filter(event_type="order.shipped"):
             row.refresh_from_db()
             if row.status == NotificationIntent.Status.DONE:
                 self.assertEqual(row.last_error, "")
@@ -410,11 +414,64 @@ class DurableIntentReplayTests(ApiTestCase):
                     captured.update(context)
 
                 with mock.patch.object(notifications, "send_email", fake_send):
-                    notifications._EVENT_HANDLERS[event_type](
-                        {"order": order, **extra}
-                    )
+                    notifications._EVENT_HANDLERS[event_type]({"order": order, **extra})
                 for key, value in extra.items():
                     self.assertIs(captured[key], value)
+
+    def test_bookkeeping_failures_never_raise_into_caller(self):
+        # Devin #194: DONE-stamp and failure-record writes failing must not
+        # escape enqueue_durable into the caller's money transaction.
+        from django.db.models.query import QuerySet
+
+        buyer = self.make_user("dur-book")
+        order = _order(buyer, number="ORD-110-BOOK")
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("outbox down")
+        ):
+            intent = notifications.enqueue_durable(
+                AuditEvent.EventType.ORDER_PAID, {"order": order}
+            )
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
+        # DONE stamp fails: enqueue succeeded (outbox row exists), no raise,
+        # intent stays PENDING; replay then marks DONE with no second row.
+        with mock.patch.object(
+            QuerySet, "update", side_effect=RuntimeError("statement timeout")
+        ):
+            again = notifications.enqueue_durable(
+                AuditEvent.EventType.ORDER_PAID, {"order": order}
+            )
+        self.assertEqual(again.pk, intent.pk)
+        again.refresh_from_db()
+        self.assertEqual(again.status, NotificationIntent.Status.PENDING)
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="order.paid").count(), 1
+        )
+        self.assertEqual(
+            notifications.replay_pending_notification_intents().delivered, 1
+        )
+        again.refresh_from_db()
+        self.assertEqual(again.status, NotificationIntent.Status.DONE)
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="order.paid").count(), 1
+        )
+        # Failure-record fails: enqueue raises AND the bookkeeping update
+        # raises; enqueue_durable still returns the intent, never raises.
+        order2 = _order(buyer, number="ORD-110-BOOK2")
+        with (
+            mock.patch.object(
+                notifications, "enqueue", side_effect=RuntimeError("outbox down")
+            ),
+            mock.patch.object(
+                QuerySet, "update", side_effect=RuntimeError("statement timeout")
+            ),
+        ):
+            failed_intent = notifications.enqueue_durable(
+                AuditEvent.EventType.ORDER_PAID, {"order": order2}
+            )
+        self.assertIsNotNone(failed_intent)
+        failed_intent.refresh_from_db()
+        self.assertEqual(failed_intent.status, NotificationIntent.Status.PENDING)
 
     def test_health_dead_letter_count_literal(self):
         from ops.services import get_health
