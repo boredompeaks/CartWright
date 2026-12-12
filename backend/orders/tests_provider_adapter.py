@@ -37,6 +37,7 @@ from orders import provider, webhooks
 from orders.provider import (
     PaymentRecord,
     ProviderAdapter,
+    RefundRecord,
     ProviderMismatch,
     ProviderPaymentNotFound,
     ProviderRefundNotFound,
@@ -464,6 +465,18 @@ class RazorpayAdapterFakeSdkTests(SimpleTestCase):
         with self.assertRaises(ProviderUnavailable) as caught:
             self.adapter.create_refund("pay_1", 1000, "k-1234567890")
         self.assertEqual(str(caught.exception), "GatewayError: down")
+
+    def test_the_refund_record_is_frozen(self):
+        record = RefundRecord(
+            id="rfnd_1",
+            payment_id="pay_1",
+            amount_minor=1000,
+            currency="INR",
+            status="processed",
+            raw={},
+        )
+        with self.assertRaises(FrozenInstanceError):
+            record.status = "pending"
 
     def test_fetch_refund_translates_the_raw_object_verbatim(self):
         raw = {
