@@ -435,6 +435,49 @@ class DurableIntentReplayTests(ApiTestCase):
             down = get_health()
         self.assertEqual(down["checks"]["notification_dead_letters"], 0)
 
+    def test_immediate_success_clears_prior_error(self):
+        buyer = self.make_user("dur-clear")
+        order = _order(buyer, number="ORD-110-CLEAR")
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("outbox down")
+        ):
+            intent = notifications.enqueue_durable(
+                AuditEvent.EventType.ORDER_PAID, {"order": order}
+            )
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
+        self.assertNotEqual(intent.last_error, "")
+        again = notifications.enqueue_durable(
+            AuditEvent.EventType.ORDER_PAID, {"order": order}
+        )
+        self.assertEqual(again.pk, intent.pk)
+        again.refresh_from_db()
+        self.assertEqual(again.status, NotificationIntent.Status.DONE)
+        self.assertEqual(again.last_error, "")
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="order.paid").count(), 1
+        )
+
+    def test_replay_counters_two_in_one_pass(self):
+        buyer = self.make_user("dur-two")
+        orders = [_order(buyer, number=f"ORD-110-TWO{i}") for i in range(2)]
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("outbox down")
+        ):
+            for order in orders:
+                notifications.enqueue_durable(
+                    AuditEvent.EventType.ORDER_DELIVERED, {"order": order}
+                )
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("still down")
+        ):
+            failed_pass = notifications.replay_pending_notification_intents()
+        self.assertEqual(
+            (failed_pass.examined, failed_pass.failed, failed_pass.dead), (2, 2, 0)
+        )
+        done_pass = notifications.replay_pending_notification_intents()
+        self.assertEqual((done_pass.examined, done_pass.delivered), (2, 2))
+
     def test_new_events_have_handlers_and_templates_render(self):
         for event_type, template in [
             (AuditEvent.EventType.REFUND_SETTLED, "refund_settled"),
