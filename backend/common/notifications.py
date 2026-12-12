@@ -482,7 +482,10 @@ def _attempt_intent(intent, context):
         raise NotificationPayloadError(intent.last_error)
     if _EVENT_HANDLERS.get(intent.event_type) is None:
         raise LookupError(f"no notification registered for {intent.event_type!r}")
-    enqueue(intent.event_type, context)
+    if intent.occurrence:
+        enqueue(intent.event_type, context, occurrence=intent.occurrence)
+    else:
+        enqueue(intent.event_type, context)
 
 
 def enqueue_durable(event_type, context=None, occurrence=None):
@@ -508,6 +511,7 @@ def enqueue_durable(event_type, context=None, occurrence=None):
                     "event_type": str(event_type),
                     "payload": payload,
                     "last_error": poison,
+                    "occurrence": str(occurrence) if occurrence is not None else None,
                 },
             )
     except Exception:

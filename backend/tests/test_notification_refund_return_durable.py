@@ -50,7 +50,7 @@ class RefundSettledNotificationTests(ApiTestCase):
         self.finance.is_staff = True
         self.finance.save(update_fields=["is_staff"])
 
-    def _settle(self, order, amount="100.00"):
+    def _settle(self, order, amount="100.00", gateway_id="rfnd_DUR110"):
         refund = Refund.objects.create(
             order=order,
             amount=Decimal(amount),
@@ -68,7 +68,7 @@ class RefundSettledNotificationTests(ApiTestCase):
                 remaining=order.refundable_remaining,
                 replayed=False,
             ),
-            gateway_refund_id="rfnd_DUR110",
+            gateway_refund_id=gateway_id,
             request=request,
             source="test",
             on_settled=None,
@@ -108,6 +108,33 @@ class RefundSettledNotificationTests(ApiTestCase):
         self.assertIn("Your refund has been settled!", msg.body)
         self.assertIn(f"Order number: {order.order_number}", msg.body)
         self.assertIn("Refund amount: 100.00", msg.body)
+
+    def test_two_equal_refunds_two_mails_replay_and_echo_still_one_each(self):
+        # Devin #194: occurrence distinguishes equal-value refunds end to end.
+        buyer = self.make_user("dur-two-refunds")
+        order = self._captured(buyer)
+        self._settle(order, gateway_id="rfnd_A110")
+        self._settle(order, gateway_id="rfnd_B110")
+        rows = NotificationOutbox.objects.filter(event_type="refund.settled")
+        self.assertEqual(rows.count(), 2)
+        self.assertEqual(
+            NotificationIntent.objects.filter(event_type="refund.settled").count(),
+            2,
+        )
+        # Replays/echoes for either gateway id add nothing.
+        self.assertEqual(
+            notifications.replay_pending_notification_intents().examined, 0
+        )
+        notifications.enqueue_durable(
+            AuditEvent.EventType.REFUND_SETTLED,
+            {"order": order, "refund_amount": "100.00 INR"},
+            occurrence="rfnd_A110",
+        )
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="refund.settled").count(), 2
+        )
+        self.assertEqual(notifications.drain_notifications().sent, 2)
+        self.assertEqual(len(mail.outbox), 2)
 
     def test_settle_enqueue_failure_still_settles_then_replays_once(self):
         buyer = self.make_user("dur-buyer2")
