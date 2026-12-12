@@ -683,6 +683,7 @@ def issue_refund(
         request=request,
         source=source,
         on_settled=on_settled,
+        attempts=3,
     )
 
 

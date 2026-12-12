@@ -1418,6 +1418,7 @@ def _place_order(request, idempotency_key):
         request,
         unit_prices,
         line_variants,
+        attempts=3,
     )
 
 
