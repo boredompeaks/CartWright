@@ -173,6 +173,12 @@ def transition_return(request, return_request, *, from_status, to_status):
                     f"Return request #{return_request.pk} was already moved "
                     f"from '{from_status}'; reload it and try again."
                 )
+        if to_status == ReturnStatus.APPROVED:
+            # Re-saving an APPROVED return re-drives its stranded refund
+            # (approval hook runs only on the REQUESTED edge); outside the
+            # row lock so the gateway call never parks it.
+            redrive_approved_return_refund(locked, request=request)
+            locked.refresh_from_db()
         return locked
 
     transition = ReturnTransition(

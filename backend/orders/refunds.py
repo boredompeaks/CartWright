@@ -569,6 +569,86 @@ def _audit_expired_reopen_blocked(request, refund, order, detail):
         )
 
 
+class _ExpiredRowChanged(Exception):
+    """The expired row moved between provider verification and recovery."""
+
+
+def _echo_candidate(order, expired):
+    """The keyless PROCESSED webhook echo a lost response may have left.
+
+    Candidate only: the caller still verifies its provider id at the
+    provider. Keyed rows are excluded — they are independent attempts
+    whose replay row and return links must never be coalesced away.
+    """
+    if expired.gateway_refund_id:
+        return None
+    echo = (
+        Refund.objects.filter(
+            order=order,
+            status=Refund.Status.PROCESSED,
+            amount=expired.amount,
+            gateway_refund_id__isnull=False,
+            created_at__gte=expired.created_at,
+            idempotency_key__isnull=True,
+        )
+        .order_by("id")
+        .first()
+    )
+    if echo is None:
+        return None
+    return echo.pk, echo.gateway_refund_id
+
+
+def _recover_and_settle(
+    *, expired, order, echo_pk, gateway_refund_id, request, source, on_settled
+):
+    """Coalesce a verified echo and settle the attempt in one transaction.
+
+    A crash or deadlock anywhere rolls the echo delete back, so the
+    PROCESSED ledger row accounting for moved money can never vanish
+    alone; the order lock is taken first (reserve_refund's lock order).
+    """
+
+    def _once():
+        with transaction.atomic():
+            locked_order = Order.objects.select_for_update().get(pk=order.pk)
+            expired.refresh_from_db()
+            if echo_pk is not None:
+                logger.info(
+                    "Refund %s recovery coalescing webhook echo %s "
+                    "(gateway %s) onto the expired attempt.",
+                    expired.pk,
+                    echo_pk,
+                    gateway_refund_id,
+                )
+                Refund.objects.filter(pk=echo_pk).delete()
+            updated = _transition_refund(
+                expired,
+                Refund.Status.PENDING,
+                expected_from=Refund.Status.FAILED,
+                attestation="expired_reopen_verified",
+                gateway_refund_id=gateway_refund_id,
+                reserved_until=timezone.now() + RESERVATION_TTL,
+                failure_code=None,
+            )
+            if updated != 1:
+                raise _ExpiredRowChanged
+            return _settle_refund(
+                reservation=_Reservation(
+                    refund=expired,
+                    order=locked_order,
+                    remaining=locked_order.refundable_remaining,
+                    replayed=False,
+                ),
+                gateway_refund_id=gateway_refund_id,
+                request=request,
+                source=source,
+                on_settled=on_settled,
+            )
+
+    return with_deadlock_retries(_once, attempts=3)
+
+
 def _verify_expired_reopen(
     *, request, order_id, idempotency_key, source, on_settled, amount=None
 ):
@@ -607,26 +687,13 @@ def _verify_expired_reopen(
         return None, False
     # Lost-response recovery (#189 Devin): with #168 the webhook echo lands
     # as its own PROCESSED row while this reservation never learned the
-    # provider id. A same-amount PROCESSED echo at/after the attempt is a
-    # candidate only — the fetch + clean binding below verify it at the
-    # provider before any coalesce, never amount alone.
+    # provider id. A keyless same-amount echo is a candidate only — the
+    # fetch + clean binding below verify it before any coalesce.
     echo_pk = None
     echo_gateway_id = None
-    if not expired.gateway_refund_id:
-        echo = (
-            Refund.objects.filter(
-                order=order,
-                status=Refund.Status.PROCESSED,
-                amount=expired.amount,
-                gateway_refund_id__isnull=False,
-                created_at__gte=expired.created_at,
-            )
-            .order_by("id")
-            .first()
-        )
-        if echo is not None:
-            echo_pk = echo.pk
-            echo_gateway_id = echo.gateway_refund_id
+    candidate = _echo_candidate(order, expired)
+    if candidate is not None:
+        echo_pk, echo_gateway_id = candidate
     try:
         record = get_provider_adapter().fetch_refund(
             order.razorpay_payment_id,
@@ -676,54 +743,16 @@ def _verify_expired_reopen(
                     code="conflict",
                 )
 
-        # One transaction for echo-coalesce + transition + settle: a crash
-        # or deadlock anywhere rolls the echo delete back, so the PROCESSED
-        # ledger row accounting for the moved money can never vanish alone.
-        class _ExpiredRowChanged(Exception):
-            pass
-
-        def _recover_and_settle():
-            with transaction.atomic():
-                # Order lock first, matching reserve_refund's lock order
-                # (order, then refund rows) so concurrent reservations
-                # cannot deadlock against the echo delete below.
-                locked_order = Order.objects.select_for_update().get(pk=order.pk)
-                expired.refresh_from_db()
-                if echo_pk is not None:
-                    logger.info(
-                        "Refund %s recovery coalescing webhook echo %s "
-                        "(gateway %s) onto the expired attempt.",
-                        expired.pk,
-                        echo_pk,
-                        gateway_refund_id,
-                    )
-                    Refund.objects.filter(pk=echo_pk).delete()
-                updated = _transition_refund(
-                    expired,
-                    Refund.Status.PENDING,
-                    expected_from=Refund.Status.FAILED,
-                    attestation="expired_reopen_verified",
-                    gateway_refund_id=gateway_refund_id,
-                    reserved_until=timezone.now() + RESERVATION_TTL,
-                    failure_code=None,
-                )
-                if updated != 1:
-                    raise _ExpiredRowChanged
-                return _settle_refund(
-                    reservation=_Reservation(
-                        refund=expired,
-                        order=locked_order,
-                        remaining=locked_order.refundable_remaining,
-                        replayed=False,
-                    ),
-                    gateway_refund_id=gateway_refund_id,
-                    request=request,
-                    source=source,
-                    on_settled=on_settled,
-                )
-
         try:
-            receipt = with_deadlock_retries(_recover_and_settle, attempts=3)
+            receipt = _recover_and_settle(
+                expired=expired,
+                order=order,
+                echo_pk=echo_pk,
+                gateway_refund_id=gateway_refund_id,
+                request=request,
+                source=source,
+                on_settled=on_settled,
+            )
         except _ExpiredRowChanged:
             detail = "the expired row changed concurrently during verification"
             _audit_expired_reopen_blocked(request, expired, order, detail)

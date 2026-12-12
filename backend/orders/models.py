@@ -569,7 +569,6 @@ class Order(models.Model):
             update_fields is not None and "payment_status" in update_fields
         )
         _status_written = update_fields is None or "status" in update_fields
-        _stored_status_snapshot = None
         if self.pk is not None and not adding and (_status_written or _payment_written):
             stored_row = (
                 type(self)
@@ -579,7 +578,6 @@ class Order(models.Model):
             )
             if stored_row is not None:
                 stored_status, stored_payment = stored_row
-                _stored_status_snapshot = stored_status
                 if _status_written and not transition_allowed(
                     stored_status, self.status
                 ):
@@ -596,17 +594,12 @@ class Order(models.Model):
                     )
         status_is_written = update_fields is None or "status" in update_fields
         if self.pk is not None and status_is_written:
-            # Reuse the edge guard's stored-row read when it already ran.
-            previous_status = _stored_status_snapshot
-            if previous_status is None and not (
-                self.pk is not None and not adding and _status_written
-            ):
-                previous_status = (
-                    type(self)
-                    ._default_manager.filter(pk=self.pk)
-                    .values_list("status", flat=True)
-                    .first()
-                )
+            previous_status = (
+                type(self)
+                ._default_manager.filter(pk=self.pk)
+                .values_list("status", flat=True)
+                .first()
+            )
             if previous_status is not None and previous_status != self.status:
                 stamped = self.stamp_fulfilment_event(self.status)
                 if stamped and update_fields is not None:

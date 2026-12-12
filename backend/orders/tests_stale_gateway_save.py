@@ -269,8 +269,10 @@ class MutatedGatewayFullSaveTests(OrderTestBase):
         with CaptureQueriesContext(connection) as captured:
             deferred.save()
         # Bound is the pre-delta4 count (deferred fields materialise during
-        # UPDATE prep); delta4's in-memory check must add no queries.
-        self.assertLessEqual(len(captured.captured_queries), 29)
+        # UPDATE prep) plus one: the #66 edge guard reads the stored
+        # status/payment row on a full save (snapshot reuse was deleted as
+        # unreachable — auditor round 2), so +1 is the honest bound.
+        self.assertLessEqual(len(captured.captured_queries), 30)
         fresh = Order.objects.get(pk=order.pk)
         self.assertEqual(fresh.city, "DeferredCity")
         self.assertEqual(fresh.razorpay_order_id, "order_DEFER1")

@@ -575,8 +575,16 @@ class SettleRecheckAndForceTests(RefundFSMBase):
             failure_code=Refund.FailureCode.PROVIDER_REFUSED,
         )
         pending.refresh_from_db()
-        with self.assertLogs("orders.refunds", level="CRITICAL"):
+        with self.assertLogs("orders.refunds", level="CRITICAL") as logs:
             receipt = self._settle(pending, order, "rfnd_FORCE2")
+        self.assertTrue(
+            any(
+                f"Refund {pending.pk} settled at the gateway but its reservation "
+                "was not PENDING (matched 0 rows); forcing PROCESSED with "
+                "gateway id rfnd_FORCE2." in line
+                for line in logs.output
+            )
+        )
         self.assertEqual(receipt.refund.status, "processed")
         entry = LogEntry.objects.get(
             content_type=ContentType.objects.get_for_model(Refund),
@@ -600,6 +608,7 @@ class SettleRecheckAndForceTests(RefundFSMBase):
             )
         )
         self.assertFalse(receipt.replayed)
+        self.assertEqual(receipt.refund.pk, ghost.pk)
         self.assertEqual(
             LogEntry.objects.filter(
                 content_type=ContentType.objects.get_for_model(Refund),
@@ -1158,3 +1167,374 @@ class LostResponseRecoveryTests(RefundFSMBase):
         self.assertEqual(receipt.refund.status, "processed")
         self.assertFalse(Refund.objects.filter(pk=echo.pk).exists())
         self.assertEqual(Refund.objects.filter(order=order).count(), 1)
+
+
+@tag("orders")
+class Round3PinTests(RefundFSMBase):
+    def test_keyed_echo_is_never_coalesced_or_deleted(self):
+        # Blocker 1: a keyed independent PROCESSED refund keeps its replay
+        # row, return link, and the attempt refuses loudly on balance.
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        order = self.captured_order(total="900.00")
+        ret = ReturnRequest.objects.create(
+            order=order, reason_code="damaged", status=ReturnRequest.Status.APPROVED
+        )
+        reservation = reserve_refund(
+            self.request_by(),
+            order_id=order.pk,
+            amount=Decimal("900.00"),
+            reason="Lost full",
+            idempotency_key="lost-keyed-1",
+        ).refund
+        keyed = Refund.objects.create(
+            order=order,
+            amount=Decimal("900.00"),
+            reason="Independent refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_KEYED1",
+            idempotency_key="independent-key",
+            actor=self.finance,
+        )
+        ret.refund = keyed
+        ret.save(update_fields=["refund"])
+        Refund.objects.filter(pk=reservation.pk).update(
+            reserved_until=timezone.now() - timedelta(seconds=1)
+        )
+        with self.assertLogs(
+            "orders.management.commands.sweep_refund_reservations", level="WARNING"
+        ):
+            call_command("sweep_refund_reservations", stdout=StringIO())
+
+        class NotFoundAdapter:
+            def fetch_refund(self, payment_id, gateway_refund_id):
+                if gateway_refund_id is None:
+                    raise ProviderRefundNotFound("none")
+                raise AssertionError("keyed echo id must never be fetched here")
+
+        with mock.patch(
+            "orders.refunds.get_provider_adapter", return_value=NotFoundAdapter()
+        ):
+            with self.assertRaises(RefundRefused) as caught:
+                issue_refund(
+                    self.request_by(),
+                    order_id=order.pk,
+                    reason="Retry",
+                    source="test",
+                    idempotency_key="lost-keyed-1",
+                )
+        self.assertEqual(
+            caught.exception.message, "Order has no refundable balance left"
+        )
+        keyed.refresh_from_db()
+        self.assertEqual(keyed.status, "processed")
+        self.assertEqual(keyed.gateway_refund_id, "rfnd_KEYED1")
+        self.assertEqual(keyed.idempotency_key, "independent-key")
+        ret.refresh_from_db()
+        self.assertEqual(ret.refund_id, keyed.pk)
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, "failed")
+        self.assertEqual(reservation.failure_code, "reservation_expired")
+        self.assertEqual(Refund.refunded_total(order), Decimal("900.00"))
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def test_multi_column_qs_refusal_messages_are_exact(self):
+        order = self.captured_order()
+        with self.assertRaises(ValueError) as caught:
+            Order.objects.filter(pk=order.pk).update(
+                status="confirmed",
+                payment_status="captured",
+                fulfilment_status="fulfilled",
+            )
+        self.assertEqual(
+            str(caught.exception),
+            "Order queryset update() refuses lifecycle column(s) "
+            "status, payment_status, fulfilment_status; move them through "
+            "an instance save() on a locked row, which checks the state machine.",
+        )
+        with self.assertRaises(ValueError) as caught:
+            Order.objects.bulk_update(
+                [order], ["fulfilment_status", "payment_status", "status"]
+            )
+        self.assertEqual(
+            str(caught.exception),
+            "Order queryset bulk_update() refuses lifecycle column(s) "
+            "status, payment_status, fulfilment_status; move them through "
+            "an instance save() on a locked row, which checks the state machine.",
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "captured")
+
+    def test_refund_save_update_fields_status_illegal_edge(self):
+        order = self.captured_order()
+        row = self.refund_row(order, status=Refund.Status.PROCESSED)
+        row.status = Refund.Status.PENDING
+        with self.assertRaises(ValueError) as caught:
+            row.save(update_fields=["status"])
+        self.assertEqual(
+            str(caught.exception),
+            f"Refund #{row.pk} cannot move from 'processed' to 'pending'. "
+            "Allowed from 'processed': nothing.",
+        )
+        row.refresh_from_db()
+        self.assertEqual(row.status, "processed")
+
+    def test_refund_save_on_deleted_row_skips_guard_then_django_errors(self):
+        from django.db import DatabaseError
+
+        order = self.captured_order()
+        row = self.refund_row(order, status=Refund.Status.PROCESSED)
+        Refund.objects.filter(pk=row.pk).delete()
+        row.status = Refund.Status.PENDING
+        # Stored row is gone: the guard's stored-is-None branch skips it,
+        # and Django's own update_fields write reports zero rows affected.
+        from django.db import transaction
+
+        with transaction.atomic():
+            with self.assertRaises(DatabaseError) as caught:
+                row.save(update_fields=["status"])
+        self.assertIn(
+            "Save with update_fields did not affect any rows.", str(caught.exception)
+        )
+        self.assertFalse(Refund.objects.filter(pk=row.pk).exists())
+
+    def test_upsert_failed_row_and_pending_adopt_both_settle(self):
+        from orders.webhooks import _upsert_refund
+
+        order = self.captured_order(total="900.00")
+        failed = self.refund_row(
+            order,
+            amount="200.00",
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.PROVIDER_REFUSED,
+            gateway_refund_id="rfnd_UPSERT1",
+            reserved_until=timezone.now() + timedelta(minutes=5),
+        )
+        out = _upsert_refund(
+            order=order,
+            gateway_refund_id="rfnd_UPSERT1",
+            amount=Decimal("200.00"),
+            event_id="evt_UPSERT1",
+        )
+        self.assertEqual(out.pk, failed.pk)
+        out.refresh_from_db()
+        self.assertEqual(out.status, "processed")
+        self.assertEqual(out.gateway_refund_id, "rfnd_UPSERT1")
+        self.assertIsNone(out.reserved_until)
+        self.assertIsNone(out.failure_code)
+
+        pending = self.refund_row(order, amount="300.00")
+        out2 = _upsert_refund(
+            order=order,
+            gateway_refund_id="rfnd_UPSERT2",
+            amount=Decimal("300.00"),
+            event_id="evt_UPSERT2",
+        )
+        self.assertEqual(out2.pk, pending.pk)
+        out2.refresh_from_db()
+        self.assertEqual(out2.status, "processed")
+        self.assertEqual(out2.gateway_refund_id, "rfnd_UPSERT2")
+
+    def test_verify_with_no_expired_row_never_fetches(self):
+        order = self.captured_order()
+        self.refund_row(
+            order,
+            amount="100.00",
+            idempotency_key="fsm-pending-only",
+            reserved_until=timezone.now() + timedelta(minutes=5),
+        )
+
+        class ExplodingAdapter:
+            def fetch_refund(self, payment_id, gateway_refund_id):
+                raise AssertionError("no expired candidate must not fetch")
+
+        with mock.patch(
+            "orders.refunds.get_provider_adapter", return_value=ExplodingAdapter()
+        ):
+            receipt, verified = _verify_expired_reopen(
+                request=self.request_by(),
+                order_id=order.pk,
+                idempotency_key="fsm-pending-only",
+                source="test",
+                on_settled=None,
+            )
+        self.assertIsNone(receipt)
+        self.assertFalse(verified)
+
+    def test_recovery_deadlock_attempts_are_exactly_three(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+        from django.db import OperationalError
+
+        from orders import refunds as refunds_module
+
+        order = self.captured_order(total="900.00")
+        reservation = reserve_refund(
+            self.request_by(),
+            order_id=order.pk,
+            amount=Decimal("900.00"),
+            reason="Lost full",
+            idempotency_key="lost-attempts-1",
+        ).refund
+        echo = Refund.objects.create(
+            order=order,
+            amount=Decimal("900.00"),
+            reason="echo",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_ATTEMPTS1",
+        )
+        Refund.objects.filter(pk=reservation.pk).update(
+            reserved_until=timezone.now() - timedelta(seconds=1)
+        )
+        with self.assertLogs(
+            "orders.management.commands.sweep_refund_reservations", level="WARNING"
+        ):
+            call_command("sweep_refund_reservations", stdout=StringIO())
+        adapter = _FetchStubAdapter(
+            RefundRecord(
+                id="rfnd_ATTEMPTS1",
+                payment_id=order.razorpay_payment_id,
+                amount_minor=90000,
+                currency="INR",
+                status="processed",
+                raw={},
+            )
+        )
+        calls = []
+
+        def always_deadlocked(**kwargs):
+            calls.append(1)
+            raise OperationalError("deadlock detected (40P01)")
+
+        with (
+            mock.patch("orders.refunds.get_provider_adapter", return_value=adapter),
+            mock.patch.object(
+                refunds_module, "_settle_refund", side_effect=always_deadlocked
+            ),
+        ):
+            with self.assertLogs("orders.inventory", level="INFO") as logs:
+                with self.assertRaises(OperationalError):
+                    issue_refund(
+                        self.request_by(),
+                        order_id=order.pk,
+                        reason="Retry",
+                        source="test",
+                        idempotency_key="lost-attempts-1",
+                    )
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(
+            any("deadlock retries exhausted" in line for line in logs.output)
+        )
+        echo.refresh_from_db()
+        self.assertEqual(echo.status, "processed")
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, "failed")
+        self.assertEqual(Refund.refunded_total(order), Decimal("900.00"))
+
+    def test_reserve_default_does_not_attest_expired_reopen(self):
+        order = self.captured_order(total="900.00")
+        row = Refund.objects.create(
+            order=order,
+            amount=Decimal("900.00"),
+            reason="expired",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
+            idempotency_key="fsm-default-attest",
+        )
+        with self.assertRaises(ValueError) as caught:
+            reserve_refund(
+                self.request_by(),
+                order_id=order.pk,
+                reason="Retry",
+                idempotency_key="fsm-default-attest",
+            )
+        self.assertEqual(
+            str(caught.exception),
+            "Refund FAILED->PENDING requires provider_refused_locked_retry "
+            "or expired_reopen_verified attestation.",
+        )
+        row.refresh_from_db()
+        self.assertEqual(row.status, "failed")
+        reservation = reserve_refund(
+            self.request_by(),
+            order_id=order.pk,
+            reason="Retry",
+            idempotency_key="fsm-default-attest",
+            expired_reopen_verified=True,
+        )
+        self.assertEqual(reservation.refund.pk, row.pk)
+        self.assertEqual(reservation.refund.status, "pending")
+
+    def test_self_edge_on_approved_return_wires_redrive_exactly_once(self):
+        order = self.captured_order(total="900.00")
+        ret = ReturnRequest.objects.create(
+            order=order, reason_code="damaged", status=ReturnRequest.Status.APPROVED
+        )
+        client = self.gateway()
+        locked = transition_return(
+            self.request_by(),
+            ret,
+            from_status=ReturnRequest.Status.APPROVED,
+            to_status=ReturnRequest.Status.APPROVED,
+        )
+        self.assertEqual(locked.status, "approved")
+        self.assertIsNotNone(locked.refund_id)
+        refund = Refund.objects.get(pk=locked.refund_id)
+        self.assertEqual(refund.amount, Decimal("900.00"))
+        self.assertEqual(refund.status, "processed")
+        self.assertEqual(client.refund.create.call_count, 1)
+        # Second self-edge: already linked, no second gateway call.
+        again = transition_return(
+            self.request_by(),
+            locked,
+            from_status=ReturnRequest.Status.APPROVED,
+            to_status=ReturnRequest.Status.APPROVED,
+        )
+        self.assertEqual(again.refund_id, locked.refund_id)
+        self.assertEqual(client.refund.create.call_count, 1)
+        self.assertEqual(Refund.objects.filter(order=order).count(), 1)
+
+    def test_self_edge_redrive_refuses_under_unrelated_hold_then_succeeds(self):
+        order = self.captured_order(total="900.00")
+        ret = ReturnRequest.objects.create(
+            order=order, reason_code="damaged", status=ReturnRequest.Status.APPROVED
+        )
+        hold = self.refund_row(
+            order,
+            amount="400.00",
+            idempotency_key="wire-hold",
+            reserved_until=timezone.now() + timedelta(minutes=10),
+        )
+        client = self.gateway()
+        with self.assertRaises(RefundRefused) as caught:
+            transition_return(
+                self.request_by(),
+                ret,
+                from_status=ReturnRequest.Status.APPROVED,
+                to_status=ReturnRequest.Status.APPROVED,
+            )
+        self.assertIn(
+            "another refund reservation is still in flight", caught.exception.message
+        )
+        self.assertEqual(client.refund.create.call_count, 0)
+        ret.refresh_from_db()
+        self.assertEqual(ret.status, "approved")
+        self.assertIsNone(ret.refund_id)
+        Refund.objects.filter(pk=hold.pk).update(
+            reserved_until=timezone.now() - timedelta(seconds=1)
+        )
+        locked = transition_return(
+            self.request_by(),
+            ret,
+            from_status=ReturnRequest.Status.APPROVED,
+            to_status=ReturnRequest.Status.APPROVED,
+        )
+        self.assertIsNotNone(locked.refund_id)
+        self.assertEqual(client.refund.create.call_count, 1)
