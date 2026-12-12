@@ -118,8 +118,16 @@ class RefundSettledNotificationTests(ApiTestCase):
             with self.assertLogs("common.notifications", level="WARNING") as logs:
                 receipt = self._settle(order)
         joined = "\n".join(logs.output)
-        self.assertIn("intent persisted for replay", joined)
-        self.assertIn("will replay", joined)
+        self.assertRegex(
+            joined,
+            r"(?m)^ERROR:common\.notifications:notification enqueue failed; "
+            r"intent persisted for replay event=",
+        )
+        self.assertRegex(
+            joined,
+            r"(?m)^WARNING:common\.notifications:notification intent enqueue "
+            r"failed, will replay pk=",
+        )
         self.assertEqual(receipt.refund.status, "processed")
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "partially_refunded")
@@ -248,7 +256,11 @@ class DurableIntentReplayTests(ApiTestCase):
             self.assertEqual([r.dead for r in results], [0, 0, 0])
             with self.assertLogs("common.notifications", level="ERROR") as logs:
                 final = notifications.replay_pending_notification_intents()
-            self.assertIn("notification intent dead-lettered", "\n".join(logs.output))
+            self.assertRegex(
+                "\n".join(logs.output),
+                r"(?m)^ERROR:common\.notifications:notification intent "
+                r"dead-lettered pk=",
+            )
         self.assertEqual(final.dead, 2)
         self.assertEqual(final.examined, 2)
         for row in (intent, intent2):
@@ -288,7 +300,11 @@ class DurableIntentReplayTests(ApiTestCase):
                     AuditEvent.EventType.ORDER_PAID, {"order": order}
                 )
         self.assertIsNone(result_none)
-        self.assertIn("could not be persisted", "\n".join(logs.output))
+        self.assertRegex(
+            "\n".join(logs.output),
+            r"(?m)^ERROR:common\.notifications:notification intent could not "
+            r"be persisted event=",
+        )
 
     def test_unknown_event_intent_dead_letters_with_reason(self):
         intent = NotificationIntent.objects.create(
@@ -299,7 +315,10 @@ class DurableIntentReplayTests(ApiTestCase):
         intent.refresh_from_db()
         self.assertEqual(intent.status, NotificationIntent.Status.DEAD)
         self.assertEqual(intent.attempts, 5)
-        self.assertIn("no notification registered", intent.last_error)
+        self.assertEqual(
+            intent.last_error,
+            "LookupError: no notification registered for 'order.teleported'",
+        )
 
     def test_replay_counters_and_batch_bounds(self):
         from django.test import override_settings
