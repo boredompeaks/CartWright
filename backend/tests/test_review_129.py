@@ -705,6 +705,7 @@ class ReviewCapturedCouponHoldTests(ApiTestCase):
                         "id": "pay_REVIEW_HOLD",
                         "amount": 10000,
                         "currency": "INR",
+                        "status": "captured",
                         "order_id": order.razorpay_order_id,
                     }
                 }

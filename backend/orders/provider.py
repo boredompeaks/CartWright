@@ -49,13 +49,14 @@ TERMINAL_PAYMENT_STATUSES = frozenset({"failed", "refunded", "partially_refunded
 # comparison itself, in the P1 adapter slice.)
 WEBHOOK_SIGNATURE_HEX_LENGTH = hashlib.sha256().digest_size * 2
 
-# The five methods every adapter must provide; the P5 boot check
+# The six methods every adapter must provide; the P5 boot check
 # (orders.checks) proves a configured adapter conforms before boot.
 PROVIDER_ADAPTER_METHODS = (
     "verify_payment_signature",
     "fetch_payment_record",
     "create_order_intent",
     "create_refund",
+    "fetch_refund",
     "verify_webhook_signature",
 )
 
@@ -85,6 +86,10 @@ class ProviderRefundRefused(Exception):
     """The provider definitively refused a refund: no money moved."""
 
 
+class ProviderRefundNotFound(Exception):
+    """The provider has no refund with the claimed id."""
+
+
 @dataclass(frozen=True)
 class PaymentRecord:
     """One provider payment, translated by an adapter and bound by the core.
@@ -104,6 +109,34 @@ class PaymentRecord:
     raw: dict
 
 
+@dataclass(frozen=True)
+class RefundRecord:
+    """One provider refund, translated by an adapter for a reopen lookup.
+
+    ``amount_minor`` is carried verbatim like :class:`PaymentRecord`'s: the
+    caller binds it against the local row exactly, never rounding it.
+    """
+
+    id: object
+    payment_id: object
+    amount_minor: int
+    currency: object
+    status: object
+    raw: dict
+
+
+def refund_record_from_raw(raw):
+    """Translate a provider's raw refund object into a :class:`RefundRecord`."""
+    return RefundRecord(
+        id=raw.get("id"),
+        payment_id=raw.get("payment_id"),
+        amount_minor=raw.get("amount"),
+        currency=raw.get("currency"),
+        status=raw.get("status"),
+        raw=raw,
+    )
+
+
 @runtime_checkable
 class ProviderAdapter(Protocol):
     """The seam every payment provider must implement (structural).
@@ -114,7 +147,12 @@ class ProviderAdapter(Protocol):
     :class:`ProviderSignatureRejected` on a bad signature and returns
     ``None`` on a good one; ``create_refund`` raises
     :class:`ProviderRefundRefused` on a definitive refusal and
-    :class:`ProviderUnavailable` on any ambiguous outcome.
+    :class:`ProviderUnavailable` on any ambiguous outcome;
+    ``fetch_refund`` raises :class:`ProviderRefundNotFound` when the
+    provider has no such refund (a missing refund id is that answer
+    verbatim: there is no refund to find — the caller's reopen safety for
+    that shape is the row-derived ``X-Refund-Idempotency`` dedupe) and
+    :class:`ProviderUnavailable` when it cannot be read.
     """
 
     def verify_payment_signature(self, payload: dict) -> None: ...
@@ -128,6 +166,8 @@ class ProviderAdapter(Protocol):
     def create_refund(
         self, payment_id, amount_minor: int, idempotency_key: str
     ) -> str: ...
+
+    def fetch_refund(self, payment_id, refund_id) -> RefundRecord: ...
 
     def verify_webhook_signature(self, raw_body: bytes, signature: str) -> bool: ...
 
@@ -272,6 +312,27 @@ class RazorpayAdapter:
             # at the provider, and its outcome is unknown.
             raise ProviderUnavailable("gateway refund response carried no id")
         return refund_id
+
+    def fetch_refund(self, payment_id, refund_id):
+        # `payment_id` rides the seam (the caller's binding context); the SDK
+        # fetch is by refund id alone, the same shape reconcile uses.
+        if not refund_id:
+            # No id recorded: there is no refund to find. NotFound (not an
+            # outage) so the caller may use its existing reopen path, whose
+            # safety for this shape is the row-derived X-Refund-Idempotency
+            # key the provider dedupes retries on.
+            raise ProviderRefundNotFound(refund_id)
+        try:
+            fetched = self._client().refund.fetch(
+                refund_id, timeout=settings.RAZORPAY_TIMEOUT
+            )
+        except razorpay.errors.BadRequestError as exc:
+            raise ProviderRefundNotFound(refund_id) from exc
+        except Exception as exc:
+            raise ProviderUnavailable(f"{type(exc).__name__}: {exc}") from exc
+        if not isinstance(fetched, dict):
+            raise ProviderUnavailable(f"non-object refund response for {refund_id}")
+        return refund_record_from_raw(fetched)
 
     def verify_webhook_signature(self, raw_body, signature):
         """True when ``signature`` is the HMAC-SHA256 hex digest of the body.
