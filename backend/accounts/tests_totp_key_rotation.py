@@ -237,12 +237,13 @@ class RotateConcurrentChangeTests(RotationFixtureMixin, TestCase):
     def test_row_changed_under_us_counted_failed_and_left_untouched(self):
         _, d1 = self._device("cc1", _token(OLD_KEY, S_OLD))
         _, d2 = self._device("cc2", _token(OLD_KEY, S_NEW))
-        d1_raw = _raw(d1.pk)
         original = Command._write_row
 
         def losing(self, pk, expected_raw, token):
             if pk == d1.pk:
-                return False  # conditional UPDATE matched 0 rows
+                # Concurrent writer between scan and write: the real
+                # conditional UPDATE must match 0 rows and report False.
+                _write_raw(pk, _token(OTHER_KEY, S_CORRUPT))
             return original(self, pk, expected_raw, token)
 
         with self._env():
@@ -264,7 +265,11 @@ class RotateConcurrentChangeTests(RotationFixtureMixin, TestCase):
             "corrupt=0 empty=0 failed=1",
             out.getvalue(),
         )
-        self.assertEqual(_raw(d1.pk), d1_raw)  # never overwritten
+        # Concurrent value preserved; rotation never overwrote it.
+        self.assertEqual(
+            Fernet(OTHER_KEY.encode()).decrypt(_raw(d1.pk).encode()).decode(),
+            S_CORRUPT,
+        )
         self.assertEqual(
             Fernet(NEW_KEY.encode()).decrypt(_raw(d2.pk).encode()).decode(), S_NEW
         )
