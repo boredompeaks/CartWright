@@ -1138,7 +1138,27 @@ def replay_recorded_event(event):
         locked = PaymentEvent.objects.select_for_update().get(pk=event.pk)
         if locked.outcome != PaymentEvent.Outcome.RECORDED:
             return locked.outcome
-        locked.outcome = _apply_event(locked, locked.payload)
+        payload = locked.payload
+        if locked.event_type == WEBHOOK_EVENT_CAPTURED:
+            # Pre-C4 skeleton payloads (oversized deliveries stored before
+            # status joined _SKELETON_ENTITY_FIELDS) carry no entity status.
+            # They were signature-verified and passed every other capture
+            # gate before the maintenance deferral, so on REPLAY ONLY a
+            # missing status reads as the captured it was validated as; a
+            # live delivery without status still refuses in _apply_captured.
+            entity = _entity(payload, "payment")
+            if entity and "status" not in entity:
+                payload = {
+                    **payload,
+                    "payload": {
+                        **payload.get("payload", {}),
+                        "payment": {
+                            **payload["payload"]["payment"],
+                            "entity": {**entity, "status": "captured"},
+                        },
+                    },
+                }
+        locked.outcome = _apply_event(locked, payload)
         locked.save(update_fields=["outcome", "order", "amount", "gateway_payment_id"])
         return locked.outcome
 

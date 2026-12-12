@@ -847,6 +847,36 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         self.assertEqual(order.payment_status, "captured")
         self.assertEqual(order.status, "confirmed")
 
+    def test_a_pre_upgrade_skeleton_capture_still_replays(self):
+        # Devin #179: an oversized capture stored BEFORE status joined the
+        # skeleton fields has no entity status; its replay must not strand
+        # on the C4 gate (it passed every other gate when recorded).
+        from orders import webhooks as webhook_module
+
+        order = self.make_pending_order()
+        body = self.capture_event(order)
+        for index in range(60):
+            body["payload"][f"extra{index}"] = {
+                "entity": {"id": f"x{index}", "status": "y" * 200}
+            }
+        self._set_maintenance(True)
+        self.assertEqual(
+            self.deliver(body, event_id="evt_MAINT_LEGACY").status_code, 200
+        )
+        event = PaymentEvent.objects.get(event_id="evt_MAINT_LEGACY")
+        legacy_payload = json.loads(json.dumps(event.payload))
+        legacy_payload["payload"]["payment"]["entity"].pop("status")
+        PaymentEvent.objects.filter(pk=event.pk).update(payload=legacy_payload)
+        event.refresh_from_db()
+
+        self._set_maintenance(False)
+        self.assertEqual(
+            webhook_module.replay_recorded_event(event),
+            PaymentEvent.Outcome.APPLIED,
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+
     def test_drain_command_replays_a_recorded_capture_once(self):
         from django.core.management import call_command, get_commands
 
