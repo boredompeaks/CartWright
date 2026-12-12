@@ -145,7 +145,10 @@ class StaleGatewaySaveTests(OrderTestBase):
         clearer = Order.objects.get(pk=order.pk)
         clearer.razorpay_order_id = None
         clearer.razorpay_payment_id = ""
-        clearer.payment_status = "pending"
+        # captured -> partially_refunded is the edge-legal gateway move the
+        # explicit-update_fields writer may still make (captured -> pending
+        # is not an edge and the save guard now refuses it).
+        clearer.payment_status = "partially_refunded"
         clearer.save(
             update_fields=[
                 "razorpay_order_id",
@@ -156,7 +159,7 @@ class StaleGatewaySaveTests(OrderTestBase):
         fresh = Order.objects.get(pk=order.pk)
         self.assertIsNone(fresh.razorpay_order_id)
         self.assertEqual(fresh.razorpay_payment_id, "")
-        self.assertEqual(fresh.payment_status, "pending")
+        self.assertEqual(fresh.payment_status, "partially_refunded")
 
 
 class MutatedGatewayFullSaveTests(OrderTestBase):
@@ -266,8 +269,10 @@ class MutatedGatewayFullSaveTests(OrderTestBase):
         with CaptureQueriesContext(connection) as captured:
             deferred.save()
         # Bound is the pre-delta4 count (deferred fields materialise during
-        # UPDATE prep); delta4's in-memory check must add no queries.
-        self.assertLessEqual(len(captured.captured_queries), 29)
+        # UPDATE prep) plus one: the #66 edge guard reads the stored
+        # status/payment row on a full save (snapshot reuse was deleted as
+        # unreachable — auditor round 2), so +1 is the honest bound.
+        self.assertLessEqual(len(captured.captured_queries), 30)
         fresh = Order.objects.get(pk=order.pk)
         self.assertEqual(fresh.city, "DeferredCity")
         self.assertEqual(fresh.razorpay_order_id, "order_DEFER1")

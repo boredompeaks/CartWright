@@ -303,7 +303,9 @@ class ReviewGuestReplayProofTests(ApiTestCase):
         # The same browser can still replay an earlier order after a newer
         # checkout moved the cart binding: the session's own order list is
         # the equivalent proof.
-        Order.objects.filter(pk=first.data["id"]).update(status="confirmed")
+        settled = Order.objects.get(pk=first.data["id"])
+        settled.status = "confirmed"
+        settled.save(update_fields=["status"])
         second = self.post(self.guest)
         self.assertEqual(second.status_code, 201, second.data)
         self.assertNotEqual(second.data["id"], first.data["id"])

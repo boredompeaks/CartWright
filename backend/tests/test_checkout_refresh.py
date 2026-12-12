@@ -122,9 +122,10 @@ class CheckoutRefreshSafetyTests(ApiTestCase):
     def test_refresh_after_settlement_does_not_block_a_new_distinct_order(self):
         first = self.submit()
         self.assertEqual(first.status_code, 201, first.data)
-        Order.objects.filter(pk=first.data["id"]).update(
-            status="confirmed", razorpay_payment_id="pay_SETTLED"
-        )
+        settled = Order.objects.get(pk=first.data["id"])
+        settled.status = "confirmed"
+        settled.razorpay_payment_id = "pay_SETTLED"
+        settled.save(update_fields=["status", "razorpay_payment_id"])
 
         refreshed = self.submit()
         self.assertEqual(refreshed.status_code, 201, refreshed.data)
@@ -135,9 +136,10 @@ class CheckoutRefreshSafetyTests(ApiTestCase):
         self,
     ):
         first = self.submit()
-        Order.objects.filter(pk=first.data["id"]).update(
-            status="confirmed", razorpay_payment_id="pay_SETTLED"
-        )
+        settled = Order.objects.get(pk=first.data["id"])
+        settled.status = "confirmed"
+        settled.razorpay_payment_id = "pay_SETTLED"
+        settled.save(update_fields=["status", "razorpay_payment_id"])
         second = self.submit()
         self.assertEqual(second.status_code, 201, second.data)
 

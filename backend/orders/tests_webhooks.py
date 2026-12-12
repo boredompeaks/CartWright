@@ -2195,7 +2195,10 @@ class RefundEventTests(WebhookTestCase):
         order.refresh_from_db()
         self.assertEqual(order.refundable_remaining, Decimal("1000.50"))
 
-    def test_a_webhook_echo_adopts_the_pending_refund_reservation(self):
+    def test_a_webhook_echo_never_adopts_the_pending_reservation(self):
+        # #168: adopt_pending=False at the webhook call site — the local
+        # PENDING reservation stays exactly as reserved; the provider echo
+        # lands on its own PROCESSED row until the seam settle coalesces it.
         order = self.make_pending_order(gateway_payment="pay_TEST9")
         order.payment_status = "captured"
         order.status = "confirmed"
@@ -2229,24 +2232,27 @@ class RefundEventTests(WebhookTestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(Refund.objects.count(), 1)
-        refund = Refund.objects.get()
-        self.assertEqual(refund.pk, pending.pk)
-        self.assertEqual(refund.gateway_refund_id, "rfnd_ECHO")
-        self.assertEqual(refund.status, Refund.Status.PROCESSED)
-        self.assertEqual(refund.idempotency_key, "return-request-77")
-        self.assertIsNone(refund.reserved_until)
+        self.assertEqual(Refund.objects.count(), 2)
+        pending.refresh_from_db()
+        self.assertEqual(pending.status, Refund.Status.PENDING)
+        self.assertIsNone(pending.gateway_refund_id)
+        self.assertIsNotNone(pending.reserved_until)
+        echo = Refund.objects.get(gateway_refund_id="rfnd_ECHO")
+        self.assertEqual(echo.status, Refund.Status.PROCESSED)
+        self.assertIsNone(echo.idempotency_key)
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
-        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+        # Transient until the seam settle coalesces the echo onto the
+        # reservation: PROCESSED echo + still-active PENDING both deduct.
+        self.assertEqual(order.refundable_remaining, Decimal("-1200.50"))
 
     def test_a_same_amount_webhook_echo_settles_the_attempt_that_called(self):
         # Two equal partial refunds are in flight. The second attempt's
-        # webhook arrives before its gateway response and binds the provider
-        # id to the oldest same-amount reservation (the first attempt).
-        # Settlement of the attempt that actually called must coalesce that
-        # binding instead of dying on the unique provider id after the
-        # provider already moved the money.
+        # webhook arrives before its gateway response. #168: it no longer
+        # adopts the oldest same-amount reservation (first attempt stays
+        # PENDING); settlement of the attempt that actually called
+        # coalesces the keyless echo row instead of dying on the unique
+        # provider id after the provider already moved the money.
         from django.test import RequestFactory
 
         from orders.refunds import issue_refund, reserve_refund
@@ -2293,6 +2299,9 @@ class RefundEventTests(WebhookTestCase):
             adopted = Refund.objects.get(pk=first.pk)
             observed["adopted_status"] = adopted.status
             observed["adopted_gateway"] = adopted.gateway_refund_id
+            observed["echo_rows"] = Refund.objects.filter(
+                gateway_refund_id="rfnd_B"
+            ).count()
             return {"id": "rfnd_B"}
 
         client = self.razorpay_mock()
@@ -2307,8 +2316,9 @@ class RefundEventTests(WebhookTestCase):
         )
 
         self.assertEqual(observed["webhook_status"], 200)
-        self.assertEqual(observed["adopted_status"], Refund.Status.PROCESSED)
-        self.assertEqual(observed["adopted_gateway"], "rfnd_B")
+        self.assertEqual(observed["adopted_status"], Refund.Status.PENDING)
+        self.assertIsNone(observed["adopted_gateway"])
+        self.assertEqual(observed["echo_rows"], 1)
         self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
         self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_B")
         self.assertEqual(receipt.refund.amount, Decimal("200.00"))
@@ -3429,6 +3439,8 @@ class SaleCommitServiceTests(WebhookTestCase):
         # re-commit would take the units a second time for a sale that no longer exists.
         order = self.make_pending_order()
         product = self.add_item(order, quantity=2)
+        order.payment_status = "captured"
+        order.save(update_fields=["payment_status"])
         order.payment_status = "refunded"
         order.save(update_fields=["payment_status"])
 
