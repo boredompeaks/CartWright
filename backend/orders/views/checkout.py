@@ -48,6 +48,7 @@ from ..inventory import (
     StockUnavailable,
     lock_available_products,
     valid_coupon_hold_count,
+    with_deadlock_retries,
 )
 from ..maintenance import maintenance_active
 from ..models import Coupon, Order, OrderItem, OrderStatusEvent
@@ -1400,7 +1401,10 @@ def _place_order(request, idempotency_key):
 
     merchandise_total = subtotal_amount - discount_amount
 
-    return _create_order_atomically(
+    # Deadlock retry (#115): the atomic block rolls back whole before the
+    # retry, and dedup/keyed replay plus unique constraints keep it one order.
+    return with_deadlock_retries(
+        _create_order_atomically,
         user,
         guest_email,
         owner,

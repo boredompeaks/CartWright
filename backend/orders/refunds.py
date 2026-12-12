@@ -67,6 +67,7 @@ from common.money import (
     to_minor_units,
 )
 
+from .inventory import with_deadlock_retries
 from .lifecycle import REFUND_SETTLED, LifecycleEvent, emit
 from .models import Order, Refund
 from .provider import (
@@ -673,7 +674,10 @@ def issue_refund(
             )
         raise
 
-    return _settle_refund(
+    # Deadlock retry (#115) wraps only the settlement txn — placed after the
+    # gateway call above, so a settle retry never re-calls the gateway.
+    return with_deadlock_retries(
+        _settle_refund,
         reservation=reservation,
         gateway_refund_id=gateway_refund_id,
         request=request,
