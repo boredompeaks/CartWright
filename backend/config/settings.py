@@ -748,6 +748,21 @@ MFA_TRUST_COOKIE_SAMESITE = os.getenv("MFA_TRUST_COOKIE_SAMESITE", "Strict")
 # plain Django view. An empty value disables the bound.
 ADMIN_LOGIN_THROTTLE_RATE = os.getenv("THROTTLE_ADMIN_LOGIN_RATE", "10/min")
 
+# Per-account login backoff (#61): delay doubles per failed login past the
+# threshold, capped, and resets on success. Cache-only like every throttle.
+ACCOUNT_LOGIN_BACKOFF_THRESHOLD = _env_positive_int(
+    "ACCOUNT_LOGIN_BACKOFF_THRESHOLD", 5
+)
+ACCOUNT_LOGIN_BACKOFF_BASE_SECONDS = _env_positive_int(
+    "ACCOUNT_LOGIN_BACKOFF_BASE_SECONDS", 60
+)
+ACCOUNT_LOGIN_BACKOFF_MAX_SECONDS = _env_positive_int(
+    "ACCOUNT_LOGIN_BACKOFF_MAX_SECONDS", 3600
+)
+ACCOUNT_LOGIN_BACKOFF_WINDOW_SECONDS = _env_positive_int(
+    "ACCOUNT_LOGIN_BACKOFF_WINDOW_SECONDS", 900
+)
+
 # Signed-challenge hook for the username-enumeration endpoints; unset disables
 # it. The minting contract is on _enforce_access_challenge in accounts/views.py.
 ACCOUNT_CHALLENGE_SECRET = os.getenv("ACCOUNT_CHALLENGE_SECRET", "")
