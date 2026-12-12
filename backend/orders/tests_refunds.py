@@ -1162,6 +1162,16 @@ class RefundExpiredReopenTests(RefundTestBase):
                 idempotency_key=self.KEY,
             )
 
+    def assert_blocked_audit(self, order, row, detail_part):
+        entry = LogEntry.objects.get(
+            content_type=ContentType.objects.get_for_model(Refund),
+            object_id=str(row.pk),
+        )
+        self.assertEqual(entry.action_flag, ADDITION)
+        self.assertIn("was not reopened from reservation_expired", entry.change_message)
+        self.assertIn(detail_part, entry.change_message)
+        self.assertIn(f"order #{order.id}", entry.change_message)
+
     def assert_not_reopened(self, adapter, order, row):
         self.assertEqual(adapter.create_calls, [])
         row.refresh_from_db()
@@ -1207,6 +1217,12 @@ class RefundExpiredReopenTests(RefundTestBase):
         self.assert_not_reopened(adapter, order, row)
         # Minimal safe attach: the gateway id is recorded on the FAILED row.
         self.assertEqual(row.gateway_refund_id, "rfnd_EXPIRED1")
+        self.assert_blocked_audit(
+            order,
+            row,
+            "gateway refund rfnd_EXPIRED1 exists at the provider "
+            "(status 'pending') but does not cleanly bind",
+        )
 
     def test_processed_but_amount_mismatch_is_not_cleanly_settled(self):
         order = self.captured_order()
@@ -1228,7 +1244,11 @@ class RefundExpiredReopenTests(RefundTestBase):
             fetch_error=ProviderRefundNotFound("rfnd_EXPIRED1")
         )
 
-        receipt = self.attempt(adapter, order)
+        with self.assertLogs("orders.refunds", level="INFO") as logs:
+            receipt = self.attempt(adapter, order)
+        self.assertTrue(
+            any("verified absent at provider" in line for line in logs.output)
+        )
 
         self.assertEqual(
             adapter.fetch_calls, [("pay_CAPTURED1", "rfnd_EXPIRED1")]
@@ -1255,6 +1275,104 @@ class RefundExpiredReopenTests(RefundTestBase):
             adapter.fetch_calls, [("pay_CAPTURED1", "rfnd_EXPIRED1")]
         )
         self.assert_not_reopened(adapter, order, row)
+        self.assert_blocked_audit(
+            order, row, "provider refund lookup unavailable (gateway down)"
+        )
+
+    def test_processed_for_another_payment_is_not_cleanly_settled(self):
+        order = self.captured_order()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(
+            record=self.record(order, payment_id="pay_OTHER")
+        )
+
+        with self.assertRaises(RefundGatewayError):
+            self.attempt(adapter, order)
+
+        self.assert_not_reopened(adapter, order, row)
+
+    def test_an_unexpected_lookup_failure_is_ambiguous_with_audit(self):
+        order = self.captured_order()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(fetch_error=RuntimeError("boom"))
+
+        with self.assertRaises(RefundGatewayError) as caught:
+            self.attempt(adapter, order)
+
+        self.assertEqual(str(caught.exception), "RuntimeError: boom")
+        self.assertNotIsInstance(caught.exception, RefundGatewayRefused)
+        self.assert_not_reopened(adapter, order, row)
+        self.assert_blocked_audit(
+            order, row, "provider refund lookup failed (RuntimeError: boom)"
+        )
+
+    def test_audit_failure_does_not_unblock_the_reopen(self):
+        order = self.captured_order()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(
+            fetch_error=ProviderUnavailable("gateway down")
+        )
+
+        with (
+            mock.patch(
+                "orders.refunds.log_api_action",
+                side_effect=RuntimeError("audit down"),
+            ),
+            self.assertLogs("orders.refunds", level="WARNING") as logs,
+        ):
+            with self.assertRaises(RefundGatewayError):
+                self.attempt(adapter, order)
+
+        self.assertTrue(
+            any(
+                "Failed to record audit trail for blocked refund reopen"
+                in line
+                for line in logs.output
+            )
+        )
+        self.assert_not_reopened(adapter, order, row)
+
+    def test_unscalable_order_currency_never_settles_clean(self):
+        order = self.captured_order()
+        Order.objects.filter(pk=order.pk).update(currency="XAG")
+        order.refresh_from_db()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(
+            record=self.record(order, currency="XAG")
+        )
+
+        with self.assertRaises(RefundGatewayError):
+            self.attempt(adapter, order)
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, Refund.Status.FAILED)
+        self.assertEqual(adapter.create_calls, [])
+
+    def test_gateway_id_owned_by_another_row_is_never_stolen(self):
+        order = self.captured_order()
+        row = self.expired_row(order, gateway_refund_id=None)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("10.00"),
+            reason="Other refund",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_OWNED",
+            idempotency_key="other-attempt-1",
+        )
+        adapter = _ReopenStubAdapter(
+            record=self.record(
+                order, id="rfnd_OWNED", status="pending"
+            )
+        )
+
+        with self.assertRaises(RefundGatewayError):
+            self.attempt(adapter, order)
+
+        self.assertEqual(adapter.create_calls, [])
+        row.refresh_from_db()
+        self.assertEqual(row.status, Refund.Status.FAILED)
+        self.assertIsNone(row.gateway_refund_id)
 
     def test_no_gateway_id_recorded_reopens_under_the_derived_key(self):
         # The lost-response shape: no gateway id was ever recorded, so the

@@ -834,6 +834,9 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         stored = event.payload["payload"]["payment"]["entity"]
         self.assertEqual(stored["amount"], 120050)
         self.assertEqual(stored["currency"], "INR")
+        self.assertEqual(stored["id"], "pay_TEST9")
+        self.assertEqual(stored["order_id"], order.razorpay_order_id)
+        self.assertEqual(stored["status"], "captured")
 
         self._set_maintenance(False)
         self.assertEqual(
@@ -1470,11 +1473,26 @@ class CaptureReconciliationTests(WebhookTestCase):
         product = self.add_item(order, quantity=2)
         self.hold_for(order, product, quantity=2)
 
-        response = self.deliver(
-            self.capture_event(order, status="authorized")
-        )
+        with self.assertLogs("orders.webhooks", level="WARNING") as logs:
+            response = self.deliver(
+                self.capture_event(order, status="authorized")
+            )
 
         self.assertEqual(response.status_code, 200)
+        self.assertTrue(
+            any(
+                "payment entity status 'authorized' is not 'captured'"
+                in line
+                for line in logs.output
+            )
+        )
+        audit = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+            order=order,
+        )
+        self.assertEqual(audit.detail["entity_status"], "authorized")
+        self.assertEqual(audit.detail["expected_status"], "captured")
+        self.assertEqual(audit.detail["event_id"], "evt_TEST0001")
         event = PaymentEvent.objects.get()
         self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
         order.refresh_from_db()
@@ -1819,27 +1837,43 @@ class RefundEventTests(WebhookTestCase):
         order.status = "confirmed"
         order.save(update_fields=["payment_status", "status"])
 
-        response = self.deliver(
-            {
-                "event": "payment.refunded",
-                "payload": {
-                    "refund": {
-                        "entity": {
-                            "id": "rfnd_WRONGCUR",
-                            "payment_id": "pay_TEST9",
-                            "amount": 120050,
-                            "currency": "USD",
-                            "status": "processed",
+        with self.assertLogs("orders.webhooks", level="WARNING") as logs:
+            response = self.deliver(
+                {
+                    "event": "payment.refunded",
+                    "payload": {
+                        "refund": {
+                            "entity": {
+                                "id": "rfnd_WRONGCUR",
+                                "payment_id": "pay_TEST9",
+                                "amount": 120050,
+                                "currency": "USD",
+                                "status": "processed",
+                            }
                         }
-                    }
+                    },
                 },
-            },
-            event_id="evt_REFUND_WRONGCUR",
-        )
+                event_id="evt_REFUND_WRONGCUR",
+            )
 
         self.assertEqual(response.status_code, 200)
+        self.assertTrue(
+            any(
+                "refund currency 'USD' does not match order" in line
+                and "nothing booked" in line
+                for line in logs.output
+            )
+        )
+        audit = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+            order=order,
+        )
+        self.assertEqual(audit.detail["refund_currency"], "USD")
+        self.assertEqual(audit.detail["order_currency"], "INR")
+        self.assertEqual(audit.detail["event_id"], "evt_REFUND_WRONGCUR")
         event = PaymentEvent.objects.get(event_id="evt_REFUND_WRONGCUR")
         self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
+        self.assertEqual(event.amount, Decimal("1200.50"))
         self.assertEqual(Refund.objects.count(), 0)
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "captured")
@@ -2389,6 +2423,79 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.payment_status, "partially_refunded")
         self.assertIsNotNone(order.refunded_at)
         self.assertEqual(order.refundable_remaining, Decimal("800.00"))
+
+    def test_an_early_wrong_currency_refund_is_never_reconciled_into_the_ledger(
+        self,
+    ):
+        # C6 mirror on the capture-reconcile path: a refund recorded before
+        # capture with a present-but-wrong currency must not book when the
+        # capture binds the payment - and must not stop a later bindable
+        # recorded refund (continue, not break) from reconciling.
+        order = self.make_pending_order(
+            total="1000.00", gateway_order="order_EARLYCUR", gateway_payment=None
+        )
+        wrong = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_EARLY_WRONGCUR",
+                            "payment_id": "pay_EARLYCUR",
+                            "amount": 20000,
+                            "currency": "USD",
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_EARLY_WRONGCUR",
+        )
+        self.assertEqual(wrong.status_code, 200)
+        # A non-string currency is the absent shape: bound-order rescale.
+        odd = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_EARLY_ODDCUR",
+                            "payment_id": "pay_EARLYCUR",
+                            "amount": 30000,
+                            "currency": 123,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_EARLY_ODDCUR",
+        )
+        self.assertEqual(odd.status_code, 200)
+        self.assertFalse(Refund.objects.exists())
+
+        with self.assertLogs("orders.webhooks", level="WARNING") as logs:
+            captured = self.deliver(
+                self.capture_event(
+                    order, payment_id="pay_EARLYCUR", amount_minor=100000
+                ),
+                event_id="evt_CAPTURE_EARLYCUR",
+            )
+
+        self.assertEqual(captured.status_code, 200)
+        self.assertTrue(
+            any(
+                "does not match order" in line
+                and "not reconciled into the ledger" in line
+                for line in logs.output
+            )
+        )
+        self.assertEqual(Refund.objects.count(), 1)
+        refund = Refund.objects.get()
+        self.assertEqual(refund.gateway_refund_id, "rfnd_EARLY_ODDCUR")
+        self.assertEqual(refund.amount, Decimal("300.00"))
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("700.00"))
 
     def test_an_early_full_refund_is_never_credited_to_a_later_staff_request(self):
         # The provider refunded the payment in full out-of-band and its
