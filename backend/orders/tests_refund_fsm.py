@@ -554,14 +554,11 @@ class SettleRecheckAndForceTests(RefundFSMBase):
         pending = self.refund_row(order, amount="300.00")
         with self.assertLogs("orders.refunds", level="CRITICAL") as logs:
             receipt = self._settle(pending, order, "rfnd_OVER1")
-        self.assertTrue(
-            any(
-                f"Refund {pending.pk} settled but PROCESSED total 1100.00 now "
-                f"exceeds order {order.pk} total 900.00; operator review required."
-                in line
-                for line in logs.output
-            )
+        expected = (
+            f"Refund {pending.pk} settled but PROCESSED total 1100.00 now "
+            f"exceeds order {order.pk} total 900.00; operator review required."
         )
+        self.assertTrue(any(line.endswith(":" + expected) for line in logs.output))
         self.assertEqual(receipt.refund.status, "processed")
         self.assertEqual(Refund.refunded_total(order), Decimal("1100.00"))
         other.refresh_from_db()
@@ -1035,13 +1032,23 @@ class LostResponseRecoveryTests(RefundFSMBase):
             )
         )
         with mock.patch("orders.refunds.get_provider_adapter", return_value=adapter):
-            receipt = issue_refund(
-                self.request_by(),
-                order_id=order.pk,
-                reason="Retry after lost response",
-                source="test",
-                idempotency_key="lost-full-1",
+            with self.assertLogs("orders.refunds", level="INFO") as logs:
+                receipt = issue_refund(
+                    self.request_by(),
+                    order_id=order.pk,
+                    reason="Retry after lost response",
+                    source="test",
+                    idempotency_key="lost-full-1",
+                )
+        self.assertTrue(
+            any(
+                line.endswith(
+                    f":Refund {reservation.pk} recovery coalescing webhook echo "
+                    f"{echo.pk} (gateway rfnd_LOST1) onto the expired attempt."
+                )
+                for line in logs.output
             )
+        )
         self.assertEqual(
             adapter.fetch_calls, [(order.razorpay_payment_id, "rfnd_LOST1")]
         )
