@@ -1750,3 +1750,122 @@ class WiredRedriveBoundaryTests(RefundFSMBase):
         ret.refresh_from_db()
         self.assertEqual(ret.status, "received")
         self.assertEqual(ret.refund_id, issued.pk)
+
+
+@tag("orders")
+class Round4PinTests(RefundFSMBase):
+    def test_refund_save_message_lists_pending_allowed_sorted(self):
+        order = self.captured_order()
+        row = self.refund_row(order, status=Refund.Status.PENDING)
+        row.status = "bogus"
+        with self.assertRaises(ValueError) as caught:
+            row.save()
+        self.assertEqual(
+            str(caught.exception),
+            f"Refund #{row.pk} cannot move from 'pending' to 'bogus'. "
+            "Allowed from 'pending': failed, processed.",
+        )
+
+    def test_settle_at_exactly_total_logs_no_critical(self):
+        order = self.captured_order(total="900.00")
+        other = self.refund_row(
+            order,
+            amount="600.00",
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_EXACT600",
+        )
+        pending = self.refund_row(order, amount="300.00")
+        with self.assertNoLogs("orders.refunds", level="CRITICAL"):
+            receipt = _settle_refund(
+                reservation=_Reservation(
+                    refund=pending,
+                    order=order,
+                    remaining=order.refundable_remaining,
+                    replayed=False,
+                ),
+                gateway_refund_id="rfnd_EXACT300",
+                request=self.request_by(),
+                source="test",
+                on_settled=None,
+            )
+        self.assertEqual(receipt.refund.status, "processed")
+        self.assertEqual(Refund.refunded_total(order), Decimal("900.00"))
+        other.refresh_from_db()
+        self.assertEqual(other.status, "processed")
+
+    def test_force_miss_returns_fresh_db_row_not_stale_instance(self):
+        from orders import refunds as refunds_module
+
+        order = self.captured_order(total="900.00")
+        pending = self.refund_row(order, amount="200.00")
+        Refund.objects.filter(pk=pending.pk).update(
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.PROVIDER_REFUSED,
+        )
+        pending.refresh_from_db()
+        real_transition = refunds_module._transition_refund
+
+        def zero_on_force(refund, target, *, expected_from, attestation=None, **kw):
+            if attestation == "force_settle":
+                return 0
+            return real_transition(
+                refund,
+                target,
+                expected_from=expected_from,
+                attestation=attestation,
+                **kw,
+            )
+
+        with (
+            mock.patch.object(
+                refunds_module, "_transition_refund", side_effect=zero_on_force
+            ),
+            self.assertLogs("orders.refunds", level="CRITICAL") as logs,
+        ):
+            receipt = _settle_refund(
+                reservation=_Reservation(
+                    refund=pending,
+                    order=order,
+                    remaining=order.refundable_remaining,
+                    replayed=False,
+                ),
+                gateway_refund_id="rfnd_FORCE0",
+                request=self.request_by(),
+                source="test",
+                on_settled=None,
+            )
+        self.assertTrue(
+            any("could not be force-settled" in line for line in logs.output)
+        )
+        self.assertIsNot(receipt.refund, pending)
+        self.assertEqual(receipt.refund.pk, pending.pk)
+        self.assertEqual(receipt.refund.status, "failed")
+        self.assertFalse(receipt.replayed)
+
+    def test_refund_due_true_at_one_cent_settled(self):
+        from orders.returns import refund_due_for_return
+
+        order = self.captured_order(total="900.00")
+        ret = ReturnRequest.objects.create(
+            order=order, reason_code="damaged", status=ReturnRequest.Status.APPROVED
+        )
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("899.99"),
+            reason="almost all",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_ALMOST899",
+            actor=self.finance,
+        )
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("500.00"),
+            reason="failed attempt",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.PROVIDER_REFUSED,
+            idempotency_key=f"return-request-{ret.pk}",
+            actor=self.finance,
+        )
+        self.assertTrue(refund_due_for_return(ret))
