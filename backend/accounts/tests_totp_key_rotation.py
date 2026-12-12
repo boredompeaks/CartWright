@@ -15,6 +15,8 @@ from django.utils import timezone
 from accounts.management.commands.rotate_totp_encryption_key import Command
 from accounts.models import TOTPDevice
 from common import totp
+from common.fields import get_fernet
+from django.core.exceptions import ImproperlyConfigured
 
 OLD_KEY = Fernet.generate_key().decode("ascii")
 NEW_KEY = Fernet.generate_key().decode("ascii")
@@ -231,6 +233,43 @@ class RotateInterruptionTests(RotationFixtureMixin, TestCase):
         )
 
 
+class RotateConcurrentChangeTests(RotationFixtureMixin, TestCase):
+    def test_row_changed_under_us_counted_failed_and_left_untouched(self):
+        _, d1 = self._device("cc1", _token(OLD_KEY, S_OLD))
+        _, d2 = self._device("cc2", _token(OLD_KEY, S_NEW))
+        d1_raw = _raw(d1.pk)
+        original = Command._write_row
+
+        def losing(self, pk, expected_raw, token):
+            if pk == d1.pk:
+                return False  # conditional UPDATE matched 0 rows
+            return original(self, pk, expected_raw, token)
+
+        with self._env():
+            # Also pin get_fernet() delegation to the configured key.
+            with override_settings(TOTP_ENCRYPTION_KEY=NEW_KEY):
+                self.assertEqual(
+                    get_fernet().decrypt(_token(NEW_KEY, S_OLD).encode()).decode(),
+                    S_OLD,
+                )
+            with override_settings(TOTP_ENCRYPTION_KEY=""):
+                with self.assertRaises(ImproperlyConfigured):
+                    get_fernet()
+            with mock.patch.object(Command, "_write_row", losing):
+                out = StringIO()
+                with self.assertRaises(CommandError):
+                    call_command("rotate_totp_encryption_key", "--apply", stdout=out)
+        self.assertIn(
+            "mode=apply total=2 already_new=0 rotated=1 legacy=0 "
+            "corrupt=0 empty=0 failed=1",
+            out.getvalue(),
+        )
+        self.assertEqual(_raw(d1.pk), d1_raw)  # never overwritten
+        self.assertEqual(
+            Fernet(NEW_KEY.encode()).decrypt(_raw(d2.pk).encode()).decode(), S_NEW
+        )
+
+
 class RotateSafetyRailTests(RotationFixtureMixin, TestCase):
     def test_wrong_old_key_zero_decryptable_aborts_before_any_write(self):
         _, d1 = self._device("wo1", _token(OLD_KEY, S_OLD))
@@ -256,6 +295,11 @@ class RotateSafetyRailTests(RotationFixtureMixin, TestCase):
         ):
             with self.assertRaises(CommandError):
                 self._run("--apply")
+        with mock.patch.dict(
+            os.environ, {"TOTP_ROTATION_NEW_KEY": NEW_KEY}, clear=True
+        ):
+            with self.assertRaises(CommandError):
+                self._run("--apply")
         self.assertEqual(_raw(d1.pk), before)
 
     def test_equal_old_new_keys_rejected(self):
@@ -272,6 +316,10 @@ class RotateSafetyRailTests(RotationFixtureMixin, TestCase):
             with self.assertRaises(CommandError) as caught:
                 self._run("--apply")
         self.assertNotIn("garbage-not-a-key", str(caught.exception))
+        with self._env(old="garbage-old-key"):
+            with self.assertRaises(CommandError) as caught:
+                self._run("--apply")
+        self.assertNotIn("garbage-old-key", str(caught.exception))
 
     def test_apply_and_dry_run_together_rejected(self):
         with self._env():
