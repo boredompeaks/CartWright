@@ -82,6 +82,7 @@ class Command(BaseCommand):
                     attestation="sweep",
                     failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
                     reserved_until=None,
+                    claim_token=None,  # task: PR193-delta2 release any worker claim
                     updated_at=now,
                 )
             if updated != 1:

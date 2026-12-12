@@ -5,17 +5,15 @@ reserves the keyed PENDING ``Refund`` row (the durable intent, unique on
 ``(order, idempotency_key)``) and enqueues ``orders.tasks.issue_held_capture_refund``,
 which performs the gateway call + settle via the refund seam. Duplicate
 emits collapse on the intent row; the worker retries the same row with
-the same row-derived provider key; a crash between intent and enqueue is
-healed by ``reconcile_held_capture_refunds`` (beat + command), and a
-crash after the gateway call is handled by the existing expire/reopen
-path (#179/#189) exactly as for a synchronous attempt.
+the same row-derived provider key. task: PR193-delta2 -- the beat
+``reconcile_held_capture_refunds`` only re-enqueues swept-expired intents
+(bounded); crashes heal via reservation lapse -> sweep -> #179/#189 reopen.
 """
 
 import logging
 from types import SimpleNamespace
 
 from django.conf import settings
-from django.db.models import Q
 
 from .lifecycle import PAYMENT_CAPTURE_HELD, register_lifecycle_hook
 from .models import Refund
@@ -121,11 +119,21 @@ def auto_refund_held_capture(event):
 
 
 def execute_held_capture_refund(order_pk, gateway_payment_id):
-    """Worker body: settle the reserved intent exactly once (task: PR193-delta1)."""
+    """Worker body: settle the reserved intent exactly once (PR193-delta1/2).
+
+    task: PR193-delta2 -- the flag gates NEW intents only (hook); a reserved
+    intent drains even after flag-off, so held money is never stranded.
+    """
     if order_pk is None:
         logger.critical(
             "Held-capture auto-refund: no order pk (payment %s).",
             gateway_payment_id,
+        )
+        return
+    if not gateway_payment_id:
+        logger.critical(
+            "Held-capture auto-refund: no gateway payment id (order %s).",
+            order_pk,
         )
         return
     key = _key(order_pk, gateway_payment_id)
@@ -181,24 +189,38 @@ def execute_held_capture_refund(order_pk, gateway_payment_id):
         )
 
 
-def reconcile_held_capture_refunds():
-    """Re-enqueue every unsettled held-capture intent; return the count.
+def _held_gateway_id(refund):
+    # task: PR193-delta2 -- FULL key match held-capture-{order_pk}-{gateway};
+    # prefix lookalikes are staff keys and are never hijacked into this flow.
+    key = refund.idempotency_key or ""
+    if not key.startswith(KEY_PREFIX):
+        return None
+    pk_part, sep, gateway = key[len(KEY_PREFIX) :].partition("-")
+    if not sep or not gateway or not pk_part.isdigit():
+        return None
+    if int(pk_part) != refund.order_id:
+        return None
+    return gateway
 
-    Heals crash-after-intent-before-enqueue and lost-task windows: PENDING
-    intents are re-executed by the worker's CAS claim, and swept
-    reservation_expired intents go through the #179/#189 reopen verify.
-    Provider-refused FAILED intents are left for an operator (no spin).
+
+def reconcile_held_capture_refunds():
+    """Re-enqueue swept held-capture intents only; return the count.
+
+    task: PR193-delta2 -- bounded heal: a live PENDING intent may have a
+    worker in the gateway, and a lapsed PENDING is owned by the sweep ->
+    FAILED reservation_expired -> #179/#189 verify path. Re-enqueueing
+    either shape here renewed reservations forever (ambiguous loop).
     """
-    intents = Refund.objects.filter(idempotency_key__startswith=KEY_PREFIX).filter(
-        Q(status=Refund.Status.PENDING)
-        | Q(
-            status=Refund.Status.FAILED,
-            failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
-        )
+    intents = Refund.objects.filter(
+        idempotency_key__startswith=KEY_PREFIX,
+        status=Refund.Status.FAILED,
+        failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
     )
     enqueued = 0
     for refund in intents.order_by("pk"):
-        gateway_payment_id = refund.idempotency_key[len(KEY_PREFIX) :].partition("-")[2]
+        gateway_payment_id = _held_gateway_id(refund)
+        if gateway_payment_id is None:
+            continue
         try:
             _enqueue(refund.order_id, gateway_payment_id)
         except Exception:

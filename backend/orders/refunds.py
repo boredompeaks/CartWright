@@ -50,6 +50,7 @@ about one amount.
 """
 
 import logging
+import uuid
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
@@ -57,6 +58,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.contrib.admin.models import ADDITION
 from django.db import transaction
+from django.db.models import Q, Sum
 from django.utils import timezone
 
 from common.audit import log_api_action
@@ -197,6 +199,8 @@ class _Reservation:
     order: Order
     remaining: Decimal
     replayed: bool
+    # task: PR193-delta2 -- worker claim token; None on the sync path (ungated).
+    claim_token: str | None = None
 
 
 # The refund FSM (#167/#168/#183): every status write goes through
@@ -207,7 +211,15 @@ class _Reservation:
 _REFUND_CREATE_STATUSES = {Refund.Status.PENDING, Refund.Status.PROCESSED}
 
 
-def _transition_refund(refund, target, *, expected_from, attestation=None, **fields):
+def _transition_refund(
+    refund,
+    target,
+    *,
+    expected_from,
+    attestation=None,
+    expected_claim_token=None,
+    **fields,
+):
     """Move ``refund`` to ``target`` by conditional update; return rowcount.
 
     ``expected_from=None`` creates the (unsaved) row at ``target``.
@@ -259,9 +271,10 @@ def _transition_refund(refund, target, *, expected_from, attestation=None, **fie
     updates = dict(fields)
     updates["status"] = target
     updates.setdefault("updated_at", timezone.now())
-    updated = Refund.objects.filter(pk=refund.pk, status=expected_from).update(
-        **updates
-    )
+    claim_qs = Refund.objects.filter(pk=refund.pk, status=expected_from)
+    if expected_claim_token is not None:  # task: PR193-delta2 settle/refuse gate
+        claim_qs = claim_qs.filter(claim_token=expected_claim_token)
+    updated = claim_qs.update(**updates)
     if updated == 1:
         for name, value in updates.items():
             setattr(refund, name, value)
@@ -516,6 +529,7 @@ def reserve_refund(
                 failure_code=None,
                 reason=reason,
                 actor=request.user,
+                claim_token=None,  # task: PR193-delta2 clear any stuck worker claim
             )
 
         return _Reservation(
@@ -828,6 +842,8 @@ def _execute_reservation(reservation, request, *, source, on_settled):
                 expected_from=Refund.Status.PENDING,
                 failure_code=Refund.FailureCode.PROVIDER_REFUSED,
                 reserved_until=None,
+                expected_claim_token=reservation.claim_token,  # PR193-delta2
+                claim_token=None,
             )
             if updated != 1:
                 # Settlement/state divergence: this writer owns the only path
@@ -903,6 +919,12 @@ def _execute_reservation(reservation, request, *, source, on_settled):
                 "Failed to record the audit trail for the unknown-outcome refund %s.",
                 refund.pk,
             )
+        # task: PR193-delta2 -- release only our claim; reserved_until is NOT
+        # renewed, so the sweep still expires this attempt on schedule.
+        if reservation.claim_token is not None:
+            Refund.objects.filter(
+                pk=refund.pk, claim_token=reservation.claim_token
+            ).update(claim_token=None, updated_at=timezone.now())
         raise
 
     # Deadlock retry (#115) wraps only the settlement txn — placed after the
@@ -1024,38 +1046,64 @@ def issue_refund(
 
 
 def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None):
-    """Execute one already-committed PENDING reservation (worker entry).
+    """Execute one already-committed PENDING reservation (worker entry, PR193-delta2).
 
-    The durable-enqueue counterpart of :func:`issue_refund`: the intent row
-    was reserved earlier (its own committed PENDING write), so this skips
-    admission and runs the shared gateway+settle tail on that same row.
-    A missing or non-PENDING row is a replay no-op (returns ``None``): a
-    duplicate task execution after settlement must never re-call the
-    gateway. Concurrent executions are arbitrated by a compare-and-swap on
-    ``reserved_until`` — the executor that extends it from the value it read
-    owns the row; the loser returns ``None`` without any provider call.
-    Raises the same gateway taxonomy as :func:`issue_refund`.
+    Exclusivity: a short transaction (order lock, no gateway call inside)
+    re-admits the row against the CURRENT balance excluding itself, resizes
+    it down if the balance shrank, and CAS-claims ``claim_token`` — only the
+    claim holder may call the gateway or settle; every later executor sees a
+    non-NULL token and returns ``None`` with no provider call. The claim
+    never renews ``reserved_until``: a lapsed reservation is refused here
+    (returns ``None``) and left to the sweep + #179 verify path, so retries
+    stay bounded by the original expiry. Raises the gateway taxonomy of
+    :func:`issue_refund`, plus :class:`RefundRefused` when re-admission
+    finds no balance left.
     """
     refund = Refund.objects.filter(pk=refund_id).first()
     if refund is None or refund.status != Refund.Status.PENDING:
         return None
-    now = timezone.now()
-    claim_qs = Refund.objects.filter(pk=refund.pk, status=Refund.Status.PENDING)
-    if refund.reserved_until is None:
-        claim_qs = claim_qs.filter(reserved_until__isnull=True)
-    else:
-        claim_qs = claim_qs.filter(reserved_until=refund.reserved_until)
-    claimed_until = now + RESERVATION_TTL
-    if claim_qs.update(reserved_until=claimed_until, updated_at=now) != 1:
-        return None
-    refund.reserved_until = claimed_until
-    order = refund.order
+    if refund.reserved_until is not None and refund.reserved_until <= timezone.now():
+        return None  # lapsed: sweep -> FAILED reservation_expired -> #179 verify
+    token = uuid.uuid4().hex
+    with transaction.atomic():
+        order = Order.objects.select_for_update().get(pk=refund.order_id)
+        row = Refund.objects.select_for_update().get(pk=refund.pk)
+        if row.status != Refund.Status.PENDING:
+            return None
+        now = timezone.now()
+        if row.reserved_until is not None and row.reserved_until <= now:
+            return None
+        claimed = Refund.objects.filter(
+            pk=row.pk, status=Refund.Status.PENDING, claim_token__isnull=True
+        ).update(claim_token=token, updated_at=now)
+        if claimed != 1:
+            return None  # another executor owns the row (live claim)
+        others = (
+            Refund.objects.filter(order=order, status=Refund.Status.PENDING)
+            .exclude(pk=row.pk)
+            .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
+            .aggregate(total=Sum("amount"))["total"]
+        )
+        available = (
+            quantize_money(order.total_amount)
+            - Refund.refunded_total(order)
+            - quantize_money(others or Decimal("0.00"))
+        )
+        if available <= Decimal("0.00"):
+            raise RefundRefused("Order has no refundable balance left")
+        if quantize_money(row.amount) > available:
+            # Re-admission resize: settle what is actually left, never stale.
+            row.amount = available
+            row.kind = Refund.Kind.FULL
+            row.save(update_fields=["amount", "kind", "updated_at"])
+        row.claim_token = token
     return _execute_reservation(
         _Reservation(
-            refund=refund,
+            refund=row,
             order=order,
-            remaining=order.refundable_remaining,
+            remaining=available,
             replayed=False,
+            claim_token=token,
         ),
         request,
         source=source,
@@ -1145,6 +1193,7 @@ def _settle_refund(
                     gateway_refund_id=None,
                     reserved_until=now + RESERVATION_TTL,
                     failure_code=None,
+                    claim_token=None,  # task: PR193-delta2 restored row is reclaimable
                     updated_at=now,
                 )
             else:
@@ -1155,8 +1204,20 @@ def _settle_refund(
             expected_from=Refund.Status.PENDING,
             gateway_refund_id=gateway_refund_id,
             reserved_until=None,
+            expected_claim_token=reservation.claim_token,  # PR193-delta2
+            claim_token=None,
             updated_at=now,
         )
+        if updated != 1 and reservation.claim_token is not None:
+            # task: PR193-delta2 claim lost (settled/swept/reopened by another
+            # path): drop this settle entirely -- no audit, payment move, emit.
+            logger.info(
+                "Refund %s settle dropped: worker claim token no longer owns "
+                "the row; the owning path accounts for the money.",
+                refund.pk,
+            )
+            current = Refund.objects.filter(pk=refund.pk).first()
+            return RefundReceipt(refund=current or refund, order=order, replayed=True)
         if updated != 1:
             # The gateway moved the money; never drop the settlement on the
             # floor. Force whatever the row says now (attested) and make
@@ -1182,6 +1243,7 @@ def _settle_refund(
                     attestation="force_settle",
                     gateway_refund_id=gateway_refund_id,
                     reserved_until=None,
+                    claim_token=None,
                     updated_at=now,
                 )
                 if current_status is not None

@@ -944,6 +944,11 @@ class Refund(models.Model):
     # reservations occupy this index.
     reserved_until = models.DateTimeField(null=True, blank=True)
 
+    # task: PR193-delta2 -- exclusive worker claim token for execute_reserved_refund:
+    # set by CAS (WHERE claim_token IS NULL) before the gateway call, cleared on
+    # settle/refuse/ambiguous-release; NULL row = unclaimed, claimable.
+    claim_token = models.CharField(max_length=64, null=True, blank=True)
+
     # Why a FAILED row failed. NULL for rows that failed before this field
     # existed (and for rows that are not FAILED), so an operator can tell a
     # definitive provider refusal from a swept expired reservation.
