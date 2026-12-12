@@ -99,6 +99,23 @@ ORDER_GATEWAY_FIELDS = (
     "payment_status",
 )
 
+# Two-phase mint sentinel (task: PR178-delta3): the owner token/receipt/start
+# claimed under the row lock before the unlocked provider call. Gateway-mint
+# owned like the fields above, so full saves must never clobber it either.
+ORDER_SENTINEL_FIELDS = (
+    "payment_mint_token",
+    "payment_mint_receipt",
+    "payment_mint_started_at",
+)
+
+# Full saves write none of these (task: PR178-delta3): gateway + sentinel as
+# above, plus paid_at -- every paid_at writer uses update_fields on a locked
+# row, so excluding it makes the stale-save erasure race impossible instead
+# of relying on the unlocked preservation SELECT below.
+ORDER_FULL_SAVE_EXCLUDED_FIELDS = (
+    ORDER_GATEWAY_FIELDS + ORDER_SENTINEL_FIELDS + ("paid_at",)
+)
+
 
 class Order(models.Model):
     """A checkout-created purchase.
@@ -253,6 +270,13 @@ class Order(models.Model):
     razorpay_payment_id = models.CharField(
         max_length=100, blank=True, null=True, unique=True
     )
+
+    # Two-phase mint sentinel (task: PR178-delta3): all three set together
+    # under the row lock by the mint owner, cleared together at finalize; a
+    # pending row means a provider mint is (or was) in flight for receipt.
+    payment_mint_token = models.CharField(max_length=64, null=True, blank=True)
+    payment_mint_receipt = models.CharField(max_length=64, null=True, blank=True)
+    payment_mint_started_at = models.DateTimeField(null=True, blank=True)
 
     # Set once by create_order when the client sent an Idempotency-Key header;
     # uniqueness is scoped per user (a reused key on another account is an
@@ -440,14 +464,15 @@ class Order(models.Model):
                 )
                 if committed_token != self.guest_token:
                     self.guest_token = committed_token
-                # task: PR178-delta2 -- a full save never writes gateway columns
-                # (latent: setting/clearing them by full save no-ops; use update_fields).
+                # task: PR178-delta3 -- a full save never writes gateway,
+                # sentinel or paid_at columns (latent: full-save set/clear of
+                # them no-ops; use update_fields on a locked/fresh row).
                 if not self._state.adding:
                     kwargs["update_fields"] = [
                         field.name
                         for field in self._meta.concrete_fields
                         if not field.primary_key
-                        and field.name not in ORDER_GATEWAY_FIELDS
+                        and field.name not in ORDER_FULL_SAVE_EXCLUDED_FIELDS
                     ]
         return super().save(*args, **kwargs)
 
