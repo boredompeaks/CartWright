@@ -618,6 +618,81 @@ class BuildLayerSatisfiesTheNonDebugGuardsTests(SimpleTestCase):
                 self.assertIn(key, res.stderr)
 
 
+# #164: helpers shared by the real-tree and sabotage cases in
+# ProdLockContractTests, so sabotage fixtures run the same parse/compare path.
+def parse_requirement_pins(text):
+    pins = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", "-")):
+            continue
+        match = re.match(r"([A-Za-z0-9][A-Za-z0-9_.\-]*)(?:\[[^\]]*\])?\s*(.*)$", line)
+        if not match:
+            continue
+        name = re.sub(r"[-_.]+", "-", match.group(1)).lower()
+        pins[name] = match.group(2).split(";")[0].strip().rstrip("\\").strip()
+    return pins
+
+
+def pin_drift(direct, lock):
+    missing = {name: spec for name, spec in direct.items() if name not in lock}
+    mismatched = {
+        name: (spec, lock[name])
+        for name, spec in direct.items()
+        if name in lock and lock[name] != spec
+    }
+    return missing, mismatched
+
+
+def lock_hash_counts(text):
+    counts, current = {}, None
+    for raw in text.splitlines():
+        line = raw.strip()
+        match = re.match(r"([A-Za-z0-9][A-Za-z0-9_.\-]*)(?:\[[^\]]*\])?==", line)
+        if match and not raw[:1].isspace():
+            current = re.sub(r"[-_.]+", "-", match.group(1)).lower()
+            counts[current] = 0
+        elif current is not None and "--hash=" in line:
+            counts[current] += line.count("--hash=")
+    return counts
+
+
+def dockerfile_bases(text):
+    return re.findall(r"^FROM\s+(\S+)", text, re.M)
+
+
+def dockerfile_pin_targets(text):
+    copied: set[str] = set()
+    installed: list[str] = []
+    for line in code_lines(text):
+        if line.startswith("COPY "):
+            copied.update(
+                token.rstrip("\\")
+                for token in line.split()[1:]
+                if not token.startswith("--")
+            )
+        if "pip install" in line:
+            installed.extend(re.findall(r"-r\s+(\S+)", line))
+    return copied, installed
+
+
+def dockerfile_contract_problems(text, expected_bases, expected_installs):
+    problems = []
+    if dockerfile_bases(text) != expected_bases:
+        problems.append(
+            f"base image mismatch: expected={expected_bases} got={dockerfile_bases(text)}"
+        )
+    copied, installed = dockerfile_pin_targets(text)
+    if installed != expected_installs:
+        problems.append(
+            f"pin source mismatch: expected={expected_installs} got={installed}"
+        )
+    for expected in expected_installs:
+        if expected not in copied:
+            problems.append(f"does not copy {expected}: {sorted(copied)}")
+    return problems
+
+
 class ProdLockContractTests(SimpleTestCase):
     # task: pony101 -- the prod image runs 3.15, where mutmut's pony refuses
     # to install; every pinned invariant of the build layer stays untouched.
@@ -646,6 +721,104 @@ class ProdLockContractTests(SimpleTestCase):
         code = "\n".join(code_lines(read("backend/Dockerfile.test")))
         self.assertIn("python:3.14-slim@sha256:f57c4c23", code)
         self.assertIn("-r requirements.lock", code)
+
+    # Counts derived by hand from the current tree: 22 in .in, 16 in
+    # prod.in, 77 in .lock, 45 in prod.lock, 587 prod.lock --hash= lines.
+    PROD_BASE = (
+        "python:3.15-slim@sha256:"
+        "41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381"
+    )
+    TEST_BASE = (
+        "python:3.14-slim@sha256:"
+        "f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604"
+    )
+
+    def test_prod_in_is_subset_of_runtime_pins_with_matching_versions(self):
+        prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
+        runtime = parse_requirement_pins(read("backend/requirements.in"))
+        self.assertEqual(len(prod_in), 16)
+        self.assertEqual(len(runtime), 22)
+        missing, mismatched = pin_drift(prod_in, runtime)
+        self.assertEqual(missing, {})
+        self.assertEqual(mismatched, {})
+
+    def test_prod_lock_is_subset_of_full_lock_with_matching_versions(self):
+        prod_lock = parse_requirement_pins(read("backend/requirements-prod.lock"))
+        full_lock = parse_requirement_pins(read("backend/requirements.lock"))
+        prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
+        self.assertEqual(len(prod_lock), 45)
+        self.assertEqual(len(full_lock), 77)
+        for direct, lock in ((prod_lock, full_lock), (prod_in, prod_lock)):
+            with self.subTest(direct=len(direct)):
+                missing, mismatched = pin_drift(direct, lock)
+                self.assertEqual(missing, {})
+                self.assertEqual(mismatched, {})
+
+    def test_prod_lock_entries_are_exact_pinned_with_hashes(self):
+        text = read("backend/requirements-prod.lock")
+        for name, spec in parse_requirement_pins(text).items():
+            with self.subTest(package=name):
+                self.assertTrue(spec.startswith("=="), f"{name}: {spec!r}")
+        counts = lock_hash_counts(text)
+        self.assertEqual(len(counts), 45)
+        self.assertEqual(sum(counts.values()), 587)
+        self.assertTrue(all(count >= 1 for count in counts.values()), counts)
+
+    def test_both_dockerfiles_match_their_pinned_base_and_pin_source(self):
+        self.assertEqual(
+            dockerfile_contract_problems(
+                read("backend/Dockerfile"),
+                [self.PROD_BASE, self.PROD_BASE],
+                ["requirements-prod.lock"],
+            ),
+            [],
+        )
+        self.assertEqual(
+            dockerfile_contract_problems(
+                read("backend/Dockerfile.test"),
+                [self.TEST_BASE],
+                ["requirements.lock"],
+            ),
+            [],
+        )
+
+    def test_sabotage_prod_only_package_is_detected(self):
+        direct = parse_requirement_pins("Django==6.1.4\nevil-prod==9.9\n")
+        lock = parse_requirement_pins("django==6.1.4 \\\n    --hash=sha256:aa\n")
+        missing, mismatched = pin_drift(direct, lock)
+        self.assertEqual(missing, {"evil-prod": "==9.9"})
+        self.assertEqual(mismatched, {})
+
+    def test_sabotage_version_and_range_drift_is_detected(self):
+        lock = parse_requirement_pins("django==6.1.4\n")
+        for fixture, expected in (
+            ("django==6.0.0\n", ("==6.0.0", "==6.1.4")),
+            ("django>=6.0\n", (">=6.0", "==6.1.4")),
+        ):
+            with self.subTest(fixture=fixture.strip()):
+                missing, mismatched = pin_drift(parse_requirement_pins(fixture), lock)
+                self.assertEqual(missing, {})
+                self.assertEqual(mismatched, {"django": expected})
+
+    def test_sabotage_dockerfile_test_divergence_is_detected(self):
+        divergent_base = (
+            f"FROM {self.PROD_BASE}\n"
+            "COPY requirements.txt requirements.lock ./\n"
+            "RUN pip install -r requirements.lock\n"
+        )
+        problems = dockerfile_contract_problems(
+            divergent_base, [self.TEST_BASE], ["requirements.lock"]
+        )
+        self.assertTrue(any("base image" in p for p in problems), problems)
+        divergent_pin = (
+            f"FROM {self.TEST_BASE}\n"
+            "COPY requirements-prod.lock ./\n"
+            "RUN pip install -r requirements-prod.lock\n"
+        )
+        problems = dockerfile_contract_problems(
+            divergent_pin, [self.TEST_BASE], ["requirements.lock"]
+        )
+        self.assertTrue(any("pin source" in p for p in problems), problems)
 
 
 class FrontDoorRunbookTests(SimpleTestCase):
