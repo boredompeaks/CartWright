@@ -30,9 +30,9 @@
               <td>{{ entry.actor.username|default:"—" }}</td>
               <td>{{ entry.get_event_type_display }} — {{ entry.get_category_display|default:"—" }}</td>
               {# Never render the live order: its label carries the guest email. #}
-              {% if entry.detail.object_repr %}{{ entry.detail.object_repr }}{% elif entry.order_id %}Order #{{ entry.order_id }}{% else %}—{% endif %}
+              <td>{% if entry.detail.object_repr %}{{ entry.detail.object_repr }}{% elif entry.order_id %}Order #{{ entry.order_id }}{% else %}—{% endif %}</td>
               <td>
-                {% for key, value in entry.detail.items %}{{ key }}: {{ value }}; {% endfor %}
+                {% for key, value in entry.detail_items %}{{ key }}: {{ value }}; {% endfor %}
                 {% if entry.request_id %}{{ entry.request_id }}{% endif %}
                 {% if not entry.detail and not entry.request_id %}—{% endif %}
               </td>

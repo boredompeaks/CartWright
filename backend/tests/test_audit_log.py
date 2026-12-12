@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import timedelta
 from unittest import mock
 
@@ -398,3 +399,31 @@ class AuditEventAuditLogReadTests(ApiTestCase):
         page, _ = self._page_pks()
         self.assertNotContains(page, "guest-secret@example.com")
         self.assertContains(page, f"Order #{guest_order.pk}")
+
+    def test_data_row_has_five_cells_with_object_in_fourth(self):
+        # PR177-delta1: object is its own <td> (column 4); details is column 5.
+        AuditEvent.record(
+            AuditEvent.EventType.CATALOGUE_CREATED,
+            actor=self.admin_user,
+            detail={"object_repr": "ColumnObject", "marker": "detail-marker"},
+        )
+        page, _ = self._page_pks()
+        tbody = page.content.decode().split("<tbody>", 1)[1].split("</tbody>", 1)[0]
+        cells = re.findall(r"<td>(.*?)</td>", tbody, flags=re.S)
+        self.assertEqual(len(cells), 5, cells)
+        self.assertIn("ColumnObject", cells[3])
+        self.assertIn("detail-marker", cells[4])
+        self.assertNotIn("detail-marker", cells[3])
+
+    def test_detail_key_named_items_renders(self):
+        # PR177-delta1: a detail key "items" must not shadow dict.items().
+        self.client.raise_request_exception = False
+        AuditEvent.record(
+            AuditEvent.EventType.CATALOGUE_CREATED,
+            actor=self.admin_user,
+            detail={"items": "x", "other": 1, "object_repr": "Items Rose"},
+        )
+        page = self.client.get("/admin/audit-log/")
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, "items: x")
+        self.assertContains(page, "other: 1")
