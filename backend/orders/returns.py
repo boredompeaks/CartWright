@@ -281,15 +281,10 @@ def refund_due_for_return(return_request):
     if return_request.refund_id is not None:
         return False
 
-    # A recorded partial return of zero-priced lines owes no money: the
-    # seam refuses a zero amount, so approval must take the no-refund
-    # path rather than dead-end in requested. (A keyed attempt can never
-    # exist for such a return, because no amount was ever submitted.)
-    lines_amount = refund_amount_for_return(return_request)
-    if lines_amount is not None and lines_amount == 0:
-        return False
-
+    # PR182-delta3: resolve the keyed attempt first; its own row can cap the
+    # computed amount to zero, which must not become a no-refund approval.
     order = Order.objects.get(pk=return_request.order_id)
+    settled = quantize_money(order.total_amount) - Refund.refunded_total(order)
     existing = (
         Refund.objects.filter(order=order, idempotency_key=_refund_key(return_request))
         .order_by("-created_at", "-id")
@@ -299,12 +294,18 @@ def refund_due_for_return(return_request):
         if existing.status == Refund.Status.FAILED:
             # A failed attempt has no money in flight; retry it only while
             # there is still something left to refund.
-            return order.refundable_remaining > 0
+            return settled > 0
         return True
+
+    # Zero-priced lines owe no money; the seam refuses a zero amount, so
+    # approval takes the no-refund path instead of dead-ending requested.
+    lines_amount = refund_amount_for_return(return_request)
+    if lines_amount is not None and lines_amount == 0:
+        return False
 
     if order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES:
         return False
-    return order.refundable_remaining > 0
+    return settled > 0
 
 
 def refund_amount_for_return(return_request):
@@ -371,8 +372,9 @@ def refund_amount_for_return(return_request):
     amount = quantize_money(gross)
     if order is None:
         return amount
-    # PR182-delta2: independent rounding can exceed the balance; cap it.
-    return min(amount, max(order.refundable_remaining, Decimal("0.00")))
+    # PR182-delta2/delta3: cap at settled balance; pending holds block at the seam.
+    settled = quantize_money(order.total_amount) - Refund.refunded_total(order)
+    return min(amount, max(settled, Decimal("0.00")))
 
 
 def issue_refund_for_return(return_request, *, request):
@@ -424,6 +426,17 @@ def issue_refund_for_return(return_request, *, request):
                 "shortchanged.",
                 code="conflict",
             )
+
+    # PR182-delta3: a FAILED retry reuses its stored amount; the seam
+    # rejects the same key carrying a recomputed, changed amount.
+    if amount is not None:
+        failed = Refund.objects.filter(
+            order=order,
+            idempotency_key=_refund_key(return_request),
+            status=Refund.Status.FAILED,
+        ).first()
+        if failed is not None:
+            amount = quantize_money(failed.amount)
 
     reason = (
         f"Return request #{return_request.pk}: "

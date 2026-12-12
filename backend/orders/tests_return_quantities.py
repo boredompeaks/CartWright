@@ -981,6 +981,155 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         with self.assertRaises(ReturnTransitionRefused):
             self.walk(row, ReturnRequest.Status.APPROVED)
 
+    def test_unrelated_pending_hold_blocks_capped_partial_until_it_lapses(self):
+        from orders.models import Refund
+        from orders.returns import ReturnTransitionRefused
+
+        order = self._custom_order("QTY-2026-000022", "100.00")
+        item_a = self._item(order, "A", "50.00", 1)
+        self._item(order, "B", "50.00", 1)
+        hold = Refund.objects.create(
+            order=order,
+            amount=Decimal("80.00"),
+            reason="Unrelated hold in flight",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            idempotency_key="unrelated-hold-delta3",
+            reserved_until=timezone.now() + timedelta(minutes=10),
+        )
+        res = self.ask(order, lines=[{"order_item": item_a.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        with self.assertRaises(ReturnTransitionRefused):
+            self.walk(row, ReturnRequest.Status.APPROVED)
+        row.refresh_from_db()
+        self.assertEqual(row.status, ReturnRequest.Status.REQUESTED)
+        self.assertIsNone(row.refund_id)
+        self.gateway.refund.create.assert_not_called()
+
+        Refund.objects.filter(pk=hold.pk).update(
+            reserved_until=timezone.now() - timedelta(minutes=1)
+        )
+        approved = self.walk(row, ReturnRequest.Status.APPROVED)
+        self.assertEqual(approved.refund.amount, Decimal("50.00"))
+
+    def test_unrelated_hold_at_full_balance_blocks_capped_partial(self):
+        from orders.models import Refund
+        from orders.returns import ReturnTransitionRefused
+
+        order = self._custom_order("QTY-2026-000023", "100.00")
+        item_a = self._item(order, "A", "50.00", 1)
+        self._item(order, "B", "50.00", 1)
+        hold = Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="Unrelated hold at full balance",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            idempotency_key="unrelated-hold-full-delta3",
+            reserved_until=timezone.now() + timedelta(minutes=10),
+        )
+        res = self.ask(order, lines=[{"order_item": item_a.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        with self.assertRaises(ReturnTransitionRefused):
+            self.walk(row, ReturnRequest.Status.APPROVED)
+        row.refresh_from_db()
+        self.assertEqual(row.status, ReturnRequest.Status.REQUESTED)
+        self.assertIsNone(row.refund_id)
+
+        Refund.objects.filter(pk=hold.pk).update(
+            reserved_until=timezone.now() - timedelta(minutes=1)
+        )
+        approved = self.walk(row, ReturnRequest.Status.APPROVED)
+        self.assertEqual(approved.refund.amount, Decimal("50.00"))
+
+    def test_own_keyed_pending_full_balance_partial_refuses_in_progress(self):
+        from orders.models import Refund
+        from orders.returns import ReturnTransitionRefused
+
+        order = self._custom_order("QTY-2026-000024", "100.00", discount="20.00")
+        item_a = self._item(order, "A", "120.00", 1)
+        self._item(order, "B", "0.01", 1)
+        res = self.ask(order, lines=[{"order_item": item_a.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="Own attempt in flight",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            idempotency_key=f"return-request-{row.pk}",
+            reserved_until=timezone.now() + timedelta(minutes=10),
+        )
+        with self.assertRaises(ReturnTransitionRefused) as caught:
+            self.walk(row, ReturnRequest.Status.APPROVED)
+        self.assertIn("already in progress", str(caught.exception))
+        row.refresh_from_db()
+        self.assertEqual(row.status, ReturnRequest.Status.REQUESTED)
+        self.assertIsNone(row.refund_id)
+
+    def test_own_keyed_processed_full_balance_partial_replays_and_links(self):
+        from orders.models import Refund
+
+        order = self._custom_order("QTY-2026-000025", "100.00", discount="20.00")
+        item_a = self._item(order, "A", "120.00", 1)
+        self._item(order, "B", "0.01", 1)
+        res = self.ask(order, lines=[{"order_item": item_a.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        settled = Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="Own attempt settled",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            idempotency_key=f"return-request-{row.pk}",
+        )
+        approved = self.walk(row, ReturnRequest.Status.APPROVED)
+        self.assertEqual(approved.refund_id, settled.pk)
+        self.assertEqual(approved.refund.amount, Decimal("100.00"))
+        self.gateway.refund.create.assert_not_called()
+
+    def test_failed_retry_reuses_stored_amount_when_the_cap_changed(self):
+        from orders.models import Refund
+        from orders.returns import ReturnTransitionRefused
+
+        order = self._custom_order("QTY-2026-000026", "100.00")
+        item_a = self._item(order, "A", "50.00", 1)
+        self._item(order, "B", "50.00", 1)
+        hold = Refund.objects.create(
+            order=order,
+            amount=Decimal("80.00"),
+            reason="Unrelated hold since lapsed",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            idempotency_key="unrelated-hold-lapsed-delta3",
+            reserved_until=timezone.now() - timedelta(minutes=1),
+        )
+        self.assertIsNotNone(hold)
+        res = self.ask(order, lines=[{"order_item": item_a.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        failed = Refund.objects.create(
+            order=order,
+            amount=Decimal("20.00"),
+            reason="First attempt failed",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.FAILED,
+            idempotency_key=f"return-request-{row.pk}",
+            failure_code="gateway_refusal",
+        )
+        try:
+            approved = self.walk(row, ReturnRequest.Status.APPROVED)
+        except ReturnTransitionRefused as exc:
+            self.fail(f"FAILED retry refused instead of reusing stored amount: {exc}")
+        self.assertEqual(approved.refund_id, failed.pk)
+        self.assertEqual(approved.refund.amount, Decimal("20.00"))
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("80.00"))
+
     def test_a_return_of_only_free_items_approves_without_a_refund(self):
         order = self._custom_order("QTY-2026-000011", "500.00")
         self._item(order, "Paid", "500.00", 1)
