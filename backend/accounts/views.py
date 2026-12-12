@@ -49,6 +49,7 @@ from . import mfa_trust
 from .login_backoff import AccountLoginBackoff, submitted_username
 from .models import (
     MFA_CODE_INVALID,
+    MFA_ENROLLMENT_REQUIRED,
     Address,
     TOTPDevice,
 )
@@ -289,10 +290,15 @@ class LoginView(TokenObtainPairView):
             raise Throttled(retry_after)
         try:
             response = super().post(request, *args, **kwargs)
-        except (AuthenticationFailed, DRFValidationError, PermissionDenied):
-            # super().post signals every rejection by raising; record the failed
-            # attempt, then re-raise so the response is unchanged.
-            backoff.record_failure(username)
+        except (AuthenticationFailed, DRFValidationError, PermissionDenied) as exc:
+            # Enrollment follows a proven password; only genuine failures feed
+            # the bucket (PR191-delta2). The refusal is still audited below.
+            details = exc.detail if isinstance(exc, DRFValidationError) else {}
+            if not (
+                isinstance(details, dict)
+                and details.get("totp") == [MFA_ENROLLMENT_REQUIRED]
+            ):
+                backoff.record_failure(username)
             self._record_login(request, succeeded=False)
             raise
         backoff.record_success(username)

@@ -10,13 +10,14 @@ from unittest import mock
 from django.core.cache import cache
 from django.core.cache import cache as default_cache
 from django.test import SimpleTestCase, override_settings
+from django.utils import timezone
 from rest_framework.throttling import ScopedRateThrottle
 
 from accounts.login_backoff import AccountLoginBackoff, submitted_username
 from accounts.models import TOTPDevice
 from common import totp
 from common.models import AuditEvent
-from common.testing import ApiTestCase
+from common.testing import TEST_TOTP_SECRET, ApiTestCase
 
 BACKOFF_SETTINGS = override_settings(
     ACCOUNT_LOGIN_BACKOFF_THRESHOLD=3,
@@ -53,11 +54,13 @@ class BackoffCase(ApiTestCase):
         for _ in range(count):
             self.backoff.record_failure(username)
 
-    def login(self, username, password="wrong-password", ip=None, path=None):
+    def login(self, username, password="wrong-password", ip=None, path=None, **extra):
         kwargs = {"REMOTE_ADDR": ip} if ip else {}
+        payload = {"username": username, "password": password}
+        payload.update(extra)
         return self.client.post(
             path or "/api/accounts/login/",
-            {"username": username, "password": password},
+            payload,
             format="json",
             **kwargs,
         )
@@ -216,10 +219,20 @@ class BackoffApiTests(BackoffCase):
         self.assertEqual(self.login("alice", ip="4.4.4.4").status_code, 429)
 
     def test_failed_second_factor_counts_toward_the_backoff(self):
-        self.make_staff("officer", password=PASSWORD)
+        # PR191-delta2: enrolled officer + invalid code is a genuine
+        # second-factor failure (the unenrolled case is pinned separately).
+        officer = self.make_staff("officer", password=PASSWORD)
+        TOTPDevice.objects.create(
+            user=officer,
+            secret=TEST_TOTP_SECRET,
+            enabled=True,
+            confirmed_at=timezone.now(),
+        )
+        wrong = totp.hotp(TEST_TOTP_SECRET, totp.now() // totp.STEP + 3)
         for _ in range(4):
-            self.assertEqual(self.login("officer", PASSWORD).status_code, 400)
-        self.assertEqual(self.login("officer", PASSWORD).status_code, 429)
+            response = self.login("officer", PASSWORD, totp=wrong)
+            self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(self.login("officer", PASSWORD, totp=wrong).status_code, 429)
 
     def test_whitespace_padded_username_shares_the_bucket(self):
         self.make_user("alice", password=PASSWORD)
@@ -340,3 +353,52 @@ class EnrollmentBackoffTests(BackoffCase):
                 401,
             )
         self.assertEqual(self.enroll(self.SETUP, "officer").status_code, 429)
+
+
+class EnrollmentGateBackoffTests(BackoffCase):
+    # PR191-delta2: the post-password enrollment gate is not a failed login.
+    SETUP = "/api/accounts/mfa/setup/"
+    STOREFRONT = "/api/accounts/storefront/login/"
+
+    def history(self, username):
+        return cache.get(self.backoff.cache_key(username), [])
+
+    def setup_officer(self):
+        return self.client.post(
+            self.SETUP,
+            {"username": "officer", "password": PASSWORD},
+            format="json",
+        )
+
+    def test_enrollment_refusal_after_five_wrong_passwords_does_not_count(self):
+        self.make_staff("officer", password=PASSWORD)
+        for _ in range(4):
+            self.assertEqual(self.login("officer").status_code, 401)
+        self.clock[0] = 1060.0
+        self.assertEqual(self.login("officer").status_code, 401)
+        self.assertEqual(len(self.history("officer")), 5)
+        self.clock[0] = 1180.0
+        refused = self.login("officer", PASSWORD)
+        self.assertEqual(refused.status_code, 400, refused.data)
+        self.assertEqual(len(self.history("officer")), 5)
+        setup = self.setup_officer()
+        self.assertEqual(setup.status_code, 200, setup.data)
+        self.assertIn("secret", setup.data)
+
+    def test_repeated_enrollment_refusals_never_trigger_backoff(self):
+        self.make_staff("officer", password=PASSWORD)
+        for _ in range(6):
+            self.assertEqual(self.login("officer", PASSWORD).status_code, 400)
+        self.assertEqual(self.history("officer"), [])
+        setup = self.setup_officer()
+        self.assertEqual(setup.status_code, 200, setup.data)
+        self.assertIn("secret", setup.data)
+
+    def test_storefront_privileged_refusal_still_counts(self):
+        # Sabotage pin: exempting every refusal would break this count.
+        self.make_staff("officer", password=PASSWORD)
+        for _ in range(4):
+            response = self.login("officer", PASSWORD, path=self.STOREFRONT)
+            self.assertEqual(response.status_code, 403, response.data)
+        blocked = self.login("officer", PASSWORD, path=self.STOREFRONT)
+        self.assertEqual(blocked.status_code, 429, blocked.data)
