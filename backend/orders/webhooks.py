@@ -140,7 +140,9 @@ _STORED_ENTITY_FIELDS = frozenset(
 )
 # Skeleton keeps reconciliation fields first (#147): ids, amount, currency.
 _SKELETON_ENTITY_FIELDS = {
-    "payment": ("id", "order_id", "amount", "currency"),
+    # C4: status must survive the skeleton or a deferred oversized capture
+    # could never replay-apply (its entity would read as not-captured).
+    "payment": ("id", "order_id", "amount", "currency", "status"),
     "refund": ("id", "payment_id", "amount", "currency"),
     "order": ("id", "amount", "currency"),
 }
@@ -503,6 +505,29 @@ def _apply_captured(event, body):
                     "event_id": event.event_id,
                     "captured_currency": captured_currency,
                     "order_currency": order.currency,
+                },
+            )
+            return PaymentEvent.Outcome.REFUSED
+
+        # C4: the event type alone does not prove capture — the payment
+        # entity itself must say "captured" (authorized/failed/etc. move no
+        # sale and commit no stock).
+        entity_status = payment.get("status")
+        if entity_status != "captured":
+            logger.warning(
+                "Payment webhook %s: payment entity status %r is not "
+                "'captured' for order %s; nothing applied",
+                event.event_id,
+                entity_status,
+                order.id,
+            )
+            AuditEvent.record(
+                AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                order=order,
+                detail={
+                    "event_id": event.event_id,
+                    "entity_status": entity_status,
+                    "expected_status": "captured",
                 },
             )
             return PaymentEvent.Outcome.REFUSED
@@ -914,6 +939,22 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
         # its entity omits currency; the payload keeps raw minor units and
         # the order's currency is knowable only here, so rescale from it.
         entity_currency = entity.get("currency")
+        if (
+            isinstance(entity_currency, str)
+            and entity_currency
+            and not _currency_matches(order, entity_currency)
+        ):
+            # C6 mirror: a present-but-wrong currency never books (see
+            # _apply_refunded); absent currency keeps the order-scale rescale.
+            logger.warning(
+                "Recorded refund %s currency %r does not match order %s "
+                "currency %r; not reconciled into the ledger",
+                recorded.event_id,
+                entity_currency,
+                order.id,
+                order.currency,
+            )
+            continue
         amount = _store_money(
             entity.get("amount"),
             entity_currency
@@ -995,6 +1036,33 @@ def _apply_refunded(event, body):
                 gateway_refund_id,
             )
             return PaymentEvent.Outcome.RECORDED
+
+        # C6 (mirror of the capture currency gate): a present entity
+        # currency that is not the order's is a different debt — REFUSED
+        # recorded, no ledger write. An absent currency keeps the
+        # bound-order-currency rescale above (the entity may omit it).
+        if payload_currency and not _currency_matches(order, payload_currency):
+            event.amount = _store_money(
+                refund.get("amount"), payload_currency
+            )
+            logger.warning(
+                "Refund webhook %s: refund currency %r does not match order "
+                "%s currency %r; nothing booked",
+                event.event_id,
+                payload_currency,
+                order.id,
+                order.currency,
+            )
+            AuditEvent.record(
+                AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                order=order,
+                detail={
+                    "event_id": event.event_id,
+                    "refund_currency": payload_currency,
+                    "order_currency": order.currency,
+                },
+            )
+            return PaymentEvent.Outcome.REFUSED
 
         refund_row = _upsert_refund(
             order=order,

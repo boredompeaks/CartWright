@@ -44,6 +44,11 @@ from common.money import UnsupportedCurrencyError
 from common.roles import ROLE_FINANCE, ROLE_SUPPORT
 from common.testing import TEST_RAZORPAY_KEY_ID, TEST_RAZORPAY_KEY_SECRET, ApiTestCase
 from orders.models import Order, OrderItem, Refund
+from orders.provider import (
+    ProviderRefundNotFound,
+    ProviderUnavailable,
+    RefundRecord,
+)
 from orders.refunds import (
     RefundGatewayError,
     RefundGatewayRefused,
@@ -1090,6 +1095,185 @@ class TwoPhaseGatewayIsolationTests(TransactionTestCase):
         self.assertRegex(seen["key"], r"^[A-Za-z0-9_-]{10,}$")
         self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
         self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_TWOPHASE")
+
+
+class _ReopenStubAdapter:
+    """Counts the verification lookup and any new gateway refund call."""
+
+    def __init__(self, *, record=None, fetch_error=None):
+        self.record = record
+        self.fetch_error = fetch_error
+        self.fetch_calls = []
+        self.create_calls = []
+
+    def fetch_refund(self, payment_id, refund_id):
+        self.fetch_calls.append((payment_id, refund_id))
+        if self.fetch_error is not None:
+            raise self.fetch_error
+        return self.record
+
+    def create_refund(self, payment_id, amount_minor, idempotency_key):
+        self.create_calls.append((payment_id, amount_minor, idempotency_key))
+        return "rfnd_REOPENED1"
+
+
+@tag("orders")
+class RefundExpiredReopenTests(RefundTestBase):
+    """B (#86/#115 deferral): a reservation_expired row is verified at the
+    provider OUTSIDE the lock before it may reopen — ['lost response may
+    have moved money' is proved, never assumed either way]."""
+
+    KEY = "expired-attempt-1"
+
+    def expired_row(self, order, *, gateway_refund_id="rfnd_EXPIRED1"):
+        return Refund.objects.create(
+            order=order,
+            amount=Decimal("900.00"),
+            reason="Damaged in transit",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
+            gateway_refund_id=gateway_refund_id,
+            actor=self.finance,
+            idempotency_key=self.KEY,
+        )
+
+    def record(self, order, **overrides):
+        fields = {
+            "id": "rfnd_EXPIRED1",
+            "payment_id": order.razorpay_payment_id,
+            "amount_minor": 90000,
+            "currency": "INR",
+            "status": "processed",
+            "raw": {},
+        }
+        fields.update(overrides)
+        return RefundRecord(**fields)
+
+    def attempt(self, adapter, order):
+        with mock.patch(
+            "orders.refunds.get_provider_adapter", return_value=adapter
+        ):
+            return issue_refund(
+                self.request_by(self.finance),
+                order_id=order.pk,
+                reason="Retry after expiry",
+                source="test",
+                idempotency_key=self.KEY,
+            )
+
+    def assert_not_reopened(self, adapter, order, row):
+        self.assertEqual(adapter.create_calls, [])
+        row.refresh_from_db()
+        self.assertEqual(row.status, Refund.Status.FAILED)
+        self.assertEqual(
+            row.failure_code, Refund.FailureCode.RESERVATION_EXPIRED
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.refundable_remaining, Decimal("900.00"))
+
+    def test_gateway_refund_exists_processed_settles_without_a_new_call(self):
+        order = self.captured_order()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(record=self.record(order))
+
+        receipt = self.attempt(adapter, order)
+
+        self.assertEqual(
+            adapter.fetch_calls, [("pay_CAPTURED1", "rfnd_EXPIRED1")]
+        )
+        self.assertEqual(adapter.create_calls, [])
+        self.assertFalse(receipt.replayed)
+        self.assertEqual(receipt.refund.pk, row.pk)
+        self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_EXPIRED1")
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def test_gateway_refund_pending_keeps_failed_attached_no_new_call(self):
+        order = self.captured_order()
+        row = self.expired_row(order, gateway_refund_id=None)
+        adapter = _ReopenStubAdapter(
+            record=self.record(order, status="pending")
+        )
+
+        with self.assertRaises(RefundGatewayError) as caught:
+            self.attempt(adapter, order)
+
+        self.assertNotIsInstance(caught.exception, RefundGatewayRefused)
+        self.assertEqual(len(adapter.fetch_calls), 1)
+        self.assert_not_reopened(adapter, order, row)
+        # Minimal safe attach: the gateway id is recorded on the FAILED row.
+        self.assertEqual(row.gateway_refund_id, "rfnd_EXPIRED1")
+
+    def test_processed_but_amount_mismatch_is_not_cleanly_settled(self):
+        order = self.captured_order()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(
+            record=self.record(order, amount_minor=1)
+        )
+
+        with self.assertRaises(RefundGatewayError):
+            self.attempt(adapter, order)
+
+        self.assert_not_reopened(adapter, order, row)
+        self.assertEqual(row.gateway_refund_id, "rfnd_EXPIRED1")
+
+    def test_provider_not_found_allows_the_existing_reopen(self):
+        order = self.captured_order()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(
+            fetch_error=ProviderRefundNotFound("rfnd_EXPIRED1")
+        )
+
+        receipt = self.attempt(adapter, order)
+
+        self.assertEqual(
+            adapter.fetch_calls, [("pay_CAPTURED1", "rfnd_EXPIRED1")]
+        )
+        self.assertEqual(len(adapter.create_calls), 1)
+        self.assertEqual(receipt.refund.pk, row.pk)
+        self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_REOPENED1")
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+
+    def test_lookup_unavailable_fails_closed_no_reopen_no_new_call(self):
+        order = self.captured_order()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(
+            fetch_error=ProviderUnavailable("gateway down")
+        )
+
+        with self.assertRaises(RefundGatewayError) as caught:
+            self.attempt(adapter, order)
+
+        self.assertNotIsInstance(caught.exception, RefundGatewayRefused)
+        self.assertEqual(
+            adapter.fetch_calls, [("pay_CAPTURED1", "rfnd_EXPIRED1")]
+        )
+        self.assert_not_reopened(adapter, order, row)
+
+    def test_no_gateway_id_recorded_reopens_under_the_derived_key(self):
+        # The lost-response shape: no gateway id was ever recorded, so the
+        # lookup answer is NotFound (nothing to find) and the existing
+        # reopen proceeds under the row-derived X-Refund-Idempotency key
+        # the provider dedupes on (P1) - the returns-lifecycle pin.
+        order = self.captured_order()
+        row = self.expired_row(order, gateway_refund_id=None)
+        adapter = _ReopenStubAdapter(
+            fetch_error=ProviderRefundNotFound(None)
+        )
+
+        receipt = self.attempt(adapter, order)
+
+        self.assertEqual(adapter.fetch_calls, [("pay_CAPTURED1", None)])
+        self.assertEqual(len(adapter.create_calls), 1)
+        self.assertEqual(receipt.refund.pk, row.pk)
+        self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_REOPENED1")
 
 
 @tag("orders")
