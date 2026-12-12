@@ -1,5 +1,8 @@
+from datetime import timedelta
+
 from django.db import IntegrityError, transaction
 from django.test import tag
+from django.utils import timezone
 
 from cart.models import Cart, CartItem
 from cart.services import _merge_items
@@ -175,6 +178,95 @@ class MultiVariantLineTests(ApiTestCase):
         self.variant_a.refresh_from_db()
         self.variant_b.refresh_from_db()
         self.assertEqual((self.variant_a.stock, self.variant_b.stock), (8, 9))
+
+    def test_remint_retargets_each_lines_own_hold_among_foreign_holds(self):
+        from decimal import Decimal
+
+        self.assertEqual(self._add(self.variant_a.id, 2).status_code, 201)
+        self.assertEqual(self._add(self.variant_b.id, 1).status_code, 201)
+        placed = self.checkout()
+        self.assertEqual(placed.status_code, 201, placed.data)
+        order = Order.objects.get(pk=placed.data["id"])
+        buyer = order.user
+        other_product = self.make_product(name="Foreign Rose", price="10.00", stock=10)
+        foreign_order = Order.objects.create(
+            user=buyer,
+            full_name="Foreign Buyer",
+            phone="9876543210",
+            address="9 Test Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("10.00"),
+        )
+        expires = timezone.now() + timedelta(seconds=900)
+
+        def hold(**kw):
+            return StockReservation.objects.create(
+                owner=buyer, expires_at=expires, **kw
+            )
+
+        # Foreign holds minted before this order's stale NULL survivor, so
+        # an unscoped first()/get() would land on the wrong row.
+        foreign_null = hold(
+            order=foreign_order, product=self.product, variant=None, quantity=7
+        )
+        foreign_b = hold(
+            order=foreign_order,
+            product=self.product,
+            variant=self.variant_b,
+            quantity=5,
+        )
+        hold(order=order, product=other_product, variant=None, quantity=7)
+        hold(
+            order=order,
+            product=other_product,
+            variant=self.variant_b,
+            quantity=5,
+        )
+        # Replace A's hold with this line's stale NULL survivor (wrong
+        # size, released) and stale B's hold; the re-mint must re-target
+        # exactly those two rows and no foreign row.
+        order.stock_reservations.filter(variant=self.variant_a).delete()
+        stale_a = hold(
+            order=order,
+            product=self.product,
+            variant=None,
+            quantity=99,
+            status=StockReservation.Status.RELEASED,
+        )
+        past = timezone.now() - timedelta(days=1)
+        StockReservation.objects.filter(pk=stale_a.pk).update(updated_at=past)
+        StockReservation.objects.filter(
+            order=order, variant=self.variant_b, product=self.product
+        ).update(quantity=99, status=StockReservation.Status.RELEASED)
+
+        _mint_order_reservations(
+            order, order.items.select_related("product").all(), buyer
+        )
+
+        order.refresh_from_db()
+        self.assertEqual(
+            {
+                (h.product_id, h.variant_id, h.quantity, h.status)
+                for h in order.stock_reservations.all()
+            },
+            {
+                (self.product.id, self.variant_a.id, 2, "active"),
+                (self.product.id, self.variant_b.id, 1, "active"),
+                (other_product.id, None, 7, "active"),
+                (other_product.id, self.variant_b.id, 5, "active"),
+            },
+        )
+        stale_a.refresh_from_db()
+        self.assertEqual(stale_a.updated_at, past)
+        foreign_null.refresh_from_db()
+        foreign_b.refresh_from_db()
+        self.assertEqual((foreign_null.variant_id, foreign_null.quantity), (None, 7))
+        self.assertEqual(
+            (foreign_b.product_id, foreign_b.quantity),
+            (self.product.id, 5),
+        )
 
     def test_signin_merge_keeps_different_variants_separate(self):
         source = Cart.objects.create(session_id="vl-source")
