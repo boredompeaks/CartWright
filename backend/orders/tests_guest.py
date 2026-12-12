@@ -602,7 +602,15 @@ class GuestOrderNullUserPathTests(GuestOrderRowTestBase):
         order.paid_at = timezone.now()
         order.razorpay_order_id = "order_GUEST2"
         order.razorpay_payment_id = "pay_GUEST2"
-        order.save()
+        order.save(
+            update_fields=[
+                "status",
+                "payment_status",
+                "paid_at",
+                "razorpay_order_id",
+                "razorpay_payment_id",
+            ]
+        )
         self.client.force_authenticate(self.user_with_role("finmgr", ROLE_FINANCE))
         client = self.razorpay_mock()
         client.refund.create.return_value = {"id": "rfnd_GUEST"}

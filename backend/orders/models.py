@@ -90,6 +90,15 @@ ORDER_EVENT_TIMESTAMP_FIELDS = (
     "refunded_at",
 )
 
+# Gateway-owned columns (task: PR178-delta2): every legit writer stores them
+# via update_fields on a locked row or at create, never via a full save.
+ORDER_GATEWAY_FIELDS = (
+    "razorpay_order_id",
+    "razorpay_order_minor_units",
+    "razorpay_payment_id",
+    "payment_status",
+)
+
 
 class Order(models.Model):
     """A checkout-created purchase.
@@ -431,46 +440,15 @@ class Order(models.Model):
                 )
                 if committed_token != self.guest_token:
                     self.guest_token = committed_token
-                # Full saves must not regress committed gateway fields (mint/
-                # bind writers use update_fields on locked rows). task: PR178-delta1
-                committed_gateway = (
-                    type(self)
-                    ._default_manager.filter(pk=self.pk)
-                    .values_list(
-                        "razorpay_order_id",
-                        "razorpay_order_minor_units",
-                        "razorpay_payment_id",
-                        "payment_status",
-                    )
-                    .first()
-                )
-                if committed_gateway is not None:
-                    (
-                        committed_order_id,
-                        committed_minor_units,
-                        committed_payment_id,
-                        committed_payment_status,
-                    ) = committed_gateway
-                    if (
-                        committed_order_id
-                        and committed_order_id != self.razorpay_order_id
-                    ):
-                        self.razorpay_order_id = committed_order_id
-                    if (
-                        committed_minor_units is not None
-                        and committed_minor_units != self.razorpay_order_minor_units
-                    ):
-                        self.razorpay_order_minor_units = committed_minor_units
-                    if (
-                        committed_payment_id
-                        and committed_payment_id != self.razorpay_payment_id
-                    ):
-                        self.razorpay_payment_id = committed_payment_id
-                    if (
-                        committed_payment_status != "pending"
-                        and committed_payment_status != self.payment_status
-                    ):
-                        self.payment_status = committed_payment_status
+                # task: PR178-delta2 -- a full save never writes gateway columns
+                # (latent: setting/clearing them by full save no-ops; use update_fields).
+                if not self._state.adding:
+                    kwargs["update_fields"] = [
+                        field.name
+                        for field in self._meta.concrete_fields
+                        if not field.primary_key
+                        and field.name not in ORDER_GATEWAY_FIELDS
+                    ]
         return super().save(*args, **kwargs)
 
     @property
