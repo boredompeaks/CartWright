@@ -675,48 +675,55 @@ def _verify_expired_reopen(
                     "Idempotency-Key was used with a different amount",
                     code="conflict",
                 )
-        now = timezone.now()
-        with transaction.atomic():
-            if echo_pk is not None:
-                # Coalesce the verified echo onto this attempt (same money,
-                # one ledger row) before the unique provider id moves.
-                logger.info(
-                    "Refund %s recovery coalescing webhook echo %s "
-                    "(gateway %s) onto the expired attempt.",
-                    expired.pk,
-                    echo_pk,
-                    gateway_refund_id,
+
+        # One transaction for echo-coalesce + transition + settle: a crash
+        # or deadlock anywhere rolls the echo delete back, so the PROCESSED
+        # ledger row accounting for the moved money can never vanish alone.
+        class _ExpiredRowChanged(Exception):
+            pass
+
+        def _recover_and_settle():
+            with transaction.atomic():
+                expired.refresh_from_db()
+                if echo_pk is not None:
+                    logger.info(
+                        "Refund %s recovery coalescing webhook echo %s "
+                        "(gateway %s) onto the expired attempt.",
+                        expired.pk,
+                        echo_pk,
+                        gateway_refund_id,
+                    )
+                    Refund.objects.filter(pk=echo_pk).delete()
+                updated = _transition_refund(
+                    expired,
+                    Refund.Status.PENDING,
+                    expected_from=Refund.Status.FAILED,
+                    attestation="expired_reopen_verified",
+                    gateway_refund_id=gateway_refund_id,
+                    reserved_until=timezone.now() + RESERVATION_TTL,
+                    failure_code=None,
                 )
-                Refund.objects.filter(pk=echo_pk).delete()
-            updated = _transition_refund(
-                expired,
-                Refund.Status.PENDING,
-                expected_from=Refund.Status.FAILED,
-                attestation="expired_reopen_verified",
-                gateway_refund_id=gateway_refund_id,
-                reserved_until=now + RESERVATION_TTL,
-                failure_code=None,
-                updated_at=now,
-            )
-        if updated != 1:
+                if updated != 1:
+                    raise _ExpiredRowChanged
+                return _settle_refund(
+                    reservation=_Reservation(
+                        refund=expired,
+                        order=order,
+                        remaining=order.refundable_remaining,
+                        replayed=False,
+                    ),
+                    gateway_refund_id=gateway_refund_id,
+                    request=request,
+                    source=source,
+                    on_settled=on_settled,
+                )
+
+        try:
+            receipt = with_deadlock_retries(_recover_and_settle, attempts=3)
+        except _ExpiredRowChanged:
             detail = "the expired row changed concurrently during verification"
             _audit_expired_reopen_blocked(request, expired, order, detail)
-            raise RefundGatewayError(detail)
-        expired.refresh_from_db()
-        receipt = with_deadlock_retries(
-            _settle_refund,
-            reservation=_Reservation(
-                refund=expired,
-                order=order,
-                remaining=order.refundable_remaining,
-                replayed=False,
-            ),
-            gateway_refund_id=gateway_refund_id,
-            request=request,
-            source=source,
-            on_settled=on_settled,
-            attempts=3,
-        )
+            raise RefundGatewayError(detail) from None
         return receipt, True
 
     # Exists at the provider but not cleanly settleable from this fetch

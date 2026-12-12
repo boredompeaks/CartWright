@@ -1075,3 +1075,86 @@ class LostResponseRecoveryTests(RefundFSMBase):
         self.assertEqual(reservation.status, "failed")
         echo.refresh_from_db()
         self.assertEqual(echo.status, "processed")
+
+    def test_settle_failure_rolls_back_the_echo_delete(self):
+        from orders import refunds as refunds_module
+
+        order, reservation, echo = self._lost_full_attempt()
+        adapter = _FetchStubAdapter(
+            RefundRecord(
+                id="rfnd_LOST1",
+                payment_id=order.razorpay_payment_id,
+                amount_minor=90000,
+                currency="INR",
+                status="processed",
+                raw={},
+            )
+        )
+        with (
+            mock.patch("orders.refunds.get_provider_adapter", return_value=adapter),
+            mock.patch.object(
+                refunds_module,
+                "_settle_refund",
+                side_effect=RuntimeError("settle exploded"),
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                issue_refund(
+                    self.request_by(),
+                    order_id=order.pk,
+                    reason="Retry after lost response",
+                    source="test",
+                    idempotency_key="lost-full-1",
+                )
+        echo.refresh_from_db()
+        self.assertEqual(echo.status, "processed")
+        self.assertEqual(echo.gateway_refund_id, "rfnd_LOST1")
+        reservation.refresh_from_db()
+        self.assertEqual(reservation.status, "failed")
+        self.assertEqual(reservation.failure_code, "reservation_expired")
+        self.assertIsNone(reservation.gateway_refund_id)
+        self.assertEqual(Refund.refunded_total(order), Decimal("900.00"))
+
+    def test_deadlock_during_recovery_retries_the_whole_transfer(self):
+        from django.db import OperationalError
+
+        from orders import refunds as refunds_module
+
+        order, reservation, echo = self._lost_full_attempt()
+        adapter = _FetchStubAdapter(
+            RefundRecord(
+                id="rfnd_LOST1",
+                payment_id=order.razorpay_payment_id,
+                amount_minor=90000,
+                currency="INR",
+                status="processed",
+                raw={},
+            )
+        )
+        real_settle = refunds_module._settle_refund
+        attempts = []
+
+        def flaky_settle(**kwargs):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise OperationalError("deadlock detected (40P01)")
+            return real_settle(**kwargs)
+
+        with (
+            mock.patch("orders.refunds.get_provider_adapter", return_value=adapter),
+            mock.patch.object(
+                refunds_module, "_settle_refund", side_effect=flaky_settle
+            ),
+        ):
+            receipt = issue_refund(
+                self.request_by(),
+                order_id=order.pk,
+                reason="Retry after lost response",
+                source="test",
+                idempotency_key="lost-full-1",
+            )
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(receipt.refund.pk, reservation.pk)
+        self.assertEqual(receipt.refund.status, "processed")
+        self.assertFalse(Refund.objects.filter(pk=echo.pk).exists())
+        self.assertEqual(Refund.objects.filter(order=order).count(), 1)
