@@ -2557,6 +2557,26 @@ class RefundEventTests(WebhookTestCase):
             ),
             {"rfnd_EARLY", "rfnd_EARLY2"},
         )
+        # Round 3 (mutmut3): the rendered reconcile mail itself is the
+        # behavior — amount/order_number come from the fixture inputs
+        # (20000 minor units, ORD-2026-<pk> mint in make_pending_order).
+        from django.core import mail as _mail
+
+        from common import notifications as _notifications
+
+        self.assertEqual(_notifications.drain_notifications().sent, 3)
+        refund_mails = [
+            m for m in _mail.outbox if "refund has been settled" in m.subject
+        ]
+        self.assertEqual(len(refund_mails), 2)
+        for message in refund_mails:
+            self.assertEqual(
+                message.subject,
+                f"Your Perfume Store order {order.order_number} "
+                "refund has been settled",
+            )
+            self.assertIn(f"Order number: {order.order_number}", message.body)
+            self.assertIn("Refund amount: 200.00", message.body)
 
     def test_an_early_wrong_currency_refund_is_never_reconciled_into_the_ledger(
         self,
