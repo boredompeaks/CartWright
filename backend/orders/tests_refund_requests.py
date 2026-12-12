@@ -143,7 +143,7 @@ class StatusGateTests(RefundRequestTestCase):
     def test_only_captured_money_can_be_requested(self):
         self.login_as(self.buyer)
 
-        for payment_status in ("pending", "authorized", "failed", "refunded"):
+        for payment_status in ("pending", "failed", "refunded"):
             with self.subTest(payment_status=payment_status):
                 order = self.new_order(payment_status=payment_status)
                 response = self.file(order=order)

@@ -86,7 +86,6 @@ def precondition_failures(order, new_status):
 # deliberately absent.
 PAYMENT_STATUS_CHOICES = [
     ("pending", "Pending"),
-    ("authorized", "Authorized"),
     ("captured", "Captured"),
     ("failed", "Failed"),
     ("partially_refunded", "Partially refunded"),
@@ -115,7 +114,6 @@ PAYMENT_METHOD_CHOICES = [
 # status untouched, so the next successful verify captures normally.
 PAYMENT_ALLOWED_TRANSITIONS = {
     "pending": {"captured", "failed"},
-    "authorized": {"captured"},
     "captured": {"partially_refunded", "refunded"},
     "partially_refunded": {"refunded"},
     "failed": {"captured"},
