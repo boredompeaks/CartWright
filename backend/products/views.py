@@ -127,8 +127,11 @@ def product_list(request):
         price_ordering = {"price": "from_price", "-price": "-from_price"}
 
         if ordering in allowed_ordering:
+            # Direction-matched pk tiebreaker makes explicit sorts total,
+            # so paginated ties cannot repeat or skip rows across pages.
+            tiebreaker = "-id" if ordering.startswith("-") else "id"
             products_data = products_data.order_by(
-                price_ordering.get(ordering, ordering)
+                price_ordering.get(ordering, ordering), tiebreaker
             )
         else:
             # Paginator needs ordering: newest-first, with ``-id`` as the

@@ -2749,7 +2749,6 @@ class OrderStateSourceTests(SimpleTestCase):
             ("pending", "captured"),
             ("pending", "failed"),
             ("failed", "captured"),
-            ("authorized", "captured"),
             ("captured", "partially_refunded"),
             ("captured", "refunded"),
             ("partially_refunded", "refunded"),

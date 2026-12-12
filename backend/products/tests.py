@@ -246,6 +246,51 @@ class ProductListFilterTests(ApiTestCase):
 
 
 @tag("products")
+class CatalogueExplicitOrderingTieTests(ApiTestCase):
+    """#118: explicit ordering ties must resolve by a direction-matched pk."""
+
+    def setUp(self):
+        self.staff = self.make_staff()
+        self.p1 = self.make_product(name="Tie Product", price="100.00")
+        self.p2 = self.make_product(name="Tie Product", price="100.00")
+        self.p3 = self.make_product(name="Tie Product", price="100.00")
+        self.p4 = self.make_product(name="Tie Product", price="100.00")
+        self.p5 = self.make_product(name="Tie Product", price="100.00")
+        fixed = timezone.make_aware(timezone.datetime(2026, 1, 1, 12, 0, 0))
+        products.objects.update(created_at=fixed)
+        self.asc_ids = [self.p1.id, self.p2.id, self.p3.id, self.p4.id, self.p5.id]
+        self.desc_ids = [self.p5.id, self.p4.id, self.p3.id, self.p2.id, self.p1.id]
+
+    def _paged_ids(self, ordering):
+        ids, page = [], 1
+        while True:
+            params = {"page": page}
+            if ordering is not None:
+                params["ordering"] = ordering
+            res = self.client.get("/api/products/", params)
+            self.assertEqual(res.status_code, 200, res.data)
+            ids.extend(row["id"] for row in res.data["results"])
+            if not res.data["next_page"]:
+                return ids
+            page += 1
+
+    @override_settings(PRODUCTS_PAGE_SIZE=2)
+    def test_pages_partition_tied_rows_by_direction_matched_pk(self):
+        cases = {
+            "price": self.asc_ids,
+            "-price": self.desc_ids,
+            "name": self.asc_ids,
+            "-name": self.desc_ids,
+            "created_at": self.asc_ids,
+            "-created_at": self.desc_ids,
+            None: self.desc_ids,
+        }
+        for ordering, expected in cases.items():
+            with self.subTest(ordering=ordering):
+                self.assertEqual(self._paged_ids(ordering), expected)
+
+
+@tag("products")
 class SlugGenerationTests(ApiTestCase):
     def test_slug_autogeneration_and_collision_suffix(self):
         first = self.make_product(name="Rose Water")
