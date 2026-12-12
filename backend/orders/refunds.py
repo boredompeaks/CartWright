@@ -787,110 +787,19 @@ def _verify_expired_reopen(
     raise RefundGatewayError(detail)
 
 
-def issue_refund(
-    request,
-    *,
-    order_id,
-    amount=None,
-    reason="",
-    idempotency_key=None,
-    source="API",
-    on_settled=None,
-):
-    """Issue a refund against a captured payment - the one writer.
+def _execute_reservation(reservation, request, *, source, on_settled):
+    """Gateway call + settlement for one committed PENDING reservation.
 
-    ``request`` supplies both the actor (``refund.actor``) and the audit
-    actor, so the row and its privileged-action record can never name
-    different people. ``amount`` may be ``None`` (refund the remaining
-    balance) or any value the API accepted before; it is parsed and
-    quantized here so every caller shares one money rule.
-
-    Durability boundary: :func:`reserve_refund` commits the PENDING
-    reservation (and its ``reserved_until``) in its own transaction, the
-    gateway call runs outside every transaction, and the outcome is applied
-    in a short atomic block of its own. The settlement itself (row lock plus
-    writes) lives in :func:`_settle_refund`; the gateway call runs before it,
-    outside every transaction, so no function mixes the row lock with a
-    network call. Two concurrent refunds therefore
-    cannot both pass the balance gate while one is in flight. A definitive
-    gateway refusal releases the reservation and records FAILED; an
-    ambiguous outcome neither rolls the attempt away nor releases anything -
-    the row stays PENDING exactly as reserved until reconciliation or the
-    sweep. In both failure cases the payment dimension, ``refunded_at`` and
-    the successful-refund audit record are never reached.
-
-    ``on_settled(receipt)`` is called inside the settlement transaction
-    after the PROCESSED write and the order's payment-dimension move, under
-    a SAVEPOINT of its own, so a caller (the refund-request admin flow) can
-    flip its own record with the money while a hook failure - including a
-    SQL failure PostgreSQL would otherwise use to abort the settlement
-    transaction - rolls back only the hook.
-
-    Idempotent-safe twice over: an ``idempotency_key`` collapses a PROCESSED
-    retry onto the refund it already produced (no second gateway call),
-    refuses a PENDING retry as "in progress", and retries a FAILED row in
-    place with a stable derived gateway key. The key is REQUIRED, because
-    every production surface names one operator action that must never move
-    the same money twice.
-
-    Raises :class:`RefundRefused` for every domain refusal (no reason, no
-    refundable balance, an uncaptured payment, a non-money or over-large
-    amount, an unknown order, a key conflict), :class:`RefundGatewayRefused`
-    when the provider explicitly refused (row FAILED, reservation released),
-    and :class:`RefundGatewayError` when the provider's outcome is unknown
-    (row left PENDING with its reservation held so a possibly-moved refund
-    is not issued twice).
+    This is the tail of :func:`issue_refund`, shared verbatim with
+    :func:`execute_reserved_refund` so the synchronous writer and the
+    durable-enqueue worker cannot drift about refusal/ambiguous handling.
+    ``reservation`` must already be committed PENDING; the gateway key is
+    derived from its row, so any re-execution presents the same key.
     """
-    # A programming error, not a domain refusal: a production caller without
-    # an operator action id cannot promise "never twice", so it is refused
-    # before any database work.
-    idempotency_key = (
-        idempotency_key.strip() if isinstance(idempotency_key, str) else ""
-    )
-    if not idempotency_key:
-        raise ValueError(
-            "issue_refund requires an operator action id (idempotency_key)"
-        )
-
-    reason = (reason or "").strip() if isinstance(reason, str) else ""
-    if not reason:
-        # A refund is a financial action the reconciliation trail has to
-        # explain later, so the operator's words are required input, not an
-        # optional nicety (the admin cancel path asks for the same reason).
-        raise RefundRefused("A refund reason is required", code="invalid")
-
-    # Expired-reservation reopen verification, outside every lock: a
-    # reservation_expired row may trace to a lost gateway response that
-    # already moved money, so it is never reopened blind (see helper).
-    verified_receipt, expired_reopen_verified = _verify_expired_reopen(
-        request=request,
-        order_id=order_id,
-        idempotency_key=idempotency_key,
-        source=source,
-        on_settled=on_settled,
-        amount=amount,
-    )
-    if verified_receipt is not None:
-        return verified_receipt
-
-    reservation = reserve_refund(
-        request,
-        order_id=order_id,
-        amount=amount,
-        reason=reason,
-        idempotency_key=idempotency_key,
-        expired_reopen_verified=expired_reopen_verified,
-    )
-    if reservation.replayed:
-        return RefundReceipt(
-            refund=reservation.refund,
-            order=reservation.order,
-            replayed=True,
-        )
-
     order = reservation.order
     refund = reservation.refund
     amount = refund.amount
+    order_id = order.pk
 
     try:
         # Outside every transaction and outside the order lock. The gateway
@@ -1006,6 +915,151 @@ def issue_refund(
         source=source,
         on_settled=on_settled,
         attempts=3,
+    )
+
+
+def issue_refund(
+    request,
+    *,
+    order_id,
+    amount=None,
+    reason="",
+    idempotency_key=None,
+    source="API",
+    on_settled=None,
+):
+    """Issue a refund against a captured payment - the one writer.
+
+    ``request`` supplies both the actor (``refund.actor``) and the audit
+    actor, so the row and its privileged-action record can never name
+    different people. ``amount`` may be ``None`` (refund the remaining
+    balance) or any value the API accepted before; it is parsed and
+    quantized here so every caller shares one money rule.
+
+    Durability boundary: :func:`reserve_refund` commits the PENDING
+    reservation (and its ``reserved_until``) in its own transaction, the
+    gateway call runs outside every transaction, and the outcome is applied
+    in a short atomic block of its own. The settlement itself (row lock plus
+    writes) lives in :func:`_settle_refund`; the gateway call runs before it,
+    outside every transaction, so no function mixes the row lock with a
+    network call. Two concurrent refunds therefore
+    cannot both pass the balance gate while one is in flight. A definitive
+    gateway refusal releases the reservation and records FAILED; an
+    ambiguous outcome neither rolls the attempt away nor releases anything -
+    the row stays PENDING exactly as reserved until reconciliation or the
+    sweep. In both failure cases the payment dimension, ``refunded_at`` and
+    the successful-refund audit record are never reached.
+
+    ``on_settled(receipt)`` is called inside the settlement transaction
+    after the PROCESSED write and the order's payment-dimension move, under
+    a SAVEPOINT of its own, so a caller (the refund-request admin flow) can
+    flip its own record with the money while a hook failure - including a
+    SQL failure PostgreSQL would otherwise use to abort the settlement
+    transaction - rolls back only the hook.
+
+    Idempotent-safe twice over: an ``idempotency_key`` collapses a PROCESSED
+    retry onto the refund it already produced (no second gateway call),
+    refuses a PENDING retry as "in progress", and retries a FAILED row in
+    place with a stable derived gateway key. The key is REQUIRED, because
+    every production surface names one operator action that must never move
+    the same money twice.
+
+    Raises :class:`RefundRefused` for every domain refusal (no reason, no
+    refundable balance, an uncaptured payment, a non-money or over-large
+    amount, an unknown order, a key conflict), :class:`RefundGatewayRefused`
+    when the provider explicitly refused (row FAILED, reservation released),
+    and :class:`RefundGatewayError` when the provider's outcome is unknown
+    (row left PENDING with its reservation held so a possibly-moved refund
+    is not issued twice).
+    """
+    # A programming error, not a domain refusal: a production caller without
+    # an operator action id cannot promise "never twice", so it is refused
+    # before any database work.
+    idempotency_key = (
+        idempotency_key.strip() if isinstance(idempotency_key, str) else ""
+    )
+    if not idempotency_key:
+        raise ValueError(
+            "issue_refund requires an operator action id (idempotency_key)"
+        )
+
+    reason = (reason or "").strip() if isinstance(reason, str) else ""
+    if not reason:
+        # A refund is a financial action the reconciliation trail has to
+        # explain later, so the operator's words are required input, not an
+        # optional nicety (the admin cancel path asks for the same reason).
+        raise RefundRefused("A refund reason is required", code="invalid")
+
+    # Expired-reservation reopen verification, outside every lock: a
+    # reservation_expired row may trace to a lost gateway response that
+    # already moved money, so it is never reopened blind (see helper).
+    verified_receipt, expired_reopen_verified = _verify_expired_reopen(
+        request=request,
+        order_id=order_id,
+        idempotency_key=idempotency_key,
+        source=source,
+        on_settled=on_settled,
+        amount=amount,
+    )
+    if verified_receipt is not None:
+        return verified_receipt
+
+    reservation = reserve_refund(
+        request,
+        order_id=order_id,
+        amount=amount,
+        reason=reason,
+        idempotency_key=idempotency_key,
+        expired_reopen_verified=expired_reopen_verified,
+    )
+    if reservation.replayed:
+        return RefundReceipt(
+            refund=reservation.refund,
+            order=reservation.order,
+            replayed=True,
+        )
+    return _execute_reservation(
+        reservation, request, source=source, on_settled=on_settled
+    )
+
+
+def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None):
+    """Execute one already-committed PENDING reservation (worker entry).
+
+    The durable-enqueue counterpart of :func:`issue_refund`: the intent row
+    was reserved earlier (its own committed PENDING write), so this skips
+    admission and runs the shared gateway+settle tail on that same row.
+    A missing or non-PENDING row is a replay no-op (returns ``None``): a
+    duplicate task execution after settlement must never re-call the
+    gateway. Concurrent executions are arbitrated by a compare-and-swap on
+    ``reserved_until`` — the executor that extends it from the value it read
+    owns the row; the loser returns ``None`` without any provider call.
+    Raises the same gateway taxonomy as :func:`issue_refund`.
+    """
+    refund = Refund.objects.filter(pk=refund_id).first()
+    if refund is None or refund.status != Refund.Status.PENDING:
+        return None
+    now = timezone.now()
+    claim_qs = Refund.objects.filter(pk=refund.pk, status=Refund.Status.PENDING)
+    if refund.reserved_until is None:
+        claim_qs = claim_qs.filter(reserved_until__isnull=True)
+    else:
+        claim_qs = claim_qs.filter(reserved_until=refund.reserved_until)
+    claimed_until = now + RESERVATION_TTL
+    if claim_qs.update(reserved_until=claimed_until, updated_at=now) != 1:
+        return None
+    refund.reserved_until = claimed_until
+    order = refund.order
+    return _execute_reservation(
+        _Reservation(
+            refund=refund,
+            order=order,
+            remaining=order.refundable_remaining,
+            replayed=False,
+        ),
+        request,
+        source=source,
+        on_settled=on_settled,
     )
 
 

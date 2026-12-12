@@ -25,6 +25,20 @@ def drain_recorded_captures():
     alerts.check_recorded_capture_backlog()
 
 
+@shared_task(name="orders.tasks.issue_held_capture_refund")
+def issue_held_capture_refund(order_pk, gateway_payment_id):
+    """Settle one reserved held-capture auto-refund intent (worker side)."""
+    from .held_auto_refund import execute_held_capture_refund
+
+    execute_held_capture_refund(order_pk, gateway_payment_id)
+
+
+@shared_task(name="orders.tasks.reconcile_held_capture_refunds")
+def reconcile_held_capture_refunds():
+    """Re-enqueue stranded held-capture intents (one pass, heal tick)."""
+    call_command("reconcile_held_capture_refunds", verbosity=_VERBOSITY)
+
+
 @shared_task(name="orders.tasks.sweep_refund_reservations")
 def sweep_refund_reservations():
     """Settle lapsed PENDING refund reservations as FAILED (one pass)."""
