@@ -744,9 +744,20 @@ class SeedE2ECredentialTests(CredentialEnvMixin, TestCase):
         )
         expected = seed_e2e.payment_for_status(order.status)
         drifted = "failed" if expected != "failed" else "captured"
-        Order.objects.filter(pk=order.pk).update(payment_status=drifted)
+        # Drift is recreated at create-time dimensions (queryset lifecycle
+        # writes are refused now); every other column rides across verbatim.
+        values = {
+            field.attname: getattr(order, field.attname)
+            for field in Order._meta.concrete_fields
+            if field.name not in ("id", "created_at", "updated_at")
+        }
+        values["payment_status"] = drifted
+        order.delete()
+        drifted_order = Order.objects.create(**values)
         _run()
-        self.assertEqual(Order.objects.get(pk=order.pk).payment_status, expected)
+        self.assertEqual(
+            Order.objects.get(pk=drifted_order.pk).payment_status, expected
+        )
 
 
 class SeedE2EGuardTests(CredentialEnvMixin, TestCase):

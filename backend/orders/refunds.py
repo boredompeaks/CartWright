@@ -199,6 +199,80 @@ class _Reservation:
     replayed: bool
 
 
+# The refund FSM (#167/#168/#183): every status write goes through
+# _transition_refund, which asserts this table. Named conditions:
+# FAILED->PENDING needs attestation "provider_refused_locked_retry" or
+# "expired_reopen_verified"; ->FAILED(reservation_expired) needs "sweep".
+REFUND_ALLOWED_TRANSITIONS = {
+    Refund.Status.PENDING: {Refund.Status.PROCESSED, Refund.Status.FAILED},
+    Refund.Status.FAILED: {Refund.Status.PENDING},
+    Refund.Status.PROCESSED: set(),
+}
+
+_REFUND_CREATE_STATUSES = {Refund.Status.PENDING, Refund.Status.PROCESSED}
+
+
+def _transition_refund(refund, target, *, expected_from, attestation=None, **fields):
+    """Move ``refund`` to ``target`` by conditional update; return rowcount.
+
+    ``expected_from=None`` creates the (unsaved) row at ``target``.
+    Attested exemptions off-table: PROCESSED->PENDING only as
+    "coalesce_restore", any->PROCESSED only as "force_settle" (gateway
+    money already moved) — both logged critical by their callers.
+    """
+    if expected_from is None:
+        if target not in _REFUND_CREATE_STATUSES:
+            raise ValueError(
+                f"Refund cannot be created at '{target}'; "
+                f"allowed: {sorted(_REFUND_CREATE_STATUSES)}."
+            )
+        for name, value in fields.items():
+            setattr(refund, name, value)
+        refund.status = target
+        refund.save()
+        return 1
+    if (
+        expected_from == Refund.Status.FAILED
+        and target == Refund.Status.PENDING
+        and attestation
+        not in ("provider_refused_locked_retry", "expired_reopen_verified")
+    ):
+        raise ValueError(
+            "Refund FAILED->PENDING requires provider_refused_locked_retry "
+            "or expired_reopen_verified attestation."
+        )
+    if (
+        target == Refund.Status.FAILED
+        and fields.get("failure_code") == Refund.FailureCode.RESERVATION_EXPIRED
+        and attestation != "sweep"
+    ):
+        raise ValueError(
+            "Refund ->FAILED(reservation_expired) is the sweep caller's edge only."
+        )
+    if target not in REFUND_ALLOWED_TRANSITIONS.get(expected_from, set()):
+        exempt = (
+            attestation == "coalesce_restore"
+            and expected_from == Refund.Status.PROCESSED
+            and target == Refund.Status.PENDING
+        ) or (attestation == "force_settle" and target == Refund.Status.PROCESSED)
+        if not exempt:
+            raise ValueError(
+                f"Refund cannot move from '{expected_from}' to '{target}'. "
+                f"Allowed from '{expected_from}': "
+                f"{sorted(REFUND_ALLOWED_TRANSITIONS.get(expected_from, set()))}."
+            )
+    updates = dict(fields)
+    updates["status"] = target
+    updates.setdefault("updated_at", timezone.now())
+    updated = Refund.objects.filter(pk=refund.pk, status=expected_from).update(
+        **updates
+    )
+    if updated == 1:
+        for name, value in updates.items():
+            setattr(refund, name, value)
+    return updated
+
+
 def _parse_amount(value):
     """Parse one caller-supplied amount into quantized 2-dp money.
 
@@ -245,6 +319,7 @@ def reserve_refund(
     amount=None,
     reason="",
     idempotency_key=None,
+    expired_reopen_verified=False,
 ):
     """Reserve refundable balance for one gateway attempt.
 
@@ -410,16 +485,20 @@ def reserve_refund(
         now = timezone.now()
         reserved_until = now + RESERVATION_TTL
         if reservation is None:
-            reservation = Refund.objects.create(
+            reservation = Refund(
                 order=order,
                 amount=amount,
                 reason=reason,
                 # The order's payment dimension below is the authority on what
                 # is left.
                 kind=(Refund.Kind.FULL if amount == remaining else Refund.Kind.PARTIAL),
-                status=Refund.Status.PENDING,
                 actor=request.user,
                 idempotency_key=idempotency_key,
+            )
+            _transition_refund(
+                reservation,
+                Refund.Status.PENDING,
+                expected_from=None,
                 reserved_until=reserved_until,
             )
         else:
@@ -427,20 +506,21 @@ def reserve_refund(
             # amount is fixed by the idempotency contract; the fresh note
             # and actor describe this retry. The previous failure's code no
             # longer explains a PENDING row, so it is cleared here.
-            reservation.status = Refund.Status.PENDING
-            reservation.reserved_until = reserved_until
-            reservation.failure_code = None
-            reservation.reason = reason
-            reservation.actor = request.user
-            reservation.save(
-                update_fields=[
-                    "status",
-                    "reserved_until",
-                    "failure_code",
-                    "reason",
-                    "actor",
-                    "updated_at",
-                ]
+            if reservation.failure_code == Refund.FailureCode.RESERVATION_EXPIRED:
+                attestation = (
+                    "expired_reopen_verified" if expired_reopen_verified else None
+                )
+            else:
+                attestation = "provider_refused_locked_retry"
+            _transition_refund(
+                reservation,
+                Refund.Status.PENDING,
+                expected_from=Refund.Status.FAILED,
+                attestation=attestation,
+                reserved_until=reserved_until,
+                failure_code=None,
+                reason=reason,
+                actor=request.user,
             )
 
         return _Reservation(
@@ -494,13 +574,16 @@ def _audit_expired_reopen_blocked(request, refund, order, detail):
         )
 
 
-def _verify_expired_reopen(*, request, order_id, idempotency_key, source, on_settled):
+def _verify_expired_reopen(
+    *, request, order_id, idempotency_key, source, on_settled, amount=None
+):
     """Verify a reservation_expired row at the provider before any reopen.
 
     Runs OUTSIDE every transaction and lock (the network call must never park
-    the order row). Returns ``None`` when there is no expired candidate or
-    the provider definitively has no such refund (NotFound) — the caller
-    proceeds into :func:`reserve_refund`'s existing locked reopen. Returns a
+    the order row). Returns ``(None, verified)`` when there is no expired
+    candidate (``verified=False``) or the provider definitively has no such
+    refund (NotFound, ``verified=True``) — the caller proceeds into
+    :func:`reserve_refund`'s existing locked reopen carrying the flag. Returns a
     receipt when the provider refund is cleanly settled (processed, exact
     amount/currency/payment binding): the row is flipped FAILED->PENDING
     with the gateway id attached in one short write, then the existing
@@ -514,7 +597,7 @@ def _verify_expired_reopen(*, request, order_id, idempotency_key, source, on_set
     """
     order = Order.objects.filter(pk=order_id).first()
     if order is None:
-        return None
+        return None, False
     expired = (
         Refund.objects.filter(
             order=order,
@@ -526,7 +609,7 @@ def _verify_expired_reopen(*, request, order_id, idempotency_key, source, on_set
         .first()
     )
     if expired is None:
-        return None
+        return None, False
     try:
         record = get_provider_adapter().fetch_refund(
             order.razorpay_payment_id, expired.gateway_refund_id
@@ -538,7 +621,7 @@ def _verify_expired_reopen(*, request, order_id, idempotency_key, source, on_set
             expired.pk,
             order.pk,
         )
-        return None
+        return None, True
     except ProviderUnavailable as exc:
         detail = f"provider refund lookup unavailable ({exc})"
         _audit_expired_reopen_blocked(request, expired, order, detail)
@@ -565,14 +648,22 @@ def _verify_expired_reopen(*, request, order_id, idempotency_key, source, on_set
     except Exception:
         clean = False
     if clean:
+        # #183: a caller explicit amount binds the clean settle too, exactly
+        # as the locked retry's equality check binds it (reserve_refund).
+        if amount is not None:
+            explicit_amount = _parse_amount(amount)
+            if explicit_amount != quantize_money(expired.amount):
+                raise RefundRefused(
+                    "Idempotency-Key was used with a different amount",
+                    code="conflict",
+                )
         now = timezone.now()
         with transaction.atomic():
-            updated = Refund.objects.filter(
-                pk=expired.pk,
-                status=Refund.Status.FAILED,
-                failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
-            ).update(
-                status=Refund.Status.PENDING,
+            updated = _transition_refund(
+                expired,
+                Refund.Status.PENDING,
+                expected_from=Refund.Status.FAILED,
+                attestation="expired_reopen_verified",
                 gateway_refund_id=gateway_refund_id,
                 reserved_until=now + RESERVATION_TTL,
                 failure_code=None,
@@ -583,7 +674,8 @@ def _verify_expired_reopen(*, request, order_id, idempotency_key, source, on_set
             _audit_expired_reopen_blocked(request, expired, order, detail)
             raise RefundGatewayError(detail)
         expired.refresh_from_db()
-        return _settle_refund(
+        receipt = with_deadlock_retries(
+            _settle_refund,
             reservation=_Reservation(
                 refund=expired,
                 order=order,
@@ -594,7 +686,9 @@ def _verify_expired_reopen(*, request, order_id, idempotency_key, source, on_set
             request=request,
             source=source,
             on_settled=on_settled,
+            attempts=3,
         )
+        return receipt, True
 
     # Exists at the provider but not cleanly settleable from this fetch
     # (still pending there, or amount/currency/payment does not bind to the
@@ -695,15 +789,16 @@ def issue_refund(
     # Expired-reservation reopen verification, outside every lock: a
     # reservation_expired row may trace to a lost gateway response that
     # already moved money, so it is never reopened blind (see helper).
-    verified = _verify_expired_reopen(
+    verified_receipt, expired_reopen_verified = _verify_expired_reopen(
         request=request,
         order_id=order_id,
         idempotency_key=idempotency_key,
         source=source,
         on_settled=on_settled,
+        amount=amount,
     )
-    if verified is not None:
-        return verified
+    if verified_receipt is not None:
+        return verified_receipt
 
     reservation = reserve_refund(
         request,
@@ -711,6 +806,7 @@ def issue_refund(
         amount=amount,
         reason=reason,
         idempotency_key=idempotency_key,
+        expired_reopen_verified=expired_reopen_verified,
     )
     if reservation.replayed:
         return RefundReceipt(
@@ -744,14 +840,12 @@ def issue_refund(
         # the attempt) and record why. The subclass is caught first so this
         # branch cannot be swallowed by the ambiguous handler below.
         with transaction.atomic():
-            updated = Refund.objects.filter(
-                pk=refund.pk,
-                status=Refund.Status.PENDING,
-            ).update(
-                status=Refund.Status.FAILED,
+            updated = _transition_refund(
+                refund,
+                Refund.Status.FAILED,
+                expected_from=Refund.Status.PENDING,
                 failure_code=Refund.FailureCode.PROVIDER_REFUSED,
                 reserved_until=None,
-                updated_at=timezone.now(),
             )
             if updated != 1:
                 # Settlement/state divergence: this writer owns the only path
@@ -912,8 +1006,15 @@ def _settle_refund(
                 echoed.pk,
             )
             if echoed.idempotency_key is not None:
-                Refund.objects.filter(pk=echoed.pk).update(
-                    status=Refund.Status.PENDING,
+                # Attested exemption: after #168 webhook rows are keyless
+                # echoes (deleted below); a keyed PROCESSED echo is a prior
+                # adoption whose own attempt settles here, so its PENDING
+                # reservation is restored under coalesce attestation.
+                _transition_refund(
+                    echoed,
+                    Refund.Status.PENDING,
+                    expected_from=echoed.status,
+                    attestation="coalesce_restore",
                     gateway_refund_id=None,
                     reserved_until=now + RESERVATION_TTL,
                     failure_code=None,
@@ -921,19 +1022,19 @@ def _settle_refund(
                 )
             else:
                 echoed.delete()
-        updated = Refund.objects.filter(
-            pk=refund.pk,
-            status=Refund.Status.PENDING,
-        ).update(
-            status=Refund.Status.PROCESSED,
+        updated = _transition_refund(
+            refund,
+            Refund.Status.PROCESSED,
+            expected_from=Refund.Status.PENDING,
             gateway_refund_id=gateway_refund_id,
             reserved_until=None,
             updated_at=now,
         )
         if updated != 1:
             # The gateway moved the money; never drop the settlement on the
-            # floor. Overwrite whatever the row says now and make the
-            # divergence loud for an operator.
+            # floor. Force whatever the row says now (attested) and make
+            # the divergence loud; audit/payment/event below run only when
+            # that conditional update actually transitions the row (#183).
             logger.critical(
                 "Refund %s settled at the gateway but its reservation was not "
                 "PENDING (matched %s rows); forcing PROCESSED with gateway id %s.",
@@ -941,14 +1042,49 @@ def _settle_refund(
                 updated,
                 gateway_refund_id,
             )
-            Refund.objects.filter(pk=refund.pk).update(
-                status=Refund.Status.PROCESSED,
-                gateway_refund_id=gateway_refund_id,
-                reserved_until=None,
-                updated_at=now,
+            current_status = (
+                Refund.objects.filter(pk=refund.pk)
+                .values_list("status", flat=True)
+                .first()
             )
+            forced = (
+                _transition_refund(
+                    refund,
+                    Refund.Status.PROCESSED,
+                    expected_from=current_status,
+                    attestation="force_settle",
+                    gateway_refund_id=gateway_refund_id,
+                    reserved_until=None,
+                    updated_at=now,
+                )
+                if current_status is not None
+                else 0
+            )
+            if forced != 1:
+                logger.critical(
+                    "Refund %s could not be force-settled "
+                    "(matched %s rows); no payment/audit/event written.",
+                    refund.pk,
+                    forced,
+                )
+                current_refund = Refund.objects.filter(pk=refund.pk).first()
+                return RefundReceipt(
+                    refund=current_refund or refund, order=order, replayed=False
+                )
 
         refund = Refund.objects.get(pk=refund.pk)
+        # #183 settle-time balance recheck: the flip already happened, so an
+        # over-total PROCESSED sum is logged critical, never silently kept.
+        settled_total = Refund.refunded_total(order)
+        if settled_total > quantize_money(order.total_amount):
+            logger.critical(
+                "Refund %s settled but PROCESSED total %s now exceeds order "
+                "%s total %s; operator review required.",
+                refund.pk,
+                settled_total,
+                order.pk,
+                order.total_amount,
+            )
         # [R-8.16] The payment dimension and the business-event stamp move
         # together through the shared refund-settlement helper, so a seam
         # refund and a webhook-reported refund cannot disagree about what

@@ -109,13 +109,23 @@ class ReturnTestCase(ApiTestCase):
         self.stranger = self.make_user("returns-stranger")
         self.order = self._order("RET-2026-000001", self.buyer)
         self.delivered = self._order("RET-2026-000002", self.buyer, status="delivered")
-        Order.objects.filter(pk=self.delivered.pk).update(payment_status="captured")
         self.delivered.refresh_from_db()
         self.cancelled = self._order("RET-2026-000003", self.buyer, status="cancelled")
 
-    def _order(self, order_number, user, status="confirmed"):
+    def _order(
+        self,
+        order_number,
+        user,
+        status="confirmed",
+        *,
+        payment_status=None,
+        fulfilment_status=None,
+        payment_method=None,
+    ):
         # The dimension columns are derived from the machine's own status map: a hand-written
         # mapping put cancelled orders on captured, a state no writer produces.
+        # Overrides set the dimensions at create (the legitimate fixture path
+        # now that queryset lifecycle writes are refused).
         order = Order.objects.create(
             user=user,
             order_number=order_number,
@@ -127,8 +137,9 @@ class ReturnTestCase(ApiTestCase):
             pincode="452001",
             status=status,
             total_amount=Decimal("1200.00"),
-            payment_status=payment_for_status(status),
-            fulfilment_status=fulfilment_for_status(status),
+            payment_status=payment_status or payment_for_status(status),
+            fulfilment_status=fulfilment_status or fulfilment_for_status(status),
+            **({"payment_method": payment_method} if payment_method else {}),
         )
         if order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES:
             # Captured money is refundable through the gateway seam; the
@@ -438,9 +449,9 @@ class EligibilityDerivationTests(ReturnTestCase):
 
     def test_a_never_paid_order_is_refused_on_the_payment_dimension_alone(self):
         unpaid = self._order("RET-2026-001101", self.buyer, status="pending")
-        Order.objects.filter(pk=unpaid.pk).update(
-            payment_status="failed", total_amount=Decimal("0.00")
-        )
+        unpaid.payment_status = "failed"
+        unpaid.total_amount = Decimal("0.00")
+        unpaid.save(update_fields=["payment_status", "total_amount"])
         unpaid.refresh_from_db()
         self.login_as(self.buyer)
 
@@ -452,9 +463,12 @@ class EligibilityDerivationTests(ReturnTestCase):
     def test_a_cod_order_that_shipped_is_still_returnable_uncaptured(self):
         # The gate is a conjunction, not "payment == captured": the machine waives the capture
         # precondition for COD and puts the capture point at delivery.
-        cod = self._order("RET-2026-001102", self.buyer, status="shipped")
-        Order.objects.filter(pk=cod.pk).update(
-            payment_method=PAYMENT_METHOD_COD, payment_status="pending"
+        cod = self._order(
+            "RET-2026-001102",
+            self.buyer,
+            status="shipped",
+            payment_status="pending",
+            payment_method=PAYMENT_METHOD_COD,
         )
         cod.refresh_from_db()
         self.login_as(self.buyer)
@@ -520,10 +534,11 @@ class EligibilityDerivationTests(ReturnTestCase):
                 index += 1
                 with self.subTest(payment=payment, fulfilment=fulfilment):
                     order = self._order(
-                        f"RET-2026-0012{index:02d}", self.buyer, status="confirmed"
-                    )
-                    Order.objects.filter(pk=order.pk).update(
-                        payment_status=payment, fulfilment_status=fulfilment
+                        f"RET-2026-0012{index:02d}",
+                        self.buyer,
+                        status="confirmed",
+                        payment_status=payment,
+                        fulfilment_status=fulfilment,
                     )
                     order.refresh_from_db()
 
@@ -615,11 +630,15 @@ class RefundSeamIntegrationTests(ReturnTestCase):
         # A COD-style order whose money never became captured but whose goods went out stays
         # returnable; a partial refund cannot change that.
         order = self._order("RET-2026-001302", self.buyer, status="confirmed")
-        Order.objects.filter(pk=order.pk).update(
-            payment_method=PAYMENT_METHOD_COD,
-            payment_status="captured",
-            fulfilment_status="fulfilled",
-            razorpay_payment_id="pay_RETURNS2",
+        order.payment_method = PAYMENT_METHOD_COD
+        order.fulfilment_status = "fulfilled"
+        order.razorpay_payment_id = "pay_RETURNS2"
+        order.save(
+            update_fields=[
+                "payment_method",
+                "fulfilment_status",
+                "razorpay_payment_id",
+            ]
         )
         order.refresh_from_db()
         self.refund(order, "100.00")
@@ -634,8 +653,16 @@ class RefundSeamIntegrationTests(ReturnTestCase):
     def test_the_refund_seam_refuses_the_payment_values_the_gate_also_refuses(self):
         for index, payment in enumerate(("pending", "authorized", "failed")):
             with self.subTest(payment=payment):
-                order = self.payable_order(f"RET-2026-00131{index}")
-                Order.objects.filter(pk=order.pk).update(payment_status=payment)
+                order = self._order(
+                    f"RET-2026-00131{index}",
+                    self.buyer,
+                    status="confirmed",
+                    payment_status=payment,
+                )
+                Order.objects.filter(pk=order.pk).update(
+                    razorpay_order_id=f"order_RET-2026-00131{index}",
+                    razorpay_payment_id=f"pay_RET-2026-00131{index}",
+                )
                 order.refresh_from_db()
 
                 refund_res = self.refund(order, "100.00")
@@ -1256,9 +1283,8 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
             status=Refund.Status.PROCESSED,
             gateway_refund_id="rfnd_RETURNS_PRIOR",
         )
-        Order.objects.filter(pk=self.delivered.pk).update(
-            payment_status="partially_refunded"
-        )
+        self.delivered.payment_status = "partially_refunded"
+        self.delivered.save(update_fields=["payment_status"])
         request_pk = self._file()
 
         row = self._staff_walk(request_pk, ReturnRequest.Status.APPROVED)
@@ -1397,11 +1423,12 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
         # COD goods can go out before money is captured; the return is still
         # reviewable, but there is no captured balance for the seam to move.
         self._require_refund_link()
-        cod = self._order("RET-2026-000200", self.buyer, status="shipped")
-        Order.objects.filter(pk=cod.pk).update(
-            payment_method=PAYMENT_METHOD_COD,
+        cod = self._order(
+            "RET-2026-000200",
+            self.buyer,
+            status="shipped",
             payment_status="pending",
-            razorpay_payment_id=None,
+            payment_method=PAYMENT_METHOD_COD,
         )
         cod.refresh_from_db()
         request_pk = self._file(order=cod)
@@ -1553,10 +1580,9 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
             status=Refund.Status.PROCESSED,
             gateway_refund_id="rfnd_RETURNS_OUT_OF_BAND",
         )
-        Order.objects.filter(pk=self.delivered.pk).update(
-            payment_status="refunded",
-            refunded_at=timezone.now(),
-        )
+        self.delivered.payment_status = "refunded"
+        self.delivered.refunded_at = timezone.now()
+        self.delivered.save(update_fields=["payment_status", "refunded_at"])
 
         row = self._staff_walk(request_pk, ReturnRequest.Status.APPROVED)
 

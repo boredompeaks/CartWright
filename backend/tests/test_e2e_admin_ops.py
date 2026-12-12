@@ -81,7 +81,8 @@ class AdminOrderLifecycleTests(ApiTestCase):
         self.assertEqual(order.status, "confirmed")
 
         # PR162-delta2: capture lands after confirm (pending+captured = held).
-        Order.objects.filter(pk=order.pk).update(payment_status="captured")
+        order.payment_status = "captured"
+        order.save(update_fields=["payment_status"])
         res = self._change_status(order, "shipped")
         self.assertEqual(res.status_code, 200)
         order.refresh_from_db()
@@ -163,7 +164,8 @@ class AdminBulkActionsTests(ApiTestCase):
     def test_mark_shipped_bulk_respects_transitions(self):
         confirmed = make_order(self.buyer, status="confirmed")
         _attach_order_item(confirmed)
-        Order.objects.filter(pk=confirmed.pk).update(payment_status="captured")
+        confirmed.payment_status = "captured"
+        confirmed.save(update_fields=["payment_status"])
         delivered = make_order(self.buyer, status="delivered")
 
         res = self._run_action("mark_shipped", [confirmed, delivered])

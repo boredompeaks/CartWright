@@ -53,7 +53,7 @@ from .lifecycle import (
 from .maintenance import maintenance_active
 from .models import Order, OrderStatusEvent, PaymentEvent, Refund
 from .provider import get_provider_adapter
-from .refunds import apply_refund_to_payment
+from .refunds import _transition_refund, apply_refund_to_payment
 from .state import (
     CAPTURED_SALE_PAYMENT_STATUSES,
     PAYMENT_CAPTURED,
@@ -882,7 +882,7 @@ def _upsert_refund(*, order, gateway_refund_id, amount, event_id, adopt_pending=
         kind = Refund.Kind.PARTIAL
         if amount >= remaining:
             kind = Refund.Kind.FULL
-        return Refund.objects.create(
+        created = Refund(
             order=order,
             amount=amount,
             reason=(
@@ -890,26 +890,25 @@ def _upsert_refund(*, order, gateway_refund_id, amount, event_id, adopt_pending=
                 f"webhook event {event_id}"
             ),
             kind=kind,
-            status=Refund.Status.PROCESSED,
             gateway_refund_id=gateway_refund_id,
         )
+        _transition_refund(created, Refund.Status.PROCESSED, expected_from=None)
+        return created
 
     if (
         refund.status != Refund.Status.PROCESSED
         or refund.gateway_refund_id != gateway_refund_id
     ):
-        refund.status = Refund.Status.PROCESSED
-        refund.gateway_refund_id = gateway_refund_id
-        refund.reserved_until = None
-        refund.failure_code = None
-        refund.save(
-            update_fields=[
-                "status",
-                "gateway_refund_id",
-                "reserved_until",
-                "failure_code",
-                "updated_at",
-            ]
+        _transition_refund(
+            refund,
+            Refund.Status.PROCESSED,
+            expected_from=refund.status,
+            attestation=(
+                None if refund.status == Refund.Status.PENDING else "force_settle"
+            ),
+            gateway_refund_id=gateway_refund_id,
+            reserved_until=None,
+            failure_code=None,
         )
     return refund
 
@@ -1062,11 +1061,14 @@ def _apply_refunded(event, body):
             )
             return PaymentEvent.Outcome.REFUSED
 
+        # #168: never adopt the local PENDING reservation here; it stays
+        # PENDING for the seam's own settle (which coalesces this echo).
         refund_row = _upsert_refund(
             order=order,
             gateway_refund_id=gateway_refund_id,
             amount=event.amount,
             event_id=event.event_id,
+            adopt_pending=False,
         )
         if refund_row is None:
             return PaymentEvent.Outcome.RECORDED

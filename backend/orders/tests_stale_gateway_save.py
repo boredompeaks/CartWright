@@ -145,7 +145,10 @@ class StaleGatewaySaveTests(OrderTestBase):
         clearer = Order.objects.get(pk=order.pk)
         clearer.razorpay_order_id = None
         clearer.razorpay_payment_id = ""
-        clearer.payment_status = "pending"
+        # captured -> partially_refunded is the edge-legal gateway move the
+        # explicit-update_fields writer may still make (captured -> pending
+        # is not an edge and the save guard now refuses it).
+        clearer.payment_status = "partially_refunded"
         clearer.save(
             update_fields=[
                 "razorpay_order_id",
@@ -156,7 +159,7 @@ class StaleGatewaySaveTests(OrderTestBase):
         fresh = Order.objects.get(pk=order.pk)
         self.assertIsNone(fresh.razorpay_order_id)
         self.assertEqual(fresh.razorpay_payment_id, "")
-        self.assertEqual(fresh.payment_status, "pending")
+        self.assertEqual(fresh.payment_status, "partially_refunded")
 
 
 class MutatedGatewayFullSaveTests(OrderTestBase):

@@ -27,6 +27,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from orders.models import Refund
+from orders.refunds import _transition_refund
 
 logger = logging.getLogger(__name__)
 
@@ -74,11 +75,11 @@ class Command(BaseCommand):
                 continue
 
             with transaction.atomic():
-                updated = Refund.objects.filter(
-                    pk=refund_pk,
-                    status=Refund.Status.PENDING,
-                ).update(
-                    status=Refund.Status.FAILED,
+                updated = _transition_refund(
+                    Refund(pk=refund_pk),
+                    Refund.Status.FAILED,
+                    expected_from=Refund.Status.PENDING,
+                    attestation="sweep",
                     failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
                     reserved_until=None,
                     updated_at=now,

@@ -429,6 +429,9 @@ def issue_refund_for_return(return_request, *, request):
 
     # PR182-delta3: a FAILED retry reuses its stored amount; the seam
     # rejects the same key carrying a recomputed, changed amount.
+    # Tradeoff (#167): if that stored amount now exceeds the balance, the
+    # seam refuses loudly every retry (operator-visible, retryable only
+    # if a consuming hold lapses) rather than silently short-paying.
     if amount is not None:
         failed = Refund.objects.filter(
             order=order,
@@ -454,6 +457,41 @@ def issue_refund_for_return(return_request, *, request):
         source="admin",
     )
     return receipt.refund
+
+
+def redrive_approved_return_refund(return_request, *, request):
+    """Issue the refund for an APPROVED return that never got one (#167).
+
+    Legacy/admin races can strand APPROVED + ``refund_id`` NULL with money
+    still owing; the approval hook only runs on the REQUESTED->APPROVED
+    edge, so this re-runs the same seam path and links the result exactly
+    once (conditional update on still-APPROVED, still-unlinked).
+    """
+    if return_request.status != ReturnStatus.APPROVED:
+        raise ReturnTransitionRefused(
+            f"Return request #{return_request.pk} is not APPROVED; "
+            "only an approved return can be re-driven."
+        )
+    if return_request.refund_id is not None:
+        return None
+    refund = issue_refund_for_return(return_request, request=request)
+    if refund is None:
+        return None
+    linked = ReturnRequest.objects.filter(
+        pk=return_request.pk,
+        status=ReturnStatus.APPROVED,
+        refund__isnull=True,
+    ).update(refund=refund)
+    if linked != 1:
+        logger.critical(
+            "Return %s APPROVED re-drive issued refund %s but the row "
+            "changed concurrently; refund left unlinked for operator review.",
+            return_request.pk,
+            refund.pk,
+        )
+        return refund
+    return_request.refund = refund
+    return refund
 
 
 def _refund_on_approval(transition):

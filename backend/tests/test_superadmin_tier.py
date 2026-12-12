@@ -447,7 +447,8 @@ class InventoryFulfilmentAuthorityTests(ApiTestCase):
         for expected in ("confirmed", "shipped", "delivered"):
             # PR162-delta2: capture lands after confirm (pending+captured = held).
             if expected == "shipped":
-                Order.objects.filter(pk=order.pk).update(payment_status="captured")
+                order.payment_status = "captured"
+                order.save(update_fields=["payment_status"])
             with self.subTest(status=expected):
                 res = self.client.post(f"/api/admin/orders/{order.id}/fulfill/")
                 self.assertEqual(res.status_code, 200, res.data)
@@ -913,7 +914,8 @@ class ScopedFulfilWritePathTests(ApiTestCase):
     def test_a_cancel_holder_keeps_its_change_form_authority(self):
         self.client.force_login(self.support)
         # task: T-20261210-006 — cancel authority pin on a genuinely unpaid order.
-        Order.objects.filter(pk=self.queued.pk).update(payment_status="pending")
+        self.queued.payment_status = "pending"
+        self.queued.save(update_fields=["payment_status"])
 
         res = self.change_post(status="cancelled")
 
@@ -948,7 +950,8 @@ class ScopedFulfilWritePathTests(ApiTestCase):
         self.assertContains(grid, '<option value="cancelled"')
         # task: T-20261210-006 — unpaid shape for the cancel authority pin
         # (see test_a_cancel_holder_keeps_its_change_form_authority).
-        Order.objects.filter(pk=self.queued.pk).update(payment_status="pending")
+        self.queued.payment_status = "pending"
+        self.queued.save(update_fields=["payment_status"])
         committed = self.changelist_post(status="cancelled")
         self.assertEqual(committed.status_code, 302)
         self.queued.refresh_from_db()
@@ -966,7 +969,8 @@ class ScopedFulfilWritePathTests(ApiTestCase):
         self.assertContains(form, 'name="address"')
         # task: T-20261210-006 — unpaid shape for the cancel authority pin
         # (see test_a_cancel_holder_keeps_its_change_form_authority).
-        Order.objects.filter(pk=self.queued.pk).update(payment_status="pending")
+        self.queued.payment_status = "pending"
+        self.queued.save(update_fields=["payment_status"])
         committed = self.change_post(status="cancelled")
         self.assertEqual(committed.status_code, 302)
         self.queued.refresh_from_db()

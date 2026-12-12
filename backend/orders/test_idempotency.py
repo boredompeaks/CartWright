@@ -153,9 +153,10 @@ class IdempotencyReplayTests(IdempotencyTestBase):
     def test_keyed_replay_after_settlement_returns_original_order(self):
         first = self.keyed_checkout(key="checkout-retry-001")
         self.assertEqual(first.status_code, 201, first.data)
-        Order.objects.filter(pk=first.data["id"]).update(
-            status="confirmed", razorpay_payment_id="pay_SETTLED"
-        )
+        settled = Order.objects.get(pk=first.data["id"])
+        settled.status = "confirmed"
+        settled.razorpay_payment_id = "pay_SETTLED"
+        settled.save(update_fields=["status", "razorpay_payment_id"])
 
         replay = self.keyed_checkout(key="checkout-retry-001")
 
@@ -385,11 +386,11 @@ class GuestIdempotencyReplayTests(GuestIdempotencyTestBase):
         self.assertEqual(first.status_code, 201, first.data)
         self.assertIn("guest_token", first.data)
         token = first.data["guest_token"]
-        Order.objects.filter(pk=first.data["id"]).update(
-            status="confirmed",
-            payment_status="captured",
-            razorpay_payment_id="pay_SETTLED",
-        )
+        settled = Order.objects.get(pk=first.data["id"])
+        settled.status = "confirmed"
+        settled.payment_status = "captured"
+        settled.razorpay_payment_id = "pay_SETTLED"
+        settled.save(update_fields=["status", "payment_status", "razorpay_payment_id"])
 
         replay = self.guest_post(key="guest-key-001")
 
@@ -452,7 +453,9 @@ class GuestKeyAdoptionTests(GuestIdempotencyTestBase):
         # Settle both keyed orders so the dedup window leaves a fresh keyless
         # candidate. Replaying the first key must resolve to its own order,
         # not adopt the candidate (the existing-key probe).
-        Order.objects.filter(pk__in=[order.pk, other.pk]).update(status="confirmed")
+        for settle_me in (order, other):
+            settle_me.status = "confirmed"
+            settle_me.save(update_fields=["status"])
         candidate = self.guest_post()
         self.assertEqual(candidate.status_code, 201, candidate.data)
         candidate_order = Order.objects.get(id=candidate.data["id"])
