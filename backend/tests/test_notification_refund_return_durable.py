@@ -121,6 +121,14 @@ class RefundSettledNotificationTests(ApiTestCase):
             NotificationIntent.objects.filter(event_type="refund.settled").count(),
             2,
         )
+        self.assertEqual(
+            set(
+                NotificationIntent.objects.filter(
+                    event_type="refund.settled"
+                ).values_list("occurrence", flat=True)
+            ),
+            {"rfnd_A110", "rfnd_B110"},
+        )
         # Replays/echoes for either gateway id add nothing.
         self.assertEqual(
             notifications.replay_pending_notification_intents().examined, 0
@@ -409,6 +417,34 @@ class DurableIntentReplayTests(ApiTestCase):
             if row.status == NotificationIntent.Status.DONE:
                 self.assertEqual(row.last_error, "")
 
+    def test_replay_orders_by_created_at_not_pk(self):
+        from datetime import timedelta
+
+        buyer = self.make_user("dur-order")
+        first = _order(buyer, number="ORD-110-ORD1")
+        second = _order(buyer, number="ORD-110-ORD2")
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("outbox down")
+        ):
+            a = notifications.enqueue_durable(
+                AuditEvent.EventType.ORDER_SHIPPED, {"order": first}
+            )
+            b = notifications.enqueue_durable(
+                AuditEvent.EventType.ORDER_SHIPPED, {"order": second}
+            )
+        NotificationIntent.objects.filter(pk=a.pk).update(
+            created_at=timezone.now() + timedelta(hours=1)
+        )
+        NotificationIntent.objects.filter(pk=b.pk).update(
+            created_at=timezone.now() - timedelta(hours=1)
+        )
+        result = notifications.replay_pending_notification_intents(batch_size=1)
+        self.assertEqual(result.delivered, 1)
+        b.refresh_from_db()
+        a.refresh_from_db()
+        self.assertEqual(b.status, NotificationIntent.Status.DONE)
+        self.assertEqual(a.status, NotificationIntent.Status.PENDING)
+
     def test_handler_passthrough_and_missing_order_labels(self):
         buyer = self.make_user("dur-label")
         order = _order(buyer, number="ORD-110-LBL")
@@ -474,6 +510,11 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertEqual(
             NotificationOutbox.objects.filter(event_type="order.paid").count(), 1
         )
+        with mock.patch.object(
+            QuerySet, "update", side_effect=RuntimeError("statement timeout")
+        ):
+            blocked = notifications.replay_pending_notification_intents()
+        self.assertEqual(blocked.delivered, 0)
         self.assertEqual(
             notifications.replay_pending_notification_intents().delivered, 1
         )

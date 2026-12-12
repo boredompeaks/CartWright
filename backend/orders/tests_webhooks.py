@@ -1426,6 +1426,11 @@ class CaptureReconciliationTests(WebhookTestCase):
         verified = AuditEvent.objects.get(
             event_type=AuditEvent.EventType.PAYMENT_VERIFIED
         )
+        self.assertEqual(verified.order, order)
+        self.assertEqual(
+            AuditEvent.objects.get(event_type=AuditEvent.EventType.ORDER_PAID).order,
+            order,
+        )
         self.assertEqual(verified.detail["event_id"], "evt_TEST0001")
         self.assertEqual(verified.detail["razorpay_payment_id"], "pay_TEST9")
         paid = AuditEvent.objects.get(event_type=AuditEvent.EventType.ORDER_PAID)
