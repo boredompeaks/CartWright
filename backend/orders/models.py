@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.db import models
+from django.db import models, transaction
 from django.db.models import F, Q, Sum
 from django.utils import timezone
 
@@ -1208,6 +1208,15 @@ class ReturnRequest(models.Model):
         ``ReturnRequestQuerySet``.
         """
         _reject_oversized_return_values(self)
+        if self._state.adding:
+            # PR182-delta1: stamps are lifecycle-written; a stamp carried by
+            # an unsaved row is a forgery, not the filing snapshot.
+            for stamp in ("delivered_at", "received_at"):
+                if getattr(self, stamp) is not None:
+                    raise ValueError(
+                        f"ReturnRequest.{stamp} is stamped only by the return "
+                        "lifecycle; refusing to set it on creation."
+                    )
         if self.pk is None and self.delivered_at is None and self.order_id is not None:
             # Snapshot the order's delivery instant at filing. Only ever
             # fills a NULL at creation, so a later order delivery cannot
@@ -1282,17 +1291,25 @@ def _validate_return_line(line):
             f"quantity_returned ({line.quantity_returned}) exceeds the "
             f"ordered quantity ({order_item.quantity}) for this line"
         )
-    others = ReturnRequestLine.objects.filter(order_item_id=order_item.pk).exclude(
-        return_request__status=ReturnStatus.REJECTED
-    )
-    if line.pk is not None:
-        others = others.exclude(pk=line.pk)
-    already_returned = others.aggregate(total=Sum("quantity_returned"))["total"] or 0
-    if already_returned + line.quantity_returned > order_item.quantity:
-        refuse(
-            f"cumulative quantity_returned ({already_returned + line.quantity_returned}) "
-            f"exceeds the ordered quantity ({order_item.quantity}) for this line"
+    # PR182-delta1: lock the order row (the API path locks it first) so
+    # direct ORM writers serialise on the same row before this probe.
+    with transaction.atomic():
+        Order.objects.select_for_update().filter(pk=order_item.order_id).values_list(
+            "pk", flat=True
+        ).first()
+        others = ReturnRequestLine.objects.filter(order_item_id=order_item.pk).exclude(
+            return_request__status=ReturnStatus.REJECTED
         )
+        if line.pk is not None:
+            others = others.exclude(pk=line.pk)
+        already_returned = (
+            others.aggregate(total=Sum("quantity_returned"))["total"] or 0
+        )
+        if already_returned + line.quantity_returned > order_item.quantity:
+            refuse(
+                f"cumulative quantity_returned ({already_returned + line.quantity_returned}) "
+                f"exceeds the ordered quantity ({order_item.quantity}) for this line"
+            )
 
 
 class ReturnRequestLine(models.Model):
@@ -1351,8 +1368,10 @@ class ReturnRequestLine(models.Model):
             raise ValidationError(str(exc)) from exc
 
     def save(self, *args, **kwargs):
-        _validate_return_line(self)
-        return super().save(*args, **kwargs)
+        # PR182-delta1: hold the validation lock through the insert.
+        with transaction.atomic():
+            _validate_return_line(self)
+            return super().save(*args, **kwargs)
 
     def __str__(self):
         return (

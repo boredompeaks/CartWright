@@ -8,14 +8,15 @@ anchors on, snapshotted at filing) is never conflated with ``received_at``
 (stamped only by the ->received transition), both immutable once set.
 """
 
+import threading
 from datetime import timedelta
 from decimal import Decimal
 
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, transaction
-from django.db.models import Q
-from django.test import RequestFactory
+from django.db import IntegrityError, connection, transaction
+from django.db.models import Q, Sum
+from django.test import RequestFactory, TransactionTestCase
 from django.utils import timezone
 
 from common.testing import ApiTestCase
@@ -331,6 +332,19 @@ class TimestampTests(ReturnQuantityTestCase):
             ReturnRequest.objects.filter(pk=row.pk).update(received_at=mutated)
         with self.assertRaises(ValueError):
             ReturnRequest.objects.filter(pk=row.pk).update(delivered_at=mutated)
+
+    def test_stamps_cannot_be_forged_on_create(self):
+        # PR182-delta1: an unsaved row carrying a stamp is a forgery.
+        forged = timezone.now()
+        with self.assertRaises(ValueError):
+            ReturnRequest.objects.create(
+                order=self.order, reason_code=REASON, delivered_at=forged
+            )
+        with self.assertRaises(ValueError):
+            ReturnRequest.objects.create(
+                order=self.order, reason_code=REASON, received_at=forged
+            )
+        self.assertFalse(ReturnRequest.objects.filter(order=self.order).exists())
 
 
 class RefundAmountFromLinesTests(ReturnQuantityTestCase):
@@ -967,3 +981,96 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         self.assertEqual(posted.status_code, 302, posted.content[:500])
         row.refresh_from_db()
         self.assertEqual(row.status, ReturnRequest.Status.REJECTED)
+
+
+class DirectOrmLineRaceTests(TransactionTestCase):
+    """PR182-delta1: direct writers race the last unit; PG locks, sqlite runs in sequence."""
+
+    def setUp(self):
+        self.buyer = User.objects.create_user(
+            username="qty-race-buyer",
+            email="qty-race-buyer@example.com",
+            password="S3cure-Passphrase!",
+        )
+        self.order = Order.objects.create(
+            user=self.buyer,
+            order_number="QTY-2026-000009",
+            full_name="Race Buyer",
+            phone="9876500099",
+            address="1 Qty Lane",
+            city="Indore",
+            state="MP",
+            pincode="452001",
+            status="delivered",
+            total_amount=Decimal("100.00"),
+            payment_status=payment_for_status("delivered"),
+            fulfilment_status=fulfilment_for_status("delivered"),
+        )
+        Order.objects.filter(pk=self.order.pk).update(delivered_at=timezone.now())
+        self.item = OrderItem.objects.create(
+            order=self.order,
+            product_name="Race Rose",
+            price=Decimal("100.00"),
+            quantity=1,
+            subtotal=Decimal("100.00"),
+        )
+        self.closed = ReturnRequest.objects.create(
+            order=self.order, reason_code=REASON, status=ReturnRequest.Status.CLOSED
+        )
+        self.open_row = ReturnRequest.objects.create(
+            order=self.order, reason_code=REASON
+        )
+
+    def _attempt(self, return_id):
+        with transaction.atomic():
+            ReturnRequestLine.objects.create(
+                return_request_id=return_id,
+                order_item_id=self.item.pk,
+                quantity_returned=1,
+            )
+
+    def test_two_direct_writers_cannot_both_return_the_last_unit(self):
+        return_ids = [self.closed.pk, self.open_row.pk]
+        results = []
+        results_lock = threading.Lock()
+        barrier = threading.Barrier(2)
+
+        def attempt(return_id):
+            try:
+                barrier.wait(timeout=10)
+                self._attempt(return_id)
+                entry = "created"
+            except ValueError:
+                entry = "refused"
+            except Exception as exc:
+                entry = f"error:{exc!r}"
+            finally:
+                connection.close()
+            with results_lock:
+                results.append(entry)
+
+        if connection.vendor != "postgresql":
+            for return_id in return_ids:
+                try:
+                    self._attempt(return_id)
+                    results.append("created")
+                except ValueError:
+                    results.append("refused")
+        else:
+            threads = [
+                threading.Thread(target=attempt, args=(return_id,))
+                for return_id in return_ids
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=20)
+            self.assertFalse(
+                [thread for thread in threads if thread.is_alive()],
+                "a direct-ORM writer thread hung",
+            )
+        self.assertEqual(sorted(results), ["created", "refused"])
+        total = ReturnRequestLine.objects.filter(order_item=self.item).aggregate(
+            total=Sum("quantity_returned")
+        )["total"]
+        self.assertEqual(total, 1)
