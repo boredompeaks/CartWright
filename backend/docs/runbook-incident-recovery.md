@@ -246,15 +246,15 @@ Three facts decide this procedure; do not improvise past them:
   other model field uses `EncryptedCharField`. If a second field is ever
   added it inherits this same key and this procedure would **not** cover it —
   stop and extend the procedure before rotating.
-- **No rotation command exists.** `manage.py backfill_totp_encryption`
+- **Prefer `manage.py rotate_totp_encryption_key`** (dry-run default; `--apply`
+  writes; old/new keys via `TOTP_ROTATION_OLD_KEY`/`TOTP_ROTATION_NEW_KEY` env
+  only, per-row and resumable), then Verification below. `manage.py backfill_totp_encryption`
   re-runs migration 0004's pass
   (`accounts/migrations/0004_totpdevice_secret_encrypted.py`
   `encrypt_existing_secrets`): it encrypts legacy plaintext, skips rows that
   decrypt under the current key, and **aborts on a token from a different
-  key**. It cannot rotate old-key rows by itself. Rotation therefore uses
-  migration 0004 in both directions — decrypt under the old key, swap env,
-  re-encrypt under the new key — inside a maintenance window, because the
-  reverse pass leaves plaintext in the column until the forward pass runs.
+  key**. It cannot rotate old-key rows by itself; the migration-pair fallback
+  below remains for emergencies.
 
 **Preconditions**
 
