@@ -329,8 +329,24 @@ class AuditEventAuditLogReadTests(ApiTestCase):
         ]
         # Prove the tie is real: identical created_at, so only -id orders them.
         self.assertEqual(len({e.created_at for e in events}), 1)
-        _, pks = self._page_pks()
+        # PR196-delta1: planner can satisfy a bare -created_at from the DESC
+        # index, so pin the view's compiled ORDER BY, not just returned rows.
+        with CaptureQueriesContext(connection) as captured:
+            _, pks = self._page_pks()
         self.assertEqual(pks, [e.pk for e in reversed(events)])
+        order_clauses = [
+            q["sql"].split("ORDER BY", 1)[1]
+            for q in captured.captured_queries
+            if "common_auditevent" in q["sql"] and "ORDER BY" in q["sql"]
+        ]
+        self.assertTrue(order_clauses)
+        clause = order_clauses[0]
+        self.assertIn('"common_auditevent"."created_at" DESC', clause)
+        self.assertIn('"common_auditevent"."id" DESC', clause)
+        self.assertLess(
+            clause.index('"common_auditevent"."created_at" DESC'),
+            clause.index('"common_auditevent"."id" DESC'),
+        )
 
     def test_meta_index_matches_audit_page_ordering(self):
         # Schema contract for ops.views.audit_log's order_by("-created_at", "-id").
