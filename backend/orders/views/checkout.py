@@ -48,6 +48,7 @@ from ..inventory import (
     StockUnavailable,
     lock_available_products,
     valid_coupon_hold_count,
+    with_deadlock_retries,
 )
 from ..maintenance import maintenance_active
 from ..models import Coupon, Order, OrderItem, OrderStatusEvent
@@ -1343,7 +1344,10 @@ def create_order(request):
             {"error": "Idempotency-Key is too long"}, status=status.HTTP_400_BAD_REQUEST
         )
 
-    return _place_order(request, idempotency_key)
+    # Deadlock retry (#115) wraps the whole placement so each attempt
+    # re-resolves and revalidates the cart: a concurrent payment capture
+    # may have emptied the cart while a deadlocked attempt rolled back.
+    return with_deadlock_retries(_place_order, request, idempotency_key, attempts=3)
 
 
 def _place_order(request, idempotency_key):

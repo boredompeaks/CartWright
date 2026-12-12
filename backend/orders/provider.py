@@ -250,6 +250,18 @@ def confirm_payment(adapter, payment_id, **expectations):
     return validate_payment(adapter.fetch_payment_record(payment_id), **expectations)
 
 
+def fetch_order_intent_by_receipt(adapter, receipt, amount_minor, currency):
+    """The gateway id for ``receipt``, ``None`` when absent, else unavailable.
+
+    Optional seam (task: PR178-delta3): adapters without it fail closed as
+    ProviderUnavailable rather than re-minting blind on a stuck sentinel.
+    """
+    method = getattr(adapter, "fetch_order_intent_by_receipt", None)
+    if not callable(method):
+        raise ProviderUnavailable("adapter cannot fetch orders by receipt")
+    return method(receipt, amount_minor, currency)
+
+
 class RazorpayAdapter:
     """The default adapter: today's Razorpay SDK calls, unchanged in shape.
 
@@ -274,14 +286,47 @@ class RazorpayAdapter:
         return payment_record_from_raw(fetch_payment(self._client(), payment_id))
 
     def create_order_intent(self, amount_minor, currency, receipt):
+        # The SDK forwards ``timeout=`` verbatim to ``requests`` (the same
+        # per-request kwarg ``fetch_payment``/``create_refund`` use), a
+        # per-socket-op bound only; the payment view mints unlocked behind
+        # a sentinel, and the SDK documents no create idempotency dedupe.
         response = self._client().order.create(
             {
                 "amount": amount_minor,
                 "currency": currency,
                 "receipt": receipt,
-            }
+            },
+            timeout=settings.RAZORPAY_TIMEOUT,
         )
         return response["id"]
+
+    def fetch_order_intent_by_receipt(self, receipt, amount_minor, currency):
+        # SDK 2.0.1 list-orders forwards params to GET /v1/orders, whose
+        # receipt filter only substring-matches: exact-match client-side.
+        try:
+            response = self._client().order.all(
+                {"receipt": receipt, "count": 100},
+                timeout=settings.RAZORPAY_TIMEOUT,
+            )
+        except Exception as exc:
+            raise ProviderUnavailable(f"{type(exc).__name__}: {exc}") from exc
+        if not isinstance(response, dict) or not isinstance(
+            response.get("items"), list
+        ):
+            raise ProviderUnavailable("non-list gateway orders response")
+        for item in response["items"]:
+            if not isinstance(item, dict):
+                continue
+            if (
+                item.get("receipt") == receipt
+                and type(item.get("amount")) is int
+                and item.get("amount") == amount_minor
+                and str(item.get("currency") or "").upper()
+                == str(currency or "").upper()
+                and item.get("id")
+            ):
+                return item["id"]
+        return None
 
     def create_refund(self, payment_id, amount_minor, idempotency_key):
         try:

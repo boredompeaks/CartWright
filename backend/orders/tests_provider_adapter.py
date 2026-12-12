@@ -361,7 +361,8 @@ class RazorpayAdapterFakeSdkTests(SimpleTestCase):
         self.assertEqual(self.client_cls.call_args.args, ())
         self.assertEqual(result, "order_SDK1")
         self.client.order.create.assert_called_once_with(
-            {"amount": 500, "currency": "INR", "receipt": "order_9"}
+            {"amount": 500, "currency": "INR", "receipt": "order_9"},
+            timeout=settings.RAZORPAY_TIMEOUT,
         )
 
     def test_create_order_intent_propagates_a_missing_id_like_the_sdk_call_did(self):
@@ -601,8 +602,9 @@ class PaymentIntentReceiptTests(OrderTestBase):
             {
                 "amount": 100000,
                 "currency": order.currency,
-                "receipt": f"order_{order.id}",
-            }
+                "receipt": f"order_{order.id}_100000",
+            },
+            timeout=settings.RAZORPAY_TIMEOUT,
         )
 
 
