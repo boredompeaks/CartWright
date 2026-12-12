@@ -230,6 +230,101 @@ target. `backend/tests/test_checkout_refresh.py` pins the server-side half. If
 you *see* two payable orders for one cart, treat it as an incident: capture
 both ids, keep the one with the payment intent, refund the other per §3b.
 
+### 3d. Rotating `TOTP_ENCRYPTION_KEY` (`EncryptedCharField`)
+
+Three facts decide this procedure; do not improvise past them:
+
+- **Single key, no key id.** `common/fields.py` `get_fernet()` builds one
+  Fernet from `settings.TOTP_ENCRYPTION_KEY` (`config/settings.py`
+  `_totp_encryption_key`); there is no `MultiFernet` and no key identifier in
+  a token. Swapping the env var alone bricks every token row: reads raise
+  `FieldDecryptionError` (`common/fields.py` `from_db_value`), so mandatory-MFA
+  staff logins lock out. Never swap first and fix up later.
+- **One field today.** The only production consumer is
+  `accounts.TOTPDevice.secret` (`accounts/models.py:31`,
+  `LegacyTolerantEncryptedCharField` — strict for token-shaped values). No
+  other model field uses `EncryptedCharField`. If a second field is ever
+  added it inherits this same key and this procedure would **not** cover it —
+  stop and extend the procedure before rotating.
+- **No rotation command exists.** `manage.py backfill_totp_encryption`
+  re-runs migration 0004's pass
+  (`accounts/migrations/0004_totpdevice_secret_encrypted.py`
+  `encrypt_existing_secrets`): it encrypts legacy plaintext, skips rows that
+  decrypt under the current key, and **aborts on a token from a different
+  key**. It cannot rotate old-key rows by itself. Rotation therefore uses
+  migration 0004 in both directions — decrypt under the old key, swap env,
+  re-encrypt under the new key — inside a maintenance window, because the
+  reverse pass leaves plaintext in the column until the forward pass runs.
+
+**Preconditions**
+
+1. Maintenance window announced; writes stopped (web and workers scaled to
+   zero, as §3a step 1). A second pair of eyes on the shell.
+2. Backup taken and drill-verified **before** anything is decrypted
+   (`manage.py backup_db`, then §0 step 4). That backup holds old-key
+   ciphertext — guard it as key material.
+3. New key generated and staged in the secret store, never the repo or a log.
+   `config/settings.py` names the generator in its boot error:
+   `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
+   A malformed value fails the boot by design — that is the check, keep it.
+4. Old key still in env everywhere (backend, worker, beat all take the one
+   repo-root `.env` variable, `docker-compose.yml`). Record the row count:
+   `TOTPDevice.objects.count()` in `manage.py shell`.
+
+**Procedure**
+
+1. Writes stopped. Snapshot re-verified (§0). No backup from this point until
+   step 4 completes — a backup taken mid-procedure is either the pre-rotation
+   state or plaintext.
+2. Old key still configured: `manage.py migrate accounts 0003`. This runs
+   0004's reverse (`decrypt_existing_secrets`). **Plaintext window starts:**
+   restrict DB access, keep it short, do not leave it running unattended.
+3. Set `TOTP_ENCRYPTION_KEY` to the new key in the repo-root `.env` (all
+   tiers read the same variable). Start nothing yet.
+4. `manage.py migrate accounts 0004` — re-encrypts every row under the new
+   key. Then `manage.py backfill_totp_encryption` as the idempotent sweep for
+   any legacy-plaintext row (its successful exit also proves no foreign-key
+   token remains: its pre-scan aborts on one).
+
+**Verification (before reopening writes)**
+
+1. Counts equal the precondition count, and every row decrypts under the new
+   key — in `manage.py shell`, assign, never print:
+   `for d in TOTPDevice.objects.all(): _ = d.secret` (any old-key token raises
+   `FieldDecryptionError` here, not at a user's login).
+2. One existing user logs in with their authenticator (the secret value is
+   unchanged; only its ciphertext moved), and one fresh enrollment completes:
+   `POST /api/accounts/mfa/setup/` + confirm. `manage.py totp_code` is a
+   DEBUG-only local helper and is **not** a production smoke test.
+3. `GET /health/` → `status: ok` (§4). Only then restart the tiers and
+   reopen writes.
+
+**Rollback.** Before step 4: env is still the old key (or plaintext at
+0003) — `manage.py migrate accounts 0004` restores old-key ciphertext.
+After step 4 but before reopening: set env back to the old key only as part
+of the pair `migrate accounts 0003` then `migrate accounts 0004` (decrypt
+under new, re-encrypt under old). Restoring the precondition backup (§3a) is
+the fallback; after reopening it would discard writes made under the new
+key, so prefer the reverse pair. **Never** roll back by swapping env alone —
+new-key tokens under the old key raise on every read.
+
+**Key custody after rotation.** Retire the old key from env, but keep it in
+the secret store until the last pre-rotation backup expires
+(`BACKUP_RETENTION`, deploy runbook "Backups"): restoring such a backup
+without it yields rows no configured key can decrypt.
+
+**Suspected key compromise.** Rotating the key protects the column from
+now on; it does not uncompromise the secrets. Anyone who held the old key
+plus any ciphertext copy (backup, replica, dump) can still decrypt that
+copy, and re-encryption does not change the authenticator secrets
+themselves. So: escalate per §5, rotate per above, **and** have every
+enrolled (at minimum every privileged) user re-enroll — `mfa/setup/` always
+mints a fresh secret and clears `trusted_until`/`last_used_counter`, with
+confirm re-enabling the factor. There is no bulk force-reset command, and
+`TOTPDeviceAdmin` is deliberately read-only (`accounts/admin.py`), so this
+step is per-user and coordinated out of band. That tooling gap is recorded
+here, not worked around with raw SQL.
+
 ## 4. Verification (before declaring the incident closed)
 
 1. `GET /health/` → `status: ok`.
