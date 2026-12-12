@@ -41,7 +41,7 @@ from .models import (
     ReturnStatus,
     return_transition_allowed,
 )
-from .refunds import RefundGatewayError, RefundRefused, issue_refund
+from .refunds import RefundGatewayError, RefundRefused, _echo_candidate, issue_refund
 from .state import CAPTURED_MONEY_PAYMENT_STATUSES
 
 logger = logging.getLogger("orders.returns")
@@ -303,13 +303,16 @@ def refund_due_for_return(return_request):
     )
     if existing is not None:
         if existing.status == Refund.Status.FAILED:
-            # Retry while money remains — or unconditionally for
-            # reservation_expired, whose money may already have moved
-            # (webhook echo consumed the settled balance; recovery in
-            # issue_refund coalesces it before any balance gate).
+            # Retry while money remains — or when a reservation_expired
+            # attempt has a recovery candidate (its webhook echo already
+            # consumed the settled balance). Without a candidate the
+            # balance gate would refuse forever, so a fully-refunded-elsewhere
+            # order keeps the no-refund approval path (delta3).
+            if settled > 0:
+                return True
             return (
-                settled > 0
-                or existing.failure_code == Refund.FailureCode.RESERVATION_EXPIRED
+                existing.failure_code == Refund.FailureCode.RESERVATION_EXPIRED
+                and _echo_candidate(order, existing) is not None
             )
         return True
 

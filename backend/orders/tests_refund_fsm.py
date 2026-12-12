@@ -1582,20 +1582,21 @@ class WiredRedriveBoundaryTests(RefundFSMBase):
         self.assertIsNone(ret.refund_id)
 
     def test_self_edge_recovers_echo_consumed_expired_attempt(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
         order = self.captured_order(total="900.00")
         ret = ReturnRequest.objects.create(
             order=order, reason_code="damaged", status=ReturnRequest.Status.APPROVED
         )
-        attempt = Refund.objects.create(
-            order=order,
+        attempt = reserve_refund(
+            self.request_by(),
+            order_id=order.pk,
             amount=Decimal("900.00"),
             reason="lost response",
-            kind=Refund.Kind.FULL,
-            status=Refund.Status.FAILED,
-            failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
             idempotency_key=f"return-request-{ret.pk}",
-            actor=self.finance,
-        )
+        ).refund
         echo = Refund.objects.create(
             order=order,
             amount=Decimal("900.00"),
@@ -1604,6 +1605,13 @@ class WiredRedriveBoundaryTests(RefundFSMBase):
             status=Refund.Status.PROCESSED,
             gateway_refund_id="rfnd_RETREC1",
         )
+        Refund.objects.filter(pk=attempt.pk).update(
+            reserved_until=timezone.now() - timedelta(seconds=1)
+        )
+        with self.assertLogs(
+            "orders.management.commands.sweep_refund_reservations", level="WARNING"
+        ):
+            call_command("sweep_refund_reservations", stdout=StringIO())
         adapter = _FetchStubAdapter(
             RefundRecord(
                 id="rfnd_RETREC1",
@@ -1630,6 +1638,89 @@ class WiredRedriveBoundaryTests(RefundFSMBase):
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
         self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def test_approval_not_blocked_when_keyed_refund_exhausted_balance(self):
+        order = self.captured_order(total="900.00")
+        ret = ReturnRequest.objects.create(
+            order=order, reason_code="damaged", status=ReturnRequest.Status.REQUESTED
+        )
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("900.00"),
+            reason="expired attempt",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
+            idempotency_key=f"return-request-{ret.pk}",
+            actor=self.finance,
+        )
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("900.00"),
+            reason="separate keyed refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_SEPKEYED1",
+            idempotency_key="separate-admin-refund",
+            actor=self.finance,
+        )
+        client = self.gateway()
+        locked = transition_return(
+            self.request_by(),
+            ret,
+            from_status=ReturnRequest.Status.REQUESTED,
+            to_status=ReturnRequest.Status.APPROVED,
+        )
+        self.assertEqual(locked.status, "approved")
+        self.assertIsNone(locked.refund_id)
+        self.assertEqual(client.refund.create.call_count, 0)
+
+    def test_echo_after_sweep_is_never_coalesced(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        order = self.captured_order(total="900.00")
+        ret = ReturnRequest.objects.create(
+            order=order, reason_code="damaged", status=ReturnRequest.Status.APPROVED
+        )
+        attempt = reserve_refund(
+            self.request_by(),
+            order_id=order.pk,
+            amount=Decimal("900.00"),
+            reason="lost response",
+            idempotency_key=f"return-request-{ret.pk}",
+        ).refund
+        Refund.objects.filter(pk=attempt.pk).update(
+            reserved_until=timezone.now() - timedelta(seconds=1)
+        )
+        with self.assertLogs(
+            "orders.management.commands.sweep_refund_reservations", level="WARNING"
+        ):
+            call_command("sweep_refund_reservations", stdout=StringIO())
+        # Dashboard refund lands only after the sweep stamp: outside window.
+        echo = Refund.objects.create(
+            order=order,
+            amount=Decimal("900.00"),
+            reason="dashboard refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_DASH_LATE1",
+        )
+        client = self.gateway()
+        locked = transition_return(
+            self.request_by(),
+            ret,
+            from_status=ReturnRequest.Status.APPROVED,
+            to_status=ReturnRequest.Status.APPROVED,
+        )
+        self.assertIsNone(locked.refund_id)
+        self.assertEqual(client.refund.create.call_count, 0)
+        echo.refresh_from_db()
+        self.assertEqual(echo.status, "processed")
+        self.assertEqual(echo.gateway_refund_id, "rfnd_DASH_LATE1")
+        attempt.refresh_from_db()
+        self.assertEqual(attempt.status, "failed")
 
     def test_redrive_links_even_if_return_received_during_settle(self):
         from orders import returns as returns_module

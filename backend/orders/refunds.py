@@ -582,6 +582,9 @@ def _echo_candidate(order, expired):
     """
     if expired.gateway_refund_id:
         return None
+    # Window closes at the sweep stamp (expired.updated_at): a genuine
+    # lost-response echo lands while the reservation is still pending,
+    # never after it was already settled FAILED.
     echo = (
         Refund.objects.filter(
             order=order,
@@ -589,6 +592,7 @@ def _echo_candidate(order, expired):
             amount=expired.amount,
             gateway_refund_id__isnull=False,
             created_at__gte=expired.created_at,
+            created_at__lte=expired.updated_at,
             idempotency_key__isnull=True,
         )
         .order_by("id")
