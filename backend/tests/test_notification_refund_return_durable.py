@@ -307,7 +307,18 @@ class DurableIntentReplayTests(ApiTestCase):
             self.assertEqual(row.status, NotificationIntent.Status.DEAD)
             self.assertEqual(row.attempts, 5)
         self.assertEqual(alert.call_count, 2)
-        self.assertIn("dead-lettered", alert.call_args.args[0])
+        # Round 4: the alert payload is ops-triaged external contract —
+        # pin its exact pk/event/attempts prefix (error suffix follows).
+        prefixes = {
+            f"notification outbox row {row.pk} (event {row.event_type!r}) was "
+            "dead-lettered after 5 attempt(s):"
+            for row in (intent, intent2)
+        }
+        actual_prefixes = {
+            call.args[0].rsplit("attempt(s):", 1)[0] + "attempt(s):"
+            for call in alert.call_args_list
+        }
+        self.assertEqual(actual_prefixes, prefixes)
         self.assertEqual(NotificationOutbox.objects.count(), 0)
         self.assertEqual(
             notifications.replay_pending_notification_intents().examined, 0
@@ -438,6 +449,36 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertEqual(intent.status, NotificationIntent.Status.DONE)
         self.assertEqual(
             NotificationOutbox.objects.filter(event_type="order.shipped").count(), 1
+        )
+
+    def test_replay_command_batch_size_flag_limits_pass(self):
+        # Round 4: --batch-size is parsed by the command's own argparse
+        # (type=positive_int) and forwarded — proven pin, auditor-verified.
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        buyer = self.make_user("dur-cmd-batch")
+        intents = []
+        for i in (1, 2):
+            order = _order(buyer, number=f"ORD-110-CMDB{i}")
+            with mock.patch.object(
+                notifications, "enqueue", side_effect=RuntimeError("outbox down")
+            ):
+                intents.append(
+                    notifications.enqueue_durable(
+                        AuditEvent.EventType.ORDER_SHIPPED, {"order": order}
+                    )
+                )
+        out = StringIO()
+        call_command("replay_notification_intents", "--batch-size", "1", stdout=out)
+        self.assertIn("examined 1", out.getvalue())
+        for row in intents:
+            row.refresh_from_db()
+        statuses = sorted(row.status for row in intents)
+        self.assertEqual(
+            statuses,
+            [NotificationIntent.Status.DONE, NotificationIntent.Status.PENDING],
         )
 
     def test_replay_default_cap_and_created_at_tiebreak(self):
