@@ -381,6 +381,200 @@ class VerifyHeldBindTests(WebhookTestCase):
         self.assertEqual(StockMovement.objects.count(), 0)
 
 
+@tag("orders")
+class CouponEligibilityWriterTests(WebhookTestCase):
+    """C5 (#86 coupon-truth slice): the sale writer refuses exactly the
+    coupons initiation/verify refuse (active + window + slot), evaluated
+    on the freshly locked coupon row, so an expired/inactive coupon
+    cannot capture through the signed webhook path. Dispositions are
+    unchanged: webhook held-bind REFUSED, verify 409 held."""
+
+    def _setup(self, *, code, username, gateway_order, **coupon_kwargs):
+        from datetime import timedelta
+
+        now = timezone.now()
+        coupon_kwargs.setdefault("valid_from", now - timedelta(days=1))
+        coupon_kwargs.setdefault("valid_until", now + timedelta(days=1))
+        coupon_kwargs.setdefault("usage_limit", 5)
+        order = self.make_pending_order(username=username, gateway_order=gateway_order)
+        product = self.add_item(order, quantity=1)
+        coupon = self.make_coupon(code=code, **coupon_kwargs)
+        self.attach_coupon(order, coupon)
+        hold = self.hold_for(order, product, quantity=1)
+        return order, product, coupon, hold
+
+    def _assert_webhook_held(self, order, product, coupon, hold, event_id):
+        _assert_held_shape(self, order)
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, StockReservation.Status.RELEASED)
+        product.refresh_from_db()
+        self.assertEqual(product.stock, 10)
+        self.assertEqual(product.variants.get().stock, 10)
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 0)
+        self.assertEqual(StockMovement.objects.count(), 0)
+        event = PaymentEvent.objects.get(event_id=event_id)
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
+        audit = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.PAYMENT_COUPON_INVALID
+        )
+        self.assertEqual(audit.order, order)
+        self.assertEqual(audit.detail["settlement"], "held_for_refund")
+        self.assertEqual(audit.detail["coupon_id"], coupon.pk)
+        self.assertEqual(audit.detail["used_count"], 0)
+        self.assertEqual(audit.detail["usage_limit"], 5)
+
+    def _deliver(self, order, event_id, frozen=None):
+        if frozen is None:
+            return self.deliver(self.capture_event(order), event_id=event_id)
+        with mock.patch("orders.inventory.timezone.now", return_value=frozen):
+            return self.deliver(self.capture_event(order), event_id=event_id)
+
+    def _assert_webhook_sold(self, order, product, coupon, hold, event_id):
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        self.assertIsNotNone(order.paid_at)
+        self.assertEqual(order.razorpay_order_minor_units, 120050)
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, StockReservation.Status.CONVERTED)
+        product.refresh_from_db()
+        self.assertEqual(product.variants.get().stock, 9)
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 1)
+        self.assertEqual(StockMovement.objects.count(), 1)
+        movement = StockMovement.objects.get()
+        self.assertEqual(movement.delta, -1)
+        self.assertEqual(movement.stock_after, 9)
+        event = PaymentEvent.objects.get(event_id=event_id)
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.APPLIED)
+
+    def test_expired_coupon_webhook_capture_is_refused_held_not_sold(self):
+        from datetime import timedelta
+
+        order, product, coupon, hold = self._setup(
+            code="C5EXPIRED",
+            username="c5-expired",
+            gateway_order="order_C5EXP",
+            valid_until=timezone.now() - timedelta(minutes=1),
+        )
+        response = self._deliver(order, "evt_C5EXPIRED")
+        self.assertEqual(response.status_code, 200)
+        self._assert_webhook_held(order, product, coupon, hold, "evt_C5EXPIRED")
+
+    def test_inactive_coupon_webhook_capture_is_refused_held_not_sold(self):
+        order, product, coupon, hold = self._setup(
+            code="C5INACTIVE",
+            username="c5-inactive",
+            gateway_order="order_C5INACT",
+            active=False,
+        )
+        response = self._deliver(order, "evt_C5INACTIVE")
+        self.assertEqual(response.status_code, 200)
+        self._assert_webhook_held(order, product, coupon, hold, "evt_C5INACTIVE")
+
+    def test_not_yet_valid_coupon_webhook_capture_is_refused_held_not_sold(self):
+        from datetime import timedelta
+
+        order, product, coupon, hold = self._setup(
+            code="C5NOTYET",
+            username="c5-notyet",
+            gateway_order="order_C5NOTYET",
+            valid_from=timezone.now() + timedelta(minutes=1),
+            valid_until=timezone.now() + timedelta(days=1),
+        )
+        response = self._deliver(order, "evt_C5NOTYET")
+        self.assertEqual(response.status_code, 200)
+        self._assert_webhook_held(order, product, coupon, hold, "evt_C5NOTYET")
+
+    def test_active_in_window_coupon_with_slot_webhook_capture_commits(self):
+        order, product, coupon, hold = self._setup(
+            code="C5ACTIVE",
+            username="c5-active",
+            gateway_order="order_C5ACTIVE",
+        )
+        response = self._deliver(order, "evt_C5ACTIVE")
+        self.assertEqual(response.status_code, 200)
+        self._assert_webhook_sold(order, product, coupon, hold, "evt_C5ACTIVE")
+
+    def test_coupon_at_valid_until_boundary_commits_literal_equality(self):
+        # Existing eligible semantics are inclusive: valid_from <= now
+        # <= valid_until. At frozen now == valid_until the writer (under
+        # the coupon row lock, on the fresh row) must still sell.
+        from datetime import timedelta
+
+        frozen = timezone.now()
+        order, product, coupon, hold = self._setup(
+            code="C5ATEND",
+            username="c5-at-end",
+            gateway_order="order_C5ATEND",
+            valid_from=frozen - timedelta(days=1),
+            valid_until=frozen,
+        )
+        response = self._deliver(order, "evt_C5ATEND", frozen=frozen)
+        self.assertEqual(response.status_code, 200)
+        self._assert_webhook_sold(order, product, coupon, hold, "evt_C5ATEND")
+
+    def test_coupon_at_valid_from_boundary_commits_literal_equality(self):
+        from datetime import timedelta
+
+        frozen = timezone.now()
+        order, product, coupon, hold = self._setup(
+            code="C5ATSTART",
+            username="c5-at-start",
+            gateway_order="order_C5ATSTART",
+            valid_from=frozen,
+            valid_until=frozen + timedelta(days=1),
+        )
+        response = self._deliver(order, "evt_C5ATSTART", frozen=frozen)
+        self.assertEqual(response.status_code, 200)
+        self._assert_webhook_sold(order, product, coupon, hold, "evt_C5ATSTART")
+
+    def test_coupon_one_microsecond_past_valid_until_is_refused_held(self):
+        from datetime import timedelta
+
+        frozen = timezone.now()
+        order, product, coupon, hold = self._setup(
+            code="C5PASTEND",
+            username="c5-past-end",
+            gateway_order="order_C5PASTEND",
+            valid_from=frozen - timedelta(days=1),
+            valid_until=frozen - timedelta(microseconds=1),
+        )
+        response = self._deliver(order, "evt_C5PASTEND", frozen=frozen)
+        self.assertEqual(response.status_code, 200)
+        self._assert_webhook_held(order, product, coupon, hold, "evt_C5PASTEND")
+
+    def test_expired_coupon_verify_is_409_held_unchanged(self):
+        from datetime import timedelta
+
+        order, product, coupon, hold = self._setup(
+            code="C5VEXPIRED",
+            username="c5-v-expired",
+            gateway_order="order_C5VEXP",
+            valid_until=timezone.now() - timedelta(minutes=1),
+        )
+        self.api_login("c5-v-expired")
+        self.razorpay_mock(order_id=order.razorpay_order_id)
+        res = self._verify(order)
+        self.assertEqual(res.status_code, 409, res.data)
+        self.assertEqual(res.data["error"], "The coupon is no longer valid")
+        _assert_held_shape(self, order)
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, StockReservation.Status.RELEASED)
+        product.refresh_from_db()
+        self.assertEqual(product.variants.get().stock, 10)
+        coupon.refresh_from_db()
+        self.assertEqual(coupon.used_count, 0)
+        self.assertEqual(StockMovement.objects.count(), 0)
+        audit = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.PAYMENT_COUPON_INVALID
+        )
+        self.assertEqual(audit.detail["settlement"], "held_for_refund")
+        self.assertEqual(audit.detail["coupon_id"], coupon.pk)
+
+
 def _refund_body(
     payment_id="pay_TEST9", refund_id="rfnd_EARLY", amount=20000, currency=None
 ):

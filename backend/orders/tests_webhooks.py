@@ -108,6 +108,7 @@ class WebhookTestCase(ApiTestCase):
         payment_id="pay_TEST9",
         amount_minor=120050,
         event="payment.captured",
+        status="captured",
     ):
         return {
             "entity": "event",
@@ -122,8 +123,8 @@ class WebhookTestCase(ApiTestCase):
                         "amount": amount_minor,
                         "currency": "INR",
                         "order_id": order.razorpay_order_id,
-                        "captured": True,
-                        "status": "captured",
+                        "captured": status == "captured",
+                        "status": status,
                     }
                 }
             },
@@ -833,6 +834,9 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         stored = event.payload["payload"]["payment"]["entity"]
         self.assertEqual(stored["amount"], 120050)
         self.assertEqual(stored["currency"], "INR")
+        self.assertEqual(stored["id"], "pay_TEST9")
+        self.assertEqual(stored["order_id"], order.razorpay_order_id)
+        self.assertEqual(stored["status"], "captured")
 
         self._set_maintenance(False)
         self.assertEqual(
@@ -842,6 +846,36 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "captured")
         self.assertEqual(order.status, "confirmed")
+
+    def test_a_pre_upgrade_skeleton_capture_still_replays(self):
+        # Devin #179: an oversized capture stored BEFORE status joined the
+        # skeleton fields has no entity status; its replay must not strand
+        # on the C4 gate (it passed every other gate when recorded).
+        from orders import webhooks as webhook_module
+
+        order = self.make_pending_order()
+        body = self.capture_event(order)
+        for index in range(60):
+            body["payload"][f"extra{index}"] = {
+                "entity": {"id": f"x{index}", "status": "y" * 200}
+            }
+        self._set_maintenance(True)
+        self.assertEqual(
+            self.deliver(body, event_id="evt_MAINT_LEGACY").status_code, 200
+        )
+        event = PaymentEvent.objects.get(event_id="evt_MAINT_LEGACY")
+        legacy_payload = json.loads(json.dumps(event.payload))
+        legacy_payload["payload"]["payment"]["entity"].pop("status")
+        PaymentEvent.objects.filter(pk=event.pk).update(payload=legacy_payload)
+        event.refresh_from_db()
+
+        self._set_maintenance(False)
+        self.assertEqual(
+            webhook_module.replay_recorded_event(event),
+            PaymentEvent.Outcome.APPLIED,
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
 
     def test_drain_command_replays_a_recorded_capture_once(self):
         from django.core.management import call_command, get_commands
@@ -1462,6 +1496,40 @@ class CaptureReconciliationTests(WebhookTestCase):
         self.assertIsNone(order.razorpay_payment_id)
         self.assertIsNone(order.paid_at)
 
+    def test_a_captured_event_whose_entity_is_not_captured_is_refused(self):
+        # C4: the event type alone is insufficient - an authorized (not
+        # captured) payment entity commits no sale and moves no stock.
+        order = self.make_pending_order()
+        product = self.add_item(order, quantity=2)
+        self.hold_for(order, product, quantity=2)
+
+        with self.assertLogs("orders.webhooks", level="WARNING") as logs:
+            response = self.deliver(self.capture_event(order, status="authorized"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(
+            any(
+                "payment entity status 'authorized' is not 'captured'" in line
+                for line in logs.output
+            )
+        )
+        audit = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+            order=order,
+        )
+        self.assertEqual(audit.detail["entity_status"], "authorized")
+        self.assertEqual(audit.detail["expected_status"], "captured")
+        self.assertEqual(audit.detail["event_id"], "evt_TEST0001")
+        event = PaymentEvent.objects.get()
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+        self.assertIsNone(order.razorpay_payment_id)
+        self.assertIsNone(order.paid_at)
+        product.refresh_from_db()
+        self.assertEqual(product.stock, 10)
+        self.assertEqual(StockMovement.objects.count(), 0)
+
     def test_capture_with_an_unusable_currency_is_recorded_and_refused(self):
         # Missing or blank on either side cannot be reconciled; a blank order
         # currency would otherwise compare equal to a blank capture currency.
@@ -1787,6 +1855,92 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.payment_status, "refunded")
         self.assertIsNotNone(order.refunded_at)
         self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def test_a_refund_in_the_wrong_currency_is_refused_and_books_nothing(self):
+        # C6: a present entity currency that is not the order's is a
+        # different debt - REFUSED recorded, zero Refund rows.
+        order = self.make_pending_order(gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+
+        with self.assertLogs("orders.webhooks", level="WARNING") as logs:
+            response = self.deliver(
+                {
+                    "event": "payment.refunded",
+                    "payload": {
+                        "refund": {
+                            "entity": {
+                                "id": "rfnd_WRONGCUR",
+                                "payment_id": "pay_TEST9",
+                                "amount": 120050,
+                                "currency": "USD",
+                                "status": "processed",
+                            }
+                        }
+                    },
+                },
+                event_id="evt_REFUND_WRONGCUR",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(
+            any(
+                line.split("orders.webhooks:", 1)[-1].startswith(
+                    "Refund webhook evt_REFUND_WRONGCUR: refund currency "
+                    f"'USD' does not match order {order.id} currency 'INR'; "
+                    "nothing booked"
+                )
+                for line in logs.output
+            )
+        )
+        audit = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+            order=order,
+        )
+        self.assertEqual(audit.detail["refund_currency"], "USD")
+        self.assertEqual(audit.detail["order_currency"], "INR")
+        self.assertEqual(audit.detail["event_id"], "evt_REFUND_WRONGCUR")
+        event = PaymentEvent.objects.get(event_id="evt_REFUND_WRONGCUR")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
+        self.assertEqual(event.amount, Decimal("1200.50"))
+        self.assertEqual(Refund.objects.count(), 0)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.refundable_remaining, Decimal("1200.50"))
+
+    def test_a_refund_in_the_right_currency_still_books(self):
+        order = self.make_pending_order(gateway_payment="pay_TEST9")
+        order.payment_status = "captured"
+        order.status = "confirmed"
+        order.save(update_fields=["payment_status", "status"])
+
+        response = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_RIGHTCUR",
+                            "payment_id": "pay_TEST9",
+                            "amount": 50000,
+                            "currency": "INR",
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_RIGHTCUR",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        event = PaymentEvent.objects.get(event_id="evt_REFUND_RIGHTCUR")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.RECORDED)
+        refund = Refund.objects.get()
+        self.assertEqual(refund.amount, Decimal("500.00"))
+        self.assertEqual(refund.gateway_refund_id, "rfnd_RIGHTCUR")
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
 
     def test_refund_amount_uses_the_bound_order_currency(self):
         order = self.make_pending_order(gateway_payment="pay_TEST9")
@@ -2299,6 +2453,82 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.payment_status, "partially_refunded")
         self.assertIsNotNone(order.refunded_at)
         self.assertEqual(order.refundable_remaining, Decimal("800.00"))
+
+    def test_an_early_wrong_currency_refund_is_never_reconciled_into_the_ledger(
+        self,
+    ):
+        # C6 mirror on the capture-reconcile path: a refund recorded before
+        # capture with a present-but-wrong currency must not book when the
+        # capture binds the payment - and must not stop a later bindable
+        # recorded refund (continue, not break) from reconciling.
+        order = self.make_pending_order(
+            total="1000.00", gateway_order="order_EARLYCUR", gateway_payment=None
+        )
+        wrong = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_EARLY_WRONGCUR",
+                            "payment_id": "pay_EARLYCUR",
+                            "amount": 20000,
+                            "currency": "USD",
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_EARLY_WRONGCUR",
+        )
+        self.assertEqual(wrong.status_code, 200)
+        # A non-string currency is the absent shape: bound-order rescale.
+        odd = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_EARLY_ODDCUR",
+                            "payment_id": "pay_EARLYCUR",
+                            "amount": 30000,
+                            "currency": 123,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_EARLY_ODDCUR",
+        )
+        self.assertEqual(odd.status_code, 200)
+        self.assertFalse(Refund.objects.exists())
+
+        with self.assertLogs("orders.webhooks", level="WARNING") as logs:
+            captured = self.deliver(
+                self.capture_event(
+                    order, payment_id="pay_EARLYCUR", amount_minor=100000
+                ),
+                event_id="evt_CAPTURE_EARLYCUR",
+            )
+
+        self.assertEqual(captured.status_code, 200)
+        self.assertTrue(
+            any(
+                line.split("orders.webhooks:", 1)[-1].startswith(
+                    "Recorded refund evt_REFUND_EARLY_WRONGCUR currency "
+                    f"'USD' does not match order {order.id} currency 'INR'; "
+                    "not reconciled into the ledger"
+                )
+                for line in logs.output
+            )
+        )
+        self.assertEqual(Refund.objects.count(), 1)
+        refund = Refund.objects.get()
+        self.assertEqual(refund.gateway_refund_id, "rfnd_EARLY_ODDCUR")
+        self.assertEqual(refund.amount, Decimal("300.00"))
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("700.00"))
 
     def test_an_early_full_refund_is_never_credited_to_a_later_staff_request(self):
         # The provider refunded the payment in full out-of-band and its
