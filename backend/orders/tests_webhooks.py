@@ -1859,9 +1859,10 @@ class RefundEventTests(WebhookTestCase):
     def test_refund_webhook_enqueues_settled_mail_once(self):
         # Issue #110 (Devin #194): a webhook-recorded (out-of-band) refund
         # mails the customer too, exactly once across redeliveries.
+        from django.core import mail as _mail
+
         from common import notifications as _notifications
         from common.models import NotificationOutbox
-        from django.core import mail as _mail
 
         order = self.make_pending_order(gateway_payment="pay_TEST9")
         order.payment_status = "captured"
