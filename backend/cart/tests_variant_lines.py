@@ -5,6 +5,8 @@ from cart.models import Cart, CartItem
 from cart.services import _merge_items
 from common.testing import ApiTestCase
 from orders.models import Order
+from orders.views.checkout import _mint_order_reservations
+from products.models import StockReservation
 
 
 @tag("cart")
@@ -118,6 +120,61 @@ class MultiVariantLineTests(ApiTestCase):
                 (self.variant_b.id, 1, self.product.id),
             ],
         )
+
+    def _holds(self, order):
+        return {
+            (hold.variant_id, hold.quantity, hold.status)
+            for hold in order.stock_reservations.all()
+        }
+
+    def test_checkout_mints_one_hold_per_variant_replay_keeps_both(self):
+        self.assertEqual(self._add(self.variant_a.id, 2).status_code, 201)
+        self.assertEqual(self._add(self.variant_b.id, 1).status_code, 201)
+        placed = self.checkout()
+        self.assertEqual(placed.status_code, 201, placed.data)
+        order = Order.objects.get(pk=placed.data["id"])
+        expected = {
+            (self.variant_a.id, 2, StockReservation.Status.ACTIVE),
+            (self.variant_b.id, 1, StockReservation.Status.ACTIVE),
+        }
+        self.assertEqual(order.stock_reservations.count(), 2)
+        self.assertEqual(self._holds(order), expected)
+        buyer = order.user
+        _mint_order_reservations(
+            order, order.items.select_related("product").all(), buyer
+        )
+        self.assertEqual(order.stock_reservations.count(), 2)
+        self.assertEqual(self._holds(order), expected)
+
+    def test_two_variant_holds_convert_on_capture(self):
+        self.assertEqual(self._add(self.variant_a.id, 2).status_code, 201)
+        self.assertEqual(self._add(self.variant_b.id, 1).status_code, 201)
+        placed = self.checkout()
+        self.assertEqual(placed.status_code, 201, placed.data)
+        order = Order.objects.get(pk=placed.data["id"])
+        self.razorpay_mock()
+        self.client.post("/api/orders/payment/", {"order_id": order.id}, format="json")
+        verified = self.client.post(
+            "/api/orders/payment/verify/",
+            {
+                "order_id": order.id,
+                "razorpay_order_id": "order_TEST0001",
+                "razorpay_payment_id": "pay_TEST0001",
+                "razorpay_signature": "sig",
+            },
+            format="json",
+        )
+        self.assertEqual(verified.status_code, 200, verified.data)
+        self.assertEqual(
+            self._holds(order),
+            {
+                (self.variant_a.id, 2, StockReservation.Status.CONVERTED),
+                (self.variant_b.id, 1, StockReservation.Status.CONVERTED),
+            },
+        )
+        self.variant_a.refresh_from_db()
+        self.variant_b.refresh_from_db()
+        self.assertEqual((self.variant_a.stock, self.variant_b.stock), (8, 9))
 
     def test_signin_merge_keeps_different_variants_separate(self):
         source = Cart.objects.create(session_id="vl-source")
