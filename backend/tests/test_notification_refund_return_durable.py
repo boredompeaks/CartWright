@@ -417,6 +417,45 @@ class DurableIntentReplayTests(ApiTestCase):
             if row.status == NotificationIntent.Status.DONE:
                 self.assertEqual(row.last_error, "")
 
+    def test_replay_default_cap_and_created_at_tiebreak(self):
+        buyer = self.make_user("dur-cap")
+        order = _order(buyer, number="ORD-110-CAP")
+        payload = notifications.serialize_context({"order": order})
+        NotificationIntent.objects.bulk_create(
+            NotificationIntent(
+                event_type="order.paid",
+                dedup_key=f"cap-{i}",
+                payload=payload,
+            )
+            for i in range(101)
+        )
+        result = notifications.replay_pending_notification_intents()
+        self.assertEqual(result.examined, 100)
+        self.assertEqual(result.delivered, 100)
+
+    def test_replay_tiebreak_same_created_at_by_pk(self):
+        buyer = self.make_user("dur-tie")
+        order = _order(buyer, number="ORD-110-TIE")
+        payload = notifications.serialize_context({"order": order})
+        intents = NotificationIntent.objects.bulk_create(
+            [
+                NotificationIntent(
+                    event_type="order.paid", dedup_key="tie-a", payload=payload
+                ),
+                NotificationIntent(
+                    event_type="order.paid", dedup_key="tie-b", payload=payload
+                ),
+            ]
+        )
+        same = timezone.now()
+        NotificationIntent.objects.all().update(created_at=same)
+        result = notifications.replay_pending_notification_intents(batch_size=1)
+        self.assertEqual(result.delivered, 1)
+        intents[0].refresh_from_db()
+        intents[1].refresh_from_db()
+        self.assertEqual(intents[0].status, NotificationIntent.Status.DONE)
+        self.assertEqual(intents[1].status, NotificationIntent.Status.PENDING)
+
     def test_replay_orders_by_created_at_not_pk(self):
         from datetime import timedelta
 
@@ -579,6 +618,7 @@ class DurableIntentReplayTests(ApiTestCase):
         again.refresh_from_db()
         self.assertEqual(again.status, NotificationIntent.Status.DONE)
         self.assertEqual(again.last_error, "")
+        self.assertIsNone(again.occurrence)
         self.assertEqual(
             NotificationOutbox.objects.filter(event_type="order.paid").count(), 1
         )

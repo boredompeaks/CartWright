@@ -1900,12 +1900,24 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(
             NotificationOutbox.objects.filter(event_type="refund.settled").count(), 1
         )
-        self.assertEqual(_notifications.drain_notifications().sent, 1)
-        self.assertEqual(len(_mail.outbox), 1)
+        # A second, distinct gateway refund of the same amount mails too
+        # (occurrence distinguishes equal-value refunds), with the amount
+        # rendered from the payload contract.
+        body3 = copy.deepcopy(body)
+        body3["payload"]["refund"]["entity"]["id"] = "rfnd_TEST2"
+        body3["payload"]["refund"]["entity"]["created_at"] = 1893456001
+        self.deliver(body3, event_id="evt_TEST0003")
         self.assertEqual(
-            _mail.outbox[0].subject,
-            f"Your Cartwright order {order.order_number} refund has been settled",
+            NotificationOutbox.objects.filter(event_type="refund.settled").count(), 2
         )
+        self.assertEqual(_notifications.drain_notifications().sent, 2)
+        self.assertEqual(len(_mail.outbox), 2)
+        for message in _mail.outbox:
+            self.assertEqual(
+                message.subject,
+                f"Your Cartwright order {order.order_number} refund has been settled",
+            )
+            self.assertIn("Refund amount: 1200.50", message.body)
 
     def test_a_refund_in_the_wrong_currency_is_refused_and_books_nothing(self):
         # C6: a present entity currency that is not the order's is a
@@ -2494,16 +2506,33 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(bad_amount.status_code, 200)
         self.assertFalse(Refund.objects.exists())
 
+        early2 = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_EARLY2",
+                            "payment_id": "pay_EARLY",
+                            "amount": 20000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_EARLY2",
+        )
+        self.assertEqual(early2.status_code, 200)
+
         captured = self.deliver(
             self.capture_event(order, payment_id="pay_EARLY", amount_minor=100000),
             event_id="evt_CAPTURE_EARLY",
         )
 
         self.assertEqual(captured.status_code, 200)
-        self.assertEqual(Refund.objects.count(), 1)
-        refund = Refund.objects.get()
+        self.assertEqual(Refund.objects.count(), 2)
+        refund = Refund.objects.get(gateway_refund_id="rfnd_EARLY")
         self.assertEqual(refund.order, order)
-        self.assertEqual(refund.gateway_refund_id, "rfnd_EARLY")
         self.assertEqual(refund.amount, Decimal("200.00"))
         self.assertEqual(refund.kind, Refund.Kind.PARTIAL)
         self.assertEqual(refund.status, Refund.Status.PROCESSED)
@@ -2513,14 +2542,21 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.razorpay_payment_id, "pay_EARLY")
         self.assertEqual(order.payment_status, "partially_refunded")
         self.assertIsNotNone(order.refunded_at)
-        self.assertEqual(order.refundable_remaining, Decimal("800.00"))
-        # Issue #110 (Devin #194): the reconciled early refund mails once.
-        from common.models import NotificationOutbox
+        self.assertEqual(order.refundable_remaining, Decimal("600.00"))
+        # Issue #110 (Devin #194): each reconciled early refund mails once;
+        # equal amounts stay distinct via the gateway-id occurrence.
+        from common.models import NotificationIntent, NotificationOutbox
 
         settled = NotificationOutbox.objects.filter(event_type="refund.settled")
-        self.assertEqual(settled.count(), 1)
-        self.assertEqual(settled.get().payload["order"]["pk"], order.pk)
-        self.assertTrue(settled.get().payload["refund_amount"].startswith("200.00 "))
+        self.assertEqual(settled.count(), 2)
+        self.assertEqual(
+            set(
+                NotificationIntent.objects.filter(
+                    event_type="refund.settled"
+                ).values_list("occurrence", flat=True)
+            ),
+            {"rfnd_EARLY", "rfnd_EARLY2"},
+        )
 
     def test_an_early_wrong_currency_refund_is_never_reconciled_into_the_ledger(
         self,
