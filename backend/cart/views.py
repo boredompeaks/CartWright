@@ -187,6 +187,11 @@ def cart_detail(request):
             cart_item = lines.filter(variant__isnull=True).first()
             if cart_item is None and lines.count() == 1:
                 cart_item = lines.first()
+            if cart_item is None and lines.exists():
+                return Response(
+                    {"error": "variant_id is required"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
         created = cart_item is None
         if created:
             try:
