@@ -2071,7 +2071,7 @@ class PartiallyRefundedShipmentTests(RefundTestBase):
         self.assertEqual(order.status, "shipped")
 
     def test_payment_states_that_are_not_captured_money_still_cannot_ship(self):
-        for payment_status in ("pending", "authorized", "failed"):
+        for payment_status in ("pending", "failed"):
             with self.subTest(payment_status=payment_status):
                 order = self.captured_order(
                     payment_id=f"pay_{payment_status}",

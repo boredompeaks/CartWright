@@ -349,7 +349,7 @@ def reserve_refund(
         # values, so the row's current payment must be one the machine
         # declares an edge FROM (payment_transition_allowed over
         # PAYMENT_ALLOWED_TRANSITIONS - captured or partially_refunded
-        # today). pending / authorized / failed declare no refund edge, so
+        # today). pending / failed declare no refund edge, so
         # they are refused before anything is written.
         if not any(
             payment_transition_allowed(order.payment_status, target)

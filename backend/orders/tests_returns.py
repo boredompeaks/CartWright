@@ -465,7 +465,6 @@ class EligibilityDerivationTests(ReturnTestCase):
 
     MACHINE_ADMITS = {
         "pending": {"fulfilled", "partially_fulfilled"},
-        "authorized": {"fulfilled", "partially_fulfilled"},
         "captured": {"unfulfilled", "fulfilled", "partially_fulfilled"},
         "failed": {"fulfilled", "partially_fulfilled"},
         "partially_refunded": {"unfulfilled", "fulfilled", "partially_fulfilled"},
@@ -632,7 +631,7 @@ class RefundSeamIntegrationTests(ReturnTestCase):
         self.assertEqual(res.status_code, 201, res.data)
 
     def test_the_refund_seam_refuses_the_payment_values_the_gate_also_refuses(self):
-        for index, payment in enumerate(("pending", "authorized", "failed")):
+        for index, payment in enumerate(("pending", "failed")):
             with self.subTest(payment=payment):
                 order = self.payable_order(f"RET-2026-00131{index}")
                 Order.objects.filter(pk=order.pk).update(payment_status=payment)
