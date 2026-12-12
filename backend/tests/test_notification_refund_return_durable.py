@@ -8,12 +8,16 @@ On base (pre-PR) none of this existed: enqueue failure lost the mail (the
 pre-existing ``outbox count == 0`` pins) and refund/return had no events.
 """
 
+import threading
 from decimal import Decimal
 from unittest import mock
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.core import mail
-from django.test import RequestFactory, tag
+from django.core.cache import caches
+from django.db import close_old_connections, connection
+from django.test import RequestFactory, TransactionTestCase, override_settings, tag
 from django.utils import timezone
 
 from common import notifications
@@ -293,8 +297,10 @@ class DurableIntentReplayTests(ApiTestCase):
                 notifications.replay_pending_notification_intents() for _ in range(3)
             ]
             self.assertEqual([r.dead for r in results], [0, 0, 0])
-            with self.assertLogs("common.notifications", level="ERROR") as logs:
-                final = notifications.replay_pending_notification_intents()
+            # PR194-delta1: dead-letter alert defers out of the TestCase atomic.
+            with self.captureOnCommitCallbacks(execute=True):
+                with self.assertLogs("common.notifications", level="ERROR") as logs:
+                    final = notifications.replay_pending_notification_intents()
             self.assertRegex(
                 "\n".join(logs.output),
                 r"(?m)^ERROR:common\.notifications:notification intent "
@@ -335,7 +341,8 @@ class DurableIntentReplayTests(ApiTestCase):
                 {"order": order, "note": "z" * 201},
             )
             with mock.patch("ops.alerts.notify_background_job_failure") as alert:
-                result = notifications.replay_pending_notification_intents()
+                with self.captureOnCommitCallbacks(execute=True):
+                    result = notifications.replay_pending_notification_intents()
             self.assertEqual(result.dead, 1)
         intent.refresh_from_db()
         self.assertEqual(intent.status, NotificationIntent.Status.DEAD)
@@ -655,13 +662,20 @@ class DurableIntentReplayTests(ApiTestCase):
             dedup_key="health-dead-intent-110",
             status="dead",
         )
+        NotificationIntent.objects.create(
+            event_type="order.paid",
+            dedup_key="health-pending-intent-110",
+            status="pending",
+        )
         data = get_health()
         self.assertEqual(data["checks"]["notification_dead_letters"], 2)
+        self.assertEqual(data["checks"]["notification_pending_intents"], 1)
         with mock.patch(
             "orders.models.Order.objects.filter", side_effect=Exception("db gone")
         ):
             down = get_health()
         self.assertEqual(down["checks"]["notification_dead_letters"], 0)
+        self.assertEqual(down["checks"]["notification_pending_intents"], 0)
 
     def test_immediate_success_clears_prior_error(self):
         buyer = self.make_user("dur-clear")
@@ -718,3 +732,252 @@ class DurableIntentReplayTests(ApiTestCase):
                 from django.template.loader import get_template
 
                 get_template(f"emails/{template}.txt")
+
+    def test_intent_max_attempts_declared_in_settings_and_env_example(self):
+        # PR194-delta1 P3: the knob code reads must be declared like its siblings.
+        import importlib
+
+        settings_module = importlib.import_module("config.settings")
+        self.assertIn("NOTIFICATION_INTENT_MAX_ATTEMPTS", vars(settings_module))
+        self.assertEqual(settings.NOTIFICATION_INTENT_MAX_ATTEMPTS, 5)
+        env_text = (settings.BASE_DIR / ".env.example").read_text()
+        self.assertIn("NOTIFICATION_INTENT_MAX_ATTEMPTS=5", env_text)
+
+    def test_health_reports_pending_intent_count_without_gating_status(self):
+        from ops.services import get_health
+
+        NotificationIntent.objects.create(
+            event_type="order.paid", dedup_key="health-pending-194a"
+        )
+        NotificationIntent.objects.create(
+            event_type="order.paid", dedup_key="health-pending-194b"
+        )
+        NotificationIntent.objects.create(
+            event_type="order.paid", dedup_key="health-dead-194", status="dead"
+        )
+        data = get_health()
+        self.assertIn("notification_pending_intents", data["checks"])
+        self.assertEqual(data["checks"]["notification_pending_intents"], 2)
+        self.assertEqual(data["checks"]["notification_dead_letters"], 1)
+        self.assertEqual(data["status"], "ok")
+
+
+@tag("notifications")
+class DeadLetterAlertTransactionTests(TransactionTestCase):
+    # PR194-delta1 P1: the dead-letter OPS alert must never SMTP inside an atomic block.
+    reset_sequences = True
+
+    def setUp(self):
+        self.finance = User.objects.create_user(
+            "p194-fin", "p194fin@example.com", "S3cure-Passphrase!"
+        )
+        self.finance.is_staff = True
+        self.finance.save(update_fields=["is_staff"])
+        caches["alerts"].clear()
+
+    def _captured(self, user, number):
+        return _order(
+            user,
+            status="confirmed",
+            payment_status="captured",
+            paid_at=timezone.now(),
+            razorpay_order_id=f"order_{number}",
+            razorpay_payment_id=f"pay_{number}",
+            number=number,
+        )
+
+    def _settle(self, order, gateway_id):
+        refund = Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="p1 pin",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            actor=self.finance,
+        )
+        request = RequestFactory().post("/")
+        request.user = self.finance
+        return _settle_refund(
+            reservation=_Reservation(
+                refund=refund,
+                order=order,
+                remaining=order.refundable_remaining,
+                replayed=False,
+            ),
+            gateway_refund_id=gateway_id,
+            request=request,
+            source="test",
+            on_settled=None,
+        )
+
+    def test_settle_dead_letter_alert_sends_only_after_commit(self):
+        buyer = User.objects.create_user(
+            "p194-buyer", "p194buyer@example.com", "S3cure-Passphrase!"
+        )
+        order = self._captured(buyer, "ORD-194-P1")
+        payload = notifications.serialize_context(
+            {"order": order, "refund_amount": f"100.00 {order.currency}"}
+        )
+        intent = NotificationIntent.objects.create(
+            event_type=AuditEvent.EventType.REFUND_SETTLED,
+            dedup_key=notifications._dedup_key(
+                AuditEvent.EventType.REFUND_SETTLED, payload, "rfnd_P194"
+            ),
+            payload=payload,
+            occurrence="rfnd_P194",
+            attempts=4,
+        )
+        in_atomic_at_send = []
+
+        def fake_send(*args, **kwargs):
+            in_atomic_at_send.append(connection.in_atomic_block)
+
+        with override_settings(ALERT_RECIPIENTS="ops@example.test"):
+            with mock.patch.object(
+                notifications, "send_email", side_effect=fake_send
+            ) as send:
+                with mock.patch.object(
+                    notifications, "enqueue", side_effect=RuntimeError("outbox down")
+                ):
+                    with self.assertLogs("common.notifications", level="WARNING"):
+                        receipt = self._settle(order, "rfnd_P194")
+                self.assertEqual(receipt.refund.status, "processed")
+                intent.refresh_from_db()
+                self.assertEqual(intent.status, NotificationIntent.Status.DEAD)
+                self.assertEqual(intent.attempts, 5)
+                self.assertEqual(send.call_count, 1)
+                self.assertEqual(in_atomic_at_send, [False])
+                self.assertEqual(
+                    notifications.replay_pending_notification_intents().examined, 0
+                )
+                self.assertEqual(send.call_count, 1)
+
+    def test_dead_letter_alert_outside_transaction_sends_immediately(self):
+        buyer = User.objects.create_user(
+            "p194-out", "p194out@example.com", "S3cure-Passphrase!"
+        )
+        order = _order(buyer, number="ORD-194-OUT")
+        payload = notifications.serialize_context({"order": order})
+        intent = NotificationIntent.objects.create(
+            event_type=AuditEvent.EventType.ORDER_SHIPPED,
+            dedup_key=notifications._dedup_key(
+                AuditEvent.EventType.ORDER_SHIPPED, payload, None
+            ),
+            payload=payload,
+            attempts=4,
+        )
+        in_atomic_at_send = []
+
+        def fake_send(*args, **kwargs):
+            in_atomic_at_send.append(connection.in_atomic_block)
+
+        with override_settings(ALERT_RECIPIENTS="ops@example.test"):
+            with mock.patch.object(
+                notifications, "send_email", side_effect=fake_send
+            ) as send:
+                with mock.patch.object(
+                    notifications, "enqueue", side_effect=RuntimeError("outbox down")
+                ):
+                    with self.assertLogs("common.notifications", level="WARNING"):
+                        notifications.enqueue_durable(
+                            AuditEvent.EventType.ORDER_SHIPPED, {"order": order}
+                        )
+                self.assertEqual(send.call_count, 1)
+                self.assertEqual(in_atomic_at_send, [False])
+                intent.refresh_from_db()
+                self.assertEqual(intent.status, NotificationIntent.Status.DEAD)
+                self.assertEqual(
+                    notifications.replay_pending_notification_intents().examined, 0
+                )
+                self.assertEqual(send.call_count, 1)
+
+
+@tag("notifications")
+class ConcurrentReplayClaimTests(TransactionTestCase):
+    # PR194-delta1 P3: concurrent sweeps claim each intent exactly once.
+    reset_sequences = True
+
+    def test_concurrent_sweeps_claim_each_intent_exactly_once(self):
+        if not connection.features.has_select_for_update:
+            self.skipTest("requires a row-locking engine (PG)")
+        buyer = User.objects.create_user(
+            "p194-claim", "p194claim@example.com", "S3cure-Passphrase!"
+        )
+        intents = []
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("outbox down")
+        ):
+            for i in (1, 2):
+                order = _order(buyer, number=f"ORD-194-CC{i}")
+                intents.append(
+                    notifications.enqueue_durable(
+                        AuditEvent.EventType.ORDER_SHIPPED, {"order": order}
+                    )
+                )
+        for intent in intents:
+            intent.refresh_from_db()
+            self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
+            self.assertEqual(intent.attempts, 1)
+        real_enqueue = notifications.enqueue
+        gate = threading.Barrier(2)
+
+        def run_sweeps(fake_enqueue):
+            results, errors = [], []
+            start = threading.Barrier(2)
+
+            def worker():
+                close_old_connections()
+                try:
+                    start.wait(timeout=15)
+                    results.append(notifications.replay_pending_notification_intents())
+                except Exception as exc:  # noqa: BLE001 - asserted below
+                    errors.append(exc)
+                finally:
+                    close_old_connections()
+                    connection.close()
+
+            with mock.patch.object(notifications, "enqueue", side_effect=fake_enqueue):
+                threads = [threading.Thread(target=worker) for _ in range(2)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=30)
+            self.assertFalse(any(t.is_alive() for t in threads))
+            self.assertEqual(errors, [])
+            return results
+
+        # Failing sweeps: exactly one claim (attempts +1) and one enqueue per row.
+        calls = {"n": 0}
+
+        def failing_enqueue(*args, **kwargs):
+            calls["n"] += 1
+            gate.wait(timeout=15)
+            raise RuntimeError("outbox down")
+
+        results = run_sweeps(failing_enqueue)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(sum(r.failed for r in results), 2)
+        self.assertEqual(sum(r.delivered for r in results), 0)
+        for intent in intents:
+            intent.refresh_from_db()
+            self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
+            self.assertEqual(intent.attempts, 2)
+        self.assertEqual(NotificationOutbox.objects.count(), 0)
+        # Succeeding sweeps: one claim, one outbox row, DONE never overwritten.
+        calls["n"] = 0
+
+        def delivering_enqueue(*args, **kwargs):
+            calls["n"] += 1
+            gate.wait(timeout=15)
+            return real_enqueue(*args, **kwargs)
+
+        results = run_sweeps(delivering_enqueue)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(sum(r.delivered for r in results), 2)
+        for intent in intents:
+            intent.refresh_from_db()
+            self.assertEqual(intent.status, NotificationIntent.Status.DONE)
+            self.assertEqual(intent.attempts, 3)
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="order.shipped").count(), 2
+        )
