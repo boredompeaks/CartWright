@@ -7,6 +7,7 @@ from datetime import timedelta
 from django.conf import settings
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
+from django.db.models import Sum
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
@@ -18,7 +19,13 @@ from rest_framework.response import Response
 from ops.models import CLOSED_RETURN_WINDOW_DAYS, SiteSettings
 
 # The return-request row and the open-status tuple its duplicate guard reads.
-from ..models import RETURN_OPEN_STATUSES, Order, ReturnRequest
+from ..models import (
+    RETURN_OPEN_STATUSES,
+    Order,
+    OrderItem,
+    ReturnRequest,
+    ReturnRequestLine,
+)
 from ..serializers import ReturnRequestSerializer
 
 # The captured-money set, derived from the machine's transition table.
@@ -59,6 +66,77 @@ def _return_body(request):
         else:
             raise MalformedReturnRequestBody(f"{field} must be a string")
     return fields
+
+
+def _return_lines_body(request):
+    """The optional ``lines`` body: ``(order_item_id, quantity)`` pairs.
+
+    Absent/null/empty means no quantities are recorded (the legacy shape).
+    Shape alone is gated here, before the order lookup, so a malformed
+    body answers the same 400 whatever order it names; whether an item
+    belongs to the order and whether the quantity over-returns are
+    order facts, checked under the order lock at creation. Booleans are
+    refused as quantities even though ``bool`` subclasses ``int``.
+    """
+    raw = request.data.get("lines") if isinstance(request.data, dict) else None
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise MalformedReturnRequestBody("lines must be a list")
+    parsed = []
+    seen = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise MalformedReturnRequestBody("Every return line must be an object")
+        item_id = entry.get("order_item")
+        quantity = entry.get("quantity_returned")
+        if (
+            not isinstance(item_id, int)
+            or isinstance(item_id, bool)
+            or not isinstance(quantity, int)
+            or isinstance(quantity, bool)
+            or quantity < 1
+        ):
+            raise MalformedReturnRequestBody(
+                "Every return line needs an integer order_item and a "
+                "positive integer quantity_returned"
+            )
+        if item_id in seen:
+            raise MalformedReturnRequestBody("A return line names the same item twice")
+        seen.add(item_id)
+        parsed.append((item_id, quantity))
+    return parsed
+
+
+def _return_lines_refusal(order, parsed_lines):
+    """Whether ``parsed_lines`` may be recorded against ``order``: an error
+    body or ``None``. Every named item must be on this order, and the
+    cumulative quantity returned for an item across this store's
+    non-rejected returns must not exceed what was ordered (a rejected
+    request returned nothing, so its quantities do not count)."""
+    if not parsed_lines:
+        return None
+    items = {
+        item.pk: item
+        for item in OrderItem.objects.filter(
+            pk__in=[item_id for item_id, _quantity in parsed_lines]
+        )
+    }
+    for item_id, quantity in parsed_lines:
+        item = items.get(item_id)
+        if item is None or item.order_id != order.pk:
+            return {"error": "Every item must belong to this order"}
+        already = (
+            ReturnRequestLine.objects.filter(
+                order_item_id=item_id,
+            )
+            .exclude(return_request__status=ReturnRequest.Status.REJECTED)
+            .aggregate(total=Sum("quantity_returned"))["total"]
+            or 0
+        )
+        if already + quantity > item.quantity:
+            return {"error": "Returned quantity exceeds the ordered quantity"}
+    return None
 
 
 # Refusals as machine-readable codes, not prose, so the storefront can render
@@ -237,6 +315,7 @@ def _create_return_request(request):
     moves money; duplicates are prevented under the order lock."""
     try:
         body = _return_body(request)
+        parsed_lines = _return_lines_body(request)
     except MalformedReturnRequestBody as malformed:
         return Response(
             {"error": malformed.error},
@@ -297,19 +376,36 @@ def _create_return_request(request):
                 status=status.HTTP_409_CONFLICT,
             )
 
+        lines_refusal = _return_lines_refusal(order, parsed_lines)
+        if lines_refusal is not None:
+            return Response(lines_refusal, status=status.HTTP_400_BAD_REQUEST)
+
         try:
             # Savepoint: an IntegrityError inside this transaction would poison
             # the outer block, turning the duplicate into a 500 instead of a 409.
+            # A line the model guard refuses (ValueError) rolls the whole
+            # request back with the savepoint and answers the same 400.
             with transaction.atomic():
                 return_request = ReturnRequest.objects.create(
                     order=order,
                     reason_code=reason_code,
                     reason_note=reason_note,
                 )
+                for item_id, quantity in parsed_lines:
+                    ReturnRequestLine.objects.create(
+                        return_request=return_request,
+                        order_item_id=item_id,
+                        quantity_returned=quantity,
+                    )
         except IntegrityError:
             return Response(
                 {"error": "This order already has an open return request"},
                 status=status.HTTP_409_CONFLICT,
+            )
+        except ValueError:
+            return Response(
+                {"error": "Returned quantity exceeds the ordered quantity"},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
     return Response(

@@ -44,6 +44,7 @@ from .models import (
     Refund,
     RefundRequest,
     ReturnRequest,
+    ReturnRequestLine,
     _allowed_from,
     return_transition_allowed,
 )
@@ -1390,6 +1391,23 @@ def _needs_unwrapped_changeform(request):
     return False
 
 
+class ReturnRequestLineInline(admin.TabularInline):
+    """The recorded quantities, read-only: the customer filed them through
+    the API seam, and staff review them here rather than rewriting them."""
+
+    model = ReturnRequestLine
+    extra = 0
+    fields = ("order_item", "quantity_returned", "created_at")
+    readonly_fields = fields
+    can_delete = False
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
 @admin.register(ReturnRequest)
 class ReturnRequestAdmin(RoleAwareModelAdmin):
     """The staff half of a return: review it, then walk it.
@@ -1402,6 +1420,7 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
     """
 
     form = ReturnRequestAdminForm
+    inlines = (ReturnRequestLineInline,)
     capability_map = RETURN_CAPABILITY_MAP
     list_display = (
         "id",
@@ -1421,6 +1440,8 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
         "refund_label",
         "reason_code",
         "reason_note",
+        "delivered_at",
+        "received_at",
         "created_at",
         "updated_at",
     )

@@ -23,13 +23,17 @@ or joins without moving the call sites.
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal
 
 from django.db import transaction
+from django.utils import timezone
 
+from common.money import quantize_money
 from common.permissions import user_has_capability
 
 from .models import (
     Order,
+    OrderItem,
     Refund,
     ReturnRequest,
     ReturnStatus,
@@ -213,6 +217,14 @@ def transition_return(request, return_request, *, from_status, to_status):
         else:
             if transition.refund is not None:
                 locked.refund = transition.refund
+            if (
+                transition.return_request.received_at is not None
+                and locked.received_at is None
+            ):
+                # The ->received hook's stamp, persisted with the move it
+                # belongs to. A stamp already committed on the row always
+                # wins: received_at is immutable once set.
+                locked.received_at = transition.return_request.received_at
             locked.status = to_status
             locked.save()
             transition.return_request = locked
@@ -285,15 +297,52 @@ def refund_due_for_return(return_request):
     return order.refundable_remaining > 0
 
 
-def issue_refund_for_return(return_request, *, request):
-    """Refund the order's remaining captured balance for a return.
+def refund_amount_for_return(return_request):
+    """The explicit refund amount the recorded lines ask for, or ``None``.
 
-    Returns the refund, or ``None`` when there is nothing for the refund
-    seam to move: an order whose money never reached the gateway (COD or
-    uncaptured), a balance already fully refunded by another refund, or a
-    return that already carries a refund. The seam itself stays the
-    authority for amount and eligibility, so those rules are not copied
-    here.
+    ``None`` keeps the seam's remaining-balance rule, and is the answer for
+    a legacy return with no lines and for a full return (every ordered
+    quantity coming back): in both cases the remaining balance IS the
+    return's money, shipping and discount netting included. A partial
+    return instead asks for its lines at their frozen unit prices -
+    ``quantity_returned`` x ``order_item.price`` per line, the same frozen
+    arithmetic the refund-request seam uses for named items. The seam
+    still validates the amount against the refundable balance; nothing
+    here copies its money rules.
+    """
+    lines = list(return_request.lines.select_related("order_item"))
+    if not lines:
+        return None
+    by_item = {line.order_item_id: line for line in lines}
+    order_items = list(
+        OrderItem.objects.filter(order_id=return_request.order_id).values_list(
+            "pk", "quantity"
+        )
+    )
+    if order_items and all(
+        item_pk in by_item and by_item[item_pk].quantity_returned >= quantity
+        for item_pk, quantity in order_items
+    ):
+        return None
+    return quantize_money(
+        sum(
+            (line.quantity_returned * line.order_item.price for line in lines),
+            Decimal("0.00"),
+        )
+    )
+
+
+def issue_refund_for_return(return_request, *, request):
+    """Refund a return through the refund seam.
+
+    The amount is the recorded lines' amount where the return recorded
+    quantities (:func:`refund_amount_for_return`), otherwise the order's
+    remaining captured balance. Returns the refund, or ``None`` when there
+    is nothing for the refund seam to move: an order whose money never
+    reached the gateway (COD or uncaptured), a balance already fully
+    refunded by another refund, or a return that already carries a refund.
+    The seam itself stays the authority for eligibility, so those rules
+    are not copied here.
     """
     if return_request.refund_id is not None:
         return None
@@ -317,7 +366,7 @@ def issue_refund_for_return(return_request, *, request):
     receipt = issue_refund(
         request,
         order_id=order.pk,
-        amount=None,
+        amount=refund_amount_for_return(return_request),
         reason=reason,
         idempotency_key=_refund_key(return_request),
         source="admin",
@@ -350,6 +399,21 @@ def _refund_on_approval(transition):
         transition.refund = refund
 
 
+def _stamp_received(transition):
+    """The received hook: stamp ``received_at`` for the ->received move.
+
+    Written once: a return that already carries a receipt stamp keeps the
+    original instant. ``delivered_at`` is deliberately untouched here -
+    it snapshots the order's delivery at filing, a different event, and
+    conflating the two would move the return window with the warehouse
+    receipt.
+    """
+    if transition.return_request.received_at is None:
+        transition.return_request.received_at = timezone.now()
+
+
 # Import-time registration: the approval move is the one that must produce
-# the refund. A future event layer registers its own hooks beside this one.
+# the refund, and the received move the one that must stamp the receipt.
+# A future event layer registers its own hooks beside these ones.
 register_transition_hook(ReturnStatus.APPROVED, _refund_on_approval)
+register_transition_hook(ReturnStatus.RECEIVED, _stamp_received)

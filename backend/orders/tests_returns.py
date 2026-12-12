@@ -212,6 +212,9 @@ class RequestShapeTests(ReturnTestCase):
                 "refund",
                 "reason_code",
                 "reason_note",
+                "lines",
+                "delivered_at",
+                "received_at",
                 "created_at",
                 "updated_at",
             },
@@ -1612,6 +1615,13 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
         self.assertFalse(_needs_unwrapped_changeform(RequestFactory().get("/")))
         self.assertFalse(
             _needs_unwrapped_changeform(
+                RequestFactory().post("/", {"status": "inspected"})
+            )
+        )
+        # Approved carries the refund hook; received carries the receipt
+        # stamp hook. Both are before-save hooks, so both run unwrapped.
+        self.assertTrue(
+            _needs_unwrapped_changeform(
                 RequestFactory().post("/", {"status": "received"})
             )
         )
@@ -2090,6 +2100,9 @@ class ReturnSerializerContractTests(ReturnTestCase):
         "refund",
         "reason_code",
         "reason_note",
+        "lines",
+        "delivered_at",
+        "received_at",
         "created_at",
         "updated_at",
     }
@@ -2159,6 +2172,12 @@ class ReturnSerializerContractTests(ReturnTestCase):
                 source = getattr(field, "source", None) or name
                 if name == "order_number":
                     self.assertEqual(source, "order.order_number")
+                    continue
+                if name == "lines":
+                    # The reverse relation to the return's own lines: the
+                    # one to-many the customer projection carries, scoped
+                    # to this row by the FK, reaching no other model.
+                    self.assertEqual(source, "lines")
                     continue
                 self.assertIn(
                     source,
