@@ -5,21 +5,24 @@ reserves the keyed PENDING ``Refund`` row (the durable intent, unique on
 ``(order, idempotency_key)``) and enqueues ``orders.tasks.issue_held_capture_refund``,
 which performs the gateway call + settle via the refund seam. Duplicate
 emits collapse on the intent row; the worker retries the same row with
-the same row-derived provider key. task: PR193-delta2 -- the beat
-``reconcile_held_capture_refunds`` only re-enqueues swept-expired intents
-(bounded); crashes heal via reservation lapse -> sweep -> #179/#189 reopen.
+the same row-derived provider key. PR193 delta: enqueue + exclusive claim;
+beat reconcile re-enqueues swept-expired + settle_overdrawn intents and
+drives lapsed claimless intents to the sweep/verify path.
 """
 
 import logging
 from types import SimpleNamespace
 
 from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
 
 from .lifecycle import PAYMENT_CAPTURE_HELD, register_lifecycle_hook
 from .models import Refund
 from .refunds import (
     RefundGatewayError,
     RefundRefused,
+    _transition_refund,
     execute_reserved_refund,
     issue_refund,
     reserve_refund,
@@ -77,7 +80,8 @@ def auto_refund_held_capture(event):
     if (
         existing is not None
         and existing.status == Refund.Status.FAILED
-        and existing.failure_code == Refund.FailureCode.RESERVATION_EXPIRED
+        and existing.failure_code
+        in (Refund.FailureCode.RESERVATION_EXPIRED, Refund.FailureCode.SETTLE_OVERDRAWN)
     ):
         _enqueue_safely(event.order_pk, event.gateway_payment_id)
         return
@@ -151,7 +155,10 @@ def execute_held_capture_refund(order_pk, gateway_payment_id):
         elif refund.status == Refund.Status.PROCESSED:
             return  # replayed task execution: money already moved once
         elif refund.status == Refund.Status.FAILED:
-            if refund.failure_code == Refund.FailureCode.RESERVATION_EXPIRED:
+            if refund.failure_code in (
+                Refund.FailureCode.RESERVATION_EXPIRED,
+                Refund.FailureCode.SETTLE_OVERDRAWN,  # PR193-delta3 self-heal
+            ):
                 # #179/#189: verify at the provider, then reopen/settle the
                 # same row — never a blind second attempt.
                 issue_refund(
@@ -204,30 +211,71 @@ def _held_gateway_id(refund):
 
 
 def reconcile_held_capture_refunds():
-    """Re-enqueue swept held-capture intents only; return the count.
+    """Re-enqueue healable held intents; return the count. PR193-delta3.
 
-    task: PR193-delta2 -- bounded heal: a live PENDING intent may have a
-    worker in the gateway, and a lapsed PENDING is owned by the sweep ->
-    FAILED reservation_expired -> #179/#189 verify path. Re-enqueueing
-    either shape here renewed reservations forever (ambiguous loop).
+    FAILED expired/settle_overdrawn re-enqueue (worker verify-fetches).
+    Lapsed PENDING with no claim is driven to FAILED expired here (no
+    live worker); a live claim or unexpired PENDING is never touched.
     """
-    intents = Refund.objects.filter(
+    now = timezone.now()
+    targets = []
+    failed = Refund.objects.filter(
         idempotency_key__startswith=KEY_PREFIX,
         status=Refund.Status.FAILED,
-        failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
-    )
+        failure_code__in=(
+            Refund.FailureCode.RESERVATION_EXPIRED,
+            Refund.FailureCode.SETTLE_OVERDRAWN,
+        ),
+    ).order_by("pk")
+    targets.extend(failed.values_list("pk", "order_id", "idempotency_key"))
+    crashed = Refund.objects.filter(
+        idempotency_key__startswith=KEY_PREFIX,
+        status=Refund.Status.PENDING,
+        claim_token__isnull=True,
+        reserved_until__isnull=False,
+        reserved_until__lte=now,
+    ).order_by("pk")
+    for refund in crashed:
+        with transaction.atomic():
+            locked = (
+                Refund.objects.select_for_update()
+                .filter(
+                    pk=refund.pk,
+                    status=Refund.Status.PENDING,
+                    claim_token__isnull=True,
+                    reserved_until__isnull=False,
+                    reserved_until__lte=now,
+                )
+                .first()
+            )
+            if locked is None:
+                continue
+            updated = _transition_refund(
+                locked,
+                Refund.Status.FAILED,
+                expected_from=Refund.Status.PENDING,
+                attestation="sweep",
+                failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
+                reserved_until=None,
+                claim_token=None,
+                updated_at=now,
+            )
+        if updated == 1:
+            targets.append((refund.pk, refund.order_id, refund.idempotency_key))
     enqueued = 0
-    for refund in intents.order_by("pk"):
-        gateway_payment_id = _held_gateway_id(refund)
+    for _pk, order_id, key in targets:
+        gateway_payment_id = _held_gateway_id(
+            SimpleNamespace(order_id=order_id, idempotency_key=key)
+        )
         if gateway_payment_id is None:
             continue
         try:
-            _enqueue(refund.order_id, gateway_payment_id)
+            _enqueue(order_id, gateway_payment_id)
         except Exception:
             logger.critical(
                 "Held-capture reconcile enqueue failed for refund %s (order %s).",
-                refund.pk,
-                refund.order_id,
+                _pk,
+                order_id,
                 exc_info=True,
             )
             continue

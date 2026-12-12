@@ -918,6 +918,8 @@ class Refund(models.Model):
     class FailureCode(models.TextChoices):
         PROVIDER_REFUSED = "provider_refused", "Provider refused"
         RESERVATION_EXPIRED = "reservation_expired", "Reservation expired"
+        # PR193-delta3: settle recheck found no local balance (provider moved).
+        SETTLE_OVERDRAWN = "settle_overdrawn", "Settle overdrawn"
 
     class Kind(models.TextChoices):
         FULL = "full", "Full"

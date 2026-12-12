@@ -4,15 +4,14 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('orders', '0033_remove_authorized_payment_status'),
+        ("orders", "0033_remove_authorized_payment_status"),
     ]
 
     operations = [
         migrations.AddField(
-            model_name='refund',
-            name='claim_token',
+            model_name="refund",
+            name="claim_token",
             field=models.CharField(blank=True, max_length=64, null=True),
         ),
     ]

@@ -62,6 +62,7 @@ class CountingAdapter:
     attempted = set()
     mode = "ok"
     fetch_record = None
+    on_create = None  # PR193-delta3: mid-flight interleaving hook
     stall_entered = threading.Event()
     stall_release = threading.Event()
 
@@ -72,6 +73,7 @@ class CountingAdapter:
         cls.attempted = set()
         cls.mode = "ok"
         cls.fetch_record = None
+        cls.on_create = None
         cls.stall_entered = threading.Event()
         cls.stall_release = threading.Event()
 
@@ -102,6 +104,8 @@ class CountingAdapter:
             return type(self).created[idempotency_key]
         refund_id = f"rfnd_COUNT{len(type(self).created) + 1}"
         type(self).created[idempotency_key] = refund_id
+        if type(self).on_create is not None:
+            type(self).on_create(payment_id, amount_minor, idempotency_key)
         if type(self).mode == "ambiguous_always":
             raise ProviderUnavailable("gateway timeout always")
         if type(self).mode == "stall_first" and (
@@ -780,6 +784,201 @@ class HeldAutoRefundTests(WebhookTestCase):
             self._drain(order.pk)
         refund = Refund.objects.get(order=order)
         self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(len(CountingAdapter.create_calls()), 1)
+
+    # PR193-delta3 pins: claim lease, settle overdraw, self-heal, crashed holder.
+
+    def test_midflight_lapse_settle_overdrawn_never_exceeds_total(self):
+        from common.models import AuditEvent
+
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        with override_settings(
+            PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
+            PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER,
+        ):
+            with self._capture_enqueue():
+                auto_refund_held_capture(_event(order.pk))
+            refund = Refund.objects.get(order=order)
+            Refund.objects.filter(pk=refund.pk).update(
+                reserved_until=timezone.now() + timedelta(seconds=30)
+            )
+            seen = {}
+
+            def hook(_payment_id, amount_minor, _key):
+                if amount_minor != 120050 or seen:
+                    return
+                seen["at"] = timezone.now()
+                seen["lease"] = Refund.objects.get(pk=refund.pk).reserved_until
+                seen["fired"] = True
+                # Mid-flight lapse, then a staff refund spends 200.00.
+                Refund.objects.filter(pk=refund.pk).update(
+                    reserved_until=timezone.now() - timedelta(seconds=1)
+                )
+                seen["staff"] = issue_refund(
+                    SimpleNamespace(user=None),
+                    order_id=order.pk,
+                    amount=Decimal("200.00"),
+                    reason="staff mid-flight",
+                    idempotency_key="staff-d3-overspend",
+                    source="API",
+                ).refund.pk
+
+            CountingAdapter.on_create = hook
+            with self.assertLogs("orders.refunds", level="CRITICAL") as logs:
+                self._drain(order.pk)
+        self.assertTrue(seen.get("fired"))
+        # Claim lease extended the 30s expiry to cover the gateway call.
+        self.assertGreaterEqual(seen["lease"], seen["at"] + timedelta(seconds=60))
+        self.assertTrue(any("FAILED settle_overdrawn" in line for line in logs.output))
+        refund.refresh_from_db()
+        self.assertEqual(refund.status, Refund.Status.FAILED)
+        self.assertEqual(refund.failure_code, Refund.FailureCode.SETTLE_OVERDRAWN)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_COUNT1")
+        self.assertIsNone(refund.reserved_until)
+        self.assertIsNone(refund.claim_token)
+        staff = Refund.objects.get(pk=seen["staff"])
+        self.assertEqual(staff.status, Refund.Status.PROCESSED)
+        self.assertEqual(Refund.refunded_total(order), Decimal("200.00"))
+        self.assertLessEqual(Refund.refunded_total(order), Decimal("1200.50"))
+        held_creates = [c for c in CountingAdapter.create_calls() if c[2] == 120050]
+        self.assertEqual(len(held_creates), 1)
+        self.assertEqual(len(CountingAdapter.create_calls()), 2)
+        audit = AuditEvent.objects.get(
+            event_type="payment.settle_overdrawn", order=order
+        )
+        self.assertEqual(audit.detail["refund_id"], refund.pk)
+        self.assertEqual(audit.detail["failure_code"], "settle_overdrawn")
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+
+    def test_settle_overdrawn_self_heals_when_blocking_reservation_swept(self):
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        settled_seen = []
+        lifecycle.register_lifecycle_hook("refund.settled", settled_seen.append)
+        with override_settings(
+            PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
+            PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER,
+        ):
+            with self._capture_enqueue():
+                auto_refund_held_capture(_event(order.pk))
+            refund = Refund.objects.get(order=order)
+            seen = {}
+
+            def hook(_payment_id, amount_minor, _key):
+                if amount_minor != 120050 or seen:
+                    return
+                seen["fired"] = True
+                Refund.objects.filter(pk=refund.pk).update(
+                    reserved_until=timezone.now() - timedelta(seconds=1)
+                )
+                # Blocking active reservation (no provider money yet).
+                reserve_refund(
+                    SimpleNamespace(user=None),
+                    order_id=order.pk,
+                    amount=Decimal("200.00"),
+                    reason="staff block",
+                    idempotency_key="staff-d3-block",
+                )
+
+            CountingAdapter.on_create = hook
+            with self.assertLogs("orders.refunds", level="CRITICAL"):
+                self._drain(order.pk)
+            refund.refresh_from_db()
+            self.assertEqual(refund.failure_code, Refund.FailureCode.SETTLE_OVERDRAWN)
+            self.assertEqual(refund.gateway_refund_id, "rfnd_COUNT1")
+            self.assertEqual(len(CountingAdapter.create_calls()), 1)
+            self.assertEqual(Refund.refunded_total(order), Decimal("0.00"))
+            # Still blocked: repeat is quiet INFO, no second create, same row.
+            with self.assertLogs("orders.refunds", level="INFO") as logs:
+                self._drain(order.pk)
+            self.assertTrue(
+                any("settle_overdrawn still exceeds" in line for line in logs.output)
+            )
+            self.assertFalse(any(line.startswith("CRITICAL") for line in logs.output))
+            refund.refresh_from_db()
+            self.assertEqual(refund.status, Refund.Status.FAILED)
+            self.assertEqual(len(CountingAdapter.create_calls()), 1)
+            # Balance frees: blocking reservation lapses and is swept.
+            staff = Refund.objects.get(idempotency_key="staff-d3-block")
+            Refund.objects.filter(pk=staff.pk).update(
+                reserved_until=timezone.now() - timedelta(seconds=1)
+            )
+            call_command("sweep_refund_reservations", verbosity=0)
+            staff.refresh_from_db()
+            self.assertEqual(staff.failure_code, Refund.FailureCode.RESERVATION_EXPIRED)
+            CountingAdapter.fetch_record = RefundRecord(
+                id="rfnd_COUNT1",
+                payment_id="pay_TEST9",
+                amount_minor=120050,
+                currency="INR",
+                status="processed",
+                raw={"id": "rfnd_COUNT1"},
+            )
+            with self._capture_enqueue():
+                self.assertEqual(reconcile_held_capture_refunds(), 1)
+            self.assertEqual(self.enqueued[-1], (order.pk, "pay_TEST9"))
+            with self.captureOnCommitCallbacks(execute=True):
+                self._drain(order.pk)
+            self._drain(order.pk)  # replay: no second create, no second emit
+        refund.refresh_from_db()
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_COUNT1")
+        self.assertEqual(len(CountingAdapter.create_calls()), 1)
+        self.assertEqual(len(CountingAdapter.created), 1)
+        self.assertEqual(Refund.refunded_total(order), Decimal("1200.50"))
+        self.assertEqual(len(settled_seen), 1)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+
+    def test_reconcile_drives_lapsed_claimless_and_leaves_live_claim(self):
+        crashed_order, _m1 = self._stock_held_via_verify(flag=False)
+        with override_settings(
+            PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
+            PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER,
+        ):
+            with self._capture_enqueue():
+                auto_refund_held_capture(_event(crashed_order.pk))
+            crashed = Refund.objects.get(
+                order=crashed_order, idempotency_key__startswith="held-"
+            )
+            past = timezone.now() - timedelta(seconds=1)
+            Refund.objects.filter(pk=crashed.pk).update(reserved_until=past)
+            # Live-claim held row on the same order (different gateway key).
+            live = reserve_refund(
+                SimpleNamespace(user=None),
+                order_id=crashed_order.pk,
+                amount=Decimal("100.00"),
+                reason="live worker row",
+                idempotency_key=f"held-capture-{crashed_order.pk}-pay_LIVE9",
+            ).refund
+            Refund.objects.filter(pk=live.pk).update(
+                reserved_until=past, claim_token="live-worker-d3"
+            )
+            self.enqueued.clear()
+            with self._capture_enqueue():
+                self.assertEqual(reconcile_held_capture_refunds(), 1)
+            self.assertEqual(self.enqueued, [(crashed_order.pk, "pay_TEST9")])
+            crashed.refresh_from_db()
+            self.assertEqual(crashed.status, Refund.Status.FAILED)
+            self.assertEqual(
+                crashed.failure_code, Refund.FailureCode.RESERVATION_EXPIRED
+            )
+            live.refresh_from_db()
+            self.assertEqual(live.status, Refund.Status.PENDING)
+            self.assertEqual(live.claim_token, "live-worker-d3")
+            self.assertIsNotNone(live.reserved_until)
+            self.assertLessEqual(live.reserved_until, timezone.now())
+            # One reconcile tick heals the crashed holder end to end.
+            self._drain(crashed_order.pk)
+            live.refresh_from_db()
+            self.assertEqual(live.status, Refund.Status.PENDING)
+            self.assertEqual(live.claim_token, "live-worker-d3")
+        crashed.refresh_from_db()
+        self.assertEqual(crashed.status, Refund.Status.PROCESSED)
+        live_key = f"refund-{live.pk}-order-{crashed_order.pk}"
+        self.assertEqual(
+            [c for c in CountingAdapter.create_calls() if c[3] == live_key], []
+        )
         self.assertEqual(len(CountingAdapter.create_calls()), 1)
 
     def test_webhook_held_path_reserves_and_enqueues_then_worker_settles(self):
