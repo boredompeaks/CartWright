@@ -5,7 +5,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.db import models
-from django.db.models import F, Q, Sum
+from django.db.models import Expression, F, Q, Sum
 from django.utils import timezone
 
 from common.money import quantize_money
@@ -420,6 +420,86 @@ class Order(models.Model):
             if committed is not None:
                 setattr(self, field_name, committed)
 
+    # task: PR178-delta4 -- baseline of excluded fields as loaded, so a full
+    # save can tell a stale copy (strip) from a deliberate in-memory edit (raise).
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._loaded_excluded_values = self._capture_loaded_excluded_values()
+
+    @classmethod
+    def from_db(cls, db, field_names, values, **kwargs):
+        instance = super().from_db(db, field_names, values, **kwargs)
+        instance._loaded_excluded_values = instance._capture_loaded_excluded_values()
+        return instance
+
+    def _capture_loaded_excluded_values(self):
+        # Absent from __dict__ means deferred (not loaded): no baseline entry.
+        return {
+            name: self.__dict__[name]
+            for name in ORDER_FULL_SAVE_EXCLUDED_FIELDS
+            if name in self.__dict__
+        }
+
+    def refresh_from_db(self, using=None, fields=None, from_queryset=None):
+        requested = None if fields is None else set(fields)
+        super().refresh_from_db(
+            using=using, fields=requested, from_queryset=from_queryset
+        )
+        # Re-baseline only fields this refresh actually reloaded.
+        baseline = self.__dict__.setdefault("_loaded_excluded_values", {})
+        refreshed = ORDER_FULL_SAVE_EXCLUDED_FIELDS if requested is None else requested
+        for name in ORDER_FULL_SAVE_EXCLUDED_FIELDS:
+            if name in refreshed and name in self.__dict__:
+                baseline[name] = self.__dict__[name]
+
+    def _mutated_excluded_fields(self):
+        baseline = self.__dict__.get("_loaded_excluded_values", {})
+        mutated = []
+        for name in ORDER_FULL_SAVE_EXCLUDED_FIELDS:
+            if name not in self.__dict__:
+                continue  # still deferred, hence untouched
+            current = self.__dict__[name]
+            if name not in baseline:
+                mutated.append(name)  # value assigned where none was loaded
+            elif current is baseline[name]:
+                continue
+            elif isinstance(current, Expression) or current != baseline[name]:
+                mutated.append(name)
+        return mutated
+
+    def _rebaseline_excluded_after_save(self, adding, update_fields):
+        baseline = self.__dict__.setdefault("_loaded_excluded_values", {})
+        if adding:
+            written = ORDER_FULL_SAVE_EXCLUDED_FIELDS
+        elif update_fields is not None:
+            written = [
+                name
+                for name in ORDER_FULL_SAVE_EXCLUDED_FIELDS
+                if name in update_fields
+            ]
+        else:
+            # Stripped on a full save; only a timestamp _preserve filled differs.
+            written = [
+                name
+                for name in ORDER_FULL_SAVE_EXCLUDED_FIELDS
+                if name in self.__dict__
+                and (
+                    name not in baseline
+                    or (
+                        self.__dict__[name] is not baseline[name]
+                        and (
+                            isinstance(self.__dict__[name], Expression)
+                            or self.__dict__[name] != baseline[name]
+                        )
+                    )
+                )
+            ]
+        for name in written:
+            if name in self.__dict__:
+                baseline[name] = self.__dict__[name]
+            else:
+                baseline.pop(name, None)
+
     def save(self, *args, **kwargs):
         """Stamp fulfilment events on the transition that performs them.
 
@@ -435,6 +515,16 @@ class Order(models.Model):
         stale instance from erasing a stamp another writer committed.
         """
         update_fields = kwargs.get("update_fields")
+        adding = self._state.adding
+        if self.pk is not None and not adding and update_fields is None:
+            mutated = self._mutated_excluded_fields()
+            if mutated:
+                raise ValueError(
+                    "Order full save() with mutated gateway-owned field(s) "
+                    + ", ".join(mutated)
+                    + " would silently discard them; use explicit "
+                    "update_fields including the field(s) to persist them"
+                )
         status_is_written = update_fields is None or "status" in update_fields
         if self.pk is not None and status_is_written:
             previous_status = (
@@ -464,9 +554,8 @@ class Order(models.Model):
                 )
                 if committed_token != self.guest_token:
                     self.guest_token = committed_token
-                # task: PR178-delta3 -- a full save never writes gateway,
-                # sentinel or paid_at columns (latent: full-save set/clear of
-                # them no-ops; use update_fields on a locked/fresh row).
+                # task: PR178-delta4 -- mutated excluded fields raised above;
+                # unmutated (stale/deferred) ones are stripped here.
                 if not self._state.adding:
                     kwargs["update_fields"] = [
                         field.name
@@ -474,7 +563,9 @@ class Order(models.Model):
                         if not field.primary_key
                         and field.name not in ORDER_FULL_SAVE_EXCLUDED_FIELDS
                     ]
-        return super().save(*args, **kwargs)
+        result = super().save(*args, **kwargs)
+        self._rebaseline_excluded_after_save(adding, update_fields)
+        return result
 
     @property
     def refundable_remaining(self):
