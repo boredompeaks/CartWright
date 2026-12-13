@@ -141,7 +141,9 @@ def make_order(**overrides):
         pincode="411001",
         total_amount=Decimal("1048.99"),
         status="confirmed",
-        payment_status="captured",
+        # F3: the default row is a COD order, so its honest money state is
+        # cod_pending - the only COD state the ship precondition admits.
+        payment_status="cod_pending",
         payment_method="cod",
     )
     fields.update(overrides)

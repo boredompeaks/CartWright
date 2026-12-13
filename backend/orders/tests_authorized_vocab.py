@@ -27,6 +27,9 @@ class AuthorizedVocabRemovalTests(SimpleTestCase):
         ("failed", "Failed"),
         ("partially_refunded", "Partially refunded"),
         ("refunded", "Refunded"),
+        ("cod_pending", "Cash on delivery pending"),
+        ("cod_collected", "Cash on delivery collected"),
+        ("cod_refused", "Cash on delivery refused"),
     ]
     EXPECTED_TRANSITIONS = {
         "pending": {"captured", "failed"},
@@ -34,6 +37,9 @@ class AuthorizedVocabRemovalTests(SimpleTestCase):
         "partially_refunded": {"refunded"},
         "failed": {"captured"},
         "refunded": set(),
+        "cod_pending": {"cod_collected", "cod_refused"},
+        "cod_collected": set(),
+        "cod_refused": set(),
     }
 
     def test_payment_status_choices_exclude_authorized_literal(self):
@@ -89,8 +95,8 @@ class AuthorizedVocabRemovalTests(SimpleTestCase):
     def test_provider_webhook_event_vocab_is_kept(self):
         self.assertEqual(state.WEBHOOK_EVENT_AUTHORIZED, "payment.authorized")
 
-    def test_orders_migration_graph_has_single_leaf_0035(self):
+    def test_orders_migration_graph_has_single_leaf_0036(self):
         loader = MigrationLoader(None)
         leaves = loader.graph.leaf_nodes()
         orders_leaves = [node for node in leaves if node[0] == "orders"]
-        self.assertEqual(orders_leaves, [("orders", "0035_held_for_refund_at")])
+        self.assertEqual(orders_leaves, [("orders", "0036_cod_payment_states")])
