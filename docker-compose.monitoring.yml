@@ -38,7 +38,8 @@ x-base: &base
   networks: [monitoring]
 
 services:
-  # Host + container + Postgres/Redis view; Prometheus also scrapes its
+  # Host + Postgres/Redis view; container metrics come from cadvisor
+  # (full profile), not a docker.sock mount. Prometheus also scrapes its
   # Prometheus-format endpoint (see prometheus.yml job "netdata").
   # PR203-delta1: run as the image's own netdata uid/gid (201:201, verified
   # on v2.13.0). As root under cap_drop ALL (no DAC_OVERRIDE) a fresh named
@@ -77,8 +78,8 @@ services:
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
       - /etc/os-release:/host/etc/os-release:ro
-      # Socket is root-equivalent for anything inside: keep UI loopback-only.
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # PR203-delta2: no docker.sock mount -- as 201:201 netdata cannot
+      # read the root:docker 0660 socket (probe: Permission denied).
 
   # Uptime, status page and alert fan-out (core profile's alert path).
   # No user: the image expects to own /app/data as its entrypoint user;

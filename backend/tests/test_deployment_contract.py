@@ -1370,6 +1370,16 @@ class MonitoringOverlayContractTests(SimpleTestCase):
                     f"{name} image {image!r} is not an explicit version pin",
                 )
         self.assertEqual(self.services["netdata"].get("user"), "201:201")
+        # PR203-delta2: no docker.sock mount -- 201:201 cannot read the
+        # root:docker 0660 socket (Permission denied probe); cadvisor covers it.
+        netdata_volumes = self.services["netdata"].get("volumes", [])
+        self.assertFalse(
+            any("docker.sock" in str(v) for v in netdata_volumes),
+            "netdata must not mount docker.sock (inert as 201:201)",
+        )
+        readme = read("monitoring/README.md")
+        self.assertNotIn("root-equivalent", readme)
+        self.assertIn("Cadvisor covers container metrics", readme)
         self.assertEqual(
             self.services["netdata"].get("image"), "netdata/netdata:v2.13.0"
         )

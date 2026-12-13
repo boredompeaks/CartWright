@@ -145,8 +145,9 @@ roll forward onto a mutable tag to "fix" it.
   fresh netdata-owned volume and crash-loops; Kuma/cadvisor entrypoints
   need their documented exceptions -- cadvisor was previously
   `privileged: true`, now is not).
-- The Docker socket is mounted read-only into Netdata but socket access is
-  root-equivalent inside that container -- keep the UIs private.
+- No Docker socket is mounted into Netdata: as `201:201` it cannot read
+  the host's `root:docker` 0660 socket, so a mount would be inert.
+  Cadvisor covers container metrics; Netdata is host-only here.
 - All secrets are env-only (`monitoring/.env`): Grafana admin password is
   `:?`-required, the Alertmanager webhook URL comes from the env via a
   startup-rendered config template (v0.27 does not expand env vars itself).
