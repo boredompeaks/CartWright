@@ -25,19 +25,10 @@ TRANSITION_EVENTS = {
 
 
 def notify_transition(order, from_status, to_status):
-    """Queue the transition's notification inside the caller's transaction;
-    never sends on this thread and never raises, so a failed outbox write
-    cannot fail or roll back the transition."""
+    """Queue the transition's notification durably inside the caller's
+    transaction (issue #110 R2): intent persists before the enqueue attempt,
+    so a failed enqueue is replayed, never lost, and cannot roll back."""
     event_type = TRANSITION_EVENTS.get(to_status)
     if event_type is None:
         return
-    try:
-        notifications.enqueue(event_type, {"order": order})
-    except Exception:
-        logger.exception(
-            "Lifecycle notification enqueue failed: order %s %s->%s (%s)",
-            order.pk,
-            from_status,
-            to_status,
-            event_type,
-        )
+    notifications.enqueue_durable(event_type, {"order": order})

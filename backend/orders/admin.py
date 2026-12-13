@@ -446,6 +446,18 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 messages.ERROR,
             )
             return True
+        # #166: a queued capture is charged money not yet applied; cancelling
+        # would strand it with no refund path until the event settles.
+        if old == "pending" and obj.status == "cancelled" and obj.has_queued_capture():
+            self.message_user(
+                request,
+                f"Order #{obj.pk}: cannot cancel — a captured payment is "
+                f"queued against this order and has not been applied yet. "
+                f"Wait for the queued capture to settle, then refund via "
+                f"POST /api/admin/orders/<id>/refund/ if needed.",
+                messages.ERROR,
+            )
+            return True
         if not transition_allowed(old, obj.status):
             allowed = ", ".join(sorted(ALLOWED_TRANSITIONS[old])) or "nothing"
             self.message_user(
@@ -483,9 +495,20 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
     def save_model(self, request, obj, form, change):
         old = None
         if change:
-            old = Order.objects.get(pk=obj.pk).status
-            if self._status_change_blocked(request, obj, old):
-                return  # abort the save; status unchanged
+            # Lock the row before the eligibility re-read (#166 review): a
+            # capture webhook commits its queued event under this same lock,
+            # so check-and-write cannot interleave with that commit. The
+            # admin change surfaces already run inside an atomic block, so
+            # the lock holds to commit; the fresh payment_status keeps the
+            # held/queued guards off a stale form instance.
+            with transaction.atomic():
+                locked = Order.objects.select_for_update().get(pk=obj.pk)
+                old = locked.status
+                # Re-baseline (not just assign) the gateway-owned field, or
+                # Order.save would reject the sync as a forbidden edit.
+                obj.refresh_from_db(fields=["payment_status"])
+                if self._status_change_blocked(request, obj, old):
+                    return  # abort the save; status unchanged
         # The fulfilment dimension rides every legal status change; admin never
         # touches payment_status, which moves only with payment events.
         obj.fulfilment_status = fulfilment_for_status(obj.status)
@@ -542,6 +565,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             queryset.filter(status__in=allowed_from).values_list("pk", flat=True)
         )
         count = 0
+        changed_pks = []
         # Rows skipped for unmet preconditions, kept separate from status skips
         # so each message reports its own true reason.
         precondition_skipped = []
@@ -580,11 +604,12 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     # never reach it.
                     notify_transition(order, previous_status, new_status)
                     count += 1
+                    changed_pks.append(order.pk)
         skipped = queryset.count() - count
         if count:
             self.log_bulk_action(
                 request,
-                self.get_queryset(request).filter(pk__in=matched_pks),
+                self.get_queryset(request).filter(pk__in=changed_pks),
                 f"Bulk action: status changed to {new_status}.",
             )
             self.message_user(
@@ -638,6 +663,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             for order in orders
             if order.status == "pending"
             and order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES
+            and not order.has_queued_capture()
         ]
         # Money stays Decimal end to end and is quantized before rendering;
         # currencies are listed rather than assumed (the denomination is a
@@ -661,7 +687,9 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             order.status == "pending"
             and order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES
         )
-        pending = order.status == "pending" and not held
+        # #166: a queued capture is skipped like a held one, with its own reason.
+        queued = order.status == "pending" and not held and order.has_queued_capture()
+        pending = order.status == "pending" and not held and not queued
         # A row is skipped because it is NOT pending, and only one of those
         # reasons is "it is paid": an already-cancelled order must not be told
         # it was paid.
@@ -671,7 +699,12 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             else (
                 "(captured payment held — refund it, never cancelled here)"
                 if held
-                else "(paid, never cancelled here)"
+                else (
+                    "(captured payment queued — wait for it to settle, "
+                    "never cancelled here)"
+                    if queued
+                    else "(paid, never cancelled here)"
+                )
             )
         )
         return {
@@ -707,6 +740,8 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             queryset.filter(status="pending").values_list("pk", flat=True)
         )
         count = 0
+        queued_skipped = 0
+        cancelled_pks = []
         if unpaid_pks:
             with transaction.atomic():
                 # Per-row saves in one atomic block, each status re-checked
@@ -721,6 +756,11 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     # (the skipped message routes it to the refund seam)
                     # rather than cancelled as unpaid.
                     if order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES:
+                        continue
+                    # #166: a queued capture is charged money not yet applied;
+                    # skip it loudly (counted below), never cancel it.
+                    if order.has_queued_capture():
+                        queued_skipped += 1
                         continue
                     _append_status_event(
                         order,
@@ -757,20 +797,31 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     # rows never reach it.
                     notify_transition(order, previous_status, "cancelled")
                     count += 1
+                    cancelled_pks.append(order.pk)
         skipped = queryset.count() - count
         if count:
+            # Only rows actually cancelled get a history entry; skipped rows
+            # (held/queued captures, status flips) must not read as cancelled.
             self.log_bulk_action(
                 request,
-                self.get_queryset(request).filter(pk__in=unpaid_pks),
+                self.get_queryset(request).filter(pk__in=cancelled_pks),
                 self._cancel_change_message(request),
             )
             self.message_user(
                 request, f"{count} unpaid order(s) cancelled.", messages.SUCCESS
             )
-        if skipped:
+        if queued_skipped:
             self.message_user(
                 request,
-                f"{skipped} order(s) skipped — paid orders cannot be "
+                f"{queued_skipped} order(s) skipped — a captured payment is "
+                f"queued against them and has not been applied yet; wait for "
+                f"it to settle before cancelling.",
+                messages.WARNING,
+            )
+        if skipped - queued_skipped:
+            self.message_user(
+                request,
+                f"{skipped - queued_skipped} order(s) skipped — paid orders cannot be "
                 f"cancelled (refund them via "
                 f"POST /api/admin/orders/<id>/refund/).",
                 messages.WARNING,

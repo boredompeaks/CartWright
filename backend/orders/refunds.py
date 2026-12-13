@@ -61,6 +61,7 @@ from django.db import transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 
+from common import notifications
 from common.audit import log_api_action
 from common.models import AuditEvent
 from common.money import (
@@ -1499,6 +1500,17 @@ def _settle_refund(
                 refund.pk,
                 gateway_refund_id,
             )
+        # Issue #110 R1/R2: durable refund.settled notification in this same
+        # transaction (direct site, not the on-commit lifecycle hook, whose
+        # crash window would lose the mail). Intent-first; cannot roll back.
+        notifications.enqueue_durable(
+            AuditEvent.EventType.REFUND_SETTLED,
+            {
+                "order": order,
+                "refund_amount": f"{refund.amount} {order.currency}",
+            },
+            occurrence=gateway_refund_id,
+        )
         emit(
             REFUND_SETTLED,
             LifecycleEvent(
