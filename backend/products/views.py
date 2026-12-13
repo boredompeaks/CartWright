@@ -124,17 +124,19 @@ _MAX_SIZE = 9223372036854775807
 def _parse_size(raw):
     """Whole-number sizes only: ``size`` matches ``products.size`` or an
     active variant's integral ``size_value``; fractional values are a 400."""
+    # task: PR210-delta1 — list detail: common.errors only envelops
+    # list-valued field errors, so a bare string bypassed the envelope.
     try:
         value = Decimal(raw)
     except (InvalidOperation, TypeError):
-        raise DRFValidationError({"size": "must be a whole number"}) from None
+        raise DRFValidationError({"size": ["must be a whole number"]}) from None
     if (
         not value.is_finite()
         or value != value.to_integral_value()
         or value < 0
         or value > _MAX_SIZE
     ):
-        raise DRFValidationError({"size": "must be a whole number"})
+        raise DRFValidationError({"size": ["must be a whole number"]})
     return int(value)
 
 
