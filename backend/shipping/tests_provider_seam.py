@@ -40,7 +40,7 @@ from shipping.provider import (
     SHIPPING_ADAPTER_METHODS,
     CarrierScan,
     CodAmountMismatch,
-    ShippingProviderUnavailable,
+    ShippingProviderRefused,
     UnknownCarrierStatus,
     get_adapter_for_code,
     get_shipping_adapters,
@@ -708,7 +708,9 @@ class ProbeAdapterA(FakeShippingAdapter):
     def book_shipment(self, *, order, parcel):
         type(self).attempts += 1
         if type(self).fail:
-            raise ShippingProviderUnavailable("probe_a unavailable")
+            # PR215-delta1: definitive refusal falls through; ambiguous
+            # (default Unavailable) parks needs_attention instead.
+            raise ShippingProviderRefused("probe_a refused")
         return super().book_shipment(order=order, parcel=parcel)
 
 
@@ -722,7 +724,7 @@ class ProbeAdapterB(FakeShippingAdapter):
     def book_shipment(self, *, order, parcel):
         type(self).attempts += 1
         if type(self).fail:
-            raise ShippingProviderUnavailable("probe_b unavailable")
+            raise ShippingProviderRefused("probe_b refused")
         return super().book_shipment(order=order, parcel=parcel)
 
 
@@ -747,14 +749,28 @@ class ConfirmationHookTests(TestCase):
 
     @override_settings(SHIPPING_PROVIDER_ADAPTERS=["shipping.fake.FakeShippingAdapter"])
     def test_hook_books_with_fake_enabled(self):
+        # F2 durable booking (owner ruling): the hook persists intent only
+        # -- no carrier call -- and the worker task completes the booking.
+        from unittest import mock
+
+        from shipping.tasks import book_shipment_task
+
         fake_provider()
-        book_shipment_on_sale_committed(self._event())
+        with mock.patch.object(book_shipment_task, "delay") as delay:
+            book_shipment_on_sale_committed(self._event())
         shipment = Shipment.objects.get(order=self.order)
-        self.assertEqual(shipment.tracking_number, f"FAKE{self.order.pk:08d}")
+        self.assertEqual(shipment.tracking_number, f"fake-{self.order.pk}")
+        self.assertEqual(shipment.provider_order_id, f"fake-{self.order.pk}")
         self.assertEqual(shipment.status, "label_created")
-        self.assertIsNotNone(shipment.label_url)
+        self.assertIsNone(shipment.label_url)
+        self.assertEqual(shipment.internal_note, "booking queued")
+        delay.assert_called_once_with(shipment.pk)
         book_shipment_on_sale_committed(self._event())
         self.assertEqual(Shipment.objects.filter(order=self.order).count(), 1)
+        book_shipment_task.run(shipment.pk)
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.tracking_number, f"FAKE{self.order.pk:08d}")
+        self.assertIsNotNone(shipment.label_url)
 
     @override_settings(SHIPPING_PROVIDER_ADAPTERS=["shipping.fake.FakeShippingAdapter"])
     def test_hook_books_the_named_order_not_another(self):
@@ -818,6 +834,16 @@ class MultiAdapterHookTests(TestCase):
             source="test",
         )
 
+    def _hook_and_intent(self):
+        """Fire the hook (worker enqueue stubbed) and return the intent row."""
+        from unittest import mock
+
+        from shipping.tasks import book_shipment_task
+
+        with mock.patch.object(book_shipment_task, "delay"):
+            book_shipment_on_sale_committed(self._event())
+        return Shipment.objects.get(order=self.order)
+
     @override_settings(
         SHIPPING_PROVIDER_ADAPTERS=[
             "shipping.tests_provider_seam.ProbeAdapterA",
@@ -825,7 +851,13 @@ class MultiAdapterHookTests(TestCase):
         ]
     )
     def test_first_success_wins_and_second_is_never_consulted(self):
-        book_shipment_on_sale_committed(self._event())
+        from shipping.tasks import book_shipment_task
+
+        intent = self._hook_and_intent()
+        # The hook made no carrier call: intent under the first adapter.
+        self.assertEqual(ProbeAdapterA.attempts, 0)
+        self.assertEqual(intent.provider.code, "probe_a")
+        book_shipment_task.run(intent.pk)
         self.assertEqual(ProbeAdapterA.attempts, 1)
         self.assertEqual(ProbeAdapterB.attempts, 0)
         shipment = Shipment.objects.get(order=self.order)
@@ -839,9 +871,12 @@ class MultiAdapterHookTests(TestCase):
         ]
     )
     def test_first_failure_falls_through_to_second_adapter(self):
+        from shipping.tasks import book_shipment_task
+
         ProbeAdapterA.fail = True
-        with self.assertLogs("shipping.lifecycle", level="ERROR"):
-            book_shipment_on_sale_committed(self._event())
+        intent = self._hook_and_intent()
+        with self.assertLogs("shipping.tasks", level="WARNING"):
+            book_shipment_task.run(intent.pk)
         self.assertEqual(ProbeAdapterA.attempts, 1)
         self.assertEqual(ProbeAdapterB.attempts, 1)
         shipment = Shipment.objects.get(order=self.order)
@@ -854,14 +889,26 @@ class MultiAdapterHookTests(TestCase):
             "shipping.tests_provider_seam.ProbeAdapterB",
         ]
     )
-    def test_every_adapter_failing_books_nothing(self):
+    def test_every_adapter_failing_dead_letters_the_intent(self):
+        from shipping.tasks import book_shipment_task
+
         ProbeAdapterA.fail = True
         ProbeAdapterB.fail = True
-        with self.assertLogs("shipping.lifecycle", level="ERROR"):
-            book_shipment_on_sale_committed(self._event())
+        intent = self._hook_and_intent()
+        book_shipment_task.push_request(retries=5)
+        try:
+            with self.assertLogs("shipping.tasks", level="ERROR"):
+                book_shipment_task.run(intent.pk)
+        finally:
+            book_shipment_task.pop_request()
         self.assertEqual(ProbeAdapterA.attempts, 1)
         self.assertEqual(ProbeAdapterB.attempts, 1)
-        self.assertEqual(Shipment.objects.filter(order=self.order).count(), 0)
+        # No AWB booked: the intent row dead-letters for staff, order intact.
+        intent.refresh_from_db()
+        self.assertEqual(intent.tracking_number, f"probe_a-{self.order.pk}")
+        self.assertIn("booking failed", intent.internal_note)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "confirmed")
 
 
 class WsgiShippingPreflightTests(SimpleTestCase):
@@ -932,5 +979,12 @@ class ConfirmationHookOnCommitTests(TransactionTestCase):
                 ),
             )
             self.assertEqual(Shipment.objects.filter(order=order).count(), 0)
+        # After commit the hook has persisted intent (no carrier call yet);
+        # the worker task then lands the booking.
+        from shipping.tasks import book_shipment_task
+
         shipment = Shipment.objects.get(order=order)
+        self.assertEqual(shipment.tracking_number, f"fake-{order.pk}")
+        book_shipment_task.run(shipment.pk)
+        shipment.refresh_from_db()
         self.assertEqual(shipment.tracking_number, f"FAKE{order.pk:08d}")

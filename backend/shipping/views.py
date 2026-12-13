@@ -5,6 +5,8 @@ and carries no customer data; tracking is the one shipping read with customer
 data, so it answers for a credential.
 """
 
+import json
+
 from django.conf import settings
 from django.utils.cache import patch_vary_headers
 from rest_framework import status
@@ -13,8 +15,14 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
+from .lifecycle import append_carrier_scan
 from .models import Shipment
 from .pricing import ShippingUnavailable, shipping_options
+from .provider import (
+    ShippingProviderRefused,
+    UnknownCarrierStatus,
+    get_adapter_for_code,
+)
 from .serializers import ShipmentTrackingSerializer, ShippingOptionSerializer
 
 
@@ -154,3 +162,43 @@ class ShipmentTrackingView(APIView):
         return Response(
             {"shipments": ShipmentTrackingSerializer(shipments, many=True).data}
         )
+
+
+class ShiprocketWebhookView(APIView):
+    """POST /shipping/webhooks/shiprocket/ - carrier tracking callbacks.
+
+    Anonymous by necessity (the carrier holds no store credential): the
+    adapter's signature check inside ``post`` is the only credential, and
+    ``authentication_classes`` stays empty so no session/CSRF machinery
+    stands in front of it. Answers are bare status codes -- 403 for a bad
+    signature (no writes), 404 for an AWB we never booked (no create, so a
+    spoofed callback cannot mint parcels), 400 for an unreadable event,
+    200 once the scan is recorded or recognised as a replay.
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "webhook"
+
+    def post(self, request):
+        adapter = get_adapter_for_code("shiprocket")
+        if adapter is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        if not adapter.verify_webhook_signature(request.body, request.headers):
+            return Response(status=status.HTTP_403_FORBIDDEN)
+        try:
+            payload = json.loads(request.body or b"{}")
+        except ValueError:
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        try:
+            event = adapter.parse_webhook(payload)
+        except (UnknownCarrierStatus, ShippingProviderRefused, ValueError):
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        shipment = Shipment.objects.filter(
+            tracking_number=event.awb, provider__code="shiprocket"
+        ).first()
+        if shipment is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        append_carrier_scan(shipment, event.scan)
+        return Response(status=status.HTTP_200_OK)
