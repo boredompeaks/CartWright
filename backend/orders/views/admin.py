@@ -199,6 +199,20 @@ def admin_order_cancel(request, order_id):
                 }
             )
 
+        # #166: a queued capture is charged money not yet applied (e.g.
+        # recorded under maintenance); cancelling now would strand it with
+        # no refund path, so refuse until the event settles or is refused.
+        if order.has_queued_capture():
+            return Response(
+                {
+                    "error": f"Order cannot be cancelled: a captured payment "
+                    f"is queued against order '{order.status}' and has not "
+                    f"been applied yet. Wait for the queued capture to "
+                    f"settle, then cancel or refund as its outcome requires.",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
         # task: T-20261210-006 — a pending order can still hold captured
         # money (a coupon-refused capture commits no sale but binds the
         # payment). Cancelling it here would report an unpaid cancellation

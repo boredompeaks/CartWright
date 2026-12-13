@@ -8,3 +8,7 @@
 87461631c0a83d4a9c7782e1825e6e9fe8d8156c:backend/orders/tests_gate0_refund_race.py:generic-api-key:105
 # PR193-delta4: docstring token in parent 638490e only; head tree clean.
 638490ef6ddc7e074b49b8090e82b28f30c7d6bf:backend/orders/held_auto_refund.py:generic-api-key:8
+# PR194-delta2: test dedup_key literals in 71dc439 only (renamed clean at head); fingerprints pin that historical per-commit scan.
+71dc439124a752c49b6ca6f9075004768edbec79:backend/tests/test_notification_refund_return_durable.py:generic-api-key:667
+71dc439124a752c49b6ca6f9075004768edbec79:backend/tests/test_notification_refund_return_durable.py:generic-api-key:750
+71dc439124a752c49b6ca6f9075004768edbec79:backend/tests/test_notification_refund_return_durable.py:generic-api-key:753
