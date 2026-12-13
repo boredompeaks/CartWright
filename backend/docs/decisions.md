@@ -227,7 +227,7 @@ once variant stock becomes enforceable end to end.
   means the v1 contract is stable. First tag is `v0.1.0`; `0.2.0` is reserved
   for the breaking rename train.
 - **Tagging:** annotated `vX.Y.Z` tags on promoted commits. `release.yml`
-  publishes `vX.Y.Z`, `X.Y`, `sha-<short>` and `latest` (stable only) and
+  publishes `vX.Y.Z`, `vX.Y`, `sha-<full>` and `latest` (stable only, newest) and
   creates the GitHub Release from the tag message.
 - **Compose:** `CARTWRIGHT_IMAGE` overrides the image; the default stays the
   locally built legacy tag until the infrastructure rename.

@@ -40,8 +40,8 @@ never used for ordering; the git SHA goes in the image tag and label.
 Every release image gets:
 
 - `vX.Y.Z` - immutable, the tag to deploy
-- `X.Y` - moving tag within a minor line
-- `sha-<short>` - traceability to the exact commit
+- `vX.Y` - moving tag within a minor line
+- `sha-<full>` - traceability to the exact commit (40-hex SHA)
 - `latest` - moving alias, **only** for the newest stable, non-prerelease tag
 
 Rules:
