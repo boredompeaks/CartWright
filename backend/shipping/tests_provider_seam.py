@@ -366,6 +366,12 @@ class E2ETrackingTests(TestCase):
         self.assertEqual(first.pk, second.pk)
         self.assertEqual(Shipment.objects.filter(order=self.order).count(), 1)
 
+    def test_long_provider_name_still_books_at_carrier_width(self):
+        self.provider.name = "F" * 100
+        self.provider.save(update_fields=["name"])
+        shipment = self._book(FakeShippingAdapter())
+        self.assertEqual(shipment.carrier, "F" * 60)
+
     def test_booking_without_provider_row_is_loud(self):
         self.provider.delete()
         with self.assertRaises(LookupError):
