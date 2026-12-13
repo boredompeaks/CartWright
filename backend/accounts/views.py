@@ -180,10 +180,8 @@ class WishlistViewSet(viewsets.ModelViewSet):
         return WishlistItemSerializer
 
     def list(self, request, *args, **kwargs):
-        paginator = Paginator(
-            self.get_queryset().order_by("added_at", "id"),
-            settings.PRODUCTS_PAGE_SIZE,
-        )
+        # Meta ordering (added_at, id) is the total order the paginator needs.
+        paginator = Paginator(self.get_queryset(), settings.PRODUCTS_PAGE_SIZE)
         page = paginator.get_page(request.query_params.get("page", 1))
         serializer = WishlistItemSerializer(page.object_list, many=True)
         return Response(
