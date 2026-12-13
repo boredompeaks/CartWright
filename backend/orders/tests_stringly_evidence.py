@@ -215,7 +215,17 @@ class RelationalEvidenceTests(ApiTestCase):
         self.assertIsNotNone(order.held_for_refund_at)
 
         stale.city = "StaleCity"
-        stale.save()
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        with CaptureQueriesContext(connection) as captured:
+            stale.save()
+        updates = [
+            q["sql"] for q in captured.captured_queries if q["sql"].startswith("UPDATE")
+        ]
+        self.assertTrue(updates)
+        for sql in updates:
+            self.assertNotIn('"held_for_refund_at"', sql)
         order.refresh_from_db()
         self.assertEqual(order.city, "StaleCity")
         self.assertIsNotNone(order.held_for_refund_at)
