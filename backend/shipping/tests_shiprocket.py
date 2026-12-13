@@ -866,6 +866,25 @@ class WebhookEndpointTests(CacheCleanTestCase):
         self.order.refresh_from_db()
         self.assertEqual(self.order.status, "confirmed")
 
+    def test_awb_under_another_provider_answers_404(self):
+        other = ShippingProvider.objects.create(
+            code="othercarrier", name="Other", tracking_url_template=""
+        )
+        foreign = Shipment.objects.create(
+            order=self.order,
+            tracking_number="SR-FOREIGN",
+            provider=other,
+            status="dispatched",
+        )
+        with self._enabled(FakeTransport([])):
+            response = self._post(
+                {"awb": "SR-FOREIGN", "current_status": "IN TRANSIT"}
+            )
+        self.assertEqual(response.status_code, 404)
+        foreign.refresh_from_db()
+        self.assertEqual(foreign.status, "dispatched")
+        self.assertEqual(ShipmentEvent.objects.filter(shipment=foreign).count(), 0)
+
     def test_disabled_adapter_answers_404(self):
         with override_settings(SHIPPING_PROVIDER_ADAPTERS=[]):
             response = self._post({"awb": "SR-AWB-9", "current_status": "IN TRANSIT"})
