@@ -134,12 +134,6 @@ class WishlistItem(models.Model):
                 name="uniq_user_product_wishlist",
             ),
         ]
-        indexes = [
-            models.Index(
-                fields=["user", "product"],
-                name="wishlist_user_product_idx",
-            ),
-        ]
 
     def __str__(self):
         return f"{self.product.name} ({self.user})"

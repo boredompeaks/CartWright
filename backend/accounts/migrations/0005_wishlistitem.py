@@ -45,11 +45,6 @@ class Migration(migrations.Migration):
             ],
             options={
                 "ordering": ["added_at", "id"],
-                "indexes": [
-                    models.Index(
-                        fields=["user", "product"], name="wishlist_user_product_idx"
-                    )
-                ],
                 "constraints": [
                     models.UniqueConstraint(
                         fields=("user", "product"), name="uniq_user_product_wishlist"

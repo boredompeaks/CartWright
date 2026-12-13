@@ -248,6 +248,30 @@ class WishlistApiTests(ApiTestCase):
         self.assertEqual(listed.status_code, 200, listed.data)
         self.assertEqual(_listed_ids(listed), [self.p1.id])
 
+    def test_only_unique_constraint_indexes_user_product_pair(self):
+        # PR208-delta1: the unique constraint already indexes (user, product).
+        from accounts.models import WishlistItem
+
+        self.assertEqual(WishlistItem._meta.indexes, [])
+        with connection.cursor() as cursor:
+            constraints = connection.introspection.get_constraints(
+                cursor, WishlistItem._meta.db_table
+            )
+        pair = {
+            name: info
+            for name, info in constraints.items()
+            if info["columns"] == ["user_id", "product_id"]
+        }
+        self.assertEqual(set(pair), {"uniq_user_product_wishlist"})
+        self.assertTrue(pair["uniq_user_product_wishlist"]["unique"])
+        user_leading = {
+            name
+            for name, info in constraints.items()
+            if info["columns"][:1] == ["user_id"] and (info["index"] or info["unique"])
+        }
+        self.assertEqual(len(user_leading), 2)
+        self.assertIn("uniq_user_product_wishlist", user_leading)
+
 
 @tag("accounts")
 class WishlistRaceTests(TransactionTestCase):
