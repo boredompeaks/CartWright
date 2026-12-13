@@ -46,11 +46,16 @@ def _shipping_adapter_check(app_configs, **kwargs):
                 )
             )
             continue
-        missing = [
-            name
-            for name in SHIPPING_ADAPTER_METHODS
-            if not callable(getattr(adapter, name, None))
-        ]
+        # task: PR212-delta1 -- `code` is a str attribute, so it is checked
+        # for presence, not callability like the seven methods.
+        missing = []
+        for name in SHIPPING_ADAPTER_METHODS:
+            value = getattr(adapter, name, None)
+            if name == "code":
+                if not isinstance(value, str) or not value:
+                    missing.append(name)
+            elif not callable(value):
+                missing.append(name)
         if missing:
             errors.append(
                 Error(

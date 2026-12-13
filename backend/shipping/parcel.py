@@ -13,12 +13,15 @@ from .provider import Parcel
 
 
 def _line_unit_weight(item):
-    """One unit's grams: variant override, then product, then the setting."""
+    """One unit's grams: variant override, then product, then the setting.
+
+    task: PR212-delta1 -- a stored 0/negative is unset, not a 0 g parcel.
+    """
     variant = getattr(item, "variant", None)
-    if variant is not None and variant.weight_grams is not None:
+    if variant is not None and (variant.weight_grams or 0) > 0:
         return variant.weight_grams
     product = getattr(item, "product", None)
-    if product is not None and product.weight_grams is not None:
+    if product is not None and (product.weight_grams or 0) > 0:
         return product.weight_grams
     return settings.SHIPPING_DEFAULT_WEIGHT_GRAMS
 

@@ -15,9 +15,11 @@ from django.utils.module_loading import import_string
 
 from common.money import quantize_money
 
-# The seven methods every adapter must provide; the boot check
+# The code plus seven methods every adapter must provide; the boot check
 # (shipping.checks) proves a configured adapter conforms before boot.
+# task: PR212-delta1 -- `code` is conformance, not optional metadata.
 SHIPPING_ADAPTER_METHODS = (
+    "code",
     "check_serviceability",
     "quote",
     "book_shipment",

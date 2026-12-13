@@ -6,13 +6,21 @@ default (no adapters enabled) pins assert the pre-seam world is untouched.
 """
 
 import os
+import subprocess
+import sys
 from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
+from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db import transaction
-from django.test import TestCase, TransactionTestCase, override_settings
+from django.test import (
+    SimpleTestCase,
+    TestCase,
+    TransactionTestCase,
+    override_settings,
+)
 from django.utils import timezone
 
 import config.settings as config_settings
@@ -32,6 +40,7 @@ from shipping.provider import (
     SHIPPING_ADAPTER_METHODS,
     CarrierScan,
     CodAmountMismatch,
+    ShippingProviderUnavailable,
     UnknownCarrierStatus,
     get_adapter_for_code,
     get_shipping_adapters,
@@ -123,6 +132,17 @@ class ParcelChainTests(TestCase):
         self.assertIsNone(parcel.cod_amount)
 
     @override_settings(SHIPPING_DEFAULT_WEIGHT_GRAMS=500)
+    def test_zero_stored_weights_fall_through_the_chain(self):
+        # task: PR212-delta1 -- a stored 0 is unset, not a 0 g parcel.
+        order = make_order()
+        product = make_product("A", weight_grams=300)
+        zero_variant = make_variant(product, weight_grams=0)
+        add_item(order, product, quantity=1, variant=zero_variant)  # 0 -> 300
+        bare = make_product("B", weight_grams=0)
+        add_item(order, bare, quantity=1)  # 0 -> setting 500
+        self.assertEqual(build_parcel(order).weight_grams, 800)
+
+    @override_settings(SHIPPING_DEFAULT_WEIGHT_GRAMS=500)
     def test_cod_order_carries_total_snapshot(self):
         order = make_order(payment_method="cod", payment_status="pending")
         add_item(order, make_product())
@@ -154,9 +174,11 @@ class CoreVocabularyTests(TestCase):
             CarrierEvent(awb="", status="delivered")
 
     def test_method_tuple_matches_fake(self):
+        # task: PR212-delta1 -- `code` is part of conformance, not just methods.
         self.assertEqual(
             SHIPPING_ADAPTER_METHODS,
             (
+                "code",
                 "check_serviceability",
                 "quote",
                 "book_shipment",
@@ -166,8 +188,11 @@ class CoreVocabularyTests(TestCase):
                 "parse_webhook",
             ),
         )
+        fake = FakeShippingAdapter()
+        self.assertEqual(fake.code, "fake")
         for name in SHIPPING_ADAPTER_METHODS:
-            self.assertTrue(callable(getattr(FakeShippingAdapter(), name)), name)
+            if name != "code":
+                self.assertTrue(callable(getattr(fake, name)), name)
 
 
 class FakeAdapterTests(TestCase):
@@ -364,7 +389,7 @@ class E2ETrackingTests(TestCase):
         self.order.refresh_from_db()
         self.assertEqual(self.order.status, "delivered")
 
-    def test_exception_from_in_transit_same_rank_still_records(self):
+    def test_exception_from_in_transit_still_records(self):
         fake = FakeShippingAdapter(scans=[scan("in_transit", 1), scan("exception", 2)])
         shipment = self._book(fake)
         events = sync_shipment_tracking(shipment, fake)
@@ -374,6 +399,42 @@ class E2ETrackingTests(TestCase):
         )
         shipment.refresh_from_db()
         self.assertEqual(shipment.status, "exception")
+
+    def test_exception_then_stale_in_transit_never_regresses(self):
+        # task: PR212-delta1 -- exception outranks in_transit, so a late
+        # in_transit scan cannot un-report the exception.
+        fake = FakeShippingAdapter(scans=[scan("exception", 1), scan("in_transit", 2)])
+        shipment = self._book(fake)
+        events = sync_shipment_tracking(shipment, fake)
+        self.assertEqual(
+            [(e.from_status, e.to_status) for e in events],
+            [("label_created", "exception")],
+        )
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.status, "exception")
+
+    def test_permuted_scans_settle_on_best_status(self):
+        # task: PR212-delta1 -- every ordering of the same scans ends at the
+        # highest-information status reached, never a regressed one.
+        cases = [
+            (("in_transit", "exception"), "exception"),
+            (("exception", "in_transit"), "exception"),
+            (("picked_up", "exception", "in_transit"), "exception"),
+            (("in_transit", "exception", "delivered"), "delivered"),
+            (("exception", "delivered", "in_transit"), "delivered"),
+            (("delivered", "exception", "in_transit"), "delivered"),
+        ]
+        for index, (words, expected) in enumerate(cases):
+            with self.subTest(words=words):
+                order = make_order(order_number=f"ORD-2026-00993{index}")
+                add_item(order, make_product(f"P{index}"))
+                fake = FakeShippingAdapter(
+                    scans=[scan(word, day) for day, word in enumerate(words, 1)]
+                )
+                shipment = book_shipment(order, fake)
+                sync_shipment_tracking(shipment, fake)
+                shipment.refresh_from_db()
+                self.assertEqual(shipment.status, expected)
 
     def test_rebook_same_order_returns_same_shipment(self):
         fake = FakeShippingAdapter()
@@ -422,6 +483,16 @@ class BootCheckTests(TestCase):
         self.assertEqual([e.id for e in errors], ["shipping.E002"])
         self.assertIn("book_shipment", errors[0].msg)
         self.assertNotIn("quote,", errors[0].msg)
+
+    @override_settings(
+        SHIPPING_PROVIDER_ADAPTERS=["shipping.tests_provider_seam.CodelessFakeAdapter"]
+    )
+    def test_method_complete_but_codeless_adapter_fails_e002(self):
+        # task: PR212-delta1 -- all seven methods, no `code`: must not boot.
+        self.assertEqual(FakeShippingAdapter.code, "fake")
+        errors = _shipping_adapter_check(None)
+        self.assertEqual([e.id for e in errors], ["shipping.E002"])
+        self.assertIn("code", errors[0].msg)
 
     @override_settings(SHIPPING_PROVIDER_ADAPTERS=["shipping.fake.FakeShippingAdapter"])
     def test_conforming_fake_is_clean(self):
@@ -621,6 +692,40 @@ class PartialAdapter:
         return None
 
 
+class CodelessFakeAdapter(FakeShippingAdapter):
+    """Every method present, but no provider code (PR212-delta1 pin)."""
+
+    code = None
+
+
+class ProbeAdapterA(FakeShippingAdapter):
+    """Counting fake for the multi-adapter hook pins (PR212-delta1)."""
+
+    code = "probe_a"
+    fail = False
+    attempts = 0
+
+    def book_shipment(self, *, order, parcel):
+        type(self).attempts += 1
+        if type(self).fail:
+            raise ShippingProviderUnavailable("probe_a unavailable")
+        return super().book_shipment(order=order, parcel=parcel)
+
+
+class ProbeAdapterB(FakeShippingAdapter):
+    """Second counting fake for the multi-adapter hook pins (PR212-delta1)."""
+
+    code = "probe_b"
+    fail = False
+    attempts = 0
+
+    def book_shipment(self, *, order, parcel):
+        type(self).attempts += 1
+        if type(self).fail:
+            raise ShippingProviderUnavailable("probe_b unavailable")
+        return super().book_shipment(order=order, parcel=parcel)
+
+
 class ConfirmationHookTests(TestCase):
     def setUp(self):
         self.order = make_order()
@@ -686,6 +791,112 @@ class ConfirmationHookTests(TestCase):
         self.assertEqual(Shipment.objects.filter(order=self.order).count(), 0)
         self.order.refresh_from_db()
         self.assertEqual(self.order.status, "confirmed")
+
+
+class MultiAdapterHookTests(TestCase):
+    """Configured adapters are tried in order; first success wins, once."""
+
+    def setUp(self):
+        self.order = make_order()
+        add_item(self.order, make_product())
+        for cls in (ProbeAdapterA, ProbeAdapterB):
+            cls.attempts = 0
+            cls.fail = False
+        ShippingProvider.objects.create(
+            code="probe_a", name="Probe A", tracking_url_template=""
+        )
+        ShippingProvider.objects.create(
+            code="probe_b", name="Probe B", tracking_url_template=""
+        )
+
+    def _event(self):
+        return LifecycleEvent(
+            event="order.sale_committed",
+            order_pk=self.order.pk,
+            gateway_payment_id=None,
+            amount_minor=None,
+            source="test",
+        )
+
+    @override_settings(
+        SHIPPING_PROVIDER_ADAPTERS=[
+            "shipping.tests_provider_seam.ProbeAdapterA",
+            "shipping.tests_provider_seam.ProbeAdapterB",
+        ]
+    )
+    def test_first_success_wins_and_second_is_never_consulted(self):
+        book_shipment_on_sale_committed(self._event())
+        self.assertEqual(ProbeAdapterA.attempts, 1)
+        self.assertEqual(ProbeAdapterB.attempts, 0)
+        shipment = Shipment.objects.get(order=self.order)
+        self.assertEqual(shipment.provider.code, "probe_a")
+        self.assertEqual(Shipment.objects.filter(order=self.order).count(), 1)
+
+    @override_settings(
+        SHIPPING_PROVIDER_ADAPTERS=[
+            "shipping.tests_provider_seam.ProbeAdapterA",
+            "shipping.tests_provider_seam.ProbeAdapterB",
+        ]
+    )
+    def test_first_failure_falls_through_to_second_adapter(self):
+        ProbeAdapterA.fail = True
+        with self.assertLogs("shipping.lifecycle", level="ERROR"):
+            book_shipment_on_sale_committed(self._event())
+        self.assertEqual(ProbeAdapterA.attempts, 1)
+        self.assertEqual(ProbeAdapterB.attempts, 1)
+        shipment = Shipment.objects.get(order=self.order)
+        self.assertEqual(shipment.provider.code, "probe_b")
+        self.assertEqual(Shipment.objects.filter(order=self.order).count(), 1)
+
+    @override_settings(
+        SHIPPING_PROVIDER_ADAPTERS=[
+            "shipping.tests_provider_seam.ProbeAdapterA",
+            "shipping.tests_provider_seam.ProbeAdapterB",
+        ]
+    )
+    def test_every_adapter_failing_books_nothing(self):
+        ProbeAdapterA.fail = True
+        ProbeAdapterB.fail = True
+        with self.assertLogs("shipping.lifecycle", level="ERROR"):
+            book_shipment_on_sale_committed(self._event())
+        self.assertEqual(ProbeAdapterA.attempts, 1)
+        self.assertEqual(ProbeAdapterB.attempts, 1)
+        self.assertEqual(Shipment.objects.filter(order=self.order).count(), 0)
+
+
+class WsgiShippingPreflightTests(SimpleTestCase):
+    """A direct WSGI boot must refuse a bogus shipping adapter (orders parity)."""
+
+    def _boot_wsgi(self, adapters_env):
+        env = {**os.environ, "DJANGO_DEBUG": "true"}
+        env.pop("SHIPPING_PROVIDER_ADAPTERS", None)
+        env.pop("PAYMENT_PROVIDER_ADAPTER", None)
+        if adapters_env is not None:
+            env["SHIPPING_PROVIDER_ADAPTERS"] = adapters_env
+        return subprocess.run(
+            [sys.executable, "-c", "import config.wsgi; print('WSGI_OK')"],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(settings.BASE_DIR),
+            timeout=120,
+            check=False,
+        )
+
+    def test_a_bogus_shipping_adapter_refuses_the_boot(self):
+        out = self._boot_wsgi("shipping.nonexistent.FakeShippingAdapter")
+        self.assertNotEqual(out.returncode, 0, out.stderr)
+        self.assertIn("shipping.E001", out.stderr)
+
+    def test_a_non_conforming_shipping_adapter_refuses_the_boot(self):
+        out = self._boot_wsgi("shipping.tests_provider_seam.PartialAdapter")
+        self.assertNotEqual(out.returncode, 0, out.stderr)
+        self.assertIn("shipping.E002", out.stderr)
+
+    def test_the_valid_fake_boots(self):
+        out = self._boot_wsgi("shipping.fake.FakeShippingAdapter")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("WSGI_OK", out.stdout)
 
 
 class ConfirmationHookOnCommitTests(TransactionTestCase):
