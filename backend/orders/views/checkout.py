@@ -14,7 +14,7 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import status
@@ -1468,6 +1468,24 @@ def _create_order_atomically(
             # Serialize same-session submissions on the cart row, so the loser
             # re-runs dedup after the winner commits; no new lock-order cycle.
             cart = Cart.objects.select_for_update().get(pk=cart.pk)
+
+            if (
+                user is None
+                and idempotency_key is None
+                and connection.vendor == "postgresql"
+            ):
+                # Keyless cross-session race (#82 F6a): each session locks
+                # only its own cart, so two same-email keyless submissions
+                # can both miss the dedup probe below and mint two orders.
+                # Serialize same-email keyless guest placements on an
+                # advisory lock; the loser re-probes after the winner
+                # commits, so the concurrent outcome equals the sequential
+                # one. A hash collision only delays an unrelated checkout.
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)",
+                        [f"guest-checkout:{guest_email}"],
+                    )
 
             duplicate = _find_duplicate_pending_order(owner, cart_items, coupon, body)
 
