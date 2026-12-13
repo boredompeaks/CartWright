@@ -214,3 +214,23 @@ once variant stock becomes enforceable end to end.
   under BSL, after which that version is Apache 2.0.
 - **Not OSI open source** until the Change Date. Public messaging must say
   "source-available", never "open source".
+
+---
+
+## 2026-12-13 - Packaging, versioning and release automation
+
+- **Distribution:** the container image is the product; `cartwright-cli` is a
+  thin, dependency-free PyPI launcher (`pip install cartwright-cli`; the PyPI
+  name `cartwright` is occupied). No SDK is published - the REST contract is
+  the interface.
+- **SemVer:** `VERSION` is canonical; `0.y.z` allows breaking minors, `1.0.0`
+  means the v1 contract is stable. First tag is `v0.1.0`; `0.2.0` is reserved
+  for the breaking rename train.
+- **Tagging:** annotated `vX.Y.Z` tags on promoted commits. `release.yml`
+  publishes `vX.Y.Z`, `X.Y`, `sha-<short>` and `latest` (stable only) and
+  creates the GitHub Release from the tag message.
+- **Compose:** `CARTWRIGHT_IMAGE` overrides the image; the default stays the
+  locally built legacy tag until the infrastructure rename.
+- **Ledger cutover:** `changes.md` was closed at 2,184 lines and restarted;
+  the old ledger is recoverable at `04a8bce` and in the local archive. The
+  byte baseline was re-recorded with the gate's `--update-baseline`.

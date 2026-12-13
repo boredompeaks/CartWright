@@ -1,3 +1,11 @@
+[project]
+name = "cartwright-backend"
+version = "0.1.0"
+description = "Cartwright headless commerce core - Django/DRF backend"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Business Source License 1.1 (see LICENSE at the repository root)" }
+
 # Ruff configuration -- lint AND format, one file (GATE-1, owner directive
 # 2026-10-04). `ruff format` is the formatter of record for this tree from this
 # commit on: Black's opinion is still measured (see the GATE-1 row in

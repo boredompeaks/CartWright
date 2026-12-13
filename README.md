@@ -158,6 +158,27 @@ evidence files), `changes.md` (append-only changelog, one row per task) and
   (the default release branches are `spec-comp` and `feat/add-frontend`) and
   promotions do not target it.
 
+## Versioning & releases
+
+The core is versioned with SemVer. `VERSION` is canonical and is mirrored in
+`backend/pyproject.toml` and `cli/pyproject.toml`; `CHANGELOG.md` records
+releases and `RELEASING.md` is the process, including the `:latest` policy.
+Pushing an annotated `vX.Y.Z` tag runs `.github/workflows/release.yml`, which
+publishes the image and creates the GitHub Release.
+
+The container is the product. `cartwright-cli` (PyPI `cartwright-cli`, command
+`cartwright`) is the thin launcher that pulls and runs a pinned image:
+
+```bash
+pip install cartwright-cli
+cartwright up --tag v0.1.0
+```
+
+## Integrating
+
+`INTEGRATION.md` maps the features, the API contract, how to plug in a payment
+provider or lifecycle hook, and how to extend the core.
+
 ## License
 
 Source-available under the **Business Source License 1.1** (BSL 1.1), with
