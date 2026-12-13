@@ -80,11 +80,15 @@ UP_EXTRA_ARGS=()
 [ "$COMPOSE_NO_DEPS" = "1" ] && UP_EXTRA_ARGS+=(--no-deps)
 
 immutable() {
-  # Accept @sha256:<digest> (preferred) or an explicit non-latest tag.
-  case "$1" in
+  # Final path component only: a registry port (myreg:5000/app) is not a
+  # tag. Accept @sha256:<digest> (preferred) or an explicit non-latest tag
+  # on that component; port-only refs reject.
+  local base=${1##*/}
+  case "$base" in
     *@sha256:*) return 0 ;;
     *:*)
-      [ "${1##*:}" != "latest" ] && [ -n "${1##*:}" ]
+      local tag=${base##*:}
+      [ "$tag" != "latest" ] && [ -n "$tag" ]
       ;;
     *) return 1 ;;
   esac
