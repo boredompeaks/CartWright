@@ -618,6 +618,125 @@ class BuildLayerSatisfiesTheNonDebugGuardsTests(SimpleTestCase):
                 self.assertIn(key, res.stderr)
 
 
+# #164: helpers shared by the real-tree and sabotage cases in
+# ProdLockContractTests, so sabotage fixtures run the same parse/compare path.
+# PR195-delta1: one parser for pins+hashes, because two parsers disagreed on
+# inline/comment hashes and let a replaced hash pass (audit row 4). Packages
+# sit at column 0 and --hash continuations are indented (pip-compile shape);
+# anything else non-blank/non-comment fails loudly instead of being skipped,
+# so a malformed line cannot mask a deleted hash or pin. Comment lines
+# (headers, indented "# via ...") never contribute hashes.
+def _parse_requirement_entries(text):
+    pins, hashes, current = {}, {}, None
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = line.split(" #", 1)[0].strip()
+        if line.startswith("--hash="):
+            if current is None:
+                raise AssertionError(
+                    f"line {lineno}: --hash without a package: {raw!r}"
+                )
+            hashes[current].extend(
+                value.rstrip("\\") for value in re.findall(r"--hash=(\S+)", line)
+            )
+            continue
+        if raw[:1].isspace() or line.startswith("-"):
+            raise AssertionError(f"line {lineno}: unparsable requirement: {raw!r}")
+        match = re.match(r"([A-Za-z0-9][A-Za-z0-9_.\-]*)(?:\[[^\]]*\])?\s*(.*)$", line)
+        if not match or not match.group(2).strip():
+            raise AssertionError(f"line {lineno}: unparsable requirement: {raw!r}")
+        name = re.sub(r"[-_.]+", "-", match.group(1)).lower()
+        if name in pins:
+            raise AssertionError(f"line {lineno}: duplicate package {name!r}")
+        rest = match.group(2)
+        current = name
+        pins[name] = (
+            re.sub(r"--hash=\S+", "", rest).split(";")[0].strip().rstrip("\\").strip()
+        )
+        if not pins[name]:
+            raise AssertionError(f"line {lineno}: unparsable requirement: {raw!r}")
+        hashes[name] = [
+            value.rstrip("\\") for value in re.findall(r"--hash=(\S+)", rest)
+        ]
+    return pins, hashes
+
+
+def parse_requirement_pins(text):
+    return _parse_requirement_entries(text)[0]
+
+
+def pin_drift(direct, lock):
+    missing = {name: spec for name, spec in direct.items() if name not in lock}
+    mismatched = {
+        name: (spec, lock[name])
+        for name, spec in direct.items()
+        if name in lock and lock[name] != spec
+    }
+    return missing, mismatched
+
+
+def lock_hash_counts(text):
+    return {
+        name: len(values)
+        for name, values in _parse_requirement_entries(text)[1].items()
+    }
+
+
+def lock_hash_sets(text):
+    return {
+        name: set(values)
+        for name, values in _parse_requirement_entries(text)[1].items()
+    }
+
+
+def hash_set_drift(prod_hashes, full_hashes):
+    # PR195-delta1 (#164): version drift alone slipped a replaced hash;
+    # the invariant is per-package hash-set equality with the full lock.
+    return {
+        name: (values, full_hashes.get(name, set()))
+        for name, values in prod_hashes.items()
+        if values != full_hashes.get(name, set())
+    }
+
+
+def dockerfile_bases(text):
+    return re.findall(r"^FROM\s+(\S+)", text, re.M)
+
+
+def dockerfile_pin_targets(text):
+    copied: set[str] = set()
+    installed: list[str] = []
+    for line in code_lines(text):
+        if line.startswith("COPY "):
+            copied.update(
+                token.rstrip("\\")
+                for token in line.split()[1:]
+                if not token.startswith("--")
+            )
+        if "pip install" in line:
+            installed.extend(re.findall(r"-r\s+(\S+)", line))
+    return copied, installed
+
+
+def dockerfile_contract_problems(text, expected_bases, expected_installs):
+    problems = []
+    if dockerfile_bases(text) != expected_bases:
+        problems.append(
+            f"base image mismatch: expected={expected_bases} got={dockerfile_bases(text)}"
+        )
+    copied, installed = dockerfile_pin_targets(text)
+    if installed != expected_installs:
+        problems.append(
+            f"pin source mismatch: expected={expected_installs} got={installed}"
+        )
+    for expected in expected_installs:
+        if expected not in copied:
+            problems.append(f"does not copy {expected}: {sorted(copied)}")
+    return problems
+
+
 class ProdLockContractTests(SimpleTestCase):
     # task: pony101 -- the prod image runs 3.15, where mutmut's pony refuses
     # to install; every pinned invariant of the build layer stays untouched.
@@ -646,6 +765,171 @@ class ProdLockContractTests(SimpleTestCase):
         code = "\n".join(code_lines(read("backend/Dockerfile.test")))
         self.assertIn("python:3.14-slim@sha256:f57c4c23", code)
         self.assertIn("-r requirements.lock", code)
+
+    # Counts derived by hand from the current tree: 22 in .in, 16 in
+    # prod.in, 77 in .lock, 45 in prod.lock, 587 prod.lock --hash= lines.
+    PROD_BASE = (
+        "python:3.15-slim@sha256:"
+        "41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381"
+    )
+    TEST_BASE = (
+        "python:3.14-slim@sha256:"
+        "f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604"
+    )
+
+    def test_prod_in_is_subset_of_runtime_pins_with_matching_versions(self):
+        prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
+        runtime = parse_requirement_pins(read("backend/requirements.in"))
+        self.assertEqual(len(prod_in), 16)
+        self.assertEqual(len(runtime), 22)
+        missing, mismatched = pin_drift(prod_in, runtime)
+        self.assertEqual(missing, {})
+        self.assertEqual(mismatched, {})
+
+    def test_prod_lock_is_subset_of_full_lock_with_matching_versions(self):
+        prod_lock_text = read("backend/requirements-prod.lock")
+        full_lock_text = read("backend/requirements.lock")
+        prod_lock = parse_requirement_pins(prod_lock_text)
+        full_lock = parse_requirement_pins(full_lock_text)
+        prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
+        self.assertEqual(len(prod_lock), 45)
+        self.assertEqual(len(full_lock), 77)
+        for direct, lock in ((prod_lock, full_lock), (prod_in, prod_lock)):
+            with self.subTest(direct=len(direct)):
+                missing, mismatched = pin_drift(direct, lock)
+                self.assertEqual(missing, {})
+                self.assertEqual(mismatched, {})
+        # PR195-delta1 (#164): same version with a replaced/deleted hash is
+        # drift too; every prod package's hash set must equal the full lock's.
+        drift = hash_set_drift(
+            lock_hash_sets(prod_lock_text), lock_hash_sets(full_lock_text)
+        )
+        for name, (prod_values, full_values) in drift.items():
+            with self.subTest(package=name):
+                self.assertEqual(prod_values, full_values)
+        self.assertEqual(drift, {})
+
+    def test_prod_lock_entries_are_exact_pinned_with_hashes(self):
+        text = read("backend/requirements-prod.lock")
+        for name, spec in parse_requirement_pins(text).items():
+            with self.subTest(package=name):
+                self.assertTrue(spec.startswith("=="), f"{name}: {spec!r}")
+        counts = lock_hash_counts(text)
+        self.assertEqual(len(counts), 45)
+        self.assertEqual(sum(counts.values()), 587)
+        self.assertTrue(all(count >= 1 for count in counts.values()), counts)
+
+    def test_both_dockerfiles_match_their_pinned_base_and_pin_source(self):
+        self.assertEqual(
+            dockerfile_contract_problems(
+                read("backend/Dockerfile"),
+                [self.PROD_BASE, self.PROD_BASE],
+                ["requirements-prod.lock"],
+            ),
+            [],
+        )
+        self.assertEqual(
+            dockerfile_contract_problems(
+                read("backend/Dockerfile.test"),
+                [self.TEST_BASE],
+                ["requirements.lock"],
+            ),
+            [],
+        )
+
+    def test_sabotage_prod_only_package_is_detected(self):
+        direct = parse_requirement_pins("Django==6.1.4\nevil-prod==9.9\n")
+        lock = parse_requirement_pins("django==6.1.4 \\\n    --hash=sha256:aa\n")
+        missing, mismatched = pin_drift(direct, lock)
+        self.assertEqual(missing, {"evil-prod": "==9.9"})
+        self.assertEqual(mismatched, {})
+
+    def test_sabotage_version_and_range_drift_is_detected(self):
+        lock = parse_requirement_pins("django==6.1.4\n")
+        for fixture, expected in (
+            ("django==6.0.0\n", ("==6.0.0", "==6.1.4")),
+            ("django>=6.0\n", (">=6.0", "==6.1.4")),
+        ):
+            with self.subTest(fixture=fixture.strip()):
+                missing, mismatched = pin_drift(parse_requirement_pins(fixture), lock)
+                self.assertEqual(missing, {})
+                self.assertEqual(mismatched, {"django": expected})
+
+    def test_sabotage_dockerfile_test_divergence_is_detected(self):
+        divergent_base = (
+            f"FROM {self.PROD_BASE}\n"
+            "COPY requirements.txt requirements.lock ./\n"
+            "RUN pip install -r requirements.lock\n"
+        )
+        problems = dockerfile_contract_problems(
+            divergent_base, [self.TEST_BASE], ["requirements.lock"]
+        )
+        self.assertTrue(any("base image" in p for p in problems), problems)
+        divergent_pin = (
+            f"FROM {self.TEST_BASE}\n"
+            "COPY requirements-prod.lock ./\n"
+            "RUN pip install -r requirements-prod.lock\n"
+        )
+        problems = dockerfile_contract_problems(
+            divergent_pin, [self.TEST_BASE], ["requirements.lock"]
+        )
+        self.assertTrue(any("pin source" in p for p in problems), problems)
+
+    def test_sabotage_hash_drift_is_detected(self):
+        # PR195-delta1 (#164 audit row 4): same count/version, one hash
+        # replaced (or deleted) must name the package.
+        full = "pkg==1.0 \\\n    --hash=sha256:aaa \\\n    --hash=sha256:bbb\n"
+        for fixture, label in (
+            (
+                "pkg==1.0 \\\n    --hash=sha256:"
+                + "0" * 64
+                + " \\\n    --hash=sha256:bbb\n",
+                "replaced",
+            ),
+            ("pkg==1.0 \\\n    --hash=sha256:aaa\n", "deleted"),
+        ):
+            with self.subTest(label=label):
+                drift = hash_set_drift(lock_hash_sets(fixture), lock_hash_sets(full))
+                self.assertEqual(set(drift), {"pkg"})
+        self.assertEqual(hash_set_drift(lock_hash_sets(full), lock_hash_sets(full)), {})
+
+    def test_parser_comment_inline_and_continuation_hashes(self):
+        # PR195-delta1: a comment --hash must not inflate counts, an inline
+        # --hash belongs to its package (not in the spec), and an extras +
+        # marker continuation still parses to the bare == spec.
+        commented = (
+            "pkg==1.0 \\\n    --hash=sha256:aaa\n"
+            "    # via other --hash=sha256:not-real\n"
+        )
+        self.assertEqual(parse_requirement_pins(commented), {"pkg": "==1.0"})
+        self.assertEqual(lock_hash_counts(commented), {"pkg": 1})
+        self.assertEqual(lock_hash_sets(commented), {"pkg": {"sha256:aaa"}})
+        inline = "pkg==1.0 --hash=sha256:aaa\n"
+        self.assertEqual(parse_requirement_pins(inline), {"pkg": "==1.0"})
+        self.assertEqual(lock_hash_counts(inline), {"pkg": 1})
+        trailing = "pkg==1.0 --hash=sha256:aaa # --hash=sha256:not-real\n"
+        self.assertEqual(parse_requirement_pins(trailing), {"pkg": "==1.0"})
+        self.assertEqual(lock_hash_counts(trailing), {"pkg": 1})
+        continued = (
+            'Django[argon2]==6.1.4 ; sys_platform == "win32" \\\n'
+            "    --hash=sha256:ccc\n"
+        )
+        self.assertEqual(parse_requirement_pins(continued), {"django": "==6.1.4"})
+        self.assertEqual(lock_hash_sets(continued), {"django": {"sha256:ccc"}})
+
+    def test_parser_malformed_lines_fail_loudly(self):
+        # PR195-delta1: silently skipping a line could hide a missing pin;
+        # headers/comments stay valid, everything else unparsable raises.
+        for fixture in (
+            "!!!not-a-requirement\n",
+            "    --hash=sha256:orphan\npkg==1.0\n",
+            "-r requirements.in\npkg==1.0\n",
+            "pkg==1.0\npkg==2.0\n",
+            "    stray-continuation\npkg==1.0\n",
+        ):
+            with self.subTest(fixture=fixture.splitlines()[0].strip()):
+                with self.assertRaises(AssertionError):
+                    parse_requirement_pins(fixture)
 
 
 class FrontDoorRunbookTests(SimpleTestCase):

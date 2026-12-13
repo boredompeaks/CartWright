@@ -1239,19 +1239,12 @@ def verify_payment(request):
                 "verify_payment",
             ),
         )
-        # Notification intent is written as an outbox row here, so no SMTP
-        # socket opens; a failed enqueue is swallowed since money is captured.
-        try:
-            notifications.enqueue(
-                AuditEvent.EventType.ORDER_PAID,
-                {"order": order},
-            )
-        except Exception:
-            logger.exception(
-                "order.paid notification enqueue failed; payment stays "
-                "confirmed order=%s",
-                order.id,
-            )
+        # Durable intent first, then enqueue (issue #110 R2): a failed
+        # enqueue stays replayable and never rolls back this capture.
+        notifications.enqueue_durable(
+            AuditEvent.EventType.ORDER_PAID,
+            {"order": order},
+        )
 
     return Response(
         {

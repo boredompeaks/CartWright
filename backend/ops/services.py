@@ -224,6 +224,27 @@ def _notification_pipeline_healthy() -> bool:
     return claimable.count() <= limit
 
 
+def notifications_dead_letter_count() -> int:
+    """Dead outbox rows + dead durable intents (issue #110 R3, reported only)."""
+    from common.models import NotificationIntent, NotificationOutbox
+
+    return (
+        NotificationOutbox.objects.filter(status=NotificationOutbox.Status.DEAD).count()
+        + NotificationIntent.objects.filter(
+            status=NotificationIntent.Status.DEAD
+        ).count()
+    )
+
+
+def notifications_pending_intent_count() -> int:
+    """Pending durable intents awaiting replay (PR194-delta1, reported only)."""
+    from common.models import NotificationIntent
+
+    return NotificationIntent.objects.filter(
+        status=NotificationIntent.Status.PENDING
+    ).count()
+
+
 def get_health() -> dict:
     """Cheap checks only — no network calls, safe to poll."""
     from cart.models import Cart
@@ -255,6 +276,12 @@ def get_health() -> dict:
     # Staff-only (not whitelisted public); skipped when DB down, already degraded.
     checks["notification_outbox_healthy"] = (
         _notification_pipeline_healthy() if checks["database"] else False
+    )
+    checks["notification_dead_letters"] = (
+        notifications_dead_letter_count() if checks["database"] else 0
+    )
+    checks["notification_pending_intents"] = (
+        notifications_pending_intent_count() if checks["database"] else 0
     )
     if checks["database"]:
         low_stock = (

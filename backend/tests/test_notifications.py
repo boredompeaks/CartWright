@@ -233,12 +233,16 @@ class OrderPaidProofEventTests(ApiTestCase):
         self.assertIn("499.99", message.body)
 
     def test_enqueue_failure_does_not_break_the_payment(self):
+        # Issue #110 R2: the failure is logged on common.notifications and
+        # the intent stays PENDING for replay (never lost, never rolled back).
+        from common.models import NotificationIntent
+
         with mock.patch.object(
             notifications,
             "enqueue",
             side_effect=RuntimeError("outbox unavailable"),
         ):
-            with self.assertLogs("orders.views.payment", level="ERROR"):
+            with self.assertLogs("common.notifications", level="ERROR"):
                 res = self._pay()
         self.assertEqual(res.status_code, 200, res.data)
         order = Order.objects.get(pk=res.data["order_id"])
@@ -249,6 +253,8 @@ class OrderPaidProofEventTests(ApiTestCase):
             ).exists()
         )
         self.assertEqual(NotificationOutbox.objects.count(), 0)
+        intent = NotificationIntent.objects.get(event_type="order.paid")
+        self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
         self.assertEqual(len(mail.outbox), 0)
 
 
