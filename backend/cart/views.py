@@ -1,4 +1,5 @@
 from django.db import IntegrityError, transaction
+from django.db.models import F
 from django.views.decorators.csrf import ensure_csrf_cookie
 from rest_framework import status
 from rest_framework.decorators import (
@@ -179,6 +180,7 @@ def cart_detail(request):
         # existing line; any other variant mints its own line.
         lines = CartItem.objects.filter(cart=cart, product=product)
         cart_item = None
+        quantity_applied = False  # PR198-delta2: adoption already added qty.
         if explicit_variant:
             cart_item = lines.filter(variant=variant).first()
             if cart_item is None:
@@ -189,16 +191,18 @@ def cart_detail(request):
                         {"error": "Not enough stock"},
                         status=status.HTTP_400_BAD_REQUEST,
                     )
-                # PR198-delta1: conditional adoption is atomic; a lost race re-evaluates below.
+                # PR198-delta2: one UPDATE sets variant+qty, so no torn read.
                 try:
                     with transaction.atomic():
                         adopted = lines.filter(
                             pk=cart_item.pk, variant__isnull=True
-                        ).update(variant=variant)
+                        ).update(variant=variant, quantity=F("quantity") + quantity)
                 except IntegrityError:
                     adopted = False
                 if not adopted:
                     cart_item = None
+                else:
+                    quantity_applied = True
         else:
             cart_item = lines.filter(variant__isnull=True).first()
             if cart_item is None and lines.count() == 1:
@@ -239,7 +243,8 @@ def cart_detail(request):
             cart_item.quantity = new_quantity
             if explicit_variant:
                 cart_item.variant = variant
-            cart_item.save()
+            if not quantity_applied:
+                cart_item.save()
 
         serializer = CartSerializer(cart)
 
