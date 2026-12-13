@@ -134,6 +134,8 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    # Registers the pg_trgm similarity lookups catalogue search uses on PG.
+    "django.contrib.postgres",
     "rest_framework",
     # Token tables behind refresh rotation, logout and session invalidation.
     "rest_framework_simplejwt.token_blacklist",
