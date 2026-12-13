@@ -238,6 +238,13 @@ def adapter_shipping_amount(*, postal_code, weight_grams, cod=False):
                 )
                 continue
             quote = adapter.quote(postal_code, weight_grams, cod=cod)
+            # Quantized inside the try: a garbage price from a misbehaving
+            # adapter falls back to the static rate, never a 500 here.
+            # quantize() accepts NaN silently, so finiteness is checked too.
+            amount = quantize_money(quote.price)
+            if not amount.is_finite():
+                raise ValueError(f"adapter returned non-finite price {quote.price!r}")
+            return amount
         except ShippingProviderUnavailable:
             logger.warning(
                 "Shipping adapter %r unreachable for %s; static rate stands",
@@ -253,7 +260,6 @@ def adapter_shipping_amount(*, postal_code, weight_grams, cod=False):
                 postal_code,
             )
             continue
-        return quantize_money(quote.price)
     return None
 
 
