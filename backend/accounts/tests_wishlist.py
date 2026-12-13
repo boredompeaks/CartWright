@@ -177,9 +177,7 @@ class WishlistApiTests(ApiTestCase):
         second = _rows().create(user=self.user, product=self.p2)
         self.assertLess(first.pk, second.pk)
         # Backdate the later row: added_at order now disagrees with id order.
-        _rows().filter(pk=second.pk).update(
-            added_at=first.added_at - timedelta(days=1)
-        )
+        _rows().filter(pk=second.pk).update(added_at=first.added_at - timedelta(days=1))
         listed = self.client.get(self.LIST)
         self.assertEqual(_listed_ids(listed), [self.p2.id, self.p1.id])
         # Equal added_at falls back to id order (the total-order tiebreaker).
