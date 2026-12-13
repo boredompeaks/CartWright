@@ -172,6 +172,25 @@ class CatalogueSearchTrgmTests(ApiTestCase):
                     ],
                 )
 
+    def test_in_stock_includes_sellable_one(self):
+        # Boundary: sellable EXACTLY 1 (active variant stock=1, legacy
+        # column 10) is in stock — a `> 1` filter would wrongly drop it,
+        # while Oud at sellable 0 stays excluded in the same literal list.
+        p_one = self.make_product(
+            name="Solo Amber",
+            category="Woody",
+            price="120.00",
+            stock=10,
+            description="A single amber vial.",
+            size=50,
+        )
+        p_one.variants.update(stock=1)
+        _res, ids = self._ids({"in_stock": "true"})
+        self.assertEqual(
+            ids,
+            [p_one.id, self.p_legacy.id, self.p_jasmine.id, self.p_rose.id],
+        )
+
     def test_size_matches_product_size_or_variant_size(self):
         _res, ids = self._ids({"size": "75"})
         self.assertEqual(ids, [self.p_legacy.id])
