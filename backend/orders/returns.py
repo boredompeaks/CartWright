@@ -77,7 +77,10 @@ class ReturnTransition:
 TransitionHook = Callable[[ReturnTransition], None]
 
 # Phase -> target status -> hooks. A ``None`` key receives every status.
-_HOOKS = {"before_save": {}, "after_save": {}}
+_HOOKS: dict[str, dict[str | None, list[TransitionHook]]] = {
+    "before_save": {},
+    "after_save": {},
+}
 
 
 def register_transition_hook(to_status, hook, *, phase="before_save"):

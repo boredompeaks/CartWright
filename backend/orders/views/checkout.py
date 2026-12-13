@@ -205,7 +205,7 @@ def _order_lines(cart_items):
     resolves to the product's sole active variant — the same resolution
     the snapshot applies — so a replayed legacy cart still matches the
     order it placed."""
-    cache = {}
+    cache: dict[int, int | None] = {}
     triples = []
     for item in cart_items:
         variant_id = item.variant_id

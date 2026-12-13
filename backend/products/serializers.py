@@ -189,6 +189,29 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         # checkout sellable stock, so any active per-name stock change
         # (add/remove/retire included) requires inventory.adjust.
         variants = attrs.get("variants")
+        # #187 F3: a submitted product-level price routes to the sole
+        # ACTIVE variant in update() (retired rows do not count; a
+        # variant-less product keeps the legacy column). When variant
+        # rows exist but the active count is not exactly one there is
+        # no unambiguous destination, so refuse here — before any
+        # write — instead of returning 200 with the price unchanged.
+        # A submitted ``variants`` set carries its own prices and wins.
+        if (
+            self.instance is not None
+            and variants is None
+            and "price" in attrs
+            and self.instance.variants.filter(is_active=True).count() != 1
+            and self.instance.variants.exists()
+        ):
+            raise serializers.ValidationError(
+                {
+                    "price": (
+                        "Price can only be set directly when the product "
+                        "has exactly one active variant; set variant "
+                        "prices instead."
+                    )
+                }
+            )
         if self.instance is not None and variants is not None:
             existing = {
                 variant.name.strip().lower(): variant

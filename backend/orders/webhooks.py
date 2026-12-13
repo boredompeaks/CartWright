@@ -12,6 +12,8 @@ return may refund instead of being refunded twice."""
 import hashlib
 import json
 import logging
+from collections.abc import Callable
+from typing import Any, cast
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
@@ -187,7 +189,7 @@ def _clean_stored_entity(entity, fields=_STORED_ENTITY_FIELDS):
 
 def _minimised_payload(body):
     """Stored copy: whitelisted entity fields, capped at the byte bound."""
-    minimised = {}
+    minimised: dict[str, Any] = {}
     event_name = body.get("event")
     if isinstance(event_name, str) and event_name:
         minimised["event"] = event_name[:_STORED_PAYLOAD_STRING_MAX_LENGTH]
@@ -219,13 +221,13 @@ def _minimised_payload(body):
     if len(serialized) <= PAYMENT_EVENT_PAYLOAD_MAX_BYTES:
         return minimised
 
-    skeleton = {}
+    skeleton: dict[str, Any] = {}
     if "event" in minimised:
         skeleton["event"] = minimised["event"]
     skeleton_payload = {}
     for name, fields in _SKELETON_ENTITY_FIELDS.items():
         entity = stored_payload.get(name, {}).get("entity", {})
-        kept = {}
+        kept: dict[str, Any] = {}
         for field in fields:
             value = entity.get(field)
             if value is None or value == "":
@@ -398,7 +400,9 @@ def _apply_captured(event, body):
     currency = payment.get("currency")
     captured_currency = currency if isinstance(currency, str) else ""
     amount = _store_money(payment.get("amount"), captured_currency)
-    target_status = status_for_payment(PAYMENT_CAPTURED)
+    # "captured" maps to a status in the table; cast keeps a future ``None``
+    # flowing into transition_allowed's refusal rather than changing runtime.
+    target_status = cast(str, status_for_payment(PAYMENT_CAPTURED))
     # An oversized reference is refused like any other unbindable one, keeping
     # no reference rather than a truncated one.
     oversized_reference = not _fits(gateway_payment_id, "gateway_payment_id")
@@ -1062,7 +1066,7 @@ def _apply_refunded(event, body):
 # total or return REFUSED: raising rolls back the whole delivery (the
 # PaymentEvent row included), so the provider redelivers and a fixed handler
 # can then succeed.
-WEBHOOK_HANDLERS = {}
+WEBHOOK_HANDLERS: dict[str, Callable[..., Any]] = {}
 
 
 def register_webhook_handler(event_type, handler):

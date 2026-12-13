@@ -1290,7 +1290,7 @@ def _settle_refund(
             # task: PR193-delta4 -- one-to-one pairing: a gateway-id match,
             # else a keyless echo of equal amount created while the
             # reservation was live (the _echo_candidate lineage window).
-            used_echo_pks = set()
+            used_echo_pks: set[int] = set()
             represented_pks = set()
             for pending in pending_others:
                 gw = pending.gateway_refund_id or None
