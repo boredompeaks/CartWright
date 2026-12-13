@@ -307,3 +307,104 @@ class CartVariantRaceTests(TransactionTestCase):
                 set(during), {(None, 2), (self.variant_a.id, 3)}, during
             )
             self.assertEqual(self._lines(), [(self.variant_a.id, 3)])
+
+    def test_patch_between_lookup_and_adoption_cannot_exceed_stock(self):
+        # PR198-delta3: PATCH commits between lookup and adoption UPDATE;
+        # the locked qty must gate the F() increment (never 201 over stock).
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL for two-connection contention")
+        self._reset_lines()
+        self.variant_a.stock = 5
+        self.variant_a.save(update_fields=["stock"])
+        legacy = self._line(None, 2)
+        original = cart_views._cart_available
+        state = threading.local()
+        window_open = threading.Event()
+
+        def slow_available(product, variant):
+            state.calls = getattr(state, "calls", 0) + 1
+            if threading.current_thread().name == "writer" and state.calls == 2:
+                window_open.set()
+                time.sleep(0.4)
+            return original(product, variant)
+
+        outcome = {}
+
+        def writer():
+            close_old_connections()
+            try:
+                client = APIClient()
+                client.force_authenticate(user=self.user)
+                with patch.object(cart_views, "_cart_available", slow_available):
+                    response = client.post(
+                        "/api/cart/",
+                        {
+                            "product_id": self.product.id,
+                            "variant_id": self.variant_a.id,
+                            "quantity": 1,
+                        },
+                        format="json",
+                    )
+                outcome["add"] = (response.status_code, response.data.get("error"))
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=writer, name="writer")
+        thread.start()
+        self.assertTrue(window_open.wait(timeout=10), "window never opened")
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+        patch_response = client.patch(
+            f"/api/cart/{legacy.id}/", {"quantity": 5}, format="json"
+        )
+        thread.join(timeout=30)
+        close_old_connections()
+        self.assertEqual(patch_response.status_code, 200, patch_response.data)
+        self.assertEqual(outcome.get("add"), (400, "Not enough stock"), outcome)
+        self.assertEqual(self._lines(), [(None, 5)])
+
+    def test_three_same_variant_adds_adopting_legacy_line_keep_every_unit(self):
+        # PR198-delta3: loser refetch-merges must not lose a unit (P3).
+        for _ in range(5):
+            self._reset_lines()
+            self._line(None, 2)
+            payload = {
+                "product_id": self.product.id,
+                "variant_id": self.variant_a.id,
+                "quantity": 1,
+            }
+            results = self._race(
+                [
+                    lambda client: client.post("/api/cart/", payload, format="json"),
+                    lambda client: client.post("/api/cart/", payload, format="json"),
+                    lambda client: client.post("/api/cart/", payload, format="json"),
+                ]
+            )
+            self.assertEqual(results, [(201, None)] * 3, results)
+            self.assertEqual(self._lines(), [(self.variant_a.id, 5)])
+
+    def test_three_same_variant_adds_never_exceed_variant_stock(self):
+        # PR198-delta3: locked recheck caps concurrent merges at stock.
+        self.variant_a.stock = 4
+        self.variant_a.save(update_fields=["stock"])
+        for _ in range(3):
+            self._reset_lines()
+            self._line(None, 2)
+            payload = {
+                "product_id": self.product.id,
+                "variant_id": self.variant_a.id,
+                "quantity": 1,
+            }
+            results = self._race(
+                [
+                    lambda client: client.post("/api/cart/", payload, format="json"),
+                    lambda client: client.post("/api/cart/", payload, format="json"),
+                    lambda client: client.post("/api/cart/", payload, format="json"),
+                ]
+            )
+            self.assertEqual(
+                sorted(code for code, _ in results), [201, 201, 400], results
+            )
+            loser = next(entry for entry in results if entry[0] == 400)
+            self.assertEqual(loser[1], "Not enough stock", results)
+            self.assertEqual(self._lines(), [(self.variant_a.id, 4)])

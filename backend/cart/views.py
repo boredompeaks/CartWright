@@ -191,12 +191,31 @@ def cart_detail(request):
                         {"error": "Not enough stock"},
                         status=status.HTTP_400_BAD_REQUEST,
                     )
-                # PR198-delta2: one UPDATE sets variant+qty, so no torn read.
+                # PR198-delta3: locked qty gates F() (+delta2 one UPDATE, no torn read).
                 try:
                     with transaction.atomic():
-                        adopted = lines.filter(
-                            pk=cart_item.pk, variant__isnull=True
-                        ).update(variant=variant, quantity=F("quantity") + quantity)
+                        locked = (
+                            lines.select_for_update()
+                            .filter(pk=cart_item.pk, variant__isnull=True)
+                            .first()
+                        )
+                        if (
+                            locked is not None
+                            and locked.quantity + quantity
+                            > _cart_available(product, variant)
+                        ):
+                            return Response(
+                                {"error": "Not enough stock"},
+                                status=status.HTTP_400_BAD_REQUEST,
+                            )
+                        adopted = locked is not None and bool(
+                            lines.filter(pk=locked.pk, variant__isnull=True).update(
+                                variant=variant, quantity=F("quantity") + quantity
+                            )
+                        )
+                        if adopted:
+                            cart_item.quantity = locked.quantity + quantity
+                            cart_item.variant = variant
                 except IntegrityError:
                     adopted = False
                 if not adopted:
@@ -233,7 +252,12 @@ def cart_detail(request):
             refusal = _line_variant_unavailable(product, gate_variant)
             if refusal is not None:
                 return refusal
-            new_quantity = cart_item.quantity + quantity
+            # PR198-delta3: adoption already folded qty into the locked row.
+            new_quantity = (
+                cart_item.quantity
+                if quantity_applied
+                else cart_item.quantity + quantity
+            )
 
             if new_quantity > _cart_available(product, gate_variant):
                 return Response(
@@ -244,7 +268,26 @@ def cart_detail(request):
             if explicit_variant:
                 cart_item.variant = variant
             if not quantity_applied:
-                cart_item.save()
+                # PR198-delta3: locked recheck + F() so merges lose no unit.
+                with transaction.atomic():
+                    locked = (
+                        CartItem.objects.select_for_update()
+                        .filter(pk=cart_item.pk)
+                        .first()
+                    )
+                    if locked is None:
+                        cart_item.save()
+                    elif locked.quantity + quantity > _cart_available(
+                        product, gate_variant
+                    ):
+                        return Response(
+                            {"error": "Not enough stock"},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    else:
+                        CartItem.objects.filter(pk=locked.pk).update(
+                            quantity=F("quantity") + quantity
+                        )
 
         serializer = CartSerializer(cart)
 
