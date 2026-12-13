@@ -1,0 +1,214 @@
+# Alert rules for the optional monitoring overlay. Delivery: Alertmanager
+# (full profile, webhook receiver) for Prometheus alerts; Uptime Kuma +
+# Netdata notifications in the core profile. Every metric below was
+# verified against the pinned exporter images in docker-compose.monitoring.yml.
+groups:
+  - name: cartwright-availability
+    rules:
+      - alert: TargetDown
+        expr: up == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} target {{ $labels.instance }} is down"
+          action: "Check the service on the host (compose ps/logs); if it is an exporter, check the thing it exports before restarting blindly."
+
+      - alert: NetdataUnreachable
+        expr: up{job="netdata"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Netdata scrape failing -- host/container view is blind"
+          action: "docker compose -f docker-compose.monitoring.yml logs netdata; nodes/exporters still cover host+containers via Prometheus."
+
+      - alert: ProbeFailing
+        expr: probe_success == 0
+        for: 3m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} is failing its probe"
+          action: "Open the target: /health/ failing means the app is degraded -- check backend logs and db/redis reachability first."
+
+      - alert: SlowProbe
+        expr: probe_duration_seconds > 3
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} is slow ({{ $value }}s)"
+          action: "Correlate with host load/memory; a slow /health/ usually means db saturation, not network."
+
+      - alert: ScrapeSlow
+        expr: scrape_duration_seconds > 20
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Scraping {{ $labels.job }} took {{ $value }}s"
+          action: "Exporter or target is overloaded; check that CPU limits are not starving it before raising caps."
+
+  - name: cartwright-host
+    rules:
+      - alert: HostMemoryLow
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "Host memory below 10% available on the 4 GB box"
+          action: "Find the consumer (cadvisor panel / docker stats). App is uncapped upstream -- this alert is its budget guard."
+
+      - alert: HostMemoryPressure
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.20
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Host memory below 20% available"
+          action: "Watch for 30m; start reclaiming (restart the largest non-app container) before it goes critical."
+
+      - alert: HostSwapPressure
+        expr: node_memory_SwapTotal_bytes > 0 and 1 - node_memory_SwapFree_bytes / node_memory_SwapTotal_bytes > 0.25
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Swap more than 25% used -- host is thrashing"
+          action: "Memory pressure is real, not cache. Identify the consumer; monitoring services have memswap=memory and cannot be the swap source beyond their caps."
+
+      - alert: HostDiskHigh
+        expr: node_filesystem_avail_bytes{mountpoint="/", fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes{mountpoint="/", fstype!~"tmpfs|overlay"} < 0.15
+        for: 15m
+        labels: { severity: critical }
+        annotations:
+          summary: "Root filesystem more than 85% full"
+          action: "docker system df; prune dangling images/build cache first -- never the postgres volume."
+
+      - alert: HostDiskCritical
+        expr: node_filesystem_avail_bytes{mountpoint="/", fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes{mountpoint="/", fstype!~"tmpfs|overlay"} < 0.05
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Root filesystem more than 95% full -- writes will fail"
+          action: "Free space now (see HostDiskHigh); a full disk takes Postgres down with it."
+
+      - alert: HostDiskFillForecast
+        expr: predict_linear(node_filesystem_avail_bytes{mountpoint="/", fstype!~"tmpfs|overlay"}[6h], 86400) < 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "Disk projected empty within 24h at current fill rate"
+          action: "Find what is growing (logs are capped; look at volumes/images); schedule cleanup before HostDiskHigh fires."
+
+      - alert: HostLoadHigh
+        expr: node_load1 > 2 * count(node_cpu_seconds_total{mode="cpu"})
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "Host load1 above 2x CPU count for 15m"
+          action: "Correlate with cadvisor CPU panel; a runaway worker/backend is the usual cause on this box."
+
+      - alert: HostOOMKill
+        expr: increase(node_vmstat_oom_kill[10m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Kernel OOM kill in the last 10m"
+          action: "dmesg | grep -i oom identifies the victim. Something exceeded the whole-box budget -- check the app allowance first."
+
+  - name: cartwright-services
+    rules:
+      - alert: PostgresDown
+        expr: pg_up == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Postgres exporter cannot reach the database"
+          action: "Check db container health and POSTGRES_* in monitoring/.env; exporter down and db down look identical here -- separate them with docker ps."
+
+      - alert: PostgresConnectionsHigh
+        expr: sum(pg_stat_activity_count) > 80
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Postgres connections above 80"
+          action: "Look for leaked/idle-in-transaction backends (pg_stat_activity panel); Celery workers holding connections are the usual suspect."
+
+      - alert: PostgresLocksWaiting
+        expr: sum(pg_locks_count{granted="false"}) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Postgres locks are waiting"
+          action: "Find the blocking backend before killing anything; a long transaction is usually holding the lock."
+
+      - alert: PostgresDeadlocks
+        expr: sum(increase(pg_stat_database_deadlocks[1h])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Postgres deadlocks in the last hour"
+          action: "One deadlock is noise to log; a pattern means lock ordering changed in a query path -- check recent deploys."
+
+      - alert: PostgresCacheHitLow
+        expr: 1 - (sum(rate(pg_stat_database_blks_hit[5m])) / clamp_min(sum(rate(pg_stat_database_blks_hit[5m])) + sum(rate(pg_stat_database_blks_read[5m])), 0.001)) < 0.90
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "Postgres buffer-cache hit ratio below 90%"
+          action: "Working set outgrew shared_buffers or a full scan crept in; check the slowest queries before tuning memory."
+
+      - alert: RedisDown
+        expr: redis_up == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Redis exporter cannot reach Redis"
+          action: "Check the redis container; if Redis is down the Celery broker is down too -- treat as app-critical, not monitoring noise."
+
+      - alert: RedisMemoryHigh
+        expr: redis_memory_max_bytes > 0 and redis_memory_used_bytes / redis_memory_max_bytes > 0.85
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Redis above 85% of maxmemory"
+          action: "Evictions follow soon after. Check key growth (queue backlog?) before raising maxmemory on a 4 GB box."
+
+      - alert: RedisEvictions
+        expr: increase(redis_evicted_keys_total[10m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Redis is evicting keys"
+          action: "Evicted broker/cache keys mean lost Celery messages or cold caches; find what is filling Redis."
+
+      - alert: RedisHitRatioLow
+        expr: sum(rate(redis_keyspace_hits_total[5m])) / clamp_min(sum(rate(redis_keyspace_hits_total[5m])) + sum(rate(redis_keyspace_misses_total[5m])), 0.001) < 0.80
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "Redis keyspace hit ratio below 80%"
+          action: "Cache is thrashing or the working set moved; correlate with RedisMemoryHigh before adding memory."
+
+      - alert: RedisLatencyHigh
+        expr: max(redis_latency_percentiles_usec{quantile="0.99"}) > 50000
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Redis p99 latency above 50ms"
+          action: "Usually host CPU/memory pressure, not Redis itself; check HostLoadHigh/HostMemoryLow first."
+
+      - alert: ContainerOOM
+        expr: increase(container_oom_events_total[10m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Container {{ $labels.id }} was OOM-killed"
+          action: "The container hit its own limit (or the box's). Raise the cap only if the service is innocent; monitoring caps are deliberate."
+
+      - alert: ContainerRestartLoop
+        expr: changes(container_start_time_seconds[15m]) > 1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Container {{ $labels.id }} restarted more than once in 15m"
+          action: "docker logs for the restart reason; a crash-looping app container is a rollback candidate via deploy_guard.sh."
+
+  - name: cartwright-recording
+    interval: 30s
+    rules:
+      - record: instance:node_memory_available:ratio
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes
+      - record: container:memory_usage_bytes:sum_by_id
+        expr: sum by (id) (container_memory_usage_bytes{id!=""})

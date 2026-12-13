@@ -1,0 +1,156 @@
+# Monitoring overlay -- runbook
+
+Optional observability for a single Cartwright host. A separate compose
+project (`cartwright-monitoring`) that joins the app network read-only: it
+never modifies or restarts app containers, and app startup never waits on it
+(app compose has no dependency on this project).
+
+## Resource budget (4 GB host, limits not usage)
+
+The app stack in `docker-compose.yml` carries **no** limits upstream, so the
+host reserve below is its allowance; monitoring caps are sized to leave it.
+
+| Allowance | MB (memory limit sum) |
+|---|---|
+| Host OS + app allowance (reserved headroom) | 2560 |
+| `core`: netdata 256 + uptime-kuma 192 | 448 |
+| `full` adds: prometheus 384, grafana 256, alertmanager 64, node-exporter 64, cadvisor 128, postgres-exporter 64, redis-exporter 64, blackbox-exporter 64 | 1088 |
+| **Total** | **4096** |
+
+Every service also has a CPU cap (caps, not reservations -- deliberately
+summed past core count), `memswap_limit` equal to its memory limit (no swap
+blowup), `pids_limit`, bounded `nofile` ulimit, and rotated json-file logs
+(10m x 2). Persistence is bounded too: Prometheus TSDB retention is 7d **and**
+512MB (whichever hits first), Netdata runs RAM-mode with a 32MB page cache,
+Grafana logs sit on a 32MB tmpfs. Monitoring therefore cannot fill the disk
+or starve the app into OOM -- it can only be OOM-killed itself, which is the
+point of the caps. Host memory/disk alerts below guard the app allowance.
+
+## Quick start
+
+```bash
+cp monitoring/.env.example monitoring/.env   # fill POSTGRES_PASSWORD, GRAFANA_PASSWORD, ALERTMANAGER_WEBHOOK_URL
+docker compose -f docker-compose.monitoring.yml --env-file monitoring/.env --profile core up -d
+# full metrics fabric (always pair with core: Prometheus scrapes Netdata):
+docker compose -f docker-compose.monitoring.yml --env-file monitoring/.env \
+  --profile core --profile full up -d
+```
+
+UIs publish on `127.0.0.1` only -- reach them through an SSH tunnel, never
+by opening firewall ports:
+
+```bash
+ssh -L 19999:127.0.0.1:19999 -L 3001:127.0.0.1:3001 -L 3000:127.0.0.1:3000 user@host
+```
+
+- Netdata <http://localhost:19999> | Uptime Kuma <http://localhost:3001> (create admin on first load) | Grafana <http://localhost:3000>
+
+## The metrics fabric (all config in git)
+
+| Layer | Source | Covered by |
+|---|---|---|
+| Host cpu/mem incl. NUMA `node_memory_numa_*`, disk, load, vmstat OOM kills | node-exporter (meminfo_numa collector on; single-node box just gets `node="0"`) | Prometheus job `node`, Netdata job |
+| Containers cpu/mem/net/oom-events/restarts | cadvisor (`--docker_only`, no host systemd noise) | job `cadvisor` |
+| Postgres connections/locks/cache-hits/deadlocks/txn rates | postgres-exporter | job `postgres` |
+| Redis memory/evictions/hit-ratio/latency | redis-exporter | job `redis` |
+| App reachability | blackbox probes: `backend:8000/health/`, public storefront, TCP `db:5432`/`redis:6379`, SMTP banner | jobs `blackbox-http/tcp/smtp` |
+| Netdata itself | its `/api/v1/allmetrics?format=prometheus` endpoint | job `netdata` (Grafana scrapes Prometheus, which scrapes Netdata) |
+| Monitoring self-health | Prometheus/Grafana/Alertmanager health endpoints are scraped jobs; Uptime Kuma watches them from outside Prometheus (see checklist) | jobs `prometheus`/`alertmanager` + Kuma |
+
+Grafana is config-as-code: datasource (uid `prometheus`, pinned) and the
+"Cartwright host & containers" dashboard (host CPU/MEM/NUMA/disk/load,
+container CPU/MEM/OOM/restarts, Postgres, Redis, probe status, Netdata-up)
+are provisioned from `monitoring/grafana/` -- nothing that matters lives
+only in Grafana's DB. Alertmanager (`full` only, 64MB) routes `severity=
+critical` alerts (OOM kills, disk >=85/95%, target/probe down) to the
+env-driven `ALERTMANAGER_WEBHOOK_URL`; the receiver must be reachable from
+the internal monitoring network (an internet webhook needs a deliberate
+egress move for that one service -- documented, not silent).
+
+## Uptime Kuma monitors (click-ops checklist -- Kuma has no file config)
+
+Create these exactly; Kuma is core profile's alert path and the watcher of
+the watchers. Internal names resolve because Kuma is on the app network:
+
+1. HTTP `http://backend:8000/health/` -- the app itself
+2. HTTP `http://prometheus:9090/-/healthy` -- Prometheus (self)
+3. HTTP `http://grafana:3000/api/health` -- Grafana (self)
+4. HTTP `http://netdata:19999/api/v1/info` -- Netdata (self)
+5. HTTP `http://alertmanager:9093/-/healthy` -- Alertmanager (full only)
+6. HTTP `https://<public-storefront>/` -- outside-in view
+7. TCP `db:5432`, TCP `redis:6379`, TCP `<smtp-host>:587`
+8. Push monitor for Celery beat (curl its push URL from a beat task/cron) --
+   a dead beat is invisible to `/health/`
+9. Notifications: email/Telegram/Slack/webhook in Settings.
+
+## Alerts (`monitoring/prometheus/alerts.yml`, validated by promtool + contract tests)
+
+| Group | Alerts | First response |
+|---|---|---|
+| Availability | TargetDown, NetdataUnreachable, ProbeFailing, SlowProbe, ScrapeSlow | `docker ps`/logs for the named target; separate exporter-down from service-down before restarting anything |
+| Host | HostMemoryLow (<10% avail), HostMemoryPressure (<20%), HostSwapPressure (>25% swap), HostDiskHigh (>=85%), HostDiskCritical (>=95%), HostDiskFillForecast (empty <24h at fill rate), HostLoadHigh (>2x cores), HostOOMKill | cadvisor panel / `docker stats` to find the consumer; prune images/build cache for disk -- never the postgres volume |
+| Services | PostgresDown, ConnectionsHigh, LocksWaiting, Deadlocks, CacheHitLow; RedisDown, MemoryHigh, Evictions, HitRatioLow, LatencyHigh; ContainerOOM, ContainerRestartLoop | DB/Redis/blk: check the service container first; container OOM/restart-loop on an app service is a deploy_guard rollback candidate |
+
+## Rollback: deploy_guard.sh trigger chain
+
+`scripts/deploy_guard.sh` deploys a digest- or explicit-tag-pinned candidate
+(never `:latest`/bare -- refused, exit 2), requires the rollback target to
+differ, pre-checks both images resolve, holds an `flock` single-deploy lock,
+then: compose `--wait` health -> sustained `/health/` (3 consecutive probes
+spaced 10s, bounded deadline) -> only then exit 0. Any failure re-deploys
+the previously-recorded-good image (captured from the running backend if
+`PREVIOUS_IMAGE` is unset; capture failure = refuse, exit 2) and exits 1 with
+a loud `DEPLOY_GUARD_ROLLBACK_COMPLETE` / `_UNHEALTHY` / `_FAILED` log line.
+`--dry-run` validates and prints the plan without touching anything.
+
+```bash
+CARTWRIGHT_IMAGE=ghcr.io/...:v0.2.0@sha256:<digest> \
+PREVIOUS_IMAGE=ghcr.io/...:v0.1.0@sha256:<digest> \
+  scripts/deploy_guard.sh            # add --dry-run to rehearse
+```
+
+**Manual rollback (guard bypassed/unavailable):** set the deployment image
+back to the recorded-good digest from the last green deploy (the digest in
+the guard log / registry), then `docker compose up -d --wait backend worker
+beat` and confirm `/health/` answers three times spaced 10s apart. Do not
+roll forward onto a mutable tag to "fix" it.
+
+## Security notes
+
+- Only loopback ports are published; use SSH tunnels. Prometheus and
+  Alertmanager publish nothing at all.
+- Monitoring network is `internal: true` (no egress). Documented egress
+  exceptions via the app segment: Netdata (notifications/cloud if enabled --
+  disabled in shipped conf), Kuma (notification providers, public monitors),
+  blackbox (public storefront/SMTP probes), exporters (app reachability).
+- Straitjacket per service: read-only rootfs + tmpfs where writable,
+  `cap_drop: ALL` (only Netdata `SYS_PTRACE` for process accounting and
+  cadvisor `SYS_ADMIN` for cgroupfs walks), `no-new-privileges`, non-root
+  user where the image supports it (Grafana/Prometheus/Alertmanager/
+  exporters; Netdata/Kuma/cadvisor entrypoints need their documented
+  exceptions -- cadvisor was previously `privileged: true`, now is not).
+- The Docker socket is mounted read-only into Netdata but socket access is
+  root-equivalent inside that container -- keep the UIs private.
+- All secrets are env-only (`monitoring/.env`): Grafana admin password is
+  `:?`-required, the Alertmanager webhook URL comes from the env via a
+  startup-rendered config template (v0.27 does not expand env vars itself).
+
+## Upgrades, restore, and clock sanity
+
+- Image pins are explicit tags in the compose file; upgrade = bump the tag,
+  `docker compose ... pull`, `up -d`, watch healthchecks. Nothing to migrate.
+- State lives in named volumes (`prometheus_data`, `grafana_data`,
+  `kuma_data`, `netdata_*`, `alertmanager_data`); dashboards/alerts/provisioning
+  are in git, so a lost Grafana volume rebuilds identically. Back up volumes
+  with the same host backup as `postgres_data` if you need history.
+- Keep host NTP sync healthy (`timedatectl`): every timestamp, retention
+  window, and `predict_linear` forecast above assumes sane host time.
+
+## Intentionally not included
+
+No HA/clustering, no second host, no external TSDB -- this is a single-box
+4GB overlay; if the host dies, monitoring dies with it (Kuma on-box cannot
+page about a dead box; point one Kuma monitor at a copy of its status URL
+from off-box if that matters). Django `/metrics` needs `django-prometheus`
+(a code change, separate PR; scrape job is commented in prometheus.yml).
+No Razorpay exporter exists; watch webhook failures in Sentry.
