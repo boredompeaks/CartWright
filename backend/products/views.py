@@ -3,20 +3,24 @@ from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.contrib.admin.models import ADDITION, CHANGE, DELETION
 from django.core.paginator import Paginator
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import (
     Case,
+    Count,
     Exists,
     F,
+    Max,
     Min,
     OuterRef,
     Prefetch,
     ProtectedError,
     Q,
+    Sum,
     When,
 )
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
 
 from common.audit import (
@@ -25,6 +29,7 @@ from common.audit import (
     model_field_changes,
 )
 from common.models import AuditEvent
+from common.money import quantize_money
 from common.permissions import (
     HasInventoryAdjust,
     HasProductsWriteOrReadOnly,
@@ -55,6 +60,142 @@ def _catalogue_queryset():
     )
 
 
+def _is_postgres():
+    return connection.vendor == "postgresql"
+
+
+def _apply_search(queryset, search):
+    """Substring search on every engine; on PostgreSQL the trigram
+    operators (``%%``/``%%>``, GIN-indexed) widen it to typo tolerance.
+    SQLite keeps the pre-F7 icontains semantics byte-for-byte."""
+    sku_match = Q(sku__icontains=search)
+    if _is_postgres():
+        sku_match |= Q(sku__trigram_similar=search)
+    sku_exists = Exists(
+        ProductVariant.objects.filter(product=OuterRef("pk"), is_active=True).filter(
+            sku_match
+        )
+    )
+    match = (
+        Q(name__icontains=search)
+        | Q(description__icontains=search)
+        | Q(category__icontains=search)
+        | sku_exists
+    )
+    if _is_postgres():
+        match |= (
+            Q(name__trigram_similar=search)
+            | Q(description__trigram_word_similar=search)
+            | Q(category__trigram_similar=search)
+        )
+    return queryset.filter(match)
+
+
+def _order_by_relevance(queryset, search):
+    from django.contrib.postgres.search import TrigramSimilarity
+
+    # Relevance weights: name 3, category 1, description 1 (SKU excluded:
+    # its variant join would fan rows out, so SKU-only hits rank last).
+    return queryset.annotate(
+        _relevance=(
+            3 * TrigramSimilarity(F("name"), search)
+            + TrigramSimilarity(F("category"), search)
+            + TrigramSimilarity(F("description"), search)
+        )
+    ).order_by("-_relevance", "id")
+
+
+def _apply_in_stock(queryset):
+    """``products.sellable_stock()`` as a query: active-variant stock sum,
+    or the legacy column for a variant-less product. No safety/hold
+    subtraction — that is ``available_to_sell``, a different truth."""
+    return queryset.annotate(
+        _sellable=Case(
+            When(_has_variants=False, then=F("stock")),
+            default=Sum("variants__stock", filter=Q(variants__is_active=True)),
+        )
+    ).filter(_sellable__gt=0)
+
+
+# ``products.size`` is a PositiveBigIntegerField, so its bound is the size bound.
+_MAX_SIZE = 9223372036854775807
+
+
+def _parse_size(raw):
+    """Whole-number sizes only: ``size`` matches ``products.size`` or an
+    active variant's integral ``size_value``; fractional values are a 400."""
+    # task: PR210-delta1 — list detail: common.errors only envelops
+    # list-valued field errors, so a bare string bypassed the envelope.
+    try:
+        value = Decimal(raw)
+    except (InvalidOperation, TypeError):
+        raise DRFValidationError({"size": ["must be a whole number"]}) from None
+    if (
+        not value.is_finite()
+        or value != value.to_integral_value()
+        or value < 0
+        or value > _MAX_SIZE
+    ):
+        raise DRFValidationError({"size": ["must be a whole number"]})
+    return int(value)
+
+
+def _apply_size(queryset, size):
+    return queryset.filter(
+        Q(size=size)
+        | Exists(
+            ProductVariant.objects.filter(
+                product=OuterRef("pk"),
+                is_active=True,
+                size_value=size,
+            )
+        )
+    )
+
+
+def _money_or_none(value):
+    return f"{quantize_money(value):f}" if value is not None else None
+
+
+def _facets_for(queryset):
+    """Facet counts over the filtered (pre-pagination) queryset.
+
+    Rebuilt from the filtered pks on a clean catalogue queryset: a
+    filter-only annotation (``_sellable``) otherwise leaks into the
+    GROUP BY and splits one category into one bucket per stock level.
+    """
+    filtered_ids = list(queryset.values_list("pk", flat=True))
+    queryset = _catalogue_queryset().filter(pk__in=filtered_ids)
+    # Distinct pk: the catalogue variant join (from_price) would otherwise
+    # count a multi-variant product once per variant row.
+    categories = [
+        {"value": row["category"], "count": row["count"]}
+        for row in queryset.values("category")
+        .annotate(count=Count("pk", distinct=True))
+        .order_by("category")
+    ]
+    bounds = queryset.aggregate(
+        min_price=Min("from_price"), max_price=Max("from_price")
+    )
+    sizes = set(queryset.values_list("size", flat=True))
+    variant_sizes = (
+        queryset.filter(variants__is_active=True, variants__size_value__isnull=False)
+        .values_list("variants__size_value", flat=True)
+        .distinct()
+    )
+    sizes.update(
+        int(value) for value in variant_sizes if value == value.to_integral_value()
+    )
+    return {
+        "categories": categories,
+        "price_bounds": {
+            "min": _money_or_none(bounds["min_price"]),
+            "max": _money_or_none(bounds["max_price"]),
+        },
+        "sizes": sorted(sizes),
+    }
+
+
 # task: T-20261206-001 — a product with no variant rows at all is the legacy
 # pre-V8 shape and stays publicly sellable; a product whose variants are all
 # inactive remains a 404, as before. Staff see every row.
@@ -80,19 +221,20 @@ def product_list(request):
         # in the catalogue either.
         products_data = _catalogue_queryset()
 
+        # Additive F7 params: only the documented truthy spellings filter;
+        # anything else is ignored, keeping pre-F7 requests byte-compatible.
+        in_stock = request.query_params.get("in_stock")
+        size_param = request.query_params.get("size")
+        facets_requested = request.query_params.get("facets") == "1"
+
         if search:
-            products_data = products_data.filter(
-                Q(name__icontains=search)
-                | Q(description__icontains=search)
-                | Q(category__icontains=search)
-                | Exists(
-                    ProductVariant.objects.filter(
-                        product=OuterRef("pk"),
-                        is_active=True,
-                        sku__icontains=search,
-                    )
-                )
-            )
+            products_data = _apply_search(products_data, search)
+
+        if in_stock is not None and in_stock.lower() in ("true", "1"):
+            products_data = _apply_in_stock(products_data)
+
+        if size_param is not None:
+            products_data = _apply_size(products_data, _parse_size(size_param))
 
         if category:
             products_data = products_data.filter(category__iexact=category)
@@ -126,13 +268,21 @@ def product_list(request):
         ]
         price_ordering = {"price": "from_price", "-price": "-from_price"}
 
+        # Facets read the filtered queryset before ordering/pagination.
+        facets = _facets_for(products_data) if facets_requested else None
+
         if ordering in allowed_ordering:
             # Direction-matched pk tiebreaker makes explicit sorts total,
             # so paginated ties cannot repeat or skip rows across pages.
+            # An explicit ordering always wins over relevance ranking.
             tiebreaker = "-id" if ordering.startswith("-") else "id"
             products_data = products_data.order_by(
                 price_ordering.get(ordering, ordering), tiebreaker
             )
+        elif search and _is_postgres():
+            # Default (or explicit ``ordering=relevance``) when a search
+            # term is present on PostgreSQL; pk tiebreaker keeps pages total.
+            products_data = _order_by_relevance(products_data, search)
         else:
             # Paginator needs ordering: newest-first, with ``-id`` as the
             # tiebreaker so identical requests partition identically.
@@ -156,18 +306,21 @@ def product_list(request):
             context={"staff": user_has_capability(request.user, "products.read")},
         )
 
-        return Response(
-            {
-                "count": paginator.count,
-                "total_pages": paginator.num_pages,
-                "current_page": page.number,
-                "next_page": page.has_next(),
-                "previous_page": page.has_previous(),
-                "results": serializer.data,
-            }
-        )
+        payload = {
+            "count": paginator.count,
+            "total_pages": paginator.num_pages,
+            "current_page": page.number,
+            "next_page": page.has_next(),
+            "previous_page": page.has_previous(),
+            "results": serializer.data,
+        }
+        if facets is not None:
+            payload["facets"] = facets
+        return Response(payload)
 
-    elif request.method == "POST":
+    # The GET branch above always returns, so a plain ``if`` is the
+    # former ``elif`` minus the unreachable fall-through.
+    if request.method == "POST":
         serializer = _ProductWriteSerializer(data=request.data)
 
         if serializer.is_valid():
