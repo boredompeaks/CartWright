@@ -22,7 +22,11 @@ from orders.state import (
 
 from .models import Shipment, ShipmentEvent, ShippingProvider
 from .parcel import build_parcel
-from .provider import get_shipping_adapters, validate_cod_collectable
+from .provider import (
+    get_adapter_for_code,
+    get_shipping_adapters,
+    validate_cod_collectable,
+)
 
 logger = logging.getLogger("shipping.lifecycle")
 
@@ -236,6 +240,66 @@ def sync_shipment_tracking(shipment, adapter):
             sync_order_status(shipment)
         shipment.status = locked.status
     return appended
+
+
+def append_carrier_scan(shipment, scan):
+    """Record one carrier scan (the webhook path) and sync its order.
+
+    The single-scan twin of :func:`sync_shipment_tracking`'s gates:
+    forward-only by rank, a replay (same or lower status) writes nothing,
+    and a delivered parcel is terminal. Returns the event written, or
+    None when the scan changed nothing.
+    """
+    with transaction.atomic():
+        locked = Shipment.objects.select_for_update().get(pk=shipment.pk)
+        if locked.status == Shipment.Status.DELIVERED:
+            return None
+        target = SHIPMENT_STATUS_FOR_CARRIER[scan.status]
+        if target == locked.status:
+            return None
+        if SHIPMENT_STATUS_RANK[target] < SHIPMENT_STATUS_RANK[locked.status]:
+            return None
+        previous = locked.status
+        locked.status = target
+        locked.save(update_fields=["status", "updated_at"])
+        event = ShipmentEvent.objects.create(
+            shipment=locked,
+            from_status=previous,
+            to_status=target,
+            actor=None,
+        )
+        shipment.status = locked.status
+        sync_order_status(shipment)
+        return event
+
+
+def cancel_shipment_booking(shipment):
+    """Cancel ``shipment`` through its provider's adapter, best-effort.
+
+    Called by the order-cancel writers after their own transaction
+    commits: a carrier refusal or outage is logged loudly and never
+    rolls the order cancellation back. Returns whether the carrier
+    confirmed the cancellation.
+    """
+    adapter = None
+    if shipment.provider_id:
+        adapter = get_adapter_for_code(shipment.provider.code)
+    if adapter is None:
+        logger.warning(
+            "No enabled shipping adapter for shipment %s (provider %r); "
+            "carrier cancellation skipped",
+            shipment.tracking_number,
+            shipment.provider.code if shipment.provider_id else None,
+        )
+        return False
+    try:
+        return bool(adapter.cancel_shipment(shipment.tracking_number))
+    except Exception:
+        logger.exception(
+            "Carrier cancellation failed for shipment %s; order cancel stands",
+            shipment.tracking_number,
+        )
+        return False
 
 
 def book_shipment_on_sale_committed(event):

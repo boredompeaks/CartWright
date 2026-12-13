@@ -293,6 +293,14 @@ ALLOWLIST.update(
 ALLOWLIST["/api/v1/webhooks/razorpay/"] = (
     "Public: the provider's signature over the raw body is the only credential."
 )
+ALLOWLIST.update(
+    _aliases(
+        "/api/shipping/webhooks/shiprocket/",
+        "/api/v1/store/shipping/webhooks/shiprocket/",
+        "Public: the carrier's x-api-key header verified inside the view is "
+        "the only credential.",
+    )
+)
 
 # The three reviewed public shapes. A path may only be allowlisted when its
 # resolved permission set is one of these; anything else is an unreviewed gap,
