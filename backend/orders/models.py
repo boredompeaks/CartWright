@@ -86,6 +86,7 @@ class Coupon(models.Model):
 # before the event committed (see Order._preserve_committed_timestamps).
 ORDER_EVENT_TIMESTAMP_FIELDS = (
     "paid_at",
+    "held_for_refund_at",
     "fulfilled_at",
     "shipped_at",
     "delivered_at",
@@ -112,11 +113,11 @@ ORDER_SENTINEL_FIELDS = (
 )
 
 # Full saves write none of these (task: PR178-delta3): gateway + sentinel as
-# above, plus paid_at -- every paid_at writer uses update_fields on a locked
-# row, so excluding it makes the stale-save erasure race impossible instead
-# of relying on the unlocked preservation SELECT below.
+# above, plus paid_at and held_for_refund_at -- every writer of those stamps
+# uses update_fields on a locked row, so excluding them makes the stale-save
+# erasure race impossible instead of relying on the preservation SELECT.
 ORDER_FULL_SAVE_EXCLUDED_FIELDS = (
-    ORDER_GATEWAY_FIELDS + ORDER_SENTINEL_FIELDS + ("paid_at",)
+    ORDER_GATEWAY_FIELDS + ORDER_SENTINEL_FIELDS + ("paid_at", "held_for_refund_at")
 )
 
 # The three lifecycle columns a queryset write cannot machine-check (#66
@@ -329,6 +330,9 @@ class Order(models.Model):
     # historical rows stay NULL because their times are unknowable. No index
     # until a measured query pattern asks for one.
     paid_at = models.DateTimeField(null=True, blank=True)
+    # Set once by bind_held_capture (the sole held writer); retained after
+    # settlement as "was held" evidence, never cleared (#66 slice).
+    held_for_refund_at = models.DateTimeField(null=True, blank=True)
     fulfilled_at = models.DateTimeField(null=True, blank=True)
     shipped_at = models.DateTimeField(null=True, blank=True)
     delivered_at = models.DateTimeField(null=True, blank=True)
@@ -728,48 +732,45 @@ class OrderItem(models.Model):
 
 def _sale_committed(order):
     """Whether a sale was ever committed for ``order``: a CONVERTED hold or a
-    SALE stock movement naming this order. Either is the ledger evidence the
-    capture writers leave; a RELEASED hold with no SALE movement is a refused
-    sale, not a sold order."""
+    SALE stock movement whose order FK is this order. Either is the ledger
+    evidence the capture writers leave; a RELEASED hold with no SALE movement
+    is a refused sale, not a sold order. The movement note is display only
+    and is never read as evidence (#66 slice)."""
     if order.stock_reservations.filter(
         status=StockReservation.Status.CONVERTED
     ).exists():
         return True
+    if not order.pk:
+        return False
     return StockMovement.objects.filter(
-        reason=StockMovement.Reason.SALE, note=f"Order #{order.pk}"
+        reason=StockMovement.Reason.SALE, order=order
     ).exists()
 
 
 def _is_held_for_refund(order):
     # PR162-delta1: pending+captured-money is held by construction (sale
-    # writers confirm atomically); the settlement audit persists the marker
-    # past pending->confirmed and the change form's pre-set target status.
+    # writers confirm atomically); past pending, the retained
+    # held_for_refund_at stamp is the evidence. Audit detail is display
+    # only and is never read here (#66 slice).
     if order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES:
         return False
     if order.status == "pending":
         return True
-    return (
-        bool(order.pk)
-        and order.audit_events.filter(detail__settlement="held_for_refund").exists()
-    )
+    return order.held_for_refund_at is not None
 
 
 def _require_not_held_for_refund(order):
     """PR162-delta1: fulfilment starts pending->confirmed, so the held gate
     must refuse there too, not only at shipped (by then the row is confirmed).
 
-    #86 auto-refund: a fully refunded hold leaves the captured-money statuses,
-    so `_is_held_for_refund` stops seeing it; the durable settlement marker
-    plus no-sale evidence still refuses confirmation. Cancellation guards
-    keep using `_is_held_for_refund` unchanged.
+    #86/#193 auto-refund: a fully refunded hold leaves the captured-money
+    statuses, so `_is_held_for_refund` stops seeing it; the retained held
+    stamp plus no-sale evidence still refuses confirmation. Cancellation
+    guards keep using `_is_held_for_refund` unchanged.
     """
     if _is_held_for_refund(order):
         return ["payment is held for refund and cannot be fulfilled"]
-    if (
-        bool(order.pk)
-        and order.audit_events.filter(detail__settlement="held_for_refund").exists()
-        and not _sale_committed(order)
-    ):
+    if order.held_for_refund_at is not None and not _sale_committed(order):
         return ["payment is held for refund and cannot be fulfilled"]
     return []
 
@@ -793,8 +794,8 @@ def _require_captured_payment(order):
         return []
     if order.payment_status not in ("captured", "partially_refunded"):
         return [f"payment must be captured (is '{order.payment_status}')"]
-    # PR172-merge (#158/#162): marker gate first (cheap, contextual for
-    # pending), then evidence gate for marker-less confirmed held rows.
+    # PR172-merge (#158/#162): held-stamp gate first (cheap, contextual for
+    # pending), then evidence gate for stamp-less confirmed held rows.
     if _is_held_for_refund(order):
         return ["payment is held for refund and cannot ship"]
     if (

@@ -36,16 +36,15 @@ from common.money import (
     quantize_money,
     to_minor_units,
 )
-from products.models import StockReservation
 
 from .inventory import (
     CouponUsageExceeded,
     StockUnavailable,
+    bind_held_capture,
     commit_order_sale,
     with_deadlock_retries,
 )
 from .lifecycle import (
-    PAYMENT_CAPTURE_HELD,
     WEBHOOK_RECORDED,
     LifecycleEvent,
     emit,
@@ -650,31 +649,11 @@ def _apply_captured(event, body):
                     "settlement": "held_for_refund",
                 },
             )
-            order.payment_status = PAYMENT_CAPTURED
-            order.razorpay_payment_id = gateway_payment_id
-            order.paid_at = _paid_at_or_now(order)
-            order.razorpay_order_minor_units = payment.get("amount")
-            order.save(
-                update_fields=[
-                    "payment_status",
-                    "razorpay_payment_id",
-                    "paid_at",
-                    "razorpay_order_minor_units",
-                ]
-            )
-            order.stock_reservations.filter(
-                status=StockReservation.Status.ACTIVE
-            ).update(status=StockReservation.Status.RELEASED)
-            _reconcile_recorded_refunds(order, gateway_payment_id)
-            emit(
-                PAYMENT_CAPTURE_HELD,
-                LifecycleEvent(
-                    PAYMENT_CAPTURE_HELD,
-                    order.pk,
-                    gateway_payment_id,
-                    payment.get("amount"),
-                    "webhook_stock",
-                ),
+            bind_held_capture(
+                order,
+                gateway_payment_id=gateway_payment_id,
+                amount_minor=payment.get("amount"),
+                source="webhook_stock",
             )
             return PaymentEvent.Outcome.REFUSED
         except CouponUsageExceeded as exceeded:
@@ -712,36 +691,14 @@ def _apply_captured(event, body):
                     "usage_limit": exceeded.usage_limit,
                 },
             )
-            order.payment_status = PAYMENT_CAPTURED
-            order.razorpay_payment_id = gateway_payment_id
-            order.paid_at = _paid_at_or_now(order)
-            order.razorpay_order_minor_units = payment.get("amount")
-            order.save(
-                update_fields=[
-                    "payment_status",
-                    "razorpay_payment_id",
-                    "paid_at",
-                    "razorpay_order_minor_units",
-                ]
-            )
-            order.stock_reservations.filter(
-                status=StockReservation.Status.ACTIVE
-            ).update(status=StockReservation.Status.RELEASED)
             # task: T-20261210-006 — binding this payment is what a refund
-            # recorded before capture was waiting for; reconcile it here,
-            # inside the order transaction, exactly as the applied-capture
-            # path does. A refused event is never replayed, so skipping
-            # this would leave the refundable balance overstated.
-            _reconcile_recorded_refunds(order, gateway_payment_id)
-            emit(
-                PAYMENT_CAPTURE_HELD,
-                LifecycleEvent(
-                    PAYMENT_CAPTURE_HELD,
-                    order.pk,
-                    gateway_payment_id,
-                    payment.get("amount"),
-                    "webhook_coupon",
-                ),
+            # recorded before capture was waiting for; bind_held_capture
+            # reconciles it here, inside the order transaction.
+            bind_held_capture(
+                order,
+                gateway_payment_id=gateway_payment_id,
+                amount_minor=payment.get("amount"),
+                source="webhook_coupon",
             )
             return PaymentEvent.Outcome.REFUSED
 
