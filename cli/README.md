@@ -21,7 +21,7 @@ Environment variables (explicit flags win):
 | Variable | Default |
 |---|---|
 | `CARTWRIGHT_REGISTRY` | `ghcr.io/boredompeaks` |
-| `CARTWRIGHT_IMAGE_NAME` | `cartwright-backend` |
+| `CARTWRIGHT_IMAGE_NAME` | `perfume-store-backend-backend` |
 | `CARTWRIGHT_VERSION` | `latest` |
 | `CARTWRIGHT_COMPOSE` | `docker-compose.yml` |
 

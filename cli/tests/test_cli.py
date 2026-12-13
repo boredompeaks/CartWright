@@ -1,4 +1,7 @@
+import contextlib
+import io
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from cartwright import cli
@@ -37,13 +40,40 @@ class CommandTests(unittest.TestCase):
         run.return_value = mock.Mock(returncode=0)
         rc = cli.main(["up", "--compose", "c.yml", "--tag", "v0.1.0", "backend"])
         self.assertEqual(rc, 0)
+        # PR201-delta2: migrate (idempotent) runs before up so a fresh DB is schema'd.
         self.assertEqual(
-            run.call_args.args[0],
-            ["docker", "compose", "-f", "c.yml", "up", "-d", "backend"],
+            [c.args[0] for c in run.call_args_list],
+            [
+                [
+                    "docker", "compose", "-f", "c.yml", "run", "--rm", "backend",
+                    "python", "manage.py", "migrate",
+                ],
+                ["docker", "compose", "-f", "c.yml", "up", "-d", "backend"],
+            ],
         )
         self.assertEqual(
-            run.call_args.kwargs["env"]["CARTWRIGHT_IMAGE"],
+            run.call_args_list[1].kwargs["env"]["CARTWRIGHT_IMAGE"],
             "ghcr.io/boredompeaks/perfume-store-backend-backend:v0.1.0",
+        )
+
+    @mock.patch("cartwright.cli.subprocess.run")
+    def test_up_migrate_failure_starts_nothing(self, run):
+        run.return_value = mock.Mock(returncode=1)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = cli.main(["up", "--compose", "c.yml"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(run.call_count, 1)
+        self.assertIn("migration failed", err.getvalue())
+
+    @mock.patch("cartwright.cli.subprocess.run")
+    def test_up_without_backend_skips_migrate(self, run):
+        run.return_value = mock.Mock(returncode=0)
+        rc = cli.main(["up", "--compose", "c.yml", "redis"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            [c.args[0] for c in run.call_args_list],
+            [["docker", "compose", "-f", "c.yml", "up", "-d", "redis"]],
         )
 
     @mock.patch("cartwright.cli.subprocess.run")
@@ -62,6 +92,16 @@ class CommandTests(unittest.TestCase):
             run.call_args.args[0],
             ["docker", "compose", "-f", "c.yml", "logs", "-f", "worker"],
         )
+
+
+class PackagingTests(unittest.TestCase):
+    def test_cli_license_matches_root_and_is_referenced_in_tree(self):
+        # PR201-delta2: ../LICENSE is outside the sdist root, so cli/ carries a synced copy.
+        cli_dir = Path(__file__).resolve().parents[1]
+        self.assertEqual((cli_dir / "LICENSE").read_bytes(), (cli_dir.parent / "LICENSE").read_bytes())
+        pyproject = (cli_dir / "pyproject.toml").read_text()
+        self.assertIn('license-files = ["LICENSE"]', pyproject)
+        self.assertNotIn('"../LICENSE"', pyproject)
 
 
 if __name__ == "__main__":
