@@ -381,6 +381,33 @@ class SyntheticEventRegistrationTests(ApiTestCase):
             "email",
         )
 
+    def test_registration_cleanup_and_display_pins(self):
+        with self.assertRaises(TypeError):
+            notifications.register_notification_channel(object())
+        notifications.register_notification_handler(
+            "widget.pinchan", lambda ctx: [], channels=("email",), category="catalogue"
+        )
+        self.assertIsNotNone(notifications._EVENT_HANDLERS.get("widget.pinchan"))
+        notifications.unregister_notification_handler("widget.pinchan")
+        self.assertIsNone(notifications.get_handler_registration("widget.pinchan"))
+        self.assertIsNone(notifications.handler_for("widget.pinchan"))
+        capture = _CaptureChannel()
+        capture.name = "capturepin"
+        notifications.register_notification_channel(capture)
+        notifications.unregister_notification_channel("capturepin")
+        self.assertIsNone(notifications.get_notification_channel("capturepin"))
+        self.assertEqual(
+            AuditEvent(
+                event_type=AuditEvent.EventType.ORDER_PAID, category="order"
+            ).get_event_type_display(),
+            "Order paid",
+        )
+        self.assertIn(
+            '"channel":"capture"',
+            notifications._dedup_key("widget.pinchan", {}, channel="capture"),
+        )
+        self.assertNotIn('"channel"', notifications._dedup_key("widget.pinchan", {}))
+
     def test_legacy_shim_handler_sends_with_the_given_context(self):
         user = self.make_user("shimbuyer")
         order = Order.objects.create(
