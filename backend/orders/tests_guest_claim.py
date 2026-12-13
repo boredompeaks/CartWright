@@ -8,6 +8,7 @@ The recovery email carries the CODE, never a token.
 """
 
 import hashlib
+import json
 import logging
 import re
 import threading
@@ -648,3 +649,279 @@ class GuestCheckoutRaceTests(TransactionTestCase):
         self.assertEqual(holds.count(), 1)
         self.assertEqual(holds.get().order_id, order.id)
         self.assertEqual(holds.get().quantity, 2)
+
+    def _run_pair(self, attempts):
+        """Fire two callables released at one barrier, each on its own
+        connection (the pattern above); return their entries in order."""
+        barrier = threading.Barrier(2)
+        results = {}
+        results_lock = threading.Lock()
+
+        def attempt(index, fn):
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                entry = fn()
+            except Exception as exc:  # recorded, then asserted as a failure
+                entry = ("error", repr(exc))
+            finally:
+                connection.close()
+            with results_lock:
+                results[index] = entry
+
+        threads = [
+            threading.Thread(target=attempt, args=(index, fn))
+            for index, fn in enumerate(attempts)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertFalse([t for t in threads if t.is_alive()], "a race thread hung")
+        return [results[index] for index in range(2)]
+
+    def test_concurrent_keyless_guest_checkouts_commit_exactly_one_order(self):
+        # F6a cell 1 (#82 residual): no Idempotency-Key, same payload, two
+        # sessions. Pre-fix this minted two orders (each dedup probe missed
+        # before either committed); the keyless advisory guard serializes
+        # same-email placements so the loser re-probes after the winner
+        # commits and gets the sequential cross-session answer: the one
+        # uniform 404 miss, with no token re-disclosed.
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL for two-connection contention")
+
+        def make(client):
+            def attempt():
+                response = client.post(
+                    "/api/orders/checkout/", self._payload(), format="json"
+                )
+                return (response.status_code, dict(response.data))
+
+            return attempt
+
+        outcomes = self._run_pair([make(client) for client in self.clients])
+
+        statuses = sorted(str(status) for status, _body in outcomes)
+        self.assertEqual(statuses, ["201", "404"], outcomes)
+        winner_body = next(body for status, body in outcomes if status == 201)
+        loser_body = next(body for status, body in outcomes if status == 404)
+        self.assertEqual(
+            loser_body,
+            {"error": "Order not found", "code": "not_found", "details": {}},
+        )
+        self.assertNotIn("guest_token", loser_body)
+
+        orders = Order.objects.filter(guest_email="race-guest@example.com")
+        self.assertEqual(orders.count(), 1)
+        order = orders.get()
+        self.assertIsNone(order.idempotency_key)
+        self.assertEqual(winner_body["guest_token"], order.guest_token)
+        self.assertEqual(winner_body["id"], order.id)
+        holds = StockReservation.objects.filter(product=self.product)
+        self.assertEqual(holds.count(), 1)
+        self.assertEqual(holds.get().order_id, order.id)
+        self.assertEqual(holds.get().quantity, 2)
+
+    def test_concurrent_keyed_differing_payloads_conflict_exactly_once(self):
+        # F6a cell 2 (#82 residual): same Idempotency-Key, different shipping
+        # payloads racing. Exactly one mints; the loser conflicts on the
+        # _same_purchase mismatch and receives no usable token.
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL for two-connection contention")
+
+        def make(client, city):
+            def attempt():
+                payload = self._payload()
+                payload["city"] = city
+                response = client.post(
+                    "/api/orders/checkout/",
+                    payload,
+                    format="json",
+                    HTTP_IDEMPOTENCY_KEY="shared-submission-differs",
+                )
+                return (response.status_code, dict(response.data))
+
+            return attempt
+
+        outcomes = self._run_pair(
+            [make(self.clients[0], "Mumbai"), make(self.clients[1], "Pune")]
+        )
+
+        statuses = sorted(str(status) for status, _body in outcomes)
+        self.assertEqual(statuses, ["201", "409"], outcomes)
+        winner_body = next(body for status, body in outcomes if status == 201)
+        loser_body = next(body for status, body in outcomes if status == 409)
+        self.assertEqual(
+            loser_body,
+            {
+                "error": "idempotency_key_conflict",
+                "code": "conflict",
+                "details": {},
+            },
+        )
+        self.assertNotIn("guest_token", loser_body)
+
+        orders = Order.objects.filter(guest_email="race-guest@example.com")
+        self.assertEqual(orders.count(), 1)
+        order = orders.get()
+        self.assertEqual(order.idempotency_key, "shared-submission-differs")
+        self.assertIn(order.city, ("Mumbai", "Pune"))
+        self.assertEqual(winner_body["id"], order.id)
+        self.assertEqual(winner_body["guest_token"], order.guest_token)
+        holds = StockReservation.objects.filter(product=self.product)
+        self.assertEqual(holds.count(), 1)
+        self.assertEqual(holds.get().order_id, order.id)
+        self.assertEqual(holds.get().quantity, 2)
+
+
+@tag("orders")
+class GuestClaimRaceTests(TransactionTestCase):
+    """Concurrent claim-spend and recovery races on PG (#82 residual, F6a
+    cells 3-4): real threads hitting the real views, barrier-synced."""
+
+    def setUp(self):
+        cache.clear()
+        mail.outbox.clear()
+        self.order = Order.objects.create(
+            user=None,
+            guest_email=GUEST_EMAIL,
+            guest_token="race-old-token",
+            order_number="ORD-2026-RACE01",
+            full_name="Race Buyer",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("1000.00"),
+        )
+
+    def _seed_live_code(self, code):
+        return GuestClaimCode.objects.create(
+            order=self.order,
+            code_hash=GuestClaimCode.hash_code(code),
+            expires_at=GuestClaimCode.expiry_from_now(),
+        )
+
+    @staticmethod
+    def _run_pair(attempts):
+        barrier = threading.Barrier(2)
+        results = {}
+        results_lock = threading.Lock()
+
+        def attempt(index, fn):
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                entry = fn()
+            except Exception as exc:  # recorded, then asserted as a failure
+                entry = ("error", repr(exc))
+            finally:
+                connection.close()
+            with results_lock:
+                results[index] = entry
+
+        threads = [
+            threading.Thread(target=attempt, args=(index, fn))
+            for index, fn in enumerate(attempts)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert not [t for t in threads if t.is_alive()], "a race thread hung"
+        return [results[index] for index in range(2)]
+
+    def test_concurrent_claim_spend_rotates_the_token_exactly_once(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL for two-connection contention")
+        row = self._seed_live_code("race-claim-code-0001")
+        payload = {
+            "order_number": self.order.order_number,
+            "code": "race-claim-code-0001",
+        }
+
+        def attempt():
+            response = APIClient().post(CLAIM_URL, payload, format="json")
+            return (response.status_code, response.content)
+
+        outcomes = self._run_pair([attempt, attempt])
+
+        statuses = sorted(str(status) for status, _body in outcomes)
+        self.assertEqual(statuses, ["200", "400"], outcomes)
+        winner_body = next(body for status, body in outcomes if status == 200)
+        loser_body = next(body for status, body in outcomes if status == 400)
+        new_token = json.loads(winner_body)["guest_token"]
+        self.assertEqual(len(new_token), 43)
+        self.assertNotEqual(new_token, "race-old-token")
+        # Disclosed exactly once (winner body), never to the loser.
+        self.assertEqual(winner_body.decode().count(new_token), 1)
+        self.assertEqual(
+            loser_body,
+            b'{"error":"Invalid or expired claim code",'
+            b'"code":"validation_error","details":{}}',
+        )
+        self.assertNotIn(new_token.encode(), loser_body)
+        self.assertNotIn(b"race-old-token", loser_body)
+
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.guest_token, new_token)
+        row.refresh_from_db()
+        self.assertIsNotNone(row.consumed_at)
+        self.assertEqual(row.attempts, 0)
+        # Exactly one live token afterwards: the old one is dead, the new
+        # one is the sole credential that reads the order.
+        dead = APIClient().get(GUEST_DETAIL_URL, **{TOKEN_HEADER: "race-old-token"})
+        self.assertEqual(dead.status_code, 404, dead.data)
+        alive = APIClient().get(
+            f"{GUEST_DETAIL_URL}{self.order.order_number}/",
+            **{TOKEN_HEADER: new_token},
+        )
+        self.assertEqual(alive.status_code, 200, alive.data)
+        self.assertNotIn("guest_token", alive.data)
+
+    def test_concurrent_recovery_leaves_exactly_one_live_code(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL for two-connection contention")
+        seeded = self._seed_live_code("race-recovery-seed-code")
+        payload = {
+            "email": GUEST_EMAIL,
+            "order_number": self.order.order_number,
+        }
+
+        def attempt():
+            response = APIClient().post(RECOVERY_URL, payload, format="json")
+            return (response.status_code, response.content)
+
+        outcomes = self._run_pair([attempt, attempt])
+
+        # Uniform answer: status and body bytes identical, no oracle leak.
+        uniform = (
+            200,
+            b'{"message":"If that order exists for this email, '
+            b'a claim code has been sent."}',
+        )
+        self.assertEqual(outcomes, [uniform, uniform])
+
+        # Both recoveries mailed a code to the order's inbox...
+        self.assertEqual(len(mail.outbox), 2)
+        mailed = {_code_from_mail(message) for message in mail.outbox}
+        self.assertEqual(len(mailed), 2)
+
+        # ...but exactly one code is live afterwards: the seeded code and
+        # the losing recovery's code are both superseded (consumed), and
+        # the surviving live row is one of the two mailed codes.
+        live = GuestClaimCode.objects.filter(order=self.order, consumed_at__isnull=True)
+        self.assertEqual(live.count(), 1)
+        live_hashes = {row.code_hash for row in live}
+        mailed_hashes = {GuestClaimCode.hash_code(code) for code in mailed}
+        self.assertEqual(len(live_hashes & mailed_hashes), 1)
+        seeded.refresh_from_db()
+        self.assertIsNotNone(seeded.consumed_at)
+        self.assertEqual(GuestClaimCode.objects.filter(order=self.order).count(), 3)
+        self.assertEqual(
+            GuestClaimCode.objects.filter(
+                order=self.order, consumed_at__isnull=False
+            ).count(),
+            2,
+        )
