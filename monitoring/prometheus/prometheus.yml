@@ -91,20 +91,22 @@ scrape_configs:
       - target_label: __address__
         replacement: blackbox-exporter:9115
 
-  # SMTP reachability: point at your mail relay and adjust the port.
-  - job_name: blackbox-smtp
-    metrics_path: /probe
-    params:
-      module: [smtp]
-    static_configs:
-      - targets: ["smtp.example.test:587"]
-    relabel_configs:
-      - source_labels: [__address__]
-        target_label: __param_target
-      - source_labels: [__param_target]
-        target_label: instance
-      - target_label: __address__
-        replacement: blackbox-exporter:9115
+  # SMTP reachability: disabled by default (PR203-delta1) -- a reserved
+  # placeholder host would fire ProbeFailing forever out of the box.
+  # Point targets at your mail relay and adjust the port to enable:
+  # - job_name: blackbox-smtp
+  #   metrics_path: /probe
+  #   params:
+  #     module: [smtp]
+  #   static_configs:
+  #     - targets: ["smtp.example.test:587"]
+  #   relabel_configs:
+  #     - source_labels: [__address__]
+  #       target_label: __param_target
+  #     - source_labels: [__param_target]
+  #       target_label: instance
+  #     - target_label: __address__
+  #       replacement: blackbox-exporter:9115
 
   # Django app metrics are not exposed yet (needs django-prometheus, a code
   # change in a separate PR). When it lands, uncomment:

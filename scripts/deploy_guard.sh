@@ -11,6 +11,8 @@
 # if that capture is impossible the guard refuses (fail-closed) rather
 # than guessing a rollback target.
 #
+# PR203-delta1: `up --wait` over worker/beat (healthcheck disabled) verified
+# on Compose 2.40.3; older Compose may refuse --wait for such services.
 # Verification is sustained, not one probe: compose --wait health first,
 # then /health/ must succeed HEALTH_PROBES_REQUIRED times in a row, spaced
 # HEALTH_INTERVAL_SECONDS apart, all inside a bounded deadline.

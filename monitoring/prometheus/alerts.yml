@@ -187,7 +187,8 @@ groups:
           action: "Cache is thrashing or the working set moved; correlate with RedisMemoryHigh before adding memory."
 
       - alert: RedisLatencyHigh
-        expr: max(redis_latency_percentiles_usec{quantile="0.99"}) > 50000
+        # PR203-delta1: redis_exporter v1.67.0 labels quantiles "50"/"99"/"99.9" (verified live); "0.99" never fired.
+        expr: max(redis_latency_percentiles_usec{quantile="99"}) > 50000
         for: 10m
         labels: { severity: warning }
         annotations:
