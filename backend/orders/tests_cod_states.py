@@ -59,7 +59,9 @@ class CodFsmVocabularyTests(ApiTestCase):
             order_state.PAYMENT_ALLOWED_TRANSITIONS["cod_pending"],
             {"cod_collected", "cod_refused"},
         )
-        self.assertEqual(order_state.PAYMENT_ALLOWED_TRANSITIONS["cod_collected"], set())
+        self.assertEqual(
+            order_state.PAYMENT_ALLOWED_TRANSITIONS["cod_collected"], set()
+        )
         self.assertEqual(order_state.PAYMENT_ALLOWED_TRANSITIONS["cod_refused"], set())
         self.assertEqual(
             set(order_state.PAYMENT_ALLOWED_TRANSITIONS),
@@ -97,8 +99,12 @@ class CodFsmVocabularyTests(ApiTestCase):
             order_state.payment_for_status("confirmed", cod), "cod_pending"
         )
         self.assertEqual(order_state.payment_for_status("shipped", cod), "cod_pending")
-        self.assertEqual(order_state.payment_for_status("delivered", cod), "cod_collected")
-        self.assertEqual(order_state.payment_for_status("cancelled", cod), "cod_pending")
+        self.assertEqual(
+            order_state.payment_for_status("delivered", cod), "cod_collected"
+        )
+        self.assertEqual(
+            order_state.payment_for_status("cancelled", cod), "cod_pending"
+        )
 
     def test_dims_derivation_for_prepaid_is_unchanged(self):
         expected = {
@@ -340,9 +346,7 @@ class CodCheckoutTests(ApiTestCase):
     def test_verify_payment_refuses_cod_before_provider_work(self):
         res = self.checkout(payment_method="cod")
         self.assertEqual(res.status_code, 201, res.data)
-        with mock.patch(
-            "orders.views.payment.get_provider_adapter"
-        ) as adapter_for:
+        with mock.patch("orders.views.payment.get_provider_adapter") as adapter_for:
             verify = self.client.post(
                 "/api/orders/payment/verify/",
                 {
@@ -365,9 +369,7 @@ class CodCheckoutTests(ApiTestCase):
     def test_create_payment_refuses_cod_without_provider_call(self):
         res = self.checkout(payment_method="cod")
         self.assertEqual(res.status_code, 201, res.data)
-        with mock.patch(
-            "orders.views.payment.get_provider_adapter"
-        ) as adapter_for:
+        with mock.patch("orders.views.payment.get_provider_adapter") as adapter_for:
             pay = self.client.post(
                 "/api/orders/payment/", {"order_id": res.data["id"]}, format="json"
             )
@@ -432,16 +434,16 @@ class CodScanOutcomeTests(CodOrderFactory):
             ),
             self.assertLogs("shipping.lifecycle", level="ERROR") as logs,
         ):
-            event = append_carrier_scan(
-                shipment, CarrierScan(status="delivered")
-            )
+            event = append_carrier_scan(shipment, CarrierScan(status="delivered"))
         self.assertIsNotNone(event)
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "cod_collected")
         self.assertEqual(order.status, "delivered")
         self.assertTrue(any("stock decrement failed" in line for line in logs.output))
         self.assertEqual(
-            StockMovement.objects.filter(order=order, note="cod-sale:COD-DEL-FAIL").count(),
+            StockMovement.objects.filter(
+                order=order, note="cod-sale:COD-DEL-FAIL"
+            ).count(),
             0,
         )
 
@@ -472,10 +474,7 @@ class CodScanOutcomeTests(CodOrderFactory):
         self.assertEqual(second.payment_status, "cod_collected")
         self.assertEqual(coupon.used_count, 2)
         self.assertTrue(
-            any(
-                "ONCEONLY" in line and str(second.pk) in line
-                for line in logs.output
-            ),
+            any("ONCEONLY" in line and str(second.pk) in line for line in logs.output),
             logs.output,
         )
 
@@ -619,9 +618,7 @@ class CodScanOutcomeTests(CodOrderFactory):
             "ORD-2026-COD106E", status="shipped", payment_status="cod_pending"
         )
         self._decremented(order, quantity=2)
-        shipment = self._shipment(
-            order, "COD-RTO-13", status=Shipment.Status.EXCEPTION
-        )
+        shipment = self._shipment(order, "COD-RTO-13", status=Shipment.Status.EXCEPTION)
         event = append_carrier_scan(shipment, CarrierScan(status="rto"))
         self.assertIsNone(event)
         order.refresh_from_db()

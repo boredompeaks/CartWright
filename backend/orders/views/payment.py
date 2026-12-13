@@ -924,10 +924,7 @@ def verify_payment(request):
             claimed = None
         if claimed is not None and claimed.payment_method == PAYMENT_METHOD_COD:
             return Response(
-                {
-                    "error": "This order is cash on delivery and needs "
-                    "no online payment"
-                },
+                {"error": "This order is cash on delivery and needs no online payment"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 

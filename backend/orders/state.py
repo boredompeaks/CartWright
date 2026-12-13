@@ -166,9 +166,7 @@ COD_STATUS_DIMENSIONS = {
 }
 
 # Every COD money value, for guards that must refuse the gateway seams.
-COD_PAYMENT_STATUSES = frozenset(
-    {"cod_pending", "cod_collected", "cod_refused"}
-)
+COD_PAYMENT_STATUSES = frozenset({"cod_pending", "cod_collected", "cod_refused"})
 
 
 def payment_for_status(status: str, payment_method: str | None = None) -> str:

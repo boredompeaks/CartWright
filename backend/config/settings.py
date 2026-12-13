@@ -944,9 +944,7 @@ SHIPPING_FREE_THRESHOLD = _env_money("SHIPPING_FREE_THRESHOLD")
 
 # Largest order total (Decimal rupees, the stored unit of Order.total_amount)
 # a COD checkout may promise; at the cap is allowed, above it refused.
-COD_MAX_ORDER_TOTAL = _env_money(
-    "COD_MAX_ORDER_TOTAL", Decimal("10000.00")
-)
+COD_MAX_ORDER_TOTAL = _env_money("COD_MAX_ORDER_TOTAL", Decimal("10000.00"))
 
 
 def _env_dotted_path_list(name):

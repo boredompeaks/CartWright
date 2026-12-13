@@ -799,8 +799,7 @@ def _require_captured_payment(order):
     if order.payment_method == PAYMENT_METHOD_COD:
         if order.payment_status != "cod_pending":
             return [
-                f"cod payment must be cod_pending to ship "
-                f"(is '{order.payment_status}')"
+                f"cod payment must be cod_pending to ship (is '{order.payment_status}')"
             ]
         return []
     if order.payment_status not in ("captured", "partially_refunded"):
