@@ -2013,6 +2013,7 @@ class PartiallyRefundedShipmentTests(RefundTestBase):
         )
         StockMovement.objects.create(
             product=product,
+            order=order,
             delta=-1,
             reason=StockMovement.Reason.SALE,
             stock_after=product.stock - 1,

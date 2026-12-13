@@ -554,6 +554,15 @@ class StockMovement(models.Model):
         null=True,
         blank=True,
     )
+    # Relational sale evidence (#66 slice): the sale writer stamps the order
+    # it sold for; SET_NULL keeps the ledger if an order row is ever removed.
+    order = models.ForeignKey(
+        "orders.Order",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="stock_movements",
+    )
     delta = models.IntegerField()
     stock_after = models.PositiveBigIntegerField()
     reason = models.CharField(max_length=20, choices=Reason.choices)
@@ -709,12 +718,18 @@ class StockReservation(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        # One hold per (order, product): a duplicate would double-count reserved
-        # stock, and this constraint is the race authority for retried checkouts.
+        # One hold per (order, product, bought variant); NULL-variant holds
+        # key on (order, product) alone, since NULLs never collide.
         constraints = [
             models.UniqueConstraint(
                 fields=["order", "product"],
-                name="uniq_order_product_reservation",
+                condition=models.Q(variant__isnull=True),
+                name="uniq_order_product_reservation_legacy",
+            ),
+            models.UniqueConstraint(
+                fields=["order", "product", "variant"],
+                condition=models.Q(variant__isnull=False),
+                name="uniq_order_product_reservation_variant",
             ),
         ]
         # Serves the reconciler's sweep (status=active AND expires_at<=now).

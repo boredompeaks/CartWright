@@ -22,3 +22,6 @@ Rules from here, so nobody is guessing:
   --update-baseline` plus an owner decision recorded here.
 
 ## Entries
+
+<!-- PR201-delta1: wt19-stringly row landed on feat after the cutover base; carried verbatim. All pre-cutover rows remain in the archive above. -->
+| wt19-stringly | 2026-12-13 | backend/orders/models.py, backend/orders/inventory.py, backend/orders/webhooks.py, backend/orders/migrations/0035_held_for_refund_at.py, backend/products/models.py, backend/products/migrations/0021_stockmovement_order.py, backend/orders/tests_stringly_evidence.py, backend/orders/tests_stringly_migrations.py, backend/docs/changes.md | Fulfilment and held gates now read only relational evidence: StockMovement.order FK (set by the sole sale writer, note kept as display text) backs _sale_committed, and Order.held_for_refund_at (stamped once by the sole bind_held_capture writer shared by all five held sites, retained after settlement) backs the held gates, preserving the #193 refunded-hold confirm refusal; audit settlement detail stays a display/audit artifact and is never sniffed. Backfills parse legacy SALE notes and earliest audit markers (near-moot on fresh deploys). | REFUND_OVERSPEND | high |

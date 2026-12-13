@@ -299,8 +299,25 @@ def _mint_order_reservations(order, lines, user):
     products and enforced available-to-sell, so the mint itself is the
     serialization point's write, not another check."""
     for line in lines:
+        if line.variant_id is not None:
+            # A stale NULL-variant survivor is this line's hold under its
+            # pre-variant key: re-target it, never mint a second hold.
+            stale = (
+                StockReservation.objects.select_for_update()
+                .filter(order=order, product=line.product, variant__isnull=True)
+                .first()
+            )
+            if stale is not None:
+                stale.variant = line.variant
+                stale.quantity = line.quantity
+                stale.expires_at = StockReservation.expiry_from_now()
+                stale.status = StockReservation.Status.ACTIVE
+                stale.save(
+                    update_fields=["variant", "quantity", "expires_at", "status"]
+                )
+                continue
         try:
-            # Savepoint: a lost (order, product) mint race rolls back only this
+            # Savepoint: a lost (order, product, variant) mint race rolls back only this
             # insert, leaving the outer transaction usable for the re-target.
             # Post-flip the hold is variant-keyed: it reserves the bought
             # variant's units, not the product's aggregate.
@@ -314,10 +331,10 @@ def _mint_order_reservations(order, lines, user):
                     expires_at=StockReservation.expiry_from_now(),
                 )
         except IntegrityError:
-            # The (order, product) unique constraint is the authority: a replay
-            # re-targets the survivor, variant included, not just its quantity.
+            # The (order, product, variant) unique constraint is the
+            # authority: a replay re-targets its own line's survivor only.
             reservation = StockReservation.objects.select_for_update().get(
-                order=order, product=line.product
+                order=order, product=line.product, variant=line.variant
             )
             reservation.variant = line.variant
             reservation.quantity = line.quantity

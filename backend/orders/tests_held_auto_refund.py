@@ -578,12 +578,11 @@ class HeldAutoRefundTests(WebhookTestCase):
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
 
-    def test_sold_order_with_stale_marker_still_confirms(self):
+    def test_sold_order_with_stale_held_stamp_still_confirms(self):
         from datetime import timedelta
 
         from django.utils import timezone
 
-        from common.models import AuditEvent
         from products.models import StockReservation
 
         base = self.make_pending_order()
@@ -600,6 +599,7 @@ class HeldAutoRefundTests(WebhookTestCase):
             payment_status="refunded",
             razorpay_payment_id="pay_SOLDMK1",
             paid_at=timezone.now(),
+            held_for_refund_at=timezone.now(),
         )
         StockReservation.objects.create(
             product=product,
@@ -608,11 +608,6 @@ class HeldAutoRefundTests(WebhookTestCase):
             quantity=1,
             status=StockReservation.Status.CONVERTED,
             expires_at=timezone.now() + timedelta(hours=1),
-        )
-        AuditEvent.record(
-            "payment.stock_conflict",
-            order=order,
-            detail={"settlement": "held_for_refund"},
         )
         self.assertEqual(precondition_failures(order, "confirmed"), [])
 
