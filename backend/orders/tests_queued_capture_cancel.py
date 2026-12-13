@@ -89,6 +89,7 @@ class QueuedCaptureCancelGuardTests(WebhookTestCase):
             outcome=PaymentEvent.Outcome.RECORDED,
         )
         self.assertFalse(sibling.has_queued_capture())
+        self.assertFalse(Order().has_queued_capture())
 
     def test_api_cancel_refused_for_queued_capture(self):
         order = self.make_pending_order()
@@ -109,6 +110,21 @@ class QueuedCaptureCancelGuardTests(WebhookTestCase):
         res = self._change_form_cancel(order)
         self.assertEqual(res.status_code, 200)
         self.assertIn("queued", res.content.decode().lower())
+        from django.contrib.messages import constants as message_constants
+
+        contexts = res.context if isinstance(res.context, list) else [res.context]
+        seen = [
+            (message.level, str(message))
+            for context in contexts
+            for message in (context.get("messages") or [])
+        ]
+        self.assertTrue(
+            any(
+                level == message_constants.ERROR and "queued" in text.lower()
+                for level, text in seen
+            ),
+            seen,
+        )
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
         self.assertIsNone(order.cancelled_at)
@@ -157,8 +173,15 @@ class QueuedCaptureCancelGuardTests(WebhookTestCase):
         )
         rows = {row["label"]: row for row in details["rows"]}
         queued_row = rows[f"Order #{queued.id} - {queued.user.username}"]
-        self.assertIn("queued", queued_row["fields"][2][1])
-        self.assertIn("unchanged", queued_row["fields"][2][1])
+        # Exact pin, matching this door's existing held-row contract pin.
+        self.assertEqual(
+            queued_row["fields"][2],
+            (
+                "Resulting state",
+                "pending → unchanged (captured payment queued — wait for "
+                "it to settle, never cancelled here)",
+            ),
+        )
 
     def test_cancel_succeeds_after_event_terminally_refused(self):
         order = self.make_pending_order()
