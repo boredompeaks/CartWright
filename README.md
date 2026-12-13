@@ -1,32 +1,39 @@
 # Cartwright
 
-Cartwright is a monorepo with two deployables that ship independently
-through their own CI paths: a Django/DRF backend API — accounts, catalog,
-session cart, coupons and Razorpay checkout — and a Next.js storefront on
-Cloudflare. Configuration is environment-driven (`.env` at runtime; the
-`.env.example` files document the keys); no secret or deployment URL lives
-in code.
+Cartwright is a headless commerce core: a monorepo with two deployables that
+ship independently through their own CI paths — a Django/DRF commerce API
+(accounts, catalog, session cart, orders, coupons, payments through a
+swappable provider, shipping, returns, audit) and a Next.js storefront on
+Cloudflare. The core is meant to be extended, not forked: storefronts and
+integrations sit on top of the API. Configuration is environment-driven
+(`.env` at runtime; the `.env.example` files document the keys); no secret or
+deployment URL lives in code.
 
-- **`backend/`** — Django 6.1 / Django REST Framework e-commerce API:
-  JWT accounts, session cart, coupons, Razorpay payments, Celery async
-  sweeps, ops `/health/`. Start at `backend/README.md` (API map, layout) and
-  `backend/docs/architecture.md` (how the pieces fit together).
+- **`backend/`** — Django 6.1 / Django REST Framework commerce API: JWT
+  accounts, session cart, orders and coupons, the payment-provider seam
+  (Razorpay adapter by default), inventory reservations, shipping, returns,
+  Celery async sweeps, ops `/health/`. Start at `backend/README.md` (API map,
+  layout) and `backend/docs/architecture.md` (how the pieces fit together).
 - **`frontend/`** — Next.js 16 storefront deployed to Cloudflare. Start at
   `frontend/PLAN.md` (route map, API surface, money rules).
 - **`backend/docs/`** — the documentation ledger set (see
   [Documentation gates & ledgers](#documentation-gates--ledgers)).
 - **`BACKEND_REQUESTS.md`** — cross-repo gaps the frontend team logged.
 
+> Deployment identifiers (container image, compose network, Cloudflare worker,
+> backup filenames, database users) still carry the historical project name
+> until the infrastructure rename lands; the product is Cartwright.
+
 ## Stack
 
 | Piece | Choice | Where it is pinned |
 |---|---|---|
 | API server | Gunicorn serving Django 6.1 + DRF | `backend/Dockerfile` CMD, `Procfile` |
-| Database | PostgreSQL 17 — the authoritative engine (SQLite was retired from CI) | `docker-compose.yml`, `.github/workflows/backend-tests.yml` |
+| Database | PostgreSQL 17 — the authoritative engine (SQLite is a development fallback only) | `docker-compose.yml`, `.github/workflows/backend-tests.yml` |
 | Async | Celery 5.6.3 worker + beat on Redis; client pinned redis 8.1.0 | `backend/requirements.lock`, `backend/config/celery.py` |
 | Cache/throttle | LocMem by default; Redis when `REDIS_URL` is declared (one knob: broker, result backend, DRF throttle cache) | `backend/.env.example`, `backend/config/settings.py` |
 | Static files | whitenoise, collected into the image at build time | `backend/Dockerfile` |
-| Storefront | Next.js 16 + OpenNext → Cloudflare Worker `cartwright-storefront` (`test.boredompeaks.me`) | `frontend/wrangler.jsonc` |
+| Storefront | Next.js 16 + OpenNext → Cloudflare Worker (`test.boredompeaks.me`) | `frontend/wrangler.jsonc` |
 
 ## Local development
 
@@ -150,3 +157,40 @@ evidence files), `changes.md` (append-only changelog, one row per task) and
 - `master` — frozen legacy: `deploy.yml` never treats it as a release branch
   (the default release branches are `spec-comp` and `feat/add-frontend`) and
   promotions do not target it.
+
+## Versioning & releases
+
+The core is versioned with SemVer. `VERSION` is canonical and is mirrored in
+`backend/pyproject.toml` and `cli/pyproject.toml`; `CHANGELOG.md` records
+releases and `RELEASING.md` is the process, including the `:latest` policy.
+Pushing an annotated `vX.Y.Z` tag runs `.github/workflows/release.yml`, which
+publishes the image and creates the GitHub Release.
+
+The container is the product. `cartwright-cli` (PyPI `cartwright-cli`, command
+`cartwright`) is the thin launcher that pulls and runs a pinned image:
+
+```bash
+pip install cartwright-cli
+cartwright up --tag v0.1.0
+```
+
+## Integrating
+
+`INTEGRATION.md` maps the features, the API contract, how to plug in a payment
+provider or lifecycle hook, and how to extend the core.
+
+## License
+
+Source-available under the **Business Source License 1.1** (BSL 1.1), with
+**Apache 2.0** as the Change License. Non-production use is free; a single
+storefront for an individual/single-brand merchant is free within the GMV and
+order limits; agency/client deployment, hosted or multi-tenant SaaS, and
+production above those limits need a commercial license.
+
+- Terms: [`LICENSE`](LICENSE)
+- Plain-language summary: [`LICENSING.md`](LICENSING.md)
+- Commercial licensing: Uzair Malkani, biochem1981@gmail.com
+
+This is not OSI open source until the Change Date (four years after each
+version's first public availability under BSL), when that version converts to
+Apache 2.0.

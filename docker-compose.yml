@@ -45,7 +45,7 @@ services:
     build:
       # backend/ is the context, which is what makes backend/.dockerignore apply.
       context: ./backend
-    image: cartwright-backend:latest
+    image: ${CARTWRIGHT_IMAGE:-cartwright-backend:latest}
     restart: unless-stopped
     depends_on:
       db:
@@ -162,7 +162,7 @@ services:
   # image/tag as backend (only the CMD differs), so one build releases web and
   # async together.
   worker:
-    image: cartwright-backend:latest
+    image: ${CARTWRIGHT_IMAGE:-cartwright-backend:latest}
     restart: unless-stopped
     depends_on:
       db:
@@ -202,7 +202,7 @@ services:
   # config.settings, tasks in common/tasks.py). Without it nothing schedules
   # the sweeps, however healthy the worker is.
   beat:
-    image: cartwright-backend:latest
+    image: ${CARTWRIGHT_IMAGE:-cartwright-backend:latest}
     restart: unless-stopped
     depends_on:
       db:

@@ -2,68 +2,143 @@
 
 ## Overview
 
-API-only Django 6.1 project (no server-rendered pages; only `/admin/` UI). Four apps plus project config:
+Cartwright is a headless commerce core: an API-only Django 6.1 / DRF service
+(no server-rendered pages beyond `/admin/`) plus a separate Next.js storefront.
+The backend is the source of truth for catalog, cart, pricing, orders,
+payments, inventory, shipping, returns and audit.
 
 ```
-config/      settings.py, urls.py (root router), wsgi/asgi
-accounts/    identity: registration, JWT login, email verification, password reset
-products/    catalog: Product model + CRUD API (staff-writable, public-readable)
-cart/        Cart + CartItem keyed by Django session (anonymous users)
-orders/      Order, OrderItem, Coupon; Razorpay payment create/verify
+config/      settings, root URL router, WSGI/ASGI, Celery app, MFA admin site
+accounts/    identity: registration, JWT login, email verification, password
+             reset, TOTP devices, saved addresses
+products/    catalog: Product, ProductVariant, StockMovement,
+             StockReservation, RestockNotification
+cart/        Cart + CartItem keyed by the Django session (anonymous users)
+orders/      Order, OrderItem, Coupon, OrderStatusEvent, PaymentEvent,
+             Refund, RefundRequest, ReturnRequest, GuestClaimCode; checkout,
+             payment-provider seam, webhooks, state machine, inventory commit
+shipping/    ShippingMethod, ShippingRate, Shipment, ShipmentEvent,
+             ShippingProvider
+common/      AuditEvent, NotificationOutbox, SavedFilter, money helpers
+ops/         health, dashboard, audit views, reconciliation commands
 ```
 
-## Authentication model (hybrid)
+## Authentication and authorization
 
-| Concern | Mechanism |
+| Surface | Mechanism |
 |---|---|
-| Orders | JWT (`rest_framework_simplejwt`), `IsAuthenticated` on order endpoints |
-| Cart | Django session cookie (anonymous sessions), no auth required |
-| Products read | public; writes gated by manual `request.user.is_staff` checks |
-| Accounts flows | public, deliberately enumeration-safe |
+| Orders | JWT (`rest_framework_simplejwt`), `IsAuthenticated` |
+| Cart | Django session cookie; anonymous sessions are supported |
+| Catalog reads | public; writes are capability-checked for staff |
+| Account flows | public, deliberately enumeration-safe |
+| Admin UI | Django admin behind TOTP MFA (`config.admin.MFAAdminConfig`) |
+| Staff API | capability checks in `common/permissions.py`, not inline `is_staff` |
 
-Consequence: the cart lives in the anonymous session while orders attach to the JWT identity. Checkout (`orders.views.create_order`) requires the session key to locate the cart, so clients must send cookies *and* the Bearer token. There is no cart-to-user merge on login.
+The cart lives in the anonymous session while orders attach to the JWT
+identity. Checkout needs the session key to find the cart, so a client sends
+cookies *and* the Bearer token. Guest orders are claimed later through a
+guest-claim code (`GuestClaimCode`), not by merging the cart on login.
 
-## Data flow — purchase path
+## Purchase path
 
 ```
-1. POST /api/cart/            session cart, stock checked (no lock)
-2. POST /api/orders/checkout/ server-side pricing, coupon validation,
-                              Order + OrderItems snapshot created (status=pending)
-3. POST /api/orders/payment/  Razorpay order created (idempotent via
-                              order.razorpay_order_id), amount in the order
-                              currency's minor units
-4. Client pays via Razorpay Checkout
+1. POST /api/cart/              session cart, availability checked
+2. POST /api/orders/checkout/   server-side pricing + coupon validation;
+                               Order + OrderItems snapshot (status=pending);
+                               StockReservation minted under product locks
+3. POST /api/orders/payment/    provider intent created through the configured
+                               adapter (default orders.provider.RazorpayAdapter);
+                               idempotent per order
+4. Client pays via the provider's checkout
 5. POST /api/orders/payment/verify/
-      HMAC signature verified  (razorpay.utility.verify_payment_signature)
-      transaction.atomic + select_for_update on Order, Products, Coupon
-      idempotency: reject if status != pending or razorpay_payment_id set
-      stock decremented, coupon.used_count++, status -> confirmed,
-      paid items removed from session cart
+      signature verified, then the payment is re-read from the provider and
+      bound (exact minor units, captured-only) before any sale commits
+      transaction.atomic + select_for_update
+      idempotency gates on order state and the gateway payment id
+      stock decremented, coupon used_count++, status -> confirmed,
+      paid items removed from the session cart
 ```
 
-Inventory, coupon usage, and cart cleanup happen **only** after payment verification (deliberate design; all three are inside `orders.views.verify_payment`, after its locked sufficiency re-check).
+The provider transport lives behind `ProviderAdapter`
+(`orders/provider.py`); the binding rules stay in the core so an adapter
+cannot smuggle a float amount or an uncaptured status through. The adapter is
+selected by `PAYMENT_PROVIDER_ADAPTER` and validated at boot by
+`orders.checks`.
 
-## Money handling
+## Money
 
-- `Decimal` everywhere; `OrderItem.price` snapshots the product price at checkout.
-- Discount: percentage (with optional `maximum_discount` cap) or fixed; clamped to subtotal.
-- `Order.total_amount` is computed server-side; the client never sends amounts.
-- Razorpay amount = `total_amount` converted to the order currency's minor
-  units by `common.money.to_minor_units`; the store's money columns are 2-dp,
-  so `DEFAULT_CURRENCY` must be a two-decimal ISO 4217 currency.
+- `Decimal` everywhere; `OrderItem.price` snapshots the product price at
+  checkout.
+- Discounts: percentage (optional cap) or fixed, clamped to the subtotal.
+- `Order.total_amount` is computed server-side; clients never send amounts.
+- Gateway amounts are integer minor units via `common.money.to_minor_units`.
+  The money columns are 2-dp, so `DEFAULT_CURRENCY` must be a two-decimal
+  ISO 4217 currency.
 
-## Settings profile
+## Inventory
+
+- `StockReservation` is minted at checkout, converted on confirmation,
+  released on a failed verify or cancel, and expired by the TTL reconciler.
+- Checkout locks product rows in ascending id order and enforces the
+  available-to-sell figure (on-hand minus safety stock minus unexpired
+  holds), so an oversell is refused with 409 before a payment intent exists.
+- `orders.inventory.commit_order_sale` is the single sale writer, shared by
+  the verify view and the webhook. Its locked re-check is the late-capture
+  backstop.
+
+## Order lifecycle and webhooks
+
+- `orders/state.py` owns the transition machine; every transition appends one
+  immutable `OrderStatusEvent` in the same transaction.
+- The webhook endpoint `POST /api/v1/webhooks/razorpay/` authenticates the
+  provider by HMAC over the raw body, records every signed delivery in
+  `PaymentEvent` (unique `event_id` is the replay defence), and reconciles
+  captures idempotently. An unconfigured webhook secret fails closed (503).
+- A capture can be *held* (maintenance mode or a late capture): it is recorded
+  without being applied, and the scheduled `drain_recorded_captures` command
+  replays it through the same idempotent handler. The manual equivalent is
+  `python manage.py replay_maintenance_captures`.
+- `orders/lifecycle.py` exposes after-commit hooks (no veto); a failing hook is
+  logged and can never roll back money that already moved.
+
+## Returns and refunds
+
+`Refund`, `RefundRequest` and `ReturnRequest` cover the post-purchase flows.
+The admin refund seam is the only writer of `Refund`; webhook refund events
+are recorded, never re-issued.
+
+## Async and notifications
+
+`NotificationOutbox` rows are written inside the business transaction;
+Celery workers/beat drain them, so no email is sent on the request thread.
+`common.notifications.enqueue` never raises. Celery also runs reservation
+expiry, capture drains and other scheduled sweeps.
+
+## Settings and database
 
 - Env-driven via python-dotenv (`config/settings.py`).
-- `SECRET_KEY` fallback guarded: startup fails if `DJANGO_DEBUG=false` and no key (the `raise RuntimeError` next to the `DEBUG` resolution in `config/settings.py`).
-- SQLite (`db.sqlite3`); no alternate DB engine configured.
-- CORS allow-list + `CORS_ALLOW_CREDENTIALS=True` (needed for the session cart).
-- Email via configurable SMTP backend; verification/reset links point at `FRONTEND_URL`.
+- PostgreSQL is the authoritative engine. SQLite is a development fallback
+  only; outside development an invalid or missing database URL fails closed.
+- `SECRET_KEY` boot-guarded: startup fails if `DJANGO_DEBUG=false` and no key.
+- CORS allow-list with `CORS_ALLOW_CREDENTIALS=True` (needed for the session
+  cart).
+- Email via a configurable SMTP backend; verification/reset links point at
+  `FRONTEND_URL`.
 
-## Known architectural constraints
+## URL families
 
-1. Payment truth is server-side too, not only client-supplied. `POST /api/v1/webhooks/razorpay/` (SPEC-1-06) verifies Razorpay's signature over the raw body, records every delivery in `PaymentEvent` (unique `event_id` = the replay defence), and reconciles a capture onto the order idempotently through the `orders/state.py` machine — so a dropped client callback no longer strands a paid order as `pending`. The client callback (`/api/orders/payment/verify/`) is still the surface that converts stock and clears the cart; an unconfigured webhook secret fails the endpoint closed (503). A refund event is recorded, never re-issued: the admin refund seam is the only writer of `Refund`.
-2. Stock *is* reserved between checkout and payment (`StockReservation`: minted at checkout, converted on confirmation, released on a failed verify or a cancel, expired by the TTL reconciler). Before minting, checkout locks the product rows in ascending id order and enforces the canonical available-to-sell figure (on-hand minus safety stock minus unexpired active holds), so an oversell is refused with 409 before a payment intent exists; `commit_order_sale`'s locked re-check remains the late-capture backstop. The capture path takes no cart row lock — checkout holds the cart and then waits for the coupon, so a capture locking the cart after the coupon would be the ABBA cycle; both paths instead lock products (id ASC) before the coupon, and capture empties the linked cart by a plain scoped delete past its gates.
-3. No cart ownership — carts are unguessable only by session id entropy (`Cart` has no user FK).
-4. Two URL families: `/api/...` (legacy) and `/api/v1/{store,account,admin,webhooks}/...`, which reuse the same view objects. Legacy paths stay alive as aliases until the frontend base-URL cutover.
-5. Media is served by an explicit `django.views.static.serve` route against `MEDIA_ROOT` (env-driven), deliberately last in the urlconf so an application route can never be shadowed by a media path. The old `static()` helper is gone because it returns an empty list when `DEBUG=False` — an upload would 404 in production with nothing logged.
+- `/api/...` - legacy paths, kept as aliases until the frontend base-URL
+  cutover.
+- `/api/v1/{store,account,admin,webhooks}/...` - the current namespaced
+  surface, reusing the same view objects.
+
+## Known constraints
+
+1. No cart ownership: carts are unguessable only by session-id entropy
+   (`Cart` has no user FK).
+2. Media is served by an explicit `django.views.static.serve` route against
+   `MEDIA_ROOT`, deliberately last in the urlconf so an application route can
+   never be shadowed.
+3. Some deployment identifiers (container names, network, backup filenames,
+   database users) still use the historical project name until the code and
+   infrastructure rename lands; documentation uses Cartwright for the product.
