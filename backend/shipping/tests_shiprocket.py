@@ -614,18 +614,32 @@ class BookingTests(CacheCleanTestCase):
             make_adapter(down).book_shipment(order=order, parcel=build_parcel(order))
 
     def test_assign_awb_refusal_maps_to_refused(self):
-        order = self._cod_order()
-        transport = FakeTransport(
-            [
-                LOGIN_OK,
-                (200, {"order_id": 9916, "shipment_id": 5516}),
-                (422, {"message": "no courier"}),
-            ]
-        )
+        # task: PR215-delta2 -- the assign helper alone maps 422 to Refused;
+        # book_shipment post-create re-labels it ambiguous (next test).
+        transport = FakeTransport([LOGIN_OK, (422, {"message": "no courier"})])
         with self.assertRaises(ShippingProviderRefused):
-            make_adapter(transport).book_shipment(
-                order=order, parcel=build_parcel(order)
+            make_adapter(transport)._assign_awb(5516)
+
+    def test_assign_failure_after_create_is_ambiguous_with_carrier_ids(self):
+        # task: PR215-delta2 -- create already succeeded, so any assign
+        # failure (500 or 422) may leave a carrier order: never release.
+        order = self._cod_order()
+        for status in (500, 422):
+            cache.clear()
+            transport = FakeTransport(
+                [
+                    LOGIN_OK,
+                    (200, {"order_id": 7003, "shipment_id": 7103}),
+                    (status, {"message": "assign failed"}),
+                ]
             )
+            with self.assertRaises(ShippingProviderUnavailable) as caught:
+                make_adapter(transport).book_shipment(
+                    order=order, parcel=build_parcel(order)
+                )
+            self.assertTrue(caught.exception.ambiguous)
+            self.assertIn("7003", str(caught.exception))
+            self.assertIn("7103", str(caught.exception))
 
     def test_cod_mismatch_refused_before_the_wire(self):
         order = self._cod_order()
@@ -1845,9 +1859,7 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
                 book_shipment_task.run(shipment.pk)
             shipment.refresh_from_db()
             self.assertTrue(
-                shipment.internal_note.startswith(
-                    "booking needs_attention:shiprocket"
-                ),
+                shipment.internal_note.startswith("booking needs_attention:shiprocket"),
                 shipment.internal_note,
             )
             creates_after_first = sum(
@@ -1862,6 +1874,126 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
         shipment.refresh_from_db()
         self.assertEqual(shipment.tracking_number, f"shiprocket-{order.pk}")
         self.assertEqual(shipment.provider.code, "shiprocket")
+
+    # task: PR215-delta2 -- post-create assign failure parks; retry no re-create.
+    def test_post_create_assign_failure_parks_and_retry_never_recreates(self):
+        from shipping.tasks import book_shipment_task
+
+        shipment, transport = self._intent(
+            [
+                LOGIN_OK,
+                (200, {"order_id": 7003, "shipment_id": 7103}),
+                (500, {"message": "assign failed"}),
+                (200, {"order_id": 7003, "shipment_id": 7103, "awb_code": "SR-LATE"}),
+                (200, {"label_url": "https://labels.example/SR-LATE.pdf"}),
+                PICKUP_OK,
+            ]
+        )
+        with self._settings(transport):
+            with self.assertLogs("shipping.tasks", level="ERROR"):
+                self.assertEqual(book_shipment_task.run(shipment.pk), shipment.pk)
+            shipment.refresh_from_db()
+            self.assertTrue(
+                shipment.internal_note.startswith("booking needs_attention:shiprocket"),
+                shipment.internal_note,
+            )
+            self.assertIn("7003", shipment.internal_note)
+            self.assertIn("7103", shipment.internal_note)
+            calls_after_first = len(transport.calls)
+            # Retry stands down at the parked claim: zero new carrier calls.
+            self.assertEqual(book_shipment_task.run(shipment.pk), shipment.pk)
+        self.assertEqual(len(transport.calls), calls_after_first)
+        self.assertEqual(transport.count("/orders/create/adhoc"), 1)
+
+    # task: PR215-delta2 characterization -- a definitive CREATE refusal
+    # (before any carrier order exists) still releases and falls through.
+    def test_definitive_create_refusal_still_releases_to_next_adapter(self):
+        from shipping.tasks import book_shipment_task
+
+        ShippingProvider.objects.create(
+            code="fake", name="Fake", tracking_url_template=""
+        )
+        shipment, transport = self._intent(
+            [LOGIN_OK, (422, {"message": "bad pin"})],
+            adapters=[
+                "shipping.shiprocket.ShiprocketAdapter",
+                "shipping.fake.FakeShippingAdapter",
+            ],
+        )
+        with self._settings(
+            transport,
+            adapters=[
+                "shipping.shiprocket.ShiprocketAdapter",
+                "shipping.fake.FakeShippingAdapter",
+            ],
+        ):
+            with self.assertLogs("shipping.tasks", level="WARNING"):
+                book_shipment_task.run(shipment.pk)
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.provider.code, "fake")
+        self.assertEqual(transport.count("/orders/create/adhoc"), 1)
+
+    # task: PR215-delta2 -- login timeout: no order can exist, so retry.
+    def test_login_timeout_releases_claim_and_retries(self):
+        from unittest import mock
+
+        import requests
+
+        from shipping.tasks import book_shipment_task
+
+        class LoginTimeout:
+            def __init__(self):
+                self.calls = []
+
+            def request(self, method, url, headers=None, payload=None, timeout=None):
+                self.calls.append(url)
+                raise requests.Timeout("login timed out")
+
+        sr_provider()
+        order = make_order(order_number="ORD-2026-009963")
+        add_item(order)
+        transport = LoginTimeout()
+        shipment, _unused = self._intent_at(order, transport)
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+            with mock.patch.object(
+                book_shipment_task, "retry", side_effect=_RetryRequested
+            ) as retry_mock:
+                with self.assertRaises(_RetryRequested):
+                    book_shipment_task.run(shipment.pk)
+            self.assertEqual(retry_mock.call_args.kwargs["countdown"], 30)
+            shipment.refresh_from_db()
+            self.assertEqual(shipment.internal_note, "booking queued")
+            # Not parked: a second run retries the login again, no create.
+            with mock.patch.object(
+                book_shipment_task, "retry", side_effect=_RetryRequested
+            ):
+                with self.assertRaises(_RetryRequested):
+                    book_shipment_task.run(shipment.pk)
+        self.assertEqual(sum("/orders/create/adhoc" in u for u in transport.calls), 0)
+        self.assertEqual(sum("/auth/login" in u for u in transport.calls), 2)
+
+    # task: PR215-delta2 -- staff text survives a successful booking.
+    def test_staff_note_preserved_through_successful_booking(self):
+        from shipping.tasks import book_shipment_task
+
+        shipment, transport = self._intent(
+            [
+                LOGIN_OK,
+                (200, {"order_id": 9934, "shipment_id": 5534, "awb_code": "SR-STAFF"}),
+                (200, {"label_url": "https://labels.example/SR-STAFF.pdf"}),
+                PICKUP_OK,
+            ]
+        )
+        Shipment.objects.filter(pk=shipment.pk).update(
+            internal_note="booking queued\nwarehouse: fragile, pack extra"
+        )
+        with self._settings(transport):
+            book_shipment_task.run(shipment.pk)
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.tracking_number, "SR-STAFF")
+        self.assertIn("warehouse: fragile, pack extra", shipment.internal_note)
+        self.assertNotIn("booking queued", shipment.internal_note)
+        self.assertNotIn("booking in progress", shipment.internal_note)
 
     def _intent_at(self, order, transport):
         from unittest import mock
@@ -1910,9 +2042,7 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
 
         shipment, transport = self._intent([])
         with self._settings(transport):
-            self.assertTrue(
-                claim_booking_intent(shipment, get_shipping_adapters()[0])
-            )
+            self.assertTrue(claim_booking_intent(shipment, get_shipping_adapters()[0]))
             with self.assertLogs("shipping.tasks", level="WARNING"):
                 self.assertEqual(book_shipment_task.run(shipment.pk), shipment.pk)
         self.assertEqual(transport.calls, [])
@@ -1964,9 +2094,7 @@ class StuckIntentHealTests(CacheCleanTestCase):
         from shipping.tasks import book_shipment_task
 
         shipment = self._intent(note="booking in progress:shiprocket")
-        with override_settings(
-            **SR_SETTINGS, SHIPROCKET_TRANSPORT=FakeTransport([])
-        ):
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=FakeTransport([])):
             with mock.patch.object(book_shipment_task, "delay") as delay:
                 with self.assertLogs("shipping.tasks", level="ERROR"):
                     poll_shipment_tracking()
@@ -1983,12 +2111,108 @@ class StuckIntentHealTests(CacheCleanTestCase):
         from shipping.tasks import book_shipment_task
 
         self._intent(age_minutes=0)
-        with override_settings(
-            **SR_SETTINGS, SHIPROCKET_TRANSPORT=FakeTransport([])
-        ):
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=FakeTransport([])):
             with mock.patch.object(book_shipment_task, "delay") as delay:
                 poll_shipment_tracking()
         delay.assert_not_called()
+
+    # task: PR215-delta2 -- claim bumps updated_at, so heal sees a fresh claim.
+    def test_fresh_claim_on_old_row_not_parked_by_heal(self):
+        from unittest import mock
+
+        from shipping.lifecycle import claim_booking_intent, release_booking_claim
+        from shipping.provider import get_shipping_adapters
+        from shipping.tasks import book_shipment_task
+
+        shipment = self._intent()
+        with override_settings(**SR_SETTINGS):
+            adapter = get_shipping_adapters()[0]
+            self.assertTrue(claim_booking_intent(shipment, adapter))
+            with mock.patch.object(book_shipment_task, "delay") as delay:
+                poll_shipment_tracking()
+            delay.assert_not_called()
+            shipment.refresh_from_db()
+            self.assertTrue(
+                shipment.internal_note.startswith("booking in progress:shiprocket"),
+                shipment.internal_note,
+            )
+            self.assertTrue(release_booking_claim(shipment, adapter))
+            shipment.refresh_from_db()
+            self.assertTrue(
+                shipment.internal_note.startswith("booking queued"),
+                shipment.internal_note,
+            )
+
+    # task: PR215-delta2 -- staff replacing the note must not block heal/claim.
+    def test_staff_replaced_note_heal_and_claim_proceed(self):
+        from unittest import mock
+
+        from shipping.lifecycle import claim_booking_intent
+        from shipping.provider import get_shipping_adapters
+        from shipping.tasks import book_shipment_task
+
+        shipment = self._intent()
+        Shipment.objects.filter(pk=shipment.pk).update(
+            internal_note="warehouse: fragile, pack extra"
+        )
+        with override_settings(**SR_SETTINGS):
+            with mock.patch.object(book_shipment_task, "delay") as delay:
+                poll_shipment_tracking()
+            delay.assert_called_once_with(shipment.pk)
+            shipment.refresh_from_db()
+            self.assertTrue(claim_booking_intent(shipment, get_shipping_adapters()[0]))
+            shipment.refresh_from_db()
+            self.assertTrue(
+                shipment.internal_note.startswith("booking in progress:shiprocket"),
+                shipment.internal_note,
+            )
+            self.assertIn("warehouse: fragile, pack extra", shipment.internal_note)
+
+    # task: PR215-delta2 -- staff appending to the marker line is preserved.
+    def test_staff_appended_note_claim_and_release_preserve_text(self):
+        from shipping.lifecycle import claim_booking_intent, release_booking_claim
+        from shipping.provider import get_shipping_adapters
+
+        shipment = self._intent(
+            note="booking queued\nwarehouse: fragile, pack extra", age_minutes=0
+        )
+        with override_settings(**SR_SETTINGS):
+            adapter = get_shipping_adapters()[0]
+            self.assertTrue(claim_booking_intent(shipment, adapter))
+            shipment.refresh_from_db()
+            self.assertTrue(
+                shipment.internal_note.startswith("booking in progress:shiprocket"),
+                shipment.internal_note,
+            )
+            self.assertIn("warehouse: fragile, pack extra", shipment.internal_note)
+            self.assertTrue(release_booking_claim(shipment, adapter))
+            shipment.refresh_from_db()
+            self.assertTrue(
+                shipment.internal_note.startswith("booking queued"),
+                shipment.internal_note,
+            )
+            self.assertIn("warehouse: fragile, pack extra", shipment.internal_note)
+
+    # task: PR215-delta2 -- stale-claim park keeps staff text.
+    def test_stale_claim_park_preserves_staff_text(self):
+        from unittest import mock
+
+        from shipping.tasks import book_shipment_task
+
+        shipment = self._intent(
+            note="booking in progress:shiprocket\nwarehouse: fragile, pack extra"
+        )
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=FakeTransport([])):
+            with mock.patch.object(book_shipment_task, "delay") as delay:
+                with self.assertLogs("shipping.tasks", level="ERROR"):
+                    poll_shipment_tracking()
+        delay.assert_not_called()
+        shipment.refresh_from_db()
+        self.assertTrue(
+            shipment.internal_note.startswith("booking needs_attention:shiprocket"),
+            shipment.internal_note,
+        )
+        self.assertIn("warehouse: fragile, pack extra", shipment.internal_note)
 
 
 class BlockingQuoteAdapter:
@@ -2058,9 +2282,7 @@ class CheckoutNoLockAcrossNetworkTests(TransactionTestCase):
             "state": "Maharashtra",
             "pincode": "411001",
         }
-        request = SimpleNamespace(
-            user=buyer, data=payload, headers={}, session=None
-        )
+        request = SimpleNamespace(user=buyer, data=payload, headers={}, session=None)
         outcome = {}
 
         def run_checkout():
@@ -2131,9 +2353,7 @@ class AdminCancelRefireTests(CacheCleanTestCase):
         )
         staff = User.objects.create_superuser(username="boss-resave")
         order_admin = OrderAdmin(Order, admin_site)
-        request = RequestFactory().post(
-            f"/admin/orders/order/{order.id}/change/"
-        )
+        request = RequestFactory().post(f"/admin/orders/order/{order.id}/change/")
         request.user = staff
         request.session = {}
         request._messages = FallbackStorage(request)
@@ -2156,8 +2376,6 @@ class AdminCancelRefireTests(CacheCleanTestCase):
             instance=obj,
         )
         self.assertTrue(form.is_valid(), form.errors)
-        with mock.patch(
-            "shipping.lifecycle.cancel_shipment_booking"
-        ) as cancel_mock:
+        with mock.patch("shipping.lifecycle.cancel_shipment_booking") as cancel_mock:
             order_admin.save_model(request, form.instance, form, change=True)
         cancel_mock.assert_not_called()
