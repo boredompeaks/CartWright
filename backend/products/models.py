@@ -709,12 +709,18 @@ class StockReservation(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        # One hold per (order, product): a duplicate would double-count reserved
-        # stock, and this constraint is the race authority for retried checkouts.
+        # One hold per (order, product, bought variant); NULL-variant holds
+        # key on (order, product) alone, since NULLs never collide.
         constraints = [
             models.UniqueConstraint(
                 fields=["order", "product"],
-                name="uniq_order_product_reservation",
+                condition=models.Q(variant__isnull=True),
+                name="uniq_order_product_reservation_legacy",
+            ),
+            models.UniqueConstraint(
+                fields=["order", "product", "variant"],
+                condition=models.Q(variant__isnull=False),
+                name="uniq_order_product_reservation_variant",
             ),
         ]
         # Serves the reconciler's sweep (status=active AND expires_at<=now).
