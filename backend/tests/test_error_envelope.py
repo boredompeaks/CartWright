@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.http import HttpResponse
@@ -7,6 +8,7 @@ from django.urls import path
 from rest_framework.exceptions import APIException
 
 from common.errors import (
+    ErrorEnvelopeMiddleware,
     NonEnvelopeErrorResponse,
     error_envelope_exception_handler,
 )
@@ -211,7 +213,7 @@ class ErrorEnvelopeContract71Tests(ApiTestCase):
         res = self.client.get("/api/nope-xyz-71/")
         body = self._assert_envelope(res, 404, "not_found")
         self.assertEqual(body["error"], "Not found.")
-        self.assertIn(b"application/json", res["Content-Type"].encode())
+        self.assertEqual(res["Content-Type"], "application/json")
 
     def test_404_unmatched_non_api_route_stays_html(self):
         res = self.client.get("/nope-xyz-71/")
@@ -277,15 +279,68 @@ class ErrorEnvelopeContract71Tests(ApiTestCase):
     def test_strict_raises_on_adhoc_view_return(self):
         self.make_product()
         with override_settings(ERROR_ENVELOPE_STRICT=True):
-            with self.assertRaisesMessage(
-                NonEnvelopeErrorResponse, "/api/products/does-not-exist-71/"
-            ):
-                self.client.get("/api/products/does-not-exist-71/")
+            with self.assertLogs("common.errors", level="ERROR") as cm:
+                with self.assertRaisesRegex(
+                    NonEnvelopeErrorResponse,
+                    r"\ANon-envelope error response from GET "
+                    r"/api/products/does-not-exist-71/: ad-hoc error body "
+                    r"\(status 404\); raise a DRF exception instead\Z",
+                ):
+                    self.client.get("/api/products/does-not-exist-71/")
+        self.assertEqual(
+            cm.output,
+            [
+                "ERROR:common.errors:Strict error envelope: ad-hoc error body "
+                "would rewrite GET /api/products/does-not-exist-71/ (status 404)"
+            ],
+        )
 
     def test_strict_raises_on_unmatched_api_route(self):
         with override_settings(ERROR_ENVELOPE_STRICT=True):
-            with self.assertRaises(NonEnvelopeErrorResponse):
+            with self.assertRaisesRegex(
+                NonEnvelopeErrorResponse,
+                r"\ANon-envelope error response from GET /api/nope-xyz-71/: "
+                r"unmatched API route \(status 404\); "
+                r"raise a DRF exception instead\Z",
+            ):
                 self.client.get("/api/nope-xyz-71/")
+
+    def test_strict_defaults_false_when_setting_absent(self):
+        # The getattr default is the production-safety pin: settings.py defines
+        # the knob, but a missing attribute must mean rewrite, never raise.
+        middleware = ErrorEnvelopeMiddleware(lambda request: None)
+        response = HttpResponse(b"{}", status=400, content_type="application/json")
+        with patch("common.errors.settings", SimpleNamespace()):
+            result = middleware._apply(
+                response,
+                {"error": "x", "code": "validation_error", "details": {}},
+                None,
+                "unit reason",
+            )
+        self.assertIs(result, response)
+        self.assertEqual(
+            json.loads(response.content),
+            {"error": "x", "code": "validation_error", "details": {}},
+        )
+        self.assertEqual(response["Content-Type"], "application/json")
+
+    def test_strict_no_request_message(self):
+        middleware = ErrorEnvelopeMiddleware(lambda request: None)
+        response = HttpResponse(b"{}", status=400, content_type="application/json")
+        with patch(
+            "common.errors.settings", SimpleNamespace(ERROR_ENVELOPE_STRICT=True)
+        ):
+            with self.assertRaisesRegex(
+                NonEnvelopeErrorResponse,
+                r"\ANon-envelope error response from <no request>: unit reason "
+                r"\(status 400\); raise a DRF exception instead\Z",
+            ):
+                middleware._apply(
+                    response,
+                    {"error": "x", "code": "validation_error", "details": {}},
+                    None,
+                    "unit reason",
+                )
 
     def test_strict_allows_handler_enveloped_and_success(self):
         self.make_product()
