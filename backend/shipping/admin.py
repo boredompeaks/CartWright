@@ -103,7 +103,16 @@ class ShipmentAdmin(RoleAwareModelAdmin):
         "provider__name",
         "order__order_number",
     )
-    readonly_fields = ("created_at", "updated_at")
+    # Adapter-written booking facts are read-only here: staff move status and
+    # notes, the carrier seam owns AWB/label/cost facts.
+    readonly_fields = (
+        "provider_order_id",
+        "label_url",
+        "cod_amount",
+        "actual_cost",
+        "created_at",
+        "updated_at",
+    )
     date_hierarchy = "created_at"
 
     def get_readonly_fields(self, request, obj=None):
