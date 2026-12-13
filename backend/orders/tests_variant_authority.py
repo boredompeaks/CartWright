@@ -1357,7 +1357,10 @@ class MutationPinRound2Tests(ApiTestCase):
             [{"field": "price", "before": "450.00", "after": "511.00"}],
         )
 
-    def test_staff_price_patch_on_multi_variant_product_is_ignored(self):
+    def test_staff_price_patch_on_multi_variant_product_is_refused(self):
+        # #187 F3: was a 200 silent no-op (price stayed at the derived
+        # minimum); now the ambiguous product-level price refuses 400
+        # and every stored price is byte-identical.
         self.make_staff()
         self.api_login("staff")
         product = self.make_product(name="Audit Matrix", price="30.00", stock=10)
@@ -1365,8 +1368,17 @@ class MutationPinRound2Tests(ApiTestCase):
         res = self.client.patch(
             f"/api/products/{product.slug}/", {"price": "111.00"}, format="json"
         )
-        self.assertEqual(res.status_code, 200, res.data)
-        self.assertEqual(res.data["price"], "20.00")
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("price", res.data["details"])
+        product.refresh_from_db()
+        self.assertEqual(product.price, Decimal("30.00"))
+        self.assertEqual(
+            {
+                variant.name: variant.price
+                for variant in product.variants.order_by("name")
+            },
+            {"Default": Decimal("30.00"), "Second": Decimal("20.00")},
+        )
 
     def test_name_only_patch_leaves_sole_variant_price(self):
         self.make_staff()
