@@ -1,4 +1,4 @@
-# Frontend Plan — Perfume Store
+# Frontend Plan — Cartwright
 
 Status: **awaiting approval**. No frontend code written yet.
 Backend: Django/DRF at `backend/` (read-only). Verified against code 2026-09-18.
