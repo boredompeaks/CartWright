@@ -156,8 +156,9 @@ class RequestsTransport:
                 timeout=timeout,
             )
         except requests.RequestException as exc:
+            # PR215-delta1: no response arrived; the carrier may have booked.
             raise ShippingProviderUnavailable(
-                f"shiprocket transport failed: {type(exc).__name__}"
+                f"shiprocket transport failed: {type(exc).__name__}", ambiguous=True
             ) from exc
         return response.status_code, _parse_body(response)
 
@@ -320,7 +321,8 @@ class ShiprocketAdapter:
         if not email or not password:
             raise ShippingProviderUnavailable(
                 "shiprocket credentials are not configured "
-                "(SHIPROCKET_EMAIL/SHIPROCKET_PASSWORD)"
+                "(SHIPROCKET_EMAIL/SHIPROCKET_PASSWORD)",
+                ambiguous=False,
             )
         method, path = ENDPOINTS["auth_login"]
         status, body = self._transport_now().request(
@@ -335,7 +337,7 @@ class ShiprocketAdapter:
             or not body.get(KEY_BEARER_FIELD)
         ):
             raise ShippingProviderUnavailable(
-                f"shiprocket login refused (status {status})"
+                f"shiprocket login refused (status {status})", ambiguous=False
             )
         expires_in = _eta_days_or_none(body.get(KEY_BEARER_TTL_FIELD))
         ttl = (
@@ -395,8 +397,9 @@ class ShiprocketAdapter:
                 f"shiprocket refused the request (status {status})"
             )
         if status != 200:
+            # PR215-delta1: error RESPONSE received; this call booked nothing.
             raise ShippingProviderUnavailable(
-                f"shiprocket request failed (status {status})"
+                f"shiprocket request failed (status {status})", ambiguous=False
             )
         return body if isinstance(body, dict) else {}
 
@@ -528,7 +531,10 @@ class ShiprocketAdapter:
         if not awb and shipment_id is not None:
             awb = self._assign_awb(shipment_id)
         if not awb:
-            raise ShippingProviderUnavailable("shiprocket returned no AWB")
+            # PR215-delta1: create answered 200 but no AWB; booking may exist.
+            raise ShippingProviderUnavailable(
+                "shiprocket returned no AWB", ambiguous=True
+            )
         label_url = self._fetch_label_url(shipment_id, awb)
         self._generate_pickup_best_effort(shipment_id)
         return BookingRecord(

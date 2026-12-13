@@ -64,6 +64,9 @@ from ..state import TRIGGER_ORDER_CREATE
 
 logger = logging.getLogger(__name__)
 
+# task: PR215-delta1 -- sentinel: no carrier amount pre-resolved by the caller.
+_ADAPTER_NOT_RESOLVED = object()
+
 
 def _maintenance_active():
     """The view-layer name for the shared availability policy.
@@ -1069,8 +1072,26 @@ def _replay_by_key(
     return None
 
 
+def _resolve_adapter_amount(body, cart_items, merchandise_total, line_variants=None):
+    """Carrier quote for checkout; callers run this OUTSIDE any tx/lock (PR215-delta1)."""
+    threshold = settings.SHIPPING_FREE_THRESHOLD
+    if threshold is not None and merchandise_total >= threshold:
+        return None
+    return adapter_shipping_amount(
+        postal_code=body.get("pincode"),
+        weight_grams=resolved_lines_weight_grams(cart_items, line_variants),
+        cod=False,
+    )
+
+
 def _price_delivery(
-    user, body, cart_items, coupon, merchandise_total, line_variants=None
+    user,
+    body,
+    cart_items,
+    coupon,
+    merchandise_total,
+    line_variants=None,
+    adapter_amount=_ADAPTER_NOT_RESOLVED,
 ):
     """Price the delivery inside the caller's atomic block.
 
@@ -1090,29 +1111,15 @@ def _price_delivery(
     matched rate, so a staff edit committing mid-checkout cannot tear the
     amount the order is charged.
     """
-    # F2 hybrid rates, priced BEFORE the locked static lookup: on a cache
-    # miss the carrier call must not hold the shipping-rate row locks other
-    # checkouts queue on. An enabled carrier adapter that can service this
-    # pincode prices the delivery instead of the static rate (snapshotted
-    # onto the order's shipping_amount below, as today); every adapter
-    # failure answers None inside adapter_shipping_amount and the static
-    # amount stands, so checkout never fails for a carrier quote. With no
-    # adapter enabled the helper returns None without touching the wire.
-    # The payment method is NOT read from the body: order creation mints
-    # a prepaid order, so a client-sent "cod" must not select COD pricing
-    # for a prepaid charge -- COD is quoted prepaid here and the carrier
-    # COD decision happens at booking, from the order row itself.
-    threshold = settings.SHIPPING_FREE_THRESHOLD
-    threshold_met = threshold is not None and merchandise_total >= threshold
-    adapter_amount = None
-    if not threshold_met:
-        # Weight through the SAME variant resolution checkout snapshots
-        # onto order items, so the quoted slab is the booked slab even
-        # for a legacy product-only cart row.
-        adapter_amount = adapter_shipping_amount(
-            postal_code=body.get("pincode"),
-            weight_grams=resolved_lines_weight_grams(cart_items, line_variants),
-            cod=False,
+    # F2 hybrid: adapter_amount (PR215-delta1: resolved pre-lock by the
+    # caller) replaces the static amount below; None keeps the static rate.
+    # Payment method is never read from the body: creation mints prepaid,
+    # so a client-sent "cod" must not select COD pricing for that charge.
+    # PR215-delta1: checkout passes a pre-lock resolved amount; the sentinel
+    # path serves direct callers only and must not run under a lock/tx.
+    if adapter_amount is _ADAPTER_NOT_RESOLVED:
+        adapter_amount = _resolve_adapter_amount(
+            body, cart_items, merchandise_total, line_variants
         )
     shipping_quote = quote_shipping(
         region=body.get("state"),
@@ -1458,6 +1465,12 @@ def _place_order(request, idempotency_key):
 
     merchandise_total = subtotal_amount - discount_amount
 
+    # PR215-delta1: carrier HTTP (login+serviceability) resolves HERE, before
+    # the cart-row lock; inputs are this same pre-lock scan the order snapshots.
+    adapter_amount = _resolve_adapter_amount(
+        body, cart_items, merchandise_total, line_variants
+    )
+
     return _create_order_atomically(
         user,
         guest_email,
@@ -1472,6 +1485,7 @@ def _place_order(request, idempotency_key):
         request,
         unit_prices,
         line_variants,
+        adapter_amount=adapter_amount,
     )
 
 
@@ -1489,6 +1503,7 @@ def _create_order_atomically(
     request,
     unit_prices,
     line_variants=None,
+    adapter_amount=_ADAPTER_NOT_RESOLVED,
     _race_retried=False,
 ):
     """Create the order and its rows, or return the collapse/refusal response.
@@ -1547,7 +1562,13 @@ def _create_order_atomically(
                 return rejection
 
             shipping = _price_delivery(
-                user, body, cart_items, coupon, merchandise_total, line_variants
+                user,
+                body,
+                cart_items,
+                coupon,
+                merchandise_total,
+                line_variants,
+                adapter_amount=adapter_amount,
             )
 
             order = _create_order_row(
@@ -1631,6 +1652,7 @@ def _create_order_atomically(
                 request,
                 unit_prices,
                 line_variants,
+                adapter_amount=adapter_amount,
                 _race_retried=True,
             )
         return Response(

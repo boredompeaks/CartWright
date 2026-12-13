@@ -540,7 +540,8 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         # F2: after the cancel transaction commits, tell each parcel's
         # carrier (best-effort inside the helper: a carrier outage is
         # logged, never a rollback of the cancellation just committed).
-        if change and obj.status == "cancelled":
+        # PR215-delta1: only the transition fires carrier cancel, not re-saves.
+        if change and old != obj.status and obj.status == "cancelled":
             from shipping.lifecycle import cancel_shipment_booking
 
             for shipment in obj.shipments.all():

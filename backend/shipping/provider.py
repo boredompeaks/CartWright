@@ -48,7 +48,15 @@ class UnknownCarrierStatus(ValueError):
 
 
 class ShippingProviderUnavailable(Exception):
-    """The carrier could not be reached or read; the caller may retry."""
+    """The carrier could not be reached or read; the caller may retry.
+
+    task: PR215-delta1 -- ``ambiguous`` defaults True (outcome unknown: the
+    carrier may have booked); only a received error RESPONSE sets it False.
+    """
+
+    def __init__(self, *args, ambiguous=True):
+        super().__init__(*args)
+        self.ambiguous = ambiguous
 
 
 class ShippingProviderRefused(Exception):

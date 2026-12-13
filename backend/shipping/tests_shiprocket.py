@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from django.contrib.auth.models import User
 from django.core.cache import cache
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 
 from orders.models import Order, OrderItem
@@ -1731,3 +1731,433 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
             book_shipment_on_sale_committed(event)
         shipment = Shipment.objects.get(order=order)
         self.assertEqual(shipment.internal_note, "booking queued")
+
+    # task: PR215-delta1 -- duplicate emits enqueue/create only once.
+    def test_duplicate_emit_before_booking_enqueues_once(self):
+        from unittest import mock
+
+        from orders.lifecycle import LifecycleEvent
+        from shipping.tasks import book_shipment_task
+
+        sr_provider()
+        order = make_order(order_number="ORD-2026-009961")
+        add_item(order)
+        event = LifecycleEvent(
+            event="order.sale_committed",
+            order_pk=order.pk,
+            gateway_payment_id=None,
+            amount_minor=None,
+            source="test",
+        )
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=FakeTransport([])):
+            with mock.patch.object(book_shipment_task, "delay") as delay:
+                book_shipment_on_sale_committed(event)
+                book_shipment_on_sale_committed(event)
+        self.assertEqual(Shipment.objects.filter(order=order).count(), 1)
+        delay.assert_called_once()
+
+    def test_duplicate_emit_after_success_no_second_intent_or_create(self):
+        from unittest import mock
+
+        from orders.lifecycle import LifecycleEvent
+        from shipping.tasks import book_shipment_task
+
+        shipment, transport = self._intent(
+            [
+                LOGIN_OK,
+                (200, {"order_id": 9932, "shipment_id": 5532, "awb_code": "SR-DUP"}),
+                (200, {"label_url": "https://labels.example/SR-DUP.pdf"}),
+                PICKUP_OK,
+            ]
+        )
+        event = LifecycleEvent(
+            event="order.sale_committed",
+            order_pk=shipment.order_id,
+            gateway_payment_id=None,
+            amount_minor=None,
+            source="test",
+        )
+        with self._settings(transport):
+            book_shipment_task.run(shipment.pk)
+            with mock.patch.object(book_shipment_task, "delay") as delay:
+                book_shipment_on_sale_committed(event)
+            delay.assert_not_called()
+            book_shipment_task.run(shipment.pk)
+        self.assertEqual(Shipment.objects.filter(order_id=shipment.order_id).count(), 1)
+        self.assertEqual(transport.count("/orders/create/adhoc"), 1)
+
+    # task: PR215-delta1 -- two pre-loaded instances of one intent: one create.
+    def test_two_preloaded_instances_one_create(self):
+        from shipping.lifecycle import BookingClaimLost, book_intent_shipment
+        from shipping.provider import get_shipping_adapters
+
+        shipment, transport = self._intent(
+            [
+                LOGIN_OK,
+                (200, {"order_id": 9933, "shipment_id": 5533, "awb_code": "SR-TWO"}),
+                (200, {"label_url": "https://labels.example/SR-TWO.pdf"}),
+                PICKUP_OK,
+            ]
+        )
+        worker_a = Shipment.objects.get(pk=shipment.pk)
+        worker_b = Shipment.objects.get(pk=shipment.pk)
+        with self._settings(transport):
+            adapter = get_shipping_adapters()[0]
+            book_intent_shipment(worker_a, adapter)
+            with self.assertRaises(BookingClaimLost):
+                book_intent_shipment(worker_b, adapter)
+        self.assertEqual(transport.count("/orders/create/adhoc"), 1)
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.tracking_number, "SR-TWO")
+
+    # task: PR215-delta1 -- ambiguous timeout: park, never switch/re-create.
+    def test_ambiguous_timeout_parks_and_retry_never_recreates(self):
+
+        import requests
+
+        from shipping.tasks import book_shipment_task
+
+        class TimeoutAfterLogin:
+            def __init__(self):
+                self.calls = []
+
+            def request(self, method, url, headers=None, payload=None, timeout=None):
+                self.calls.append(url)
+                if "/auth/login" in url:
+                    return LOGIN_OK
+                raise requests.Timeout("timed out")
+
+        sr_provider()
+        ShippingProvider.objects.create(
+            code="fake", name="Fake", tracking_url_template=""
+        )
+        order = make_order(order_number="ORD-2026-009962")
+        add_item(order)
+        transport = TimeoutAfterLogin()
+        shipment, _unused = self._intent_at(order, transport)
+        adapters = [
+            "shipping.shiprocket.ShiprocketAdapter",
+            "shipping.fake.FakeShippingAdapter",
+        ]
+        settings_kwargs = dict(SR_SETTINGS, SHIPPING_PROVIDER_ADAPTERS=adapters)
+        with override_settings(**settings_kwargs, SHIPROCKET_TRANSPORT=transport):
+            with self.assertLogs("shipping.tasks", level="ERROR"):
+                book_shipment_task.run(shipment.pk)
+            shipment.refresh_from_db()
+            self.assertTrue(
+                shipment.internal_note.startswith(
+                    "booking needs_attention:shiprocket"
+                ),
+                shipment.internal_note,
+            )
+            creates_after_first = sum(
+                "/orders/create/adhoc" in url for url in transport.calls
+            )
+            # Retry stands down at the claim: no second create, no fake switch.
+            book_shipment_task.run(shipment.pk)
+        self.assertEqual(creates_after_first, 1)
+        self.assertEqual(
+            sum("/orders/create/adhoc" in url for url in transport.calls), 1
+        )
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.tracking_number, f"shiprocket-{order.pk}")
+        self.assertEqual(shipment.provider.code, "shiprocket")
+
+    def _intent_at(self, order, transport):
+        from unittest import mock
+
+        from orders.lifecycle import LifecycleEvent
+        from shipping.tasks import book_shipment_task
+
+        event = LifecycleEvent(
+            event="order.sale_committed",
+            order_pk=order.pk,
+            gateway_payment_id=None,
+            amount_minor=None,
+            source="test",
+        )
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+            with mock.patch.object(book_shipment_task, "delay"):
+                book_shipment_on_sale_committed(event)
+        return Shipment.objects.get(order=order), transport
+
+    # task: PR215-delta1 (P3b) -- permanent refusal dead-letters at once.
+    def test_permanent_refusal_dead_letters_without_retry(self):
+        from unittest import mock
+
+        from shipping.tasks import book_shipment_task
+
+        shipment, transport = self._intent(
+            [LOGIN_OK, (400, {"message": "bad request"})]
+        )
+        with self._settings(transport):
+            with mock.patch.object(
+                book_shipment_task, "retry", side_effect=_RetryRequested
+            ) as retry_mock:
+                with self.assertLogs("shipping.tasks"):
+                    result = book_shipment_task.run(shipment.pk)
+        retry_mock.assert_not_called()
+        self.assertEqual(result, shipment.pk)
+        shipment.refresh_from_db()
+        self.assertIn("booking failed", shipment.internal_note)
+        self.assertIn("ShippingProviderRefused", shipment.internal_note)
+
+    # task: PR215-delta1 -- a claimed intent makes no carrier call in worker 2.
+    def test_claimed_intent_task_makes_no_carrier_call(self):
+        from shipping.lifecycle import claim_booking_intent
+        from shipping.provider import get_shipping_adapters
+        from shipping.tasks import book_shipment_task
+
+        shipment, transport = self._intent([])
+        with self._settings(transport):
+            self.assertTrue(
+                claim_booking_intent(shipment, get_shipping_adapters()[0])
+            )
+            with self.assertLogs("shipping.tasks", level="WARNING"):
+                self.assertEqual(book_shipment_task.run(shipment.pk), shipment.pk)
+        self.assertEqual(transport.calls, [])
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.internal_note, "booking in progress:shiprocket")
+
+
+class StuckIntentHealTests(CacheCleanTestCase):
+    """task: PR215-delta1 (P3a) heal rides the tracking poll."""
+
+    def _intent(self, note="booking queued", age_minutes=30):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        provider = sr_provider()
+        order = make_order(order_number=f"ORD-2026-00997{abs(hash(note)) % 10}")
+        add_item(order)
+        ref = f"shiprocket-{order.pk}"
+        shipment = Shipment.objects.create(
+            order=order,
+            tracking_number=ref,
+            provider=provider,
+            provider_order_id=ref,
+            internal_note=note,
+            status="label_created",
+        )
+        Shipment.objects.filter(pk=shipment.pk).update(
+            updated_at=timezone.now() - timedelta(minutes=age_minutes)
+        )
+        return shipment
+
+    def test_stuck_queued_intent_reenqueued_once_per_window(self):
+        from unittest import mock
+
+        from shipping.tasks import book_shipment_task
+
+        shipment = self._intent()
+        transport = FakeTransport([])
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+            with mock.patch.object(book_shipment_task, "delay") as delay:
+                poll_shipment_tracking()
+                poll_shipment_tracking()
+        delay.assert_called_once_with(shipment.pk)
+
+    def test_stale_claim_parks_needs_attention_without_enqueue(self):
+        from unittest import mock
+
+        from shipping.tasks import book_shipment_task
+
+        shipment = self._intent(note="booking in progress:shiprocket")
+        with override_settings(
+            **SR_SETTINGS, SHIPROCKET_TRANSPORT=FakeTransport([])
+        ):
+            with mock.patch.object(book_shipment_task, "delay") as delay:
+                with self.assertLogs("shipping.tasks", level="ERROR"):
+                    poll_shipment_tracking()
+        delay.assert_not_called()
+        shipment.refresh_from_db()
+        self.assertTrue(
+            shipment.internal_note.startswith("booking needs_attention:shiprocket"),
+            shipment.internal_note,
+        )
+
+    def test_fresh_intent_not_healed(self):
+        from unittest import mock
+
+        from shipping.tasks import book_shipment_task
+
+        self._intent(age_minutes=0)
+        with override_settings(
+            **SR_SETTINGS, SHIPROCKET_TRANSPORT=FakeTransport([])
+        ):
+            with mock.patch.object(book_shipment_task, "delay") as delay:
+                poll_shipment_tracking()
+        delay.assert_not_called()
+
+
+class BlockingQuoteAdapter:
+    """Quote blocks mid-checkout so a probe can try the cart lock (PR215-delta1)."""
+
+    code = "blocking"
+    entered = None
+    release = None
+    calls = 0
+
+    def check_serviceability(self, pincode, weight_grams, cod=False):
+        from shipping.provider import ServiceabilityResult
+
+        type(self).calls += 1
+        type(self).entered.set()
+        type(self).release.wait(timeout=30)
+        return ServiceabilityResult(serviceable=True, cod_available=True, eta_days=2)
+
+    def quote(self, pincode, weight_grams, cod=False):
+        from shipping.provider import QuoteResult
+
+        return QuoteResult(price=Decimal("65.00"), currency="INR", eta_days=2)
+
+
+class CheckoutNoLockAcrossNetworkTests(TransactionTestCase):
+    """task: PR215-delta1 -- carrier call must not hold the cart row lock."""
+
+    def test_cart_lock_free_during_blocked_carrier_quote(self):
+        import threading
+        from types import SimpleNamespace
+
+        from django.db import connection
+
+        from cart.models import Cart, CartItem
+        from orders.views.checkout import _place_order
+        from products.models import products
+
+        if connection.vendor != "postgresql":
+            self.skipTest("row-lock probe needs PostgreSQL")
+
+        BlockingQuoteAdapter.entered = threading.Event()
+        BlockingQuoteAdapter.release = threading.Event()
+        BlockingQuoteAdapter.calls = 0
+        ShippingProvider.objects.create(
+            code="blocking", name="Blocking", tracking_url_template=""
+        )
+        method = ShippingMethod.objects.create(code="standard", name="Standard")
+        ShippingRate.objects.create(
+            method=method, amount=Decimal("99.00"), postal_code_prefix="41"
+        )
+        buyer = User.objects.create_user(username="lockprobe")
+        product = products.objects.create(
+            name="Lock Probe Attar",
+            description="desc",
+            price=Decimal("500.00"),
+            size=50,
+            category="attar",
+            stock=10,
+        )
+        cart = Cart.objects.create(user=buyer)
+        CartItem.objects.create(cart=cart, product=product, quantity=1)
+        payload = {
+            "full_name": "Lock Probe",
+            "phone": "9876500011",
+            "address": "1 Rose Lane",
+            "city": "Pune",
+            "state": "Maharashtra",
+            "pincode": "411001",
+        }
+        request = SimpleNamespace(
+            user=buyer, data=payload, headers={}, session=None
+        )
+        outcome = {}
+
+        def run_checkout():
+            from django.db import connections
+
+            try:
+                outcome["response"] = _place_order(request, None)
+            except Exception as exc:  # surfaced by the assertions below
+                outcome["error"] = exc
+            finally:
+                connections.close_all()
+
+        settings_kwargs = dict(
+            SHIPPING_PROVIDER_ADAPTERS=[
+                "shipping.tests_shiprocket.BlockingQuoteAdapter"
+            ]
+        )
+        with override_settings(**settings_kwargs):
+            worker = threading.Thread(target=run_checkout)
+            worker.start()
+            try:
+                self.assertTrue(
+                    BlockingQuoteAdapter.entered.wait(timeout=10),
+                    "carrier quote never started",
+                )
+                # While the carrier call is blocked, this tx takes the cart
+                # lock at once iff the quote resolved pre-lock.
+                with connection.cursor() as cursor:
+                    cursor.execute("SET lock_timeout = '3s'")
+                    cursor.execute(
+                        "SELECT id FROM cart_cart WHERE id = %s FOR UPDATE",
+                        [cart.pk],
+                    )
+                    locked_pk = cursor.fetchone()[0]
+                self.assertEqual(locked_pk, cart.pk)
+            finally:
+                BlockingQuoteAdapter.release.set()
+                worker.join(timeout=30)
+        self.assertFalse(worker.is_alive())
+        self.assertNotIn("error", outcome, repr(outcome.get("error")))
+        self.assertEqual(outcome["response"].status_code, 201)
+        order = Order.objects.get(user=buyer)
+        self.assertEqual(order.shipping_amount, Decimal("65.00"))
+        self.assertEqual(order.total_amount, Decimal("565.00"))
+
+
+class AdminCancelRefireTests(CacheCleanTestCase):
+    """task: PR215-delta1 (P3d) -- re-saving a cancelled order must not re-fire."""
+
+    def test_resave_of_cancelled_order_does_not_refire_carrier_cancel(self):
+        from unittest import mock
+
+        from django.contrib.admin import site as admin_site
+        from django.contrib.messages.storage.fallback import FallbackStorage
+        from django.test import RequestFactory
+
+        from orders.admin import OrderAdmin
+
+        provider = sr_provider()
+        order = make_order(
+            order_number="ORD-2026-009963",
+            status="cancelled",
+            payment_status="pending",
+        )
+        add_item(order)
+        Shipment.objects.create(
+            order=order, tracking_number="SR-CXL-RESAVE", provider=provider
+        )
+        staff = User.objects.create_superuser(username="boss-resave")
+        order_admin = OrderAdmin(Order, admin_site)
+        request = RequestFactory().post(
+            f"/admin/orders/order/{order.id}/change/"
+        )
+        request.user = staff
+        request.session = {}
+        request._messages = FallbackStorage(request)
+        obj = Order.objects.get(pk=order.pk)
+        form = order_admin.get_form(request, obj)(
+            data={
+                "user": obj.user_id,
+                "full_name": obj.full_name,
+                "phone": obj.phone,
+                "address": obj.address,
+                "city": obj.city,
+                "state": obj.state,
+                "pincode": obj.pincode,
+                "status": "cancelled",
+                "items-TOTAL_FORMS": "0",
+                "items-INITIAL_FORMS": "0",
+                "items-MIN_NUM_FORMS": "0",
+                "items-MAX_NUM_FORMS": "1000",
+            },
+            instance=obj,
+        )
+        self.assertTrue(form.is_valid(), form.errors)
+        with mock.patch(
+            "shipping.lifecycle.cancel_shipment_booking"
+        ) as cancel_mock:
+            order_admin.save_model(request, form.instance, form, change=True)
+        cancel_mock.assert_not_called()
