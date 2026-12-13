@@ -496,18 +496,31 @@ jobs:
         if: steps.changes.outputs.real == 'true'
         run: pre-commit run --all-files --show-diff-on-failure
 
-      # Scoped to common/ and orders/state.py - the RBAC capability maps and
-      # the order lifecycle machine, where a wrong value is a security or money
-      # defect - and orders/state.py is also the mutation job's target.
+      # Scoped to common/, orders/state.py and the money-path order modules
+      # (#87) - RBAC maps, lifecycle machine, refunds/webhooks/inventory/
+      # provider/returns/checkout/payment/views and their order-module
+      # neighbours - where a wrong value is a security or money defect;
+      # orders/state.py is also the mutation job's target. orders/admin.py
+      # stays out (see pyproject.toml override note / PR Risks).
       # Paths are on the command line, not a config `files` setting, so CI and a
       # local run cannot disagree: the config carries the RULES, this line the
       # SCOPE, and widening it is a visible diff.
       # The step name is QUOTED because it contains a colon; unquoted it becomes
       # a YAML mapping, the file stops parsing, and GitHub rejects the push so
       # every gate silently stops existing.
-      - name: "mypy (scoped: common/ + orders/state.py)"
+      - name: "mypy (scoped: common/ + money-path orders)"
         if: steps.changes.outputs.real == 'true'
-        run: mypy common/ orders/state.py
+        run: |
+          mypy common/ orders/state.py orders/refunds.py orders/webhooks.py \
+            orders/inventory.py orders/provider.py orders/returns.py \
+            orders/lifecycle.py orders/events.py orders/access.py \
+            orders/maintenance.py orders/tasks.py orders/replay.py \
+            orders/held_auto_refund.py orders/checks.py orders/models.py \
+            orders/serializers.py orders/urls.py orders/views/payment.py \
+            orders/views/checkout.py orders/views/refund.py \
+            orders/views/return.py orders/views/order.py \
+            orders/views/guest_claim.py orders/views/admin.py \
+            shipping/pricing.py
 
       # Fails on CRITICAL/HIGH only; moderate/low print and never block.
       # pip-audit carries NO severity in any format, so severity is resolved per
