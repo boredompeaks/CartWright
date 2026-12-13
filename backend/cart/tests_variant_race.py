@@ -408,3 +408,66 @@ class CartVariantRaceTests(TransactionTestCase):
             loser = next(entry for entry in results if entry[0] == 400)
             self.assertEqual(loser[1], "Not enough stock", results)
             self.assertEqual(self._lines(), [(self.variant_a.id, 4)])
+
+    def test_patch_retarget_between_lookup_and_merge_lock(self):
+        # PR198-delta4: PATCH retargets the merge line in the window;
+        # locked variant governs, so the add mints its own A line.
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL for two-connection contention")
+        self.variant_a.stock = 5
+        self.variant_a.save(update_fields=["stock"])
+        self.variant_b.stock = 1
+        self.variant_b.save(update_fields=["stock"])
+        for _ in range(3):
+            self._reset_lines()
+            item = self._line(self.variant_a, 2)
+            original = cart_views._cart_available
+            state = threading.local()
+            window_open = threading.Event()
+
+            def slow_available(product, variant):
+                state.calls = getattr(state, "calls", 0) + 1
+                if threading.current_thread().name == "writer" and state.calls == 2:
+                    window_open.set()
+                    time.sleep(0.4)
+                return original(product, variant)
+
+            outcome = {}
+
+            def writer():
+                close_old_connections()
+                try:
+                    client = APIClient()
+                    client.force_authenticate(user=self.user)
+                    with patch.object(cart_views, "_cart_available", slow_available):
+                        response = client.post(
+                            "/api/cart/",
+                            {
+                                "product_id": self.product.id,
+                                "variant_id": self.variant_a.id,
+                                "quantity": 1,
+                            },
+                            format="json",
+                        )
+                    outcome["add"] = (response.status_code, response.data.get("error"))
+                finally:
+                    connection.close()
+
+            thread = threading.Thread(target=writer, name="writer")
+            thread.start()
+            self.assertTrue(window_open.wait(timeout=10), "window never opened")
+            client = APIClient()
+            client.force_authenticate(user=self.user)
+            patch_response = client.patch(
+                f"/api/cart/{item.id}/",
+                {"quantity": 1, "variant_id": self.variant_b.id},
+                format="json",
+            )
+            thread.join(timeout=30)
+            close_old_connections()
+            self.assertEqual(patch_response.status_code, 200, patch_response.data)
+            self.assertEqual(outcome.get("add"), (201, None), outcome)
+            self.assertEqual(
+                self._lines(),
+                [(self.variant_a.id, 1), (self.variant_b.id, 1)],
+            )

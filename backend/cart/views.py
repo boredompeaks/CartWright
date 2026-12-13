@@ -268,26 +268,54 @@ def cart_detail(request):
             if explicit_variant:
                 cart_item.variant = variant
             if not quantity_applied:
-                # PR198-delta3: locked recheck + F() so merges lose no unit.
-                with transaction.atomic():
-                    locked = (
-                        CartItem.objects.select_for_update()
-                        .filter(pk=cart_item.pk)
-                        .first()
-                    )
-                    if locked is None:
-                        cart_item.save()
-                    elif locked.quantity + quantity > _cart_available(
-                        product, gate_variant
-                    ):
-                        return Response(
-                            {"error": "Not enough stock"},
-                            status=status.HTTP_400_BAD_REQUEST,
+                # PR198-delta4: locked row alone gates/merges; a retargeted
+                # explicit line falls through to create/refetch below.
+                while True:
+                    with transaction.atomic():
+                        locked = (
+                            CartItem.objects.select_for_update()
+                            .filter(pk=cart_item.pk)
+                            .first()
                         )
+                        if locked is None:
+                            cart_item.save()
+                            break
+                        if explicit_variant and locked.variant_id != variant.id:
+                            pass
+                        else:
+                            locked_variant = locked.variant
+                            refusal = _line_variant_unavailable(product, locked_variant)
+                            if refusal is not None:
+                                return refusal
+                            if locked.quantity + quantity > _cart_available(
+                                product, locked_variant
+                            ):
+                                return Response(
+                                    {"error": "Not enough stock"},
+                                    status=status.HTTP_400_BAD_REQUEST,
+                                )
+                            CartItem.objects.filter(pk=locked.pk).update(
+                                quantity=F("quantity") + quantity
+                            )
+                            break
+                    refusal = _line_variant_unavailable(product, variant)
+                    if refusal is not None:
+                        return refusal
+                    try:
+                        with transaction.atomic():
+                            CartItem.objects.create(
+                                cart=cart,
+                                product=product,
+                                variant=variant,
+                                quantity=quantity,
+                            )
+                    except IntegrityError:
+                        cart_item = CartItem.objects.get(
+                            cart=cart, product=product, variant=variant
+                        )
+                        cart_item.quantity += quantity
                     else:
-                        CartItem.objects.filter(pk=locked.pk).update(
-                            quantity=F("quantity") + quantity
-                        )
+                        break
 
         serializer = CartSerializer(cart)
 
