@@ -18,7 +18,7 @@ import logging
 import secrets
 import unicodedata
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import (
@@ -141,6 +141,18 @@ def guest_claim_recovery(request):
         code = secrets.token_urlsafe(32)
         now = timezone.now()
         with transaction.atomic():
+            if connection.vendor == "postgresql":
+                # Concurrent recoveries (#82 F6a): under READ COMMITTED each
+                # supersede UPDATE sees only codes committed before its
+                # statement started, so two racing recoveries can both
+                # insert and leave two live codes. Serialize per order on
+                # an advisory lock; the loser supersedes the winner's
+                # fresh code, leaving exactly one live code.
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)",
+                        [f"guest-claim-recovery:{order.pk}"],
+                    )
             # Recovery supersedes every live code for the order, so at most
             # one code is claimable at a time and the attempt counter counts
             # failed claims against the order's live code.
