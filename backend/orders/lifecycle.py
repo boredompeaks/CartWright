@@ -44,7 +44,7 @@ class LifecycleEvent:
 LifecycleHook = Callable[[LifecycleEvent], None]
 
 # Event name -> hooks, in registration order.
-_HOOKS = {}
+_HOOKS: dict[str, list[LifecycleHook]] = {}
 
 
 def register_lifecycle_hook(event, hook):

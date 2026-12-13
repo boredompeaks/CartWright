@@ -122,7 +122,7 @@ def _method_rank(rate):
 
 def _best_rate_per_method(rates):
     """One rate per method: each method's own ``_rate_rank`` winner."""
-    winners = {}
+    winners: dict[int, ShippingRate] = {}
     for rate in rates:
         current = winners.get(rate.method_id)
         if current is None or _rate_rank(rate) < _rate_rank(current):

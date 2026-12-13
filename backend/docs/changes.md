@@ -21,6 +21,13 @@ Rules from here, so nobody is guessing:
   sanctioned shrink and must be done with `python scripts/doc_claims.py
   --update-baseline` plus an owner decision recorded here.
 
+<!-- PR201-delta4: #71 section landed on feat after the cutover base; carried verbatim below the cutover notice. All pre-cutover rows remain in the archive above. -->
+## 2026-12-13 — #71 (partial, step 1): strict error-envelope mode + unmatched-API-route envelope
+
+- `common/errors.py` — `ERROR_ENVELOPE_STRICT` (env, default false): when true, `ErrorEnvelopeMiddleware` raises `NonEnvelopeErrorResponse` (logged) instead of rewriting an ad-hoc error body, so tests fail at the view site (#71 step 1). The DRF handler no longer double-wraps an already-enveloped body. Unmatched `/api/` routes (Django HTML 404, never seen by a view/handler) now synthesise the uniform `{"error","code","details"}` envelope centrally; non-API 404s and success responses untouched. The ad-hoc rewrite branch remains for production until the ~139 literal `"error":` sites across 14 non-test files raise DRF exceptions (#71 steps 2-3, follow-up).
+- `config/settings.py` / `.env.example` — `ERROR_ENVELOPE_STRICT` env knob, default false.
+- `tests/test_error_envelope.py` — wire-contract pins per error class (400 field details, 401, 403, 404 view+router, 405, 429 with `Retry-After`, debug-off 500 no-leak, malformed/non-object JSON) across accounts/orders/products/cart, plus strict-mode raise/pass cases.
+
 ## Entries
 
 <!-- PR201-delta1: wt19-stringly row landed on feat after the cutover base; carried verbatim. All pre-cutover rows remain in the archive above. -->

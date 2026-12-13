@@ -167,8 +167,9 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
-    # Rewrites ad-hoc {"error": ...} returns into the uniform envelope; DRF
-    # exceptions are enveloped at the source, so each response is wrapped once.
+    # Rewrites ad-hoc {"error": ...} returns into the uniform envelope (or raises
+    # under ERROR_ENVELOPE_STRICT, #71); DRF exceptions are enveloped at the
+    # source, so each response is wrapped once.
     "common.errors.ErrorEnvelopeMiddleware",
 ]
 
@@ -1027,6 +1028,12 @@ REST_FRAMEWORK = {
     # overwrites any client-supplied X-Forwarded-For.
     "NUM_PROXIES": max(0, _env_int("NUM_PROXIES", 0)),
 }
+
+# #71 step 1: strict error-envelope mode. When True, ErrorEnvelopeMiddleware
+# raises NonEnvelopeErrorResponse instead of rewriting an ad-hoc (or unmatched-
+# route) error body, so tests fail at the view site. Default False (rewrite)
+# until every ad-hoc site raises a DRF exception; tests opt in per-case.
+ERROR_ENVELOPE_STRICT = _env_bool("ERROR_ENVELOPE_STRICT", False)
 
 # Short-lived access token, rotating refresh token: the presented refresh dies
 # on rotation, and the blacklist tables make logout/reset revoke sessions.
