@@ -554,6 +554,15 @@ class StockMovement(models.Model):
         null=True,
         blank=True,
     )
+    # Relational sale evidence (#66 slice): the sale writer stamps the order
+    # it sold for; SET_NULL keeps the ledger if an order row is ever removed.
+    order = models.ForeignKey(
+        "orders.Order",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="stock_movements",
+    )
     delta = models.IntegerField()
     stock_after = models.PositiveBigIntegerField()
     reason = models.CharField(max_length=20, choices=Reason.choices)

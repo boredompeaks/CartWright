@@ -692,7 +692,10 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             def spy(queryset, *args, **kwargs):
                 if not state["deleted"] and queryset.model is product_model:
                     state["deleted"] = True
-                    LiveProduct.objects.filter(pk=ids["legacy"]).delete()
+                    # Historical delete: the DB sits at 0018, where the live
+                    # StockMovement.order column (0021) does not exist yet and
+                    # the live collector would select it.
+                    product_model.objects.filter(pk=ids["legacy"]).delete()
                 return original(queryset, *args, **kwargs)
 
             error = None
