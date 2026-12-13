@@ -553,18 +553,22 @@ def _dedup_key(event_type, payload, occurrence=None, channel="email"):
     """The canonical identity of one queued notification, used to collapse
     duplicate enqueues.
 
-    One row per (event, channel, payload, occurrence): the channel is part
-    of the identity so one channel's failure never resends another. It
-    carries no send state (at-least-once comes from the locked claim, not
-    this key); ``occurrence`` is the escape hatch for a deliberate repeat.
-    This single helper is the only dedup formula (enqueue, intent, replay).
+    One row per (event, channel, payload, occurrence): a non-email channel
+    is part of the identity so its failure never resends another channel.
+    Email keeps the pre-channel key byte-identical, so pending pre-upgrade
+    intents/rows still dedup and replay instead of duplicating. It carries
+    no send state (at-least-once comes from the locked claim, not this
+    key); ``occurrence`` is the escape hatch for a deliberate repeat. This
+    single helper is the only dedup formula (enqueue, intent, replay).
     """
     identity = {
         "event_type": str(event_type),
         "payload": payload,
         "occurrence": occurrence,
-        "channel": str(channel or "email"),
     }
+    channel_name = str(channel or "email")
+    if channel_name != "email":
+        identity["channel"] = channel_name
     return _canonical(identity)
 
 

@@ -12,12 +12,16 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name="notificationintent",
             name="channel",
-            field=models.CharField(db_index=True, default="email", max_length=20),
+            field=models.CharField(
+                db_default="email", db_index=True, default="email", max_length=20
+            ),
         ),
         migrations.AddField(
             model_name="notificationoutbox",
             name="channel",
-            field=models.CharField(db_index=True, default="email", max_length=20),
+            field=models.CharField(
+                db_default="email", db_index=True, default="email", max_length=20
+            ),
         ),
         migrations.AlterField(
             model_name="auditevent",
