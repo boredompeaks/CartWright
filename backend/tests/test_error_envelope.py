@@ -4,7 +4,12 @@ from unittest.mock import patch
 from django.http import HttpResponse
 from django.test import override_settings
 from django.urls import path
+from rest_framework.exceptions import APIException
 
+from common.errors import (
+    NonEnvelopeErrorResponse,
+    error_envelope_exception_handler,
+)
 from common.testing import ApiTestCase
 
 
@@ -12,8 +17,13 @@ def _broken_json_view(request):
     return HttpResponse("{broken", status=400, content_type="application/json")
 
 
+def _boom_view(request):
+    raise RuntimeError("secret-traceback-marker")
+
+
 urlpatterns = [
     path("broken-json/", _broken_json_view),
+    path("boom71/", _boom_view),
 ]
 
 
@@ -152,3 +162,145 @@ class ErrorEnvelopeWireTests(ApiTestCase):
             b'"details":{}}',
         )
         self._assert_envelope_once(self._wire_body(res), code="validation_error")
+
+
+class ErrorEnvelopeContract71Tests(ApiTestCase):
+    """#71 wire contract per error class, through the real URLconf."""
+
+    def _body(self, res):
+        return json.loads(res.content)
+
+    def _assert_envelope(self, res, status, code):
+        self.assertEqual(res.status_code, status, res.content)
+        body = self._body(res)
+        self.assertEqual(set(body), {"error", "code", "details"})
+        self.assertIsInstance(body["error"], str)
+        self.assertTrue(body["error"])
+        self.assertEqual(body["code"], code)
+        self.assertIsInstance(body["details"], dict)
+        self.assertNotIn("detail", body)
+        return body
+
+    def test_400_validation_field_errors_preserved_in_details(self):
+        res = self.client.post(
+            "/api/accounts/register/", {"username": "contract71"}, format="json"
+        )
+        body = self._assert_envelope(res, 400, "validation_error")
+        self.assertEqual(body["error"], "Validation failed.")
+        self.assertIsInstance(body["details"]["password"], list)
+
+    def test_401_auth_envelope_orders(self):
+        self._assert_envelope(self.client.get("/api/orders/"), 401, "not_authenticated")
+
+    def test_403_permission_envelope_products(self):
+        self._assert_envelope(
+            self.client.post("/api/products/", {"name": "X"}, format="json"),
+            403,
+            "permission_denied",
+        )
+
+    def test_404_view_envelope_products(self):
+        body = self._assert_envelope(
+            self.client.get("/api/products/does-not-exist-71/"), 404, "not_found"
+        )
+        self.assertEqual(body["error"], "Product not found")
+        self.assertEqual(body["details"], {})
+
+    def test_404_unmatched_api_route_is_enveloped(self):
+        # BASE (#71 pre-fix): this was text/html "<title>Not Found</title>".
+        res = self.client.get("/api/nope-xyz-71/")
+        body = self._assert_envelope(res, 404, "not_found")
+        self.assertEqual(body["error"], "Not found.")
+        self.assertIn(b"application/json", res["Content-Type"].encode())
+
+    def test_404_unmatched_non_api_route_stays_html(self):
+        res = self.client.get("/nope-xyz-71/")
+        self.assertEqual(res.status_code, 404)
+        self.assertIn(b"text/html", res["Content-Type"].encode())
+        self.assertNotIn(b'"code"', res.content)
+
+    def test_405_method_not_allowed_envelope(self):
+        self._assert_envelope(
+            self.client.put("/api/orders/checkout/", {}, format="json"),
+            405,
+            "method_not_allowed",
+        )
+
+    def test_429_throttle_envelope_preserves_retry_after(self):
+        res = None
+        for i in range(10):
+            res = self.client.post(
+                "/api/accounts/register/",
+                {"username": f"thr71-{i}"},
+                format="json",
+            )
+            if res.status_code == 429:
+                break
+        self.assertIsNotNone(res)
+        self._assert_envelope(res, 429, "throttled")
+        retry_after = res.get("Retry-After")
+        self.assertIsNotNone(retry_after)
+        self.assertGreater(int(retry_after), 0)
+
+    def test_500_unhandled_debug_off_leaks_no_traceback(self):
+        self.client.raise_request_exception = False
+        with override_settings(ROOT_URLCONF="tests.test_error_envelope", DEBUG=False):
+            res = self.client.get("/boom71/")
+        self.assertEqual(res.status_code, 500)
+        self.assertNotIn(b"secret-traceback-marker", res.content)
+        self.assertNotIn(b"Traceback", res.content)
+
+    def test_malformed_json_body_is_validation_envelope(self):
+        res = self.client.post(
+            "/api/accounts/register/",
+            data="{broken",
+            content_type="application/json",
+        )
+        body = self._assert_envelope(res, 400, "validation_error")
+        self.assertIn("JSON parse error", body["error"])
+
+    def test_nonobject_json_body_reads_as_missing_fields_cart(self):
+        res = self.client.post(
+            "/api/cart/", data="[1,2]", content_type="application/json"
+        )
+        body = self._assert_envelope(res, 400, "validation_error")
+        self.assertEqual(body["error"], "product_id is required")
+
+    def test_success_response_is_not_enveloped(self):
+        self.make_product()
+        res = self.client.get("/api/products/")
+        self.assertEqual(res.status_code, 200, res.content)
+        body = self._body(res)
+        self.assertNotIn("code", body)
+        self.assertIn("results", body)
+
+    def test_strict_raises_on_adhoc_view_return(self):
+        self.make_product()
+        with override_settings(ERROR_ENVELOPE_STRICT=True):
+            with self.assertRaisesMessage(
+                NonEnvelopeErrorResponse, "/api/products/does-not-exist-71/"
+            ):
+                self.client.get("/api/products/does-not-exist-71/")
+
+    def test_strict_raises_on_unmatched_api_route(self):
+        with override_settings(ERROR_ENVELOPE_STRICT=True):
+            with self.assertRaises(NonEnvelopeErrorResponse):
+                self.client.get("/api/nope-xyz-71/")
+
+    def test_strict_allows_handler_enveloped_and_success(self):
+        self.make_product()
+        with override_settings(ERROR_ENVELOPE_STRICT=True):
+            self._assert_envelope(
+                self.client.get("/api/orders/"), 401, "not_authenticated"
+            )
+            res = self.client.get("/api/products/")
+            self.assertEqual(res.status_code, 200, res.content)
+
+    def test_handler_does_not_double_wrap_an_envelope(self):
+        envelope = {"error": "x", "code": "custom_code", "details": {"a": "1"}}
+        response = error_envelope_exception_handler(APIException(envelope), {})
+        # DRF coerces leaf values to ErrorDetail (a str subclass); a double
+        # wrap would nest code/details inside a fresh details dict instead.
+        self.assertEqual(set(response.data), {"error", "code", "details"})
+        self.assertEqual(str(response.data["code"]), "custom_code")
+        self.assertEqual(str(response.data["details"]["a"]), "1")

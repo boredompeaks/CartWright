@@ -2,6 +2,12 @@
 
 Running log of repo-level changes. Keep updated with every commit that matters. (Source-code behavior is unchanged as of this entry — audit only.)
 
+## 2026-12-13 — #71 (partial, step 1): strict error-envelope mode + unmatched-API-route envelope
+
+- `common/errors.py` — `ERROR_ENVELOPE_STRICT` (env, default false): when true, `ErrorEnvelopeMiddleware` raises `NonEnvelopeErrorResponse` (logged) instead of rewriting an ad-hoc error body, so tests fail at the view site (#71 step 1). The DRF handler no longer double-wraps an already-enveloped body. Unmatched `/api/` routes (Django HTML 404, never seen by a view/handler) now synthesise the uniform `{"error","code","details"}` envelope centrally; non-API 404s and success responses untouched. The ad-hoc rewrite branch remains for production until the ~139 literal `"error":` sites across 14 non-test files raise DRF exceptions (#71 steps 2-3, follow-up).
+- `config/settings.py` / `.env.example` — `ERROR_ENVELOPE_STRICT` env knob, default false.
+- `tests/test_error_envelope.py` — wire-contract pins per error class (400 field details, 401, 403, 404 view+router, 405, 429 with `Retry-After`, debug-off 500 no-leak, malformed/non-object JSON) across accounts/orders/products/cart, plus strict-mode raise/pass cases.
+
 ## 2026-12-06 — NEW-P1-12: review follow-up: lock-safe dumps and drill selection (#55)
 
 - `backup_db` reads the manifest on the exporting transaction before
