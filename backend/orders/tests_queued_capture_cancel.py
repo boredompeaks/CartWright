@@ -1,15 +1,21 @@
 """Issue #166: a queued (recorded, unapplied) capture blocks every cancel door."""
 
+import threading
+import unittest
+from decimal import Decimal
+from unittest.mock import patch
+
 from django.apps import apps
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import Group, User
-from django.test import tag
+from django.db import connection, transaction
+from django.test import Client, TransactionTestCase, tag
 
 from common.roles import ROLE_SUPPORT
 from orders.admin import OrderAdmin
 from orders.models import Order, PaymentEvent
 from orders.tests_webhooks import WebhookTestCase
-from orders.webhooks import replay_recorded_event
+from orders.webhooks import _apply_captured, replay_recorded_event
 
 
 @tag("orders")
@@ -158,6 +164,20 @@ class QueuedCaptureCancelGuardTests(WebhookTestCase):
         self.assertIsNone(queued.cancelled_at)
         self.assertEqual(sibling.status, "cancelled")
         self.assertIsNotNone(sibling.cancelled_at)
+        # Devin #199-3: only the actually-cancelled sibling gets a history
+        # entry; the skipped queued order must not read as cancelled.
+        from django.contrib.admin.models import LogEntry
+
+        self.assertTrue(
+            LogEntry.objects.filter(
+                object_id=str(sibling.id), change_message__icontains="cancelled"
+            ).exists()
+        )
+        self.assertFalse(
+            LogEntry.objects.filter(
+                object_id=str(queued.id), change_message__icontains="cancelled"
+            ).exists()
+        )
 
     def test_bulk_confirmation_does_not_promise_cancelling_queued(self):
         queued = self.make_pending_order()
@@ -238,3 +258,131 @@ class QueuedCaptureCancelGuardTests(WebhookTestCase):
         order.refresh_from_db()
         self.assertEqual(order.status, "confirmed")
         self.assertEqual(order.payment_status, "pending")
+
+
+@tag("orders")
+@unittest.skipUnless(connection.vendor == "postgresql", "row-lock race proof")
+class QueuedCaptureAdminRaceTests(TransactionTestCase):
+    """Devin #199-1: the change-form check/write must not interleave with a
+    webhook committing its queued capture under the order-row lock."""
+
+    def test_webhook_commit_cannot_land_between_check_and_cancel_write(self):
+        buyer = User.objects.create_user("racebuyer166", "r166@example.com", "x")
+        order = Order.objects.create(
+            user=buyer,
+            full_name="Race Buyer",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("1200.50"),
+            razorpay_order_id="order_RACE166",
+        )
+        order.order_number = f"ORD-2026-{order.pk:08d}"
+        order.save(update_fields=["order_number"])
+        row = apps.get_model("ops", "SiteSettings").load()
+        row.maintenance_mode = True
+        row.save()
+        User.objects.create_superuser(
+            "raceboss166", "race166@example.com", "S3cure-Passphrase!"
+        )
+        body = {
+            "entity": "event",
+            "event": "payment.captured",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "entity": "payment",
+                        "id": "pay_RACE166",
+                        "amount": 120050,
+                        "currency": "INR",
+                        "order_id": "order_RACE166",
+                        "captured": True,
+                        "status": "captured",
+                    }
+                }
+            },
+        }
+        original = OrderAdmin._status_change_blocked
+        checked = threading.Event()
+        webhook_done = threading.Event()
+        errors = {}
+
+        def checking_then_waiting(admin_self, request, obj, old):
+            result = original(admin_self, request, obj, old)
+            checked.set()
+            webhook_done.wait(timeout=3)
+            return result
+
+        def webhook_thread():
+            try:
+                if not checked.wait(timeout=10):
+                    errors["webhook"] = "admin check never ran"
+                    return
+                with transaction.atomic():
+                    event = PaymentEvent(
+                        event_id="evt_RACE166",
+                        event_type="payment.captured",
+                        payload=body,
+                    )
+                    event.outcome = _apply_captured(event, body)
+                    event.save()
+            except Exception as exc:  # surfaced by assertions below
+                errors["webhook"] = repr(exc)
+            finally:
+                webhook_done.set()
+                connection.close()
+
+        def admin_thread():
+            try:
+                client = Client()
+                if not client.login(
+                    username="raceboss166", password="S3cure-Passphrase!"
+                ):
+                    errors["admin"] = "login failed"
+                    return
+                client.post(
+                    f"/admin/orders/order/{order.id}/change/",
+                    {
+                        "user": order.user_id,
+                        "full_name": order.full_name,
+                        "phone": order.phone,
+                        "address": order.address,
+                        "city": order.city,
+                        "state": order.state,
+                        "pincode": order.pincode,
+                        "status": "cancelled",
+                        "_save": "Save",
+                        "items-TOTAL_FORMS": "0",
+                        "items-INITIAL_FORMS": "0",
+                        "items-MIN_NUM_FORMS": "0",
+                        "items-MAX_NUM_FORMS": "1000",
+                    },
+                )
+            except Exception as exc:  # surfaced by assertions below
+                errors["admin"] = repr(exc)
+            finally:
+                connection.close()
+
+        threads = [
+            threading.Thread(target=webhook_thread),
+            threading.Thread(target=admin_thread),
+        ]
+        with patch.object(OrderAdmin, "_status_change_blocked", checking_then_waiting):
+            threads[1].start()
+            threads[0].start()
+            for thread in threads:
+                thread.join(timeout=30)
+        self.assertFalse([t for t in threads if t.is_alive()], "a race thread hung")
+        self.assertEqual(errors, {})
+        order.refresh_from_db()
+        stranded = (
+            order.status == "cancelled"
+            and PaymentEvent.objects.filter(
+                order=order,
+                event_type="payment.captured",
+                outcome=PaymentEvent.Outcome.RECORDED,
+            ).exists()
+        )
+        self.assertFalse(stranded, "cancelled with a queued capture committed")

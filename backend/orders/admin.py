@@ -495,9 +495,18 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
     def save_model(self, request, obj, form, change):
         old = None
         if change:
-            old = Order.objects.get(pk=obj.pk).status
-            if self._status_change_blocked(request, obj, old):
-                return  # abort the save; status unchanged
+            # Lock the row before the eligibility re-read (#166 review): a
+            # capture webhook commits its queued event under this same lock,
+            # so check-and-write cannot interleave with that commit. The
+            # admin change surfaces already run inside an atomic block, so
+            # the lock holds to commit; the fresh payment_status keeps the
+            # held/queued guards off a stale form instance.
+            with transaction.atomic():
+                locked = Order.objects.select_for_update().get(pk=obj.pk)
+                old = locked.status
+                obj.payment_status = locked.payment_status
+                if self._status_change_blocked(request, obj, old):
+                    return  # abort the save; status unchanged
         # The fulfilment dimension rides every legal status change; admin never
         # touches payment_status, which moves only with payment events.
         obj.fulfilment_status = fulfilment_for_status(obj.status)
@@ -554,6 +563,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             queryset.filter(status__in=allowed_from).values_list("pk", flat=True)
         )
         count = 0
+        changed_pks = []
         # Rows skipped for unmet preconditions, kept separate from status skips
         # so each message reports its own true reason.
         precondition_skipped = []
@@ -592,11 +602,12 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     # never reach it.
                     notify_transition(order, previous_status, new_status)
                     count += 1
+                    changed_pks.append(order.pk)
         skipped = queryset.count() - count
         if count:
             self.log_bulk_action(
                 request,
-                self.get_queryset(request).filter(pk__in=matched_pks),
+                self.get_queryset(request).filter(pk__in=changed_pks),
                 f"Bulk action: status changed to {new_status}.",
             )
             self.message_user(
@@ -728,6 +739,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         )
         count = 0
         queued_skipped = 0
+        cancelled_pks = []
         if unpaid_pks:
             with transaction.atomic():
                 # Per-row saves in one atomic block, each status re-checked
@@ -783,11 +795,14 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     # rows never reach it.
                     notify_transition(order, previous_status, "cancelled")
                     count += 1
+                    cancelled_pks.append(order.pk)
         skipped = queryset.count() - count
         if count:
+            # Only rows actually cancelled get a history entry; skipped rows
+            # (held/queued captures, status flips) must not read as cancelled.
             self.log_bulk_action(
                 request,
-                self.get_queryset(request).filter(pk__in=unpaid_pks),
+                self.get_queryset(request).filter(pk__in=cancelled_pks),
                 self._cancel_change_message(request),
             )
             self.message_user(
