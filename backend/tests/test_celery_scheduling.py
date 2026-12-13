@@ -393,18 +393,31 @@ class CommandAndTaskDoNotDivergeTests(ApiTestCase):
 
 class ConvertedCallSiteSchedulerTests(ApiTestCase):
     def test_enqueue_production_call_sites_are_exactly_the_converted_three(self):
+        # Issue #110: production sites enqueue durably (intent-first); raw
+        # enqueue() outside common/notifications.py would bypass the intent.
         self.assertEqual(
-            self._production_callers_of_enqueue(),
-            ["orders/events.py", "orders/views/payment.py", "orders/webhooks.py"],
-            "the converted notification call sites are exactly the lifecycle "
-            "seam, the browser verify and the gateway hook",
+            self._production_callers_of("enqueue"),
+            [],
+            "no production site calls raw enqueue outside the durable seam",
+        )
+        self.assertEqual(
+            self._production_callers_of("enqueue_durable"),
+            [
+                "orders/events.py",
+                "orders/refunds.py",
+                "orders/returns.py",
+                "orders/views/payment.py",
+                "orders/webhooks.py",
+            ],
+            "durable sites: lifecycle seam, browser verify, gateway hook, "
+            "refund settlement and return transitions",
         )
 
-    def _production_callers_of_enqueue(self):
+    def _production_callers_of(self, method):
         import re
 
         backend_dir = pathlib.Path(__file__).resolve().parent.parent
-        pattern = re.compile(r"(?<![\w.])notifications\.enqueue\s*\(")
+        pattern = re.compile(r"(?<![\w.])notifications\." + method + r"\s*\(")
         offenders = []
         for path in backend_dir.rglob("*.py"):
             rel = path.relative_to(backend_dir)

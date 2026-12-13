@@ -465,6 +465,10 @@ NOTIFICATION_OUTBOX_RETRY_BASE_SECONDS = _env_positive_int(
 NOTIFICATION_OUTBOX_RETRY_MAX_SECONDS = _env_positive_int(
     "NOTIFICATION_OUTBOX_RETRY_MAX_SECONDS", 3600
 )
+# PR194-delta1: replay attempts per durable intent before dead-lettering.
+NOTIFICATION_INTENT_MAX_ATTEMPTS = _env_positive_int(
+    "NOTIFICATION_INTENT_MAX_ATTEMPTS", 5
+)
 DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", EMAIL_HOST_USER)
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
 
