@@ -216,7 +216,7 @@ class CartVariantGateTests(ApiTestCase):
             self.assertEqual(res.status_code, 404, res.data)
             self.assertEqual(res.data["error"], "Product not found")
 
-    def test_readd_under_different_variant_is_deterministic_400(self):
+    def test_readd_under_different_variant_creates_second_line(self):
         first = self.client.post(
             "/api/cart/",
             {
@@ -236,9 +236,10 @@ class CartVariantGateTests(ApiTestCase):
             },
             format="json",
         )
-        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(
-            res.data["error"], "Product already in cart with a different variant"
+            sorted((item["variant"], item["quantity"]) for item in res.data["items"]),
+            [(self.variant_a.id, 1), (self.variant_b.id, 1)],
         )
 
     def test_patch_retargets_variant_and_gates_on_it(self):
@@ -1508,7 +1509,7 @@ class MergeVariantPinTests(ApiTestCase):
         target = Cart.objects.create(session_id="merge-target")
         return source, target
 
-    def test_merge_folds_into_existing_different_variant_line(self):
+    def test_merge_keeps_different_variant_line_separate(self):
         from cart.services import _merge_items
 
         product = self.make_product(name="Merge Matrix", price="10.00", stock=10)
@@ -1526,10 +1527,11 @@ class MergeVariantPinTests(ApiTestCase):
             cart=target, product=product, variant=variant_b, quantity=1
         )
         _merge_items(source, target)
-        self.assertEqual(target.items.count(), 1)
-        item = target.items.get()
-        self.assertEqual(item.variant_id, variant_b.id)
-        self.assertEqual(item.quantity, 3)
+        self.assertEqual(target.items.count(), 2)
+        self.assertEqual(
+            sorted((item.variant_id, item.quantity) for item in target.items.all()),
+            [(variant_a.id, 2), (variant_b.id, 1)],
+        )
 
     def test_merge_caps_at_existing_variant_stock(self):
         from cart.services import _merge_items
