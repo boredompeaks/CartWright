@@ -60,7 +60,7 @@ jobs:
           set -euo pipefail
           gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs?per_page=100" > check-runs.json
           for check in postgres lint; do
-            if jq -e --arg name "${check}" '[.check_runs[] | select(.name == $name)] | sort_by([.started_at, .id]) | last | .conclusion == "success"' check-runs.json > /dev/null; then
+            if jq -e --arg name "${check}" '[.check_runs[] | select(.name == $name)] | sort_by([.started_at == null, .started_at, .id]) | last | .conclusion == "success"' check-runs.json > /dev/null; then
               echo "backend-tests/${check}: success for ${GITHUB_SHA}"
             else
               echo "::error::no successful backend-tests '${check}' check-run for ${GITHUB_SHA}; refusing to publish an untested commit."
