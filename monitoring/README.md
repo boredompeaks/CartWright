@@ -49,11 +49,11 @@ ssh -L 19999:127.0.0.1:19999 -L 3001:127.0.0.1:3001 -L 3000:127.0.0.1:3000 user@
 
 | Layer | Source | Covered by |
 |---|---|---|
-| Host cpu/mem incl. NUMA `node_memory_numa_*`, disk, load, vmstat OOM kills | node-exporter (meminfo_numa collector on; single-node box just gets `node="0"`) | Prometheus job `node`, Netdata job |
+| Host cpu/mem incl. NUMA `node_memory_numa_MemFree`/`MemTotal` (no `_bytes` suffix and no MemAvailable in meminfo_numa -- verified v1.8.2), disk, load, vmstat OOM kills | node-exporter (meminfo_numa collector on; single-node box just gets `node="0"`) | Prometheus job `node`, Netdata job |
 | Containers cpu/mem/net/oom-events/restarts | cadvisor (`--docker_only`, no host systemd noise) | job `cadvisor` |
 | Postgres connections/locks/cache-hits/deadlocks/txn rates | postgres-exporter | job `postgres` |
 | Redis memory/evictions/hit-ratio/latency | redis-exporter | job `redis` |
-| App reachability | blackbox probes: `backend:8000/health/`, public storefront, TCP `db:5432`/`redis:6379`, SMTP banner | jobs `blackbox-http/tcp/smtp` |
+| App reachability | blackbox probes: `backend:8000/health/`, public storefront, TCP `db:5432`/`redis:6379` (SMTP job commented out by default -- uncomment its target in `prometheus.yml` to enable) | jobs `blackbox-http/tcp` (+`smtp` when enabled) |
 | Netdata itself | its `/api/v1/allmetrics?format=prometheus` endpoint | job `netdata` (Grafana scrapes Prometheus, which scrapes Netdata) |
 | Monitoring self-health | Prometheus/Grafana/Alertmanager health endpoints are scraped jobs; Uptime Kuma watches them from outside Prometheus (see checklist) | jobs `prometheus`/`alertmanager` + Kuma |
 
@@ -118,6 +118,10 @@ COMPOSE_NO_DEPS=1 scripts/deploy_guard.sh`. Likewise on UAT set
 with the UAT backend's container/service name if needed, and set the
 blackbox `Host` header to the first `DJANGO_ALLOWED_HOSTS` entry.
 
+Never roll back with `deploy_guard.sh` after `release.sh` has migrated the
+DB -- the guard restores the image only, not the schema; use expand/contract
+migrations so the old code tolerates the new schema.
+
 **Manual rollback (guard bypassed/unavailable):** set the deployment image
 back to the recorded-good digest from the last green deploy (the digest in
 the guard log / registry), then `docker compose up -d --wait backend worker
@@ -133,11 +137,14 @@ roll forward onto a mutable tag to "fix" it.
   disabled in shipped conf), Kuma (notification providers, public monitors),
   blackbox (public storefront/SMTP probes), exporters (app reachability).
 - Straitjacket per service: read-only rootfs + tmpfs where writable,
-  `cap_drop: ALL` (only Netdata `SYS_PTRACE` for process accounting and
-  cadvisor `SYS_ADMIN` for cgroupfs walks), `no-new-privileges`, non-root
-  user where the image supports it (Grafana/Prometheus/Alertmanager/
-  exporters; Netdata/Kuma/cadvisor entrypoints need their documented
-  exceptions -- cadvisor was previously `privileged: true`, now is not).
+  `cap_drop: ALL` (only Netdata `SYS_PTRACE` for process accounting,
+  cadvisor `SYS_ADMIN` for cgroupfs walks, and Kuma `CHOWN`/`SETUID`/
+  `SETGID` for its entrypoint drop), `no-new-privileges`, non-root user
+  where the image supports it (Grafana/Prometheus/Alertmanager/exporters
+  and Netdata as `201:201` -- root under `cap_drop: ALL` cannot write a
+  fresh netdata-owned volume and crash-loops; Kuma/cadvisor entrypoints
+  need their documented exceptions -- cadvisor was previously
+  `privileged: true`, now is not).
 - The Docker socket is mounted read-only into Netdata but socket access is
   root-equivalent inside that container -- keep the UIs private.
 - All secrets are env-only (`monitoring/.env`): Grafana admin password is
@@ -146,7 +153,8 @@ roll forward onto a mutable tag to "fix" it.
 
 ## Upgrades, restore, and clock sanity
 
-- Image pins are explicit tags in the compose file; upgrade = bump the tag,
+- Image pins are explicit version tags in the compose file (e.g. Netdata
+  `v2.13.0`, Kuma `1.23.17` -- never `stable`/`latest`/major-only); upgrade = bump the tag,
   `docker compose ... pull`, `up -d`, watch healthchecks. Nothing to migrate.
 - State lives in named volumes (`prometheus_data`, `grafana_data`,
   `kuma_data`, `netdata_*`, `alertmanager_data`); dashboards/alerts/provisioning

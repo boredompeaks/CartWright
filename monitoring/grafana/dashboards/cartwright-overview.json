@@ -73,7 +73,7 @@
     },
     {
       "id": 3,
-      "title": "NUMA memory available by node bytes",
+      "title": "NUMA memory free by node bytes",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -94,7 +94,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "node_memory_numa_MemAvailable_bytes",
+          "expr": "node_memory_numa_MemFree",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"

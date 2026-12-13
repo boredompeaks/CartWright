@@ -40,13 +40,15 @@ x-base: &base
 services:
   # Host + container + Postgres/Redis view; Prometheus also scrapes its
   # Prometheus-format endpoint (see prometheus.yml job "netdata").
-  # No user: pin is unsafe -- the entrypoint needs setup writes before it
-  # drops to the netdata user; documented caveat, kept root-entrypoint.
+  # PR203-delta1: run as the image's own netdata uid/gid (201:201, verified
+  # on v2.13.0). As root under cap_drop ALL (no DAC_OVERRIDE) a fresh named
+  # volume's netdata-owned 0700 cloud.d is unwritable and it crash-loops;
+  # as 201:201 it starts (HTTP 200 on /api/v1/info) with no extra caps.
   netdata:
     <<: *base
-    image: netdata/netdata:stable
+    image: netdata/netdata:v2.13.0
     profiles: [core]
-    user: "0:0"
+    user: "201:201"
     deploy:
       resources:
         limits: {memory: 256m, cpus: "0.50", pids: "256"}
@@ -83,7 +85,7 @@ services:
   # forcing a uid breaks first-boot seeding. Documented caveat.
   uptime-kuma:
     <<: *base
-    image: louislam/uptime-kuma:1
+    image: louislam/uptime-kuma:1.23.17
     profiles: [core]
     # The stock entrypoint chowns /app/data then execs via
     # setpriv --reuid/--regid/--clear-groups: CHOWN+SETUID+SETGID are the

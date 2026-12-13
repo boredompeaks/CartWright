@@ -1224,7 +1224,9 @@ EXPECTED_ALERTS = {
     "NetdataUnreachable",
     "ProbeFailing",
     "SlowProbe",
+    "ScrapeSlow",
     "HostMemoryLow",
+    "HostMemoryPressure",
     "HostSwapPressure",
     "HostDiskHigh",
     "HostDiskCritical",
@@ -1351,6 +1353,28 @@ class MonitoringOverlayContractTests(SimpleTestCase):
                 self.assertTrue(svc.get("read_only"), f"{name} read_only")
                 self.assertIn("no-new-privileges:true", svc.get("security_opt", []))
 
+    def test_every_image_is_an_explicit_version_pin_and_netdata_runs_as_itself(self):
+        # PR203-delta1: floating tags (stable/latest/major-only :1) slipped
+        # past every pin here; netdata as root under cap_drop ALL crash-loops
+        # on a fresh netdata-owned volume (verified live as 201:201).
+        for name, svc in self.services.items():
+            with self.subTest(service=name):
+                image = svc.get("image", "")
+                tag = image.rsplit(":", 1)[-1].split("@")[0]
+                self.assertRegex(
+                    tag,
+                    r"^v?\d+\.\d+\.\d+$",
+                    f"{name} image {image!r} is not an explicit version pin",
+                )
+        self.assertEqual(self.services["netdata"].get("user"), "201:201")
+        self.assertEqual(
+            self.services["netdata"].get("image"), "netdata/netdata:v2.13.0"
+        )
+        self.assertEqual(
+            self.services["uptime-kuma"].get("image"),
+            "louislam/uptime-kuma:1.23.17",
+        )
+
     def test_persistence_bounds_and_network_shape(self):
         raw = read(MONITORING_COMPOSE)
         self.assertIn("storage.tsdb.retention.time", raw)
@@ -1386,7 +1410,7 @@ class MonitoringOverlayContractTests(SimpleTestCase):
                 exprs.append(target["expr"])
         joined = "\n".join(exprs)
         for token in (
-            "node_memory_numa_MemAvailable_bytes",
+            "node_memory_numa_MemFree",
             "container_oom_events_total",
             "probe_success",
             "pg_stat_activity_count",
@@ -1394,15 +1418,32 @@ class MonitoringOverlayContractTests(SimpleTestCase):
         ):
             with self.subTest(metric=token):
                 self.assertIn(token, joined)
+        # PR203-delta1: node-exporter v1.8.2 meminfo_numa emits these names
+        # (verified live; no MemAvailable, no _bytes suffix on numa_*). Any
+        # other node_memory_numa_* token in a panel expr fails this test.
+        numa_emitted = {
+            "node_memory_numa_MemFree",
+            "node_memory_numa_MemTotal",
+            "node_memory_numa_MemUsed",
+            "node_memory_numa_Active",
+        }
+        for token in re.findall(r"node_memory_numa_[A-Za-z0-9_]+", joined):
+            with self.subTest(numa_metric=token):
+                self.assertIn(token, numa_emitted)
 
     def test_alerts_parse_and_use_real_metrics(self):
         rules = monitoring_alerts()
-        self.assertTrue(
-            EXPECTED_ALERTS <= set(rules), sorted(EXPECTED_ALERTS - set(rules))
-        )
+        # PR203-delta1: exact set, not subset -- deleting HostMemoryPressure
+        # (or ScrapeSlow) must fail here, not pass silently.
+        self.assertEqual(set(rules), EXPECTED_ALERTS)
         for alert, token in ALERT_METRICS.items():
             with self.subTest(alert=alert):
                 self.assertIn(token, rules[alert]["expr"])
+        # PR203-delta1: redis_exporter v1.67.0 emits quantile 50/99/99.9
+        # (verified live); "0.99" matched no series and could never fire.
+        match = re.search(r'quantile="([^"]+)"', rules["RedisLatencyHigh"]["expr"])
+        self.assertIsNotNone(match, "RedisLatencyHigh must pin a quantile label")
+        self.assertIn(match.group(1), {"50", "99", "99.9"})
         # Kill alert must stay kill-only: failcnt is charge-hit pressure
         # (cgroup v1) / never-populated (v2), never a kill signal.
         self.assertNotIn("failcnt", rules["ContainerOOM"]["expr"])
@@ -1449,6 +1490,13 @@ class MonitoringOverlayContractTests(SimpleTestCase):
         ):
             with self.subTest(token=token):
                 self.assertIn(token, guard)
+        # PR203-delta1: `flock -n ... || true` would let a second deploy race
+        # the first, and a streak that never resets would certify flaky
+        # health as sustained -- both passed the token checks above.
+        self.assertIn("flock -n 200 || fail", guard)
+        self.assertNotRegex(guard, r"flock[^\n]*\|\|\s*true")
+        self.assertIn("streak=$((streak + 1))", guard)
+        self.assertIn("streak=0", guard)
         override = read("docker-compose.guard.yml")
         self.assertEqual(
             override.count("${CARTWRIGHT_IMAGE:-cartwright-backend:latest}"), 3
