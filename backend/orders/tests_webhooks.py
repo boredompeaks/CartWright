@@ -1609,6 +1609,7 @@ class WebhookSaleCommitTests(WebhookTestCase):
         self.assertEqual(movement.reason, StockMovement.Reason.SALE)
         self.assertEqual(movement.stock_after, 7)
         self.assertIsNone(movement.created_by)
+        self.assertEqual(movement.order_id, order.id)
         self.assertEqual(movement.note, f"Order #{order.id}")
 
     def test_capture_commits_every_line_of_a_multi_line_order(self):
@@ -1701,6 +1702,8 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
         self.assertEqual(order.payment_status, "captured")
         self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
         self.assertIsNotNone(order.paid_at)
+        self.assertIsNotNone(order.held_for_refund_at)
+        self.assertEqual(order.razorpay_order_minor_units, 120050)
 
     def test_late_capture_blocked_by_rival_hold_binds_payment_for_refund(self):
         # task: GH-105/T3 — gateway money is already captured, so a stock
@@ -3367,6 +3370,8 @@ class CouponCaptureLimitTests(WebhookTestCase):
         self.assertEqual(order.status, "pending")
         self.assertEqual(order.payment_status, "captured")
         self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        self.assertIsNotNone(order.held_for_refund_at)
+        self.assertEqual(order.razorpay_order_minor_units, 120050)
         product.refresh_from_db()
         self.assertEqual(product.stock, 10)
 
