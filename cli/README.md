@@ -27,6 +27,8 @@ Environment variables (explicit flags win):
 
 `up` exports `CARTWRIGHT_IMAGE` into the compose process, so the compose file's
 `${CARTWRIGHT_IMAGE:-...}` resolves to the same tag the CLI printed. Production
-deployments should pin a `vX.Y.Z` tag, never `latest`.
+deployments should pin a `vX.Y.Z` tag, never `latest`. `up` auto-migrates a
+provably fresh (table-less) database; on an existing database it skips migration
+unless `--migrate` is given — pause capture writers before passing it.
 
 Licensed under the Business Source License 1.1; see the repository `LICENSE`.
