@@ -102,3 +102,38 @@ class Address(models.Model):
 
     def __str__(self):
         return f"{self.label or self.line1} ({self.user})"
+
+
+class WishlistItem(models.Model):
+    """One product an authenticated user has wishlisted (F8, auth-only v1).
+
+    Product-scoped, deliberately not variant-scoped: a wishlist entry tracks
+    interest in a product (whose serializer already nests its active
+    variants), unlike a cart line which buys a specific variant. The row is
+    retained when the product is delisted; the list view excludes delisted
+    products while the owner can still remove the retained row.
+    """
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="wishlist_items",
+    )
+    product = models.ForeignKey(
+        "products.products",
+        on_delete=models.CASCADE,
+        related_name="wishlist_items",
+    )
+    added_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["added_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "product"],
+                name="uniq_user_product_wishlist",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.product.name} ({self.user})"
