@@ -902,7 +902,7 @@ class CheckoutHybridTests(CacheCleanTestCase):
                 {
                     "state": "Maharashtra",
                     "pincode": "411001",
-                    "payment_method": "cod",
+                    "payment_method": "COD",
                 },
                 self.items,
                 None,
@@ -922,6 +922,16 @@ class CheckoutHybridTests(CacheCleanTestCase):
         transport = FakeTransport([LOGIN_OK, UNSERVICEABLE])
         _quote, amount, _mid, _code, _total = self._price(transport, **SR_SETTINGS)
         self.assertEqual(amount, Decimal("99.00"))
+
+    def test_free_threshold_zero_wins_even_when_adapter_could_charge(self):
+        transport = FakeTransport([LOGIN_OK, SERVICEABLE])
+        _quote, amount, _mid, _code, total = self._price(
+            transport,
+            **{**SR_SETTINGS, "SHIPPING_FREE_THRESHOLD": Decimal("500.00")},
+        )
+        self.assertEqual(amount, Decimal("0.00"))
+        self.assertEqual(total, Decimal("500.00"))
+        self.assertEqual(transport.calls, [])
 
     def test_free_threshold_zero_wins_and_wire_untouched(self):
         transport = FakeTransport([])
