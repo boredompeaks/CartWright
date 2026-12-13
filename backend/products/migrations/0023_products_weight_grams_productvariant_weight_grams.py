@@ -4,20 +4,19 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('products', '0021_stockmovement_order'),
+        ("products", "0022_products_search_trgm"),
     ]
 
     operations = [
         migrations.AddField(
-            model_name='products',
-            name='weight_grams',
+            model_name="products",
+            name="weight_grams",
             field=models.PositiveIntegerField(blank=True, null=True),
         ),
         migrations.AddField(
-            model_name='productvariant',
-            name='weight_grams',
+            model_name="productvariant",
+            name="weight_grams",
             field=models.PositiveIntegerField(blank=True, null=True),
         ),
     ]

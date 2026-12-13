@@ -4,30 +4,33 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('shipping', '0005_backfill_shipment_provider'),
+        ("shipping", "0005_backfill_shipment_provider"),
     ]
 
     operations = [
         migrations.AddField(
-            model_name='shipment',
-            name='actual_cost',
-            field=models.DecimalField(blank=True, decimal_places=2, max_digits=10, null=True),
+            model_name="shipment",
+            name="actual_cost",
+            field=models.DecimalField(
+                blank=True, decimal_places=2, max_digits=10, null=True
+            ),
         ),
         migrations.AddField(
-            model_name='shipment',
-            name='cod_amount',
-            field=models.DecimalField(blank=True, decimal_places=2, max_digits=10, null=True),
+            model_name="shipment",
+            name="cod_amount",
+            field=models.DecimalField(
+                blank=True, decimal_places=2, max_digits=10, null=True
+            ),
         ),
         migrations.AddField(
-            model_name='shipment',
-            name='label_url',
+            model_name="shipment",
+            name="label_url",
             field=models.URLField(blank=True, max_length=300, null=True),
         ),
         migrations.AddField(
-            model_name='shipment',
-            name='provider_order_id',
+            model_name="shipment",
+            name="provider_order_id",
             field=models.CharField(blank=True, max_length=100, null=True),
         ),
     ]

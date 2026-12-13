@@ -173,10 +173,13 @@ def book_shipment(order, adapter):
         ).first()
         if existing is not None:
             return existing
+        # Provider.name (100) can exceed Shipment.carrier (60): file the
+        # display name at the column's own width so a valid provider books.
+        carrier_width = Shipment._meta.get_field("carrier").max_length
         shipment = Shipment.objects.create(
             order=order,
             tracking_number=record.awb,
-            carrier=provider.name,
+            carrier=provider.name[:carrier_width],
             provider=provider,
             status=Shipment.Status.LABEL_CREATED,
             provider_order_id=record.provider_order_id,
