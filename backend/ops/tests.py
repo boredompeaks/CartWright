@@ -47,6 +47,8 @@ STAFF_HEALTH_CHECKS = {
     "alert_recipients_configured",
     "error_tracking_enabled",
     "notification_outbox_healthy",
+    "notification_dead_letters",
+    "notification_pending_intents",
 }
 
 
