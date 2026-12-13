@@ -1,0 +1,365 @@
+# Optional observability overlay for Cartwright -- separate compose project,
+# joins the app network read-only, never modifies/restarts app containers,
+# and its startup never blocks app startup.
+#
+#   docker compose -f docker-compose.monitoring.yml --env-file monitoring/.env --profile core up -d
+#   docker compose -f docker-compose.monitoring.yml --env-file monitoring/.env --profile core --profile full up -d
+#
+# 4 GB host budget (limits, not usage; docker-compose.yml app stack is
+# uncapped upstream, so the reserve below is its allowance):
+#   host OS + app allowance   2560 MB   (reserved headroom)
+#   core  (netdata+kuma)       448 MB   limit sum
+#   +full (8 more services)   1088 MB   limit sum
+#   monitoring total          1536 MB   <= 4096 - 2560
+# CPU limits are caps, not reservations, so they may sum past core count.
+# Every service: deploy memory+cpu+pids caps, memswap=memory (no swap
+# blowup), bounded nofile, rotated json logs, read-only rootfs,
+# cap_drop ALL, no-new-privileges, healthcheck, restart unless-stopped.
+# Only UIs are published, only on 127.0.0.1. Egress exceptions are noted
+# per service; everything else sits on the internal monitoring network.
+name: cartwright-monitoring
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "2"
+
+x-base: &base
+  restart: unless-stopped
+  logging: *logging
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  ulimits:
+    nofile:
+      soft: 1024
+      hard: 2048
+  networks: [monitoring]
+
+services:
+  # Host + Postgres/Redis view; container metrics come from cadvisor
+  # (full profile), not a docker.sock mount. Prometheus also scrapes its
+  # Prometheus-format endpoint (see prometheus.yml job "netdata").
+  # PR203-delta1: run as the image's own netdata uid/gid (201:201, verified
+  # on v2.13.0). As root under cap_drop ALL (no DAC_OVERRIDE) a fresh named
+  # volume's netdata-owned 0700 cloud.d is unwritable and it crash-loops;
+  # as 201:201 it starts (HTTP 200 on /api/v1/info) with no extra caps.
+  netdata:
+    <<: *base
+    image: netdata/netdata:v2.13.0
+    profiles: [core]
+    user: "201:201"
+    deploy:
+      resources:
+        limits: {memory: 256m, cpus: "0.50", pids: "256"}
+    memswap_limit: 256m
+    # SYS_PTRACE: host process accounting. Nothing else.
+    cap_add: [SYS_PTRACE]
+    tmpfs: ["/tmp:size=64m", "/var/run/netdata:size=32m"]
+    ports: ["127.0.0.1:19999:19999"]
+    # Egress exception (app segment): notifications / optional Netdata
+    # Cloud claim reach out from here; cloud is disabled in netdata.conf.
+    networks: [monitoring, app]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://127.0.0.1:19999/api/v1/info >/dev/null || wget -qO- http://127.0.0.1:19999/api/v1/info >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    volumes:
+      - ./monitoring/netdata/netdata.conf:/etc/netdata/netdata.conf:ro
+      - netdata_lib:/var/lib/netdata
+      - netdata_cache:/var/cache/netdata
+      - /:/host/root:ro,rslave
+      - /etc/passwd:/host/etc/passwd:ro
+      - /etc/group:/host/etc/group:ro
+      - /etc/localtime:/etc/localtime:ro
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /etc/os-release:/host/etc/os-release:ro
+      # PR203-delta2: no docker.sock mount -- as 201:201 netdata cannot
+      # read the root:docker 0660 socket (probe: Permission denied).
+
+  # Uptime, status page and alert fan-out (core profile's alert path).
+  # No user: the image expects to own /app/data as its entrypoint user;
+  # forcing a uid breaks first-boot seeding. Documented caveat.
+  uptime-kuma:
+    <<: *base
+    image: louislam/uptime-kuma:1.23.17
+    profiles: [core]
+    # The stock entrypoint chowns /app/data then execs via
+    # setpriv --reuid/--regid/--clear-groups: CHOWN+SETUID+SETGID are the
+    # minimum for it to start at all under cap_drop ALL (verified live).
+    cap_add: [CHOWN, SETUID, SETGID]
+    deploy:
+      resources:
+        limits: {memory: 192m, cpus: "0.25", pids: "128"}
+    memswap_limit: 192m
+    tmpfs: ["/tmp:size=64m"]
+    ports: ["127.0.0.1:3001:3001"]
+    # Egress exception (app segment): notification providers + public
+    # storefront monitors leave from here.
+    networks: [monitoring, app]
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1:3001/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    volumes:
+      - kuma_data:/app/data
+
+  # --- full profile: metrics fabric, dashboards, Alertmanager --------------
+
+  prometheus:
+    <<: *base
+    image: prom/prometheus:v2.55.1
+    profiles: [full]
+    user: "65534:65534"
+    deploy:
+      resources:
+        limits: {memory: 384m, cpus: "0.50", pids: "128"}
+    memswap_limit: 384m
+    tmpfs: ["/tmp:size=64m"]
+    # Monitoring network only: internal, no egress. It scrapes exporters
+    # dual-homed on that segment; it never talks to the app directly.
+    networks: [monitoring]
+    depends_on:
+      alertmanager: {condition: service_healthy}
+      node-exporter: {condition: service_healthy}
+      cadvisor: {condition: service_healthy}
+      postgres-exporter: {condition: service_healthy}
+      redis-exporter: {condition: service_healthy}
+      blackbox-exporter: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9090/-/healthy >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # Persistence bounds: whichever hits first (7 days of a small host's
+      # metrics is well under the size cap; the cap is the disk guarantee).
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=512MB
+      - --web.enable-lifecycle
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
+
+  grafana:
+    <<: *base
+    image: grafana/grafana:11.4.0
+    profiles: [full]
+    user: "472:0"
+    deploy:
+      resources:
+        limits: {memory: 256m, cpus: "0.25", pids: "128"}
+    memswap_limit: 256m
+    tmpfs: ["/tmp:size=64m", "/var/log/grafana:size=32m"]
+    networks: [monitoring]
+    depends_on:
+      prometheus: {condition: service_healthy}
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      # No default on purpose: an unset password must abort compose.
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?required}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    ports: ["127.0.0.1:3000:3000"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+
+  # Routes criticals (OOM/disk/target-down) to an env-driven webhook.
+  # Monitoring network only: the receiver must be reachable from here
+  # (e.g. a webhook listener on the monitoring/app segment). An internet
+  # webhook needs a deliberate egress move -- see README.
+  alertmanager:
+    <<: *base
+    image: prom/alertmanager:v0.27.0
+    profiles: [full]
+    user: "65534:65534"
+    deploy:
+      resources:
+        limits: {memory: 64m, cpus: "0.10", pids: "64"}
+    memswap_limit: 64m
+    tmpfs: ["/tmp:size=64m"]
+    networks: [monitoring]
+    environment:
+      # Empty = delivery attempts fail loudly in logs, never silently OK.
+      ALERTMANAGER_WEBHOOK_URL: ${ALERTMANAGER_WEBHOOK_URL:-}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9093/-/healthy >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # v0.27 does not expand env vars in config (verified live), so the
+    # template is rendered to the tmpfs at startup by render-and-run.sh.
+    entrypoint: ["/bin/sh", "/etc/alertmanager/render-and-run.sh"]
+    volumes:
+      - ./monitoring/alertmanager:/etc/alertmanager:ro
+      - alertmanager_data:/alertmanager
+
+  node-exporter:
+    <<: *base
+    image: prom/node-exporter:v1.8.2
+    profiles: [full]
+    user: "65534:65534"
+    deploy:
+      resources:
+        limits: {memory: 64m, cpus: "0.10", pids: "64"}
+    memswap_limit: 64m
+    tmpfs: ["/tmp:size=32m"]
+    networks: [monitoring]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9100/metrics >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    # meminfo_numa: per-node NUMA memory (no-op output on a single-node
+    # box beyond the node="0" series; verified on the pinned image).
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/host/root
+      - --collector.meminfo_numa
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro,rslave
+
+  # Per-container cpu/mem/net/oom/restart fabric. SYS_ADMIN only: walk
+  # host cgroupfs. Deliberately NOT privileged (the old config was).
+  cadvisor:
+    <<: *base
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    profiles: [full]
+    deploy:
+      resources:
+        limits: {memory: 128m, cpus: "0.30", pids: "128"}
+    memswap_limit: 128m
+    cap_add: [SYS_ADMIN]
+    tmpfs: ["/tmp:size=32m"]
+    networks: [monitoring]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # docker_only: compose containers only, not host systemd units --
+    # keeps cardinality (and the TSDB) bounded on a 4 GB box.
+    command: ["--docker_only=true", "--store_container_labels=false"]
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+      # Kernel log for cadvisor's oom_event watcher (read-only; where it
+      # is unreadable, ContainerOOM is blind per-container and the
+      # host-level HostOOMKill is the backstop -- see alerts.yml).
+      - /dev/kmsg:/dev/kmsg:ro
+
+  postgres-exporter:
+    <<: *base
+    image: prometheuscommunity/postgres-exporter:v0.16.0
+    profiles: [full]
+    user: "65534:65534"
+    deploy:
+      resources:
+        limits: {memory: 64m, cpus: "0.10", pids: "64"}
+    memswap_limit: 64m
+    tmpfs: ["/tmp:size=32m"]
+    # App segment only to reach the db service; no published ports.
+    networks: [monitoring, app]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9187/metrics >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    environment:
+      # Password via PGPASSWORD, not embedded in the DSN URL (verified
+      # pg_up=1 on the pinned exporter); keeps secrets out of process args.
+      DATA_SOURCE_NAME: postgresql://${POSTGRES_USER:-cartwright}@${POSTGRES_HOST:-db}:5432/${POSTGRES_DB:-cartwright_store}?sslmode=disable
+      PGPASSWORD: ${POSTGRES_PASSWORD:?required}
+      PG_EXPORTER_AUTO_DISCOVER_DATABASES: "false"
+
+  redis-exporter:
+    <<: *base
+    image: oliver006/redis_exporter:v1.67.0
+    profiles: [full]
+    user: "59000:59000"
+    deploy:
+      resources:
+        limits: {memory: 64m, cpus: "0.10", pids: "64"}
+    memswap_limit: 64m
+    tmpfs: ["/tmp:size=32m"]
+    networks: [monitoring, app]
+    # Scratch image: no shell/http client exists in it (verified), so the
+    # healthcheck can only exec the binary. Prometheus up{job="redis"}
+    # is the real reachability signal; this proves the binary runs.
+    healthcheck:
+      test: ["CMD", "/redis_exporter", "--version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    environment:
+      REDIS_ADDR: redis://${REDIS_HOST:-redis}:6379
+
+  blackbox-exporter:
+    <<: *base
+    image: prom/blackbox-exporter:v0.25.0
+    profiles: [full]
+    user: "65534:65534"
+    deploy:
+      resources:
+        limits: {memory: 64m, cpus: "0.10", pids: "64"}
+    memswap_limit: 64m
+    tmpfs: ["/tmp:size=32m"]
+    # Egress exception (app segment): probes the public storefront and
+    # SMTP relay from here; backend probe uses the app segment directly.
+    networks: [monitoring, app]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9115/-/healthy >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    volumes:
+      - ./monitoring/blackbox:/config:ro
+    command: ["--config.file=/config/blackbox.yml"]
+
+networks:
+  monitoring:
+    # No internet egress from this segment (see per-service exceptions).
+    internal: true
+  app:
+    external: true
+    # Matches docker-compose.yml (project cartwright-store -> default net).
+    # Override to cartwright-net only for the UAT standalone-container layout.
+    name: ${CARTWRIGHT_APP_NETWORK:-cartwright-store_default}
+
+volumes:
+  netdata_lib:
+  netdata_cache:
+  kuma_data:
+  prometheus_data:
+  grafana_data:
+  alertmanager_data:

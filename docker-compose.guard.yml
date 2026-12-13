@@ -1,0 +1,13 @@
+# Guard-only image override for scripts/deploy_guard.sh.
+#
+# docker-compose.yml (app, untouched) pins cartwright-backend:latest; this
+# overlay -- layered by deploy_guard.sh AFTER the app/UAT files -- is what
+# makes CARTWRIGHT_IMAGE actually reach backend/worker/beat. Release and
+# UAT paths never include this file, so their behaviour is unchanged.
+services:
+  backend:
+    image: "${CARTWRIGHT_IMAGE:-cartwright-backend:latest}"
+  worker:
+    image: "${CARTWRIGHT_IMAGE:-cartwright-backend:latest}"
+  beat:
+    image: "${CARTWRIGHT_IMAGE:-cartwright-backend:latest}"

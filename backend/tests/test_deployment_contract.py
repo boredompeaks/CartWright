@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import subprocess
@@ -5,6 +6,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import yaml
 from django.test import SimpleTestCase
 
 from tests.test_settings_security import run_settings_import
@@ -1201,3 +1203,314 @@ class ComposeRuntimeEnvContractTests(SimpleTestCase):
         self.assertIn("SystemCheckError", output)
         self.assertIn("ops.E001", output)
         self.assertIn("ops.E002", output)
+
+
+# --- #203 monitoring overlay contract -------------------------------------
+# Parsed as YAML/JSON, never by eye: a straitjacket that only exists in a
+# comment is not a straitjacket. Allowlisted exceptions are documented here
+# and at the service in docker-compose.monitoring.yml.
+
+MONITORING_COMPOSE = "docker-compose.monitoring.yml"
+
+# cap_add allowlist: netdata needs SYS_PTRACE for host process accounting;
+# cadvisor needs SYS_ADMIN to walk host cgroupfs. Nothing else gets caps.
+CAP_ALLOWLIST = {
+    "netdata": {"SYS_PTRACE"},
+    "cadvisor": {"SYS_ADMIN"},
+    # Kuma's stock entrypoint chowns /app/data then setpriv-drops: minimum
+    # caps for it to start under cap_drop ALL (verified live).
+    "uptime-kuma": {"CHOWN", "SETUID", "SETGID"},
+}
+
+EXPECTED_ALERTS = {
+    "TargetDown",
+    "NetdataUnreachable",
+    "ProbeFailing",
+    "SlowProbe",
+    "ScrapeSlow",
+    "HostMemoryLow",
+    "HostMemoryPressure",
+    "HostSwapPressure",
+    "HostDiskHigh",
+    "HostDiskCritical",
+    "HostDiskFillForecast",
+    "HostLoadHigh",
+    "HostOOMKill",
+    "PostgresDown",
+    "PostgresConnectionsHigh",
+    "PostgresLongTransaction",
+    "PostgresDeadlocks",
+    "PostgresCacheHitLow",
+    "RedisDown",
+    "RedisMemoryHigh",
+    "RedisEvictions",
+    "RedisHitRatioLow",
+    "RedisLatencyHigh",
+    "ContainerOOM",
+    "ContainerMemoryLimitHits",
+    "ContainerVanished",
+}
+
+# Alert name -> metric token its expr must use (all verified against the
+# pinned exporter images, not copied from a blog post).
+ALERT_METRICS = {
+    "HostOOMKill": "node_vmstat_oom_kill",
+    "ContainerOOM": "container_oom_events_total",
+    "ContainerMemoryLimitHits": "container_memory_failcnt",
+    "ContainerVanished": "container_last_seen",
+    "HostDiskHigh": "node_filesystem_avail_bytes",
+    "PostgresDown": "pg_up",
+    "PostgresCacheHitLow": "pg_stat_database_blks_hit",
+    "PostgresLongTransaction": "pg_stat_activity_max_tx_duration",
+    "RedisMemoryHigh": "redis_memory_used_bytes",
+    "RedisEvictions": "redis_evicted_keys_total",
+    "RedisLatencyHigh": "redis_latency_percentiles_usec",
+    "NetdataUnreachable": 'up{job="netdata"}',
+}
+
+
+def monitoring_compose():
+    return yaml.safe_load(read(MONITORING_COMPOSE))
+
+
+def mem_mb(value):
+    text = str(value).strip().lower()
+    if text.endswith("m"):
+        return float(text[:-1])
+    if text.endswith("g"):
+        return float(text[:-1]) * 1024
+    return float(text) / (1024 * 1024)
+
+
+def monitoring_alerts():
+    doc = yaml.safe_load(read("monitoring/prometheus/alerts.yml"))
+    rules = {}
+    for group in doc["groups"]:
+        for rule in group["rules"]:
+            if "alert" in rule:
+                rules[rule["alert"]] = rule
+    return rules
+
+
+class MonitoringOverlayContractTests(SimpleTestCase):
+    def setUp(self):
+        self.doc = monitoring_compose()
+        self.services = self.doc["services"]
+
+    def test_every_service_has_memory_cpu_pid_caps_and_no_swap_blowup(self):
+        core_mb = 0.0
+        total_mb = 0.0
+        for name, svc in self.services.items():
+            with self.subTest(service=name):
+                limits = svc["deploy"]["resources"]["limits"]
+                self.assertTrue(limits.get("memory"), f"{name} memory limit")
+                self.assertTrue(limits.get("cpus"), f"{name} cpu limit")
+                pids = svc.get("pids_limit", limits.get("pids"))
+                self.assertTrue(pids, f"{name} pids limit")
+                self.assertEqual(
+                    str(svc.get("memswap_limit")),
+                    str(limits["memory"]),
+                    f"{name} swap must be capped at its memory limit",
+                )
+                nofile = svc.get("ulimits", {}).get("nofile", {})
+                self.assertTrue(nofile, f"{name} ulimits.nofile bound")
+            total_mb += mem_mb(limits["memory"])
+            if "core" in svc.get("profiles", []):
+                core_mb += mem_mb(limits["memory"])
+        # 4 GB host: the app stack is uncapped upstream, so monitoring is
+        # capped at 1536 MB total (448 MB core), leaving >=2560 MB headroom.
+        self.assertLessEqual(core_mb, 512)
+        self.assertLessEqual(total_mb, 1536)
+
+    def test_every_service_has_rotated_logs_restart_and_healthcheck(self):
+        for name, svc in self.services.items():
+            with self.subTest(service=name):
+                opts = svc["logging"]["options"]
+                self.assertEqual(svc["logging"]["driver"], "json-file")
+                self.assertIn("max-size", opts)
+                self.assertIn("max-file", opts)
+                self.assertEqual(svc.get("restart"), "unless-stopped")
+                self.assertTrue(
+                    svc.get("healthcheck", {}).get("test"),
+                    f"{name} needs a healthcheck",
+                )
+
+    def test_all_published_ports_are_loopback_only(self):
+        for name, svc in self.services.items():
+            for port in svc.get("ports", []) or []:
+                with self.subTest(service=name, port=port):
+                    self.assertTrue(
+                        str(port).startswith("127.0.0.1:"),
+                        f"{name} publishes {port} beyond loopback",
+                    )
+
+    def test_straitjacket_cap_drop_readonly_no_new_privileges(self):
+        for name, svc in self.services.items():
+            with self.subTest(service=name):
+                self.assertIn("ALL", svc.get("cap_drop", []))
+                self.assertEqual(
+                    set(svc.get("cap_add", []) or []),
+                    CAP_ALLOWLIST.get(name, set()),
+                )
+                self.assertFalse(svc.get("privileged"), f"{name} privileged")
+                self.assertTrue(svc.get("read_only"), f"{name} read_only")
+                self.assertIn("no-new-privileges:true", svc.get("security_opt", []))
+
+    def test_every_image_is_an_explicit_version_pin_and_netdata_runs_as_itself(self):
+        # PR203-delta1: floating tags (stable/latest/major-only :1) slipped
+        # past every pin here; netdata as root under cap_drop ALL crash-loops
+        # on a fresh netdata-owned volume (verified live as 201:201).
+        for name, svc in self.services.items():
+            with self.subTest(service=name):
+                image = svc.get("image", "")
+                tag = image.rsplit(":", 1)[-1].split("@")[0]
+                self.assertRegex(
+                    tag,
+                    r"^v?\d+\.\d+\.\d+$",
+                    f"{name} image {image!r} is not an explicit version pin",
+                )
+        self.assertEqual(self.services["netdata"].get("user"), "201:201")
+        # PR203-delta2: no docker.sock mount -- 201:201 cannot read the
+        # root:docker 0660 socket (Permission denied probe); cadvisor covers it.
+        netdata_volumes = self.services["netdata"].get("volumes", [])
+        self.assertFalse(
+            any("docker.sock" in str(v) for v in netdata_volumes),
+            "netdata must not mount docker.sock (inert as 201:201)",
+        )
+        readme = read("monitoring/README.md")
+        self.assertNotIn("root-equivalent", readme)
+        self.assertIn("Cadvisor covers container metrics", readme)
+        self.assertEqual(
+            self.services["netdata"].get("image"), "netdata/netdata:v2.13.0"
+        )
+        self.assertEqual(
+            self.services["uptime-kuma"].get("image"),
+            "louislam/uptime-kuma:1.23.17",
+        )
+
+    def test_persistence_bounds_and_network_shape(self):
+        raw = read(MONITORING_COMPOSE)
+        self.assertIn("storage.tsdb.retention.time", raw)
+        self.assertIn("storage.tsdb.retention.size", raw)
+        conf = read("monitoring/netdata/netdata.conf")
+        self.assertIn("memory mode = ram", conf)
+        self.assertIn("page cache size", conf)
+        self.assertTrue(self.doc["networks"]["monitoring"]["internal"])
+        app = self.doc["networks"]["app"]
+        self.assertTrue(app["external"])
+        # App compose project is cartwright-store (docker-compose.yml name:),
+        # so its default network is cartwright-store_default -- override only
+        # for the UAT cartwright-net layout.
+        self.assertIn("cartwright-store_default", app["name"])
+        # Prometheus itself gets no egress-bearing network.
+        self.assertEqual(self.services["prometheus"].get("networks"), ["monitoring"])
+
+    def test_grafana_datasource_uid_matches_dashboard_refs(self):
+        ds = yaml.safe_load(
+            read("monitoring/grafana/provisioning/datasources/prometheus.yml")
+        )["datasources"][0]
+        self.assertEqual(ds["uid"], "prometheus")
+        dash = json.loads(
+            read("monitoring/grafana/dashboards/cartwright-overview.json")
+        )
+        exprs = []
+        for panel in dash["panels"]:
+            self.assertEqual(
+                panel["datasource"], {"type": "prometheus", "uid": "prometheus"}
+            )
+            for target in panel["targets"]:
+                self.assertEqual(target["datasource"]["uid"], "prometheus")
+                exprs.append(target["expr"])
+        joined = "\n".join(exprs)
+        for token in (
+            "node_memory_numa_MemFree",
+            "container_oom_events_total",
+            "probe_success",
+            "pg_stat_activity_count",
+            "redis_memory_used_bytes",
+        ):
+            with self.subTest(metric=token):
+                self.assertIn(token, joined)
+        # PR203-delta1: node-exporter v1.8.2 meminfo_numa emits these names
+        # (verified live; no MemAvailable, no _bytes suffix on numa_*). Any
+        # other node_memory_numa_* token in a panel expr fails this test.
+        numa_emitted = {
+            "node_memory_numa_MemFree",
+            "node_memory_numa_MemTotal",
+            "node_memory_numa_MemUsed",
+            "node_memory_numa_Active",
+        }
+        for token in re.findall(r"node_memory_numa_[A-Za-z0-9_]+", joined):
+            with self.subTest(numa_metric=token):
+                self.assertIn(token, numa_emitted)
+
+    def test_alerts_parse_and_use_real_metrics(self):
+        rules = monitoring_alerts()
+        # PR203-delta1: exact set, not subset -- deleting HostMemoryPressure
+        # (or ScrapeSlow) must fail here, not pass silently.
+        self.assertEqual(set(rules), EXPECTED_ALERTS)
+        for alert, token in ALERT_METRICS.items():
+            with self.subTest(alert=alert):
+                self.assertIn(token, rules[alert]["expr"])
+        # PR203-delta1: redis_exporter v1.67.0 emits quantile 50/99/99.9
+        # (verified live); "0.99" matched no series and could never fire.
+        match = re.search(r'quantile="([^"]+)"', rules["RedisLatencyHigh"]["expr"])
+        self.assertIsNotNone(match, "RedisLatencyHigh must pin a quantile label")
+        self.assertIn(match.group(1), {"50", "99", "99.9"})
+        # Kill alert must stay kill-only: failcnt is charge-hit pressure
+        # (cgroup v1) / never-populated (v2), never a kill signal.
+        self.assertNotIn("failcnt", rules["ContainerOOM"]["expr"])
+        prom = read("monitoring/prometheus/prometheus.yml")
+        self.assertIn("job_name: netdata", prom)
+        self.assertIn("netdata:19999", prom)
+        self.assertIn("format: [prometheus]", prom)
+        self.assertIn("job_name: alertmanager", prom)
+        # Delivery wiring is separate from the scrape job (Devin #203 r2):
+        # without alerting.alertmanagers, firing alerts reach nobody.
+        self.assertIn("alertmanagers:", prom)
+        self.assertIn('targets: ["alertmanager:9093"]', prom)
+
+    def test_secrets_are_env_only(self):
+        raw = read(MONITORING_COMPOSE)
+        self.assertIn("GRAFANA_PASSWORD:?", raw)
+        self.assertIn("ALERTMANAGER_WEBHOOK_URL", raw)
+        example = read("monitoring/.env.example")
+        for key in (
+            "GRAFANA_PASSWORD=",
+            "ALERTMANAGER_WEBHOOK_URL=",
+            "POSTGRES_PASSWORD=",
+        ):
+            with self.subTest(key=key):
+                line = next(ln for ln in example.splitlines() if ln.startswith(key))
+                self.assertEqual(line, key, f"{key} must ship empty")
+
+    def test_deploy_guard_is_textbook_hardened(self):
+        guard = read("scripts/deploy_guard.sh")
+        for token in (
+            "set -euo pipefail",
+            "flock -n",
+            "trap ",
+            "--dry-run",
+            "@sha256:",
+            "HEALTH_PROBES_REQUIRED",
+            "COMPOSE_FILES",
+            "--no-deps",
+            "docker-compose.guard.yml",
+            # Tag check on the final path component only: a registry port
+            # (myreg:5000/app) must not read as an explicit tag.
+            "local base=${1##*/}",
+            "local tag=${base##*:}",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, guard)
+        # PR203-delta1: `flock -n ... || true` would let a second deploy race
+        # the first, and a streak that never resets would certify flaky
+        # health as sustained -- both passed the token checks above.
+        self.assertIn("flock -n 200 || fail", guard)
+        self.assertNotRegex(guard, r"flock[^\n]*\|\|\s*true")
+        self.assertIn("streak=$((streak + 1))", guard)
+        self.assertIn("streak=0", guard)
+        override = read("docker-compose.guard.yml")
+        self.assertEqual(
+            override.count("${CARTWRIGHT_IMAGE:-cartwright-backend:latest}"), 3
+        )

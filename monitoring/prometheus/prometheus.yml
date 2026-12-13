@@ -1,0 +1,116 @@
+# Prometheus configuration for the optional Cartwright monitoring overlay.
+# Every target is reached over the internal monitoring network (exporters
+# that must reach the app are dual-homed there); edit only the blackbox
+# targets for your deployment.
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+# Alert delivery (separate from the alertmanager scrape job below, which
+# is only self-monitoring): firing alerts go to Alertmanager, which routes
+# criticals to the env-driven webhook.
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]
+
+  # Netdata's Prometheus-format endpoint, scraped like any exporter so its
+  # host/container/Postgres/Redis charts are queryable + dashboardable.
+  - job_name: netdata
+    metrics_path: /api/v1/allmetrics
+    params:
+      format: [prometheus]
+    static_configs:
+      - targets: ["netdata:19999"]
+
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+
+  - job_name: redis
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+
+  # HTTP uptime: backend /health/ on the app network (probed by blackbox,
+  # which is dual-homed onto it), plus the public storefront. UAT note:
+  # with CARTWRIGHT_APP_NETWORK=cartwright-net the `backend` alias exists only
+  # if the UAT backend was composed onto that network under that service
+  # name -- otherwise replace it with the UAT backend's container name.
+  # /health/ also needs a Host the app allows: set headers.Host in the
+  # blackbox http module to the first DJANGO_ALLOWED_HOSTS entry.
+  - job_name: blackbox-http
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+          - http://backend:8000/health/
+          - https://test.boredompeaks.me/
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115
+
+  # TCP connect reachability for the app's own services.
+  - job_name: blackbox-tcp
+    metrics_path: /probe
+    params:
+      module: [tcp_connect]
+    static_configs:
+      - targets:
+          - db:5432
+          - redis:6379
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115
+
+  # SMTP reachability: disabled by default (PR203-delta1) -- a reserved
+  # placeholder host would fire ProbeFailing forever out of the box.
+  # Point targets at your mail relay and adjust the port to enable:
+  # - job_name: blackbox-smtp
+  #   metrics_path: /probe
+  #   params:
+  #     module: [smtp]
+  #   static_configs:
+  #     - targets: ["smtp.example.test:587"]
+  #   relabel_configs:
+  #     - source_labels: [__address__]
+  #       target_label: __param_target
+  #     - source_labels: [__param_target]
+  #       target_label: instance
+  #     - target_label: __address__
+  #       replacement: blackbox-exporter:9115
+
+  # Django app metrics are not exposed yet (needs django-prometheus, a code
+  # change in a separate PR). When it lands, uncomment:
+  # - job_name: backend
+  #   static_configs:
+  #     - targets: ["backend:8000"]
+  #   metrics_path: /metrics

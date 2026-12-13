@@ -1,0 +1,29 @@
+# Alertmanager (full profile): route the criticals to the env-driven
+# webhook. Alertmanager v0.27 does not expand ${VAR} in its config
+# (verified against the pinned image), so the compose command renders
+# this template to /tmp at startup, substituting the token below from
+# ALERTMANAGER_WEBHOOK_URL. Never commit a real webhook URL (tokens).
+route:
+  receiver: webhook
+  group_by: [alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers:
+        - severity="critical"
+      receiver: webhook-critical
+      # OOM/disk/target-down are critical (see alerts.yml): they page via
+      # this route even if the default route is later split per-team.
+      group_wait: 10s
+      repeat_interval: 1h
+
+receivers:
+  - name: webhook
+    webhook_configs:
+      - url: "__ALERTMANAGER_WEBHOOK_URL__"
+        send_resolved: true
+  - name: webhook-critical
+    webhook_configs:
+      - url: "__ALERTMANAGER_WEBHOOK_URL__"
+        send_resolved: true

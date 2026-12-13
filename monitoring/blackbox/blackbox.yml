@@ -1,0 +1,27 @@
+modules:
+  http_2xx:
+    prober: http
+    timeout: 5s
+    http:
+      preferred_ip_protocol: ip4
+      valid_status_codes: [200]
+      # Operator: uncomment and set Host to the first DJANGO_ALLOWED_HOSTS
+      # entry, or /health/ answers 400 to the probe's Host: backend.
+      # headers:
+      #   Host: "shop.example.test"
+
+  tcp_connect:
+    prober: tcp
+    timeout: 5s
+    tcp:
+      preferred_ip_protocol: ip4
+
+  smtp:
+    prober: tcp
+    timeout: 5s
+    tcp:
+      query_response:
+        - expect: "^220"
+        - send: "EHLO cartwright-probe"
+        - expect: "^250"
+        - send: "QUIT"
