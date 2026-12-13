@@ -9,7 +9,6 @@ import secrets
 from datetime import timedelta
 from decimal import Decimal
 from functools import wraps
-from types import SimpleNamespace
 
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -33,7 +32,7 @@ from products.models import ProductVariant, StockReservation
 
 # The client names a delivery OPTION only, never an amount, so the shipping
 # cost stays out of the client's hands.
-from shipping.parcel import lines_weight_grams
+from shipping.parcel import resolved_lines_weight_grams
 from shipping.pricing import (
     ShippingUnavailable,
     adapter_shipping_amount,
@@ -1110,19 +1109,9 @@ def _price_delivery(
         # Weight through the SAME variant resolution checkout snapshots
         # onto order items, so the quoted slab is the booked slab even
         # for a legacy product-only cart row.
-        weighted_items = [
-            SimpleNamespace(
-                product=item.product,
-                variant=(line_variants or {}).get(
-                    getattr(item, "id", None), getattr(item, "variant", None)
-                ),
-                quantity=item.quantity,
-            )
-            for item in cart_items
-        ]
         adapter_amount = adapter_shipping_amount(
             postal_code=body.get("pincode"),
-            weight_grams=lines_weight_grams(weighted_items),
+            weight_grams=resolved_lines_weight_grams(cart_items, line_variants),
             cod=False,
         )
     shipping_quote = quote_shipping(

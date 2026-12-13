@@ -221,6 +221,40 @@ class RequestsTransportTests(TestCase):
                 RequestsTransport().request("GET", "https://x.example/y")
 
 
+class ResolvedWeightTests(TestCase):
+    def _item(self, id, product_w, variant_w, qty=1):
+        return SimpleNamespace(
+            id=id,
+            product=SimpleNamespace(weight_grams=product_w),
+            variant=(
+                SimpleNamespace(weight_grams=variant_w)
+                if variant_w is not None
+                else None
+            ),
+            quantity=qty,
+        )
+
+    def test_resolved_variant_wins_over_product(self):
+        from shipping.parcel import resolved_lines_weight_grams
+
+        items = [self._item(1, 300, None, qty=2)]
+        resolved = {1: SimpleNamespace(weight_grams=200)}
+        self.assertEqual(resolved_lines_weight_grams(items, resolved), 400)
+
+    def test_unresolved_line_falls_back_to_own_variant(self):
+        from shipping.parcel import resolved_lines_weight_grams
+
+        items = [self._item(2, 300, 250, qty=2)]
+        self.assertEqual(resolved_lines_weight_grams(items, {}), 500)
+        self.assertEqual(resolved_lines_weight_grams(items, None), 500)
+
+    def test_explicit_none_resolution_means_product_only(self):
+        from shipping.parcel import resolved_lines_weight_grams
+
+        items = [self._item(3, 300, 250)]
+        self.assertEqual(resolved_lines_weight_grams(items, {3: None}), 300)
+
+
 class CacheCleanTestCase(TestCase):
     def setUp(self):
         cache.clear()
