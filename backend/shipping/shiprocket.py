@@ -325,12 +325,22 @@ class ShiprocketAdapter:
                 ambiguous=False,
             )
         method, path = ENDPOINTS["auth_login"]
-        status, body = self._transport_now().request(
-            method,
-            self._base_url_now() + path,
-            payload={KEY_AUTH_EMAIL: email, KEY_LOGIN_CREDENTIAL: password},
-            timeout=self._timeout(),
-        )
+        try:
+            status, body = self._transport_now().request(
+                method,
+                self._base_url_now() + path,
+                payload={KEY_AUTH_EMAIL: email, KEY_LOGIN_CREDENTIAL: password},
+                timeout=self._timeout(),
+            )
+        except ShippingProviderUnavailable as exc:
+            # task: PR215-delta2 -- login precedes any carrier order, so a
+            # login transport failure booked nothing: safe to retry.
+            raise ShippingProviderUnavailable(str(exc), ambiguous=False) from exc
+        except requests.RequestException as exc:
+            raise ShippingProviderUnavailable(
+                f"shiprocket login transport failed: {type(exc).__name__}",
+                ambiguous=False,
+            ) from exc
         if (
             status != 200
             or not isinstance(body, dict)
@@ -529,11 +539,23 @@ class ShiprocketAdapter:
         shipment_id = body.get(KEY_SHIPMENT_ID)
         awb = body.get(KEY_AWB_CODE)
         if not awb and shipment_id is not None:
-            awb = self._assign_awb(shipment_id)
+            try:
+                awb = self._assign_awb(shipment_id)
+            except Exception as exc:
+                # task: PR215-delta2 -- create succeeded, so a carrier order
+                # may exist: any assign failure is ambiguous, never released.
+                raise ShippingProviderUnavailable(
+                    f"shiprocket order created order_id={provider_order_id} "
+                    f"shipment_id={shipment_id} but AWB assignment failed: "
+                    f"{type(exc).__name__}: {exc}",
+                    ambiguous=True,
+                ) from exc
         if not awb:
             # PR215-delta1: create answered 200 but no AWB; booking may exist.
             raise ShippingProviderUnavailable(
-                "shiprocket returned no AWB", ambiguous=True
+                f"shiprocket returned no AWB order_id={provider_order_id} "
+                f"shipment_id={shipment_id}",
+                ambiguous=True,
             )
         label_url = self._fetch_label_url(shipment_id, awb)
         self._generate_pickup_best_effort(shipment_id)
@@ -560,7 +582,8 @@ class ShiprocketAdapter:
                 "generate_label", payload={KEY_SHIPMENT_ID: shipment_id}
             )
             body = self._require_success(status, body)
-        except ShippingProviderUnavailable:
+        except Exception:
+            # task: PR215-delta2 -- AWB already landed; label is best-effort.
             logger.warning(
                 "shiprocket label fetch failed for awb=%s; booking keeps no label",
                 awb,
@@ -581,7 +604,8 @@ class ShiprocketAdapter:
                 "generate_pickup", payload={KEY_SHIPMENT_ID: shipment_id}
             )
             self._require_success(status, body)
-        except ShippingProviderUnavailable:
+        except Exception:
+            # task: PR215-delta2 -- booking already landed; pickup is best-effort.
             logger.warning(
                 "shiprocket pickup generation failed for shipment=%s",
                 shipment_id,

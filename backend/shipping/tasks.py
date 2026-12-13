@@ -19,8 +19,8 @@ from .lifecycle import (
     BOOKING_IN_PROGRESS_PREFIX,
     BOOKING_NEEDS_ATTENTION_PREFIX,
     BOOKING_PERMANENT_ERRORS,
-    BOOKING_QUEUED_NOTE,
     BookingClaimLost,
+    _parse_booking_note,
     book_intent_shipment,
     booking_failure_releases_claim,
     is_booking_intent,
@@ -40,7 +40,6 @@ BOOKING_TASK_BACKOFF_BASE_SECONDS = 30
 # PR215-delta1: stuck-intent heal threshold (poll tick is 900s by default).
 BOOKING_STUCK_SECONDS = 900
 BOOKING_HEAL_BATCH = 50
-
 
 
 @shared_task(
@@ -179,9 +178,14 @@ def _dead_letter(shipment, error):
             shipment.pk,
         )
     note = f"booking failed: {type(error).__name__}: {error}"
-    shipment.internal_note = (
-        f"{shipment.internal_note}\n{note}" if shipment.internal_note else note
+    # task: PR215-delta2 -- append to the live note so staff edits survive.
+    fresh = (
+        Shipment.objects.filter(pk=shipment.pk)
+        .values_list("internal_note", flat=True)
+        .first()
     )
+    base = fresh if fresh is not None else shipment.internal_note or ""
+    shipment.internal_note = f"{base}\n{note}" if base else note
     shipment.save(update_fields=["internal_note", "updated_at"])
 
 
@@ -195,18 +199,26 @@ def _heal_stuck_booking_intents():
     now = timezone.now()
     cutoff = now - timedelta(seconds=BOOKING_STUCK_SECONDS)
     healed = 0
+    # task: PR215-delta2 -- queued marker may share the note with staff text
+    # (or have been replaced by it); parse-verify in the loop, CAS on the
+    # exact live note so a concurrent staff edit just skips this window.
     stuck = (
         Shipment.objects.filter(
             status=Shipment.Status.LABEL_CREATED,
-            internal_note=BOOKING_QUEUED_NOTE,
             updated_at__lt=cutoff,
         )
         .filter(tracking_number=F("provider_order_id"))
+        .exclude(internal_note__contains=BOOKING_IN_PROGRESS_PREFIX)
+        .exclude(internal_note__contains=BOOKING_NEEDS_ATTENTION_PREFIX)
+        .exclude(internal_note__contains="booking failed:")
         .order_by("pk")[:BOOKING_HEAL_BATCH]
     )
     for shipment in stuck:
+        state, _code, _staff = _parse_booking_note(shipment.internal_note)
+        if state not in (None, "queued"):
+            continue
         bumped = Shipment.objects.filter(
-            pk=shipment.pk, internal_note=BOOKING_QUEUED_NOTE
+            pk=shipment.pk, internal_note=shipment.internal_note
         ).update(updated_at=now)
         if not bumped:
             continue
@@ -220,20 +232,21 @@ def _heal_stuck_booking_intents():
     stale = (
         Shipment.objects.filter(
             status=Shipment.Status.LABEL_CREATED,
-            internal_note__startswith=BOOKING_IN_PROGRESS_PREFIX,
+            internal_note__contains=BOOKING_IN_PROGRESS_PREFIX,
             updated_at__lt=cutoff,
         )
         .filter(tracking_number=F("provider_order_id"))
         .order_by("pk")[:BOOKING_HEAL_BATCH]
     )
     for shipment in stale:
-        note = shipment.internal_note
-        code = note[len(BOOKING_IN_PROGRESS_PREFIX) :]
+        state, code, staff = _parse_booking_note(shipment.internal_note)
+        if state != "in_progress" or not code:
+            continue
+        marker = f"{BOOKING_NEEDS_ATTENTION_PREFIX}{code}: stale claim"
+        note = f"{marker}\n{staff}" if staff else marker
         parked = Shipment.objects.filter(
-            pk=shipment.pk, internal_note=note
-        ).update(
-            internal_note=f"{BOOKING_NEEDS_ATTENTION_PREFIX}{code}: stale claim"
-        )
+            pk=shipment.pk, internal_note=shipment.internal_note
+        ).update(internal_note=note, updated_at=now)
         if parked:
             logger.error(
                 "Stale booking claim for shipment %s parked needs_attention",

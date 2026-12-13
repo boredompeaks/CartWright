@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 from django.db import IntegrityError, transaction
 from django.db.models import Q
+from django.utils import timezone
 
 from orders.events import notify_transition
 from orders.models import Order, OrderStatusEvent
@@ -348,15 +349,72 @@ def _booking_in_progress_note(code):
     return f"{BOOKING_IN_PROGRESS_PREFIX}{code}"
 
 
+def _parse_booking_note(note):
+    """(state, code, staff_text) of a booking note; state None if no marker.
+
+    task: PR215-delta2 -- the first marker line wins; every other line is
+    staff text that claim/heal transitions must preserve, never exact-match.
+    """
+    lines = (note or "").splitlines()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        suffix = ""
+        if stripped == BOOKING_QUEUED_NOTE or stripped.startswith(
+            BOOKING_QUEUED_NOTE + " "
+        ):
+            state, code = "queued", None
+            suffix = stripped[len(BOOKING_QUEUED_NOTE) :].strip()
+        elif stripped.startswith(BOOKING_IN_PROGRESS_PREFIX):
+            state = "in_progress"
+            parts = stripped[len(BOOKING_IN_PROGRESS_PREFIX) :].split(None, 1)
+            code = parts[0] if parts else ""
+            suffix = parts[1].strip() if len(parts) > 1 else ""
+        elif stripped.startswith(BOOKING_NEEDS_ATTENTION_PREFIX):
+            state = "needs_attention"
+            rest = stripped[len(BOOKING_NEEDS_ATTENTION_PREFIX) :]
+            tokens = rest.partition(":")[0].strip().split()
+            code = tokens[0] if tokens else ""
+        else:
+            continue
+        staff_lines = lines[:index] + ([suffix] if suffix else []) + lines[index + 1 :]
+        return state, code, "\n".join(staff_lines).strip("\n")
+    return None, None, (note or "").strip("\n")
+
+
+def _booking_note(marker, staff_text):
+    return f"{marker}\n{staff_text}" if staff_text else marker
+
+
+def _fresh_booking_row(pk):
+    """Live (note, tracking, provider_order_id) for a booking CAS, or None."""
+    return (
+        Shipment.objects.filter(pk=pk)
+        .values_list("internal_note", "tracking_number", "provider_order_id")
+        .first()
+    )
+
+
 def claim_booking_intent(shipment, adapter):
     """CAS the intent queued -> in-progress:<code>; True only for the winner."""
     code = getattr(adapter, "code", None)
     if not code:
         return False
-    note = _booking_in_progress_note(code)
-    claimed = Shipment.objects.filter(
-        pk=shipment.pk, internal_note=BOOKING_QUEUED_NOTE
-    ).update(internal_note=note)
+    fresh_row = _fresh_booking_row(shipment.pk)
+    if fresh_row is None:
+        return False
+    fresh, fresh_tracking, fresh_provider_order_id = fresh_row
+    state, _state_code, staff = _parse_booking_note(fresh)
+    # task: PR215-delta2 -- no marker on a live intent row means staff
+    # replaced the note; still queued, their text kept as staff_text. The
+    # live shape (not the stale instance) keeps a booked row unclaimable.
+    is_intent_row = bool(fresh_tracking and fresh_tracking == fresh_provider_order_id)
+    if state != "queued" and not (state is None and is_intent_row):
+        return False
+    note = _booking_note(_booking_in_progress_note(code), staff)
+    # PR215-delta2: bump updated_at so heal's stale window starts at claim.
+    claimed = Shipment.objects.filter(pk=shipment.pk, internal_note=fresh).update(
+        internal_note=note, updated_at=timezone.now()
+    )
     if claimed:
         shipment.internal_note = note
     return bool(claimed)
@@ -367,11 +425,26 @@ def release_booking_claim(shipment, adapter):
     code = getattr(adapter, "code", None)
     if not code:
         return False
-    released = Shipment.objects.filter(
-        pk=shipment.pk, internal_note=_booking_in_progress_note(code)
-    ).update(internal_note=BOOKING_QUEUED_NOTE)
+    fresh_row = _fresh_booking_row(shipment.pk)
+    if fresh_row is None:
+        return False
+    fresh, fresh_tracking, fresh_provider_order_id = fresh_row
+    state, state_code, staff = _parse_booking_note(fresh)
+    if state == "needs_attention" or state == "queued":
+        return False
+    if state == "in_progress" and state_code != code:
+        return False
+    # task: PR215-delta2 -- markerless release only on a live intent row.
+    if state is None and not (
+        fresh_tracking and fresh_tracking == fresh_provider_order_id
+    ):
+        return False
+    note = _booking_note(BOOKING_QUEUED_NOTE, staff)
+    released = Shipment.objects.filter(pk=shipment.pk, internal_note=fresh).update(
+        internal_note=note, updated_at=timezone.now()
+    )
     if released:
-        shipment.internal_note = BOOKING_QUEUED_NOTE
+        shipment.internal_note = note
     return bool(released)
 
 
@@ -395,13 +468,28 @@ def booking_failure_releases_claim(exc):
 def mark_booking_needs_attention(shipment, adapter, error):
     """CAS in-progress:<code> to needs_attention: never blindly re-created."""
     code = getattr(adapter, "code", None) or "unknown"
-    note = (
-        f"{BOOKING_NEEDS_ATTENTION_PREFIX}{code}: "
-        f"{type(error).__name__}: {error}"
+    fresh_row = _fresh_booking_row(shipment.pk)
+    if fresh_row is None:
+        return False
+    fresh, fresh_tracking, fresh_provider_order_id = fresh_row
+    state, state_code, staff = _parse_booking_note(fresh)
+    # task: PR215-delta2 -- a staff-replaced note (no marker) still parks,
+    # with their text preserved; a live marker must be ours or in-progress.
+    if state == "needs_attention" or state == "queued":
+        return False
+    if state == "in_progress" and state_code != code:
+        return False
+    if state is None and not (
+        fresh_tracking and fresh_tracking == fresh_provider_order_id
+    ):
+        return False
+    marker = (
+        f"{BOOKING_NEEDS_ATTENTION_PREFIX}{code}: {type(error).__name__}: {error}"
     )[:300]
-    marked = Shipment.objects.filter(
-        pk=shipment.pk, internal_note=_booking_in_progress_note(code)
-    ).update(internal_note=note)
+    note = _booking_note(marker, staff)
+    marked = Shipment.objects.filter(pk=shipment.pk, internal_note=fresh).update(
+        internal_note=note, updated_at=timezone.now()
+    )
     if marked:
         shipment.internal_note = note
     return bool(marked)
@@ -519,7 +607,8 @@ def book_intent_shipment(shipment, adapter):
         locked.provider_order_id = record.provider_order_id
         locked.label_url = record.label_url
         locked.cod_amount = parcel.cod_amount
-        locked.internal_note = ""
+        # task: PR215-delta2 -- consume only the marker line; staff text stays.
+        locked.internal_note = _parse_booking_note(locked.internal_note)[2]
         locked.save(
             update_fields=[
                 "tracking_number",
