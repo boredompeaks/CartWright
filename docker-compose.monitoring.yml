@@ -269,7 +269,7 @@ services:
       - /dev/disk/:/dev/disk:ro
       # Kernel log for cadvisor's oom_event watcher (read-only; on hosts
       # without it the watcher is inert and ContainerOOM falls back to
-      # the cgroup counter container_memory_failures_total).
+      # the cgroup counter container_memory_failcnt).
       - /dev/kmsg:/dev/kmsg:ro
 
   postgres-exporter:

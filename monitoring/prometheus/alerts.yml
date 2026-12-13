@@ -195,10 +195,11 @@ groups:
           action: "Usually host CPU/memory pressure, not Redis itself; check HostLoadHigh/HostMemoryLow first."
 
       - alert: ContainerOOM
-        # oom_events needs the /dev/kmsg watcher; memory_failures_total is
-        # the cgroup counter and fires on allocation failure at the limit
-        # even where kmsg is unavailable. Either signal is real.
-        expr: increase(container_oom_events_total[10m]) > 0 or increase(container_memory_failures_total[10m]) > 0
+        # oom_events needs the /dev/kmsg watcher; container_memory_failcnt
+        # is the cgroup "hits limit" counter and fires at the cap even
+        # where kmsg is unavailable. (container_memory_failures_total is
+        # pgfault page faults in cadvisor -- NOT an OOM signal.)
+        expr: increase(container_oom_events_total[10m]) > 0 or increase(container_memory_failcnt[10m]) > 0
         labels: { severity: critical }
         annotations:
           summary: "Container {{ $labels.id }} was OOM-killed"
