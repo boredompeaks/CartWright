@@ -1,0 +1,479 @@
+"""F1 shipping seam pins: fake adapter e2e, parcel chain, boot checks, hook.
+
+Literal oracles throughout: a pin names the exact AWB, price, event count or
+status it expects, so a behaviour change cannot pass by coincidence. The
+default (no adapters enabled) pins assert the pre-seam world is untouched.
+"""
+
+from datetime import timedelta
+from decimal import Decimal
+
+from django.db import transaction
+from django.test import TestCase, TransactionTestCase, override_settings
+from django.utils import timezone
+
+from orders.lifecycle import LifecycleEvent
+from orders.models import Order, OrderItem
+from products.models import ProductVariant, products
+from shipping.checks import _shipping_adapter_check
+from shipping.fake import FakeShippingAdapter
+from shipping.lifecycle import (
+    book_shipment,
+    book_shipment_on_sale_committed,
+    sync_shipment_tracking,
+)
+from shipping.models import Shipment, ShipmentEvent, ShippingProvider
+from shipping.parcel import build_parcel
+from shipping.provider import (
+    SHIPPING_ADAPTER_METHODS,
+    CarrierScan,
+    CodAmountMismatch,
+    UnknownCarrierStatus,
+    get_shipping_adapters,
+    validate_cod_collectable,
+)
+
+TS = timezone.now()
+
+
+def scan(status, days=0):
+    return CarrierScan(status=status, occurred_at=TS + timedelta(days=days))
+
+
+def make_product(name="Attar", weight_grams=None, price="499.00"):
+    return products.objects.create(
+        name=name,
+        description="desc",
+        price=Decimal(price),
+        size=50,
+        category="attar",
+        weight_grams=weight_grams,
+    )
+
+
+def make_variant(product, name="50ml", weight_grams=None):
+    return ProductVariant.objects.create(
+        product=product, name=name, weight_grams=weight_grams
+    )
+
+
+def make_order(**overrides):
+    from django.contrib.auth.models import User
+
+    number = overrides.get("order_number", "ORD-2026-009901")
+    buyer, _ = User.objects.get_or_create(
+        username=f"seam-{number.lower()}",
+        defaults={"email": f"{number.lower()}@example.com"},
+    )
+    fields = dict(
+        user=buyer,
+        order_number="ORD-2026-009901",
+        full_name="Seam Buyer",
+        phone="9876500011",
+        address="1 Rose Lane",
+        city="Mumbai",
+        state="Maharashtra",
+        pincode="400001",
+        total_amount=Decimal("1048.99"),
+        status="confirmed",
+        payment_status="captured",
+        payment_method="prepaid",
+    )
+    fields.update(overrides)
+    return Order.objects.create(**fields)
+
+
+def add_item(order, product, quantity=1, variant=None):
+    return OrderItem.objects.create(
+        order=order,
+        product=product,
+        variant=variant,
+        product_name=product.name if product else "gone",
+        price=Decimal("499.00"),
+        quantity=quantity,
+        subtotal=Decimal("499.00") * quantity,
+    )
+
+
+def fake_provider():
+    return ShippingProvider.objects.create(
+        code="fake", name="Fake", tracking_url_template=""
+    )
+
+
+class ParcelChainTests(TestCase):
+    @override_settings(SHIPPING_DEFAULT_WEIGHT_GRAMS=500)
+    def test_weight_fallback_chain_variant_then_product_then_setting(self):
+        order = make_order()
+        with_variant = make_product("A", weight_grams=300)
+        variant = make_variant(with_variant, weight_grams=200)
+        add_item(order, with_variant, quantity=2, variant=variant)  # 200*2
+        product_only = make_product("B", weight_grams=300)
+        add_item(order, product_only, quantity=1)  # 300
+        neither = make_product("C")
+        add_item(order, neither, quantity=1)  # setting 500
+        parcel = build_parcel(order)
+        self.assertEqual(parcel.weight_grams, 1200)
+        self.assertEqual(parcel.dimensions_cm, (30, 20, 10))
+        self.assertIsNone(parcel.cod_amount)
+
+    @override_settings(SHIPPING_DEFAULT_WEIGHT_GRAMS=500)
+    def test_cod_order_carries_total_snapshot(self):
+        order = make_order(payment_method="cod", payment_status="pending")
+        add_item(order, make_product())
+        self.assertEqual(build_parcel(order).cod_amount, Decimal("1048.99"))
+
+
+class CodBindingTests(TestCase):
+    def test_collectable_must_equal_order_total(self):
+        order = make_order()
+        self.assertEqual(
+            validate_cod_collectable(order, Decimal("1048.99")),
+            Decimal("1048.99"),
+        )
+        with self.assertRaises(CodAmountMismatch):
+            validate_cod_collectable(order, Decimal("1048.98"))
+        with self.assertRaises(CodAmountMismatch):
+            validate_cod_collectable(order, None)
+
+
+class CoreVocabularyTests(TestCase):
+    def test_unknown_carrier_status_raises_never_guessed(self):
+        with self.assertRaises(UnknownCarrierStatus):
+            CarrierScan(status="teleported")
+        with self.assertRaises(UnknownCarrierStatus):
+            CarrierScan(status="DELIVERED")
+        from shipping.provider import CarrierEvent
+
+        with self.assertRaises(ValueError):
+            CarrierEvent(awb="", status="delivered")
+
+    def test_method_tuple_matches_fake(self):
+        self.assertEqual(
+            SHIPPING_ADAPTER_METHODS,
+            (
+                "check_serviceability",
+                "quote",
+                "book_shipment",
+                "cancel_shipment",
+                "fetch_tracking",
+                "verify_webhook_signature",
+                "parse_webhook",
+            ),
+        )
+        for name in SHIPPING_ADAPTER_METHODS:
+            self.assertTrue(callable(getattr(FakeShippingAdapter(), name)), name)
+
+
+class FakeAdapterTests(TestCase):
+    def test_quote_and_serviceability_literals(self):
+        fake = FakeShippingAdapter()
+        self.assertEqual(fake.quote("400001", 500).price, Decimal("54.00"))
+        self.assertEqual(fake.quote("400001", 1000).price, Decimal("59.00"))
+        self.assertEqual(fake.quote("400001", 500).eta_days, 3)
+        ok = fake.check_serviceability("400001", 500)
+        self.assertTrue(ok.serviceable)
+        self.assertTrue(ok.cod_available)
+        self.assertEqual(ok.eta_days, 3)
+        self.assertTrue(fake.check_serviceability(" 400001 ", 500).serviceable)
+        bad = fake.check_serviceability("40001", 500)
+        self.assertFalse(bad.serviceable)
+        self.assertFalse(bad.cod_available)
+        self.assertIsNone(bad.eta_days)
+        self.assertFalse(fake.check_serviceability("4000AB", 500).serviceable)
+        self.assertFalse(fake.check_serviceability(None, 500).serviceable)
+
+    def test_book_is_idempotent_per_order_and_records_pickup(self):
+        order = make_order()
+        add_item(order, make_product())
+        fake = FakeShippingAdapter()
+        with override_settings(
+            SHIPPING_PICKUP_ADDRESS={"pincode": "400001"},
+            SHIPPING_PICKUP_NAME="Warehouse",
+        ):
+            first = fake.book_shipment(order=order, parcel=build_parcel(order))
+            second = fake.book_shipment(order=order, parcel=build_parcel(order))
+        self.assertEqual(first.awb, f"FAKE{order.pk:08d}")
+        self.assertEqual(first, second)
+        self.assertEqual(
+            first.label_url, f"https://fake.invalid/labels/FAKE{order.pk:08d}.pdf"
+        )
+        self.assertEqual(fake.last_pickup, {"pincode": "400001"})
+        self.assertEqual(fake.last_pickup_name, "Warehouse")
+
+    def test_book_rejects_cod_mismatch(self):
+        from shipping.provider import Parcel
+
+        order = make_order(payment_method="cod")
+        add_item(order, make_product())
+        bad = Parcel(
+            weight_grams=500, dimensions_cm=(30, 20, 10), cod_amount=Decimal("1.00")
+        )
+        with self.assertRaises(CodAmountMismatch):
+            FakeShippingAdapter().book_shipment(order=order, parcel=bad)
+
+    def test_webhook_stub_round_trip_and_status_guard(self):
+        fake = FakeShippingAdapter()
+        self.assertTrue(fake.verify_webhook_signature(b"{}", {"X-Fake-Sig": "test"}))
+        self.assertFalse(fake.verify_webhook_signature(b"{}", {"x-fake-sig": "nope"}))
+        event = fake.parse_webhook(
+            {"awb": "FAKE00000001", "status": "delivered", "location": "Hub"}
+        )
+        self.assertEqual(event.awb, "FAKE00000001")
+        self.assertEqual(event.status, "delivered")
+        self.assertEqual(event.scan.status, "delivered")
+        self.assertEqual(event.location, "Hub")
+        self.assertEqual(event.scan.location, "Hub")
+        stamped = fake.parse_webhook(
+            {
+                "awb": "FAKE00000001",
+                "status": "in_transit",
+                "occurred_at": "2026-12-13T10:00:00+00:00",
+            }
+        )
+        self.assertEqual(
+            stamped.occurred_at,
+            timezone.make_aware(timezone.datetime(2026, 12, 13, 10, 0, 0)),
+        )
+        with self.assertRaises(UnknownCarrierStatus):
+            fake.parse_webhook({"awb": "FAKE00000001", "status": "weird"})
+
+    def test_cancel_reports_what_it_cancelled(self):
+        order = make_order()
+        add_item(order, make_product())
+        fake = FakeShippingAdapter()
+        record = fake.book_shipment(order=order, parcel=build_parcel(order))
+        self.assertTrue(fake.cancel_shipment(record.awb))
+        self.assertIn(record.awb, fake.cancelled)
+        self.assertFalse(fake.cancel_shipment(record.awb))
+
+
+class E2ETrackingTests(TestCase):
+    def setUp(self):
+        self.provider = fake_provider()
+        self.order = make_order()
+        add_item(self.order, make_product())
+
+    def _book(self, fake):
+        return book_shipment(self.order, fake)
+
+    def test_book_to_delivered_through_sync_order_status(self):
+        fake = FakeShippingAdapter(
+            scans=[scan("picked_up"), scan("in_transit", 1), scan("delivered", 3)]
+        )
+        shipment = self._book(fake)
+        self.assertEqual(shipment.tracking_number, f"FAKE{self.order.pk:08d}")
+        self.assertEqual(
+            shipment.label_url,
+            f"https://fake.invalid/labels/FAKE{self.order.pk:08d}.pdf",
+        )
+        self.assertEqual(shipment.status, "label_created")
+        self.assertEqual(shipment.provider_id, self.provider.pk)
+
+        events = sync_shipment_tracking(shipment, fake)
+        self.assertEqual(len(events), 3)
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.status, "delivered")
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "delivered")
+
+    def test_multi_parcel_all_delivered_rule_preserved(self):
+        fake = FakeShippingAdapter(scans=[scan("picked_up"), scan("delivered", 1)])
+        first = self._book(fake)
+        second = Shipment.objects.create(
+            order=self.order, tracking_number="MANUAL-2", status="label_created"
+        )
+        sync_shipment_tracking(first, fake)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "shipped")
+        second.status = "delivered"
+        second.save(update_fields=["status"])
+        ShipmentEvent.objects.create(
+            shipment=second, from_status="label_created", to_status="delivered"
+        )
+        from shipping.lifecycle import sync_order_status
+
+        sync_order_status(second)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "delivered")
+
+    def test_same_scan_twice_appends_one_event(self):
+        fake = FakeShippingAdapter(scans=[scan("in_transit", 1)])
+        shipment = self._book(fake)
+        self.assertEqual(len(sync_shipment_tracking(shipment, fake)), 1)
+        shipment.refresh_from_db()
+        self.assertEqual(len(sync_shipment_tracking(shipment, fake)), 0)
+        self.assertEqual(
+            ShipmentEvent.objects.filter(
+                shipment=shipment, to_status="in_transit"
+            ).count(),
+            1,
+        )
+
+    def test_out_of_order_scan_never_moves_backwards(self):
+        fake = FakeShippingAdapter(
+            scans=[
+                scan("in_transit", 1),
+                scan("delivered", 2),
+                scan("picked_up", 3),
+            ]
+        )
+        shipment = self._book(fake)
+        sync_shipment_tracking(shipment, fake)
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.status, "delivered")
+        fake.set_scans([scan("in_transit", 4)])
+        self.assertEqual(sync_shipment_tracking(shipment, fake), [])
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.status, "delivered")
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "delivered")
+
+    def test_rebook_same_order_returns_same_shipment(self):
+        fake = FakeShippingAdapter()
+        first = self._book(fake)
+        second = self._book(fake)
+        self.assertEqual(first.pk, second.pk)
+        self.assertEqual(Shipment.objects.filter(order=self.order).count(), 1)
+
+    def test_booking_without_provider_row_is_loud(self):
+        self.provider.delete()
+        with self.assertRaises(LookupError):
+            self._book(FakeShippingAdapter())
+
+
+class BootCheckTests(TestCase):
+    @override_settings(SHIPPING_PROVIDER_ADAPTERS=[])
+    def test_empty_list_is_clean(self):
+        self.assertEqual(_shipping_adapter_check(None), [])
+        self.assertEqual(get_shipping_adapters(), ())
+
+    @override_settings(
+        SHIPPING_PROVIDER_ADAPTERS=["shipping.tests_provider_seam.GhostAdapter"]
+    )
+    def test_bogus_import_path_fails_e001(self):
+        errors = _shipping_adapter_check(None)
+        self.assertEqual([e.id for e in errors], ["shipping.E001"])
+
+    @override_settings(
+        SHIPPING_PROVIDER_ADAPTERS=["shipping.nonexistent_module.FakeShippingAdapter"]
+    )
+    def test_unimportable_module_fails_e001(self):
+        errors = _shipping_adapter_check(None)
+        self.assertEqual([e.id for e in errors], ["shipping.E001"])
+
+    @override_settings(
+        SHIPPING_PROVIDER_ADAPTERS=["shipping.tests_provider_seam.PartialAdapter"]
+    )
+    def test_non_conforming_adapter_fails_e002(self):
+        errors = _shipping_adapter_check(None)
+        self.assertEqual([e.id for e in errors], ["shipping.E002"])
+        self.assertIn("book_shipment", errors[0].msg)
+        self.assertNotIn("quote,", errors[0].msg)
+
+    @override_settings(SHIPPING_PROVIDER_ADAPTERS=["shipping.fake.FakeShippingAdapter"])
+    def test_conforming_fake_is_clean(self):
+        self.assertEqual(_shipping_adapter_check(None), [])
+
+
+class PartialAdapter:
+    """Deliberately non-conforming: only one of the seven methods."""
+
+    def quote(self, pincode, weight_grams, cod=False):
+        return None
+
+
+class ConfirmationHookTests(TestCase):
+    def setUp(self):
+        self.order = make_order()
+        add_item(self.order, make_product())
+
+    def _event(self):
+        return LifecycleEvent(
+            event="order.sale_committed",
+            order_pk=self.order.pk,
+            gateway_payment_id=None,
+            amount_minor=None,
+            source="test",
+        )
+
+    @override_settings(SHIPPING_PROVIDER_ADAPTERS=[])
+    def test_hook_is_noop_without_adapters(self):
+        book_shipment_on_sale_committed(self._event())
+        self.assertEqual(Shipment.objects.filter(order=self.order).count(), 0)
+
+    @override_settings(SHIPPING_PROVIDER_ADAPTERS=["shipping.fake.FakeShippingAdapter"])
+    def test_hook_books_with_fake_enabled(self):
+        fake_provider()
+        book_shipment_on_sale_committed(self._event())
+        shipment = Shipment.objects.get(order=self.order)
+        self.assertEqual(shipment.tracking_number, f"FAKE{self.order.pk:08d}")
+        self.assertEqual(shipment.status, "label_created")
+        self.assertIsNotNone(shipment.label_url)
+        book_shipment_on_sale_committed(self._event())
+        self.assertEqual(Shipment.objects.filter(order=self.order).count(), 1)
+
+    @override_settings(SHIPPING_PROVIDER_ADAPTERS=["shipping.fake.FakeShippingAdapter"])
+    def test_hook_books_the_named_order_not_another(self):
+        fake_provider()
+        other = make_order(order_number="ORD-2026-009903")
+        add_item(other, make_product("Other"))
+        book_shipment_on_sale_committed(self._event())
+        self.assertEqual(Shipment.objects.filter(order=self.order).count(), 1)
+        self.assertEqual(Shipment.objects.filter(order=other).count(), 0)
+        # A payload without an order pk books nothing and raises nothing.
+        book_shipment_on_sale_committed(
+            LifecycleEvent(
+                event="order.sale_committed",
+                order_pk=None,
+                gateway_payment_id=None,
+                amount_minor=None,
+                source="test",
+            )
+        )
+        self.assertEqual(Shipment.objects.filter(order=other).count(), 0)
+
+    @override_settings(SHIPPING_PROVIDER_ADAPTERS=["shipping.fake.FakeShippingAdapter"])
+    def test_hook_logs_error_and_leaves_order_when_no_provider_row(self):
+        with self.assertLogs("shipping.lifecycle", level="ERROR"):
+            book_shipment_on_sale_committed(self._event())
+        self.assertEqual(Shipment.objects.filter(order=self.order).count(), 0)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "confirmed")
+
+
+class ConfirmationHookOnCommitTests(TransactionTestCase):
+    @override_settings(SHIPPING_PROVIDER_ADAPTERS=["shipping.fake.FakeShippingAdapter"])
+    def test_sale_committed_emit_books_after_commit(self):
+        from django.apps import apps
+
+        from orders import lifecycle
+
+        # Clear first so this pins ready()'s own registration, not whichever
+        # hook the boot-time ready() left behind.
+        lifecycle._HOOKS.clear()
+        self.addCleanup(lifecycle._HOOKS.clear)
+        apps.get_app_config("shipping").ready()
+        self.assertIn(
+            book_shipment_on_sale_committed,
+            lifecycle.hooks_for("order.sale_committed"),
+        )
+        fake_provider()
+        order = make_order(order_number="ORD-2026-009902")
+        add_item(order, make_product())
+        with transaction.atomic():
+            from orders.lifecycle import emit
+
+            emit(
+                "order.sale_committed",
+                LifecycleEvent(
+                    event="order.sale_committed",
+                    order_pk=order.pk,
+                    gateway_payment_id=None,
+                    amount_minor=None,
+                    source="test",
+                ),
+            )
+            self.assertEqual(Shipment.objects.filter(order=order).count(), 0)
+        shipment = Shipment.objects.get(order=order)
+        self.assertEqual(shipment.tracking_number, f"FAKE{order.pk:08d}")

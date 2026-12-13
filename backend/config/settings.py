@@ -916,6 +916,85 @@ def _env_money(name, default=None):
 SHIPPING_FREE_THRESHOLD = _env_money("SHIPPING_FREE_THRESHOLD")
 
 
+def _env_dotted_path_list(name):
+    """Resolve a comma-separated list of importable dotted paths, default [].
+
+    Only the shape is checked here (see ``_env_dotted_path``): the classes are
+    imported lazily by their loader and step by the boot check, never here.
+    """
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return []
+    paths = [entry.strip() for entry in raw.split(",") if entry.strip()]
+    for path in paths:
+        if not _DOTTED_PATH.fullmatch(path):
+            raise ImproperlyConfigured(
+                f"{name} entries must be importable dotted Python paths; got {path!r}."
+            )
+    return paths
+
+
+# Enabled shipping-provider adapters (shipping.provider.ShoppingAdapter),
+# presence in the list = enabled; empty (the default) keeps every existing
+# shipping behaviour byte-identical. Per-carrier env switches (e.g. a future
+# SHIPROCKET_ENABLED) belong to that carrier's settings glue, not here.
+SHIPPING_PROVIDER_ADAPTERS = _env_dotted_path_list("SHIPPING_PROVIDER_ADAPTERS")
+
+# Parcel-weight fallback chain: variant weight, then product weight, then this.
+SHIPPING_DEFAULT_WEIGHT_GRAMS = _env_positive_int("SHIPPING_DEFAULT_WEIGHT_GRAMS", 500)
+
+
+def _env_dimensions_cm(name, default):
+    """Resolve an ``LxWxH`` centimetre triple, falling back with a warning."""
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    parts = raw.split("x")
+    try:
+        values = tuple(int(part) for part in parts)
+        if len(values) != 3 or any(value <= 0 for value in values):
+            raise ValueError
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "Ignoring %s value %r; using %s", name, raw, default
+        )
+        return default
+    return values
+
+
+# One parcel size for every booking v1: no per-product dimensions exist, so
+# carriers that bill by dimensions all see this declared default.
+SHIPPING_DEFAULT_DIMENSIONS_CM = _env_dimensions_cm(
+    "SHIPPING_DEFAULT_DIMENSIONS_CM", (30, 20, 10)
+)
+
+
+def _env_json_dict(name):
+    """Resolve a JSON-object env value, falling back to {} with a warning."""
+    import json
+
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        value = None
+    if not isinstance(value, dict):
+        logging.getLogger(__name__).warning(
+            "Ignoring unparseable %s value; using {}", name
+        )
+        return {}
+    return value
+
+
+# Seller pickup point, settings-only in v1 (no DB model): empty means unset,
+# and a real carrier adapter refuses to book without it (F2 glue owns the
+# refusal shape).
+SHIPPING_PICKUP_ADDRESS = _env_json_dict("SHIPPING_PICKUP_ADDRESS")
+SHIPPING_PICKUP_NAME = (os.getenv("SHIPPING_PICKUP_NAME") or "").strip()
+
+
 # ISO 4217 currency codes are exactly three uppercase letters.
 _ISO_4217 = re.compile(r"^[A-Z]{3}$")
 
