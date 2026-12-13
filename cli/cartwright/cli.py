@@ -107,11 +107,25 @@ def main(argv=None):
 
     if args.command == "up":
         image = image_ref(image=args.image, version=args.version)
+        env = _compose_env(image)
+        # PR201-delta2: migrate is idempotent; schema a fresh DB before backend serves.
+        if not args.services or "backend" in args.services:
+            rc = _compose(
+                ["run", "--rm", "backend", "python", "manage.py", "migrate"],
+                compose=args.compose,
+                env=env,
+            )
+            if rc != 0:
+                print(
+                    "cartwright: database migration failed; backend not started",
+                    file=sys.stderr,
+                )
+                return rc
         return _compose(
             ["up", "-d"],
             compose=args.compose,
             services=args.services,
-            env=_compose_env(image),
+            env=env,
         )
 
     if args.command == "down":
