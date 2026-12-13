@@ -125,15 +125,16 @@ SHIPMENT_STATUS_FOR_CARRIER = {
 
 # Forward-only ranking: a scan at a lower rank than the shipment's current
 # status is stale/out-of-order and never moves the parcel (or its order)
-# backwards. EXCEPTION shares IN_TRANSIT's rank so a carrier can report an
-# exception from in-transit and recover from it, while never regressing a
-# delivered parcel.
+# backwards. EXCEPTION strictly outranks IN_TRANSIT (task: PR212-delta1):
+# equal rank let a late in_transit scan regress an exception, while ranking
+# it above in_transit but below delivered keeps exception-from-in-transit
+# and exception-then-delivered both reachable.
 SHIPMENT_STATUS_RANK = {
     Shipment.Status.LABEL_CREATED: 0,
     Shipment.Status.DISPATCHED: 1,
     Shipment.Status.IN_TRANSIT: 2,
-    Shipment.Status.EXCEPTION: 2,
-    Shipment.Status.DELIVERED: 3,
+    Shipment.Status.EXCEPTION: 3,
+    Shipment.Status.DELIVERED: 4,
 }
 
 
@@ -254,6 +255,9 @@ def book_shipment_on_sale_committed(event):
     order = Order.objects.filter(pk=event.order_pk).first()
     if order is None:
         return
+    # task: PR212-delta1 -- adapters are tried in configured order: the
+    # first success books the order exactly once and stops the walk; a
+    # failure (or missing provider row) falls through to the next adapter.
     for adapter in adapters:
         if _provider_row_for_adapter(adapter) is None:
             logger.error(
@@ -272,4 +276,5 @@ def book_shipment_on_sale_committed(event):
                 order.pk,
                 getattr(adapter, "code", None),
             )
+            continue
         return
