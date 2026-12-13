@@ -1,5 +1,7 @@
 import threading
+import time
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.core.cache import cache
@@ -7,6 +9,7 @@ from django.db import close_old_connections, connection
 from django.test import TransactionTestCase, tag
 from rest_framework.test import APIClient
 
+import cart.views as cart_views
 from cart.models import Cart, CartItem
 from products.models import ProductVariant, products
 
@@ -225,3 +228,82 @@ class CartVariantRaceTests(TransactionTestCase):
             )
             self.assertEqual(results, [(201, None), (201, None)], results)
             self.assertEqual(self._lines(), [(self.variant_a.id, 2)])
+
+    def test_two_same_variant_adds_adopting_legacy_line_keep_every_unit(self):
+        # PR198-delta2: one adopter folds qty in, the loser refetch-merges.
+        for _ in range(5):
+            self._reset_lines()
+            self._line(None, 2)
+            payload = {
+                "product_id": self.product.id,
+                "variant_id": self.variant_a.id,
+                "quantity": 1,
+            }
+            results = self._race(
+                [
+                    lambda client: client.post("/api/cart/", payload, format="json"),
+                    lambda client: client.post("/api/cart/", payload, format="json"),
+                ]
+            )
+            self.assertEqual(results, [(201, None), (201, None)], results)
+            self.assertEqual(self._lines(), [(self.variant_a.id, 4)])
+
+    def test_adoption_never_shows_variant_with_old_quantity(self):
+        # PR198-delta2: during the widened window a reader sees only
+        # (None, 2) or (A, 3) - never the torn (A, 2).
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL for two-connection contention")
+        for _ in range(3):
+            self._reset_lines()
+            legacy = self._line(None, 2)
+            window_open = threading.Event()
+            original = cart_views._line_variant_unavailable
+
+            def slow_gate(product, gated_variant):
+                window_open.set()
+                time.sleep(0.5)
+                return original(product, gated_variant)
+
+            observed, during = [], []
+            outcome = []
+
+            def add():
+                close_old_connections()
+                client = APIClient()
+                client.force_authenticate(user=self.user)
+                try:
+                    response = client.post(
+                        "/api/cart/",
+                        {
+                            "product_id": self.product.id,
+                            "variant_id": self.variant_a.id,
+                            "quantity": 1,
+                        },
+                        format="json",
+                    )
+                    outcome.append(response.status_code)
+                finally:
+                    connection.close()
+
+            with patch.object(cart_views, "_line_variant_unavailable", slow_gate):
+                thread = threading.Thread(target=add)
+                thread.start()
+                while thread.is_alive():
+                    state = (
+                        CartItem.objects.filter(pk=legacy.pk)
+                        .values_list("variant_id", "quantity")
+                        .first()
+                    )
+                    observed.append(state)
+                    if window_open.is_set():
+                        during.append(state)
+                    time.sleep(0.001)
+                thread.join(timeout=30)
+            close_old_connections()
+            self.assertEqual(outcome, [201], outcome)
+            self.assertTrue(window_open.is_set(), observed)
+            self.assertTrue(during, observed)
+            self.assertLessEqual(
+                set(during), {(None, 2), (self.variant_a.id, 3)}, during
+            )
+            self.assertEqual(self._lines(), [(self.variant_a.id, 3)])
