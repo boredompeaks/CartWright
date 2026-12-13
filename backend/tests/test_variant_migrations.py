@@ -281,12 +281,29 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             "duo": duo.pk,
         }
 
+    # Live-model reads while the DB sits at a historical state must defer
+    # weight_grams (added by products/0023, after the backfill state): a
+    # plain get() would SELECT a column the historical schema does not have.
+    def _live_product(self, **lookup):
+        from django.db.models import Prefetch
+
+        return (
+            LiveProduct.objects.defer("weight_grams")
+            .prefetch_related(
+                Prefetch(
+                    "variants",
+                    queryset=LiveVariant.objects.defer("weight_grams"),
+                )
+            )
+            .get(**lookup)
+        )
+
     def _displayed(self, slug):
-        data = ProductSerializer(LiveProduct.objects.get(slug=slug)).data
+        data = ProductSerializer(self._live_product(slug=slug)).data
         return (data["price"], data["stock"], data["in_stock"])
 
     def _sole(self, slug):
-        variants = list(LiveProduct.objects.get(slug=slug).variants.all())
+        variants = list(self._live_product(slug=slug).variants.all())
         self.assertEqual(len(variants), 1, f"{slug} must have exactly one variant")
         return variants[0]
 
@@ -330,7 +347,7 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             self.assertTrue(dormant.is_active)
 
             slugless_variants = list(
-                LiveProduct.objects.get(pk=ids["slugless"]).variants.all()
+                self._live_product(pk=ids["slugless"]).variants.all()
             )
             self.assertEqual(len(slugless_variants), 1)
             self.assertEqual(
@@ -358,21 +375,21 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             self.assertEqual(
                 [
                     (v.name, v.sku, v.price, v.stock, v.is_active)
-                    for v in LiveProduct.objects.get(pk=ids["donor"]).variants.all()
+                    for v in self._live_product(pk=ids["donor"]).variants.all()
                 ],
                 [("Existing", "collision-aura-default", Decimal("10.00"), 1, True)],
             )
             self.assertEqual(
                 [
                     (v.name, v.sku, v.price, v.stock, v.is_active)
-                    for v in LiveProduct.objects.get(pk=ids["faded"]).variants.all()
+                    for v in self._live_product(pk=ids["faded"]).variants.all()
                 ],
                 [("Faded", "faded-aura-faded", Decimal("777.00"), 4, False)],
             )
             self.assertEqual(
                 [
                     (v.name, v.sku, v.stock)
-                    for v in LiveProduct.objects.get(pk=ids["duo"])
+                    for v in self._live_product(pk=ids["duo"])
                     .variants.all()
                     .order_by("id")
                 ],
@@ -390,6 +407,8 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             self.assertEqual(self._displayed("faded-aura"), (None, 0, False))
 
             # The inactive product gains its variant but stays hidden.
+            # The API reads live models, so run it at head schema.
+            self._migrate(self._leaves())
             client = APIClient()
             self.assertEqual(client.get("/api/products/legacy-aura/").status_code, 200)
             self.assertEqual(client.get("/api/products/dormant-aura/").status_code, 404)
@@ -648,7 +667,9 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             worker = threading.Thread(target=run_backfill, name="pr160-backfill")
             worker.start()
             self.assertTrue(checked.wait(15), "backfill never ran its exists check")
-            LiveVariant.objects.create(
+            # Historical insert: the DB sits at the backfill state, where the
+            # live variant model's weight_grams column does not exist yet.
+            variant_model.objects.create(
                 product_id=ids["legacy"],
                 name="Staff",
                 sku="legacy-aura-staff",
@@ -660,7 +681,10 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             worker.join(15)
             self.assertEqual(result.get("a"), "ok")
             names = [
-                v.name for v in LiveVariant.objects.filter(product_id=ids["legacy"])
+                v.name
+                for v in LiveVariant.objects.defer("weight_grams").filter(
+                    product_id=ids["legacy"]
+                )
             ]
             self.assertEqual(names, ["Staff"])
             self.assertEqual(self._sole("dormant-aura").name, "Default")
@@ -833,7 +857,11 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             self.assertEqual(result.get("a"), "ok")
             self.assertEqual(result.get("m"), "ok")
             for product in (low, high):
-                variants = list(LiveVariant.objects.filter(product_id=product.pk))
+                variants = list(
+                    LiveVariant.objects.defer("weight_grams").filter(
+                        product_id=product.pk
+                    )
+                )
                 self.assertEqual(len(variants), 1, "Default exactly once")
                 self.assertEqual(variants[0].name, "Default")
             items = CartItem.objects.filter(cart_id=target.pk).order_by("product_id")
@@ -940,7 +968,9 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             # Lock timeout (500ms) yields before deadlock detection (1s):
             # staff commits, the deferred pass sees it, no second Default.
             self.assertEqual(result.get("s"), "ok")
-            variants = list(LiveVariant.objects.filter(product_id=product.pk))
+            variants = list(
+                LiveVariant.objects.defer("weight_grams").filter(product_id=product.pk)
+            )
             self.assertEqual(len(variants), 1, "exactly one variant survives")
             self.assertEqual(variants[0].price, Decimal("9.00"))
         finally:
