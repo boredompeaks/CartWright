@@ -56,21 +56,31 @@ def book_shipment_task(self, shipment_pk):
         )
         return None
     if not is_booking_intent(shipment):
-        return shipment
-    if shipment.order.status == "cancelled":
+        return shipment.pk
+    # A cancelled order -- or one fully refunded before the worker ran
+    # (refund settlement leaves the order confirmed) -- must not produce
+    # a carrier pickup for goods nobody will pay for again.
+    if shipment.order.status == "cancelled" or (
+        shipment.order.payment_status == "refunded"
+    ):
         logger.warning(
-            "Booking task stands down for shipment %s: order %s is cancelled",
+            "Booking task stands down for shipment %s: order %s is %s/%s",
             shipment.pk,
             shipment.order.pk,
+            shipment.order.status,
+            shipment.order.payment_status,
         )
-        return shipment
+        return shipment.pk
     adapters = [
         adapter for adapter in get_shipping_adapters() if getattr(adapter, "code", None)
     ]
     last_error = None
     for adapter in adapters:
         try:
-            return book_intent_shipment(shipment, adapter)
+            # The task result must stay JSON-encodable (result backend):
+            # return the shipment pk, never the model instance.
+            book_intent_shipment(shipment, adapter)
+            return shipment.pk
         except Exception as exc:  # fall through to the next adapter
             last_error = exc
             logger.warning(
@@ -85,13 +95,23 @@ def book_shipment_task(self, shipment_pk):
 
 
 def _retry_or_dead_letter(task, shipment, error):
-    """Retry the booking walk, or dead-letter onto the intent row."""
+    """Retry the booking walk, or dead-letter onto the intent row.
+
+    Exhaustion is decided on the retry COUNT, not on catching
+    ``MaxRetriesExceededError``: ``retry(exc=error)`` re-raises the
+    supplied adapter error when retries run out, so catching only the
+    Celery exception would strand the intent marked queued forever.
+    """
+    retries = getattr(task.request, "retries", 0) or 0
+    if retries >= BOOKING_TASK_MAX_RETRIES:
+        _dead_letter(shipment, error)
+        return shipment.pk
     try:
-        countdown = BOOKING_TASK_BACKOFF_BASE_SECONDS * (2**task.request.retries)
+        countdown = BOOKING_TASK_BACKOFF_BASE_SECONDS * (2**retries)
         raise task.retry(exc=error, countdown=countdown)
     except MaxRetriesExceededError:
         _dead_letter(shipment, error)
-        return shipment
+        return shipment.pk
 
 
 def _dead_letter(shipment, error):

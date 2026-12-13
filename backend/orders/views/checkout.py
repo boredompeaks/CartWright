@@ -9,6 +9,7 @@ import secrets
 from datetime import timedelta
 from decimal import Decimal
 from functools import wraps
+from types import SimpleNamespace
 
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -1069,7 +1070,9 @@ def _replay_by_key(
     return None
 
 
-def _price_delivery(user, body, cart_items, coupon, merchandise_total):
+def _price_delivery(
+    user, body, cart_items, coupon, merchandise_total, line_variants=None
+):
     """Price the delivery inside the caller's atomic block.
 
     Returns ``(shipping_quote, shipping_amount, shipping_method_id,
@@ -1088,6 +1091,40 @@ def _price_delivery(user, body, cart_items, coupon, merchandise_total):
     matched rate, so a staff edit committing mid-checkout cannot tear the
     amount the order is charged.
     """
+    # F2 hybrid rates, priced BEFORE the locked static lookup: on a cache
+    # miss the carrier call must not hold the shipping-rate row locks other
+    # checkouts queue on. An enabled carrier adapter that can service this
+    # pincode prices the delivery instead of the static rate (snapshotted
+    # onto the order's shipping_amount below, as today); every adapter
+    # failure answers None inside adapter_shipping_amount and the static
+    # amount stands, so checkout never fails for a carrier quote. With no
+    # adapter enabled the helper returns None without touching the wire.
+    # The payment method is NOT read from the body: order creation mints
+    # a prepaid order, so a client-sent "cod" must not select COD pricing
+    # for a prepaid charge -- COD is quoted prepaid here and the carrier
+    # COD decision happens at booking, from the order row itself.
+    threshold = settings.SHIPPING_FREE_THRESHOLD
+    threshold_met = threshold is not None and merchandise_total >= threshold
+    adapter_amount = None
+    if not threshold_met:
+        # Weight through the SAME variant resolution checkout snapshots
+        # onto order items, so the quoted slab is the booked slab even
+        # for a legacy product-only cart row.
+        weighted_items = [
+            SimpleNamespace(
+                product=item.product,
+                variant=(line_variants or {}).get(
+                    getattr(item, "id", None), getattr(item, "variant", None)
+                ),
+                quantity=item.quantity,
+            )
+            for item in cart_items
+        ]
+        adapter_amount = adapter_shipping_amount(
+            postal_code=body.get("pincode"),
+            weight_grams=lines_weight_grams(weighted_items),
+            cod=False,
+        )
     shipping_quote = quote_shipping(
         region=body.get("state"),
         postal_code=body.get("pincode"),
@@ -1102,21 +1139,12 @@ def _price_delivery(user, body, cart_items, coupon, merchandise_total):
     shipping_amount = (
         shipping_quote.amount if shipping_quote is not None else Decimal("0.00")
     )
-    # F2 hybrid rates: an enabled carrier adapter that can service this
-    # pincode prices the delivery instead of the static rate (snapshotted
-    # onto the order's shipping_amount below, as today). A free-shipping
-    # threshold already earned keeps its zero; every adapter failure
-    # answers None inside adapter_shipping_amount and the static amount
-    # above stands, so checkout never fails for a carrier quote. With no
-    # adapter enabled the helper returns None without touching the wire.
-    if shipping_quote is not None and not shipping_quote.free_shipping:
-        adapter_amount = adapter_shipping_amount(
-            postal_code=body.get("pincode"),
-            weight_grams=lines_weight_grams(cart_items),
-            cod=str(body.get("payment_method") or "").strip().lower() == "cod",
-        )
-        if adapter_amount is not None:
-            shipping_amount = adapter_amount
+    if (
+        adapter_amount is not None
+        and shipping_quote is not None
+        and not shipping_quote.free_shipping
+    ):
+        shipping_amount = adapter_amount
     # A free delivery charge comes from either waiver, and both land
     # on the ONE order-level amount: a merchant-set product flag
     # (SPEC-C-04) or a free-shipping coupon. Convergence here is what
@@ -1530,7 +1558,7 @@ def _create_order_atomically(
                 return rejection
 
             shipping = _price_delivery(
-                user, body, cart_items, coupon, merchandise_total
+                user, body, cart_items, coupon, merchandise_total, line_variants
             )
 
             order = _create_order_row(

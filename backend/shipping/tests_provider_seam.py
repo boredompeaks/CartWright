@@ -888,22 +888,17 @@ class MultiAdapterHookTests(TestCase):
         ]
     )
     def test_every_adapter_failing_dead_letters_the_intent(self):
-        from unittest import mock
-
-        from celery.exceptions import MaxRetriesExceededError
-
         from shipping.tasks import book_shipment_task
 
         ProbeAdapterA.fail = True
         ProbeAdapterB.fail = True
         intent = self._hook_and_intent()
-        with (
-            mock.patch.object(
-                book_shipment_task, "retry", side_effect=MaxRetriesExceededError("x")
-            ),
-            self.assertLogs("shipping.tasks", level="ERROR"),
-        ):
-            book_shipment_task.run(intent.pk)
+        book_shipment_task.push_request(retries=5)
+        try:
+            with self.assertLogs("shipping.tasks", level="ERROR"):
+                book_shipment_task.run(intent.pk)
+        finally:
+            book_shipment_task.pop_request()
         self.assertEqual(ProbeAdapterA.attempts, 1)
         self.assertEqual(ProbeAdapterB.attempts, 1)
         # No AWB booked: the intent row dead-letters for staff, order intact.

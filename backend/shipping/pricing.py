@@ -14,7 +14,7 @@ from django.db.models import Q
 
 from common.money import quantize_money
 
-from .models import ShippingMethod, ShippingRate
+from .models import ShippingMethod, ShippingProvider, ShippingRate
 
 logger = logging.getLogger("shipping.pricing")
 
@@ -219,6 +219,18 @@ def adapter_shipping_amount(*, postal_code, weight_grams, cod=False):
     from .provider import ShippingProviderUnavailable, get_shipping_adapters
 
     for adapter in get_shipping_adapters():
+        # Parity with the booking hook: an adapter with no active provider
+        # row can never book, so its quote must never price an order.
+        code = getattr(adapter, "code", None)
+        if (
+            not code
+            or not ShippingProvider.objects.filter(code=code, is_active=True).exists()
+        ):
+            logger.info(
+                "Shipping adapter %r has no active provider row; static rate stands",
+                code,
+            )
+            continue
         try:
             serviceability = adapter.check_serviceability(
                 postal_code, weight_grams, cod=cod
