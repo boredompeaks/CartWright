@@ -1242,6 +1242,7 @@ EXPECTED_ALERTS = {
     "RedisHitRatioLow",
     "RedisLatencyHigh",
     "ContainerOOM",
+    "ContainerMemoryLimitHits",
     "ContainerVanished",
 }
 
@@ -1250,6 +1251,7 @@ EXPECTED_ALERTS = {
 ALERT_METRICS = {
     "HostOOMKill": "node_vmstat_oom_kill",
     "ContainerOOM": "container_oom_events_total",
+    "ContainerMemoryLimitHits": "container_memory_failcnt",
     "ContainerVanished": "container_last_seen",
     "HostDiskHigh": "node_filesystem_avail_bytes",
     "PostgresDown": "pg_up",
@@ -1401,6 +1403,9 @@ class MonitoringOverlayContractTests(SimpleTestCase):
         for alert, token in ALERT_METRICS.items():
             with self.subTest(alert=alert):
                 self.assertIn(token, rules[alert]["expr"])
+        # Kill alert must stay kill-only: failcnt is charge-hit pressure
+        # (cgroup v1) / never-populated (v2), never a kill signal.
+        self.assertNotIn("failcnt", rules["ContainerOOM"]["expr"])
         prom = read("monitoring/prometheus/prometheus.yml")
         self.assertIn("job_name: netdata", prom)
         self.assertIn("netdata:19999", prom)
