@@ -445,6 +445,20 @@ class ServiceabilityAndQuoteTests(CacheCleanTestCase):
             "pickup_postcode=400001",
             transport.last("/courier/serviceability/")["url"],
         )
+        # The destination pincode must reach the wire on BOTH entry points
+        # (auditor mutant: postal_code=None passed all serial tests).
+        self.assertIn(
+            "delivery_postcode=411001",
+            transport.last("/courier/serviceability/")["url"],
+        )
+
+    def test_delivery_postcode_on_serviceability_path(self):
+        transport = FakeTransport([LOGIN_OK, SERVICEABLE])
+        make_adapter(transport).check_serviceability("411001", 500)
+        self.assertIn(
+            "delivery_postcode=411001",
+            transport.last("/courier/serviceability/")["url"],
+        )
 
     def test_weight_slab_literals(self):
         self.assertEqual(weight_slab_grams(0), 0)
@@ -809,6 +823,11 @@ class WebhookEndpointTests(CacheCleanTestCase):
         self.assertEqual(
             ShipmentEvent.objects.filter(shipment=self.shipment).count(), 1
         )
+        # Literal trail pin (auditor mutant: dropping to_status=target
+        # silently corrupts the trail with the CharField "" default).
+        event = ShipmentEvent.objects.get(shipment=self.shipment)
+        self.assertEqual(event.from_status, "dispatched")
+        self.assertEqual(event.to_status, "in_transit")
         self.order.refresh_from_db()
         self.assertEqual(self.order.status, "shipped")
 
@@ -827,6 +846,18 @@ class WebhookEndpointTests(CacheCleanTestCase):
         self.assertEqual(response.status_code, 200)
         self.shipment.refresh_from_db()
         self.assertEqual(self.shipment.status, "delivered")
+        trail = list(
+            ShipmentEvent.objects.filter(shipment=self.shipment).values_list(
+                "from_status", "to_status"
+            )
+        )
+        self.assertEqual(
+            trail,
+            [
+                ("dispatched", "in_transit"),
+                ("in_transit", "delivered"),
+            ],
+        )
         self.order.refresh_from_db()
         self.assertEqual(self.order.status, "delivered")
 
@@ -1132,6 +1163,12 @@ class CheckoutHybridTests(CacheCleanTestCase):
         _quote, amount, _mid, _code, total = self._price(transport, **SR_SETTINGS)
         self.assertEqual(amount, Decimal("65.00"))
         self.assertEqual(total, Decimal("565.00"))
+        # The checkout body's pincode must reach the carrier wire
+        # (auditor mutant: postal_code=None priced the wrong destination).
+        self.assertIn(
+            "delivery_postcode=411001",
+            transport.last("/courier/serviceability/")["url"],
+        )
 
     def test_client_sent_cod_never_selects_cod_pricing(self):
         # Devin SEC delta: order creation mints a PREPAID order, so a
