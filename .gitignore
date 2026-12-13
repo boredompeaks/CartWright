@@ -10,6 +10,7 @@ media/
 staticfiles/
 
 # Environment & secrets
+.deploy_guard.lock
 .env
 .env.*
 !.env.example
