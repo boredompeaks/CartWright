@@ -337,6 +337,56 @@ class ServiceabilityAndQuoteTests(CacheCleanTestCase):
         with self.assertRaises(ShippingProviderUnavailable):
             adapter.quote("999999", 500)
 
+    def test_cod_quote_never_prices_off_a_prepaid_only_courier(self):
+        # Auditor probe fixture: cheapest overall is 65.00 (cod=0); the COD
+        # quote must take the 82.50 cod-capable courier with ITS eta (3).
+        transport = FakeTransport([LOGIN_OK, SERVICEABLE])
+        result = make_adapter(transport).quote("411001", 500, cod=True)
+        self.assertEqual(result.price, Decimal("82.50"))
+        self.assertEqual(result.eta_days, 3)
+
+    def test_cod_quote_unavailable_when_no_courier_takes_cod(self):
+        no_cod = (
+            200,
+            {
+                "data": {
+                    "available_courier_companies": [
+                        {"freight_charge": 10, "cod": 0, "estimated_delivery_days": 2}
+                    ]
+                }
+            },
+        )
+        transport = FakeTransport([LOGIN_OK, no_cod, no_cod])
+        adapter = make_adapter(transport)
+        # COD requested: no cod-capable courier -> unserviceable for COD.
+        result = adapter.check_serviceability("411001", 500, cod=True)
+        self.assertFalse(result.serviceable)
+        self.assertFalse(result.cod_available)
+        self.assertIsNone(result.eta_days)
+        with self.assertRaises(ShippingProviderUnavailable):
+            adapter.quote("411001", 500, cod=True)
+        # Prepaid on the same wire still prices the only courier.
+        self.assertEqual(adapter.quote("411001", 500).price, Decimal("10.00"))
+
+    def test_cod_serviceability_eta_comes_from_cod_couriers_only(self):
+        body = (
+            200,
+            {
+                "data": {
+                    "available_courier_companies": [
+                        {"freight_charge": 50, "cod": 0, "estimated_delivery_days": 2},
+                        {"freight_charge": 90, "cod": 1, "estimated_delivery_days": 6},
+                    ]
+                }
+            },
+        )
+        transport = FakeTransport([LOGIN_OK, body, body])
+        adapter = make_adapter(transport)
+        self.assertEqual(
+            adapter.check_serviceability("411001", 500, cod=True).eta_days, 6
+        )
+        self.assertEqual(adapter.check_serviceability("411001", 500).eta_days, 2)
+
     def test_quote_is_cheapest_courier_with_its_eta(self):
         transport = FakeTransport([LOGIN_OK, SERVICEABLE])
         result = make_adapter(transport).quote("411001", 500)
@@ -781,6 +831,41 @@ class WebhookEndpointTests(CacheCleanTestCase):
         self.assertIn(b"SR-AWB-9", seen["raw_body"])
         self.assertEqual(seen["headers"].get("X-Api-Key"), "whsec")
 
+    def test_malformed_json_body_400_and_zero_writes(self):
+        with self._enabled(FakeTransport([])):
+            response = self.client.post(
+                self.URL,
+                data="{not json",
+                content_type="application/json",
+                HTTP_X_API_KEY="whsec",
+            )
+        self.assertEqual(response.status_code, 400)
+        self.shipment.refresh_from_db()
+        self.assertEqual(self.shipment.status, "dispatched")
+        self.assertEqual(
+            ShipmentEvent.objects.filter(shipment=self.shipment).count(), 0
+        )
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "confirmed")
+
+    def test_unknown_status_label_400_and_zero_writes(self):
+        with self._enabled(FakeTransport([])):
+            response = self._post(
+                {
+                    "awb": "SR-AWB-9",
+                    "current_status": "TELEPORTED",
+                    "current_timestamp": "23 05 2023 11:43:52",
+                }
+            )
+        self.assertEqual(response.status_code, 400)
+        self.shipment.refresh_from_db()
+        self.assertEqual(self.shipment.status, "dispatched")
+        self.assertEqual(
+            ShipmentEvent.objects.filter(shipment=self.shipment).count(), 0
+        )
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "confirmed")
+
     def test_disabled_adapter_answers_404(self):
         with override_settings(SHIPPING_PROVIDER_ADAPTERS=[]):
             response = self._post({"awb": "SR-AWB-9", "current_status": "IN TRANSIT"})
@@ -936,7 +1021,9 @@ class CheckoutHybridTests(CacheCleanTestCase):
                 None,
                 Decimal("500.00"),
             )
-        self.assertEqual(amount, Decimal("65.00"))
+        # COD body: the cod-capable courier (82.50) prices it, never the
+        # cheaper prepaid-only 65.00 courier.
+        self.assertEqual(amount, Decimal("82.50"))
         self.assertIn("cod=1", transport.last("/courier/serviceability/")["url"])
 
     def test_adapter_down_falls_back_to_static(self):
@@ -972,7 +1059,34 @@ class CheckoutHybridTests(CacheCleanTestCase):
         self.assertEqual(transport.calls, [])
 
 
+class GarbagePriceAdapter:
+    """Misbehaving adapter: serviceable, but its quote price is unquantizable."""
+
+    code = "garbage"
+
+    def check_serviceability(self, pincode, weight_grams, cod=False):
+        from shipping.provider import ServiceabilityResult
+
+        return ServiceabilityResult(serviceable=True, cod_available=True, eta_days=1)
+
+    def quote(self, pincode, weight_grams, cod=False):
+        from shipping.provider import QuoteResult
+
+        return QuoteResult(price=Decimal("NaN"), currency="INR", eta_days=1)
+
+
 class PricingBranchTests(CacheCleanTestCase):
+    def test_garbage_adapter_price_falls_back_not_500(self):
+        from shipping.pricing import adapter_shipping_amount
+
+        with override_settings(
+            SHIPPING_PROVIDER_ADAPTERS=["shipping.tests_shiprocket.GarbagePriceAdapter"]
+        ):
+            with self.assertLogs("shipping.pricing", level="ERROR"):
+                self.assertIsNone(
+                    adapter_shipping_amount(postal_code="411001", weight_grams=500)
+                )
+
     def test_cod_wanted_but_unavailable_falls_back(self):
         from shipping.pricing import adapter_shipping_amount
 
