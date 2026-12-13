@@ -144,6 +144,34 @@ class CatalogueSearchTrgmTests(ApiTestCase):
             {self.p_rose.id, self.p_oud.id, self.p_jasmine.id, self.p_legacy.id},
         )
 
+    def test_in_stock_ignores_inactive_variant_stock(self):
+        # Oud's only ACTIVE variant is at 0; stocked but retired rows must
+        # not make it sellable (sellable sums active variants only).
+        self.make_variant(
+            product=self.p_oud,
+            name="Retired",
+            sku="OUD-RET",
+            price="190.00",
+            stock=9,
+            is_active=False,
+        )
+        _res, ids = self._ids({"in_stock": "true"})
+        self.assertEqual(ids, [self.p_legacy.id, self.p_jasmine.id, self.p_rose.id])
+        # Without the filter (or with in_stock=false) Oud is still listed:
+        # it has an active variant, it is merely out of stock.
+        for params in ({}, {"in_stock": "false"}):
+            with self.subTest(params=params):
+                _res, ids = self._ids(params)
+                self.assertEqual(
+                    ids,
+                    [
+                        self.p_legacy.id,
+                        self.p_jasmine.id,
+                        self.p_oud.id,
+                        self.p_rose.id,
+                    ],
+                )
+
     def test_size_matches_product_size_or_variant_size(self):
         _res, ids = self._ids({"size": "75"})
         self.assertEqual(ids, [self.p_legacy.id])
@@ -180,6 +208,16 @@ class CatalogueSearchTrgmTests(ApiTestCase):
                 res = self.client.get("/api/products/", {"size": raw})
                 self.assertEqual(res.status_code, 400, res.data)
                 self.assertIn("size", res.data)
+
+    def test_invalid_size_error_body_is_the_drf_contract(self):
+        # The exact DRF body is the public API contract for a bad size:
+        # unparseable ("abc") and fractional ("30.5") share one literal body.
+        for raw in ("abc", "30.5"):
+            with self.subTest(size=raw):
+                res = self.client.get("/api/products/", {"size": raw})
+                self.assertEqual(res.status_code, 400, res.data)
+                self.assertEqual(list(res.data.keys()), ["size"])
+                self.assertEqual(str(res.data["size"]), "must be a whole number")
 
     # -- Facets ---------------------------------------------------------------
 
