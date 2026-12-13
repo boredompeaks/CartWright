@@ -481,6 +481,7 @@ def commit_order_sale(order, *, actor=None):
             StockMovement.objects.create(
                 product=product,
                 variant=variant,
+                order=locked_order,
                 delta=-quantity,
                 reason=StockMovement.Reason.SALE,
                 stock_after=stock_after,
@@ -506,12 +507,10 @@ def bind_held_capture(order, *, gateway_payment_id, amount_minor, source):
     The money is real and captured, but the sale was refused (stock or coupon
     slot), so no stock moves, no coupon is consumed and fulfilment stays
     pending — the order is pending with a captured payment, refundable
-    through the existing seam, exactly like the webhook's held branches.
-    This is the one writer for that shape on the verify path; the webhook's
-    own held branches stay verbatim in this slice because their held-shape
-    pins are thin (the webhook stock branch pins neither the settlement
-    audit nor the minor-units marker), so delegating them here now could
-    weaken a pin set that cannot prove the shape identical.
+    through the existing seam. This is the sole writer of that shape for
+    every held site (verify x3, webhook x2, #66 slice); it stamps
+    ``held_for_refund_at`` once, retained after settlement as "was held"
+    evidence — the caller's settlement audit detail is display only.
 
     Must run inside the caller's atomic block with the order row already
     locked, and mutates the caller's instance so the recorded-refund
@@ -526,12 +525,14 @@ def bind_held_capture(order, *, gateway_payment_id, amount_minor, source):
     order.payment_status = PAYMENT_CAPTURED
     order.razorpay_payment_id = gateway_payment_id
     order.paid_at = order.paid_at or timezone.now()
+    order.held_for_refund_at = order.held_for_refund_at or timezone.now()
     order.razorpay_order_minor_units = amount_minor
     order.save(
         update_fields=[
             "payment_status",
             "razorpay_payment_id",
             "paid_at",
+            "held_for_refund_at",
             "razorpay_order_minor_units",
         ]
     )
