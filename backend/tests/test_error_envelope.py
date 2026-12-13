@@ -351,6 +351,23 @@ class ErrorEnvelopeContract71Tests(ApiTestCase):
                 self.assertEqual(res.status_code, 301, res.content)
                 self.assertTrue(res["Location"].endswith("/api/products/"))
 
+    def test_append_slash_off_slashless_resolvable_url_is_envelope(self):
+        # APPEND_SLASH=False: CommonMiddleware will not redirect, so the
+        # unmatched-route envelope applies even though the slashed path exists.
+        with override_settings(APPEND_SLASH=False):
+            res = self.client.get("/api/products")
+            body = self._assert_envelope(res, 404, "not_found")
+            self.assertEqual(body["error"], "Not found.")
+            with override_settings(ERROR_ENVELOPE_STRICT=True):
+                with self.assertRaisesRegex(
+                    NonEnvelopeErrorResponse, "unmatched API route"
+                ):
+                    self.client.get("/api/products")
+
+    def test_slashless_unmatched_api_url_is_envelope_404(self):
+        res = self.client.get("/api/nope-xyz-71")
+        self._assert_envelope(res, 404, "not_found")
+
     def test_strict_allows_handler_enveloped_and_success(self):
         self.make_product()
         with override_settings(ERROR_ENVELOPE_STRICT=True):
