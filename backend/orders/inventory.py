@@ -201,7 +201,7 @@ def coupon_capture_eligible(coupon, order, *, now=None):
 
 def required_quantities(lines):
     """Sum demand per (product, variant), so lines cannot pass one at a time."""
-    required = {}
+    required: dict[tuple[int, int | None], int] = {}
     for line in lines:
         key = (line.product_id, getattr(line, "variant_id", None))
         required[key] = required.get(key, 0) + line.quantity
@@ -238,7 +238,7 @@ def lock_available_products(lines, *, exclude_order=None):
     # All variant rows of demanded products, locked in id order after the
     # products: the aggregate check reads every active variant, and the
     # shared hierarchy (product -> variant) keeps writers deadlock-free.
-    variants_by_product = {}
+    variants_by_product: dict[int, list[ProductVariant]] = {}
     for variant in (
         ProductVariant.objects.select_for_update()
         .filter(product_id__in=product_ids)
@@ -254,7 +254,7 @@ def lock_available_products(lines, *, exclude_order=None):
     )
     if exclude_order is not None:
         holds_qs = holds_qs.exclude(order=exclude_order)
-    live_holds = {}
+    live_holds: dict[tuple[int, int | None], int] = {}
     for product_id, variant_id, quantity in holds_qs.values_list(
         "product_id", "variant_id", "quantity"
     ):
@@ -263,7 +263,7 @@ def lock_available_products(lines, *, exclude_order=None):
 
     # Resolve every demand key to a variant row (or the legacy column),
     # merging keys that land on the same variant.
-    demanded = {}
+    demanded: dict[tuple[int, int | None], int] = {}
     resolved_variants = {}
     for (product_id, variant_id), wanted in required.items():
         product = locked_products.get(product_id)
@@ -326,7 +326,7 @@ def lock_available_products(lines, *, exclude_order=None):
             holds += live_holds.get((variant.product_id, None), 0)
         return variant.stock - holds
 
-    demanded_by_product = {}
+    demanded_by_product: dict[int, int] = {}
     for (product_id, _variant_id), wanted in demanded.items():
         demanded_by_product[product_id] = (
             demanded_by_product.get(product_id, 0) + wanted
@@ -460,7 +460,7 @@ def commit_order_sale(order, *, actor=None):
         # resolved it), one ledger row per (product, variant) group with
         # ``stock_after`` the variant's post-sale on-hand. A variant-less
         # legacy line stays on the product column, movement unkeyed.
-        sale_groups = {}
+        sale_groups: dict[tuple[int, int | None], int] = {}
         for item in order_items:
             variant = resolved_variants[(item.product_id, item.variant_id)]
             key = (item.product_id, variant.pk if variant is not None else None)
