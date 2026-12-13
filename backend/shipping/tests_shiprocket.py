@@ -180,11 +180,19 @@ class RequestsTransportTests(TestCase):
             "shipping.shiprocket.requests.request", return_value=response
         ) as req:
             status, body = RequestsTransport().request(
-                "GET", "https://x.example/y", timeout=3
+                "POST",
+                "https://x.example/y",
+                headers={"Authorization": "Bearer t"},
+                payload={"a": 1},
+                timeout=3,
             )
         self.assertEqual(status, 200)
         self.assertEqual(body, {"ok": True})
         self.assertEqual(req.call_args.kwargs["timeout"], 3)
+        self.assertEqual(req.call_args.args[0], "POST")
+        self.assertEqual(req.call_args.args[1], "https://x.example/y")
+        self.assertEqual(req.call_args.kwargs["headers"], {"Authorization": "Bearer t"})
+        self.assertEqual(req.call_args.kwargs["json"], {"a": 1})
 
     def test_non_json_body_falls_back_to_text(self):
         from unittest import mock
@@ -244,6 +252,28 @@ class AuthTests(CacheCleanTestCase):
             transport.last("/courier/serviceability/")["headers"]["Authorization"],
             "Bearer tok-2",
         )
+
+    def test_401_deletes_the_cached_token(self):
+        deleted = []
+
+        class SpyCache:
+            def __init__(self):
+                self.store = {}
+
+            def get(self, key):
+                return self.store.get(key)
+
+            def set(self, key, value, ttl=None):
+                self.store[key] = value
+
+            def delete(self, key):
+                deleted.append(key)
+                self.store.pop(key, None)
+
+        transport = FakeTransport([LOGIN_OK, (401, {}), LOGIN_OK_2, SERVICEABLE])
+        adapter = make_adapter(transport, cache=SpyCache())
+        adapter.quote("411001", 500)
+        self.assertEqual(deleted, ["shiprocket:token"])
 
     def test_login_refused_raises_unavailable(self):
         transport = FakeTransport([(403, {"message": "bad creds"})])
@@ -824,6 +854,25 @@ class CheckoutHybridTests(CacheCleanTestCase):
         self.assertEqual(amount, Decimal("65.00"))
         self.assertEqual(total, Decimal("565.00"))
 
+    def test_cod_body_flag_reaches_adapter_quote(self):
+        from orders.views.checkout import _price_delivery
+
+        transport = FakeTransport([LOGIN_OK, SERVICEABLE])
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+            _quote, amount, _mid, _code, _total = _price_delivery(
+                None,
+                {
+                    "state": "Maharashtra",
+                    "pincode": "411001",
+                    "payment_method": "cod",
+                },
+                self.items,
+                None,
+                Decimal("500.00"),
+            )
+        self.assertEqual(amount, Decimal("65.00"))
+        self.assertIn("cod=1", transport.last("/courier/serviceability/")["url"])
+
     def test_adapter_down_falls_back_to_static(self):
         transport = FakeTransport([(500, {"message": "down"})])
         with self.assertLogs("shipping.pricing", level="WARNING"):
@@ -845,6 +894,127 @@ class CheckoutHybridTests(CacheCleanTestCase):
         self.assertEqual(amount, Decimal("0.00"))
         self.assertEqual(total, Decimal("500.00"))
         self.assertEqual(transport.calls, [])
+
+
+class PricingBranchTests(CacheCleanTestCase):
+    def test_cod_wanted_but_unavailable_falls_back(self):
+        from shipping.pricing import adapter_shipping_amount
+
+        no_cod = (
+            200,
+            {
+                "data": {
+                    "available_courier_companies": [
+                        {"freight_charge": 10, "cod": 0, "estimated_delivery_days": 2}
+                    ]
+                }
+            },
+        )
+        transport = FakeTransport([LOGIN_OK, no_cod])
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+            self.assertIsNone(
+                adapter_shipping_amount(
+                    postal_code="411001", weight_grams=500, cod=True
+                )
+            )
+
+    def test_unexpected_adapter_error_falls_back(self):
+        from shipping.pricing import adapter_shipping_amount
+
+        class ExplodingTransport(FakeTransport):
+            def request(self, method, url, headers=None, payload=None, timeout=None):
+                raise RuntimeError("boom")
+
+        with override_settings(
+            **SR_SETTINGS, SHIPROCKET_TRANSPORT=ExplodingTransport([])
+        ):
+            with self.assertLogs("shipping.pricing", level="ERROR"):
+                self.assertIsNone(
+                    adapter_shipping_amount(postal_code="411001", weight_grams=500)
+                )
+
+    def test_no_adapters_is_none(self):
+        from shipping.pricing import adapter_shipping_amount
+
+        with override_settings(SHIPPING_PROVIDER_ADAPTERS=[]):
+            self.assertIsNone(
+                adapter_shipping_amount(postal_code="411001", weight_grams=500)
+            )
+
+
+class ScanGateTests(CacheCleanTestCase):
+    def test_delivered_shipment_ignores_further_scans(self):
+        from shipping.lifecycle import append_carrier_scan
+        from shipping.provider import CarrierScan
+
+        provider = sr_provider()
+        order = make_order()
+        add_item(order)
+        shipment = Shipment.objects.create(
+            order=order, tracking_number="SR-DLV", provider=provider, status="delivered"
+        )
+        result = append_carrier_scan(shipment, CarrierScan(status="exception"))
+        self.assertIsNone(result)
+        self.assertEqual(ShipmentEvent.objects.filter(shipment=shipment).count(), 0)
+
+    def test_out_of_order_scan_writes_nothing(self):
+        from shipping.lifecycle import append_carrier_scan
+        from shipping.provider import CarrierScan
+
+        provider = sr_provider()
+        order = make_order()
+        add_item(order)
+        shipment = Shipment.objects.create(
+            order=order,
+            tracking_number="SR-OOO",
+            provider=provider,
+            status="in_transit",
+        )
+        result = append_carrier_scan(shipment, CarrierScan(status="picked_up"))
+        self.assertIsNone(result)
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.status, "in_transit")
+
+    def test_cancel_with_provider_row_but_no_adapter_enabled(self):
+        provider = sr_provider()
+        order = make_order()
+        add_item(order)
+        shipment = Shipment.objects.create(
+            order=order, tracking_number="SR-NOADAPT", provider=provider
+        )
+        with override_settings(SHIPPING_PROVIDER_ADAPTERS=[]):
+            with self.assertLogs("shipping.lifecycle", level="WARNING"):
+                self.assertFalse(cancel_shipment_booking(shipment))
+
+
+class AdminCancelSeamTests(CacheCleanTestCase):
+    def test_save_model_cancel_tells_the_carrier(self):
+        from unittest import mock
+
+        from orders.admin import OrderAdmin
+        from orders.models import Order
+
+        provider = sr_provider()
+        order = make_order(status="pending", payment_status="pending")
+        add_item(order)
+        Shipment.objects.create(
+            order=order, tracking_number="SR-ADMIN", provider=provider
+        )
+        admin_user = User.objects.create_superuser(
+            username="sr-admin", email="a@example.com", password="pw12345!"
+        )
+        request = mock.Mock(user=admin_user)
+        obj = Order.objects.get(pk=order.pk)
+        obj.status = "cancelled"
+        transport = FakeTransport([LOGIN_OK, (200, {"status": "success"})])
+        site = mock.Mock()
+        model_admin = OrderAdmin(Order, site)
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+            model_admin.save_model(request, obj, mock.Mock(), change=True)
+        self.assertEqual(
+            transport.last("/orders/cancel/shipment/awbs")["payload"],
+            {"awb": ["SR-ADMIN"]},
+        )
 
 
 class SettingsAndChecksTests(CacheCleanTestCase):
