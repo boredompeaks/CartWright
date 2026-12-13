@@ -275,9 +275,17 @@ class ShiprocketAdapter:
 
     def _base_url_now(self):
         if self._base_url is not None:
-            return self._base_url.rstrip("/")
-        configured = (getattr(settings, "SHIPROCKET_BASE_URL", "") or "").strip()
-        return (configured or BASE_URL_DEFAULT).rstrip("/")
+            url = self._base_url.rstrip("/")
+        else:
+            configured = (getattr(settings, "SHIPROCKET_BASE_URL", "") or "").strip()
+            url = (configured or BASE_URL_DEFAULT).rstrip("/")
+        # Credentials ride this URL: a plaintext override would put the
+        # API password (and buyer details) on the wire in the clear.
+        if urllib.parse.urlsplit(url).scheme != "https":
+            raise ShippingProviderUnavailable(
+                "shiprocket base URL must use https"
+            )
+        return url
 
     def _credentials(self):
         email = self._email

@@ -304,6 +304,14 @@ class AuthTests(CacheCleanTestCase):
         with self.assertRaises(ShippingProviderUnavailable):
             make_adapter(transport).quote("411001", 500)
 
+    def test_http_base_url_override_is_refused_before_the_wire(self):
+        transport = FakeTransport([])
+        adapter = make_adapter(transport)
+        with override_settings(SHIPROCKET_BASE_URL="http://insecure.example/v1"):
+            with self.assertRaises(ShippingProviderUnavailable):
+                adapter.quote("411001", 500)
+        self.assertEqual(transport.calls, [])
+
     def test_missing_credentials_raise_before_any_call(self):
         transport = FakeTransport([])
         adapter = make_adapter(transport, email="", password="")
@@ -770,6 +778,24 @@ class WebhookEndpointTests(CacheCleanTestCase):
         self.order.refresh_from_db()
         self.assertEqual(self.order.status, "shipped")
 
+    def test_delivered_first_scan_steps_order_through_shipped(self):
+        # Devin delta: the machine refuses confirmed -> delivered direct,
+        # so a first-recorded delivered scan must step through shipped
+        # instead of stranding a delivered parcel on a confirmed order.
+        with self._enabled(FakeTransport([])):
+            response = self._post(
+                {
+                    "awb": "SR-AWB-9",
+                    "current_status": "DELIVERED",
+                    "current_timestamp": "23 05 2023 11:43:52",
+                }
+            )
+        self.assertEqual(response.status_code, 200)
+        self.shipment.refresh_from_db()
+        self.assertEqual(self.shipment.status, "delivered")
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "delivered")
+
     def test_replay_webhook_appends_no_second_event(self):
         payload = {
             "awb": "SR-AWB-9",
@@ -1020,6 +1046,7 @@ class CheckoutHybridTests(CacheCleanTestCase):
     def setUp(self):
         super().setUp()
 
+        sr_provider()
         method = ShippingMethod.objects.create(code="standard", name="Standard")
         ShippingRate.objects.create(
             method=method, amount=Decimal("99.00"), postal_code_prefix="41"
@@ -1058,7 +1085,10 @@ class CheckoutHybridTests(CacheCleanTestCase):
         self.assertEqual(amount, Decimal("65.00"))
         self.assertEqual(total, Decimal("565.00"))
 
-    def test_cod_body_flag_reaches_adapter_quote(self):
+    def test_client_sent_cod_never_selects_cod_pricing(self):
+        # Devin SEC delta: order creation mints a PREPAID order, so a
+        # client-sent payment_method must not steer the shipping charge
+        # (a cheaper COD/static path must never discount a prepaid sale).
         from orders.views.checkout import _price_delivery
 
         transport = FakeTransport([LOGIN_OK, SERVICEABLE])
@@ -1074,10 +1104,33 @@ class CheckoutHybridTests(CacheCleanTestCase):
                 None,
                 Decimal("500.00"),
             )
-        # COD body: the cod-capable courier (82.50) prices it, never the
-        # cheaper prepaid-only 65.00 courier.
-        self.assertEqual(amount, Decimal("82.50"))
-        self.assertIn("cod=1", transport.last("/courier/serviceability/")["url"])
+        self.assertEqual(amount, Decimal("65.00"))
+        self.assertIn("cod=0", transport.last("/courier/serviceability/")["url"])
+
+    def test_resolved_variant_weight_is_the_quoted_weight(self):
+        # Legacy product-only cart row: checkout resolves the variant for
+        # the order snapshot; the quote must price THAT variant's weight.
+        from orders.views.checkout import _price_delivery
+
+        transport = FakeTransport([LOGIN_OK, SERVICEABLE])
+        item = SimpleNamespace(
+            id=77,
+            product=SimpleNamespace(free_shipping=False, weight_grams=300),
+            variant=None,
+            quantity=2,
+        )
+        resolved = SimpleNamespace(weight_grams=200)
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+            _price_delivery(
+                None,
+                {"state": "Maharashtra", "pincode": "411001"},
+                [item],
+                None,
+                Decimal("500.00"),
+                line_variants={77: resolved},
+            )
+        url = transport.last("/courier/serviceability/")["url"]
+        self.assertIn("weight=0.4", url)
 
     def test_adapter_down_falls_back_to_static(self):
         transport = FakeTransport([(500, {"message": "down"})])
@@ -1128,10 +1181,29 @@ class GarbagePriceAdapter:
         return QuoteResult(price=Decimal("NaN"), currency="INR", eta_days=1)
 
 
+class RowlessAdapter:
+    """Serviceable + cheap, but no ShippingProvider row names its code."""
+
+    code = "rowless"
+
+    def check_serviceability(self, pincode, weight_grams, cod=False):
+        from shipping.provider import ServiceabilityResult
+
+        return ServiceabilityResult(serviceable=True, cod_available=True, eta_days=1)
+
+    def quote(self, pincode, weight_grams, cod=False):
+        from shipping.provider import QuoteResult
+
+        return QuoteResult(price=Decimal("1.00"), currency="INR", eta_days=1)
+
+
 class PricingBranchTests(CacheCleanTestCase):
     def test_garbage_adapter_price_falls_back_not_500(self):
         from shipping.pricing import adapter_shipping_amount
 
+        ShippingProvider.objects.create(
+            code="garbage", name="Garbage", tracking_url_template=""
+        )
         with override_settings(
             SHIPPING_PROVIDER_ADAPTERS=["shipping.tests_shiprocket.GarbagePriceAdapter"]
         ):
@@ -1164,6 +1236,8 @@ class PricingBranchTests(CacheCleanTestCase):
     def test_unexpected_adapter_error_falls_back(self):
         from shipping.pricing import adapter_shipping_amount
 
+        sr_provider()
+
         class ExplodingTransport(FakeTransport):
             def request(self, method, url, headers=None, payload=None, timeout=None):
                 raise RuntimeError("boom")
@@ -1175,6 +1249,21 @@ class PricingBranchTests(CacheCleanTestCase):
                 self.assertIsNone(
                     adapter_shipping_amount(postal_code="411001", weight_grams=500)
                 )
+
+    def test_adapter_without_provider_row_never_prices(self):
+        # Parity with the booking hook: no active provider row -> the
+        # adapter cannot book, so its quote must not charge the customer.
+        from shipping.pricing import adapter_shipping_amount
+
+        transport = FakeTransport([])
+        with override_settings(
+            SHIPPING_PROVIDER_ADAPTERS=["shipping.tests_shiprocket.RowlessAdapter"]
+        ):
+            with self.assertLogs("shipping.pricing", level="INFO"):
+                self.assertIsNone(
+                    adapter_shipping_amount(postal_code="411001", weight_grams=500)
+                )
+        self.assertEqual(transport.calls, [])
 
     def test_no_adapters_is_none(self):
         from shipping.pricing import adapter_shipping_amount
@@ -1406,23 +1495,20 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
         self.assertEqual(Shipment.objects.filter(order_id=shipment.order_id).count(), 1)
 
     def test_exhausted_retries_dead_letter_and_order_untouched(self):
-        from unittest import mock
-
-        from celery.exceptions import MaxRetriesExceededError
-
         from shipping.tasks import book_shipment_task
 
         shipment, transport = self._intent([LOGIN_OK, (503, {"message": "down"})])
         with self._settings(transport):
-            with (
-                mock.patch.object(
-                    book_shipment_task,
-                    "retry",
-                    side_effect=MaxRetriesExceededError("x"),
-                ),
-                self.assertLogs("shipping.tasks", level="ERROR"),
-            ):
-                book_shipment_task.run(shipment.pk)
+            # Final attempt (retries already at the cap): Celery's retry()
+            # would re-raise the adapter error, so exhaustion is decided
+            # on the count -- the dead-letter must still land.
+            book_shipment_task.push_request(retries=5)
+            try:
+                with self.assertLogs("shipping.tasks", level="ERROR"):
+                    result = book_shipment_task.run(shipment.pk)
+            finally:
+                book_shipment_task.pop_request()
+        self.assertEqual(result, shipment.pk)
         shipment.refresh_from_db()
         self.assertEqual(shipment.tracking_number, f"shiprocket-{shipment.order_id}")
         self.assertIn("booking failed", shipment.internal_note)
@@ -1443,9 +1529,10 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
             ]
         )
         with self._settings(transport):
-            book_shipment_task.run(shipment.pk)
+            # JSON-encodable result (Devin delta): the pk, never the model.
+            self.assertEqual(book_shipment_task.run(shipment.pk), shipment.pk)
             calls_after_first = len(transport.calls)
-            book_shipment_task.run(shipment.pk)
+            self.assertEqual(book_shipment_task.run(shipment.pk), shipment.pk)
         self.assertEqual(len(transport.calls), calls_after_first)
         self.assertEqual(transport.count("/orders/create/adhoc"), 1)
 
@@ -1475,6 +1562,16 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
         self.assertEqual(shipment.provider.code, "fake")
         self.assertEqual(shipment.tracking_number, f"FAKE{shipment.order_id:08d}")
         self.assertEqual(Shipment.objects.filter(order_id=shipment.order_id).count(), 1)
+
+    def test_refunded_order_task_stands_down_without_carrier_call(self):
+        from shipping.tasks import book_shipment_task
+
+        shipment, transport = self._intent(payment_status="refunded")
+        with self._settings(transport):
+            with self.assertLogs("shipping.tasks", level="WARNING"):
+                result = book_shipment_task.run(shipment.pk)
+        self.assertEqual(result, shipment.pk)
+        self.assertEqual(transport.calls, [])
 
     def test_cancelled_order_task_stands_down_without_carrier_call(self):
         from shipping.tasks import book_shipment_task

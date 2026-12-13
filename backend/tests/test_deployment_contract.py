@@ -771,7 +771,7 @@ class ProdLockContractTests(SimpleTestCase):
         self.assertIn("python:3.14-slim@sha256:f57c4c23", code)
         self.assertIn("-r requirements.lock", code)
 
-    # Counts derived by hand from the current tree: 22 in .in, 16 in
+    # Counts derived by hand from the current tree: 23 in .in, 17 in
     # prod.in, 77 in .lock, 45 in prod.lock, 587 prod.lock --hash= lines.
     PROD_BASE = (
         "python:3.15-slim@sha256:"
@@ -785,8 +785,8 @@ class ProdLockContractTests(SimpleTestCase):
     def test_prod_in_is_subset_of_runtime_pins_with_matching_versions(self):
         prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
         runtime = parse_requirement_pins(read("backend/requirements.in"))
-        self.assertEqual(len(prod_in), 16)
-        self.assertEqual(len(runtime), 22)
+        self.assertEqual(len(prod_in), 17)
+        self.assertEqual(len(runtime), 23)
         missing, mismatched = pin_drift(prod_in, runtime)
         self.assertEqual(missing, {})
         self.assertEqual(mismatched, {})
