@@ -85,6 +85,10 @@ services:
     <<: *base
     image: louislam/uptime-kuma:1
     profiles: [core]
+    # The stock entrypoint chowns /app/data then execs via
+    # setpriv --reuid/--regid/--clear-groups: CHOWN+SETUID+SETGID are the
+    # minimum for it to start at all under cap_drop ALL (verified live).
+    cap_add: [CHOWN, SETUID, SETGID]
     deploy:
       resources:
         limits: {memory: 192m, cpus: "0.25", pids: "128"}
@@ -263,6 +267,10 @@ services:
       - /sys:/sys:ro
       - /var/lib/docker/:/var/lib/docker:ro
       - /dev/disk/:/dev/disk:ro
+      # Kernel log for cadvisor's oom_event watcher (read-only; on hosts
+      # without it the watcher is inert and ContainerOOM falls back to
+      # the cgroup counter container_memory_failures_total).
+      - /dev/kmsg:/dev/kmsg:ro
 
   postgres-exporter:
     <<: *base

@@ -96,7 +96,7 @@ groups:
           action: "Find what is growing (logs are capped; look at volumes/images); schedule cleanup before HostDiskHigh fires."
 
       - alert: HostLoadHigh
-        expr: node_load1 > 2 * count(node_cpu_seconds_total{mode="cpu"})
+        expr: node_load1 > 2 * count by (job, instance) (node_cpu_seconds_total{mode="idle"})
         for: 15m
         labels: { severity: warning }
         annotations:
@@ -128,13 +128,17 @@ groups:
           summary: "Postgres connections above 80"
           action: "Look for leaked/idle-in-transaction backends (pg_stat_activity panel); Celery workers holding connections are the usual suspect."
 
-      - alert: PostgresLocksWaiting
-        expr: sum(pg_locks_count{granted="false"}) > 0
+      # The pinned exporter exports pg_locks_count by datname/mode only
+      # (no granted split, no wait events -- verified), so lock waits are
+      # proxied by the longest running transaction, which is what holds
+      # blocking locks in practice on this workload.
+      - alert: PostgresLongTransaction
+        expr: pg_stat_activity_max_tx_duration > 300
         for: 5m
         labels: { severity: warning }
         annotations:
-          summary: "Postgres locks are waiting"
-          action: "Find the blocking backend before killing anything; a long transaction is usually holding the lock."
+          summary: "Longest Postgres transaction running over 5m"
+          action: "Find the blocking backend before killing anything; a long transaction is usually holding the lock others wait on."
 
       - alert: PostgresDeadlocks
         expr: sum(increase(pg_stat_database_deadlocks[1h])) > 0
@@ -144,7 +148,7 @@ groups:
           action: "One deadlock is noise to log; a pattern means lock ordering changed in a query path -- check recent deploys."
 
       - alert: PostgresCacheHitLow
-        expr: 1 - (sum(rate(pg_stat_database_blks_hit[5m])) / clamp_min(sum(rate(pg_stat_database_blks_hit[5m])) + sum(rate(pg_stat_database_blks_read[5m])), 0.001)) < 0.90
+        expr: (sum(rate(pg_stat_database_blks_hit[5m])) / clamp_min(sum(rate(pg_stat_database_blks_hit[5m])) + sum(rate(pg_stat_database_blks_read[5m])), 0.001)) < 0.90 and (sum(rate(pg_stat_database_blks_hit[5m])) + sum(rate(pg_stat_database_blks_read[5m]))) > 0
         for: 15m
         labels: { severity: warning }
         annotations:
@@ -191,7 +195,10 @@ groups:
           action: "Usually host CPU/memory pressure, not Redis itself; check HostLoadHigh/HostMemoryLow first."
 
       - alert: ContainerOOM
-        expr: increase(container_oom_events_total[10m]) > 0
+        # oom_events needs the /dev/kmsg watcher; memory_failures_total is
+        # the cgroup counter and fires on allocation failure at the limit
+        # even where kmsg is unavailable. Either signal is real.
+        expr: increase(container_oom_events_total[10m]) > 0 or increase(container_memory_failures_total[10m]) > 0
         labels: { severity: critical }
         annotations:
           summary: "Container {{ $labels.id }} was OOM-killed"

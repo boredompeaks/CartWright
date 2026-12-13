@@ -44,7 +44,9 @@ WAIT_SECONDS=${WAIT_SECONDS:-180}
 HEALTH_PROBES_REQUIRED=${HEALTH_PROBES_REQUIRED:-3}
 HEALTH_INTERVAL_SECONDS=${HEALTH_INTERVAL_SECONDS:-10}
 SERVICES=${APP_SERVICES:-"backend worker beat"}
-LOCK_FILE=${DEPLOY_GUARD_LOCK_FILE:-/tmp/cartwright-deploy_guard.lock}
+# Lock lives in the checkout (deploy-user-owned), not shared /tmp where an
+# unprivileged account could pre-create it and DoS the deploy account.
+LOCK_FILE=${DEPLOY_GUARD_LOCK_FILE:-.deploy_guard.lock}
 DRY_RUN=0
 
 case "${1:-}" in

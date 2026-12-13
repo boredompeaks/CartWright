@@ -9,6 +9,14 @@ global:
 rule_files:
   - /etc/prometheus/alerts.yml
 
+# Alert delivery (separate from the alertmanager scrape job below, which
+# is only self-monitoring): firing alerts go to Alertmanager, which routes
+# criticals to the env-driven webhook.
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
 scrape_configs:
   - job_name: prometheus
     static_configs:
