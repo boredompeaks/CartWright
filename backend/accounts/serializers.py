@@ -7,6 +7,7 @@ from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
 from common import totp
 from common.permissions import requires_mfa
+from products.serializers import ProductSerializer
 
 from . import mfa_trust
 from .models import (
@@ -15,6 +16,7 @@ from .models import (
     MFA_ENROLLMENT_REQUIRED,
     Address,
     TOTPDevice,
+    WishlistItem,
 )
 
 # Raised only by the storefront serializer, so it lives beside its single raiser.
@@ -160,6 +162,23 @@ class AddressSerializer(serializers.ModelSerializer):
             "is_default",
         ]
         read_only_fields = ["id"]
+
+
+class WishlistItemSerializer(serializers.ModelSerializer):
+    """A wishlist entry with the product in the catalogue's own shape."""
+
+    product = ProductSerializer(read_only=True)
+
+    class Meta:
+        model = WishlistItem
+        fields = ["id", "product", "added_at"]
+        read_only_fields = ["id", "product", "added_at"]
+
+
+class WishlistAddSerializer(serializers.Serializer):
+    """Add body: ``product_id`` only; the owner never comes from the client."""
+
+    product_id = serializers.IntegerField()
 
 
 class StorefrontTokenObtainPairSerializer(TokenObtainPairSerializer):
