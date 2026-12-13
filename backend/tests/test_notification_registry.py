@@ -384,18 +384,29 @@ class SyntheticEventRegistrationTests(ApiTestCase):
     def test_registration_cleanup_and_display_pins(self):
         with self.assertRaises(TypeError):
             notifications.register_notification_channel(object())
+        pin_handler = lambda ctx: []  # noqa: E731
         notifications.register_notification_handler(
-            "widget.pinchan", lambda ctx: [], channels=("email",), category="catalogue"
+            "widget.pinchan", pin_handler, channels=("email",), category="catalogue"
         )
         self.assertIsNotNone(notifications._EVENT_HANDLERS.get("widget.pinchan"))
+        self.assertIs(notifications.handler_for("widget.pinchan"), pin_handler)
         notifications.unregister_notification_handler("widget.pinchan")
         self.assertIsNone(notifications.get_handler_registration("widget.pinchan"))
         self.assertIsNone(notifications.handler_for("widget.pinchan"))
+        self.assertIsNone(notifications._EVENT_HANDLERS.get("widget.pinchan"))
+        derived = notifications.register_notification_handler(
+            "order.pinmod", lambda ctx: []
+        )
+        self.assertEqual(derived.category, "order")
+        notifications.unregister_notification_handler("order.pinmod")
+        self.assertIsNotNone(notifications.get_notification_channel("email"))
         capture = _CaptureChannel()
         capture.name = "capturepin"
         notifications.register_notification_channel(capture)
+        self.assertIs(notifications.get_notification_channel("capturepin"), capture)
         notifications.unregister_notification_channel("capturepin")
         self.assertIsNone(notifications.get_notification_channel("capturepin"))
+        self.assertIsNone(notifications.unregister_notification_channel("capturepin"))
         self.assertEqual(
             AuditEvent(
                 event_type=AuditEvent.EventType.ORDER_PAID, category="order"
