@@ -586,6 +586,117 @@ class ProductWritePermissionTests(ApiTestCase):
 
 
 @tag("products")
+class ProductPricePatchAmbiguityTests(ApiTestCase):
+    """#187 F3: a product-level price routes to the sole active variant
+    only; when that resolution is ambiguous/absent it must refuse 400
+    instead of silently returning 200 with the price unchanged."""
+
+    def setUp(self):
+        self.staff = self.make_staff()
+        self.api_login("staff")
+
+    def _variant_prices(self, product):
+        return {
+            variant.name: variant.price for variant in product.variants.order_by("name")
+        }
+
+    def test_multi_active_price_patch_is_400_and_writes_nothing(self):
+        product = self.make_product(name="Ambiguous Rose", price="30.00", stock=10)
+        self.make_variant(product=product, name="Second", price="20.00", stock=5)
+        res = self.client.patch(
+            f"/api/products/{product.slug}/",
+            {"name": "Should Not Apply", "price": "111.00"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("price", res.data["details"])
+        product.refresh_from_db()
+        self.assertEqual(product.name, "Ambiguous Rose")
+        self.assertEqual(product.price, Decimal("30.00"))
+        self.assertEqual(
+            self._variant_prices(product),
+            {"Default": Decimal("30.00"), "Second": Decimal("20.00")},
+        )
+
+    def test_zero_active_price_patch_is_400_and_writes_nothing(self):
+        product = self.make_product(name="Retired Rose", price="30.00", stock=10)
+        product.variants.update(is_active=False)
+        res = self.client.patch(
+            f"/api/products/{product.slug}/",
+            {"name": "Should Not Apply", "price": "111.00"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("price", res.data["details"])
+        product.refresh_from_db()
+        self.assertEqual(product.name, "Retired Rose")
+        self.assertEqual(product.price, Decimal("30.00"))
+        self.assertEqual(self._variant_prices(product), {"Default": Decimal("30.00")})
+
+    def test_exactly_one_active_price_patch_applies_and_retired_is_untouched(self):
+        product = self.make_product(name="Sole Rose", price="30.00", stock=10)
+        self.make_variant(
+            product=product,
+            name="Retired",
+            price="20.00",
+            stock=5,
+            is_active=False,
+        )
+        res = self.client.patch(
+            f"/api/products/{product.slug}/", {"price": "111.00"}, format="json"
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["price"], "111.00")
+        product.refresh_from_db()
+        self.assertEqual(product.price, Decimal("30.00"))
+        self.assertEqual(
+            self._variant_prices(product),
+            {"Default": Decimal("111.00"), "Retired": Decimal("20.00")},
+        )
+
+    def test_variants_payload_wins_over_product_price(self):
+        # Preserved pre-#187 behaviour: a submitted variants set carries
+        # its own prices and wins over the product-level price field.
+        product = self.make_product(name="Both Rose", price="30.00", stock=10)
+        self.make_variant(product=product, name="Second", price="20.00", stock=5)
+        res = self.client.patch(
+            f"/api/products/{product.slug}/",
+            {
+                "price": "111.00",
+                "variants": [
+                    {"name": "Default", "price": "30.00", "stock": 10},
+                    {"name": "Second", "price": "20.00", "stock": 5},
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        product.refresh_from_db()
+        self.assertEqual(product.price, Decimal("30.00"))
+        self.assertEqual(
+            self._variant_prices(product),
+            {"Default": Decimal("30.00"), "Second": Decimal("20.00")},
+        )
+
+    def test_no_price_patch_on_multi_active_product_still_applies(self):
+        product = self.make_product(name="Multi Rose", price="30.00", stock=10)
+        self.make_variant(product=product, name="Second", price="20.00", stock=5)
+        res = self.client.patch(
+            f"/api/products/{product.slug}/",
+            {"description": "Edited without a price."},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        product.refresh_from_db()
+        self.assertEqual(product.description, "Edited without a price.")
+        self.assertEqual(product.price, Decimal("30.00"))
+        self.assertEqual(
+            self._variant_prices(product),
+            {"Default": Decimal("30.00"), "Second": Decimal("20.00")},
+        )
+
+
+@tag("products")
 class ProductDetailTests(ApiTestCase):
     def test_unknown_slug_returns_404(self):
         res = self.client.get("/api/products/does-not-exist/")
