@@ -1,0 +1,9 @@
+We received your return!
+
+Order number: {{ order.order_number }}
+Total: {{ order.total_amount }}
+{% if is_guest %}
+Track your order at {{ frontend_url }}/track-order using your order number and the guest token from checkout.
+{% else %}
+Track your orders at {{ frontend_url }}/orders/
+{% endif %}
