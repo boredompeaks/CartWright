@@ -189,6 +189,13 @@ def audit_log(request):
     Action, ``detail`` (incl. ``object_repr``) and ``request_id`` are Details.
     Filters: ``actor`` (exact username), ``type`` (exact ``event_type`` value),
     ``date`` (``YYYY-MM-DD`` on ``created_at``; malformed/impossible dates are ignored).
+
+    Decision (#186): ``AuditEvent`` is the sole source for this page. Privileged
+    staff actions recorded in Django's ``LogEntry`` trail (admin UI
+    auto-logging and API staff writes) are a separate ledger, intentionally
+    not shown or unioned here.
+    The ``-created_at, -id`` ordering is backed by the ``AuditEvent`` Meta
+    index ``auditevent_created_id_idx``.
     """
     # Only ``actor`` is joined: rendering never touches the live ``order``
     # row, whose label carries the guest email (see the template).
