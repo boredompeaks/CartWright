@@ -1022,6 +1022,20 @@ class CancelHelperTests(CacheCleanTestCase):
                 self.assertFalse(cancel_shipment_booking(intent))
         self.assertEqual(transport.calls, [])
 
+    def test_cancel_result_is_coerced_to_bool(self):
+        provider = ShippingProvider.objects.create(
+            code="oneadapter", name="One", tracking_url_template=""
+        )
+        order = make_order(order_number="ORD-2026-009970")
+        add_item(order)
+        shipment = Shipment.objects.create(
+            order=order, tracking_number="SR-ONE", provider=provider
+        )
+        with override_settings(
+            SHIPPING_PROVIDER_ADAPTERS=["shipping.tests_shiprocket.OneCancelAdapter"]
+        ):
+            self.assertIs(cancel_shipment_booking(shipment), True)
+
     def test_cancel_without_adapter_is_false(self):
         order = make_order()
         add_item(order)
@@ -1132,6 +1146,30 @@ class CheckoutHybridTests(CacheCleanTestCase):
         url = transport.last("/courier/serviceability/")["url"]
         self.assertIn("weight=0.4", url)
 
+    def test_variant_fallback_when_line_unresolved(self):
+        # line_variants without this line's id: the cart item's own
+        # variant is the weight source (the .get default).
+        from orders.views.checkout import _price_delivery
+
+        transport = FakeTransport([LOGIN_OK, SERVICEABLE])
+        item = SimpleNamespace(
+            id=88,
+            product=SimpleNamespace(free_shipping=False, weight_grams=300),
+            variant=SimpleNamespace(weight_grams=250),
+            quantity=2,
+        )
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+            _price_delivery(
+                None,
+                {"state": "Maharashtra", "pincode": "411001"},
+                [item],
+                None,
+                Decimal("500.00"),
+                line_variants={999: SimpleNamespace(weight_grams=1)},
+            )
+        url = transport.last("/courier/serviceability/")["url"]
+        self.assertIn("weight=0.5", url)
+
     def test_adapter_down_falls_back_to_static(self):
         transport = FakeTransport([(500, {"message": "down"})])
         with self.assertLogs("shipping.pricing", level="WARNING"):
@@ -1179,6 +1217,15 @@ class GarbagePriceAdapter:
         from shipping.provider import QuoteResult
 
         return QuoteResult(price=Decimal("NaN"), currency="INR", eta_days=1)
+
+
+class OneCancelAdapter:
+    """Cancel returns a truthy non-bool: the helper must coerce to True."""
+
+    code = "oneadapter"
+
+    def cancel_shipment(self, awb):
+        return 1
 
 
 class RowlessAdapter:
