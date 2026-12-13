@@ -13,6 +13,7 @@ import json
 import logging
 
 from django.conf import settings
+from django.urls import Resolver404, resolve
 from rest_framework.utils.encoders import JSONEncoder
 from rest_framework.views import exception_handler as drf_exception_handler
 
@@ -88,6 +89,20 @@ def _envelope(body, status_code):
     }
 
 
+def _would_redirect_with_slash(request):
+    """True when CommonMiddleware (outside this one) will turn this 404 into
+    an APPEND_SLASH redirect: enveloping or raising here would pre-empt it."""
+    if not getattr(settings, "APPEND_SLASH", True):
+        return False
+    if request.path.endswith("/"):
+        return False
+    try:
+        resolve(request.path + "/")
+    except Resolver404:
+        return False
+    return True
+
+
 def _json_dict_body(response):
     """The response's JSON-object payload, or None when the body is not one."""
     data = getattr(response, "data", None)
@@ -124,6 +139,7 @@ class ErrorEnvelopeMiddleware:
             response.status_code == 404
             and request is not None
             and request.path.startswith("/api/")
+            and not _would_redirect_with_slash(request)
         ):
             # Unmatched /api/ route: Django's HTML 404 never reaches a view or
             # the DRF handler, so synthesise the envelope here (cross-cutting,
