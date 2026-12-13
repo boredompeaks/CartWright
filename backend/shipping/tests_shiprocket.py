@@ -753,6 +753,34 @@ class WebhookEndpointTests(CacheCleanTestCase):
             Shipment.objects.filter(tracking_number="SR-UNKNOWN").count(), 0
         )
 
+    def test_view_passes_raw_body_then_headers_to_verify(self):
+        from unittest import mock
+
+        from shipping.shiprocket import ShiprocketAdapter
+
+        seen = {}
+        real_adapter = ShiprocketAdapter(webhook_token="whsec")
+
+        def spy(raw_body, headers):
+            seen["raw_body"] = raw_body
+            seen["headers"] = dict(headers)
+            return real_adapter.verify_webhook_signature(raw_body, headers)
+
+        spy_adapter = mock.Mock(
+            verify_webhook_signature=spy,
+            parse_webhook=real_adapter.parse_webhook,
+        )
+        with override_settings(**SR_SETTINGS):
+            with mock.patch(
+                "shipping.views.get_adapter_for_code", return_value=spy_adapter
+            ):
+                response = self._post(
+                    {"awb": "SR-AWB-9", "current_status": "IN TRANSIT"}
+                )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"SR-AWB-9", seen["raw_body"])
+        self.assertEqual(seen["headers"].get("X-Api-Key"), "whsec")
+
     def test_disabled_adapter_answers_404(self):
         with override_settings(SHIPPING_PROVIDER_ADAPTERS=[]):
             response = self._post({"awb": "SR-AWB-9", "current_status": "IN TRANSIT"})
