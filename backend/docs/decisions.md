@@ -190,3 +190,27 @@ movements in `backend/orders/inventory.py` with OrderItem snapshots — is a
 product feature and is deliberately not invented here; SPEC-6-13 remains its
 owner. Reversing the decision is one line in the admin (delete the `exclude`)
 once variant stock becomes enforceable end to end.
+
+---
+
+## 2026-12-12 — License decided: Business Source License 1.1 → Apache 2.0
+
+- **Decision (owner):** license the work under **BSL 1.1** with **Apache 2.0**
+  as the Change License, superseding the deferred license decision of
+  2026-10-15. Owner rationale: an OSI license at launch gives away the
+  revenue surface, since agencies can clone and redeploy the work; BSL keeps
+  the code source-available while charging for the uses that build a business
+  on it.
+- **Files:** root `LICENSE` (the BSL text with the owner's parameters) and
+  `LICENSING.md` (plain-language summary). Licensed Work is named
+  **Cartwright** in the license parameters; the repository/product rename is a
+  separate, still-pending gate.
+- **Additional Use Grant:** non-production use free; one live storefront for
+  an individual/single-brand merchant free up to INR 2,00,000 (or USD 2,500)
+  GMV and 100 orders per calendar month; agency/client deployment, hosted or
+  multi-tenant SaaS, and production above those limits require a commercial
+  license (contact in `LICENSE`).
+- **Change Date:** four years from each version's first public availability
+  under BSL, after which that version is Apache 2.0.
+- **Not OSI open source** until the Change Date. Public messaging must say
+  "source-available", never "open source".
