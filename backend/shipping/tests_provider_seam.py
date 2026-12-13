@@ -5,13 +5,17 @@ status it expects, so a behaviour change cannot pass by coincidence. The
 default (no adapters enabled) pins assert the pre-seam world is untouched.
 """
 
+import os
 from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
+from django.core.exceptions import ImproperlyConfigured
 from django.db import transaction
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
+import config.settings as config_settings
 from orders.lifecycle import LifecycleEvent
 from orders.models import Order, OrderItem
 from products.models import ProductVariant, products
@@ -29,6 +33,7 @@ from shipping.provider import (
     CarrierScan,
     CodAmountMismatch,
     UnknownCarrierStatus,
+    get_adapter_for_code,
     get_shipping_adapters,
     validate_cod_collectable,
 )
@@ -359,6 +364,17 @@ class E2ETrackingTests(TestCase):
         self.order.refresh_from_db()
         self.assertEqual(self.order.status, "delivered")
 
+    def test_exception_from_in_transit_same_rank_still_records(self):
+        fake = FakeShippingAdapter(scans=[scan("in_transit", 1), scan("exception", 2)])
+        shipment = self._book(fake)
+        events = sync_shipment_tracking(shipment, fake)
+        self.assertEqual(
+            [(e.from_status, e.to_status) for e in events],
+            [("label_created", "in_transit"), ("in_transit", "exception")],
+        )
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.status, "exception")
+
     def test_rebook_same_order_returns_same_shipment(self):
         fake = FakeShippingAdapter()
         first = self._book(fake)
@@ -410,6 +426,192 @@ class BootCheckTests(TestCase):
     @override_settings(SHIPPING_PROVIDER_ADAPTERS=["shipping.fake.FakeShippingAdapter"])
     def test_conforming_fake_is_clean(self):
         self.assertEqual(_shipping_adapter_check(None), [])
+
+    @override_settings(SHIPPING_PROVIDER_ADAPTERS=["shipping.fake.FakeShippingAdapter"])
+    def test_adapter_resolves_by_code(self):
+        adapter = get_adapter_for_code("fake")
+        self.assertIsInstance(adapter, FakeShippingAdapter)
+        self.assertEqual(adapter.code, "fake")
+        self.assertIsNone(get_adapter_for_code("shiprocket"))
+
+    @override_settings(SHIPPING_PROVIDER_ADAPTERS=[])
+    def test_no_adapter_resolves_when_none_configured(self):
+        self.assertIsNone(get_adapter_for_code("fake"))
+
+    @override_settings(
+        SHIPPING_PROVIDER_ADAPTERS=["shipping.tests_provider_seam.PartialAdapter"]
+    )
+    def test_codeless_adapter_never_matches_and_never_raises(self):
+        # PartialAdapter has no ``code`` attribute: resolution must skip it.
+        self.assertIsNone(get_adapter_for_code("fake"))
+
+
+class SettingsEnvHelperTests(TestCase):
+    """Direct pins for the settings env parsers (auditor gate fix).
+
+    override_settings never exercises these: they run at import time against
+    os.environ, so mutants in their bodies survive any override-based test.
+    Housed here (not tests.test_settings_security) so the seam mutmut
+    runner labels reach them.
+    """
+
+    def _env(self, name, value):
+        """patch.dict context: value None means the variable is unset."""
+        env = dict(os.environ)
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
+        return patch.dict(os.environ, env, clear=True)
+
+    def test_dotted_path_list_valid_comma_list_is_exact(self):
+        with self._env(
+            "SHIPPING_PROVIDER_ADAPTERS",
+            "shipping.fake.FakeShippingAdapter, orders.provider.RazorpayAdapter",
+        ):
+            self.assertEqual(
+                config_settings._env_dotted_path_list("SHIPPING_PROVIDER_ADAPTERS"),
+                [
+                    "shipping.fake.FakeShippingAdapter",
+                    "orders.provider.RazorpayAdapter",
+                ],
+            )
+
+    def test_dotted_path_list_strips_padding_and_drops_blanks(self):
+        with self._env(
+            "SHIPPING_PROVIDER_ADAPTERS", " shipping.fake.FakeShippingAdapter ,, "
+        ):
+            self.assertEqual(
+                config_settings._env_dotted_path_list("SHIPPING_PROVIDER_ADAPTERS"),
+                ["shipping.fake.FakeShippingAdapter"],
+            )
+
+    def test_dotted_path_list_unset_and_empty_are_empty(self):
+        with self._env("SHIPPING_PROVIDER_ADAPTERS", None):
+            self.assertEqual(
+                config_settings._env_dotted_path_list("SHIPPING_PROVIDER_ADAPTERS"),
+                [],
+            )
+        with self._env("SHIPPING_PROVIDER_ADAPTERS", ""):
+            self.assertEqual(
+                config_settings._env_dotted_path_list("SHIPPING_PROVIDER_ADAPTERS"),
+                [],
+            )
+        with self._env("SHIPPING_PROVIDER_ADAPTERS", " , ,"):
+            self.assertEqual(
+                config_settings._env_dotted_path_list("SHIPPING_PROVIDER_ADAPTERS"),
+                [],
+            )
+
+    def test_dotted_path_list_malformed_entry_raises(self):
+        for bad in ("not-a-path", "shipping..fake", "shipping.fake.Fake Adapter"):
+            with self._env("SHIPPING_PROVIDER_ADAPTERS", bad):
+                with self.assertRaises(ImproperlyConfigured):
+                    config_settings._env_dotted_path_list("SHIPPING_PROVIDER_ADAPTERS")
+        with self._env(
+            "SHIPPING_PROVIDER_ADAPTERS",
+            "shipping.fake.FakeShippingAdapter, bogus",
+        ):
+            with self.assertRaises(ImproperlyConfigured) as caught:
+                config_settings._env_dotted_path_list("SHIPPING_PROVIDER_ADAPTERS")
+            self.assertEqual(
+                str(caught.exception),
+                "SHIPPING_PROVIDER_ADAPTERS entries must be importable "
+                "dotted Python paths; got 'bogus'.",
+            )
+
+    def test_dimensions_cm_valid_value_is_exact_tuple(self):
+        with self._env("SHIPPING_DEFAULT_DIMENSIONS_CM", "40x30x20"):
+            self.assertEqual(
+                config_settings._env_dimensions_cm(
+                    "SHIPPING_DEFAULT_DIMENSIONS_CM", (30, 20, 10)
+                ),
+                (40, 30, 20),
+            )
+        with self._env("SHIPPING_DEFAULT_DIMENSIONS_CM", "35X25X15"):
+            self.assertEqual(
+                config_settings._env_dimensions_cm(
+                    "SHIPPING_DEFAULT_DIMENSIONS_CM", (30, 20, 10)
+                ),
+                (35, 25, 15),
+            )
+
+    def test_dimensions_cm_unset_and_empty_use_fallback_silently(self):
+        with self._env("SHIPPING_DEFAULT_DIMENSIONS_CM", None):
+            with self.assertNoLogs("config.settings", level="WARNING"):
+                self.assertEqual(
+                    config_settings._env_dimensions_cm(
+                        "SHIPPING_DEFAULT_DIMENSIONS_CM", (30, 20, 10)
+                    ),
+                    (30, 20, 10),
+                )
+        with self._env("SHIPPING_DEFAULT_DIMENSIONS_CM", ""):
+            with self.assertNoLogs("config.settings", level="WARNING"):
+                self.assertEqual(
+                    config_settings._env_dimensions_cm(
+                        "SHIPPING_DEFAULT_DIMENSIONS_CM", (30, 20, 10)
+                    ),
+                    (30, 20, 10),
+                )
+
+    def test_dimensions_cm_one_cm_is_a_valid_dimension(self):
+        with self._env("SHIPPING_DEFAULT_DIMENSIONS_CM", "1x1x1"):
+            self.assertEqual(
+                config_settings._env_dimensions_cm(
+                    "SHIPPING_DEFAULT_DIMENSIONS_CM", (30, 20, 10)
+                ),
+                (1, 1, 1),
+            )
+
+    def test_dimensions_cm_invalid_values_use_fallback_with_warning(self):
+        for bad in ("40x30", "40x0x20", "40x-5x20", "axb", "40x30x20x10"):
+            with self._env("SHIPPING_DEFAULT_DIMENSIONS_CM", bad):
+                with self.assertLogs("config.settings", level="WARNING") as logs:
+                    self.assertEqual(
+                        config_settings._env_dimensions_cm(
+                            "SHIPPING_DEFAULT_DIMENSIONS_CM", (30, 20, 10)
+                        ),
+                        (30, 20, 10),
+                    )
+                self.assertEqual(
+                    logs.output[0].split("config.settings:")[-1],
+                    f"Ignoring SHIPPING_DEFAULT_DIMENSIONS_CM value '{bad}'; "
+                    "using (30, 20, 10)",
+                )
+
+    def test_json_dict_valid_object_is_exact_dict(self):
+        with self._env(
+            "SHIPPING_PICKUP_ADDRESS", '{"pincode": "400001", "city": "Mumbai"}'
+        ):
+            self.assertEqual(
+                config_settings._env_json_dict("SHIPPING_PICKUP_ADDRESS"),
+                {"pincode": "400001", "city": "Mumbai"},
+            )
+
+    def test_json_dict_unset_and_empty_are_empty_dict_silently(self):
+        with self._env("SHIPPING_PICKUP_ADDRESS", None):
+            with self.assertNoLogs("config.settings", level="WARNING"):
+                self.assertEqual(
+                    config_settings._env_json_dict("SHIPPING_PICKUP_ADDRESS"), {}
+                )
+        with self._env("SHIPPING_PICKUP_ADDRESS", ""):
+            with self.assertNoLogs("config.settings", level="WARNING"):
+                self.assertEqual(
+                    config_settings._env_json_dict("SHIPPING_PICKUP_ADDRESS"), {}
+                )
+
+    def test_json_dict_invalid_and_non_object_fall_back_to_empty_with_warning(self):
+        for bad in ("{nope", "[1, 2]", '"just-a-string"', "42"):
+            with self._env("SHIPPING_PICKUP_ADDRESS", bad):
+                with self.assertLogs("config.settings", level="WARNING") as logs:
+                    self.assertEqual(
+                        config_settings._env_json_dict("SHIPPING_PICKUP_ADDRESS"),
+                        {},
+                    )
+                self.assertEqual(
+                    logs.output[0].split("config.settings:")[-1],
+                    "Ignoring unparseable SHIPPING_PICKUP_ADDRESS value; using {}",
+                )
 
 
 class PartialAdapter:
