@@ -314,7 +314,9 @@ def product_list(request):
             payload["facets"] = facets
         return Response(payload)
 
-    elif request.method == "POST":
+    # The GET branch above always returns, so a plain ``if`` is the
+    # former ``elif`` minus the unreachable fall-through.
+    if request.method == "POST":
         serializer = _ProductWriteSerializer(data=request.data)
 
         if serializer.is_valid():
