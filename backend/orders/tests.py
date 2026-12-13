@@ -3960,8 +3960,7 @@ class ShippedPreconditionTests(OrderTestBase):
         order.save(update_fields=["status", "payment_method"])
         with connection.cursor() as cursor:
             cursor.execute(
-                "UPDATE orders_order SET payment_status = 'cod_pending' "
-                "WHERE id = %s",
+                "UPDATE orders_order SET payment_status = 'cod_pending' WHERE id = %s",
                 [order.pk],
             )
         if not with_item:
