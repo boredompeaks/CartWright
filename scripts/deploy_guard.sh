@@ -20,10 +20,23 @@
 #             2 = bad usage / lock held / image unusable / ambiguous state
 # Nothing is pushed and no secret is ever printed; step logs are
 # timestamped (UTC) so a deploy transcript matches journal/Grafana time.
+#
+# Compose layering: COMPOSE_FILES is a colon-separated list layered in
+# order (default: docker-compose.yml), exactly like release-uat.sh layers
+# compose.uat.yml. The guard-only override docker-compose.guard.yml is
+# always layered last so CARTWRIGHT_IMAGE actually reaches the services
+# (the app file pins cartwright-backend:latest and is never edited). On UAT
+# also set COMPOSE_NO_DEPS=1 so the bundled db/redis are never started:
+#   COMPOSE_FILES=docker-compose.yml:compose.uat.yml COMPOSE_NO_DEPS=1 \
+#     scripts/deploy_guard.sh
 
 set -euo pipefail
 
-COMPOSE_FILE=${COMPOSE_FILE:-docker-compose.yml}
+cd "$(dirname "$0")/.." || exit 2
+
+COMPOSE_FILES=${COMPOSE_FILES:-${COMPOSE_FILE:-docker-compose.yml}}
+GUARD_OVERRIDE=${DEPLOY_GUARD_OVERRIDE:-docker-compose.guard.yml}
+COMPOSE_NO_DEPS=${COMPOSE_NO_DEPS:-0}
 CANDIDATE=${CARTWRIGHT_IMAGE:-}
 PREVIOUS=${PREVIOUS_IMAGE:-}
 HEALTH_URL=${HEALTH_URL:-http://127.0.0.1:8000/health/}
@@ -51,7 +64,18 @@ flock -n 200 || fail "another deploy_guard holds $LOCK_FILE -- refusing to race 
 trap 'exec 200>&-' EXIT
 
 [ -n "$CANDIDATE" ] || fail "CARTWRIGHT_IMAGE is required"
-[ -f "$COMPOSE_FILE" ] || fail "compose file not found: $COMPOSE_FILE"
+
+# Split the layered list deliberately (paths contain no colons on Linux).
+COMPOSE_ARGS=()
+IFS=: read -r -a COMPOSE_FILE_ARR <<< "$COMPOSE_FILES"
+for compose_file in "${COMPOSE_FILE_ARR[@]}"; do
+  [ -f "$compose_file" ] || fail "compose file not found: $compose_file"
+  COMPOSE_ARGS+=(-f "$compose_file")
+done
+[ -f "$GUARD_OVERRIDE" ] || fail "guard override not found: $GUARD_OVERRIDE"
+COMPOSE_ARGS+=(-f "$GUARD_OVERRIDE")
+UP_EXTRA_ARGS=()
+[ "$COMPOSE_NO_DEPS" = "1" ] && UP_EXTRA_ARGS+=(--no-deps)
 
 immutable() {
   # Accept @sha256:<digest> (preferred) or an explicit non-latest tag.
@@ -70,7 +94,7 @@ read -r -a SERVICE_ARR <<< "$SERVICES"
 compose() {
   local image=$1
   shift
-  CARTWRIGHT_IMAGE="$image" docker compose -f "$COMPOSE_FILE" "$@"
+  CARTWRIGHT_IMAGE="$image" docker compose "${COMPOSE_ARGS[@]}" "$@"
 }
 
 if [ -z "$PREVIOUS" ]; then
@@ -117,7 +141,7 @@ wait_sustained_health() {
 
 rollback() {
   log "DEPLOY_GUARD_ROLLBACK_START rolling back to $PREVIOUS"
-  if compose "$PREVIOUS" up -d --wait --wait-timeout "$WAIT_SECONDS" "${SERVICE_ARR[@]}"; then
+  if compose "$PREVIOUS" up -d "${UP_EXTRA_ARGS[@]}" --wait --wait-timeout "$WAIT_SECONDS" "${SERVICE_ARR[@]}"; then
     if wait_sustained_health "rollback"; then
       log "DEPLOY_GUARD_ROLLBACK_COMPLETE healthy on $PREVIOUS"
     else
@@ -139,7 +163,7 @@ image_usable "$CANDIDATE" || fail "candidate image not resolvable locally or in 
 image_usable "$PREVIOUS" || fail "rollback image not resolvable locally or in the registry: $PREVIOUS"
 
 log "deploying $CANDIDATE (rollback target $PREVIOUS)"
-if ! compose "$CANDIDATE" up -d --wait --wait-timeout "$WAIT_SECONDS" "${SERVICE_ARR[@]}"; then
+if ! compose "$CANDIDATE" up -d "${UP_EXTRA_ARGS[@]}" --wait --wait-timeout "$WAIT_SECONDS" "${SERVICE_ARR[@]}"; then
   log "compose health failed for $CANDIDATE; rolling back" >&2
   rollback
 fi

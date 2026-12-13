@@ -89,7 +89,7 @@ the watchers. Internal names resolve because Kuma is on the app network:
 |---|---|---|
 | Availability | TargetDown, NetdataUnreachable, ProbeFailing, SlowProbe, ScrapeSlow | `docker ps`/logs for the named target; separate exporter-down from service-down before restarting anything |
 | Host | HostMemoryLow (<10% avail), HostMemoryPressure (<20%), HostSwapPressure (>25% swap), HostDiskHigh (>=85%), HostDiskCritical (>=95%), HostDiskFillForecast (empty <24h at fill rate), HostLoadHigh (>2x cores), HostOOMKill | cadvisor panel / `docker stats` to find the consumer; prune images/build cache for disk -- never the postgres volume |
-| Services | PostgresDown, ConnectionsHigh, LocksWaiting, Deadlocks, CacheHitLow; RedisDown, MemoryHigh, Evictions, HitRatioLow, LatencyHigh; ContainerOOM, ContainerRestartLoop | DB/Redis/blk: check the service container first; container OOM/restart-loop on an app service is a deploy_guard rollback candidate |
+| Services | PostgresDown, ConnectionsHigh, LocksWaiting, Deadlocks, CacheHitLow; RedisDown, MemoryHigh, Evictions, HitRatioLow, LatencyHigh; ContainerOOM, ContainerVanished | DB/Redis: check the service container first; container OOM/vanished (crash-loop) on an app service is a deploy_guard rollback candidate. Note `ContainerVanished` uses cadvisor `container_last_seen` staleness -- `container_start_time_seconds` is Docker's Created time and cannot see restart-policy loops |
 
 ## Rollback: deploy_guard.sh trigger chain
 
@@ -108,6 +108,15 @@ CARTWRIGHT_IMAGE=ghcr.io/...:v0.2.0@sha256:<digest> \
 PREVIOUS_IMAGE=ghcr.io/...:v0.1.0@sha256:<digest> \
   scripts/deploy_guard.sh            # add --dry-run to rehearse
 ```
+
+The guard layers `docker-compose.guard.yml` last (app compose itself is
+untouched) so the candidate image truly reaches backend/worker/beat. On
+UAT, layer the same files release-uat.sh uses and never start the bundled
+db/redis: `COMPOSE_FILES=docker-compose.yml:compose.uat.yml
+COMPOSE_NO_DEPS=1 scripts/deploy_guard.sh`. Likewise on UAT set
+`CARTWRIGHT_APP_NETWORK=cartwright-net`, replace the `backend` probe hostname
+with the UAT backend's container/service name if needed, and set the
+blackbox `Host` header to the first `DJANGO_ALLOWED_HOSTS` entry.
 
 **Manual rollback (guard bypassed/unavailable):** set the deployment image
 back to the recorded-good digest from the last green deploy (the digest in

@@ -507,7 +507,7 @@
     },
     {
       "id": 17,
-      "title": "Container restarts (start-time changes 1h)",
+      "title": "Container vanished secs ago (crash-loop signal)",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -528,7 +528,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "changes(container_start_time_seconds[1h])",
+          "expr": "time() - max_over_time(container_last_seen{id!=\"\"}[10m])",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"

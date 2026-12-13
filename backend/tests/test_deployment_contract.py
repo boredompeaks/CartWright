@@ -1236,7 +1236,7 @@ EXPECTED_ALERTS = {
     "RedisHitRatioLow",
     "RedisLatencyHigh",
     "ContainerOOM",
-    "ContainerRestartLoop",
+    "ContainerVanished",
 }
 
 # Alert name -> metric token its expr must use (all verified against the
@@ -1244,7 +1244,7 @@ EXPECTED_ALERTS = {
 ALERT_METRICS = {
     "HostOOMKill": "node_vmstat_oom_kill",
     "ContainerOOM": "container_oom_events_total",
-    "ContainerRestartLoop": "container_start_time_seconds",
+    "ContainerVanished": "container_last_seen",
     "HostDiskHigh": "node_filesystem_avail_bytes",
     "PostgresDown": "pg_up",
     "PostgresCacheHitLow": "pg_stat_database_blks_hit",
@@ -1423,6 +1423,13 @@ class MonitoringOverlayContractTests(SimpleTestCase):
             "--dry-run",
             "@sha256:",
             "HEALTH_PROBES_REQUIRED",
+            "COMPOSE_FILES",
+            "--no-deps",
+            "docker-compose.guard.yml",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, guard)
+        override = read("docker-compose.guard.yml")
+        self.assertEqual(
+            override.count("${CARTWRIGHT_IMAGE:-cartwright-backend:latest}"), 3
+        )
