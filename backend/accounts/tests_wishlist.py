@@ -170,6 +170,19 @@ class WishlistApiTests(ApiTestCase):
         self.assertIs(page2.data["previous_page"], True)
         self.assertEqual(_listed_ids(page2), [p3.id])
 
+    def test_list_orders_by_added_at_then_id_not_id_alone(self):
+        from datetime import timedelta
+
+        first = _rows().create(user=self.user, product=self.p1)
+        second = _rows().create(user=self.user, product=self.p2)
+        self.assertLess(first.pk, second.pk)
+        # Backdate the later row: added_at order now disagrees with id order.
+        _rows().filter(pk=second.pk).update(
+            added_at=first.added_at - timedelta(days=1)
+        )
+        listed = self.client.get(self.LIST)
+        self.assertEqual(_listed_ids(listed), [self.p2.id, self.p1.id])
+
     def test_variants_in_catalogue_position_order_on_add_dup_and_list(self):
         # Insertion order (Zeta before Alpha) differs from position order.
         self.make_variant(
