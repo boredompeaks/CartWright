@@ -50,6 +50,9 @@ class products(models.Model):
     description = models.TextField()
     price = models.DecimalField(max_digits=10, decimal_places=2)
     size = models.PositiveBigIntegerField()
+    # Parcel weight (grams); NULL defers to the shipping fallback chain
+    # (variant override, then SHIPPING_DEFAULT_WEIGHT_GRAMS).
+    weight_grams = models.PositiveIntegerField(null=True, blank=True)
     stock = models.PositiveBigIntegerField(default=0)
     # Units withheld from available-to-sell; on-hand stock stays the ledger
     # authority, safety stock only narrows what may be promised.
@@ -429,6 +432,9 @@ class ProductVariant(models.Model):
         blank=True,
     )
     size_unit = models.CharField(max_length=8, blank=True)
+    # Per-variant parcel-weight override (grams); NULL falls back to the
+    # product's weight, then the shipping default setting.
+    weight_grams = models.PositiveIntegerField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
