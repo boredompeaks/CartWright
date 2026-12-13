@@ -50,7 +50,9 @@ class QueuedCaptureCancelGuardTests(WebhookTestCase):
             User.objects.create_superuser(
                 username, f"{username}@example.com", "S3cure-Passphrase!"
             )
-        self.assertTrue(self.client.login(username=username, password="S3cure-Passphrase!"))
+        self.assertTrue(
+            self.client.login(username=username, password="S3cure-Passphrase!")
+        )
 
     def _change_form_cancel(self, order):
         return self.client.post(
@@ -200,9 +202,7 @@ class QueuedCaptureCancelGuardTests(WebhookTestCase):
     def test_after_applied_cancel_follows_existing_captured_rules(self):
         order = self.make_pending_order()
         event = self._queue_capture(order, "evt_Q166_APPLIED")
-        self.assertEqual(
-            replay_recorded_event(event), PaymentEvent.Outcome.APPLIED
-        )
+        self.assertEqual(replay_recorded_event(event), PaymentEvent.Outcome.APPLIED)
         order.refresh_from_db()
         self.assertEqual(order.status, "confirmed")
         self.assertEqual(order.payment_status, "captured")
