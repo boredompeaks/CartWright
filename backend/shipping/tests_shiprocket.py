@@ -1,0 +1,906 @@
+"""F2 Shiprocket pins: scripted transport, literal oracles, zero network.
+
+Every HTTP answer is a FakeTransport script entry; call counts and payload
+subsets are asserted literally so a behaviour change cannot pass silently.
+Default-off pins prove the pre-F2 checkout/booking world is untouched.
+"""
+
+from decimal import Decimal
+from types import SimpleNamespace
+
+from django.contrib.auth.models import User
+from django.core.cache import cache
+from django.test import TestCase, override_settings
+from rest_framework.test import APIClient
+
+from orders.models import Order, OrderItem
+from products.models import products
+from shipping.checks import _shipping_adapter_check
+from shipping.lifecycle import (
+    book_shipment,
+    book_shipment_on_sale_committed,
+    cancel_shipment_booking,
+)
+from shipping.models import (
+    Shipment,
+    ShipmentEvent,
+    ShippingMethod,
+    ShippingProvider,
+    ShippingRate,
+)
+from shipping.parcel import build_parcel
+from shipping.provider import Parcel, UnknownCarrierStatus
+from shipping.shiprocket import (
+    ShippingProviderRefused,
+    ShippingProviderUnavailable,
+    ShiprocketAdapter,
+    map_carrier_status,
+    quote_cache_key,
+    weight_slab_grams,
+)
+from shipping.tasks import poll_shipment_tracking
+
+LOGIN_OK = (200, {"token": "tok-1", "expires_in": 864000})
+LOGIN_OK_2 = (200, {"token": "tok-2", "expires_in": 864000})
+SERVICEABLE = (
+    200,
+    {
+        "data": {
+            "available_courier_companies": [
+                {
+                    "courier_company_id": 1,
+                    "freight_charge": 82.50,
+                    "cod": 1,
+                    "estimated_delivery_days": "3",
+                },
+                {
+                    "courier_company_id": 2,
+                    "freight_charge": 65.00,
+                    "cod": 0,
+                    "estimated_delivery_days": 5,
+                },
+                {"courier_company_id": 3, "freight_charge": "bad", "cod": 1},
+            ]
+        }
+    },
+)
+UNSERVICEABLE = (200, {"data": {"available_courier_companies": []}})
+LABEL_OK = (200, {"label_url": "https://labels.example/SR-AWB-1.pdf"})
+PICKUP_OK = (200, {"status": "success"})
+
+SR_SETTINGS = dict(
+    SHIPPING_PROVIDER_ADAPTERS=["shipping.shiprocket.ShiprocketAdapter"],
+    SHIPROCKET_EMAIL="api@example.com",
+    SHIPROCKET_PASSWORD="secret",
+    SHIPROCKET_WEBHOOK_TOKEN="whsec",
+    SHIPPING_PICKUP_ADDRESS={"pincode": "400001"},
+    SHIPPING_PICKUP_NAME="Warehouse",
+)
+
+
+class FakeTransport:
+    """Scripted wire: pops one (status, body) per call, records every call."""
+
+    def __init__(self, script=()):
+        self.script = list(script)
+        self.calls = []
+
+    def request(self, method, url, headers=None, payload=None, timeout=None):
+        self.calls.append(
+            {
+                "method": method,
+                "url": url,
+                "headers": dict(headers or {}),
+                "payload": payload,
+                "timeout": timeout,
+            }
+        )
+        if not self.script:
+            raise AssertionError(f"unscripted transport call: {method} {url}")
+        return self.script.pop(0)
+
+    def count(self, needle):
+        return sum(1 for call in self.calls if needle in call["url"])
+
+    def last(self, needle):
+        return [c for c in self.calls if needle in c["url"]][-1]
+
+
+class BrokenCache:
+    def get(self, key):
+        raise RuntimeError("cache down")
+
+    def set(self, key, value, ttl=None):
+        raise RuntimeError("cache down")
+
+    def delete(self, key):
+        raise RuntimeError("cache down")
+
+
+def make_adapter(transport, **kwargs):
+    kwargs.setdefault("email", "api@example.com")
+    kwargs.setdefault("password", "secret")
+    kwargs.setdefault("webhook_token", "whsec")
+    return ShiprocketAdapter(transport=transport, **kwargs)
+
+
+def make_order(**overrides):
+    number = overrides.get("order_number", "ORD-2026-009951")
+    buyer, _ = User.objects.get_or_create(
+        username=f"sr-{number.lower()}",
+        defaults={"email": f"{number.lower()}@example.com"},
+    )
+    fields = dict(
+        user=buyer,
+        order_number=number,
+        full_name="Ship Buyer",
+        phone="9876500011",
+        address="1 Rose Lane",
+        city="Pune",
+        state="Maharashtra",
+        pincode="411001",
+        total_amount=Decimal("1048.99"),
+        status="confirmed",
+        payment_status="captured",
+        payment_method="cod",
+    )
+    fields.update(overrides)
+    return Order.objects.create(**fields)
+
+
+def add_item(order, quantity=1, price="1048.99", name="Attar"):
+    product = products.objects.create(
+        name=name, description="desc", price=Decimal(price), size=50, category="attar"
+    )
+    return OrderItem.objects.create(
+        order=order,
+        product=product,
+        product_name=name,
+        price=Decimal(price),
+        quantity=quantity,
+        subtotal=Decimal(price) * quantity,
+    )
+
+
+def sr_provider():
+    return ShippingProvider.objects.create(
+        code="shiprocket", name="Shiprocket", tracking_url_template=""
+    )
+
+
+class RequestsTransportTests(TestCase):
+    def test_json_body_and_status_returned(self):
+        from unittest import mock
+
+        from shipping.shiprocket import RequestsTransport
+
+        response = mock.Mock(status_code=200)
+        response.json.return_value = {"ok": True}
+        with mock.patch(
+            "shipping.shiprocket.requests.request", return_value=response
+        ) as req:
+            status, body = RequestsTransport().request(
+                "GET", "https://x.example/y", timeout=3
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ok": True})
+        self.assertEqual(req.call_args.kwargs["timeout"], 3)
+
+    def test_non_json_body_falls_back_to_text(self):
+        from unittest import mock
+
+        from shipping.shiprocket import RequestsTransport
+
+        response = mock.Mock(status_code=502)
+        response.json.side_effect = ValueError("no json")
+        response.text = "bad gateway"
+        with mock.patch("shipping.shiprocket.requests.request", return_value=response):
+            status, body = RequestsTransport().request("GET", "https://x.example/y")
+        self.assertEqual((status, body), (502, "bad gateway"))
+
+    def test_transport_error_raises_unavailable(self):
+        from unittest import mock
+
+        import requests
+
+        from shipping.shiprocket import RequestsTransport
+
+        with mock.patch(
+            "shipping.shiprocket.requests.request",
+            side_effect=requests.ConnectionError("down"),
+        ):
+            with self.assertRaises(ShippingProviderUnavailable):
+                RequestsTransport().request("GET", "https://x.example/y")
+
+
+class CacheCleanTestCase(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    def tearDown(self):
+        cache.clear()
+
+
+class AuthTests(CacheCleanTestCase):
+    def test_token_cached_second_call_makes_no_second_login(self):
+        transport = FakeTransport([LOGIN_OK, SERVICEABLE, SERVICEABLE])
+        adapter = make_adapter(transport)
+        adapter.quote("411001", 500)
+        # Different pincode -> second serviceability call, still one login.
+        adapter.quote("411002", 500)
+        self.assertEqual(transport.count("/auth/login"), 1)
+        self.assertEqual(transport.count("/courier/serviceability/"), 2)
+        self.assertEqual(cache.get("shiprocket:token"), "tok-1")
+
+    def test_401_refreshes_token_and_retries_once(self):
+        transport = FakeTransport(
+            [LOGIN_OK, (401, {"message": "expired"}), LOGIN_OK_2, SERVICEABLE]
+        )
+        adapter = make_adapter(transport)
+        result = adapter.quote("411001", 500)
+        self.assertEqual(result.price, Decimal("65.00"))
+        self.assertEqual(transport.count("/auth/login"), 2)
+        self.assertEqual(
+            transport.last("/courier/serviceability/")["headers"]["Authorization"],
+            "Bearer tok-2",
+        )
+
+    def test_login_refused_raises_unavailable(self):
+        transport = FakeTransport([(403, {"message": "bad creds"})])
+        with self.assertRaises(ShippingProviderUnavailable):
+            make_adapter(transport).quote("411001", 500)
+
+    def test_missing_credentials_raise_before_any_call(self):
+        transport = FakeTransport([])
+        adapter = make_adapter(transport, email="", password="")
+        with self.assertRaises(ShippingProviderUnavailable):
+            adapter.quote("411001", 500)
+        self.assertEqual(transport.calls, [])
+
+    def test_broken_cache_never_breaks_the_call(self):
+        transport = FakeTransport([LOGIN_OK, SERVICEABLE])
+        adapter = make_adapter(transport, cache=BrokenCache())
+        with self.assertLogs("shipping.shiprocket", level="WARNING"):
+            result = adapter.quote("411001", 500)
+        self.assertEqual(result.price, Decimal("65.00"))
+
+
+class ServiceabilityAndQuoteTests(CacheCleanTestCase):
+    def test_serviceability_mapping_literals(self):
+        transport = FakeTransport([LOGIN_OK, SERVICEABLE])
+        result = make_adapter(transport).check_serviceability("411001", 500)
+        self.assertTrue(result.serviceable)
+        self.assertTrue(result.cod_available)
+        self.assertEqual(result.eta_days, 3)
+
+    def test_unserviceable_pincode(self):
+        # Unsuccessful quotes are never cached: the quote re-fetches.
+        transport = FakeTransport([LOGIN_OK, UNSERVICEABLE, UNSERVICEABLE])
+        adapter = make_adapter(transport)
+        result = adapter.check_serviceability("999999", 500)
+        self.assertFalse(result.serviceable)
+        self.assertFalse(result.cod_available)
+        with self.assertRaises(ShippingProviderUnavailable):
+            adapter.quote("999999", 500)
+
+    def test_quote_is_cheapest_courier_with_its_eta(self):
+        transport = FakeTransport([LOGIN_OK, SERVICEABLE])
+        result = make_adapter(transport).quote("411001", 500)
+        self.assertEqual(result.price, Decimal("65.00"))
+        self.assertEqual(result.eta_days, 5)
+        self.assertEqual(result.currency, "INR")
+
+    def test_cod_flag_reaches_the_wire(self):
+        transport = FakeTransport([LOGIN_OK, SERVICEABLE])
+        with override_settings(SHIPPING_PICKUP_ADDRESS={"pincode": "400001"}):
+            make_adapter(transport).quote("411001", 500, cod=True)
+        self.assertIn("cod=1", transport.last("/courier/serviceability/")["url"])
+        self.assertIn(
+            "pickup_postcode=400001",
+            transport.last("/courier/serviceability/")["url"],
+        )
+
+    def test_weight_slab_literals(self):
+        self.assertEqual(weight_slab_grams(0), 0)
+        self.assertEqual(weight_slab_grams(1), 500)
+        self.assertEqual(weight_slab_grams(500), 500)
+        self.assertEqual(weight_slab_grams(501), 1000)
+        self.assertEqual(weight_slab_grams(1100), 1500)
+
+    def test_cache_hit_same_slab_one_fetch_different_slab_refetch(self):
+        transport = FakeTransport([LOGIN_OK, SERVICEABLE, SERVICEABLE])
+        adapter = make_adapter(transport)
+        adapter.quote("411001", 600)
+        adapter.quote("411001", 900)  # same 1000g slab
+        self.assertEqual(transport.count("/courier/serviceability/"), 1)
+        adapter.quote("411001", 1100)  # 1500g slab
+        self.assertEqual(transport.count("/courier/serviceability/"), 2)
+
+    def test_top_level_courier_list_and_eta_absent(self):
+        body = (
+            200,
+            {
+                "available_courier_companies": [
+                    {"freight_charge": "10.00", "cod": 0},
+                ]
+            },
+        )
+        transport = FakeTransport([LOGIN_OK, body])
+        adapter = make_adapter(transport)
+        result = adapter.check_serviceability("411001", 500)
+        self.assertTrue(result.serviceable)
+        self.assertFalse(result.cod_available)
+        self.assertIsNone(result.eta_days)
+
+    def test_login_without_expires_in_still_caches(self):
+        transport = FakeTransport([(200, {"token": "tok-x"}), SERVICEABLE])
+        make_adapter(transport).quote("411001", 500)
+        self.assertEqual(cache.get("shiprocket:token"), "tok-x")
+
+    def test_generate_pickup_standalone(self):
+        transport = FakeTransport([LOGIN_OK, PICKUP_OK])
+        self.assertTrue(make_adapter(transport).generate_pickup(5511))
+        self.assertEqual(
+            transport.last("/courier/generate/pickup")["payload"],
+            {"shipment_id": 5511},
+        )
+
+    def test_cache_key_shape(self):
+        key = quote_cache_key("411001", 600, cod=True)
+        self.assertTrue(key.startswith("shiprocket:quote:"))
+        self.assertEqual(key, quote_cache_key("411001", 1000, cod=True))
+        self.assertNotEqual(key, quote_cache_key("411001", 600, cod=False))
+
+
+class BookingTests(CacheCleanTestCase):
+    def _cod_order(self):
+        order = make_order()
+        add_item(order)
+        return order
+
+    def test_book_payload_literals_and_record(self):
+        order = self._cod_order()
+        transport = FakeTransport(
+            [
+                LOGIN_OK,
+                (200, {"order_id": 9911, "shipment_id": 5511}),
+                (200, {"awb_code": "SR-AWB-1"}),
+                LABEL_OK,
+                PICKUP_OK,
+            ]
+        )
+        with override_settings(
+            SHIPPING_PICKUP_ADDRESS={"pincode": "400001"},
+            SHIPPING_PICKUP_NAME="Warehouse",
+        ):
+            record = make_adapter(transport).book_shipment(
+                order=order, parcel=build_parcel(order)
+            )
+        self.assertEqual(record.awb, "SR-AWB-1")
+        self.assertEqual(record.provider_order_id, "9911")
+        self.assertEqual(record.label_url, "https://labels.example/SR-AWB-1.pdf")
+        payload = transport.last("/orders/create/adhoc")["payload"]
+        self.assertEqual(payload["order_id"], "ORD-2026-009951")
+        self.assertEqual(payload["payment_method"], "COD")
+        self.assertEqual(payload["collectable_amount"], 1048.99)
+        self.assertEqual(payload["sub_total"], 1048.99)
+        self.assertEqual(payload["weight"], 0.5)
+        self.assertEqual(payload["pickup_location"], "Warehouse")
+        self.assertEqual(payload["billing_pincode"], "411001")
+        assign = transport.last("/courier/assign/awb")["payload"]
+        self.assertEqual(assign, {"shipment_id": 5511})
+        pickup = transport.last("/courier/generate/pickup")["payload"]
+        self.assertEqual(pickup, {"shipment_id": 5511})
+
+    def test_prepaid_payload_has_no_collectable(self):
+        order = make_order(payment_method="prepaid")
+        add_item(order)
+        transport = FakeTransport(
+            [
+                LOGIN_OK,
+                (200, {"order_id": 9912, "shipment_id": 5512, "awb_code": "SR-2"}),
+                (200, {"label_url": "https://labels.example/SR-2.pdf"}),
+                PICKUP_OK,
+            ]
+        )
+        record = make_adapter(transport).book_shipment(
+            order=order, parcel=build_parcel(order)
+        )
+        payload = transport.last("/orders/create/adhoc")["payload"]
+        self.assertEqual(payload["payment_method"], "Prepaid")
+        self.assertNotIn("collectable_amount", payload)
+        self.assertEqual(record.awb, "SR-2")
+
+    def test_label_failure_keeps_booking_without_label(self):
+        order = self._cod_order()
+        transport = FakeTransport(
+            [
+                LOGIN_OK,
+                (200, {"order_id": 9913, "shipment_id": 5513, "awb_code": "SR-3"}),
+                (500, {"message": "label down"}),
+                PICKUP_OK,
+            ]
+        )
+        with self.assertLogs("shipping.shiprocket", level="WARNING"):
+            record = make_adapter(transport).book_shipment(
+                order=order, parcel=build_parcel(order)
+            )
+        self.assertEqual(record.awb, "SR-3")
+        self.assertIsNone(record.label_url)
+
+    def test_pickup_failure_never_rolls_back_booking(self):
+        order = self._cod_order()
+        transport = FakeTransport(
+            [
+                LOGIN_OK,
+                (200, {"order_id": 9914, "shipment_id": 5514, "awb_code": "SR-4"}),
+                (200, {"label_url": "https://labels.example/SR-4.pdf"}),
+                (500, {"message": "pickup down"}),
+            ]
+        )
+        with self.assertLogs("shipping.shiprocket", level="WARNING"):
+            record = make_adapter(transport).book_shipment(
+                order=order, parcel=build_parcel(order)
+            )
+        self.assertEqual(record.awb, "SR-4")
+
+    def test_create_refusal_and_outage_map_to_core_exceptions(self):
+        order = self._cod_order()
+        refused = FakeTransport([LOGIN_OK, (422, {"message": "bad pin"})])
+        with self.assertRaises(ShippingProviderRefused):
+            make_adapter(refused).book_shipment(order=order, parcel=build_parcel(order))
+        down = FakeTransport([LOGIN_OK, (503, {"message": "down"})])
+        with self.assertRaises(ShippingProviderUnavailable):
+            make_adapter(down).book_shipment(order=order, parcel=build_parcel(order))
+
+    def test_cod_mismatch_refused_before_the_wire(self):
+        order = self._cod_order()
+        transport = FakeTransport([])
+        bad = Parcel(
+            weight_grams=500,
+            dimensions_cm=(30, 20, 10),
+            cod_amount=Decimal("1.00"),
+        )
+        from shipping.provider import CodAmountMismatch
+
+        with self.assertRaises(CodAmountMismatch):
+            make_adapter(transport).book_shipment(order=order, parcel=bad)
+        self.assertEqual(transport.calls, [])
+
+    def test_booking_files_shipment_through_lifecycle(self):
+        sr_provider()
+        order = self._cod_order()
+        transport = FakeTransport(
+            [
+                LOGIN_OK,
+                (200, {"order_id": 9915, "shipment_id": 5515, "awb_code": "SR-5"}),
+                (200, {"label_url": "https://labels.example/SR-5.pdf"}),
+                PICKUP_OK,
+            ]
+        )
+        shipment = book_shipment(order, make_adapter(transport))
+        self.assertEqual(shipment.tracking_number, "SR-5")
+        self.assertEqual(shipment.provider_order_id, "9915")
+        self.assertEqual(shipment.label_url, "https://labels.example/SR-5.pdf")
+        self.assertEqual(shipment.cod_amount, Decimal("1048.99"))
+        self.assertEqual(shipment.status, "label_created")
+
+
+class TrackingMappingTests(CacheCleanTestCase):
+    def _tracking_body(self, activities):
+        return (200, {"tracking_data": {"shipment_track_activities": activities}})
+
+    def test_every_core_status_maps_and_order_is_chronological(self):
+        activities = [
+            {
+                "date": "2026-01-06 10:00:00",
+                "sr-status-label": "EXCEPTION",
+                "location": "Hub",
+            },
+            {
+                "date": "2026-01-05 10:00:00",
+                "sr-status-label": "RTO DELIVERED",
+                "location": "Hub",
+            },
+            {
+                "date": "2026-01-04 10:00:00",
+                "sr-status-label": "DELIVERED",
+                "location": "Hub",
+            },
+            {
+                "date": "2026-01-03 10:00:00",
+                "sr-status-label": "OUT FOR DELIVERY",
+                "location": "Hub",
+            },
+            {
+                "date": "2026-01-02 10:00:00",
+                "sr-status-label": "IN TRANSIT",
+                "location": "Hub",
+            },
+            {
+                "date": "2026-01-01 10:00:00",
+                "sr-status-label": "PICKED UP",
+                "location": "Hub",
+            },
+        ]
+        transport = FakeTransport([LOGIN_OK, self._tracking_body(activities)])
+        scans = make_adapter(transport).fetch_tracking("SR-AWB-1")
+        self.assertEqual(
+            [scan.status for scan in scans],
+            [
+                "picked_up",
+                "in_transit",
+                "out_for_delivery",
+                "delivered",
+                "rto",
+                "exception",
+            ],
+        )
+        self.assertEqual(scans[0].occurred_at.day, 1)
+
+    def test_status_code_fallback_and_rto_prefix(self):
+        self.assertEqual(map_carrier_status(None, "17"), "out_for_delivery")
+        self.assertEqual(map_carrier_status("RTO IN TRANSIT"), "rto")
+        self.assertEqual(map_carrier_status(" delivered "), "delivered")
+
+    def test_non_dict_activity_skipped_and_code_fallback(self):
+        body = self._tracking_body(
+            [
+                "junk",
+                {
+                    "date": "2026-01-01 10:00:00",
+                    "activity": "Out for delivery",
+                    "sr-status": "17",
+                    "location": "Hub",
+                },
+            ]
+        )
+        transport = FakeTransport([LOGIN_OK, body])
+        scans = make_adapter(transport).fetch_tracking("SR-AWB-1")
+        self.assertEqual([scan.status for scan in scans], ["out_for_delivery"])
+
+    def test_unknown_status_raises_never_guessed(self):
+        activities = [
+            {
+                "date": "2026-01-01 10:00:00",
+                "sr-status-label": "TELEPORTED",
+                "sr-status": "NA",
+            }
+        ]
+        transport = FakeTransport([LOGIN_OK, self._tracking_body(activities)])
+        with self.assertRaises(UnknownCarrierStatus):
+            make_adapter(transport).fetch_tracking("SR-AWB-1")
+        with self.assertRaises(UnknownCarrierStatus):
+            map_carrier_status("TELEPORTED", "NA")
+
+
+class WebhookAdapterTests(CacheCleanTestCase):
+    def test_verify_is_header_token_compare_failing_closed(self):
+        adapter = make_adapter(FakeTransport([]))
+        self.assertTrue(adapter.verify_webhook_signature(b"{}", {"X-API-KEY": "whsec"}))
+        self.assertFalse(adapter.verify_webhook_signature(b"{}", {"x-api-key": "nope"}))
+        self.assertFalse(adapter.verify_webhook_signature(b"{}", {}))
+        unconfigured = make_adapter(FakeTransport([]), webhook_token="")
+        self.assertFalse(
+            unconfigured.verify_webhook_signature(b"{}", {"x-api-key": "whsec"})
+        )
+
+    def test_parse_webhook_verified_sample_shape(self):
+        adapter = make_adapter(FakeTransport([]))
+        event = adapter.parse_webhook(
+            {
+                "awb": "19041424751540",
+                "current_status": "IN TRANSIT",
+                "current_timestamp": "23 05 2023 11:43:52",
+                "scans": [],
+            }
+        )
+        self.assertEqual(event.awb, "19041424751540")
+        self.assertEqual(event.status, "in_transit")
+        self.assertEqual(event.occurred_at.day, 23)
+        self.assertEqual(event.occurred_at.hour, 11)
+        self.assertEqual(event.scan.status, "in_transit")
+
+    def test_parse_webhook_rejects_non_object(self):
+        adapter = make_adapter(FakeTransport([]))
+        with self.assertRaises(ShippingProviderRefused):
+            adapter.parse_webhook(["not", "a", "dict"])
+
+
+class WebhookEndpointTests(CacheCleanTestCase):
+    URL = "/api/shipping/webhooks/shiprocket/"
+
+    def setUp(self):
+        super().setUp()
+        self.provider = sr_provider()
+        self.order = make_order()
+        add_item(self.order)
+        self.shipment = Shipment.objects.create(
+            order=self.order,
+            tracking_number="SR-AWB-9",
+            provider=self.provider,
+            status="dispatched",
+        )
+        self.client = APIClient()
+
+    def _post(self, payload, token="whsec"):
+        return self.client.post(
+            self.URL,
+            data=payload,
+            format="json",
+            HTTP_X_API_KEY=token,
+        )
+
+    def _enabled(self, transport):
+        return override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport)
+
+    def test_valid_webhook_records_scan_and_syncs_order(self):
+        with self._enabled(FakeTransport([])):
+            response = self._post(
+                {
+                    "awb": "SR-AWB-9",
+                    "current_status": "IN TRANSIT",
+                    "current_timestamp": "23 05 2023 11:43:52",
+                }
+            )
+        self.assertEqual(response.status_code, 200)
+        self.shipment.refresh_from_db()
+        self.assertEqual(self.shipment.status, "in_transit")
+        self.assertEqual(
+            ShipmentEvent.objects.filter(shipment=self.shipment).count(), 1
+        )
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "shipped")
+
+    def test_replay_webhook_appends_no_second_event(self):
+        payload = {
+            "awb": "SR-AWB-9",
+            "current_status": "IN TRANSIT",
+            "current_timestamp": "23 05 2023 11:43:52",
+        }
+        with self._enabled(FakeTransport([])):
+            self.assertEqual(self._post(payload).status_code, 200)
+            self.assertEqual(self._post(payload).status_code, 200)
+        self.assertEqual(
+            ShipmentEvent.objects.filter(shipment=self.shipment).count(), 1
+        )
+
+    def test_bad_signature_403_and_no_writes(self):
+        with self._enabled(FakeTransport([])):
+            response = self._post(
+                {"awb": "SR-AWB-9", "current_status": "IN TRANSIT"}, token="wrong"
+            )
+        self.assertEqual(response.status_code, 403)
+        self.shipment.refresh_from_db()
+        self.assertEqual(self.shipment.status, "dispatched")
+        self.assertEqual(
+            ShipmentEvent.objects.filter(shipment=self.shipment).count(), 0
+        )
+
+    def test_unknown_awb_404_and_nothing_created(self):
+        with self._enabled(FakeTransport([])):
+            response = self._post({"awb": "SR-UNKNOWN", "current_status": "IN TRANSIT"})
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            Shipment.objects.filter(tracking_number="SR-UNKNOWN").count(), 0
+        )
+
+    def test_disabled_adapter_answers_404(self):
+        with override_settings(SHIPPING_PROVIDER_ADAPTERS=[]):
+            response = self._post({"awb": "SR-AWB-9", "current_status": "IN TRANSIT"})
+        self.assertEqual(response.status_code, 404)
+
+
+class PollTaskTests(CacheCleanTestCase):
+    def _tracking(self, label, day):
+        return (
+            200,
+            {
+                "tracking_data": {
+                    "shipment_track_activities": [
+                        {
+                            "date": f"2026-01-0{day} 10:00:00",
+                            "sr-status-label": label,
+                            "location": "Hub",
+                        }
+                    ]
+                }
+            },
+        )
+
+    def test_poll_skips_terminal_and_unenabled_syncs_rest(self):
+        provider = sr_provider()
+        order = make_order()
+        add_item(order)
+        delivered = Shipment.objects.create(
+            order=order,
+            tracking_number="SR-DONE",
+            provider=provider,
+            status="delivered",
+        )
+        live = Shipment.objects.create(
+            order=order,
+            tracking_number="SR-LIVE",
+            provider=provider,
+            status="dispatched",
+        )
+        manual = Shipment.objects.create(
+            order=order, tracking_number="MANUAL-1", status="label_created"
+        )
+        transport = FakeTransport([LOGIN_OK, self._tracking("IN TRANSIT", 2)])
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+            appended = poll_shipment_tracking()
+        self.assertEqual(appended, 1)
+        self.assertEqual(transport.count("/courier/track/awb/"), 1)
+        live.refresh_from_db()
+        self.assertEqual(live.status, "in_transit")
+        delivered.refresh_from_db()
+        self.assertEqual(delivered.status, "delivered")
+        manual.refresh_from_db()
+        self.assertEqual(manual.status, "label_created")
+
+    def test_poll_without_adapters_is_noop(self):
+        transport = FakeTransport([])
+        with override_settings(
+            SHIPPING_PROVIDER_ADAPTERS=[], SHIPROCKET_TRANSPORT=transport
+        ):
+            self.assertEqual(poll_shipment_tracking(), 0)
+        self.assertEqual(transport.calls, [])
+
+
+class CancelHelperTests(CacheCleanTestCase):
+    def test_cancel_booking_through_enabled_adapter(self):
+        provider = sr_provider()
+        order = make_order()
+        add_item(order)
+        shipment = Shipment.objects.create(
+            order=order, tracking_number="SR-CXL", provider=provider
+        )
+        transport = FakeTransport([LOGIN_OK, (200, {"status": "success"})])
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+            self.assertTrue(cancel_shipment_booking(shipment))
+        payload = transport.last("/orders/cancel/shipment/awbs")["payload"]
+        self.assertEqual(payload, {"awb": ["SR-CXL"]})
+
+    def test_cancel_without_adapter_is_false(self):
+        order = make_order()
+        add_item(order)
+        shipment = Shipment.objects.create(order=order, tracking_number="SR-CXL-2")
+        with override_settings(SHIPPING_PROVIDER_ADAPTERS=[]):
+            self.assertFalse(cancel_shipment_booking(shipment))
+
+    def test_cancel_outage_is_false_not_raised(self):
+        provider = sr_provider()
+        order = make_order()
+        add_item(order)
+        shipment = Shipment.objects.create(
+            order=order, tracking_number="SR-CXL-3", provider=provider
+        )
+        transport = FakeTransport([LOGIN_OK, (500, {"message": "down"})])
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+            with self.assertLogs("shipping.lifecycle", level="ERROR"):
+                self.assertFalse(cancel_shipment_booking(shipment))
+
+
+class CheckoutHybridTests(CacheCleanTestCase):
+    def setUp(self):
+        super().setUp()
+
+        method = ShippingMethod.objects.create(code="standard", name="Standard")
+        ShippingRate.objects.create(
+            method=method, amount=Decimal("99.00"), postal_code_prefix="41"
+        )
+        self.items = [
+            SimpleNamespace(
+                product=SimpleNamespace(free_shipping=False, weight_grams=600),
+                variant=None,
+                quantity=1,
+            )
+        ]
+
+    def _price(self, transport=None, **overrides):
+        from orders.views.checkout import _price_delivery
+
+        settings_kwargs = dict(overrides)
+        if transport is not None:
+            settings_kwargs["SHIPROCKET_TRANSPORT"] = transport
+        with override_settings(**settings_kwargs):
+            return _price_delivery(
+                None,
+                {"state": "Maharashtra", "pincode": "411001"},
+                self.items,
+                None,
+                Decimal("500.00"),
+            )
+
+    def test_disabled_by_default_static_amount_unchanged(self):
+        _quote, amount, _mid, _code, total = self._price(SHIPPING_PROVIDER_ADAPTERS=[])
+        self.assertEqual(amount, Decimal("99.00"))
+        self.assertEqual(total, Decimal("599.00"))
+
+    def test_adapter_serviceable_charges_adapter_quote(self):
+        transport = FakeTransport([LOGIN_OK, SERVICEABLE])
+        _quote, amount, _mid, _code, total = self._price(transport, **SR_SETTINGS)
+        self.assertEqual(amount, Decimal("65.00"))
+        self.assertEqual(total, Decimal("565.00"))
+
+    def test_adapter_down_falls_back_to_static(self):
+        transport = FakeTransport([(500, {"message": "down"})])
+        with self.assertLogs("shipping.pricing", level="WARNING"):
+            _quote, amount, _mid, _code, total = self._price(transport, **SR_SETTINGS)
+        self.assertEqual(amount, Decimal("99.00"))
+        self.assertEqual(total, Decimal("599.00"))
+
+    def test_adapter_unserviceable_falls_back_to_static(self):
+        transport = FakeTransport([LOGIN_OK, UNSERVICEABLE])
+        _quote, amount, _mid, _code, _total = self._price(transport, **SR_SETTINGS)
+        self.assertEqual(amount, Decimal("99.00"))
+
+    def test_free_threshold_zero_wins_and_wire_untouched(self):
+        transport = FakeTransport([])
+        _quote, amount, _mid, _code, total = self._price(
+            transport,
+            **{**SR_SETTINGS, "SHIPPING_FREE_THRESHOLD": Decimal("500.00")},
+        )
+        self.assertEqual(amount, Decimal("0.00"))
+        self.assertEqual(total, Decimal("500.00"))
+        self.assertEqual(transport.calls, [])
+
+
+class SettingsAndChecksTests(CacheCleanTestCase):
+    def test_settings_glue_appends_only_when_enabled(self):
+        from config.settings import _shipping_adapters_with_shiprocket
+
+        path = "shipping.shiprocket.ShiprocketAdapter"
+        self.assertEqual(_shipping_adapters_with_shiprocket([], False), [])
+        self.assertEqual(_shipping_adapters_with_shiprocket([], True), [path])
+        self.assertEqual(_shipping_adapters_with_shiprocket([path], True), [path])
+        self.assertEqual(
+            _shipping_adapters_with_shiprocket(["x.Y"], True), ["x.Y", path]
+        )
+
+    def test_enabled_without_credentials_is_boot_error_e003(self):
+        with override_settings(
+            SHIPPING_PROVIDER_ADAPTERS=["shipping.shiprocket.ShiprocketAdapter"],
+            SHIPROCKET_EMAIL="",
+            SHIPROCKET_PASSWORD="",
+        ):
+            errors = _shipping_adapter_check(None)
+        self.assertEqual([e.id for e in errors], ["shipping.E003"])
+
+    def test_enabled_with_credentials_is_clean(self):
+        with override_settings(
+            SHIPPING_PROVIDER_ADAPTERS=["shipping.shiprocket.ShiprocketAdapter"],
+            SHIPROCKET_EMAIL="api@example.com",
+            SHIPROCKET_PASSWORD="secret",
+        ):
+            self.assertEqual(_shipping_adapter_check(None), [])
+
+
+class ConfirmationHookShiprocketTests(CacheCleanTestCase):
+    def test_sale_committed_books_via_shiprocket(self):
+        from orders.lifecycle import LifecycleEvent
+
+        sr_provider()
+        order = make_order()
+        add_item(order)
+        transport = FakeTransport(
+            [
+                LOGIN_OK,
+                (200, {"order_id": 9920, "shipment_id": 5520, "awb_code": "SR-HOOK"}),
+                (200, {"label_url": "https://labels.example/SR-HOOK.pdf"}),
+                PICKUP_OK,
+            ]
+        )
+        event = LifecycleEvent(
+            event="order.sale_committed",
+            order_pk=order.pk,
+            gateway_payment_id=None,
+            amount_minor=None,
+            source="test",
+        )
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+            book_shipment_on_sale_committed(event)
+        shipment = Shipment.objects.get(order=order)
+        self.assertEqual(shipment.tracking_number, "SR-HOOK")
+        self.assertEqual(shipment.status, "label_created")

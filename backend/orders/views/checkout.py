@@ -32,7 +32,12 @@ from products.models import ProductVariant, StockReservation
 
 # The client names a delivery OPTION only, never an amount, so the shipping
 # cost stays out of the client's hands.
-from shipping.pricing import ShippingUnavailable, quote_shipping
+from shipping.parcel import lines_weight_grams
+from shipping.pricing import (
+    ShippingUnavailable,
+    adapter_shipping_amount,
+    quote_shipping,
+)
 
 from ..access import (
     GUEST_TOKEN_HEADER as GUEST_TOKEN_HEADER,
@@ -1097,6 +1102,21 @@ def _price_delivery(user, body, cart_items, coupon, merchandise_total):
     shipping_amount = (
         shipping_quote.amount if shipping_quote is not None else Decimal("0.00")
     )
+    # F2 hybrid rates: an enabled carrier adapter that can service this
+    # pincode prices the delivery instead of the static rate (snapshotted
+    # onto the order's shipping_amount below, as today). A free-shipping
+    # threshold already earned keeps its zero; every adapter failure
+    # answers None inside adapter_shipping_amount and the static amount
+    # above stands, so checkout never fails for a carrier quote. With no
+    # adapter enabled the helper returns None without touching the wire.
+    if shipping_quote is not None and not shipping_quote.free_shipping:
+        adapter_amount = adapter_shipping_amount(
+            postal_code=body.get("pincode"),
+            weight_grams=lines_weight_grams(cart_items),
+            cod=str(body.get("payment_method") or "").strip().lower() == "cod",
+        )
+        if adapter_amount is not None:
+            shipping_amount = adapter_amount
     # A free delivery charge comes from either waiver, and both land
     # on the ONE order-level amount: a merchant-set product flag
     # (SPEC-C-04) or a free-shipping coupon. Convergence here is what

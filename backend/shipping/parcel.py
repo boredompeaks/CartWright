@@ -26,6 +26,11 @@ def _line_unit_weight(item):
     return settings.SHIPPING_DEFAULT_WEIGHT_GRAMS
 
 
+def lines_weight_grams(items):
+    """Total grams over order/cart lines through the same fallback chain."""
+    return sum(_line_unit_weight(item) * item.quantity for item in items)
+
+
 def build_parcel(order):
     """The parcel for ``order``: summed line weights over the fallback chain.
 
@@ -33,7 +38,7 @@ def build_parcel(order):
     validated by the core helper at booking time; prepaid parcels carry none.
     """
     items = order.items.select_related("product", "variant")
-    weight_grams = sum(_line_unit_weight(item) * item.quantity for item in items)
+    weight_grams = lines_weight_grams(items)
     cod_amount = None
     if order.payment_method == PAYMENT_METHOD_COD:
         cod_amount = quantize_money(order.total_amount)
