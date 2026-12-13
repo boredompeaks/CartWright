@@ -541,6 +541,23 @@ CELERY_BEAT_HELD_CAPTURE_RECONCILE_SECONDS = _env_positive_int(
     "CELERY_BEAT_HELD_CAPTURE_RECONCILE_SECONDS", 60
 )
 
+# Shiprocket (F2, mock-first): default OFF. Credentials are env-only API-user
+# credentials (never the panel login); enabling without them fails the
+# shipping boot check. Live sandbox verification is a PRE-ENABLE gate.
+SHIPROCKET_ENABLED = _env_bool("SHIPROCKET_ENABLED", False)
+SHIPROCKET_EMAIL = (os.getenv("SHIPROCKET_EMAIL") or "").strip()
+SHIPROCKET_PASSWORD = os.getenv("SHIPROCKET_PASSWORD") or ""
+SHIPROCKET_WEBHOOK_TOKEN = (os.getenv("SHIPROCKET_WEBHOOK_TOKEN") or "").strip()
+SHIPROCKET_BASE_URL = (os.getenv("SHIPROCKET_BASE_URL") or "").strip().rstrip(
+    "/"
+) or "https://apiv2.shiprocket.in/v1/external"
+SHIPROCKET_PICKUP_LOCATION = (os.getenv("SHIPROCKET_PICKUP_LOCATION") or "").strip()
+SHIPROCKET_QUOTE_TTL_SECONDS = _env_positive_int("SHIPROCKET_QUOTE_TTL_SECONDS", 3600)
+SHIPROCKET_TIMEOUT_SECONDS = _env_positive_int("SHIPROCKET_TIMEOUT_SECONDS", 10)
+SHIPROCKET_TRACKING_POLL_SECONDS = _env_positive_int(
+    "SHIPROCKET_TRACKING_POLL_SECONDS", 900
+)
+
 
 def _interval_schedule(seconds):
     """Return a beat entry firing every ``seconds``; crontab cannot express a
@@ -643,6 +660,14 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
         ),
     },
 }
+
+# Tracking poll (F2): registered ONLY when Shiprocket is enabled, so the
+# disabled-by-default beat schedule is byte-identical to before F2.
+if SHIPROCKET_ENABLED:
+    CELERY_BEAT_EXTRA_SCHEDULE["poll_shipment_tracking"] = {
+        "task": "shipping.tasks.poll_shipment_tracking",
+        "schedule": _interval_schedule(SHIPROCKET_TRACKING_POLL_SECONDS),
+    }
 
 
 # Mandatory MFA refuses an unenrolled privileged login, so the blocked account
@@ -938,7 +963,20 @@ def _env_dotted_path_list(name):
 # presence in the list = enabled; empty (the default) keeps every existing
 # shipping behaviour byte-identical. Per-carrier env switches (e.g. a future
 # SHIPROCKET_ENABLED) belong to that carrier's settings glue, not here.
-SHIPPING_PROVIDER_ADAPTERS = _env_dotted_path_list("SHIPPING_PROVIDER_ADAPTERS")
+SHIPROCKET_ADAPTER_PATH = "shipping.shiprocket.ShiprocketAdapter"
+
+
+def _shipping_adapters_with_shiprocket(paths, shiprocket_enabled):
+    """Adapter list with Shiprocket appended only when its switch is on."""
+    adapters = list(paths)
+    if shiprocket_enabled and SHIPROCKET_ADAPTER_PATH not in adapters:
+        adapters.append(SHIPROCKET_ADAPTER_PATH)
+    return adapters
+
+
+SHIPPING_PROVIDER_ADAPTERS = _shipping_adapters_with_shiprocket(
+    _env_dotted_path_list("SHIPPING_PROVIDER_ADAPTERS"), SHIPROCKET_ENABLED
+)
 
 # Parcel-weight fallback chain: variant weight, then product weight, then this.
 SHIPPING_DEFAULT_WEIGHT_GRAMS = _env_positive_int("SHIPPING_DEFAULT_WEIGHT_GRAMS", 500)

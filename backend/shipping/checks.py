@@ -46,6 +46,34 @@ def _shipping_adapter_check(app_configs, **kwargs):
                 )
             )
             continue
+        # Enabled-but-credential-less Shiprocket (F2) is a boot error, the
+        # F1 pattern for a configured adapter that cannot work: messages
+        # name the setting only, never a credential value.
+        if getattr(adapter, "code", None) == "shiprocket":
+            missing_creds = [
+                name
+                for name, setting_name in (
+                    ("SHIPROCKET_EMAIL", "SHIPROCKET_EMAIL"),
+                    ("SHIPROCKET_PASSWORD", "SHIPROCKET_PASSWORD"),
+                )
+                if not (getattr(settings, setting_name, "") or "").strip()
+            ]
+            if missing_creds:
+                errors.append(
+                    Error(
+                        "SHIPPING_PROVIDER_ADAPTERS enables the Shiprocket "
+                        "adapter but "
+                        + ", ".join(missing_creds)
+                        + " is not set; no Shiprocket call can authenticate "
+                        "until the API-user credentials are configured.",
+                        hint=(
+                            "Set SHIPROCKET_EMAIL and SHIPROCKET_PASSWORD "
+                            "(the Shiprocket API user, env-only), or disable "
+                            "Shiprocket (SHIPROCKET_ENABLED=false)."
+                        ),
+                        id="shipping.E003",
+                    )
+                )
         missing = [
             name
             for name in SHIPPING_ADAPTER_METHODS
