@@ -1,6 +1,6 @@
 // SPEC-T2a — k6 load profiles for the Phase T2 "UAT box limits" program.
 //
-// Authored at T2-a time; EXECUTION happens at T2 (see backend/docs/run/
+// Authored at T2-a time; EXECUTION happens at T2 (see ~/archive/cartwright-docs-2026-12-13/backend/docs/run/
 // T2-plan.md for the playbook, knee rubric and runbook text). Zero live
 // traffic was sent while authoring this file.
 //
@@ -26,7 +26,7 @@
 // auth 10/min, cart 60/min, coupon 10/min, payment 10/min — scopes are
 // per-client (user when authenticated, ident/IP otherwise). Profiles are
 // sized under these budgets; a 429 wall is a RECORDED outcome, not an
-// outage, and the knee rubric in T2-plan.md reads the two apart.
+// outage, and the knee rubric in ~/archive/cartwright-docs-2026-12-13/backend/docs/run/T2-plan.md reads the two apart.
 //
 // Static validation status: no k6 binary was on the authoring machine
 // (Get-Command k6 -> not found), so this file is SYNTAX-PARSE-validated

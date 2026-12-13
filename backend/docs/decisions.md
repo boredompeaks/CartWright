@@ -158,12 +158,12 @@ rows, reservation holds, webhook reconciliation/signatures), coupon
 idempotency + over-limit audit, guest-checkout refusal, cart/session model,
 RBAC matrix, error envelope, throttles, notifications outbox, media upload
 validation — plus regression checks for F1-F8. Full attack catalog lives in
-`backend/docs/run/BUILD-QUEUE.md` Phase T.
+`~/archive/cartwright-docs-2026-12-13/backend/docs/run/BUILD-QUEUE.md` Phase T.
 
 ## 2026-10-15 — Queue approvals (owner)
 
 - Phased build queue: **APPROVED ("lgtm")** with the load-target override
-  above. Written to `backend/docs/run/BUILD-QUEUE.md`.
+  above. Written to `~/archive/cartwright-docs-2026-12-13/backend/docs/run/BUILD-QUEUE.md`.
 - Docs plan: (a) slim spec-run-state, (c) freshness pass, (b) changes.md
   rotation at the next promotion boundary, (d) opportunistic comment trim +
   conventions rule: **APPROVED**.

@@ -33,7 +33,7 @@ line-length = 88
 # cannot even read one of the docs --
 #   ruff format --check .  -> exit 2
 #   io: stream did not contain valid UTF-8
-#   --> docs/run/section-22.md:1:1        (byte 0x97 at offset 5618)
+#   --> ~/archive/cartwright-docs-2026-12-13/backend/docs/run/section-22.md        (byte 0x97 at offset 5618)
 # A gate that dies on an invalid-UTF-8 blob can never be green, and rewriting
 # prose is outside this commit's declared scope: docs/ byte integrity is a
 # separate gate (scripts/doc_claims.py, whose baseline covers
