@@ -1,5 +1,7 @@
 """F0 pins: a new event registers from a test module with zero core edits."""
 
+from decimal import Decimal
+
 from django.core import mail
 from django.test import tag
 from django.utils import timezone
@@ -7,6 +9,7 @@ from django.utils import timezone
 from common import notifications
 from common.models import AuditEvent, NotificationIntent, NotificationOutbox
 from common.testing import ApiTestCase
+from orders.models import Order
 
 
 class _CaptureChannel:
@@ -199,3 +202,126 @@ class SyntheticEventRegistrationTests(ApiTestCase):
         errors = _notification_registry_check(None)
         self.assertEqual([e.id for e in errors], ["common.E002"])
         self.assertIn("no-such-channel", errors[0].msg)
+
+    def test_template_convention_and_registration_forms(self):
+        self.assertEqual(
+            notifications.template_name_for_event("widget.created"), "widget_created"
+        )
+        self.assertEqual(
+            notifications.template_name_for_event(AuditEvent.EventType.ORDER_SHIPPED),
+            "order_shipped",
+        )
+        shipped = notifications.get_handler_registration("order.shipped")
+        self.assertEqual(shipped.template_name, "order_shipped")
+        paid = notifications.get_handler_registration("order.paid")
+        self.assertEqual(paid.template_name, "order_confirmation")
+
+        # Bare-string channels form.
+        entry = notifications.register_notification_handler(
+            "widget.strchan", lambda ctx: [], channels="email", category="catalogue"
+        )
+        self.addCleanup(notifications.unregister_notification_handler, "widget.strchan")
+        self.assertEqual(entry.channels, ("email",))
+        notifications.unregister_notification_handler("widget.strchan")
+
+        # Channel-object forms (bare and in a tuple) register the adapter.
+        capture = _CaptureChannel()
+        capture.name = "captureobj"
+        notifications.register_notification_channel(capture)
+        self.addCleanup(notifications.unregister_notification_channel, "captureobj")
+
+        def handler(ctx):
+            return [
+                notifications.SendRequest(
+                    "captureobj",
+                    "obj@example.com",
+                    "username_reminder",
+                    "Object channel subject",
+                    {"username": "objuser"},
+                )
+            ]
+
+        entry = notifications.register_notification_handler(
+            "widget.objchan",
+            handler,
+            channels=capture,
+            category="catalogue",
+            template="username_reminder",
+        )
+        self.addCleanup(notifications.unregister_notification_handler, "widget.objchan")
+        self.assertEqual(entry.channels, ("captureobj",))
+        notifications.enqueue_durable("widget.objchan", {"username": "objuser"})
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(capture.captured), 1)
+        self.assertEqual(capture.captured[0].recipient, "obj@example.com")
+        self.assertEqual(capture.captured[0].subject, "Object channel subject")
+
+        with self.assertRaises(ValueError):
+            notifications.register_notification_handler("", lambda ctx: [])
+        with self.assertRaises(TypeError):
+            notifications.register_notification_handler(
+                "widget.baditem", lambda ctx: [], channels=(object(),)
+            )
+
+    def test_non_email_intent_at_cap_stamps_done_from_its_channel_row(self):
+        capture = _CaptureChannel()
+        capture.name = "capturecap"
+        notifications.register_notification_channel(capture)
+        self.addCleanup(notifications.unregister_notification_channel, "capturecap")
+        notifications.register_notification_handler(
+            "widget.capchan",
+            lambda ctx: [
+                notifications.SendRequest(
+                    "capturecap",
+                    "cap@example.com",
+                    "username_reminder",
+                    "Cap channel subject",
+                    {"username": "capuser"},
+                )
+            ],
+            channels=("capturecap",),
+            category="catalogue",
+            template="username_reminder",
+        )
+        self.addCleanup(notifications.unregister_notification_handler, "widget.capchan")
+
+        payload = notifications.serialize_context({"username": "capuser"})
+        intent = NotificationIntent.objects.create(
+            event_type="widget.capchan",
+            channel="capturecap",
+            dedup_key=notifications._dedup_key(
+                "widget.capchan", payload, None, channel="capturecap"
+            ),
+            payload=payload,
+            attempts=5,
+            last_error="RuntimeError: down",
+        )
+        notifications.enqueue(
+            "widget.capchan", {"username": "capuser"}, channel="capturecap"
+        )
+        result = notifications.replay_pending_notification_intents()
+        self.assertEqual((result.examined, result.delivered, result.dead), (1, 1, 0))
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.DONE)
+
+    def test_legacy_shim_handler_sends_with_the_given_context(self):
+        user = self.make_user("shimbuyer")
+        order = Order.objects.create(
+            user=user,
+            full_name="Shim Buyer",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("499.99"),
+        )
+        order.order_number = f"ORD-2026-{order.pk:08d}"
+        order.save(update_fields=["order_number"])
+        notifications._EVENT_HANDLERS["order.paid"]({"order": order})
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, [user.email])
+        self.assertEqual(
+            mail.outbox[0].subject,
+            f"Your Perfume Store order {order.order_number} is confirmed",
+        )
