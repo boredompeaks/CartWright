@@ -446,6 +446,22 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 messages.ERROR,
             )
             return True
+        # #166: a queued capture is charged money not yet applied; cancelling
+        # would strand it with no refund path until the event settles.
+        if (
+            old == "pending"
+            and obj.status == "cancelled"
+            and obj.has_queued_capture()
+        ):
+            self.message_user(
+                request,
+                f"Order #{obj.pk}: cannot cancel — a captured payment is "
+                f"queued against this order and has not been applied yet. "
+                f"Wait for the queued capture to settle, then refund via "
+                f"POST /api/admin/orders/<id>/refund/ if needed.",
+                messages.ERROR,
+            )
+            return True
         if not transition_allowed(old, obj.status):
             allowed = ", ".join(sorted(ALLOWED_TRANSITIONS[old])) or "nothing"
             self.message_user(
@@ -638,6 +654,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             for order in orders
             if order.status == "pending"
             and order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES
+            and not order.has_queued_capture()
         ]
         # Money stays Decimal end to end and is quantized before rendering;
         # currencies are listed rather than assumed (the denomination is a
@@ -661,7 +678,13 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             order.status == "pending"
             and order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES
         )
-        pending = order.status == "pending" and not held
+        # #166: a queued capture is skipped like a held one, with its own reason.
+        queued = (
+            order.status == "pending"
+            and not held
+            and order.has_queued_capture()
+        )
+        pending = order.status == "pending" and not held and not queued
         # A row is skipped because it is NOT pending, and only one of those
         # reasons is "it is paid": an already-cancelled order must not be told
         # it was paid.
@@ -671,7 +694,12 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             else (
                 "(captured payment held — refund it, never cancelled here)"
                 if held
-                else "(paid, never cancelled here)"
+                else (
+                    "(captured payment queued — wait for it to settle, "
+                    "never cancelled here)"
+                    if queued
+                    else "(paid, never cancelled here)"
+                )
             )
         )
         return {
@@ -707,6 +735,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             queryset.filter(status="pending").values_list("pk", flat=True)
         )
         count = 0
+        queued_skipped = 0
         if unpaid_pks:
             with transaction.atomic():
                 # Per-row saves in one atomic block, each status re-checked
@@ -721,6 +750,11 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     # (the skipped message routes it to the refund seam)
                     # rather than cancelled as unpaid.
                     if order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES:
+                        continue
+                    # #166: a queued capture is charged money not yet applied;
+                    # skip it loudly (counted below), never cancel it.
+                    if order.has_queued_capture():
+                        queued_skipped += 1
                         continue
                     _append_status_event(
                         order,
@@ -767,10 +801,18 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             self.message_user(
                 request, f"{count} unpaid order(s) cancelled.", messages.SUCCESS
             )
-        if skipped:
+        if queued_skipped:
             self.message_user(
                 request,
-                f"{skipped} order(s) skipped — paid orders cannot be "
+                f"{queued_skipped} order(s) skipped — a captured payment is "
+                f"queued against them and has not been applied yet; wait for "
+                f"it to settle before cancelling.",
+                messages.WARNING,
+            )
+        if skipped - queued_skipped:
+            self.message_user(
+                request,
+                f"{skipped - queued_skipped} order(s) skipped — paid orders cannot be "
                 f"cancelled (refund them via "
                 f"POST /api/admin/orders/<id>/refund/).",
                 messages.WARNING,
