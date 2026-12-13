@@ -64,8 +64,9 @@ class AuditEvent(models.Model):
         SYSTEM = "system", "System"
 
     class EventType(models.TextChoices):
-        # Order lifecycle transitions. Membership here is NOT delivery:
-        # _EVENT_HANDLERS in common.notifications decides what has a handler.
+        # Built-in vocabulary constants. Membership here is NOT delivery and
+        # is no longer a field constraint: the notification registry decides
+        # what has a handler, and new registered events need no new member.
         ORDER_CREATED = "order.created", "Order created"
         ORDER_PAID = "order.paid", "Order paid"
         ORDER_SHIPPED = "order.shipped", "Order shipped"
@@ -120,9 +121,10 @@ class AuditEvent(models.Model):
         STAFF_ROLES_UPDATED = "staff.roles_updated", "Staff roles updated"
 
     category = models.CharField(max_length=20, choices=Category.choices, db_index=True)
-    event_type = models.CharField(
-        max_length=50, choices=EventType.choices, db_index=True
-    )
+    # No choices: Django choices are validation-only (no DB constraint), so
+    # relaxing them is a state-only migration and registered new events are
+    # recordable without an enum edit. EventType above stays for constants.
+    event_type = models.CharField(max_length=50, db_index=True)
     actor = models.ForeignKey(
         "auth.User",
         on_delete=models.SET_NULL,
@@ -175,16 +177,32 @@ class AuditEvent(models.Model):
     def __str__(self):
         return f"{self.created_at:%Y-%m-%d %H:%M:%S} {self.event_type}"
 
+    def get_event_type_display(self):
+        """Builtin label, or the raw value for a registered new event."""
+        return dict(self.EventType.choices).get(self.event_type, self.event_type)
+
     @classmethod
     def record(cls, event_type, actor=None, order=None, detail=None, source=None):
         """Append one event; the single sanctioned write path.
 
-        Call inside the same transaction as the side effect. ``category`` derives
-        from the dotted prefix, and the detail is sanitized here so no caller can
+        Call inside the same transaction as the side effect. ``category``
+        comes from the notification registry when the event is registered
+        there, else from the dotted prefix; an unknown prefix raises
+        ``ValueError`` loudly. The detail is sanitized here so no caller can
         bypass the scrubber.
         """
+        # Lazy: notifications imports this module, so the registry lookup
+        # cannot run at import time.
+        from common.notifications import category_for_event
+
+        category = category_for_event(event_type)
+        if category is None:
+            raise ValueError(
+                f"unknown audit event {event_type!r}: no registered category "
+                "and its prefix is not an AuditEvent.Category"
+            )
         event = cls.objects.create(
-            category=cls.Category(event_type.split(".", 1)[0]),
+            category=cls.Category(category),
             event_type=event_type,
             actor=actor if getattr(actor, "is_authenticated", False) else None,
             order=order,
@@ -237,6 +255,9 @@ class NotificationOutbox(models.Model):
 
     # An AuditEvent.EventType value; indexed because the drain query filters on it.
     event_type = models.CharField(max_length=50, db_index=True)
+    # One row per channel: dedup includes it, and this column says which
+    # channel this row delivers through. Default keeps pre-channel rows email.
+    channel = models.CharField(max_length=20, default="email", db_index=True)
     # Derived and unique, so the database enforces idempotence. TextField because
     # a length cap would truncate keys into collisions.
     dedup_key = models.TextField(unique=True)
@@ -290,6 +311,7 @@ class NotificationIntent(models.Model):
         DEAD = "dead", "Dead-lettered"
 
     event_type = models.CharField(max_length=50, db_index=True)
+    channel = models.CharField(max_length=20, default="email", db_index=True)
     dedup_key = models.TextField(unique=True)
     # Persisted and forwarded to the outbox enqueue on every attempt, so two
     # equal-value notifications for one order stay distinct (Devin #194).
