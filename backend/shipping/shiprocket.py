@@ -424,8 +424,21 @@ class ShiprocketAdapter:
                 logger.warning("shiprocket quote cache write failed", exc_info=True)
         return options
 
+    def _options_for(self, options, cod):
+        """The couriers that can carry this payment method.
+
+        A COD quote must never price off a prepaid-only courier: when COD
+        is requested only cod-capable options count, for both the
+        serviceability answer and the cheapest-pick.
+        """
+        if not cod:
+            return options
+        return [option for option in options if option["cod"]]
+
     def check_serviceability(self, pincode, weight_grams, cod=False):
-        options = self._courier_options(pincode, weight_grams, cod)
+        options = self._options_for(
+            self._courier_options(pincode, weight_grams, cod), cod
+        )
         if not options:
             return ServiceabilityResult(serviceable=False, cod_available=False)
         return ServiceabilityResult(
@@ -438,7 +451,9 @@ class ShiprocketAdapter:
         )
 
     def quote(self, pincode, weight_grams, cod=False):
-        options = self._courier_options(pincode, weight_grams, cod)
+        options = self._options_for(
+            self._courier_options(pincode, weight_grams, cod), cod
+        )
         if not options:
             raise ShippingProviderUnavailable(
                 f"shiprocket cannot service pincode {pincode!r}"
