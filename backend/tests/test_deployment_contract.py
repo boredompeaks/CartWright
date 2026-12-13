@@ -1211,7 +1211,13 @@ MONITORING_COMPOSE = "docker-compose.monitoring.yml"
 
 # cap_add allowlist: netdata needs SYS_PTRACE for host process accounting;
 # cadvisor needs SYS_ADMIN to walk host cgroupfs. Nothing else gets caps.
-CAP_ALLOWLIST = {"netdata": {"SYS_PTRACE"}, "cadvisor": {"SYS_ADMIN"}}
+CAP_ALLOWLIST = {
+    "netdata": {"SYS_PTRACE"},
+    "cadvisor": {"SYS_ADMIN"},
+    # Kuma's stock entrypoint chowns /app/data then setpriv-drops: minimum
+    # caps for it to start under cap_drop ALL (verified live).
+    "uptime-kuma": {"CHOWN", "SETUID", "SETGID"},
+}
 
 EXPECTED_ALERTS = {
     "TargetDown",
@@ -1227,7 +1233,7 @@ EXPECTED_ALERTS = {
     "HostOOMKill",
     "PostgresDown",
     "PostgresConnectionsHigh",
-    "PostgresLocksWaiting",
+    "PostgresLongTransaction",
     "PostgresDeadlocks",
     "PostgresCacheHitLow",
     "RedisDown",
@@ -1248,6 +1254,7 @@ ALERT_METRICS = {
     "HostDiskHigh": "node_filesystem_avail_bytes",
     "PostgresDown": "pg_up",
     "PostgresCacheHitLow": "pg_stat_database_blks_hit",
+    "PostgresLongTransaction": "pg_stat_activity_max_tx_duration",
     "RedisMemoryHigh": "redis_memory_used_bytes",
     "RedisEvictions": "redis_evicted_keys_total",
     "RedisLatencyHigh": "redis_latency_percentiles_usec",
@@ -1399,6 +1406,10 @@ class MonitoringOverlayContractTests(SimpleTestCase):
         self.assertIn("netdata:19999", prom)
         self.assertIn("format: [prometheus]", prom)
         self.assertIn("job_name: alertmanager", prom)
+        # Delivery wiring is separate from the scrape job (Devin #203 r2):
+        # without alerting.alertmanagers, firing alerts reach nobody.
+        self.assertIn("alertmanagers:", prom)
+        self.assertIn('targets: ["alertmanager:9093"]', prom)
 
     def test_secrets_are_env_only(self):
         raw = read(MONITORING_COMPOSE)
