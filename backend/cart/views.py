@@ -183,6 +183,22 @@ def cart_detail(request):
             cart_item = lines.filter(variant=variant).first()
             if cart_item is None:
                 cart_item = lines.filter(variant__isnull=True).first()
+            if cart_item is not None and cart_item.variant_id is None:
+                if cart_item.quantity + quantity > _cart_available(product, variant):
+                    return Response(
+                        {"error": "Not enough stock"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                # PR198-delta1: conditional adoption is atomic; a lost race re-evaluates below.
+                try:
+                    with transaction.atomic():
+                        adopted = lines.filter(
+                            pk=cart_item.pk, variant__isnull=True
+                        ).update(variant=variant)
+                except IntegrityError:
+                    adopted = False
+                if not adopted:
+                    cart_item = None
         else:
             cart_item = lines.filter(variant__isnull=True).first()
             if cart_item is None and lines.count() == 1:
@@ -311,7 +327,14 @@ def cart_item_detail(request, item_id):
 
         cart_item.quantity = quantity
         cart_item.variant = variant
-        cart_item.save()
+        try:  # PR198-delta1: a lost retarget race reads as the sequential 400 above.
+            with transaction.atomic():
+                cart_item.save()
+        except IntegrityError:
+            return Response(
+                {"error": "Product already in cart with a different variant"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         serializer = CartSerializer(cart_item.cart)
 
