@@ -448,11 +448,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             return True
         # #166: a queued capture is charged money not yet applied; cancelling
         # would strand it with no refund path until the event settles.
-        if (
-            old == "pending"
-            and obj.status == "cancelled"
-            and obj.has_queued_capture()
-        ):
+        if old == "pending" and obj.status == "cancelled" and obj.has_queued_capture():
             self.message_user(
                 request,
                 f"Order #{obj.pk}: cannot cancel — a captured payment is "
@@ -679,11 +675,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             and order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES
         )
         # #166: a queued capture is skipped like a held one, with its own reason.
-        queued = (
-            order.status == "pending"
-            and not held
-            and order.has_queued_capture()
-        )
+        queued = order.status == "pending" and not held and order.has_queued_capture()
         pending = order.status == "pending" and not held and not queued
         # A row is skipped because it is NOT pending, and only one of those
         # reasons is "it is paid": an already-cancelled order must not be told
