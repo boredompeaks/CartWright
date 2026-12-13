@@ -85,58 +85,33 @@ def sync_order_status(shipment, *, actor=None):
         order = Order.objects.select_for_update().get(pk=shipment.order_id)
         if order.status == target:
             return OrderSyncResult()
-        # Stepwise walk (F2 Devin delta): the machine refuses a direct
-        # confirmed -> delivered jump, so a first-recorded delivered scan
-        # (single webhook scan, no in-transit predecessor) steps through
-        # "shipped" first -- the same stepwise shape the admin writes --
-        # instead of leaving a delivered parcel on a confirmed order.
-        steps = [target]
-        if target == ORDER_DELIVERED and order.status == "confirmed":
-            steps = ["shipped", ORDER_DELIVERED]
-        moved_to = None
-        for step in steps:
-            if order.status == step:
-                continue
-            refusal = _refusal_for_step(order, step)
-            if refusal is not None:
-                return OrderSyncResult(refusal=refusal)
-            _apply_order_step(order, step, actor)
-            moved_to = step
-        if moved_to is None:
-            return OrderSyncResult()
-        return OrderSyncResult(moved_to=target)
+        if not transition_allowed(order.status, target):
+            return OrderSyncResult(
+                refusal=f"{order.status} -> {target} is not a legal transition"
+            )
+        failures = precondition_failures(order, target)
+        if failures:
+            return OrderSyncResult(refusal="; ".join(failures))
+        if target == ORDER_DELIVERED and not _every_parcel_delivered(order.pk):
+            return OrderSyncResult(refusal="not every parcel has been delivered")
 
-
-def _refusal_for_step(order, target):
-    """The refusal string for one sync step, or None when the step may move."""
-    if not transition_allowed(order.status, target):
-        return f"{order.status} -> {target} is not a legal transition"
-    failures = precondition_failures(order, target)
-    if failures:
-        return "; ".join(failures)
-    if target == ORDER_DELIVERED and not _every_parcel_delivered(order.pk):
-        return "not every parcel has been delivered"
-    return None
-
-
-def _apply_order_step(order, target, actor):
-    """Write one order transition (status + fulfilment + event + notify)."""
-    previous = order.status
-    order.status = target
-    # The fulfilment dimension rides every legal status change; moving
-    # status alone would leave the two out of step.
-    order.fulfilment_status = fulfilment_for_status(target)
-    # ``updated_at`` must be listed explicitly: ``auto_now`` is skipped on
-    # ``update_fields``, and a transition is a write.
-    order.save(update_fields=["status", "fulfilment_status", "updated_at"])
-    OrderStatusEvent.objects.create(
-        order=order,
-        from_status=previous,
-        to_status=target,
-        actor=actor,
-        trigger=TRIGGER_ADMIN_CHANGE_FORM,
-    )
-    notify_transition(order, previous, target)
+        previous = order.status
+        order.status = target
+        # The fulfilment dimension rides every legal status change; moving
+        # status alone would leave the two out of step.
+        order.fulfilment_status = fulfilment_for_status(target)
+        # ``updated_at`` must be listed explicitly: ``auto_now`` is skipped on
+        # ``update_fields``, and a transition is a write.
+        order.save(update_fields=["status", "fulfilment_status", "updated_at"])
+        OrderStatusEvent.objects.create(
+            order=order,
+            from_status=previous,
+            to_status=target,
+            actor=actor,
+            trigger=TRIGGER_ADMIN_CHANGE_FORM,
+        )
+        notify_transition(order, previous, target)
+    return OrderSyncResult(moved_to=target)
 
 
 # Core carrier vocabulary -> this app's shipment vocabulary (the one mapping,
@@ -284,18 +259,35 @@ def append_carrier_scan(shipment, scan):
             return None
         if SHIPMENT_STATUS_RANK[target] < SHIPMENT_STATUS_RANK[locked.status]:
             return None
-        previous = locked.status
-        locked.status = target
-        locked.save(update_fields=["status", "updated_at"])
-        event = ShipmentEvent.objects.create(
-            shipment=locked,
-            from_status=previous,
-            to_status=target,
-            actor=None,
-        )
-        shipment.status = locked.status
-        sync_order_status(shipment)
-        return event
+        # Webhook-only stepwise guard (Devin delta): a delivered scan as
+        # the FIRST recorded scan would strand the order at confirmed --
+        # the machine refuses that jump, polls skip delivered parcels,
+        # and the admin path deliberately keeps the refusal (F1 pins).
+        # The webhook path instead records the in-transit step first,
+        # exactly as a carrier scan sequence would have arrived.
+        if (
+            target == Shipment.Status.DELIVERED
+            and SHIPMENT_STATUS_RANK[locked.status]
+            < SHIPMENT_STATUS_RANK[Shipment.Status.IN_TRANSIT]
+        ):
+            _apply_scan_step(locked, shipment, Shipment.Status.IN_TRANSIT)
+        return _apply_scan_step(locked, shipment, target)
+
+
+def _apply_scan_step(locked, shipment, target):
+    """Move one locked shipment to ``target``: status, event, order sync."""
+    previous = locked.status
+    locked.status = target
+    locked.save(update_fields=["status", "updated_at"])
+    event = ShipmentEvent.objects.create(
+        shipment=locked,
+        from_status=previous,
+        to_status=target,
+        actor=None,
+    )
+    shipment.status = locked.status
+    sync_order_status(shipment)
+    return event
 
 
 def cancel_shipment_booking(shipment):
