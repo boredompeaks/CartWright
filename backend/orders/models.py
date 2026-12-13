@@ -22,6 +22,7 @@ from .state import (
     PAYMENT_STATUS_CHOICES,
     STATUS_CHOICES,
     STATUS_EVENT_TRIGGERS,
+    WEBHOOK_EVENT_CAPTURED,
     payment_transition_allowed,
     register_transition_preconditions,
     transition_allowed,
@@ -633,6 +634,15 @@ class Order(models.Model):
         result = super().save(*args, **kwargs)
         self._rebaseline_excluded_after_save(adding, update_fields)
         return result
+
+    def has_queued_capture(self):
+        """A capture webhook recorded but not yet applied (#166)."""
+        if self.pk is None:
+            return False
+        return self.payment_events.filter(
+            event_type=WEBHOOK_EVENT_CAPTURED,
+            outcome=PaymentEvent.Outcome.RECORDED,
+        ).exists()
 
     @property
     def refundable_remaining(self):
