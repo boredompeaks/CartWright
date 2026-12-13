@@ -342,6 +342,15 @@ class ErrorEnvelopeContract71Tests(ApiTestCase):
                     "unit reason",
                 )
 
+    def test_slashless_api_url_redirects_instead_of_envelope_or_raise(self):
+        # CommonMiddleware (outside the envelope middleware) owns the
+        # APPEND_SLASH redirect; strict mode must not pre-empt it with a 500.
+        for strict in (False, True):
+            with override_settings(ERROR_ENVELOPE_STRICT=strict):
+                res = self.client.get("/api/products")
+                self.assertEqual(res.status_code, 301, res.content)
+                self.assertTrue(res["Location"].endswith("/api/products/"))
+
     def test_strict_allows_handler_enveloped_and_success(self):
         self.make_product()
         with override_settings(ERROR_ENVELOPE_STRICT=True):
