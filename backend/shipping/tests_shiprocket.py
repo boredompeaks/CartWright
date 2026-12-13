@@ -2214,6 +2214,72 @@ class StuckIntentHealTests(CacheCleanTestCase):
         )
         self.assertIn("warehouse: fragile, pack extra", shipment.internal_note)
 
+    # task: PR215-delta3 -- stale markerless snapshot cannot re-claim a booked row.
+    def test_stale_snapshot_cannot_reclaim_completed_row(self):
+        from unittest import mock
+
+        from shipping import lifecycle
+        from shipping.lifecycle import claim_booking_intent, release_booking_claim
+        from shipping.provider import get_shipping_adapters
+
+        shipment = self._intent(note="booking queued", age_minutes=0)
+        with override_settings(**SR_SETTINGS):
+            adapter = get_shipping_adapters()[0]
+            self.assertTrue(claim_booking_intent(shipment, adapter))
+            self.assertTrue(release_booking_claim(shipment, adapter))
+            # Staff replace the note; the stale worker reads this snapshot,
+            # then a concurrent worker completes the booking (AWB lands,
+            # marker consumed, staff text restored verbatim as the note).
+            Shipment.objects.filter(pk=shipment.pk).update(
+                internal_note="warehouse: fragile, pack extra"
+            )
+            real_fresh = lifecycle._fresh_booking_row
+
+            def stale_read(pk):
+                row = real_fresh(pk)
+                Shipment.objects.filter(pk=pk).update(
+                    tracking_number="SR-DONE",
+                    provider_order_id="9935",
+                    internal_note=row[0],
+                )
+                return row
+
+            with mock.patch.object(
+                lifecycle, "_fresh_booking_row", side_effect=stale_read
+            ):
+                self.assertFalse(claim_booking_intent(shipment, adapter))
+            shipment.refresh_from_db()
+            self.assertEqual(shipment.tracking_number, "SR-DONE")
+            self.assertEqual(shipment.internal_note, "warehouse: fragile, pack extra")
+
+    # task: PR215-delta3 -- a dead-lettered row stays unclaimable.
+    def test_dead_lettered_row_claim_refused_despite_staff_edit(self):
+        from shipping.lifecycle import claim_booking_intent
+        from shipping.provider import get_shipping_adapters
+        from shipping.tasks import book_shipment_task
+
+        shipment = self._intent(
+            note="booking queued\nbooking failed: ShippingProviderRefused: bad",
+            age_minutes=0,
+        )
+        transport = FakeTransport([])
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+            adapter = get_shipping_adapters()[0]
+            self.assertFalse(claim_booking_intent(shipment, adapter))
+            with self.assertLogs("shipping.tasks", level="WARNING"):
+                self.assertEqual(book_shipment_task.run(shipment.pk), shipment.pk)
+            self.assertEqual(transport.calls, [])
+            shipment.refresh_from_db()
+            self.assertIn("booking failed:", shipment.internal_note)
+            self.assertNotIn("booking in progress", shipment.internal_note)
+            # Staff append must not resurrect the dead-lettered row.
+            Shipment.objects.filter(pk=shipment.pk).update(
+                internal_note=shipment.internal_note + "\nplease recheck"
+            )
+            self.assertFalse(claim_booking_intent(shipment, adapter))
+            shipment.refresh_from_db()
+            self.assertNotIn("booking in progress", shipment.internal_note)
+
 
 class BlockingQuoteAdapter:
     """Quote blocks mid-checkout so a probe can try the cart lock (PR215-delta1)."""
