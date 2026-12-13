@@ -183,6 +183,53 @@ class QueuedCaptureCancelGuardTests(WebhookTestCase):
         self.assertEqual(order.status, "pending")
         self.assertIsNone(order.cancelled_at)
 
+    def test_stale_payment_resync_does_not_crash_a_passing_save(self):
+        # Devin #199 round 2: syncing payment_status onto the form instance
+        # must re-baseline the gateway-field guard, or a passing save 500s.
+        from django.contrib.admin import site as admin_site
+        from django.contrib.messages.storage.fallback import FallbackStorage
+        from django.test import RequestFactory
+        from django.utils import timezone
+
+        order = self.make_pending_order()
+        stale = Order.objects.get(pk=order.pk)
+        fresh = Order.objects.get(pk=order.pk)
+        fresh.status = "confirmed"
+        fresh.payment_status = "captured"
+        fresh.razorpay_payment_id = "pay_STALE166B"
+        fresh.paid_at = timezone.now()
+        fresh.save(
+            update_fields=["status", "payment_status", "razorpay_payment_id", "paid_at"]
+        )
+
+        order_admin = OrderAdmin(Order, admin_site)
+        request = RequestFactory().post(f"/admin/orders/order/{order.id}/change/")
+        request.user = self.make_staff("staleboss166b")
+        request.session = {}
+        request._messages = FallbackStorage(request)
+        form = order_admin.get_form(request, stale)(
+            data={
+                "user": stale.user_id,
+                "full_name": stale.full_name,
+                "phone": stale.phone,
+                "address": stale.address,
+                "city": stale.city,
+                "state": stale.state,
+                "pincode": stale.pincode,
+                "status": "confirmed",
+                "items-TOTAL_FORMS": "0",
+                "items-INITIAL_FORMS": "0",
+                "items-MIN_NUM_FORMS": "0",
+                "items-MAX_NUM_FORMS": "1000",
+            },
+            instance=stale,
+        )
+        self.assertTrue(form.is_valid(), form.errors)
+        order_admin.save_model(request, form.instance, form, change=True)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "captured")
+
     def test_bulk_cancel_skips_queued_and_cancels_sibling(self):
         queued = self.make_pending_order()
         self._queue_capture(queued, "evt_Q166_BULK")
