@@ -329,8 +329,73 @@ class AuditEventAuditLogReadTests(ApiTestCase):
         ]
         # Prove the tie is real: identical created_at, so only -id orders them.
         self.assertEqual(len({e.created_at for e in events}), 1)
-        _, pks = self._page_pks()
+        # PR196-delta1: planner can satisfy a bare -created_at from the DESC
+        # index, so pin the view's compiled ORDER BY, not just returned rows.
+        with CaptureQueriesContext(connection) as captured:
+            _, pks = self._page_pks()
         self.assertEqual(pks, [e.pk for e in reversed(events)])
+        order_clauses = [
+            q["sql"].split("ORDER BY", 1)[1]
+            for q in captured.captured_queries
+            if "common_auditevent" in q["sql"] and "ORDER BY" in q["sql"]
+        ]
+        self.assertTrue(order_clauses)
+        clause = order_clauses[0]
+        self.assertIn('"common_auditevent"."created_at" DESC', clause)
+        self.assertIn('"common_auditevent"."id" DESC', clause)
+        self.assertLess(
+            clause.index('"common_auditevent"."created_at" DESC'),
+            clause.index('"common_auditevent"."id" DESC'),
+        )
+
+    def test_meta_index_matches_audit_page_ordering(self):
+        # Schema contract for ops.views.audit_log's order_by("-created_at", "-id").
+        indexes = {tuple(idx.fields): idx.name for idx in AuditEvent._meta.indexes}
+        self.assertEqual(
+            indexes.get(("-created_at", "-id")), "auditevent_created_id_idx"
+        )
+
+    def test_ordering_across_created_ties_and_instants(self):
+        noon = timezone.now().replace(hour=12, minute=0, second=0, microsecond=0)
+        earlier = noon - timedelta(hours=1)
+        old_first = self._record_at(
+            earlier, AuditEvent.EventType.CATALOGUE_CREATED, self.admin_user
+        )
+        old_second = self._record_at(
+            earlier, AuditEvent.EventType.CATALOGUE_CREATED, self.admin_user
+        )
+        new_first = self._record_at(
+            noon, AuditEvent.EventType.CATALOGUE_CREATED, self.admin_user
+        )
+        new_second = self._record_at(
+            noon, AuditEvent.EventType.CATALOGUE_CREATED, self.admin_user
+        )
+        _, pks = self._page_pks()
+        self.assertEqual(
+            pks, [new_second.pk, new_first.pk, old_second.pk, old_first.pk]
+        )
+
+    def test_logentry_only_rows_excluded_while_auditevent_shown(self):
+        # Functional pin for the documented decision (#186): AuditEvent is the
+        # sole source; LogEntry-only rows are a separate ledger, not shown.
+        event = AuditEvent.record(
+            AuditEvent.EventType.CATALOGUE_CREATED,
+            actor=self.admin_user,
+            detail={"object_repr": "DecisionRose"},
+        )
+        LogEntry.objects.log_actions(
+            self.admin_user.pk,
+            [self.admin_user],
+            CHANGE,
+            change_message=json.dumps(
+                [{"changed": {"fields": ["LogEntryOnlyMarker186"]}}]
+            ),
+        )
+        page, pks = self._page_pks()
+        self.assertEqual(pks, [event.pk])
+        self.assertEqual(page.context["entries"].paginator.count, 1)
+        self.assertContains(page, "DecisionRose")
+        self.assertNotContains(page, "LogEntryOnlyMarker186")
 
     def test_actor_is_fetched_with_the_page(self):
         AuditEvent.record(AuditEvent.EventType.CATALOGUE_CREATED, actor=self.admin_user)

@@ -162,6 +162,13 @@ class AuditEvent(models.Model):
 
     class Meta:
         ordering = ("-created_at",)
+        # Backs the audit page's order_by("-created_at", "-id") pagination
+        # (ops.views.audit_log) without a per-view sort; -id breaks ties.
+        indexes = [
+            models.Index(
+                fields=["-created_at", "-id"], name="auditevent_created_id_idx"
+            )
+        ]
         verbose_name = "Audit event"
         verbose_name_plural = "Audit events"
 
