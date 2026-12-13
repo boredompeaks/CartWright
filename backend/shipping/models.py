@@ -1,8 +1,8 @@
 """Shipping methods, their rates, and the parcels that leave on them.
 
 A method is what a customer picks and a rate is what it costs for one
-geography; weight-based rates are deliberately absent because the catalogue
-has no weight column, only ``size``.
+geography; weight-based rates are deliberately absent (checkout still prices
+from these static rates), while parcel weights feed carrier bookings only.
 """
 
 from urllib.parse import urlsplit
@@ -262,6 +262,37 @@ class Shipment(models.Model):
         max_length=20,
         choices=Status.choices,
         default=Status.LABEL_CREATED,
+    )
+
+    # Adapter-written booking facts (shipping.provider seam); all NULLable so
+    # manual/admin parcels stay exactly as before. ``tracking_number`` above
+    # remains the AWB a carrier tracks by.
+    provider_order_id = models.CharField(
+        max_length=100,
+        null=True,
+        blank=True,
+    )
+
+    label_url = models.URLField(
+        max_length=300,
+        null=True,
+        blank=True,
+    )
+
+    # Snapshot of the collectable amount for a COD parcel, frozen at booking.
+    cod_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+
+    # What the carrier actually charged, when it later reports one.
+    actual_cost = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
     )
 
     # NULL until a carrier commits to a date — a fact, not a sentinel date.
