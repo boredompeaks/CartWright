@@ -137,6 +137,52 @@ class QueuedCaptureCancelGuardTests(WebhookTestCase):
         self.assertEqual(order.status, "pending")
         self.assertIsNone(order.cancelled_at)
 
+    def test_change_form_resyncs_stale_payment_status_under_lock(self):
+        # Devin #199-1 follow-through: a form instance loaded before the
+        # capture landed must be re-read under the lock, not trusted.
+        from django.contrib.admin import site as admin_site
+        from django.contrib.messages.storage.fallback import FallbackStorage
+        from django.test import RequestFactory
+        from django.utils import timezone
+
+        order = self.make_pending_order()
+        stale = Order.objects.get(pk=order.pk)
+        fresh = Order.objects.get(pk=order.pk)
+        fresh.payment_status = "captured"
+        fresh.razorpay_payment_id = "pay_STALE166"
+        fresh.paid_at = timezone.now()
+        fresh.save(update_fields=["payment_status", "razorpay_payment_id", "paid_at"])
+        self.assertEqual(stale.payment_status, "pending")
+
+        order_admin = OrderAdmin(Order, admin_site)
+        request = RequestFactory().post(f"/admin/orders/order/{order.id}/change/")
+        request.user = self.make_staff("staleboss166")
+        request.session = {}
+        request._messages = FallbackStorage(request)
+        form = order_admin.get_form(request, stale)(
+            data={
+                "user": stale.user_id,
+                "full_name": stale.full_name,
+                "phone": stale.phone,
+                "address": stale.address,
+                "city": stale.city,
+                "state": stale.state,
+                "pincode": stale.pincode,
+                "status": "cancelled",
+                "items-TOTAL_FORMS": "0",
+                "items-INITIAL_FORMS": "0",
+                "items-MIN_NUM_FORMS": "0",
+                "items-MAX_NUM_FORMS": "1000",
+            },
+            instance=stale,
+        )
+        self.assertTrue(form.is_valid(), form.errors)
+        order_admin.save_model(request, form.instance, form, change=True)
+        self.assertEqual(form.instance.payment_status, "captured")
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertIsNone(order.cancelled_at)
+
     def test_bulk_cancel_skips_queued_and_cancels_sibling(self):
         queued = self.make_pending_order()
         self._queue_capture(queued, "evt_Q166_BULK")
