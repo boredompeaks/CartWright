@@ -2,12 +2,28 @@
 
 A DRF exception handler envelops exception responses at the source, and middleware
 rewrites the ad-hoc ``Response({"error": ...})`` returns no handler sees.
+
+Strict mode (``ERROR_ENVELOPE_STRICT``, #71 step 1): when enabled the middleware
+raises instead of rewriting, so a test that exercises an ad-hoc error return
+fails loudly at the view site rather than being silently repaired. Production
+defaults to rewriting until every site raises a DRF exception (steps 2-3).
 """
 
 import json
+import logging
 
+from django.conf import settings
+from django.urls import Resolver404, resolve
 from rest_framework.utils.encoders import JSONEncoder
 from rest_framework.views import exception_handler as drf_exception_handler
+
+logger = logging.getLogger(__name__)
+
+
+class NonEnvelopeErrorResponse(RuntimeError):
+    """Strict mode: a view returned a non-envelope error the middleware would
+    have to rewrite. Raised instead of rewriting so the site gets fixed."""
+
 
 # Status-family labels, not causes: clients can branch without parsing text.
 _STATUS_CODE_LABELS = {
@@ -47,7 +63,7 @@ def error_envelope_exception_handler(exc, context):
     if response is None:
         return None
     body = response.data
-    if isinstance(body, dict) and _is_error_payload(body):
+    if isinstance(body, dict) and _is_error_payload(body) and not _is_envelope(body):
         response.data = _envelope(body, response.status_code)
     return response
 
@@ -73,6 +89,20 @@ def _envelope(body, status_code):
     }
 
 
+def _would_redirect_with_slash(request):
+    """True when CommonMiddleware (outside this one) will turn this 404 into
+    an APPEND_SLASH redirect: enveloping or raising here would pre-empt it."""
+    if not getattr(settings, "APPEND_SLASH", True):
+        return False
+    if request.path.endswith("/"):
+        return False
+    try:
+        resolve(request.path + "/")
+    except Resolver404:
+        return False
+    return True
+
+
 def _json_dict_body(response):
     """The response's JSON-object payload, or None when the body is not one."""
     data = getattr(response, "data", None)
@@ -94,21 +124,54 @@ class ErrorEnvelopeMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
-        return self._envelop(self.get_response(request))
+        return self._envelop(self.get_response(request), request)
 
-    def _envelop(self, response):
+    def _envelop(self, response, request=None):
         if response.status_code < 400:
             return response
         body = _json_dict_body(response)
-        if body is None or not _is_error_payload(body) or _is_envelope(body):
+        if body is not None and _is_envelope(body):
             return response
-        enveloped = _envelope(body, response.status_code)
+        if body is not None and _is_error_payload(body):
+            enveloped = _envelope(body, response.status_code)
+            return self._apply(response, enveloped, request, "ad-hoc error body")
+        if (
+            response.status_code == 404
+            and request is not None
+            and request.path.startswith("/api/")
+            and not _would_redirect_with_slash(request)
+        ):
+            # Unmatched /api/ route: Django's HTML 404 never reaches a view or
+            # the DRF handler, so synthesise the envelope here (cross-cutting,
+            # kept even after the ad-hoc rewrite branch is deleted).
+            enveloped = _envelope({"detail": "Not found."}, response.status_code)
+            return self._apply(response, enveloped, request, "unmatched API route")
+        return response
+
+    def _apply(self, response, enveloped, request, reason):
+        if getattr(settings, "ERROR_ENVELOPE_STRICT", False):
+            where = (
+                f"{request.method} {request.path}"
+                if request is not None
+                else "<no request>"
+            )
+            logger.error(
+                "Strict error envelope: %s would rewrite %s (status %s)",
+                reason,
+                where,
+                response.status_code,
+            )
+            raise NonEnvelopeErrorResponse(
+                f"Non-envelope error response from {where}: {reason} "
+                f"(status {response.status_code}); raise a DRF exception instead"
+            )
         # Django rendered before this chain ran, so the wire is
         # ``response.content``; rewriting .data alone would leave it raw.
         # Compact separators match DRF's JSONRenderer.
         response.content = json.dumps(
             enveloped, cls=JSONEncoder, separators=(",", ":")
         ).encode(response.charset or "utf-8")
+        response["Content-Type"] = "application/json"
         if getattr(response, "data", None) is not None:
             # Keep the DRF payload in step for in-process readers of .data.
             response.data = enveloped

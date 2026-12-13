@@ -1,3 +1,11 @@
+[project]
+name = "cartwright-backend"
+version = "0.1.0"
+description = "Cartwright headless commerce core - Django/DRF backend"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Business Source License 1.1 (see LICENSE at the repository root)" }
+
 # Ruff configuration -- lint AND format, one file (GATE-1, owner directive
 # 2026-10-04). `ruff format` is the formatter of record for this tree from this
 # commit on: Black's opinion is still measured (see the GATE-1 row in
@@ -25,7 +33,7 @@ line-length = 88
 # cannot even read one of the docs --
 #   ruff format --check .  -> exit 2
 #   io: stream did not contain valid UTF-8
-#   --> docs/run/section-22.md:1:1        (byte 0x97 at offset 5618)
+#   --> ~/archive/cartwright-docs-2026-12-13/backend/docs/run/section-22.md        (byte 0x97 at offset 5618)
 # A gate that dies on an invalid-UTF-8 blob can never be green, and rewriting
 # prose is outside this commit's declared scope: docs/ byte integrity is a
 # separate gate (scripts/doc_claims.py, whose baseline covers
@@ -79,12 +87,18 @@ ignore = ["E501"]
 [tool.mypy]
 # mypy, scoped and incremental (TIER-2, item 4).
 #
-# SCOPE, and it is deliberate: `common/` plus `orders/state.py` only. Two files
-# carry the RBAC capability maps and the order lifecycle machine -- the two
+# SCOPE, and it is deliberate: `common/` plus `orders/state.py` and the
+# money-path order modules enumerated in backend-tests.yml (#87; the list
+# lives only there, so CI and local runs cannot diverge). Two files carry
+# the RBAC capability maps and the order lifecycle machine -- the two
 # places where a wrong value is a security or money defect rather than a
 # cosmetic one -- and `orders/state.py` is additionally the file the weekly
-# mutation job targets (`paths_to_mutate` above), so a type error there is an
+# mutation job targets (`paths_to_mutate` below), so a type error there is an
 # error in the code the mutation gate is already reasoning about.
+# `orders/admin.py` is the one orders module still excluded: its
+# capability_map override conflicts with the frozenset-typed base attribute
+# in common/permissions.py (30 errors at #87 baseline), a type-design fix
+# for a follow-up, not a typing-slice annotation.
 #
 # This is a SCOPE, not a claim that the rest of the tree is typed. Turning
 # mypy loose on all of backend/ is a different and much larger piece of work;
@@ -144,9 +158,9 @@ warn_unused_configs = true
 # values are sets of two-tuples elsewhere in the file, while this call site
 # passes a bare `set()` default and joins the result with ", " -- so the
 # annotation is a stale inference from a DIFFERENT use of the same constant,
-# not a runtime fault. `orders/models.py` is also outside this task's declared
-# scope; correcting an unrelated module's inference is the follow-up that
-# `django-stubs` would settle properly.
+# not a runtime fault. `orders/models.py` is in the #87 scope now, but
+# correcting this unrelated module's stale inference is the follow-up that
+# `django-stubs` would settle properly, so the suppression stays.
 [[tool.mypy.overrides]]
 module = ["common.saved_filters", "orders.models"]
 # `attr-defined` = the missing-superclass-member report above. `misc` =

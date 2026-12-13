@@ -87,7 +87,12 @@ suite with coverage and saves the artifact the changelog gate requires).
 
 ## Licensing
 
-This guide is license-independent by the owner's decision: it grants no
-license and requires none to follow. The repository's licensing question
-remains open and owner-owned, recorded in `backend/docs/decisions.md`; no
-contributor agreement stands between you and a pull request.
+The work is source-available under the Business Source License 1.1 - see
+`LICENSE` for the terms and `LICENSING.md` for the plain-language summary. It
+is not OSI open source until each version's Change Date, when it converts to
+Apache 2.0.
+
+Contributions are accepted under the same terms; no separate contributor
+agreement stands between you and a pull request. If you contribute on behalf
+of an agency or a hosted service, read the Additional Use Grant in `LICENSE`
+first.

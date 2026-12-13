@@ -12,7 +12,7 @@ the committed artifact `scripts/figures/P0-2.json`
 (printed by `scripts/changelog_figures.py floor --task P0-2`, measured
 2026-10-23 on both engines of the two-engine floor, the PostgreSQL leg against
 lane B's `pg2b` container). The promoted PR #48 CI run (backend-tests
-`39961186676`, recorded in `backend/docs/run/BUILD-QUEUE.md`) reported the same
+`39961186676`, recorded in `~/archive/cartwright-docs-2026-12-13/backend/docs/run/BUILD-QUEUE.md`) reported the same
 2468 tests and 2 expected failures at 99.83% on its Linux leg; the earlier
 promotion's row attributes that 0.01 point difference to host-conditional
 branches rather than code drift:

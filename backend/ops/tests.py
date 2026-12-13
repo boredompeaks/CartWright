@@ -110,6 +110,24 @@ class HealthEndpointTests(ApiTestCase):
         self.assertEqual(data["low_stock"], 0)
         self.assertEqual(data["out_of_stock"], 0)
 
+    def test_health_shipping_operational_error_is_degraded_not_500(self):
+        # PR201-delta2: fresh DB has no shipping table; OperationalError only, others stay loud.
+        from unittest.mock import patch
+
+        from django.db import OperationalError
+
+        with patch(
+            "ops.services._shipping_configured",
+            side_effect=OperationalError("no such table: shipping_shippingmethod"),
+        ):
+            data = get_health()
+        self.assertFalse(data["checks"]["shipping_configured"])
+        with patch(
+            "ops.services._shipping_configured", side_effect=RuntimeError("boom")
+        ):
+            with self.assertRaises(RuntimeError):
+                get_health()
+
     def _outbox_row(self, due_seconds_ago=0, status="pending", tag="row"):
         from common.models import NotificationOutbox
 

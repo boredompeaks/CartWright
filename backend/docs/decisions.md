@@ -158,12 +158,12 @@ rows, reservation holds, webhook reconciliation/signatures), coupon
 idempotency + over-limit audit, guest-checkout refusal, cart/session model,
 RBAC matrix, error envelope, throttles, notifications outbox, media upload
 validation — plus regression checks for F1-F8. Full attack catalog lives in
-`backend/docs/run/BUILD-QUEUE.md` Phase T.
+`~/archive/cartwright-docs-2026-12-13/backend/docs/run/BUILD-QUEUE.md` Phase T.
 
 ## 2026-10-15 — Queue approvals (owner)
 
 - Phased build queue: **APPROVED ("lgtm")** with the load-target override
-  above. Written to `backend/docs/run/BUILD-QUEUE.md`.
+  above. Written to `~/archive/cartwright-docs-2026-12-13/backend/docs/run/BUILD-QUEUE.md`.
 - Docs plan: (a) slim spec-run-state, (c) freshness pass, (b) changes.md
   rotation at the next promotion boundary, (d) opportunistic comment trim +
   conventions rule: **APPROVED**.
@@ -190,3 +190,47 @@ movements in `backend/orders/inventory.py` with OrderItem snapshots — is a
 product feature and is deliberately not invented here; SPEC-6-13 remains its
 owner. Reversing the decision is one line in the admin (delete the `exclude`)
 once variant stock becomes enforceable end to end.
+
+---
+
+## 2026-12-12 — License decided: Business Source License 1.1 → Apache 2.0
+
+- **Decision (owner):** license the work under **BSL 1.1** with **Apache 2.0**
+  as the Change License, superseding the deferred license decision of
+  2026-10-15. Owner rationale: an OSI license at launch gives away the
+  revenue surface, since agencies can clone and redeploy the work; BSL keeps
+  the code source-available while charging for the uses that build a business
+  on it.
+- **Files:** root `LICENSE` (the BSL text with the owner's parameters) and
+  `LICENSING.md` (plain-language summary). Licensed Work is named
+  **Cartwright** in the license parameters; the repository/product rename is a
+  separate, still-pending gate.
+- **Additional Use Grant:** non-production use free; one live storefront for
+  an individual/single-brand merchant free up to INR 2,00,000 (or USD 2,500)
+  GMV and 100 orders per calendar month; agency/client deployment, hosted or
+  multi-tenant SaaS, and production above those limits require a commercial
+  license (contact in `LICENSE`).
+- **Change Date:** four years from each version's first public availability
+  under BSL, after which that version is Apache 2.0.
+- **Not OSI open source** until the Change Date. Public messaging must say
+  "source-available", never "open source".
+
+---
+
+## 2026-12-13 - Packaging, versioning and release automation
+
+- **Distribution:** the container image is the product; `cartwright-cli` is a
+  thin, dependency-free PyPI launcher (`pip install cartwright-cli`; the PyPI
+  name `cartwright` is occupied). No SDK is published - the REST contract is
+  the interface.
+- **SemVer:** `VERSION` is canonical; `0.y.z` allows breaking minors, `1.0.0`
+  means the v1 contract is stable. First tag is `v0.1.0`; `0.2.0` is reserved
+  for the breaking rename train.
+- **Tagging:** annotated `vX.Y.Z` tags on promoted commits. `release.yml`
+  publishes `vX.Y.Z`, `vX.Y`, `sha-<full>` and `latest` (stable only, newest) and
+  creates the GitHub Release from the tag message.
+- **Compose:** `CARTWRIGHT_IMAGE` overrides the image; the default stays the
+  locally built legacy tag until the infrastructure rename.
+- **Ledger cutover:** `changes.md` was closed at 2,184 lines and restarted;
+  the old ledger is recoverable at `04a8bce` and in the local archive. The
+  byte baseline was re-recorded with the gate's `--update-baseline`.

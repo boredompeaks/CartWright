@@ -24,7 +24,7 @@ distinguish "no such payment" (a claim mismatch) from "provider down"
 import hashlib
 import hmac
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import razorpay
 from django.conf import settings
@@ -407,7 +407,7 @@ class RazorpayAdapter:
 # shape-checked in settings, and importing an operator-supplied module there
 # would run arbitrary code before Django's app registry exists. The cache is
 # keyed by the dotted path so an override resolves its own adapter.
-_adapter_cache = {}
+_adapter_cache: dict[str, Any] = {}
 
 
 def get_provider_adapter():
