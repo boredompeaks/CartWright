@@ -10,7 +10,7 @@ import logging
 from dataclasses import dataclass
 
 from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 
 from orders.events import notify_transition
@@ -354,6 +354,8 @@ def _parse_booking_note(note):
 
     task: PR215-delta2 -- the first marker line wins; every other line is
     staff text that claim/heal transitions must preserve, never exact-match.
+    PR215-delta3 limit: erasing a needs_attention marker is indistinguishable
+    from a staff note without a marker column.
     """
     lines = (note or "").splitlines()
     for index, line in enumerate(lines):
@@ -403,6 +405,9 @@ def claim_booking_intent(shipment, adapter):
     if fresh_row is None:
         return False
     fresh, fresh_tracking, fresh_provider_order_id = fresh_row
+    # task: PR215-delta3 -- a dead-letter anywhere in the note refuses claim.
+    if "booking failed:" in (fresh or ""):
+        return False
     state, _state_code, staff = _parse_booking_note(fresh)
     # task: PR215-delta2 -- no marker on a live intent row means staff
     # replaced the note; still queued, their text kept as staff_text. The
@@ -411,10 +416,11 @@ def claim_booking_intent(shipment, adapter):
     if state != "queued" and not (state is None and is_intent_row):
         return False
     note = _booking_note(_booking_in_progress_note(code), staff)
-    # PR215-delta2: bump updated_at so heal's stale window starts at claim.
-    claimed = Shipment.objects.filter(pk=shipment.pk, internal_note=fresh).update(
-        internal_note=note, updated_at=timezone.now()
-    )
+    # task: PR215-delta3 -- CAS requires live intent shape, so a stale
+    # markerless snapshot cannot re-claim a row booked since its read.
+    claimed = Shipment.objects.filter(
+        pk=shipment.pk, internal_note=fresh, tracking_number=F("provider_order_id")
+    ).update(internal_note=note, updated_at=timezone.now())
     if claimed:
         shipment.internal_note = note
     return bool(claimed)
