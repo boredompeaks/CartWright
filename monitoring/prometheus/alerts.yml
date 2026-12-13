@@ -197,13 +197,17 @@ groups:
           summary: "Container {{ $labels.id }} was OOM-killed"
           action: "The container hit its own limit (or the box's). Raise the cap only if the service is innocent; monitoring caps are deliberate."
 
-      - alert: ContainerRestartLoop
-        expr: changes(container_start_time_seconds[15m]) > 1
-        for: 5m
+      # NOTE: container_start_time_seconds is Docker's Created timestamp --
+      # restart-policy restarts do not change it, so changes() on it can
+      # never see a crash loop. container_last_seen staleness is the real
+      # signal: a container that vanishes stops being scraped.
+      - alert: ContainerVanished
+        expr: (time() - max_over_time(container_last_seen{id!=""}[10m])) > 300
+        for: 0m
         labels: { severity: warning }
         annotations:
-          summary: "Container {{ $labels.id }} restarted more than once in 15m"
-          action: "docker logs for the restart reason; a crash-looping app container is a rollback candidate via deploy_guard.sh."
+          summary: "Container {{ $labels.id }} disappeared over 5m ago (crash-loop or removed)"
+          action: "docker ps -a / docker logs identify it; a crash-looping app container is a rollback candidate via deploy_guard.sh."
 
   - name: cartwright-recording
     interval: 30s

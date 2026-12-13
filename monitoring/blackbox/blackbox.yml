@@ -5,6 +5,10 @@ modules:
     http:
       preferred_ip_protocol: ip4
       valid_status_codes: [200]
+      # Operator: uncomment and set Host to the first DJANGO_ALLOWED_HOSTS
+      # entry, or /health/ answers 400 to the probe's Host: backend.
+      # headers:
+      #   Host: "shop.example.test"
 
   tcp_connect:
     prober: tcp

@@ -44,7 +44,12 @@ scrape_configs:
       - targets: ["redis-exporter:9121"]
 
   # HTTP uptime: backend /health/ on the app network (probed by blackbox,
-  # which is dual-homed), plus the public storefront.
+  # which is dual-homed onto it), plus the public storefront. UAT note:
+  # with CARTWRIGHT_APP_NETWORK=perfume-net the `backend` alias exists only
+  # if the UAT backend was composed onto that network under that service
+  # name -- otherwise replace it with the UAT backend's container name.
+  # /health/ also needs a Host the app allows: set headers.Host in the
+  # blackbox http module to the first DJANGO_ALLOWED_HOSTS entry.
   - job_name: blackbox-http
     metrics_path: /probe
     params:
