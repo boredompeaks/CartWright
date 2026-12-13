@@ -304,6 +304,83 @@ class SyntheticEventRegistrationTests(ApiTestCase):
         intent.refresh_from_db()
         self.assertEqual(intent.status, NotificationIntent.Status.DONE)
 
+    def test_preupgrade_legacy_keys_replay_without_duplicate(self):
+        # Literal pre-F0 key formula (no channel member), as written before
+        # 0018: replay below and at the cap must match the existing row.
+        import json
+
+        def legacy_key(event_type, payload):
+            identity = {
+                "event_type": str(event_type),
+                "payload": payload,
+                "occurrence": None,
+            }
+            return json.dumps(
+                identity, sort_keys=True, default=str, separators=(",", ":")
+            )
+
+        intents = []
+        for attempts in (1, 5):
+            payload = notifications.serialize_context({"note": f"legacy-{attempts}"})
+            key = legacy_key("order.shipped", payload)
+            NotificationOutbox.objects.create(
+                event_type="order.shipped", dedup_key=key, payload=payload
+            )
+            intents.append(
+                NotificationIntent.objects.create(
+                    event_type="order.shipped",
+                    dedup_key=key,
+                    payload=payload,
+                    attempts=attempts,
+                    last_error="RuntimeError: down",
+                )
+            )
+        result = notifications.replay_pending_notification_intents()
+        self.assertEqual((result.examined, result.delivered, result.dead), (2, 2, 0))
+        self.assertEqual(NotificationOutbox.objects.count(), 2)
+        for intent in intents:
+            intent.refresh_from_db()
+            self.assertEqual(intent.status, NotificationIntent.Status.DONE)
+
+    def test_channel_db_default_covers_inserts_omitting_channel(self):
+        from django.db import connection
+        from django.utils import timezone as tz
+
+        now = tz.now()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO common_notificationoutbox"
+                " (event_type, dedup_key, payload, status, created_at,"
+                " expires_at, attempts, next_attempt_at, last_error)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                [
+                    "order.paid",
+                    "dbdefault-outbox",
+                    "{}",
+                    "pending",
+                    now,
+                    now,
+                    0,
+                    now,
+                    "",
+                ],
+            )
+            cursor.execute(
+                "INSERT INTO common_notificationintent"
+                " (event_type, dedup_key, payload, status, attempts,"
+                " last_error, created_at, updated_at)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                ["order.paid", "dbdefault-intent", "{}", "pending", 0, "", now, now],
+            )
+        self.assertEqual(
+            NotificationOutbox.objects.get(dedup_key="dbdefault-outbox").channel,
+            "email",
+        )
+        self.assertEqual(
+            NotificationIntent.objects.get(dedup_key="dbdefault-intent").channel,
+            "email",
+        )
+
     def test_legacy_shim_handler_sends_with_the_given_context(self):
         user = self.make_user("shimbuyer")
         order = Order.objects.create(

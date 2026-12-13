@@ -256,8 +256,11 @@ class NotificationOutbox(models.Model):
     # An AuditEvent.EventType value; indexed because the drain query filters on it.
     event_type = models.CharField(max_length=50, db_index=True)
     # One row per channel: dedup includes it, and this column says which
-    # channel this row delivers through. Default keeps pre-channel rows email.
-    channel = models.CharField(max_length=20, default="email", db_index=True)
+    # channel this row delivers through. db_default keeps inserts from the
+    # previous backend (which names no channel) working during rollout.
+    channel = models.CharField(
+        max_length=20, default="email", db_default="email", db_index=True
+    )
     # Derived and unique, so the database enforces idempotence. TextField because
     # a length cap would truncate keys into collisions.
     dedup_key = models.TextField(unique=True)
@@ -311,7 +314,9 @@ class NotificationIntent(models.Model):
         DEAD = "dead", "Dead-lettered"
 
     event_type = models.CharField(max_length=50, db_index=True)
-    channel = models.CharField(max_length=20, default="email", db_index=True)
+    channel = models.CharField(
+        max_length=20, default="email", db_default="email", db_index=True
+    )
     dedup_key = models.TextField(unique=True)
     # Persisted and forwarded to the outbox enqueue on every attempt, so two
     # equal-value notifications for one order stay distinct (Devin #194).
