@@ -13,6 +13,7 @@ from .views import (
     MFATrustDeviceView,
     RefreshView,
     StorefrontLoginView,
+    WishlistViewSet,
     forgot_username,
     register,
     request_password_reset,
@@ -63,5 +64,15 @@ urlpatterns = [
             }
         ),
         name="address-detail",
+    ),
+    path(
+        "wishlist/",
+        WishlistViewSet.as_view({"get": "list", "post": "create"}),
+        name="wishlist-list",
+    ),
+    path(
+        "wishlist/<int:pk>/",
+        WishlistViewSet.as_view({"delete": "destroy"}),
+        name="wishlist-detail",
     ),
 ]
