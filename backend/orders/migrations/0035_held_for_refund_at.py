@@ -4,6 +4,9 @@
 # orders without a marker stay NULL. Fresh deploys have no markers (near-moot,
 # still correct). Reverse of the data step is a no-op: the column drop in the
 # schema reverse removes the evidence either way.
+# Runbook (#66 slice): pause capture writers (verify + webhooks + workers)
+# while migrate runs, as with 0019 - held binds the old backend writes after
+# this backfill would carry audit evidence the new ts column cannot see.
 
 from django.db import migrations, models
 

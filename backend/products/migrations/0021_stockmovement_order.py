@@ -1,8 +1,11 @@
 # task: #66 slice — sale evidence moves from note matching to an FK.
 # Backfill: SALE rows whose note is exactly "Order #<id>" (the sale writer's
-# display text) gain that order FK; unparseable or dangling notes stay NULL.
-# Fresh deploys backfill nothing (near-moot, still correct). Reverse of the
-# data step is a no-op: the schema reverse drops the column either way.
+# display text, canonical unpadded decimal) gain that order FK; unparseable,
+# zero-padded, or dangling notes stay NULL. Fresh deploys backfill nothing.
+# Reverse of the data step is a no-op: the schema reverse drops it either way.
+# Runbook (#66 slice): pause capture writers (verify + webhooks + workers)
+# while migrate runs, as with 0019 - rows the old backend writes after this
+# backfill would carry note/audit evidence the new FK/ts columns cannot see.
 
 import re
 
@@ -27,7 +30,7 @@ def backfill_stockmovement_order(apps, schema_editor):
         if match is None:
             continue
         order_id = int(match.group(1))
-        if order_id not in valid_ids:
+        if order_id not in valid_ids or movement.note != f"Order #{order_id}":
             continue
         movement.order_id = order_id
         movements.append(movement)
