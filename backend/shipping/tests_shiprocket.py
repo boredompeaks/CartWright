@@ -484,7 +484,7 @@ class BookingTests(CacheCleanTestCase):
         self.assertEqual(record.provider_order_id, "9911")
         self.assertEqual(record.label_url, "https://labels.example/SR-AWB-1.pdf")
         payload = transport.last("/orders/create/adhoc")["payload"]
-        self.assertEqual(payload["order_id"], "ORD-2026-009951")
+        self.assertEqual(payload["order_id"], f"shiprocket-{order.pk}")
         self.assertEqual(payload["payment_method"], "COD")
         self.assertEqual(payload["collectable_amount"], 1048.99)
         self.assertEqual(payload["sub_total"], 1048.99)
@@ -877,9 +877,7 @@ class WebhookEndpointTests(CacheCleanTestCase):
             status="dispatched",
         )
         with self._enabled(FakeTransport([])):
-            response = self._post(
-                {"awb": "SR-FOREIGN", "current_status": "IN TRANSIT"}
-            )
+            response = self._post({"awb": "SR-FOREIGN", "current_status": "IN TRANSIT"})
         self.assertEqual(response.status_code, 404)
         foreign.refresh_from_db()
         self.assertEqual(foreign.status, "dispatched")
@@ -939,6 +937,24 @@ class PollTaskTests(CacheCleanTestCase):
         manual.refresh_from_db()
         self.assertEqual(manual.status, "label_created")
 
+    def test_poll_skips_unbooked_intent_shipments(self):
+        provider = sr_provider()
+        order = make_order()
+        add_item(order)
+        ref = f"shiprocket-{order.pk}"
+        Shipment.objects.create(
+            order=order,
+            tracking_number=ref,
+            provider=provider,
+            provider_order_id=ref,
+            internal_note="booking queued",
+            status="label_created",
+        )
+        transport = FakeTransport([])
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+            self.assertEqual(poll_shipment_tracking(), 0)
+        self.assertEqual(transport.calls, [])
+
     def test_poll_without_adapters_is_noop(self):
         transport = FakeTransport([])
         with override_settings(
@@ -961,6 +977,24 @@ class CancelHelperTests(CacheCleanTestCase):
             self.assertTrue(cancel_shipment_booking(shipment))
         payload = transport.last("/orders/cancel/shipment/awbs")["payload"]
         self.assertEqual(payload, {"awb": ["SR-CXL"]})
+
+    def test_cancel_intent_makes_no_carrier_call(self):
+        provider = sr_provider()
+        order = make_order()
+        add_item(order)
+        ref = f"shiprocket-{order.pk}"
+        intent = Shipment.objects.create(
+            order=order,
+            tracking_number=ref,
+            provider=provider,
+            provider_order_id=ref,
+            internal_note="booking queued",
+        )
+        transport = FakeTransport([])
+        with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
+            with self.assertLogs("shipping.lifecycle", level="WARNING"):
+                self.assertFalse(cancel_shipment_booking(intent))
+        self.assertEqual(transport.calls, [])
 
     def test_cancel_without_adapter_is_false(self):
         order = make_order()
@@ -1257,8 +1291,11 @@ class SettingsAndChecksTests(CacheCleanTestCase):
 
 
 class ConfirmationHookShiprocketTests(CacheCleanTestCase):
-    def test_sale_committed_books_via_shiprocket(self):
+    def test_sale_committed_queues_intent_then_task_books(self):
+        from unittest import mock
+
         from orders.lifecycle import LifecycleEvent
+        from shipping.tasks import book_shipment_task
 
         sr_provider()
         order = make_order()
@@ -1279,7 +1316,203 @@ class ConfirmationHookShiprocketTests(CacheCleanTestCase):
             source="test",
         )
         with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
-            book_shipment_on_sale_committed(event)
-        shipment = Shipment.objects.get(order=order)
+            with mock.patch.object(book_shipment_task, "delay") as delay:
+                book_shipment_on_sale_committed(event)
+            # Owner ruling: zero carrier calls in the confirmation path.
+            self.assertEqual(transport.calls, [])
+            shipment = Shipment.objects.get(order=order)
+            self.assertEqual(shipment.tracking_number, f"shiprocket-{order.pk}")
+            self.assertEqual(shipment.provider_order_id, f"shiprocket-{order.pk}")
+            self.assertEqual(shipment.internal_note, "booking queued")
+            self.assertEqual(shipment.cod_amount, Decimal("1048.99"))
+            self.assertEqual(shipment.status, "label_created")
+            delay.assert_called_once_with(shipment.pk)
+            book_shipment_task.run(shipment.pk)
+        shipment.refresh_from_db()
         self.assertEqual(shipment.tracking_number, "SR-HOOK")
         self.assertEqual(shipment.status, "label_created")
+        self.assertEqual(shipment.internal_note, "")
+
+
+class _RetryRequested(Exception):
+    """Stand-in for celery's Retry signal when self.retry is mocked."""
+
+
+class EnqueuedBookingTaskTests(CacheCleanTestCase):
+    def _intent(self, transport_script=(), adapters=None, **order_overrides):
+        from unittest import mock
+
+        from orders.lifecycle import LifecycleEvent
+        from shipping.tasks import book_shipment_task
+
+        sr_provider()
+        order = make_order(**order_overrides)
+        add_item(order)
+        transport = FakeTransport(list(transport_script))
+        settings_kwargs = dict(SR_SETTINGS)
+        if adapters is not None:
+            settings_kwargs["SHIPPING_PROVIDER_ADAPTERS"] = adapters
+        event = LifecycleEvent(
+            event="order.sale_committed",
+            order_pk=order.pk,
+            gateway_payment_id=None,
+            amount_minor=None,
+            source="test",
+        )
+        with override_settings(**settings_kwargs, SHIPROCKET_TRANSPORT=transport):
+            with mock.patch.object(book_shipment_task, "delay"):
+                book_shipment_on_sale_committed(event)
+        shipment = Shipment.objects.get(order=order)
+        return shipment, transport
+
+    def _settings(self, transport, adapters=None):
+        kwargs = dict(SR_SETTINGS)
+        if adapters is not None:
+            kwargs["SHIPPING_PROVIDER_ADAPTERS"] = adapters
+        return override_settings(**kwargs, SHIPROCKET_TRANSPORT=transport)
+
+    def test_transient_failures_retry_with_same_order_id_then_book(self):
+        from unittest import mock
+
+        from shipping.tasks import book_shipment_task
+
+        shipment, transport = self._intent(
+            [
+                LOGIN_OK,
+                (503, {"message": "down"}),
+                (503, {"message": "down"}),
+                (200, {"order_id": 9930, "shipment_id": 5530, "awb_code": "SR-RETRY"}),
+                (200, {"label_url": "https://labels.example/SR-RETRY.pdf"}),
+                (500, {"message": "pickup down"}),
+            ]
+        )
+        with self._settings(transport):
+            for _attempt in (1, 2):
+                with mock.patch.object(
+                    book_shipment_task, "retry", side_effect=_RetryRequested
+                ) as retry_mock:
+                    with self.assertRaises(_RetryRequested):
+                        book_shipment_task.run(shipment.pk)
+                self.assertEqual(retry_mock.call_args.kwargs["countdown"], 30)
+            # Third attempt books; pickup failure is tolerated (logged).
+            with self.assertLogs("shipping.shiprocket", level="WARNING"):
+                book_shipment_task.run(shipment.pk)
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.tracking_number, "SR-RETRY")
+        creates = [c for c in transport.calls if "/orders/create/adhoc" in c["url"]]
+        self.assertEqual(len(creates), 3)
+        bids = {c["payload"]["order_id"] for c in creates}
+        self.assertEqual(bids, {f"shiprocket-{shipment.order_id}"})
+        self.assertEqual(Shipment.objects.filter(order_id=shipment.order_id).count(), 1)
+
+    def test_exhausted_retries_dead_letter_and_order_untouched(self):
+        from unittest import mock
+
+        from celery.exceptions import MaxRetriesExceededError
+
+        from shipping.tasks import book_shipment_task
+
+        shipment, transport = self._intent([LOGIN_OK, (503, {"message": "down"})])
+        with self._settings(transport):
+            with (
+                mock.patch.object(
+                    book_shipment_task,
+                    "retry",
+                    side_effect=MaxRetriesExceededError("x"),
+                ),
+                self.assertLogs("shipping.tasks", level="ERROR"),
+            ):
+                book_shipment_task.run(shipment.pk)
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.tracking_number, f"shiprocket-{shipment.order_id}")
+        self.assertIn("booking failed", shipment.internal_note)
+        self.assertIn("ShippingProviderUnavailable", shipment.internal_note)
+        self.order = shipment.order
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "confirmed")
+
+    def test_rerun_after_success_makes_no_second_create(self):
+        from shipping.tasks import book_shipment_task
+
+        shipment, transport = self._intent(
+            [
+                LOGIN_OK,
+                (200, {"order_id": 9931, "shipment_id": 5531, "awb_code": "SR-ONCE"}),
+                (200, {"label_url": "https://labels.example/SR-ONCE.pdf"}),
+                PICKUP_OK,
+            ]
+        )
+        with self._settings(transport):
+            book_shipment_task.run(shipment.pk)
+            calls_after_first = len(transport.calls)
+            book_shipment_task.run(shipment.pk)
+        self.assertEqual(len(transport.calls), calls_after_first)
+        self.assertEqual(transport.count("/orders/create/adhoc"), 1)
+
+    def test_fallback_first_adapter_fails_second_books_exactly_once(self):
+        from shipping.tasks import book_shipment_task
+
+        ShippingProvider.objects.create(
+            code="fake", name="Fake", tracking_url_template=""
+        )
+        shipment, transport = self._intent(
+            [LOGIN_OK, (503, {"message": "down"})],
+            adapters=[
+                "shipping.shiprocket.ShiprocketAdapter",
+                "shipping.fake.FakeShippingAdapter",
+            ],
+        )
+        with self._settings(
+            transport,
+            adapters=[
+                "shipping.shiprocket.ShiprocketAdapter",
+                "shipping.fake.FakeShippingAdapter",
+            ],
+        ):
+            with self.assertLogs("shipping.tasks", level="WARNING"):
+                book_shipment_task.run(shipment.pk)
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.provider.code, "fake")
+        self.assertEqual(shipment.tracking_number, f"FAKE{shipment.order_id:08d}")
+        self.assertEqual(Shipment.objects.filter(order_id=shipment.order_id).count(), 1)
+
+    def test_cancelled_order_task_stands_down_without_carrier_call(self):
+        from shipping.tasks import book_shipment_task
+
+        shipment, transport = self._intent(status="pending", payment_status="pending")
+        # The admin cancel writer's legal edge (pending -> cancelled).
+        shipment.order.status = "cancelled"
+        shipment.order.save(update_fields=["status"])
+        with self._settings(transport):
+            with self.assertLogs("shipping.tasks", level="WARNING"):
+                book_shipment_task.run(shipment.pk)
+        self.assertEqual(transport.calls, [])
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.tracking_number, f"shiprocket-{shipment.order_id}")
+
+    def test_enqueue_failure_leaves_intent_for_staff(self):
+        from unittest import mock
+
+        from orders.lifecycle import LifecycleEvent
+        from shipping.tasks import book_shipment_task
+
+        sr_provider()
+        order = make_order(order_number="ORD-2026-009960")
+        add_item(order)
+        event = LifecycleEvent(
+            event="order.sale_committed",
+            order_pk=order.pk,
+            gateway_payment_id=None,
+            amount_minor=None,
+            source="test",
+        )
+        with (
+            override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=FakeTransport([])),
+            mock.patch.object(
+                book_shipment_task, "delay", side_effect=RuntimeError("broker down")
+            ),
+            self.assertLogs("shipping.lifecycle", level="ERROR"),
+        ):
+            book_shipment_on_sale_committed(event)
+        shipment = Shipment.objects.get(order=order)
+        self.assertEqual(shipment.internal_note, "booking queued")
