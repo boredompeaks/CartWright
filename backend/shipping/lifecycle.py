@@ -231,23 +231,30 @@ def _decrement_cod_sale_stock(order, shipment):
     probes before any second decrement.
     """
     note = f"cod-sale:{shipment.tracking_number}"
-    if StockMovement.objects.filter(
-        order=order, reason=StockMovement.Reason.SALE, note=note
-    ).exists():
-        return
     groups: dict[tuple[int, int | None], int] = {}
     for item in order.items.all().order_by("pk"):
         key = (item.product_id, item.variant_id)
         groups[key] = groups.get(key, 0) + item.quantity
-    try:
-        for (product_id, variant_id), quantity in sorted(
-            groups.items(), key=lambda item: (item[0][0], item[0][1] or 0)
-        ):
-            variant = (
-                ProductVariant.objects.filter(pk=variant_id).first()
-                if variant_id is not None
-                else None
-            )
+    # Per-group probe + per-group failure isolation: one short group logs
+    # and is skipped, later groups still decrement, and a replay retries
+    # only the groups the ledger does not yet show for this shipment.
+    for (product_id, variant_id), quantity in sorted(
+        groups.items(), key=lambda item: (item[0][0], item[0][1] or 0)
+    ):
+        if StockMovement.objects.filter(
+            order=order,
+            reason=StockMovement.Reason.SALE,
+            note=note,
+            product_id=product_id,
+            variant_id=variant_id,
+        ).exists():
+            continue
+        variant = (
+            ProductVariant.objects.filter(pk=variant_id).first()
+            if variant_id is not None
+            else None
+        )
+        try:
             products.objects.get(pk=product_id).adjust_stock(
                 None,
                 -quantity,
@@ -256,13 +263,16 @@ def _decrement_cod_sale_stock(order, shipment):
                 variant=variant,
                 order=order,
             )
-    except Exception:
-        logger.exception(
-            "COD collection stock decrement failed for order %s "
-            "(shipment %s); collection stands, stock needs review",
-            order.pk,
-            shipment.tracking_number,
-        )
+        except Exception:
+            logger.exception(
+                "COD collection stock decrement failed for order %s "
+                "(shipment %s, product %s variant %s); collection stands, "
+                "stock needs review",
+                order.pk,
+                shipment.tracking_number,
+                product_id,
+                variant_id,
+            )
 
 
 def _record_cod_collection_side_effects(order, shipment):
@@ -297,7 +307,41 @@ def _record_cod_collection_side_effects(order, shipment):
             )
     linked_cart = Cart.objects.filter(order=order).first()
     if linked_cart is not None:
-        linked_cart.items.all().delete()
+        # Consume only the ordered lines: the cart stayed live between
+        # COD checkout and delivery, so anything the buyer added since
+        # must survive collection (prepaid's blanket empty is safe only
+        # because capture follows checkout by minutes, not days).
+        owed: dict[tuple[int, int | None], int] = {}
+        for item in order.items.all():
+            key = (item.product_id, item.variant_id)
+            owed[key] = owed.get(key, 0) + item.quantity
+        for cart_item in linked_cart.items.all().order_by("pk"):
+            key = (cart_item.product_id, cart_item.variant_id)
+            if cart_item.variant_id is None:
+                # A legacy cart line carries no variant; checkout resolved
+                # it onto the order line's variant, so it consumes from
+                # the owed entry for its product (exact-None first).
+                key = next(
+                    (
+                        candidate
+                        for candidate in sorted(
+                            owed,
+                            key=lambda candidate: (candidate[0], candidate[1] or 0),
+                        )
+                        if candidate[0] == cart_item.product_id and owed[candidate] > 0
+                    ),
+                    key,
+                )
+            remaining = owed.get(key, 0)
+            if remaining <= 0:
+                continue
+            if cart_item.quantity <= remaining:
+                owed[key] = remaining - cart_item.quantity
+                cart_item.delete()
+            else:
+                cart_item.quantity -= remaining
+                cart_item.save(update_fields=["quantity"])
+                owed[key] = 0
 
 
 def _apply_cod_scan_outcome(shipment, carrier_status):
@@ -313,6 +357,13 @@ def _apply_cod_scan_outcome(shipment, carrier_status):
     """
     order = Order.objects.select_for_update().get(pk=shipment.order_id)
     if order.payment_method != PAYMENT_METHOD_COD:
+        return
+    # Split orders settle only on the parcel that carries the collection:
+    # a cod_amount=None parcel of a multi-parcel order never moves COD
+    # money (single-parcel/manual parcels keep the settled-by-scan rule).
+    if shipment.cod_amount is None and (
+        Shipment.objects.filter(order_id=order.pk).count() > 1
+    ):
         return
     if carrier_status == "delivered":
         was_pending = order.payment_status == "cod_pending"
@@ -424,6 +475,18 @@ def sync_shipment_tracking(shipment, adapter):
                 continue
             if SHIPMENT_STATUS_RANK[target] < SHIPMENT_STATUS_RANK[locked.status]:
                 continue
+            # Poll mirror of the webhook's stepwise guard: a delivered
+            # scan arriving before any transit step walks the order
+            # confirmed -> shipped -> delivered instead of stranding a
+            # delivered parcel (and, for COD, collected cash) on a
+            # confirmed order the machine cannot advance past shipped.
+            if (
+                target == Shipment.Status.DELIVERED
+                and SHIPMENT_STATUS_RANK[locked.status]
+                < SHIPMENT_STATUS_RANK[Shipment.Status.IN_TRANSIT]
+            ):
+                appended.append(_apply_scan_step(locked, Shipment.Status.IN_TRANSIT))
+                shipment.status = locked.status
             previous = locked.status
             locked.status = target
             locked.save(update_fields=["status", "updated_at"])

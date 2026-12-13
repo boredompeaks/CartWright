@@ -416,7 +416,8 @@ class CodScanOutcomeTests(CodOrderFactory):
             scans=[CarrierScan(status="picked_up"), CarrierScan(status="delivered")]
         )
         events = sync_shipment_tracking(shipment, fake)
-        self.assertEqual(len(events), 2)
+        # Poll stepwise mirror: picked_up, synthetic in-transit, delivered.
+        self.assertEqual(len(events), 3)
         order.refresh_from_db()
         self.assertEqual(order.status, "delivered")
         self.assertEqual(order.payment_status, "cod_collected")
@@ -477,6 +478,104 @@ class CodScanOutcomeTests(CodOrderFactory):
             any("ONCEONLY" in line and str(second.pk) in line for line in logs.output),
             logs.output,
         )
+
+    def test_collection_stock_failure_is_per_group_and_retries_on_replay(self):
+        from products.models import products as products_model
+        from shipping.lifecycle import _decrement_cod_sale_stock
+
+        order = self._order(
+            "ORD-2026-COD124", status="shipped", payment_status="cod_pending"
+        )
+        other_product = self.make_product(
+            name="Second Attar", price="100.00", stock=5, category="Floral"
+        )
+        other_variant = ProductVariant.objects.get(product=other_product)
+        OrderItem.objects.create(
+            order=order,
+            product=other_product,
+            variant=other_variant,
+            product_name=other_product.name,
+            price=other_product.price,
+            quantity=1,
+            subtotal=other_product.price,
+        )
+        shipment = self._shipment(order, "COD-DEL-PARTIAL")
+        real_adjust = products_model.adjust_stock
+
+        def flaky(instance, *args, **kwargs):
+            if instance.pk == self.product.pk:
+                raise ValueError("boom")
+            return real_adjust(instance, *args, **kwargs)
+
+        with (
+            mock.patch.object(products_model, "adjust_stock", flaky),
+            self.assertLogs("shipping.lifecycle", level="ERROR"),
+        ):
+            append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        order.refresh_from_db()
+        self.variant.refresh_from_db()
+        other_variant.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_collected")
+        self.assertEqual(self.variant.stock, 10)
+        self.assertEqual(other_variant.stock, 4)
+        # Replay retries only the failed group, exactly once.
+        _decrement_cod_sale_stock(order, shipment)
+        self.variant.refresh_from_db()
+        other_variant.refresh_from_db()
+        self.assertEqual(self.variant.stock, 8)
+        self.assertEqual(other_variant.stock, 4)
+        sale_rows = StockMovement.objects.filter(
+            order=order,
+            reason=StockMovement.Reason.SALE,
+            note="cod-sale:COD-DEL-PARTIAL",
+        )
+        self.assertEqual(sale_rows.count(), 2)
+
+    def test_split_order_settles_only_on_the_cod_parcel(self):
+        order = self._order(
+            "ORD-2026-COD125", status="shipped", payment_status="cod_pending"
+        )
+        plain = self._shipment(order, "COD-SPLIT-A")
+        plain.cod_amount = None
+        plain.save(update_fields=["cod_amount"])
+        cod_parcel = self._shipment(order, "COD-SPLIT-B")
+        append_carrier_scan(plain, CarrierScan(status="delivered"))
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_pending")
+        append_carrier_scan(cod_parcel, CarrierScan(status="delivered"))
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_collected")
+
+    def test_poll_delivery_first_steps_through_shipped_and_collects(self):
+        order = self._order("ORD-2026-COD126", payment_status="cod_pending")
+        shipment = self._shipment(order, "COD-POLL-1", Shipment.Status.LABEL_CREATED)
+        fake = FakeShippingAdapter(scans=[CarrierScan(status="delivered")])
+        events = sync_shipment_tracking(shipment, fake)
+        self.assertEqual(len(events), 2)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "delivered")
+        self.assertEqual(order.payment_status, "cod_collected")
+
+    def test_collection_consumes_only_ordered_cart_lines(self):
+        from cart.models import Cart, CartItem
+
+        order = self._order(
+            "ORD-2026-COD127", status="shipped", payment_status="cod_pending"
+        )
+        tester = self.make_product(
+            name="Tester", price="50.00", stock=5, category="Floral"
+        )
+        cart = Cart.objects.create(user=self.buyer, order=order)
+        CartItem.objects.create(
+            cart=cart, product=self.product, variant=self.variant, quantity=2
+        )
+        CartItem.objects.create(cart=cart, product=tester, quantity=1)
+        shipment = self._shipment(order, "COD-CART-1")
+        append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_collected")
+        remaining = list(cart.items.values_list("product_id", "quantity"))
+        self.assertEqual(remaining, [(tester.pk, 1)])
 
     def test_prepaid_delivered_scan_leaves_payment_captured(self):
         order = self._order(
@@ -1098,6 +1197,66 @@ class CodCancelTests(ApiTestCase):
         # state stays cod_pending (never collected), not the gateway's pending.
         self.assertEqual(order.payment_status, "cod_pending")
         self.assertIsNotNone(order.cancelled_at)
+
+    def test_confirmed_unpaid_cod_cancel_succeeds_prepaid_still_refused(self):
+        from products.models import StockReservation
+
+        buyer = self.make_user("cod-buyer3")
+        cod = Order.objects.create(
+            user=buyer,
+            order_number="ORD-2026-COD302",
+            full_name="Cod Buyer",
+            phone="9876500011",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            status="confirmed",
+            payment_status="cod_pending",
+            payment_method="cod",
+            total_amount=Decimal("500.00"),
+        )
+        OrderItem.objects.create(
+            order=cod,
+            product=self.product,
+            product_name=self.product.name,
+            price=self.product.price,
+            quantity=1,
+            subtotal=self.product.price,
+        )
+        hold = StockReservation.objects.create(
+            product=self.product,
+            order=cod,
+            quantity=1,
+            expires_at=StockReservation.expiry_from_now(),
+        )
+        res = self._staff_client().post(f"/api/admin/orders/{cod.id}/cancel/")
+        self.assertEqual(res.status_code, 200, res.data)
+        cod.refresh_from_db()
+        hold.refresh_from_db()
+        self.assertEqual(cod.status, "cancelled")
+        self.assertEqual(cod.payment_status, "cod_pending")
+        self.assertEqual(hold.status, StockReservation.Status.RELEASED)
+
+        prepaid = Order.objects.create(
+            user=buyer,
+            order_number="ORD-2026-COD303",
+            full_name="Prepaid Buyer",
+            phone="9876500011",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            status="confirmed",
+            payment_status="captured",
+            payment_method="prepaid",
+            total_amount=Decimal("500.00"),
+            razorpay_payment_id="pay_COD303",
+        )
+        refused = self._staff_client().post(f"/api/admin/orders/{prepaid.id}/cancel/")
+        self.assertEqual(refused.status_code, 409, refused.data)
+        prepaid.refresh_from_db()
+        self.assertEqual(prepaid.status, "confirmed")
 
     def test_post_dispatch_cod_cancel_is_refused_unchanged(self):
         buyer = self.make_user("cod-buyer2")

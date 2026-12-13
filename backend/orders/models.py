@@ -579,13 +579,24 @@ class Order(models.Model):
             stored_row = (
                 type(self)
                 ._default_manager.filter(pk=self.pk)
-                .values_list("status", "payment_status")
+                .values_list("status", "payment_status", "payment_method")
                 .first()
             )
             if stored_row is not None:
-                stored_status, stored_payment = stored_row
-                if _status_written and not transition_allowed(
-                    stored_status, self.status
+                stored_status, stored_payment, stored_method = stored_row
+                # F3: a confirmed but still-unpaid COD order (cod_pending)
+                # cancels pre-dispatch; the status table alone cannot say
+                # so, and the refund seam refuses COD outright.
+                cod_unpaid_cancel = (
+                    stored_status == "confirmed"
+                    and self.status == "cancelled"
+                    and stored_payment == "cod_pending"
+                    and stored_method == PAYMENT_METHOD_COD
+                )
+                if (
+                    _status_written
+                    and not cod_unpaid_cancel
+                    and not transition_allowed(stored_status, self.status)
                 ):
                     raise ValueError(
                         f"Order #{self.pk} cannot move status from "
