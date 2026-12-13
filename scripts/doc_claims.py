@@ -1039,8 +1039,10 @@ def build_index() -> tuple[set[str], dict[str, int]]:
     tests: set[str] = set()
     paths: dict[str, int] = {}
 
+    # PR201-delta3: cli/ is shipped code; docs citing it must verify.
     for source_root in (
         "backend",
+        "cli",
         "frontend/src",
         "frontend/tests",
         "tests",

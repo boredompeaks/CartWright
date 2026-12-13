@@ -1824,6 +1824,12 @@ class ShippedRestructureMapTests(unittest.TestCase):
                 with self.subTest(cited=cited, target=target):
                     self.assertNotIn(target, self.known_paths)
 
+    def test_cli_package_is_indexed(self):
+        # PR201-delta3: cli/ ships real code; docs citing it must verify.
+        self.assertIn("cli/cartwright/cli.py", self.known_paths)
+        self.assertIn("cli/tests/test_cli.py", self.known_paths)
+        self.assertIn("test_up_migrate_failure_starts_nothing", self.known_tests)
+
     def test_every_shipped_cites_in_file_exists(self):
         # A scope naming a file that no longer exists can never hold a claim,
         # so that is a validation error next to the target checks.
