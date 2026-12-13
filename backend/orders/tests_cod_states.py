@@ -770,6 +770,69 @@ class CodScanOutcomeTests(CodOrderFactory):
             [self.product.pk, other_product.pk],
         )
 
+    def test_rto_restock_skips_nonpositive_group_and_credits_later_groups(self):
+        # Round-3 pin (mutmut_38: continue->break in the restock loop): the
+        # first-sorted group nets 0, so a break would strand the later
+        # group's credit; only `continue` reaches it.
+        order = self._order(
+            "ORD-2026-COD123", status="shipped", payment_status="cod_pending"
+        )
+        # First group (self.product sorts lowest): SALE evidence nets to 0
+        # via -3/+3 SALE rows on the same variant.
+        self.variant.stock = 7
+        self.variant.save(update_fields=["stock"])
+        for delta, stock_after in ((-3, 7), (3, 10)):
+            StockMovement.objects.create(
+                product=self.product,
+                variant=self.variant,
+                order=order,
+                delta=delta,
+                reason=StockMovement.Reason.SALE,
+                stock_after=stock_after,
+                note=f"Order #{order.pk}",
+            )
+        # Later group: 2 units of SALE evidence to credit.
+        other_product = self.make_product(
+            name="Later Attar", price="100.00", stock=5, category="Floral"
+        )
+        other_variant = ProductVariant.objects.get(product=other_product)
+        StockMovement.objects.create(
+            product=other_product,
+            variant=other_variant,
+            order=order,
+            delta=-2,
+            reason=StockMovement.Reason.SALE,
+            stock_after=3,
+            note=f"Order #{order.pk}",
+        )
+        shipment = self._shipment(order, "COD-RTO-14")
+        append_carrier_scan(shipment, CarrierScan(status="rto"))
+        order.refresh_from_db()
+        self.variant.refresh_from_db()
+        other_variant.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_refused")
+        # Net-zero group untouched by the restock...
+        self.assertEqual(self.variant.stock, 7)
+        self.assertEqual(
+            StockMovement.objects.filter(
+                order=order,
+                product=self.product,
+                reason=StockMovement.Reason.RETURNED,
+            ).count(),
+            0,
+        )
+        # ...and the later group credited exactly +2.
+        self.assertEqual(other_variant.stock, 7)
+        moved = StockMovement.objects.filter(
+            order=order,
+            product=other_product,
+            reason=StockMovement.Reason.RETURNED,
+        )
+        self.assertEqual(moved.count(), 1)
+        self.assertEqual(moved.get().delta, 2)
+        self.assertEqual(moved.get().stock_after, 7)
+        self.assertEqual(moved.get().note, "cod-rto:COD-RTO-14")
+
     def test_rto_restock_on_variant_less_product_uses_legacy_column(self):
         from products.models import products as product_model
 
