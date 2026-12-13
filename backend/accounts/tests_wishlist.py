@@ -182,6 +182,10 @@ class WishlistApiTests(ApiTestCase):
         )
         listed = self.client.get(self.LIST)
         self.assertEqual(_listed_ids(listed), [self.p2.id, self.p1.id])
+        # Equal added_at falls back to id order (the total-order tiebreaker).
+        _rows().filter(pk=second.pk).update(added_at=first.added_at)
+        listed = self.client.get(self.LIST)
+        self.assertEqual(_listed_ids(listed), [self.p1.id, self.p2.id])
 
     def test_variants_in_catalogue_position_order_on_add_dup_and_list(self):
         # Insertion order (Zeta before Alpha) differs from position order.
