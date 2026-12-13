@@ -1,8 +1,7 @@
 # Publishes a release image and creates the GitHub Release for every v*.*.* tag.
 #
-# Tag an annotated vX.Y.Z tag on the promoted commit (RELEASING.md). The tag
-# message becomes the release notes, so write it as the notes. Tags containing
-# a "-" (v0.2.0-rc.1) are marked prerelease and never move :latest.
+# Tag an annotated vX.Y.Z on the promoted commit (RELEASING.md); message is notes.
+# "-" tags publish only if VERSION has same suffix (0.2.0-rc.1); never move :latest.
 #
 # Tag discipline: immutable vX.Y.Z, moving vX.Y, sha-<full>, and :latest only
 # for the newest stable tag. Production deploys pin vX.Y.Z or a digest.
@@ -61,7 +60,7 @@ jobs:
           set -euo pipefail
           gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs?per_page=100" > check-runs.json
           for check in postgres lint; do
-            if jq -e --arg name "${check}" '[.check_runs[] | select(.name == $name)] | any(.conclusion == "success")' check-runs.json > /dev/null; then
+            if jq -e --arg name "${check}" '[.check_runs[] | select(.name == $name)] | sort_by([.started_at, .id]) | last | .conclusion == "success"' check-runs.json > /dev/null; then
               echo "backend-tests/${check}: success for ${GITHUB_SHA}"
             else
               echo "::error::no successful backend-tests '${check}' check-run for ${GITHUB_SHA}; refusing to publish an untested commit."
@@ -93,7 +92,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          tags="$(gh api "repos/${GITHUB_REPOSITORY}/tags?per_page=100" --jq '.[].name')"
+          tags="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/tags?per_page=100" | jq -r '.[].name')"
           newest="$(printf '%s\n' "${tags}" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
           echo "newest stable tag: ${newest:-none}; this tag: ${GITHUB_REF_NAME}"
           if [ "${GITHUB_REF_NAME}" = "${newest}" ]; then
@@ -113,6 +112,7 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ steps.image.outputs.name }}
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}},prefix=v
             type=semver,pattern={{major}}.{{minor}},prefix=v,enable=${{ !contains(github.ref_name, '-') }}
