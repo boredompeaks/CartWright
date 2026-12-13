@@ -11,7 +11,7 @@ any condition is `NOT-MET`. This is distinct from the CI `release gate` job in
 | # | Condition (#122 summary) | Status |
 |---|---|---|
 | 1 | Close catalogue-to-order authority, reservation and compensation gaps | NOT-MET |
-| 2 | Prevent admin-to-superuser escalation and encrypt MFA secrets | MET |
+| 2 | Prevent admin-to-superuser escalation and encrypt MFA secrets | NOT-MET |
 | 3 | Make checkout and payment deterministic | NOT-MET |
 | 4 | Operationalise recovery | NOT-MET |
 | 5 | Prove rollout safety | NOT-MET |
@@ -24,9 +24,10 @@ two real concurrent buyers of one unit yield exactly one success; a
 captured-but-refused payment reaches `refunded` with no manual step.
 
 Evidence: variant authority #174 (`backend/orders/tests_variant_authority.py`
-`test_charged_price_is_the_bought_variants_displayed_price`), multi-variant
-lines #198, available-to-sell at reservation #141 (`test_last_unit_of_variant_b_produces_exactly_one_sale`;
-`backend/tests/test_e2e_concurrency.py` `ReservationRaceTests` /
+`test_charged_price_is_the_bought_variants_displayed_price`;
+`VariantOversellRaceTests.test_last_unit_of_variant_b_produces_exactly_one_sale`),
+multi-variant lines #198, available-to-sell at reservation #141
+(`backend/tests/test_e2e_concurrency.py` `ReservationRaceTests` /
 `CaptureRaceTests`), held captures bind for refund #162, held-not-fulfillable
 #172. Block: #86 is still OPEN — compensation exists but is flag-gated OFF by
 default (`PAYMENT_HELD_CAPTURE_AUTO_REFUND`, `backend/config/settings.py:531`,
@@ -36,10 +37,11 @@ read-only detector. With the default flag, a captured-but-refused payment does
 not reach `refunded` automatically.
 
 Verify: `python backend/manage.py test tests.test_e2e_concurrency.ReservationRaceTests tests.test_e2e_concurrency.CaptureRaceTests orders.tests_variant_authority orders.tests_held_auto_refund`
+(PostgreSQL leg required — the concurrency pins skip without it).
 plus, with the flag set on a staging copy, one held capture settling to
 `refunded` unattended (#86 acceptance).
 
-## 2. Admin-to-superuser escalation, MFA secrets — MET
+## 2. Admin-to-superuser escalation, MFA secrets — NOT-MET
 
 Falsifiable: a staff admin cannot reset or rewrite a superuser account; a
 database dump does not divulge TOTP secrets; one TOTP code cannot be consumed
@@ -53,8 +55,18 @@ Evidence: #133 (`backend/tests/test_superuser_takeover.py`
 (`advance_watermark`, `backend/accounts/models.py:47`), key rotation #197/#176
 (`backend/accounts/tests_totp_key_rotation.py`
 `test_apply_rotates_old_and_legacy_keeps_new_untouched`), backoff #191.
-#61/#62 closed. Legacy plaintext rows: encrypted on next save and by
-`backfill_totp_encryption` (`test_backfill_command_encrypts_legacy_rows`).
+#61/#62 closed. Block: legacy plaintext is still readable raw —
+`backend/accounts/fields.py:34-37` returns it on read and
+`test_legacy_plaintext_row_readable_and_verifies`
+(`backend/accounts/tests_totp_encryption.py:131`) pins a raw plaintext row
+verifying; `test_raw_column_never_holds_plaintext` covers ORM-written rows
+only. `backfill_totp_encryption` (`test_backfill_command_encrypts_legacy_rows`)
+is manual (rotation/restore runbooks only,
+`backend/docs/runbook-incident-recovery.md:257,291`), not deploy, and the
+documented rotation itself decrypts to plaintext (`migrate accounts 0003`) —
+so a dump after migrate alone can still divulge TOTP secrets. Missing proof:
+raw-column/dump-level sweep after migrate+backfill on a production-shaped
+dump, with backfill in deploy (or equivalent).
 
 Verify: `python backend/manage.py test tests.test_superuser_takeover.SuperuserTakeoverChainTests accounts.tests_totp_encryption accounts.tests_totp_key_rotation`
 
