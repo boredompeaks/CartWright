@@ -113,11 +113,11 @@ ORDER_SENTINEL_FIELDS = (
 )
 
 # Full saves write none of these (task: PR178-delta3): gateway + sentinel as
-# above, plus paid_at -- every paid_at writer uses update_fields on a locked
-# row, so excluding it makes the stale-save erasure race impossible instead
-# of relying on the unlocked preservation SELECT below.
+# above, plus paid_at and held_for_refund_at -- every writer of those stamps
+# uses update_fields on a locked row, so excluding them makes the stale-save
+# erasure race impossible instead of relying on the preservation SELECT.
 ORDER_FULL_SAVE_EXCLUDED_FIELDS = (
-    ORDER_GATEWAY_FIELDS + ORDER_SENTINEL_FIELDS + ("paid_at",)
+    ORDER_GATEWAY_FIELDS + ORDER_SENTINEL_FIELDS + ("paid_at", "held_for_refund_at")
 )
 
 # The three lifecycle columns a queryset write cannot machine-check (#66

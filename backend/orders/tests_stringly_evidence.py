@@ -196,6 +196,36 @@ class RelationalEvidenceTests(ApiTestCase):
             ["payment must be captured (is 'refunded')"],
         )
 
+    def test_stale_full_save_cannot_erase_held_stamp(self):
+        # Devin round on #200: a copy loaded before the bind must not write
+        # its stale NULL stamp when it full-saves after the bind commits.
+        order = self._order(
+            status="pending", payment_status="pending", payment_id=None, held_at=None
+        )
+        stale = Order.objects.get(pk=order.pk)
+        with transaction.atomic():
+            locked = Order.objects.select_for_update().get(pk=order.pk)
+            bind_held_capture(
+                locked,
+                gateway_payment_id="pay_STRHELD3",
+                amount_minor=90000,
+                source="webhook_stock",
+            )
+        order.refresh_from_db()
+        self.assertIsNotNone(order.held_for_refund_at)
+
+        stale.city = "StaleCity"
+        stale.save()
+        order.refresh_from_db()
+        self.assertEqual(order.city, "StaleCity")
+        self.assertIsNotNone(order.held_for_refund_at)
+
+        # A deliberate in-memory stamp edit is refused on full save, like paid_at.
+        stale.held_for_refund_at = timezone.now()
+        with self.assertRaises(ValueError) as raised:
+            stale.save()
+        self.assertIn("held_for_refund_at", str(raised.exception))
+
     def test_bind_preserves_an_existing_held_stamp(self):
         existing = timezone.now()
         order = self._order(

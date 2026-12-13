@@ -148,15 +148,24 @@ class StockMovementOrderBackfillTests(TransactionTestCase):
             matched = move(f"Order #{order.pk}")
             tampered = move("Order #1 restocked by hand")
             dangling = move("Order #999999")
+            padded = move(f"Order #{order.pk:06d}")
             restock = move(f"Order #{order.pk}", reason="restock")
-            ids = (matched.pk, tampered.pk, dangling.pk, restock.pk, order.pk)
+            ids = (
+                matched.pk,
+                tampered.pk,
+                dangling.pk,
+                padded.pk,
+                restock.pk,
+                order.pk,
+            )
         finally:
             self._migrate(self._leaves())
 
-        matched_id, tampered_id, dangling_id, restock_id, order_id = ids
+        matched_id, tampered_id, dangling_id, padded_id, restock_id, order_id = ids
         self.assertEqual(LiveMovement.objects.get(pk=matched_id).order_id, order_id)
         self.assertIsNone(LiveMovement.objects.get(pk=tampered_id).order_id)
         self.assertIsNone(LiveMovement.objects.get(pk=dangling_id).order_id)
+        self.assertIsNone(LiveMovement.objects.get(pk=padded_id).order_id)
         self.assertIsNone(LiveMovement.objects.get(pk=restock_id).order_id)
 
         try:
