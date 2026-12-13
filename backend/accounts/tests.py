@@ -1115,6 +1115,8 @@ class AuthThrottleTests(ApiTestCase):
             "mfa-trust": "auth",
             "address-list": "auth",
             "address-detail": "auth",
+            "wishlist-list": "auth",
+            "wishlist-detail": "auth",
         }
         found = {}
         for pattern in account_urlpatterns:
