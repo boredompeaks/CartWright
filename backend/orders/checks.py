@@ -37,7 +37,16 @@ def format_boot_errors(errors):
     checks do not run there); management-command boots report the same
     ids/messages through ``manage.py check``.
     """
-    return "Payment provider preflight failed: " + "; ".join(
+    # task: PR212-delta1 -- the label names the seam(s) that failed, so a
+    # shipping-only refusal is not reported as a payment failure.
+    families = {error.id.split(".")[0] for error in errors}
+    if families == {"orders"}:
+        label = "Payment provider"
+    elif families == {"shipping"}:
+        label = "Shipping provider"
+    else:
+        label = "Provider"
+    return f"{label} preflight failed: " + "; ".join(
         f"{error.id}: {error.msg}" for error in errors
     )
 

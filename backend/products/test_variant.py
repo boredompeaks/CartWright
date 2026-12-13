@@ -57,6 +57,7 @@ class ProductVariantSchemaTests(ApiTestCase):
                 "position",
                 "size_value",
                 "size_unit",
+                "weight_grams",
                 "created_at",
                 "updated_at",
             },

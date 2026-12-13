@@ -150,7 +150,17 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         ("Product", {"fields": ("name", "slug", "category", "description")}),
         (
             "Pricing & inventory",
-            {"fields": ("price", "size", "stock", "free_shipping")},
+            {
+                "fields": (
+                    "price",
+                    "size",
+                    "stock",
+                    "free_shipping",
+                    # Parcel-booking weight; blank defers to the shipping
+                    # fallback chain (variant, then the settings default).
+                    "weight_grams",
+                )
+            },
         ),
         ("Image", {"fields": ("image", "image_preview")}),
     )

@@ -1296,7 +1296,13 @@ EXPECTED_PRODUCT_FIELDS = [
 # public payload: is_active is delist state (a bare flag would leak existence),
 # no storefront badge consumes free_shipping, and safety stock is internal
 # inventory policy.
-SERIALIZER_EXCLUDED_FIELDS = {"is_active", "free_shipping", "safety_stock"}
+SERIALIZER_EXCLUDED_FIELDS = {
+    "is_active",
+    "free_shipping",
+    "safety_stock",
+    # Parcel-booking weight (shipping seam): warehouse data, not catalogue copy.
+    "weight_grams",
+}
 # task: T-20261120-009 — fields derived from ProductVariant, not columns on products.
 SERIALIZER_DERIVED_FIELDS = {"price", "stock", "in_stock", "variant_count", "variants"}
 
