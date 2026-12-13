@@ -9,7 +9,9 @@ event and order together.
 import logging
 from dataclasses import dataclass
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
+from django.db.models import F, Q
+from django.utils import timezone
 
 from orders.events import notify_transition
 from orders.models import Order, OrderStatusEvent
@@ -22,7 +24,14 @@ from orders.state import (
 
 from .models import Shipment, ShipmentEvent, ShippingProvider
 from .parcel import build_parcel
-from .provider import get_shipping_adapters, validate_cod_collectable
+from .provider import (
+    CodAmountMismatch,
+    ShippingProviderRefused,
+    ShippingProviderUnavailable,
+    get_adapter_for_code,
+    get_shipping_adapters,
+    validate_cod_collectable,
+)
 
 logger = logging.getLogger("shipping.lifecycle")
 
@@ -238,14 +247,404 @@ def sync_shipment_tracking(shipment, adapter):
     return appended
 
 
+def append_carrier_scan(shipment, scan):
+    """Record one carrier scan (the webhook path) and sync its order.
+
+    The single-scan twin of :func:`sync_shipment_tracking`'s gates:
+    forward-only by rank, a replay (same or lower status) writes nothing,
+    and a delivered parcel is terminal. Returns the event written, or
+    None when the scan changed nothing.
+    """
+    with transaction.atomic():
+        locked = Shipment.objects.select_for_update().get(pk=shipment.pk)
+        if locked.status == Shipment.Status.DELIVERED:
+            return None
+        target = SHIPMENT_STATUS_FOR_CARRIER[scan.status]
+        if target == locked.status:
+            return None
+        if SHIPMENT_STATUS_RANK[target] < SHIPMENT_STATUS_RANK[locked.status]:
+            return None
+        # Webhook-only stepwise guard (Devin delta): a delivered scan as
+        # the FIRST recorded scan would strand the order at confirmed --
+        # the machine refuses that jump, polls skip delivered parcels,
+        # and the admin path deliberately keeps the refusal (F1 pins).
+        # The webhook path instead records the in-transit step first,
+        # exactly as a carrier scan sequence would have arrived.
+        if (
+            target == Shipment.Status.DELIVERED
+            and SHIPMENT_STATUS_RANK[locked.status]
+            < SHIPMENT_STATUS_RANK[Shipment.Status.IN_TRANSIT]
+        ):
+            _apply_scan_step(locked, Shipment.Status.IN_TRANSIT)
+        event = _apply_scan_step(locked, target)
+        shipment.status = locked.status
+        return event
+
+
+def _apply_scan_step(locked, target):
+    """Move one locked shipment to ``target``: status, event, order sync."""
+    previous = locked.status
+    locked.status = target
+    locked.save(update_fields=["status", "updated_at"])
+    event = ShipmentEvent.objects.create(
+        shipment=locked,
+        from_status=previous,
+        to_status=target,
+        actor=None,
+    )
+    sync_order_status(locked)
+    return event
+
+
+def cancel_shipment_booking(shipment):
+    """Cancel ``shipment`` through its provider's adapter, best-effort.
+
+    Called by the order-cancel writers after their own transaction
+    commits: a carrier refusal or outage is logged loudly and never
+    rolls the order cancellation back. Returns whether the carrier
+    confirmed the cancellation. A not-yet-booked intent has no AWB to
+    cancel: the booking worker sees the cancelled order and skips it.
+    """
+    if is_booking_intent(shipment):
+        logger.warning(
+            "Shipment %s is a queued booking intent (no AWB yet); "
+            "carrier cancellation skipped, worker will stand down",
+            shipment.pk,
+        )
+        return False
+    adapter = None
+    if shipment.provider_id:
+        adapter = get_adapter_for_code(shipment.provider.code)
+    if adapter is None:
+        logger.warning(
+            "No enabled shipping adapter for shipment %s (provider %r); "
+            "carrier cancellation skipped",
+            shipment.tracking_number,
+            shipment.provider.code if shipment.provider_id else None,
+        )
+        return False
+    try:
+        return bool(adapter.cancel_shipment(shipment.tracking_number))
+    except Exception:
+        logger.exception(
+            "Carrier cancellation failed for shipment %s; order cancel stands",
+            shipment.tracking_number,
+        )
+        return False
+
+
+# Marker on an intent shipment's staff note while its carrier booking is
+# queued with the worker (F2 durable booking): the hook persists intent
+# only -- synchronously and cheaply -- and the Celery task books.
+BOOKING_QUEUED_NOTE = "booking queued"
+
+# task: PR215-delta1 -- claim state rides internal_note (no migration): the
+# worker CASes queued -> in-progress:<code> BEFORE any carrier call, so a
+# second worker (or a retry after an ambiguous outcome) can never re-book.
+BOOKING_IN_PROGRESS_PREFIX = "booking in progress:"
+BOOKING_NEEDS_ATTENTION_PREFIX = "booking needs_attention:"
+
+
+def _booking_in_progress_note(code):
+    return f"{BOOKING_IN_PROGRESS_PREFIX}{code}"
+
+
+def _parse_booking_note(note):
+    """(state, code, staff_text) of a booking note; state None if no marker.
+
+    task: PR215-delta2 -- the first marker line wins; every other line is
+    staff text that claim/heal transitions must preserve, never exact-match.
+    PR215-delta3 limit: erasing a needs_attention marker is indistinguishable
+    from a staff note without a marker column.
+    """
+    lines = (note or "").splitlines()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        suffix = ""
+        if stripped == BOOKING_QUEUED_NOTE or stripped.startswith(
+            BOOKING_QUEUED_NOTE + " "
+        ):
+            state, code = "queued", None
+            suffix = stripped[len(BOOKING_QUEUED_NOTE) :].strip()
+        elif stripped.startswith(BOOKING_IN_PROGRESS_PREFIX):
+            state = "in_progress"
+            parts = stripped[len(BOOKING_IN_PROGRESS_PREFIX) :].split(None, 1)
+            code = parts[0] if parts else ""
+            suffix = parts[1].strip() if len(parts) > 1 else ""
+        elif stripped.startswith(BOOKING_NEEDS_ATTENTION_PREFIX):
+            state = "needs_attention"
+            rest = stripped[len(BOOKING_NEEDS_ATTENTION_PREFIX) :]
+            tokens = rest.partition(":")[0].strip().split()
+            code = tokens[0] if tokens else ""
+        else:
+            continue
+        staff_lines = lines[:index] + ([suffix] if suffix else []) + lines[index + 1 :]
+        return state, code, "\n".join(staff_lines).strip("\n")
+    return None, None, (note or "").strip("\n")
+
+
+def _booking_note(marker, staff_text):
+    return f"{marker}\n{staff_text}" if staff_text else marker
+
+
+def _fresh_booking_row(pk):
+    """Live (note, tracking, provider_order_id) for a booking CAS, or None."""
+    return (
+        Shipment.objects.filter(pk=pk)
+        .values_list("internal_note", "tracking_number", "provider_order_id")
+        .first()
+    )
+
+
+def claim_booking_intent(shipment, adapter):
+    """CAS the intent queued -> in-progress:<code>; True only for the winner."""
+    code = getattr(adapter, "code", None)
+    if not code:
+        return False
+    fresh_row = _fresh_booking_row(shipment.pk)
+    if fresh_row is None:
+        return False
+    fresh, fresh_tracking, fresh_provider_order_id = fresh_row
+    # task: PR215-delta3 -- a dead-letter anywhere in the note refuses claim.
+    if "booking failed:" in (fresh or ""):
+        return False
+    state, _state_code, staff = _parse_booking_note(fresh)
+    # task: PR215-delta2 -- no marker on a live intent row means staff
+    # replaced the note; still queued, their text kept as staff_text. The
+    # live shape (not the stale instance) keeps a booked row unclaimable.
+    is_intent_row = bool(fresh_tracking and fresh_tracking == fresh_provider_order_id)
+    if state != "queued" and not (state is None and is_intent_row):
+        return False
+    note = _booking_note(_booking_in_progress_note(code), staff)
+    # task: PR215-delta3 -- CAS requires live intent shape, so a stale
+    # markerless snapshot cannot re-claim a row booked since its read.
+    claimed = Shipment.objects.filter(
+        pk=shipment.pk, internal_note=fresh, tracking_number=F("provider_order_id")
+    ).update(internal_note=note, updated_at=timezone.now())
+    if claimed:
+        shipment.internal_note = note
+    return bool(claimed)
+
+
+def release_booking_claim(shipment, adapter):
+    """CAS in-progress:<code> back to queued after a definitive failure."""
+    code = getattr(adapter, "code", None)
+    if not code:
+        return False
+    fresh_row = _fresh_booking_row(shipment.pk)
+    if fresh_row is None:
+        return False
+    fresh, fresh_tracking, fresh_provider_order_id = fresh_row
+    state, state_code, staff = _parse_booking_note(fresh)
+    if state == "needs_attention" or state == "queued":
+        return False
+    if state == "in_progress" and state_code != code:
+        return False
+    # task: PR215-delta2 -- markerless release only on a live intent row.
+    if state is None and not (
+        fresh_tracking and fresh_tracking == fresh_provider_order_id
+    ):
+        return False
+    note = _booking_note(BOOKING_QUEUED_NOTE, staff)
+    released = Shipment.objects.filter(pk=shipment.pk, internal_note=fresh).update(
+        internal_note=note, updated_at=timezone.now()
+    )
+    if released:
+        shipment.internal_note = note
+    return bool(released)
+
+
+class BookingClaimLost(Exception):
+    """Another worker holds this intent's claim (PR215-delta1): do not book."""
+
+
+# PR215-delta1: definitive outcomes -- nothing was booked, claim may release.
+BOOKING_PERMANENT_ERRORS = (ShippingProviderRefused, CodAmountMismatch, LookupError)
+
+
+def booking_failure_releases_claim(exc):
+    """Whether ``exc`` proves nothing was booked (permanent or transient-def)."""
+    if isinstance(exc, BOOKING_PERMANENT_ERRORS):
+        return True
+    return isinstance(exc, ShippingProviderUnavailable) and not getattr(
+        exc, "ambiguous", True
+    )
+
+
+def mark_booking_needs_attention(shipment, adapter, error):
+    """CAS in-progress:<code> to needs_attention: never blindly re-created."""
+    code = getattr(adapter, "code", None) or "unknown"
+    fresh_row = _fresh_booking_row(shipment.pk)
+    if fresh_row is None:
+        return False
+    fresh, fresh_tracking, fresh_provider_order_id = fresh_row
+    state, state_code, staff = _parse_booking_note(fresh)
+    # task: PR215-delta2 -- a staff-replaced note (no marker) still parks,
+    # with their text preserved; a live marker must be ours or in-progress.
+    if state == "needs_attention" or state == "queued":
+        return False
+    if state == "in_progress" and state_code != code:
+        return False
+    if state is None and not (
+        fresh_tracking and fresh_tracking == fresh_provider_order_id
+    ):
+        return False
+    marker = (
+        f"{BOOKING_NEEDS_ATTENTION_PREFIX}{code}: {type(error).__name__}: {error}"
+    )[:300]
+    note = _booking_note(marker, staff)
+    marked = Shipment.objects.filter(pk=shipment.pk, internal_note=fresh).update(
+        internal_note=note, updated_at=timezone.now()
+    )
+    if marked:
+        shipment.internal_note = note
+    return bool(marked)
+
+
+def booking_client_ref(adapter, order):
+    """The deterministic per-carrier client reference for one order.
+
+    Sent as the carrier order_id on create and stored as the intent's
+    ``provider_order_id`` (and placeholder ``tracking_number`` until the
+    AWB lands), so a retried booking re-presents the SAME idempotency key.
+    """
+    return f"{getattr(adapter, 'code', None)}-{order.pk}"
+
+
+def is_booking_intent(shipment):
+    """Whether ``shipment`` is a not-yet-booked intent (placeholder AWB)."""
+    return bool(
+        shipment.provider_order_id
+        and shipment.tracking_number == shipment.provider_order_id
+    )
+
+
+def create_booking_intent(order, adapter, provider):
+    """Persist the booking intent; return ``(shipment, created)`` (PR215-delta1).
+
+    DB-only (no carrier call): a ``label_created`` shipment whose
+    ``tracking_number``/``provider_order_id`` carry the deterministic
+    client ref until the worker lands the real AWB, the COD snapshot from
+    the F1 parcel builder, and the queued marker. An existing intent OR
+    an already-booked parcel under this provider returns ``created=False``
+    (the hook enqueues only on creation, so a duplicate emit after a
+    successful booking can never mint a second intent/AWB).
+    """
+    ref = booking_client_ref(adapter, order)
+    existing = (
+        Shipment.objects.filter(order=order, provider=provider)
+        .filter(Q(tracking_number=ref) | Q(provider_order_id=ref))
+        .first()
+    )
+    if existing is None:
+        # Already booked under this provider (AWB landed, ref overwritten).
+        existing = Shipment.objects.filter(order=order, provider=provider).first()
+    if existing is not None:
+        return existing, False
+    parcel = build_parcel(order)
+    carrier_width = Shipment._meta.get_field("carrier").max_length
+    try:
+        with transaction.atomic():
+            shipment = Shipment.objects.create(
+                order=order,
+                tracking_number=ref,
+                carrier=provider.name[:carrier_width],
+                provider=provider,
+                status=Shipment.Status.LABEL_CREATED,
+                provider_order_id=ref,
+                cod_amount=parcel.cod_amount,
+                internal_note=BOOKING_QUEUED_NOTE,
+            )
+            ShipmentEvent.objects.create(
+                shipment=shipment,
+                from_status=None,
+                to_status=Shipment.Status.LABEL_CREATED,
+                actor=None,
+            )
+    except IntegrityError:
+        # Lost a concurrent-emit race on the unique tracking ref: the winner's
+        # intent (or booking) is the one row; never enqueue a second task.
+        winner = Shipment.objects.filter(order=order, provider=provider).first()
+        return winner, False
+    return shipment, True
+
+
+def book_intent_shipment(shipment, adapter):
+    """Book one intent shipment through ``adapter`` and fill its row in place.
+
+    The worker-side twin of :func:`book_shipment`: same parcel/COD binding,
+    same provider-row rule, but the shipment already exists (the intent),
+    so the returned record fills it -- AWB, winning provider, label --
+    instead of minting a second row. The queued marker is consumed.
+
+    task: PR215-delta1 -- claims the intent (CAS, BEFORE any carrier call);
+    a lost claim raises :class:`BookingClaimLost` without booking. A
+    definitive failure releases the claim; an ambiguous one parks the row
+    needs_attention (never blindly re-created by a retry).
+    """
+    if not claim_booking_intent(shipment, adapter):
+        raise BookingClaimLost(f"shipment {shipment.pk} already claimed/parked")
+    try:
+        provider = _provider_row_for_adapter(adapter)
+        if provider is None:
+            raise LookupError(
+                f"no active ShippingProvider row for adapter code "
+                f"{getattr(adapter, 'code', None)!r}"
+            )
+        order = shipment.order
+        parcel = build_parcel(order)
+        if parcel.cod_amount is not None:
+            validate_cod_collectable(order, parcel.cod_amount)
+        record = adapter.book_shipment(order=order, parcel=parcel)
+        if not record.awb:
+            raise ValueError("adapter returned a booking with no AWB")
+    except Exception as exc:
+        if booking_failure_releases_claim(exc):
+            release_booking_claim(shipment, adapter)
+        else:
+            mark_booking_needs_attention(shipment, adapter, exc)
+        raise
+    carrier_width = Shipment._meta.get_field("carrier").max_length
+    with transaction.atomic():
+        locked = Shipment.objects.select_for_update().get(pk=shipment.pk)
+        locked.tracking_number = record.awb
+        locked.carrier = provider.name[:carrier_width]
+        locked.provider = provider
+        locked.provider_order_id = record.provider_order_id
+        locked.label_url = record.label_url
+        locked.cod_amount = parcel.cod_amount
+        # task: PR215-delta2 -- consume only the marker line; staff text stays.
+        locked.internal_note = _parse_booking_note(locked.internal_note)[2]
+        locked.save(
+            update_fields=[
+                "tracking_number",
+                "carrier",
+                "provider",
+                "provider_order_id",
+                "label_url",
+                "cod_amount",
+                "internal_note",
+                "updated_at",
+            ]
+        )
+        shipment.tracking_number = record.awb
+    return shipment
+
+
 def book_shipment_on_sale_committed(event):
-    """Lifecycle hook: book every sale-committed order with its carrier.
+    """Lifecycle hook: queue a carrier booking for every sale-committed order.
 
     ``order.sale_committed`` fires on-commit after the money-moving sale
-    transaction commits (verify + webhook paths share it), so a booking
-    failure here can never roll back a captured sale: it is logged at ERROR
-    and the order is left untouched for staff. With no adapter enabled this
-    is a strict no-op, keeping the default behaviour byte-identical.
+    transaction commits (verify + webhook paths share it). The hook itself
+    makes NO carrier call (owner ruling: sync-in-request rejected, same
+    class as #193): it persists a cheap booking intent for the first
+    adapter in configured order that has an active provider row --
+    PR212-delta1's in-order walk, with the network hop moved to the
+    ``shipping.tasks.book_shipment_task`` worker, which owns the
+    fallthrough/exactly-once walk. A missing provider row logs ERROR and
+    falls through, exactly as the sync walk did. With no adapter enabled
+    this is a strict no-op, keeping the default behaviour byte-identical.
+    DB failures while persisting intent propagate (that is DB, not carrier).
     """
     if not event.order_pk:
         return
@@ -255,11 +654,9 @@ def book_shipment_on_sale_committed(event):
     order = Order.objects.filter(pk=event.order_pk).first()
     if order is None:
         return
-    # task: PR212-delta1 -- adapters are tried in configured order: the
-    # first success books the order exactly once and stops the walk; a
-    # failure (or missing provider row) falls through to the next adapter.
     for adapter in adapters:
-        if _provider_row_for_adapter(adapter) is None:
+        provider = _provider_row_for_adapter(adapter)
+        if provider is None:
             logger.error(
                 "Shipping adapter %r is enabled but no active "
                 "ShippingProvider row matches its code; order %s not booked",
@@ -267,14 +664,26 @@ def book_shipment_on_sale_committed(event):
                 order.pk,
             )
             continue
-        try:
-            book_shipment(order, adapter)
-        except Exception:
-            logger.exception(
-                "Shipping booking failed for order %s via adapter %r; "
-                "order left untouched",
-                order.pk,
-                getattr(adapter, "code", None),
-            )
-            continue
+        intent, created = create_booking_intent(order, adapter, provider)
+        # PR215-delta1: enqueue only the emit that created the intent.
+        if created:
+            _enqueue_booking(intent)
         return
+
+
+def _enqueue_booking(shipment):
+    """Hand one intent shipment to the booking worker; never raise carrier-side.
+
+    A broker outage leaves the intent row persisted (staff-visible, queued
+    marker set) and is logged at ERROR: the sale already committed and the
+    order must not be entangled with the queue's health.
+    """
+    from .tasks import book_shipment_task
+
+    try:
+        book_shipment_task.delay(shipment.pk)
+    except Exception:
+        logger.exception(
+            "Booking enqueue failed for shipment %s; intent persists for staff",
+            shipment.pk,
+        )
