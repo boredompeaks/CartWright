@@ -267,9 +267,9 @@ services:
       - /sys:/sys:ro
       - /var/lib/docker/:/var/lib/docker:ro
       - /dev/disk/:/dev/disk:ro
-      # Kernel log for cadvisor's oom_event watcher (read-only; on hosts
-      # without it the watcher is inert and ContainerOOM falls back to
-      # the cgroup counter container_memory_failcnt).
+      # Kernel log for cadvisor's oom_event watcher (read-only; where it
+      # is unreadable, ContainerOOM is blind per-container and the
+      # host-level HostOOMKill is the backstop -- see alerts.yml).
       - /dev/kmsg:/dev/kmsg:ro
 
   postgres-exporter:
