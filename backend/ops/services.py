@@ -5,6 +5,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from django.conf import settings
+from django.db import OperationalError
 from django.db.models import (
     Case,
     Count,
@@ -268,7 +269,11 @@ def get_health() -> dict:
     # Reported beside the other config checks; deliberately NOT part of
     # `status`: an unconfigured store is pre-launch, not an outage, and a 503
     # would page staff on every poll.
-    checks["shipping_configured"] = _shipping_configured()
+    # PR201-delta2: unmigrated DB has no shipping table; degraded, not a 500. Other errors stay loud.
+    try:
+        checks["shipping_configured"] = _shipping_configured()
+    except OperationalError:
+        checks["shipping_configured"] = False
 
     low_stock = 0
     out_of_stock = 0

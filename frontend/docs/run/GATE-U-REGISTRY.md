@@ -2,7 +2,7 @@
 
 Owner rule (2026-10-17): GATE-U critiques are **never dispatched mid-run**.
 Every run appends its block below with the rating. Waves proceed per
-WAVE-PLAN.md regardless. At plan end a compliance pass checks each open item
+~/archive/cartwright-docs-2026-12-13/frontend/docs/run/WAVE-PLAN.md regardless. At plan end a compliance pass checks each open item
 against the shipped tree and **strikes (✅) what the waves already fixed**;
 the owner then rules on the remaining struck-through/open items: take into
 consideration or dismiss.

@@ -1,0 +1,143 @@
+# Publishes a release image and creates the GitHub Release for every v*.*.* tag.
+#
+# Tag an annotated vX.Y.Z on the promoted commit (RELEASING.md); message is notes.
+# "-" tags publish only if VERSION has same suffix (0.2.0-rc.1); never move :latest.
+#
+# Tag discipline: immutable vX.Y.Z, moving vX.Y, sha-<full>, and :latest only
+# for the newest stable tag. Production deploys pin vX.Y.Z or a digest.
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Publish gate: tag must match VERSION, sit on a promoted branch, and carry
+  # green backend-tests for that exact SHA (tag pushes trigger no tests).
+  guard:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Validate tag matches VERSION
+        run: |
+          set -euo pipefail
+          version="$(cat VERSION)"
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::tag '${GITHUB_REF_NAME}' does not match VERSION '${version}' (expected v${version}); refusing to publish."
+            exit 1
+          fi
+          echo "tag ${GITHUB_REF_NAME} matches VERSION ${version}"
+
+      - name: Verify tagged SHA is on a promoted branch
+        run: |
+          set -euo pipefail
+          for branch in origin/spec-comp origin/feat/add-frontend; do
+            if git merge-base --is-ancestor "${GITHUB_SHA}" "${branch}"; then
+              echo "tagged SHA ${GITHUB_SHA} is an ancestor of ${branch}"
+              exit 0
+            fi
+          done
+          echo "::error::tagged SHA ${GITHUB_SHA} is not an ancestor of origin/spec-comp or origin/feat/add-frontend; refusing to publish an unpromoted commit."
+          exit 1
+
+      - name: Verify backend-tests succeeded for the tagged SHA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs?per_page=100" > check-runs.json
+          for check in postgres lint; do
+            if jq -e --arg name "${check}" '[.check_runs[] | select(.name == $name)] | sort_by([.started_at == null, .started_at, .id]) | last | .conclusion == "success"' check-runs.json > /dev/null; then
+              echo "backend-tests/${check}: success for ${GITHUB_SHA}"
+            else
+              echo "::error::no successful backend-tests '${check}' check-run for ${GITHUB_SHA}; refusing to publish an untested commit."
+              exit 1
+            fi
+          done
+
+  release:
+    needs: guard
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # ghcr.io rejects uppercase paths; the lowercase expansion keeps a repo
+      # rename from causing a silent registry 403.
+      - name: Compute the lowercase image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}-backend" >> "$GITHUB_OUTPUT"
+
+      # :latest moves only when this tag is the newest stable vX.Y.Z in the repo.
+      - name: Check whether this tag is the newest stable
+        id: latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tags="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/tags?per_page=100" | jq -r '.[].name')"
+          newest="$(printf '%s\n' "${tags}" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+          echo "newest stable tag: ${newest:-none}; this tag: ${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_NAME}" = "${newest}" ]; then
+            echo "is_newest=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "is_newest=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.image.outputs.name }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}},prefix=v
+            type=semver,pattern={{major}}.{{minor}},prefix=v,enable=${{ !contains(github.ref_name, '-') }}
+            type=sha,format=long
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') && steps.latest.outputs.is_newest == 'true' }}
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./backend
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          prerelease=""
+          case "$GITHUB_REF_NAME" in
+            *-*) prerelease="--prerelease" ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" \
+            --title "Cartwright $GITHUB_REF_NAME" \
+            --notes-from-tag \
+            --verify-tag \
+            $prerelease
