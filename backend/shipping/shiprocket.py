@@ -282,9 +282,7 @@ class ShiprocketAdapter:
         # Credentials ride this URL: a plaintext override would put the
         # API password (and buyer details) on the wire in the clear.
         if urllib.parse.urlsplit(url).scheme != "https":
-            raise ShippingProviderUnavailable(
-                "shiprocket base URL must use https"
-            )
+            raise ShippingProviderUnavailable("shiprocket base URL must use https")
         return url
 
     def _credentials(self):
