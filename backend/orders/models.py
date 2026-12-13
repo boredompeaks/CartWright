@@ -245,9 +245,10 @@ class Order(models.Model):
         help_text="Fulfilment dimension of the lifecycle (spec 10.2).",
     )
 
-    # Prepaid (capture before fulfilment) or COD (captured at/after delivery);
-    # the machine reads it to pick the shipped-precondition variant. No
-    # checkout input exists yet.
+    # Prepaid (capture before fulfilment) or COD (collected at delivery);
+    # the machine reads it to pick the shipped-precondition variant. Written
+    # at checkout (orders.views.checkout); a COD row starts cod_pending and
+    # the method never changes afterwards.
     payment_method = models.CharField(
         max_length=20,
         choices=PAYMENT_METHOD_CHOICES,
@@ -789,8 +790,18 @@ def _require_captured_payment(order):
     is refund-only: shipping would send goods for a charge that must be
     returned. Rows real capture writers sold carry a SALE movement or a
     CONVERTED hold; legacy captured rows without the bound-id/``paid_at``
-    stamp are not the held shape and keep shipping as before."""
+    stamp are not the held shape and keep shipping as before.
+
+    F3 replaced the blanket COD waiver: a COD order ships only from the
+    honest money state ``cod_pending`` (cash promised, not yet collected),
+    so a mislabelled pending/cod_collected/cod_refused COD row fails here
+    with a named reason instead of shipping on the method label alone."""
     if order.payment_method == PAYMENT_METHOD_COD:
+        if order.payment_status != "cod_pending":
+            return [
+                f"cod payment must be cod_pending to ship "
+                f"(is '{order.payment_status}')"
+            ]
         return []
     if order.payment_status not in ("captured", "partially_refunded"):
         return [f"payment must be captured (is '{order.payment_status}')"]

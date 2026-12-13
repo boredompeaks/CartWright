@@ -204,7 +204,15 @@ class HeldCaptureShipPreconditionTests(ApiTestCase):
         )
 
     def test_cod_waives_the_capture_and_held_checks(self):
-        order = self._order(payment_method="cod")
+        # F3: the waiver now keys on the honest cod_pending money state, not
+        # the method label alone (COD + captured/pending rows refuse in
+        # orders.tests_cod_states).
+        order = self._order(
+            payment_method="cod",
+            payment_status="cod_pending",
+            payment_id=None,
+            paid=False,
+        )
         self._hold(order, StockReservation.Status.RELEASED)
 
         self.assertEqual(self._ship_reasons(order), [])

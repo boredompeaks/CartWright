@@ -168,7 +168,7 @@ class products(models.Model):
         return sum(variant.stock for variant in variants if variant.is_active)
 
     def adjust_stock(
-        self, user, delta: int, reason: str, note: str = "", *, variant=None
+        self, user, delta: int, reason: str, note: str = "", *, variant=None, order=None
     ) -> None:
         """Admin-side manual inventory adjustment; raises ValueError below zero.
 
@@ -215,6 +215,7 @@ class products(models.Model):
                 StockMovement.objects.create(
                     product=locked,
                     variant=target,
+                    order=order,
                     delta=delta,
                     reason=reason,
                     note=note,
@@ -236,6 +237,7 @@ class products(models.Model):
                 self.stock = locked.stock
                 StockMovement.objects.create(
                     product=locked,
+                    order=order,
                     delta=delta,
                     reason=reason,
                     note=note,

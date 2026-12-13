@@ -64,6 +64,7 @@ from ..provider import (
 
 # Failed-verify audit trigger and payment-dimension transition gate.
 from ..state import (
+    PAYMENT_METHOD_COD,
     TRIGGER_PAYMENT_FAILED,
     TRIGGER_PAYMENT_VERIFY,
     payment_for_status,
@@ -644,6 +645,14 @@ def create_payment(request):
             {"error": "This order cannot be paid"}, status=status.HTTP_400_BAD_REQUEST
         )
 
+    # F3: a COD order never mints a gateway intent - the cash is collected
+    # at the door, so there is no provider charge to attempt here.
+    if order.payment_method == PAYMENT_METHOD_COD:
+        return Response(
+            {"error": "This order is cash on delivery and needs no online payment"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
     # Do not let a buyer pay an order whose coupon can no longer be captured
     # (a lapsed hold whose slot another checkout took, an exhausted limit, or
     # a coupon that is no longer valid). The capture gate remains the
@@ -904,6 +913,23 @@ def verify_payment(request):
             {"error": "Payment details are required"},
             status=status.HTTP_400_BAD_REQUEST,
         )
+
+    # F3: mirror create_payment's COD refusal before any provider or
+    # signature work - a COD order has no gateway payment to verify.
+    claimed_id = body.get("order_id")
+    if claimed_id:
+        try:
+            claimed = resolve_owned_order(request, claimed_id)
+        except Order.DoesNotExist:
+            claimed = None
+        if claimed is not None and claimed.payment_method == PAYMENT_METHOD_COD:
+            return Response(
+                {
+                    "error": "This order is cash on delivery and needs "
+                    "no online payment"
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
     adapter = get_provider_adapter()
 
@@ -1192,7 +1218,9 @@ def verify_payment(request):
         order.save(update_fields=["status", "razorpay_payment_id", "paid_at"])
         # Payment dimension is captured by the same event, in a second
         # persistence of the locked row so both UPDATEs commit or roll back.
-        order.payment_status = payment_for_status("confirmed")
+        order.payment_status = payment_for_status(
+            "confirmed", payment_method=order.payment_method
+        )
         order.save(update_fields=["payment_status"])
         # Transition audit row rides the same block; no admin acts here, so the
         # actor stays NULL.
