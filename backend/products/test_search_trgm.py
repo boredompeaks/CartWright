@@ -108,19 +108,40 @@ class CatalogueSearchTrgmTests(ApiTestCase):
     @PG_ONLY
     @override_settings(PRODUCTS_PAGE_SIZE=1)
     def test_relevance_ties_are_stable_across_pages(self):
-        twins = [
-            self.make_product(
+        # task: PR210-delta1 — equal-relevance twins inserted pk-descending,
+        # each fanned out over variants with refreshed stats. The fanout
+        # flips aggregation to HashAggregate; under GroupAggregate the
+        # GROUP BY (relevance, id) sort incidentally supplies pk-asc, so a
+        # dropped or flipped (-id) tiebreaker would pass unnoticed. Here
+        # only the explicit pk tiebreaker yields pk-asc pages.
+        base = (
+            products.objects.order_by("-id").values_list("id", flat=True).first() or 0
+        )
+        for pk in range(base + 8, base, -1):
+            twin = self.make_product(
+                id=pk,
                 name="Twin Amber",
                 category="Woody",
                 price="150.00",
                 stock=3,
                 description="Warm amber resin.",
             )
-            for _ in range(2)
-        ]
-        _res1, page1 = self._ids({"search": "Twin Amber", "page": 1})
-        _res2, page2 = self._ids({"search": "Twin Amber", "page": 2})
-        self.assertEqual(page1 + page2, [twins[0].id, twins[1].id])
+            for i in range(5):
+                self.make_variant(
+                    product=twin,
+                    name=f"Spare {i}",
+                    sku=f"TWIN-{pk}-{i}",
+                    price="150.00",
+                    stock=1,
+                )
+        with connection.cursor() as cursor:
+            cursor.execute("ANALYZE products_products")
+            cursor.execute("ANALYZE products_productvariant")
+        seen = []
+        for page in range(1, 9):
+            _res, ids = self._ids({"search": "Twin Amber", "page": page})
+            seen += ids
+        self.assertEqual(seen, list(range(base + 1, base + 9)))
 
     # -- SQLite fallback ----------------------------------------------------
 
@@ -222,21 +243,29 @@ class CatalogueSearchTrgmTests(ApiTestCase):
         self.assertEqual(res.data["facets"]["sizes"], [30, 50, 75, 100])
 
     def test_invalid_size_is_a_400_naming_the_field(self):
+        # task: PR210-delta1 — the field is named in the envelope details.
         for raw in ("abc", "50.5", "-1", "99999999999999999999", "NaN", "Infinity"):
             with self.subTest(size=raw):
                 res = self.client.get("/api/products/", {"size": raw})
                 self.assertEqual(res.status_code, 400, res.data)
-                self.assertIn("size", res.data)
+                self.assertIn("size", res.data["details"])
 
     def test_invalid_size_error_body_is_the_drf_contract(self):
-        # The exact DRF body is the public API contract for a bad size:
-        # unparseable ("abc") and fractional ("30.5") share one literal body.
+        # task: PR210-delta1 — the DRF-standard list detail, byte-for-byte
+        # inside the common.errors envelope (a string detail bypassed the
+        # envelope entirely): unparseable and fractional share one body.
         for raw in ("abc", "30.5"):
             with self.subTest(size=raw):
                 res = self.client.get("/api/products/", {"size": raw})
                 self.assertEqual(res.status_code, 400, res.data)
-                self.assertEqual(list(res.data.keys()), ["size"])
-                self.assertEqual(str(res.data["size"]), "must be a whole number")
+                self.assertEqual(
+                    res.content,
+                    b'{"error":"Validation failed.","code":"validation_error",'
+                    b'"details":{"size":["must be a whole number"]}}',
+                )
+                self.assertEqual(
+                    list(res.data["details"]["size"]), ["must be a whole number"]
+                )
 
     # -- Facets ---------------------------------------------------------------
 
