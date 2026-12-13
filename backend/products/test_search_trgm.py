@@ -150,9 +150,29 @@ class CatalogueSearchTrgmTests(ApiTestCase):
         self.assertEqual(set(ids), {self.p_rose.id, self.p_jasmine.id})
         _res, ids = self._ids({"size": "999"})
         self.assertEqual(ids, [])
+        # Boundary values are valid sizes that simply match nothing.
+        for raw in ("0", "9223372036854775807"):
+            with self.subTest(size=raw):
+                _res, ids = self._ids({"size": raw})
+                self.assertEqual(ids, [])
+
+    def test_size_ignores_inactive_variants(self):
+        self.make_variant(
+            product=self.p_jasmine,
+            name="Retired",
+            sku="RET-99",
+            price="10.00",
+            stock=4,
+            is_active=False,
+            size_value=Decimal("99.00"),
+        )
+        _res, ids = self._ids({"size": "99"})
+        self.assertEqual(ids, [])
+        res, _ids = self._ids({"facets": "1"})
+        self.assertEqual(res.data["facets"]["sizes"], [30, 50, 75, 100])
 
     def test_invalid_size_is_a_400_naming_the_field(self):
-        for raw in ("abc", "50.5", "-1", "99999999999999999999"):
+        for raw in ("abc", "50.5", "-1", "99999999999999999999", "NaN", "Infinity"):
             with self.subTest(size=raw):
                 res = self.client.get("/api/products/", {"size": raw})
                 self.assertEqual(res.status_code, 400, res.data)
