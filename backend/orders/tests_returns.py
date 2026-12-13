@@ -467,7 +467,7 @@ class EligibilityDerivationTests(ReturnTestCase):
             "RET-2026-001102",
             self.buyer,
             status="shipped",
-            payment_status="pending",
+            payment_status="cod_pending",
             payment_method=PAYMENT_METHOD_COD,
         )
         cod.refresh_from_db()
@@ -483,6 +483,12 @@ class EligibilityDerivationTests(ReturnTestCase):
         "failed": {"fulfilled", "partially_fulfilled"},
         "partially_refunded": {"unfulfilled", "fulfilled", "partially_fulfilled"},
         "refunded": {"fulfilled", "partially_fulfilled"},
+        # F3: COD values are outside CAPTURED_MONEY, so like pending/failed
+        # only moved goods admit the return (a collected COD order is a
+        # delivered one, hence fulfilled in every reachable row).
+        "cod_pending": {"fulfilled", "partially_fulfilled"},
+        "cod_collected": {"fulfilled", "partially_fulfilled"},
+        "cod_refused": {"fulfilled", "partially_fulfilled"},
     }
 
     def refused_pairs_by_the_derivation(self):
@@ -626,15 +632,15 @@ class RefundSeamIntegrationTests(ReturnTestCase):
         self.assertEqual(Refund.objects.count(), 1)
 
     def test_a_refund_leaves_a_shipped_order_returnable_whatever_it_did(self):
-        # A COD-style order whose money never became captured but whose goods went out stays
-        # returnable; a partial refund cannot change that.
+        # A shipped order stays returnable after a partial refund; a refund
+        # cannot change that. (The old COD-shaped fixture is impossible
+        # under F3: the seam now refuses COD orders outright - see
+        # orders.tests_cod_states.CodRefundGuardTests.)
         order = self._order("RET-2026-001302", self.buyer, status="confirmed")
-        order.payment_method = PAYMENT_METHOD_COD
         order.fulfilment_status = "fulfilled"
         order.razorpay_payment_id = "pay_RETURNS2"
         order.save(
             update_fields=[
-                "payment_method",
                 "fulfilment_status",
                 "razorpay_payment_id",
             ]
@@ -1426,7 +1432,7 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
             "RET-2026-000200",
             self.buyer,
             status="shipped",
-            payment_status="pending",
+            payment_status="cod_pending",
             payment_method=PAYMENT_METHOD_COD,
         )
         cod.refresh_from_db()
