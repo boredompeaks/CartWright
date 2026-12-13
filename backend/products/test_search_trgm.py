@@ -101,6 +101,9 @@ class CatalogueSearchTrgmTests(ApiTestCase):
     def test_explicit_ordering_still_wins_over_relevance(self):
         _res, ids = self._ids({"search": "rose", "ordering": "-price"})
         self.assertEqual(ids, [self.p_jasmine.id, self.p_rose.id])
+        # Chronological is reachable explicitly during search (newest first).
+        _res, ids = self._ids({"search": "rose", "ordering": "-created_at"})
+        self.assertEqual(ids, [self.p_jasmine.id, self.p_rose.id])
 
     @PG_ONLY
     @override_settings(PRODUCTS_PAGE_SIZE=1)
@@ -210,6 +213,35 @@ class CatalogueSearchTrgmTests(ApiTestCase):
                 "price_bounds": {"min": "100.00", "max": "300.00"},
                 "sizes": [30, 50],
             },
+        )
+
+    def test_facets_category_counts_products_not_variant_rows(self):
+        # A second active variant and a retired one must not inflate the
+        # Floral bucket: facets count products, not joined variant rows.
+        self.make_variant(
+            product=self.p_rose,
+            name="Travel",
+            sku="ROSE-TRAVEL",
+            price="80.00",
+            stock=2,
+            size_value=Decimal("30.00"),
+        )
+        self.make_variant(
+            product=self.p_rose,
+            name="Retired",
+            sku="ROSE-RET",
+            price="60.00",
+            stock=9,
+            is_active=False,
+        )
+        res, _ids = self._ids({"facets": "1"})
+        self.assertEqual(
+            res.data["facets"]["categories"],
+            [
+                {"value": "Floral", "count": 2},
+                {"value": "Oriental", "count": 1},
+                {"value": "Woody", "count": 1},
+            ],
         )
 
     def test_facets_empty_and_absent_shapes(self):

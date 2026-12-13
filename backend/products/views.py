@@ -164,10 +164,12 @@ def _facets_for(queryset):
     """
     filtered_ids = list(queryset.values_list("pk", flat=True))
     queryset = _catalogue_queryset().filter(pk__in=filtered_ids)
+    # Distinct pk: the catalogue variant join (from_price) would otherwise
+    # count a multi-variant product once per variant row.
     categories = [
         {"value": row["category"], "count": row["count"]}
         for row in queryset.values("category")
-        .annotate(count=Count("pk"))
+        .annotate(count=Count("pk", distinct=True))
         .order_by("category")
     ]
     bounds = queryset.aggregate(
