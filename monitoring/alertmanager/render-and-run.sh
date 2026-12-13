@@ -5,6 +5,7 @@
 # pitfalls for URLs containing &, #, or /. Empty env renders to a refused
 # loopback stub that fails loudly in logs, never silently.
 set -eu
+umask 077
 awk '
   BEGIN {
     url = ENVIRON["ALERTMANAGER_WEBHOOK_URL"]

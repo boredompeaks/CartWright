@@ -1442,6 +1442,10 @@ class MonitoringOverlayContractTests(SimpleTestCase):
             "COMPOSE_FILES",
             "--no-deps",
             "docker-compose.guard.yml",
+            # Tag check on the final path component only: a registry port
+            # (myreg:5000/app) must not read as an explicit tag.
+            "local base=${1##*/}",
+            "local tag=${base##*:}",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, guard)
