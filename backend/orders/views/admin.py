@@ -34,6 +34,7 @@ from ..state import (
     ALLOWED_TRANSITIONS,
     CAPTURED_MONEY_PAYMENT_STATUSES,
     FULFILMENT_QUEUE_STATUSES,
+    PAYMENT_METHOD_COD,
     TRIGGER_ADMIN_API_CANCEL,
     TRIGGER_ADMIN_API_FULFIL,
     fulfilment_for_status,
@@ -234,7 +235,18 @@ def admin_order_cancel(request, order_id):
                 status=status.HTTP_409_CONFLICT,
             )
 
-        if not transition_allowed(order.status, "cancelled"):
+        # F3: a confirmed COD order is still unpaid (cod_pending), and the
+        # refund seam refuses COD outright, so without this allowance it
+        # could never be cancelled before dispatch. The machine table stays
+        # status-only; the allowance is payment-conditional here.
+        cod_unpaid_confirmed = (
+            order.status == "confirmed"
+            and order.payment_method == PAYMENT_METHOD_COD
+            and order.payment_status == "cod_pending"
+        )
+        if not cod_unpaid_confirmed and not transition_allowed(
+            order.status, "cancelled"
+        ):
             return Response(
                 {
                     "error": f"Order cannot be cancelled from status "
