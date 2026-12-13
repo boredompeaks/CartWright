@@ -472,8 +472,12 @@ class ShiprocketAdapter:
         buyer_email = getattr(order, "guest_email", "") or ""
         if not buyer_email and getattr(order, "user", None) is not None:
             buyer_email = order.user.email
+        # Deterministic client ref (F2 durable booking): a retried create
+        # after an ambiguous timeout re-presents the SAME order_id, which
+        # is the idempotency key the sandbox pass must confirm the carrier
+        # honours (duplicate-order_id behaviour UNVERIFIED pre-enable).
         payload = {
-            KEY_ORDER_ID: str(order.order_number or order.pk),
+            KEY_ORDER_ID: f"{self.code}-{order.pk}",
             "order_date": _order_date(order),
             "pickup_location": self._pickup_location_name(),
             "billing_customer_name": order.full_name,

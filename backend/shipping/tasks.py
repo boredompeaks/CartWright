@@ -10,12 +10,110 @@ Beat registers this task only while Shiprocket is enabled (settings).
 import logging
 
 from celery import shared_task
+from celery.exceptions import MaxRetriesExceededError
 
-from .lifecycle import sync_shipment_tracking
+from .lifecycle import (
+    book_intent_shipment,
+    is_booking_intent,
+    sync_shipment_tracking,
+)
 from .models import Shipment
 from .provider import get_adapter_for_code, get_shipping_adapters
 
 logger = logging.getLogger("shipping.tasks")
+
+# Booking-task retry policy (v1 constants, no env): a transient carrier
+# failure retries the whole walk with exponential backoff; exhaustion
+# dead-letters onto the shipment row for staff (never a silent drop).
+BOOKING_TASK_MAX_RETRIES = 5
+BOOKING_TASK_BACKOFF_BASE_SECONDS = 30
+
+
+@shared_task(
+    name="shipping.tasks.book_shipment_task",
+    bind=True,
+    max_retries=BOOKING_TASK_MAX_RETRIES,
+)
+def book_shipment_task(self, shipment_pk):
+    """Book one queued intent shipment with its carrier (worker side).
+
+    Adapters are tried in configured order (PR212-delta1 fallthrough):
+    the first success books exactly once and stops the walk; any failure
+    falls through to the next adapter. All-fail retries the whole task
+    with exponential backoff on the SAME deterministic client ref;
+    exhaustion dead-letters onto the shipment (note + ERROR log, row
+    stays `label_created` without an AWB for staff) -- never a silent
+    drop, never an order rollback. Re-runs after success are no-ops.
+    """
+    shipment = (
+        Shipment.objects.select_related("order", "provider")
+        .filter(pk=shipment_pk)
+        .first()
+    )
+    if shipment is None:
+        logger.error(
+            "Booking task for missing shipment %s; nothing to book", shipment_pk
+        )
+        return None
+    if not is_booking_intent(shipment):
+        return shipment
+    if shipment.order.status == "cancelled":
+        logger.warning(
+            "Booking task stands down for shipment %s: order %s is cancelled",
+            shipment.pk,
+            shipment.order.pk,
+        )
+        return shipment
+    adapters = [
+        adapter for adapter in get_shipping_adapters() if getattr(adapter, "code", None)
+    ]
+    last_error = None
+    for adapter in adapters:
+        try:
+            return book_intent_shipment(shipment, adapter)
+        except Exception as exc:  # fall through to the next adapter
+            last_error = exc
+            logger.warning(
+                "Booking attempt via adapter %r failed for shipment %s; %s",
+                getattr(adapter, "code", None),
+                shipment.pk,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            continue
+    return _retry_or_dead_letter(self, shipment, last_error)
+
+
+def _retry_or_dead_letter(task, shipment, error):
+    """Retry the booking walk, or dead-letter onto the intent row."""
+    try:
+        countdown = BOOKING_TASK_BACKOFF_BASE_SECONDS * (2**task.request.retries)
+        raise task.retry(exc=error, countdown=countdown)
+    except MaxRetriesExceededError:
+        _dead_letter(shipment, error)
+        return shipment
+
+
+def _dead_letter(shipment, error):
+    """Park a never-booked intent for staff: note + ERROR, row untouched else."""
+    if error is not None:
+        logger.error(
+            "Booking exhausted retries for shipment %s; left label_created "
+            "without AWB for staff",
+            shipment.pk,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+    else:
+        logger.error(
+            "Booking exhausted retries for shipment %s; left label_created "
+            "without AWB for staff",
+            shipment.pk,
+        )
+    note = f"booking failed: {type(error).__name__}: {error}"
+    shipment.internal_note = (
+        f"{shipment.internal_note}\n{note}" if shipment.internal_note else note
+    )
+    shipment.save(update_fields=["internal_note", "updated_at"])
 
 
 @shared_task(name="shipping.tasks.poll_shipment_tracking")
@@ -38,6 +136,10 @@ def poll_shipment_tracking():
         .order_by("pk")
     )
     for shipment in shipments:
+        if is_booking_intent(shipment):
+            # Placeholder tracking ref, not an AWB: the booking worker
+            # owns this row until it lands a real tracking number.
+            continue
         adapter = get_adapter_for_code(shipment.provider.code)
         if adapter is None:
             continue
