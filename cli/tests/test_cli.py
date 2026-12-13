@@ -8,14 +8,20 @@ class ImageRefTests(unittest.TestCase):
     def test_defaults(self):
         with mock.patch.dict("os.environ", {}, clear=True):
             self.assertEqual(
-                cli.image_ref(), "ghcr.io/boredompeaks/cartwright-backend:latest"
+                cli.image_ref(),
+                "ghcr.io/boredompeaks/perfume-store-backend-backend:latest",
             )
+
+    def test_default_image_matches_published_ghcr_name(self):
+        # PR201-delta1: ghcr-publish computes ghcr.io/<repo>-backend.
+        self.assertEqual(cli.DEFAULT_IMAGE_NAME, "perfume-store-backend-backend")
+        self.assertEqual(cli.DEFAULT_REGISTRY, "ghcr.io/boredompeaks")
 
     def test_explicit_version_beats_env(self):
         with mock.patch.dict("os.environ", {"CARTWRIGHT_VERSION": "latest"}):
             self.assertEqual(
                 cli.image_ref(version="v0.1.0"),
-                "ghcr.io/boredompeaks/cartwright-backend:v0.1.0",
+                "ghcr.io/boredompeaks/perfume-store-backend-backend:v0.1.0",
             )
 
     def test_full_image_wins(self):
@@ -37,7 +43,7 @@ class CommandTests(unittest.TestCase):
         )
         self.assertEqual(
             run.call_args.kwargs["env"]["CARTWRIGHT_IMAGE"],
-            "ghcr.io/boredompeaks/cartwright-backend:v0.1.0",
+            "ghcr.io/boredompeaks/perfume-store-backend-backend:v0.1.0",
         )
 
     @mock.patch("cartwright.cli.subprocess.run")

@@ -15,7 +15,8 @@ import sys
 from . import __version__
 
 DEFAULT_REGISTRY = "ghcr.io/boredompeaks"
-DEFAULT_IMAGE_NAME = "cartwright-backend"
+# PR201-delta1: ghcr-publish/release compute ghcr.io/<repo>-backend; repo is perfume-store-backend.
+DEFAULT_IMAGE_NAME = "perfume-store-backend-backend"
 DEFAULT_COMPOSE = "docker-compose.yml"
 DEFAULT_VERSION = "latest"
 

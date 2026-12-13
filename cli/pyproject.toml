@@ -16,3 +16,4 @@ cartwright = "cartwright.cli:main"
 
 [tool.setuptools]
 packages = ["cartwright"]
+license-files = ["../LICENSE"]
