@@ -84,6 +84,7 @@ class HeldCaptureShipPreconditionTests(ApiTestCase):
     def _movement(self, order, *, reason=StockMovement.Reason.SALE, note=None):
         return StockMovement.objects.create(
             product=self.product,
+            order=order,
             delta=-1,
             reason=reason,
             stock_after=9,
@@ -109,20 +110,18 @@ class HeldCaptureShipPreconditionTests(ApiTestCase):
 
         self.assertEqual(self._ship_reasons(confirmed), [HELD_REASON])
 
-    def test_stale_marker_with_sale_is_refused_by_marker_gate_only(self):
+    def test_stale_held_stamp_with_sale_is_refused_by_held_gate_only(self):
         # PR172-merge probe: SALE+CONVERTED passes the evidence gate, so
-        # only the stale #162 marker can refuse this ship.
-        from common.models import AuditEvent
+        # only the stale #162 held stamp can refuse this ship.
         from orders.models import _sale_committed
 
         order = self._order(payment_id="pay_STALEMARKER")
         self._hold(order, StockReservation.Status.CONVERTED)
         self._movement(order)
-        AuditEvent.record(
-            "payment.stock_conflict",
-            order=order,
-            detail={"settlement": "held_for_refund"},
+        Order.objects.filter(pk=order.pk).update(
+            held_for_refund_at=timezone.now()
         )
+        order.refresh_from_db()
 
         self.assertTrue(_sale_committed(order))
         self.assertEqual(
