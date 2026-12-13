@@ -170,6 +170,60 @@ class WishlistApiTests(ApiTestCase):
         self.assertIs(page2.data["previous_page"], True)
         self.assertEqual(_listed_ids(page2), [p3.id])
 
+    def test_variants_in_catalogue_position_order_on_add_dup_and_list(self):
+        # Insertion order (Zeta before Alpha) differs from position order.
+        self.make_variant(
+            product=self.p1,
+            name="Zeta",
+            sku="WL-ZETA",
+            price="10.00",
+            stock=1,
+            position=2,
+        )
+        self.make_variant(
+            product=self.p1,
+            name="Alpha",
+            sku="WL-ALPHA",
+            price="10.00",
+            stock=1,
+            position=1,
+        )
+        expected = ["Default", "Alpha", "Zeta"]
+        first = self._add(self.p1.id)
+        self.assertEqual(first.status_code, 201, first.data)
+        self.assertEqual(
+            [v["name"] for v in first.data["product"]["variants"]], expected
+        )
+        dup = self._add(self.p1.id)
+        self.assertEqual([v["name"] for v in dup.data["product"]["variants"]], expected)
+        listed = self.client.get(self.LIST)
+        self.assertEqual(
+            [v["name"] for v in listed.data["results"][0]["product"]["variants"]],
+            expected,
+        )
+
+    def test_no_active_variant_product_add_404_list_excluded_row_retained(self):
+        from products.models import ProductVariant
+
+        hidden = Product.objects.create(
+            name="Hidden Rose",
+            description="All variants retired.",
+            price="10.00",
+            size=50,
+            stock=0,
+            category="Floral",
+        )
+        ProductVariant.objects.create(
+            product=hidden, name="Retired", sku="WL-RETIRED", stock=0, is_active=False
+        )
+        self.assertEqual(self._add(hidden.id).status_code, 404)
+        self._add(self.p1.id)
+        entry = _rows().create(user=self.user, product=hidden)
+        listed = self.client.get(self.LIST)
+        self.assertEqual(_listed_ids(listed), [self.p1.id])
+        self.assertTrue(_rows().filter(pk=entry.pk).exists())
+        self.assertEqual(self.client.delete(self._detail(entry.pk)).status_code, 204)
+
     def test_legacy_alias_serves_same_surface(self):
         res = self.client.post(
             self.LEGACY_LIST, {"product_id": self.p1.id}, format="json"
