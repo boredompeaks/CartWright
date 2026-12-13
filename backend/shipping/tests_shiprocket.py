@@ -275,6 +275,30 @@ class AuthTests(CacheCleanTestCase):
         adapter.quote("411001", 500)
         self.assertEqual(deleted, ["shiprocket:token"])
 
+    def test_token_delete_failure_is_logged_with_traceback_and_retried(self):
+        class DeleteFailsCache:
+            def __init__(self):
+                self.store = {}
+
+            def get(self, key):
+                return self.store.get(key)
+
+            def set(self, key, value, ttl=None):
+                self.store[key] = value
+
+            def delete(self, key):
+                raise RuntimeError("delete down")
+
+        transport = FakeTransport([LOGIN_OK, (401, {}), LOGIN_OK_2, SERVICEABLE])
+        adapter = make_adapter(transport, cache=DeleteFailsCache())
+        with self.assertLogs("shipping.shiprocket", level="WARNING") as logs:
+            result = adapter.quote("411001", 500)
+        self.assertEqual(result.price, Decimal("65.00"))
+        self.assertTrue(
+            any("token cache delete failed" in r.message for r in logs.records)
+        )
+        self.assertTrue(any(r.exc_info for r in logs.records))
+
     def test_login_refused_raises_unavailable(self):
         transport = FakeTransport([(403, {"message": "bad creds"})])
         with self.assertRaises(ShippingProviderUnavailable):
@@ -482,6 +506,20 @@ class BookingTests(CacheCleanTestCase):
         down = FakeTransport([LOGIN_OK, (503, {"message": "down"})])
         with self.assertRaises(ShippingProviderUnavailable):
             make_adapter(down).book_shipment(order=order, parcel=build_parcel(order))
+
+    def test_assign_awb_refusal_maps_to_refused(self):
+        order = self._cod_order()
+        transport = FakeTransport(
+            [
+                LOGIN_OK,
+                (200, {"order_id": 9916, "shipment_id": 5516}),
+                (422, {"message": "no courier"}),
+            ]
+        )
+        with self.assertRaises(ShippingProviderRefused):
+            make_adapter(transport).book_shipment(
+                order=order, parcel=build_parcel(order)
+            )
 
     def test_cod_mismatch_refused_before_the_wire(self):
         order = self._cod_order()
