@@ -1,0 +1,220 @@
+import unittest
+from decimal import Decimal
+
+from django.db import connection
+from django.test import override_settings, tag
+
+from common.testing import ApiTestCase
+from products.models import products
+
+PG_ONLY = unittest.skipUnless(
+    connection.vendor == "postgresql", "pg_trgm proof (PostgreSQL only)"
+)
+SQLITE_ONLY = unittest.skipIf(
+    connection.vendor == "postgresql", "SQLite icontains fallback proof"
+)
+
+
+@tag("products")
+class CatalogueSearchTrgmTests(ApiTestCase):
+    def setUp(self):
+        self.p_rose = self.make_product(
+            name="Rose Water",
+            category="Floral",
+            price="100.00",
+            stock=10,
+            description="Fresh petals.",
+            size=50,
+        )
+        # Variant stock 0 with a stocked legacy column: sellable follows the
+        # variant rows once they exist, so this product is out of stock.
+        self.p_oud = self.make_product(
+            name="Oud Royale",
+            category="Oriental",
+            price="200.00",
+            stock=10,
+            description="Smoky oud with saffron.",
+            size=100,
+        )
+        self.p_oud.variants.update(stock=0)
+        self.p_jasmine = self.make_product(
+            name="Jasmine Mist",
+            category="Floral",
+            price="300.00",
+            stock=5,
+            description="A rose and jasmine blend.",
+            size=50,
+        )
+        # Only Rose carries a sized variant (30), distinct from product size.
+        self.p_rose.variants.update(size_value=Decimal("30.00"))
+        # Variant-less legacy row: sells from its product-level columns.
+        self.p_legacy = products.objects.create(
+            name="Legacy Musk",
+            description="Deep resinous musk.",
+            price=Decimal("50.00"),
+            size=75,
+            stock=7,
+            category="Woody",
+        )
+
+    def _ids(self, params):
+        res = self.client.get("/api/products/", params)
+        self.assertEqual(res.status_code, 200, res.data)
+        return res, [row["id"] for row in res.data["results"]]
+
+    # -- PostgreSQL trigram behaviour -------------------------------------
+
+    @PG_ONLY
+    def test_trigram_indexes_exist_on_the_searched_columns(self):
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT indexname FROM pg_indexes "
+                "WHERE tablename IN ('products_products', 'products_productvariant')"
+            )
+            found = {row[0] for row in cursor.fetchall()}
+        self.assertTrue(
+            {
+                "products_name_trgm_idx",
+                "products_description_trgm_idx",
+                "products_category_trgm_idx",
+                "products_variant_sku_trgm_idx",
+            }
+            <= found
+        )
+
+    @PG_ONLY
+    def test_typo_query_surfaces_intended_product_first(self):
+        _res, ids = self._ids({"search": "Rose Watr"})
+        self.assertEqual(ids, [self.p_rose.id])
+
+    @PG_ONLY
+    def test_search_ranks_by_similarity_with_pk_tiebreaker(self):
+        _res, ids = self._ids({"search": "rose"})
+        self.assertEqual(ids, [self.p_rose.id, self.p_jasmine.id])
+
+    @PG_ONLY
+    def test_ordering_relevance_maps_to_similarity_ranking(self):
+        _res, ids = self._ids({"search": "rose", "ordering": "relevance"})
+        self.assertEqual(ids, [self.p_rose.id, self.p_jasmine.id])
+
+    @PG_ONLY
+    def test_explicit_ordering_still_wins_over_relevance(self):
+        _res, ids = self._ids({"search": "rose", "ordering": "-price"})
+        self.assertEqual(ids, [self.p_jasmine.id, self.p_rose.id])
+
+    @PG_ONLY
+    @override_settings(PRODUCTS_PAGE_SIZE=1)
+    def test_relevance_ties_are_stable_across_pages(self):
+        twins = [
+            self.make_product(
+                name="Twin Amber",
+                category="Woody",
+                price="150.00",
+                stock=3,
+                description="Warm amber resin.",
+            )
+            for _ in range(2)
+        ]
+        _res1, page1 = self._ids({"search": "Twin Amber", "page": 1})
+        _res2, page2 = self._ids({"search": "Twin Amber", "page": 2})
+        self.assertEqual(page1 + page2, [twins[0].id, twins[1].id])
+
+    # -- SQLite fallback ----------------------------------------------------
+
+    @SQLITE_ONLY
+    def test_sqlite_search_keeps_icontains_semantics(self):
+        _res, ids = self._ids({"search": "Rose Watr"})
+        self.assertEqual(ids, [])
+        _res, ids = self._ids({"search": "Rose Water"})
+        self.assertEqual(ids, [self.p_rose.id])
+
+    # -- Additive filters (both engines) ------------------------------------
+
+    def test_in_stock_true_uses_the_sellable_definition(self):
+        _res, ids = self._ids({"in_stock": "true"})
+        # Newest-first default: legacy (legacy column), jasmine, rose.
+        # Oud is out: its only variant is at 0 despite the legacy column.
+        self.assertEqual(ids, [self.p_legacy.id, self.p_jasmine.id, self.p_rose.id])
+        _res, ids = self._ids({"in_stock": "false"})
+        self.assertEqual(
+            set(ids),
+            {self.p_rose.id, self.p_oud.id, self.p_jasmine.id, self.p_legacy.id},
+        )
+
+    def test_size_matches_product_size_or_variant_size(self):
+        _res, ids = self._ids({"size": "75"})
+        self.assertEqual(ids, [self.p_legacy.id])
+        _res, ids = self._ids({"size": "30"})
+        self.assertEqual(ids, [self.p_rose.id])
+        _res, ids = self._ids({"size": "50"})
+        self.assertEqual(set(ids), {self.p_rose.id, self.p_jasmine.id})
+        _res, ids = self._ids({"size": "999"})
+        self.assertEqual(ids, [])
+
+    def test_invalid_size_is_a_400_naming_the_field(self):
+        for raw in ("abc", "50.5", "-1", "99999999999999999999"):
+            with self.subTest(size=raw):
+                res = self.client.get("/api/products/", {"size": raw})
+                self.assertEqual(res.status_code, 400, res.data)
+                self.assertIn("size", res.data)
+
+    # -- Facets ---------------------------------------------------------------
+
+    def test_facets_literal_over_the_filtered_queryset(self):
+        res, ids = self._ids({"facets": "1"})
+        self.assertEqual(res.data["count"], 4)
+        self.assertEqual(
+            res.data["facets"],
+            {
+                "categories": [
+                    {"value": "Floral", "count": 2},
+                    {"value": "Oriental", "count": 1},
+                    {"value": "Woody", "count": 1},
+                ],
+                "price_bounds": {"min": "50.00", "max": "300.00"},
+                "sizes": [30, 50, 75, 100],
+            },
+        )
+        self.assertEqual(len(ids), 4)
+
+    def test_facets_follow_filters_and_precede_pagination(self):
+        with override_settings(PRODUCTS_PAGE_SIZE=1):
+            res, ids = self._ids(
+                {"facets": "1", "category": "floral", "in_stock": "true", "page": 1}
+            )
+        self.assertEqual(len(ids), 1)
+        self.assertEqual(
+            res.data["facets"],
+            {
+                "categories": [{"value": "Floral", "count": 2}],
+                "price_bounds": {"min": "100.00", "max": "300.00"},
+                "sizes": [30, 50],
+            },
+        )
+
+    def test_facets_empty_and_absent_shapes(self):
+        res = self.client.get("/api/products/", {"category": "NoSuch"})
+        self.assertNotIn("facets", res.data)
+        res, ids = self._ids({"facets": "1", "category": "NoSuch"})
+        self.assertEqual(ids, [])
+        self.assertEqual(
+            res.data["facets"],
+            {
+                "categories": [],
+                "price_bounds": {"min": None, "max": None},
+                "sizes": [],
+            },
+        )
+
+    # -- Pre-existing params stay compatible ----------------------------------
+
+    def test_existing_filters_and_ordering_regressions(self):
+        _res, ids = self._ids({"ordering": "price"})
+        self.assertEqual(
+            ids,
+            [self.p_legacy.id, self.p_rose.id, self.p_oud.id, self.p_jasmine.id],
+        )
+        _res, ids = self._ids({"category": "floral", "min_price": "150"})
+        self.assertEqual(ids, [self.p_jasmine.id])
+        _res, ids = self._ids({"search": "rose"})
+        self.assertEqual(set(ids), {self.p_rose.id, self.p_jasmine.id})
