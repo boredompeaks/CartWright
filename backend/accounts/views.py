@@ -157,6 +157,7 @@ class WishlistViewSet(viewsets.ModelViewSet):
     variant-less product stays visible, as in the catalogue).
     """
 
+    # PR208-delta1: browsable forms use get_serializer_class; JSON actions instantiate directly.
     serializer_class = WishlistItemSerializer
     permission_classes = [IsAuthenticated]
     throttle_scope = "auth"
