@@ -8,8 +8,9 @@ from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
+from django.core.paginator import Paginator
 from django.core.signing import BadSignature, TimestampSigner
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
@@ -22,6 +23,7 @@ from rest_framework.decorators import (
 )
 from rest_framework.exceptions import (
     AuthenticationFailed,
+    NotFound,
     PermissionDenied,
     Throttled,
 )
@@ -44,6 +46,7 @@ from common import notifications, qr, totp
 from common.models import AuditEvent
 from common.permissions import requires_mfa
 from ops import alerts
+from products.models import products as Product
 
 from . import mfa_trust
 from .login_backoff import AccountLoginBackoff, submitted_username
@@ -52,12 +55,15 @@ from .models import (
     MFA_ENROLLMENT_REQUIRED,
     Address,
     TOTPDevice,
+    WishlistItem,
 )
 from .serializers import (
     AddressSerializer,
     MFATokenObtainPairSerializer,
     RegisterSerializer,
     StorefrontTokenObtainPairSerializer,
+    WishlistAddSerializer,
+    WishlistItemSerializer,
 )
 from .services import (
     AccountAlreadyErased,
@@ -115,6 +121,84 @@ class AddressViewSet(viewsets.ModelViewSet):
                 serializer.save()
         else:
             serializer.save()
+
+
+class WishlistViewSet(viewsets.ModelViewSet):
+    """The caller's wishlist (F8, auth-only v1): add, paginated list, remove.
+
+    Product-scoped (see ``WishlistItem``). Guests get 401 — there is no guest
+    wishlist and no merge-on-login. The queryset is always scoped to
+    ``request.user``, so a foreign or absent entry is a uniform 404. Pins:
+    first add 201, duplicate add idempotent 200 with the same entry, removing
+    an absent entry 404. A delisted product's row is retained but excluded
+    from the list; its owner can still remove it. Unknown and delisted
+    products both answer the uniform ``NotFound`` on add.
+    """
+
+    serializer_class = WishlistItemSerializer
+    permission_classes = [IsAuthenticated]
+    throttle_scope = "auth"
+
+    def get_queryset(self):
+        queryset = WishlistItem.objects.filter(user=self.request.user)
+        if self.action == "list":
+            queryset = queryset.filter(product__is_active=True)
+        return queryset.select_related("product")
+
+    def get_serializer_class(self):
+        if self.action == "create":
+            return WishlistAddSerializer
+        return WishlistItemSerializer
+
+    def list(self, request, *args, **kwargs):
+        paginator = Paginator(
+            self.get_queryset().order_by("added_at", "id"),
+            settings.PRODUCTS_PAGE_SIZE,
+        )
+        page = paginator.get_page(request.query_params.get("page", 1))
+        serializer = WishlistItemSerializer(page.object_list, many=True)
+        return Response(
+            {
+                "count": paginator.count,
+                "total_pages": paginator.num_pages,
+                "current_page": page.number,
+                "next_page": page.has_next(),
+                "previous_page": page.has_previous(),
+                "results": serializer.data,
+            }
+        )
+
+    def create(self, request, *args, **kwargs):
+        serializer = WishlistAddSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        product = Product.objects.filter(
+            pk=serializer.validated_data["product_id"], is_active=True
+        ).first()
+        if product is None:
+            raise NotFound("Product not found.")
+        existing = WishlistItem.objects.filter(
+            user=request.user, product=product
+        ).first()
+        if existing is not None:
+            return Response(
+                WishlistItemSerializer(existing).data,
+                status=status.HTTP_200_OK,
+            )
+        try:
+            with transaction.atomic():
+                item = WishlistItem.objects.create(user=request.user, product=product)
+        except IntegrityError:
+            # A concurrent add won the unique constraint; its row is the
+            # idempotent answer, never a 500.
+            item = WishlistItem.objects.get(user=request.user, product=product)
+            return Response(
+                WishlistItemSerializer(item).data,
+                status=status.HTTP_200_OK,
+            )
+        return Response(
+            WishlistItemSerializer(item).data,
+            status=status.HTTP_201_CREATED,
+        )
 
 
 # Self-service erasure and export (AUD-005). task: T-20261119-013
