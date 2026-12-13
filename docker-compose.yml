@@ -67,9 +67,12 @@ services:
       # The web process is also a Celery PRODUCER (enqueued shipping
       # bookings): without a broker default its .delay() would target
       # redis://localhost (settings fallback) inside this container and
-      # strand jobs. Broker only -- REDIS_URL deliberately stays unset
-      # here so the throttle cache keeps its LocMem independence above.
-      CELERY_BROKER_URL: "${CELERY_BROKER_URL:-redis://redis:6379/0}"
+      # strand jobs. The default chains CELERY_BROKER_URL -> REDIS_URL ->
+      # bundled redis, mirroring settings/worker precedence, so an
+      # operator setting only REDIS_URL still reaches the worker's queue.
+      # Broker only -- REDIS_URL itself deliberately stays unset here so
+      # the throttle cache keeps its LocMem independence above.
+      CELERY_BROKER_URL: "${CELERY_BROKER_URL:-${REDIS_URL:-redis://redis:6379/0}}"
       # Static files live inside the image; whitenoise serves them.
       DJANGO_STATIC_ROOT: /app/staticfiles
       # Non-debug boot guards: without both keys the image refuses to import
