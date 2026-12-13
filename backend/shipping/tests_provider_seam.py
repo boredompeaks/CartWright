@@ -40,7 +40,7 @@ from shipping.provider import (
     SHIPPING_ADAPTER_METHODS,
     CarrierScan,
     CodAmountMismatch,
-    ShippingProviderUnavailable,
+    ShippingProviderRefused,
     UnknownCarrierStatus,
     get_adapter_for_code,
     get_shipping_adapters,
@@ -708,7 +708,9 @@ class ProbeAdapterA(FakeShippingAdapter):
     def book_shipment(self, *, order, parcel):
         type(self).attempts += 1
         if type(self).fail:
-            raise ShippingProviderUnavailable("probe_a unavailable")
+            # PR215-delta1: definitive refusal falls through; ambiguous
+            # (default Unavailable) parks needs_attention instead.
+            raise ShippingProviderRefused("probe_a refused")
         return super().book_shipment(order=order, parcel=parcel)
 
 
@@ -722,7 +724,7 @@ class ProbeAdapterB(FakeShippingAdapter):
     def book_shipment(self, *, order, parcel):
         type(self).attempts += 1
         if type(self).fail:
-            raise ShippingProviderUnavailable("probe_b unavailable")
+            raise ShippingProviderRefused("probe_b refused")
         return super().book_shipment(order=order, parcel=parcel)
 
 

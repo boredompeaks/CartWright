@@ -21,9 +21,8 @@ urlpatterns = [
         ShipmentTrackingView.as_view(),
         name="shipment-tracking",
     ),
-    # Carrier tracking callbacks (F2): signature-verified inside the view;
-    # the trailing slash mirrors every other mount, and CommonMiddleware's
-    # APPEND_SLASH covers a slash-less retry from the carrier.
+    # Carrier callbacks (F2): the slash is load-bearing -- APPEND_SLASH
+    # 301s a slash-less POST into a GET, dropping the signed body.
     path(
         "webhooks/shiprocket/",
         ShiprocketWebhookView.as_view(),
