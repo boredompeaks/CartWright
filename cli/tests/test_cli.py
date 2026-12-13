@@ -8,8 +8,14 @@ class ImageRefTests(unittest.TestCase):
     def test_defaults(self):
         with mock.patch.dict("os.environ", {}, clear=True):
             self.assertEqual(
-                cli.image_ref(), "ghcr.io/boredompeaks/cartwright-backend:latest"
+                cli.image_ref(),
+                "ghcr.io/boredompeaks/cartwright-backend:latest",
             )
+
+    def test_default_image_matches_published_ghcr_name(self):
+        # PR201-delta1: ghcr-publish computes ghcr.io/<repo>-backend.
+        self.assertEqual(cli.DEFAULT_IMAGE_NAME, "cartwright-backend")
+        self.assertEqual(cli.DEFAULT_REGISTRY, "ghcr.io/boredompeaks")
 
     def test_explicit_version_beats_env(self):
         with mock.patch.dict("os.environ", {"CARTWRIGHT_VERSION": "latest"}):

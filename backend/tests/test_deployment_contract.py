@@ -209,7 +209,10 @@ class ComposeOrchestrationTests(SimpleTestCase):
 
     def test_backend_service_builds_the_committed_image(self):
         self.assertIn("context: ./backend", self.code)
-        self.assertIn("image: cartwright-backend:latest", self.code)
+        # PR201-delta1: CARTWRIGHT_IMAGE override form, exact on all 3 app services.
+        self.assertEqual(
+            self.code.count("image: ${CARTWRIGHT_IMAGE:-cartwright-backend:latest}"), 3
+        )
 
     def test_database_service_is_postgres_with_a_pg_isready_healthcheck(self):
         self.assertIn("image: postgres:17-alpine", self.code)

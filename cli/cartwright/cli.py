@@ -15,6 +15,7 @@ import sys
 from . import __version__
 
 DEFAULT_REGISTRY = "ghcr.io/boredompeaks"
+# PR201-delta1: ghcr-publish/release compute ghcr.io/<repo>-backend; repo is cartwright.
 DEFAULT_IMAGE_NAME = "cartwright-backend"
 DEFAULT_COMPOSE = "docker-compose.yml"
 DEFAULT_VERSION = "latest"

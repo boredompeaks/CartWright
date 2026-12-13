@@ -51,13 +51,13 @@
       "targets": ["backend/orders/views/"],
       "mode": "all",
       "reason": "flat orders/views.py was split into the orders/views/ package (VIEWS-SPLIT: __init__, checkout, payment, refund, return, order, admin); a line number from the flat file has no meaning inside a package, so path_line cites resolve the package and carry a line-check warning",
-      "cites_in": ["backend/docs/audit.md", "backend/docs/changes.md", "backend/docs/conventions.md", "backend/docs/run/PG-1-damage-report.md", "backend/docs/run/section-00-infrastructure.md", "backend/docs/run/section-06.md", "backend/docs/run/section-07.md", "backend/docs/run/section-08.md", "backend/docs/run/section-11.md", "backend/docs/run/section-12.md", "backend/docs/run/section-14.md", "backend/docs/runbook-incident-recovery.md", "backend/docs/spec-run-state.md", "backend/docs/vulnerabilities.md"]
+      "cites_in": ["backend/docs/audit.md", "backend/docs/changes.md", "backend/docs/conventions.md", "backend/docs/runbook-incident-recovery.md", "backend/docs/spec-run-state.md", "backend/docs/vulnerabilities.md"]
     },
     "backend/orders/views.py": {
       "targets": ["backend/orders/views/"],
       "mode": "all",
       "reason": "the repo-root-qualified cite of the same flat module (see the orders/views.py entry); both cite forms resolve to the views package and must fail the day the package is deleted",
-      "cites_in": ["backend/docs/changes.md", "backend/docs/run/PG-1-damage-report.md", "backend/docs/run/section-00-infrastructure.md", "backend/docs/spec-run-state.md"]
+      "cites_in": ["backend/docs/changes.md", "backend/docs/spec-run-state.md"]
     },
     "views.py": {
       "targets": [
@@ -70,7 +70,7 @@
       ],
       "mode": "any",
       "reason": "bare views.py cites span the orders monolith prose, products (changes row 44), accounts (section-20 MFA) and the shipping skeleton; append-only history cannot say which app each line meant, so the claim is resolved existentially over this explicit list and fails when the last listed views module is gone",
-      "cites_in": ["backend/docs/changes.md", "backend/docs/run/section-01.md", "backend/docs/run/section-08.md", "backend/docs/run/section-11.md", "backend/docs/run/section-12.md", "backend/docs/run/section-18.md", "backend/docs/run/section-20.md", "backend/docs/spec-run-state.md"]
+      "cites_in": ["backend/docs/changes.md", "backend/docs/spec-run-state.md"]
     },
     "urls.py": {
       "targets": [
@@ -83,7 +83,7 @@
       ],
       "mode": "any",
       "reason": "bare urls.py cites span the config root router, accounts refresh/logout prose, the orders refund row and the shipping skeleton; no single file is pinnable from append-only history, so the claim passes while any listed urls module exists",
-      "cites_in": ["backend/docs/architecture.md", "backend/docs/changes.md", "backend/docs/compliance/S22.md", "backend/docs/run/section-01.md", "backend/docs/run/section-20.md", "backend/docs/spec-run-state.md"]
+      "cites_in": ["backend/docs/architecture.md", "backend/docs/changes.md", "backend/docs/spec-run-state.md"]
     },
     "tests.py": {
       "targets": [
@@ -125,7 +125,7 @@
       ],
       "mode": "any",
       "reason": "bare admin.py cites span orders, the shipping app-skeleton rows and the SPEC-18-1 products row; existential over this explicit list rather than guessed per line",
-      "cites_in": ["backend/docs/changes.md", "backend/docs/run/section-07.md", "backend/docs/run/section-18.md"]
+      "cites_in": ["backend/docs/changes.md"]
     },
     "models.py": {
       "targets": [
@@ -151,7 +151,7 @@
       "targets": ["backend/shipping/__init__.py"],
       "mode": "all",
       "reason": "the only bare __init__.py cite is the same shipping app-skeleton row, pinned strict to the package marker that row was asking for",
-      "cites_in": ["backend/docs/changes.md", "backend/docs/run/TIER1-launch.md"]
+      "cites_in": ["backend/docs/changes.md"]
     },
     "migrations/0001_initial.py": {
       "targets": ["backend/shipping/migrations/0001_initial.py"],
@@ -197,12 +197,7 @@
       "targets": ["backend/accounts/urls.py"],
       "mode": "all",
       "reason": "the S20 compliance row cites the mfa route block at lines 59-75; the ruff reformat (b6e887c) compacted the file after that was written and the mfa/* routes now sit at 42-48 of a 49-line file, so the location is verified and the historical line numbers are not (cite refresh is a separate task)",
-      "cites_in": ["backend/docs/api-contract.md", "backend/docs/changes.md", "backend/docs/compliance/S20.md", "backend/docs/run/section-17.md", "backend/docs/run/section-20.md"]
-    },
-    "products/management/commands/seed_demo.py": {
-      "untracked": ["backend/products/management/commands/seed_demo.py"],
-      "reason": "the SPEC-14-1 row cites this as a PENDING proposal, a command nobody has written; it must stay out of the tree until that row is rewritten, so building it first fails this entry on purpose",
-      "cites_in": ["backend/docs/run/section-14.md"]
+      "cites_in": ["backend/docs/api-contract.md", "backend/docs/changes.md"]
     },
     "loadtest.py": {
       "untracked": ["loadtest.py", "backend/loadtest.py"],
@@ -228,18 +223,18 @@
       "targets": ["backend/orders/views/"],
       "mode": "all",
       "reason": "byte-eaten head of views.py at c873b27, quoted as corruption evidence; the intact cite's home is the restructured orders/views/ package, so the fragment resolves there and dies with it",
-      "cites_in": ["backend/docs/run/section-00-infrastructure.md", "backend/docs/spec-run-state.md"]
+      "cites_in": ["backend/docs/spec-run-state.md"]
     },
     "ests_returns.py": {
       "targets": ["backend/orders/tests_returns.py"],
       "mode": "all",
       "reason": "byte-eaten head of tests_returns.py at c873b27, quoted as corruption evidence; the intact file still exists and this entry pins the fragment to it",
-      "cites_in": ["backend/docs/run/section-00-infrastructure.md", "backend/docs/spec-run-state.md"]
+      "cites_in": ["backend/docs/spec-run-state.md"]
     },
     "handlers/base.py": {
       "external": true,
       "reason": "the TIER1-launch ENVELOPE-WIRE backlog row's bare cite is Django's OWN django/core/handlers/base.py (the request-handler entry that renders the DRF response before ErrorEnvelopeMiddleware can rewrite it), installed in site-packages and outside this repository; recorded external like django/contrib/admin/options.py so the fully qualified location lives in this reason and the cite prints every run instead of passing silently",
-      "cites_in": ["backend/docs/changes.md", "backend/docs/run/TIER1-launch.md", "backend/docs/spec-run-state.md"]
+      "cites_in": ["backend/docs/changes.md", "backend/docs/spec-run-state.md"]
     }
   },
   "tests": {

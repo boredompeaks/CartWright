@@ -32,7 +32,7 @@ ops/         health, dashboard, audit views, reconciliation commands
 | Catalog reads | public; writes are capability-checked for staff |
 | Account flows | public, deliberately enumeration-safe |
 | Admin UI | Django admin behind TOTP MFA (`config.admin.MFAAdminConfig`) |
-| Staff API | capability checks in `orders/access.py`, not inline `is_staff` |
+| Staff API | capability checks in `common/permissions.py`, not inline `is_staff` |
 
 The cart lives in the anonymous session while orders attach to the JWT
 identity. Checkout needs the session key to find the cart, so a client sends
