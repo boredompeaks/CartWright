@@ -504,7 +504,9 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             with transaction.atomic():
                 locked = Order.objects.select_for_update().get(pk=obj.pk)
                 old = locked.status
-                obj.payment_status = locked.payment_status
+                # Re-baseline (not just assign) the gateway-owned field, or
+                # Order.save would reject the sync as a forbidden edit.
+                obj.refresh_from_db(fields=["payment_status"])
                 if self._status_change_blocked(request, obj, old):
                     return  # abort the save; status unchanged
         # The fulfilment dimension rides every legal status change; admin never
