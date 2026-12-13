@@ -1741,6 +1741,29 @@ class StockReservationModelTests(ApiTestCase):
             f"no unique constraint on (order, product): {pair_constraints}",
         )
 
+    def test_two_variants_hold_independent_reservations_on_one_order(self):
+        order = self.make_order()
+        variant_a = self.product.variants.get()
+        variant_b = self.make_variant(
+            product=self.product,
+            name="Large",
+            sku="SR-LARGE",
+            price="20.00",
+            stock=5,
+        )
+        self.make_reservation(order=order, variant=variant_a, quantity=2)
+        self.make_reservation(order=order, variant=variant_b, quantity=1)
+        self.assertEqual(
+            sorted(
+                (hold.variant_id, hold.quantity)
+                for hold in order.stock_reservations.all()
+            ),
+            [(variant_a.id, 2), (variant_b.id, 1)],
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                self.make_reservation(order=order, variant=variant_b, quantity=1)
+
     def test_different_orders_hold_independent_reservations_on_one_product(self):
         first = self.make_reservation(quantity=1)
         second = self.make_reservation(quantity=3)
@@ -1780,9 +1803,12 @@ class StockReservationModelTests(ApiTestCase):
         self.assertEqual(reservation.quantity, 999_999)
 
     def test_meta_pins_the_unique_constraint_and_expiry_index(self):
-        self.assertIn(
-            "uniq_order_product_reservation",
+        self.assertEqual(
             {constraint.name for constraint in StockReservation._meta.constraints},
+            {
+                "uniq_order_product_reservation_legacy",
+                "uniq_order_product_reservation_variant",
+            },
         )
         self.assertEqual(
             {tuple(index.fields) for index in StockReservation._meta.indexes},
