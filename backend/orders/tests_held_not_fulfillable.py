@@ -118,9 +118,7 @@ class HeldCaptureShipPreconditionTests(ApiTestCase):
         order = self._order(payment_id="pay_STALEMARKER")
         self._hold(order, StockReservation.Status.CONVERTED)
         self._movement(order)
-        Order.objects.filter(pk=order.pk).update(
-            held_for_refund_at=timezone.now()
-        )
+        Order.objects.filter(pk=order.pk).update(held_for_refund_at=timezone.now())
         order.refresh_from_db()
 
         self.assertTrue(_sale_committed(order))
