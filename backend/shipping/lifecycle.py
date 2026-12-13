@@ -270,11 +270,13 @@ def append_carrier_scan(shipment, scan):
             and SHIPMENT_STATUS_RANK[locked.status]
             < SHIPMENT_STATUS_RANK[Shipment.Status.IN_TRANSIT]
         ):
-            _apply_scan_step(locked, shipment, Shipment.Status.IN_TRANSIT)
-        return _apply_scan_step(locked, shipment, target)
+            _apply_scan_step(locked, Shipment.Status.IN_TRANSIT)
+        event = _apply_scan_step(locked, target)
+        shipment.status = locked.status
+        return event
 
 
-def _apply_scan_step(locked, shipment, target):
+def _apply_scan_step(locked, target):
     """Move one locked shipment to ``target``: status, event, order sync."""
     previous = locked.status
     locked.status = target
@@ -285,8 +287,7 @@ def _apply_scan_step(locked, shipment, target):
         to_status=target,
         actor=None,
     )
-    shipment.status = locked.status
-    sync_order_status(shipment)
+    sync_order_status(locked)
     return event
 
 
