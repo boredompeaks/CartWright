@@ -1202,16 +1202,31 @@ REST_FRAMEWORK = {
 }
 
 
+def _version_from(*candidates):
+    """The first readable VERSION stamp among candidates, stripped.
+
+    Loud by design: no stamp anywhere is a packaging error, and silently
+    inventing a version is how a schema ships the wrong one. The
+    Docker image carries backend/VERSION (copied with the sources); a
+    checkout carries the repo-root VERSION."""
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.read_text(encoding="utf-8").strip()
+    raise RuntimeError(
+        "No VERSION stamp found (looked for: "
+        + ", ".join(str(candidate) for candidate in candidates)
+        + "); refusing to invent a schema version."
+    )
+
+
 def _repo_version():
-    """The repo-root VERSION stamp, so the schema version cannot drift from
-    releases. The Docker image copies only backend/ (the repo root and its
-    VERSION stay outside), so an absent file falls back to the stamped
-    value; tests/test_openapi_schema.py pins this setting's value against
-    the repo file on every checkout run."""
-    version_file = BASE_DIR.parent / "VERSION"
-    if version_file.is_file():
-        return version_file.read_text(encoding="utf-8").strip()
-    return "0.1.0"
+    """The release VERSION stamp, so the schema version cannot drift from
+    releases. Checkouts read the repo-root VERSION; the Docker image
+    (backend/ build context, repo root outside it) carries the committed
+    backend/VERSION stamp instead. tests/test_openapi_schema.py pins the
+    stamp equal to the repo file, this setting equal to both, and the
+    no-stamp case raising -- a bump that misses the stamp fails loudly."""
+    return _version_from(BASE_DIR.parent / "VERSION", BASE_DIR / "VERSION")
 
 
 # The OpenAPI contract (S10). Staff-only (owner-approved default D7): the

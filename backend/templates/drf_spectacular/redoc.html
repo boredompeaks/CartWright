@@ -7,9 +7,10 @@ template's nonce-free inline initializer is blocked, and its default
 <redoc> element path lets the bundle create its runtime stylesheet
 (styled-components) without a nonce, which the policy blocks and aborts
 rendering. The init-branch nonce option is consumed by the pinned Redoc
-bundle (options.nonce -> styled-components). The Google Fonts links are
-blocked by the same policy and simply fall back. Re-copy from upstream
-when bumping drf-spectacular.{% endcomment %}
+bundle (options.nonce -> styled-components). Upstream's Google Fonts
+<link> tags are dropped: the policy blocks them anyway, so shipping them
+only adds dead external requests. Re-copy from upstream when bumping
+drf-spectacular.{% endcomment %}
 <!DOCTYPE html>
 <html>
   <head>
@@ -17,9 +18,6 @@ when bumping drf-spectacular.{% endcomment %}
     <title>{{ title|default:"Redoc" }}</title>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;700&family=Roboto:wght@300;400;700&display=swap">
     <style {% csp_nonce_attr %}>
       {# Redoc doesn't change outer page styles. #}
       body { margin: 0; padding: 0; }

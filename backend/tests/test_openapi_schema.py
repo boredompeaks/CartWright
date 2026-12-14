@@ -15,6 +15,12 @@ defaults (D7) -- not from captured generator output:
 * CSP: SECURE_CSP is self+nonce, so both UIs' inline initializer (and
   inline style) must carry this response's nonce -- asserted against the
   nonce in the response's own CSP header, or Swagger/Redoc render blank.
+* sidecar surface: the UIs serve the pinned local sidecar assets only --
+  SIDECAR dist settings, the sidecar app installed, every asset URL in
+  the served pages under /static/drf_spectacular_sidecar/, no CDN host.
+* version stamp: backend/VERSION (baked into the Docker image) equals the
+  repo-root VERSION, and `_version_from` raises when no stamp exists
+  instead of inventing a version.
 * info: title is "Cartwright API"; version is the repo-root VERSION file.
 * paths: v1-only (every path under /api/v1/) with a count floor plus
   sentinel routes read off config/urls.py's four v1 families.
@@ -29,11 +35,14 @@ inside the generated document.
 """
 
 import re
+import tempfile
 from html.parser import HTMLParser
 from pathlib import Path
 
 from django.conf import settings
+from django.test import SimpleTestCase
 
+import config.settings as config_settings
 from common.testing import ApiTestCase
 from config.openapi import only_v1_endpoints
 
@@ -69,6 +78,7 @@ class _InlineTagCollector(HTMLParser):
         super().__init__()
         self.inline_scripts = []
         self.inline_styles = []
+        self.asset_urls = []
 
     def handle_starttag(self, tag, attrs):
         parsed = dict(attrs)
@@ -76,6 +86,9 @@ class _InlineTagCollector(HTMLParser):
             self.inline_scripts.append(parsed)
         elif tag == "style":
             self.inline_styles.append(parsed)
+        for key in ("src", "href"):
+            if parsed.get(key):
+                self.asset_urls.append(parsed[key])
 
 
 class OpenApiAccessTests(ApiTestCase):
@@ -93,6 +106,15 @@ class OpenApiAccessTests(ApiTestCase):
     def test_authenticated_non_staff_session_is_forbidden_on_schema_and_uis(self):
         client = self.fresh_client()
         self.assertTrue(client.login(username="openapi-buyer", password=TEST_PASSWORD))
+        for url in (SCHEMA_URL, SWAGGER_URL, REDOC_URL):
+            with self.subTest(url=url):
+                res = client.get(url)
+                self.assertEqual(res.status_code, 403, res.content[:200])
+
+    def test_authenticated_non_staff_jwt_is_forbidden_on_schema_and_uis(self):
+        client = self.fresh_client()
+        _res, token = self.api_login("openapi-buyer", client=client)
+        self.assertIsNotNone(token, "non-staff JWT login failed")
         for url in (SCHEMA_URL, SWAGGER_URL, REDOC_URL):
             with self.subTest(url=url):
                 res = client.get(url)
@@ -212,6 +234,73 @@ class OpenApiContentTests(ApiTestCase):
         self.assertEqual(properties["error"]["type"], "string")
         self.assertEqual(properties["code"]["type"], "string")
         self.assertEqual(properties["details"]["type"], "object")
+
+
+class OpenApiSidecarSurfaceTests(ApiTestCase):
+    """The UI assets are pinned local files, never a floating CDN dist."""
+
+    def setUp(self):
+        self.staff = self.make_staff("openapi-staff")
+        self.assertTrue(
+            self.client.login(username="openapi-staff", password=TEST_PASSWORD)
+        )
+
+    def test_sidecar_settings_and_app_are_pinned(self):
+        self.assertIn("drf_spectacular_sidecar", settings.INSTALLED_APPS)
+        self.assertEqual(settings.SPECTACULAR_SETTINGS["SWAGGER_UI_DIST"], "SIDECAR")
+        self.assertEqual(
+            settings.SPECTACULAR_SETTINGS["SWAGGER_UI_FAVICON_HREF"], "SIDECAR"
+        )
+        self.assertEqual(settings.SPECTACULAR_SETTINGS["REDOC_DIST"], "SIDECAR")
+
+    def test_ui_asset_urls_are_local_sidecar_paths_with_no_cdn_host(self):
+        for url in (SWAGGER_URL, REDOC_URL):
+            with self.subTest(url=url):
+                res = self.client.get(url)
+                self.assertEqual(res.status_code, 200, res.content[:200])
+                for cdn_host in (
+                    b"jsdelivr",
+                    b"unpkg",
+                    b"cdn.",
+                    b"http://",
+                    b"https://",
+                ):
+                    self.assertNotIn(cdn_host, res.content)
+                collector = _InlineTagCollector()
+                collector.feed(res.content.decode())
+                self.assertTrue(collector.asset_urls, "no assets collected")
+                for asset_url in collector.asset_urls:
+                    self.assertTrue(
+                        asset_url.startswith("/static/drf_spectacular_sidecar/"),
+                        asset_url,
+                    )
+
+
+class RepoVersionStampTests(SimpleTestCase):
+    def test_backend_stamp_matches_the_repo_version(self):
+        repo_version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        stamp = (
+            (Path(__file__).resolve().parents[1] / "VERSION")
+            .read_text(encoding="utf-8")
+            .strip()
+        )
+        self.assertEqual(stamp, repo_version)
+        self.assertEqual(settings.SPECTACULAR_SETTINGS["VERSION"], repo_version)
+
+    def test_version_from_prefers_the_first_stamp_and_raises_when_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            first = directory / "VERSION"
+            second = directory / "image" / "VERSION"
+            second.parent.mkdir()
+            first.write_text("1.2.3\n", encoding="utf-8")
+            second.write_text("4.5.6\n", encoding="utf-8")
+            self.assertEqual(config_settings._version_from(first, second), "1.2.3")
+            first.unlink()
+            self.assertEqual(config_settings._version_from(first, second), "4.5.6")
+            second.unlink()
+            with self.assertRaises(RuntimeError):
+                config_settings._version_from(first, second)
 
 
 class OnlyV1EndpointsHookTests(ApiTestCase):
