@@ -10,9 +10,11 @@ import hashlib
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import transaction
+from django.http import HttpResponse
 from rest_framework import status
 from rest_framework.decorators import (
     api_view,
+    authentication_classes,
     permission_classes,
     throttle_classes,
     throttle_scope,
@@ -195,16 +197,50 @@ def restock_notification(request, slug):
     return Response({"active": False})
 
 
+# Landing page for the emailed link: the credential rides in the URL
+# fragment (never sent to the server or logged), this page reads it and
+# POSTs it back in the body only on an explicit click — so mail scanners
+# fetching the link cannot unsubscribe anyone (#241 Devin).
+_UNSUBSCRIBE_PAGE = """<!doctype html><title>Unsubscribe</title>
+<p>Stop back-in-stock emails?</p>
+<button id="u" type="button" disabled>Unsubscribe</button>
+<p id="m"></p>
+<script>
+const parts = location.hash.slice(1).split("/");
+const pk = parts[1], token = parts[2];
+const btn = document.getElementById("u"), msg = document.getElementById("m");
+if (pk && token) {
+  btn.disabled = false;
+  btn.onclick = async () => {
+    const body = new URLSearchParams({preference_id: pk, token: token});
+    const r = await fetch(location.pathname, {method: "POST", body: body});
+    msg.textContent = r.ok ? "You have been unsubscribed."
+      : "This unsubscribe link is invalid.";
+  };
+}
+</script>"""
+
+
 @api_view(["GET", "POST"])
+@authentication_classes([])
 @permission_classes([AllowAny])
-def restock_unsubscribe(request, preference_id, token):
+@throttle_classes([ScopedRateThrottle])
+@throttle_scope("restock-unsubscribe")
+def restock_unsubscribe(request):
     """Signed email-link opt-out (#241): the signature is the credential.
 
-    Works with no login (guest rows have no account to authenticate as);
-    the token must name the very row in the path, and every failure is the
-    same 404 so the surface is not an existence oracle.
+    GET serves the confirmation page without mutating anything; POST with
+    ``preference_id`` + ``token`` in the body cancels that one opt-in. No
+    login is involved (guest rows have no account), and every failure is
+    the same 404 so the surface is not an existence oracle.
     """
-    if preference_id_for_token(token) != preference_id:
+    if request.method == "GET":
+        return HttpResponse(_UNSUBSCRIBE_PAGE)
+    try:
+        preference_id = int(request.data.get("preference_id"))
+    except (TypeError, ValueError):
+        return Response({"error": "Not found"}, status=status.HTTP_404_NOT_FOUND)
+    if preference_id_for_token(request.data.get("token")) != preference_id:
         return Response({"error": "Not found"}, status=status.HTTP_404_NOT_FOUND)
     updated = RestockNotification.objects.filter(pk=preference_id).update(
         active=False, notified_at=None

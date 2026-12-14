@@ -56,14 +56,23 @@ def _notify_back_in_stock(context):
         raise RuntimeError(
             f"product {product.pk} is delisted; back-in-stock mail deferred"
         )
+    if product.sellable_stock() <= 0:
+        # Sold out again before the drain: the mail would link to a product
+        # nobody can buy. Suppress; the sellout re-armed the row for the
+        # next episode.
+        return []
     # Owner-shaped address: accounts mail user.email; guests the stored one.
     recipient = (
         preference.email if preference.user_id is None else preference.user.email
     )
     base = getattr(settings, "UNSUBSCRIBE_BASE_URL", None) or settings.FRONTEND_URL
+    # Credential in the URL fragment: browsers never send fragments to the
+    # server, so access logs and mail scanners never see (or fetch) it; the
+    # landing page reads it and POSTs it back in the body (#241 Devin).
+    # Path-style fragment (no '&', which template autoescaping would break).
     unsubscribe_url = (
         f"{base}/api/products/restock-unsubscribe/"
-        f"{preference.pk}/{unsubscribe_token(preference.pk)}/"
+        f"#unsubscribe/{preference.pk}/{unsubscribe_token(preference.pk)}"
     )
     return [
         SendRequest(

@@ -292,10 +292,10 @@ ALLOWLIST.update(
 )
 ALLOWLIST.update(
     _aliases(
-        "/api/products/restock-unsubscribe/<int:preference_id>/<str:token>/",
-        "/api/v1/store/products/restock-unsubscribe/<int:preference_id>/<str:token>/",
-        "Public: the signed token in the path is the only credential and it "
-        "names exactly one restock opt-in row (#241).",
+        "/api/products/restock-unsubscribe/",
+        "/api/v1/store/products/restock-unsubscribe/",
+        "Public: the signed token POSTed in the body is the only credential "
+        "and it names exactly one restock opt-in row (#241).",
     )
 )
 ALLOWLIST["/api/v1/webhooks/razorpay/"] = (

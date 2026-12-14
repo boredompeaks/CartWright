@@ -945,6 +945,59 @@ class RestockDurableTests(ApiTestCase):
         self.assertEqual(row.attempts, 1)
         self.assertIn("smtp down", row.last_error)
 
+    def test_stale_full_save_preserves_the_episode_counter(self):
+        """A catalogue edit saved from a pre-restock snapshot must not roll restock_cycle back (#241 Devin)."""
+        self._opt_in(self.buyer)
+        stale = products.objects.get(pk=self.product.pk)
+        self.assertEqual(stale.restock_cycle, 0)
+        self.product.adjust_stock(None, 5, "restock")
+        stale.description = "Edited from a stale snapshot."
+        stale.save()
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.restock_cycle, 1)
+        self.assertEqual(self.product.description, "Edited from a stale snapshot.")
+        # The next episode is 2, so its occurrence cannot collide with 1.
+        self.product.adjust_stock(None, -5, "sale")
+        self.product.adjust_stock(None, 3, "restock")
+        pref = RestockNotification.objects.get(user=self.buyer)
+        self.assertIn(
+            f"restock:{self.product.pk}:2:{pref.pk}",
+            set(NotificationIntent.objects.values_list("occurrence", flat=True)),
+        )
+
+    def test_intent_persist_failure_aborts_the_stock_write(self):
+        """enqueue_durable returning None aborts the enclosing transaction: no committed stock change with a spent claim and no intent (#241 Devin)."""
+        self._opt_in(self.buyer)
+        with (
+            mock.patch(
+                "common.notifications._dedup_key",
+                side_effect=Exception("intent insert down"),
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            self.product.adjust_stock(None, 5, "restock")
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.sellable_stock(), 0)
+        self.assertEqual(self.product.restock_cycle, 0)
+        self.assertIsNone(RestockNotification.objects.get(user=self.buyer).notified_at)
+        self.assertEqual(NotificationIntent.objects.count(), 0)
+        self.assertEqual(NotificationOutbox.objects.count(), 0)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_sellout_before_drain_suppresses_the_stale_mail(self):
+        """Stock hits zero again before the drain: no mail links to an unbuyable product; the next episode still mails (#241 Devin)."""
+        self._opt_in(self.buyer)
+        self.product.adjust_stock(None, 5, "restock")
+        self.product.adjust_stock(None, -5, "sale")
+        result = notifications.drain_notifications()
+        self.assertEqual(result.sent, 1)
+        self.assertEqual(len(mail.outbox), 0)
+        self.assertEqual(NotificationOutbox.objects.get().status, "sent")
+        self.product.adjust_stock(None, 4, "restock")
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("Back in stock", mail.outbox[0].subject)
+
     def test_serializer_correction_crossing_enqueues_durably(self):
         self._opt_in(self.buyer)
         self.make_staff()
@@ -1048,34 +1101,61 @@ class RestockDurableTests(ApiTestCase):
 
 @tag("restock")
 class RestockUnsubscribeTests(ApiTestCase):
-    """#241 pins: signed unsubscribe works with no login, tampering fails."""
+    """#241 pins: signed unsubscribe works with no login, tampering fails.
+
+    The credential rides in the mail link's URL fragment; the landing page
+    POSTs it back in the body only on an explicit click (#241 Devin), so a
+    mail scanner fetching the link unsubscribes nobody and the token never
+    reaches an access log.
+    """
+
+    URL = "/api/products/restock-unsubscribe/"
 
     def setUp(self):
         self.product = self.make_product(name="Unsub Rose", stock=0)
 
-    def _mailed_unsubscribe_path(self):
+    def _url(self):
+        return f"/api/products/{self.product.slug}/restock-notifications/"
+
+    def _mailed_credentials(self):
         match = re.search(
-            r"/api/products/restock-unsubscribe/(\d+)/([^/\s]+)/",
+            r"/api/products/restock-unsubscribe/"
+            r"#unsubscribe/(\d+)/([^/\s]+)",
             mail.outbox[-1].body,
         )
         self.assertIsNotNone(match, mail.outbox[-1].body)
-        return match.group(0), int(match.group(1)), match.group(2)
+        return int(match.group(1)), match.group(2)
 
-    def test_guest_signed_link_unsubscribes_without_login(self):
-        self.client.post(
-            self._url(),
-            {"email": "leave@example.org"},
+    def _post(self, preference_id, token, client=None):
+        return (client or self.fresh_client()).post(
+            self.URL,
+            {"preference_id": preference_id, "token": token},
             format="json",
         )
+
+    def _arm_and_drain(self, email="leave@example.org"):
+        self.client.post(self._url(), {"email": email}, format="json")
         self.product.adjust_stock(None, 5, "restock")
         self.assertEqual(notifications.drain_notifications().sent, 1)
-        path, pref_pk, _token = self._mailed_unsubscribe_path()
+
+    def test_get_landing_page_unsubscribes_nobody(self):
+        """A scanner fetching the emailed link gets the confirmation page only; the opt-in survives untouched."""
+        self._arm_and_drain()
+        pref_pk, _token = self._mailed_credentials()
+        res = self.fresh_client().get(self.URL)
+        self.assertEqual(res.status_code, 200)
+        self.assertIn(b"Unsubscribe", res.content)
+        self.assertIn(b"location.hash", res.content)
+        self.assertTrue(RestockNotification.objects.get(pk=pref_pk).active)
+
+    def test_guest_signed_post_unsubscribes_without_login(self):
+        self._arm_and_drain()
+        pref_pk, token = self._mailed_credentials()
         preference = RestockNotification.objects.get(pk=pref_pk)
         self.assertIsNone(preference.user_id)
         self.assertEqual(preference.email, "leave@example.org")
-        self.assertIn("Unsubscribe:", mail.outbox[0].body)
-        anon = self.fresh_client()
-        res = anon.get(path)
+        self.assertIn("restock-unsubscribe/#unsubscribe/", mail.outbox[0].body)
+        res = self._post(pref_pk, token)
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data, {"active": False})
         preference.refresh_from_db()
@@ -1087,38 +1167,28 @@ class RestockUnsubscribeTests(ApiTestCase):
         self.assertEqual(notifications.drain_notifications().examined, 0)
         self.assertEqual(len(mail.outbox), 1)
 
-    def _url(self):
-        return f"/api/products/{self.product.slug}/restock-notifications/"
-
-    def test_account_signed_link_unsubscribes_without_login(self):
+    def test_account_signed_post_unsubscribes_without_login(self):
         user = self.make_user("leaveracct")
         self.api_login(username=user.username)
         self.client.post(self._url(), format="json")
         self.product.adjust_stock(None, 5, "restock")
         self.assertEqual(notifications.drain_notifications().sent, 1)
-        path, pref_pk, _token = self._mailed_unsubscribe_path()
+        pref_pk, token = self._mailed_credentials()
         self.assertEqual(RestockNotification.objects.get(pk=pref_pk).user_id, user.pk)
-        res = self.fresh_client().get(path)
+        res = self._post(pref_pk, token)
         self.assertEqual(res.status_code, 200, res.data)
         self.assertFalse(RestockNotification.objects.get(pk=pref_pk).active)
 
     def test_tampered_token_is_uniform_404_and_keeps_the_optin(self):
-        RestockNotification.objects.create(
-            user=None, email="keep@example.org", product=self.product
-        )
-        preference = RestockNotification.objects.get(user__isnull=True)
-        self.product.adjust_stock(None, 5, "restock")
-        self.assertEqual(notifications.drain_notifications().sent, 1)
-        path, _pk, token = self._mailed_unsubscribe_path()
+        self._arm_and_drain(email="keep@example.org")
+        pref_pk, token = self._mailed_credentials()
         flipped = token[:-1] + ("A" if token[-1] != "A" else "B")
-        tampered = path.replace(token, flipped)
-        res = self.fresh_client().get(tampered)
+        res = self._post(pref_pk, flipped)
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(
             res.data, {"error": "Not found", "code": "not_found", "details": {}}
         )
-        preference.refresh_from_db()
-        self.assertTrue(preference.active)
+        self.assertTrue(RestockNotification.objects.get(pk=pref_pk).active)
 
     def test_token_naming_another_row_does_not_unsubscribe_this_one(self):
         from products.notifications import unsubscribe_token
@@ -1129,11 +1199,7 @@ class RestockUnsubscribeTests(ApiTestCase):
         second = RestockNotification.objects.create(
             user=None, email="second@example.org", product=self.product
         )
-        path = (
-            f"/api/products/restock-unsubscribe/{first.pk}/"
-            f"{unsubscribe_token(second.pk)}/"
-        )
-        res = self.fresh_client().get(path)
+        res = self._post(first.pk, unsubscribe_token(second.pk))
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(
             res.data, {"error": "Not found", "code": "not_found", "details": {}}
@@ -1144,22 +1210,34 @@ class RestockUnsubscribeTests(ApiTestCase):
     def test_unknown_preference_with_a_valid_signature_is_404(self):
         from products.notifications import unsubscribe_token
 
-        product = products.objects.get(pk=self.product.pk)
-        ghost = RestockNotification(
-            user=None, email="ghost@example.org", product=product
+        ghost = RestockNotification.objects.create(
+            user=None, email="ghost@example.org", product=self.product
         )
-        ghost.save()
         ghost_pk = ghost.pk
         ghost.delete()
-        path = (
-            f"/api/products/restock-unsubscribe/{ghost_pk}/"
-            f"{unsubscribe_token(ghost_pk)}/"
-        )
-        res = self.fresh_client().get(path)
+        res = self._post(ghost_pk, unsubscribe_token(ghost_pk))
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(
             res.data, {"error": "Not found", "code": "not_found", "details": {}}
         )
+
+    def test_unsubscribe_posts_are_throttled_per_ip(self):
+        self._arm_and_drain()
+        pref_pk, token = self._mailed_credentials()
+        with mock.patch.object(
+            ScopedRateThrottle,
+            "THROTTLE_RATES",
+            {
+                **dict(api_settings.DEFAULT_THROTTLE_RATES),
+                "restock-unsubscribe": "2/min",
+            },
+        ):
+            cache.clear()
+            self.assertEqual(self._post(pref_pk, "bogus").status_code, 404)
+            self.assertEqual(self._post(pref_pk, "bogus").status_code, 404)
+            throttled = self._post(pref_pk, token)
+        self.assertEqual(throttled.status_code, 429, throttled.data)
+        self.assertTrue(RestockNotification.objects.get(pk=pref_pk).active)
 
 
 @tag("restock")

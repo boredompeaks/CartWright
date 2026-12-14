@@ -135,6 +135,17 @@ class products(models.Model):
 
     def save(self, *args, **kwargs):
         self._guard_legacy_frozen(kwargs.get("update_fields"))
+        # A full save of a stale instance must not roll the episode counter
+        # back (#241 Devin): only stock-crossing writers advance it, via
+        # update_fields=["restock_cycle"] or F() updates, never via save().
+        if self.pk is not None and kwargs.get("update_fields") is None:
+            persisted_cycle = (
+                products.objects.filter(pk=self.pk)
+                .values_list("restock_cycle", flat=True)
+                .first()
+            )
+            if persisted_cycle is not None:
+                self.restock_cycle = persisted_cycle
 
         if self.slug:
             super().save(*args, **kwargs)
@@ -329,11 +340,19 @@ class products(models.Model):
             ).update(notified_at=timezone.now())
             if not claimed:
                 continue
-            notifications.enqueue_durable(
+            intent = notifications.enqueue_durable(
                 BACK_IN_STOCK_EVENT,
                 {"preference": preference},
                 occurrence=f"restock:{product.pk}:{cycle}:{preference.pk}",
             )
+            if intent is None:
+                # The durable promise itself could not be persisted: abort
+                # the enclosing stock/relist transaction rather than commit
+                # a spent claim with no intent to replay (#241 Devin).
+                raise RuntimeError(
+                    "back-in-stock intent could not be persisted; "
+                    f"aborting stock write for product {product.pk}"
+                )
 
     @property
     def stock_health(self) -> str:
