@@ -369,8 +369,12 @@ def cart_item_detail(request, item_id):
 
         # #108/#130 slice E: a PATCH may re-target the line at another
         # variant of the same product (validated exactly like the add
-        # path); an absent key keeps the line's current variant.
-        if "variant_id" in body:
+        # path); an absent or blank key keeps the line's current variant.
+        # Blank (""/None) names no variant, exactly as POST treats it
+        # (its ``explicit_variant`` check): only a named variant
+        # re-targets, so a blank never silently clears attribution to a
+        # legacy line.
+        if body.get("variant_id") not in (None, ""):
             variant, refusal = _resolve_cart_variant(
                 cart_item.product, body.get("variant_id")
             )

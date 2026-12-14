@@ -107,7 +107,7 @@ class products(models.Model):
     # with no variant rows keeps the pre-variant legacy behaviour.
     _LEGACY_FROZEN_FIELDS = ("price", "stock")
 
-    def _guard_legacy_frozen(self, update_fields):
+    def _guard_legacy_frozen(self, update_fields, persisted=None):
         """Reject a direct legacy price/stock mutation on a variant product.
 
         Post-flip a ``save()`` (full or ``update_fields``) that moves
@@ -117,19 +117,38 @@ class products(models.Model):
         code-only rollback path before soak completes. Queryset
         ``update()`` bypasses ``save()`` by design (Django semantics);
         writers in this codebase go through save/adjust_stock.
+
+        Variant existence is read with a fresh FK query, never
+        ``self.variants``: a prefetched related manager answers
+        ``exists()`` from its (possibly stale) ``_prefetched_objects_cache``
+        (#187 F5). When called from ``save()`` the persisted row passed in
+        is the ``select_for_update()`` re-read taken in the same
+        transaction as the write.
         """
         if self.pk is None:
-            return
-        persisted = products.objects.filter(pk=self.pk).values("price", "stock").first()
-        if persisted is None or not self.variants.exists():
             return
         fields = (
             set(update_fields)
             if update_fields is not None
             else set(self._LEGACY_FROZEN_FIELDS)
         )
+        if not fields.intersection(self._LEGACY_FROZEN_FIELDS):
+            return
+        if persisted is None:
+            persisted = (
+                products.objects.filter(pk=self.pk).values("price", "stock").first()
+            )
+        if persisted is None:
+            return
+        if not ProductVariant.objects.filter(product_id=self.pk).exists():
+            return
         for field in self._LEGACY_FROZEN_FIELDS:
-            if field in fields and getattr(self, field) != persisted[field]:
+            persisted_value = (
+                persisted[field]
+                if isinstance(persisted, dict)
+                else getattr(persisted, field)
+            )
+            if field in fields and getattr(self, field) != persisted_value:
                 raise ValueError(
                     f"products.{field} is frozen once variants exist "
                     f"(#108/#130 variant authority); write the variant row "
@@ -137,25 +156,37 @@ class products(models.Model):
                 )
 
     def save(self, *args, **kwargs):
-        self._guard_legacy_frozen(kwargs.get("update_fields"))
-        # A full save of a stale instance must not roll the episode counter
-        # or the legacy stock column back (#241): both move only via the
-        # ledger writers (adjust_stock, F() updates), never via a catalogue
-        # save — forms expose neither on update. The re-read happens under
-        # the product row lock (adjust_stock's order) inside one
-        # transaction, so a bump committed mid-save is picked up instead
-        # of overwritten by the stale absolute write.
-        if self.pk is not None and kwargs.get("update_fields") is None:
-            with transaction.atomic():
-                persisted = (
-                    products.objects.select_for_update().filter(pk=self.pk).first()
-                )
-                if persisted is not None:
-                    self.restock_cycle = persisted.restock_cycle
-                    self.stock = persisted.stock
-                self._save_with_generated_slug(*args, **kwargs)
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None:
+            # Materialize once: the guard and the write both consume it.
+            update_fields = list(update_fields)
+            kwargs["update_fields"] = update_fields
+        frozen_at_stake = self.pk is not None and (
+            update_fields is None
+            or bool(set(update_fields).intersection(self._LEGACY_FROZEN_FIELDS))
+        )
+        if not frozen_at_stake:
+            # Creation, or a partial save that cannot move a frozen column:
+            # no guard, no lock (the pre-#187 fast path).
+            self._save_with_generated_slug(*args, **kwargs)
             return
-        self._save_with_generated_slug(*args, **kwargs)
+        # Guard and write run in one transaction under the product row
+        # lock — adjust_stock's order (product first; this path locks no
+        # variant rows) — so a variant committed mid-save is seen by the
+        # guard instead of raced past it. The comparison runs BEFORE the
+        # #241 preservation copy below: a full save of a stale instance
+        # must not roll the episode counter or the legacy stock column
+        # back (both move only via ledger writers — adjust_stock, F()
+        # updates — never via a catalogue save; forms expose neither on
+        # update), but on a variant product a disagreeing stale stock is
+        # refused rather than silently overwritten.
+        with transaction.atomic():
+            persisted = products.objects.select_for_update().filter(pk=self.pk).first()
+            self._guard_legacy_frozen(update_fields, persisted=persisted)
+            if update_fields is None and persisted is not None:
+                self.restock_cycle = persisted.restock_cycle
+                self.stock = persisted.stock
+            self._save_with_generated_slug(*args, **kwargs)
 
     def _save_with_generated_slug(self, *args, **kwargs):
         if self.slug:
@@ -506,6 +537,17 @@ class ProductVariant(models.Model):
             )
         else:
             persisted = None
+        if self.pk is None and self.product_id is not None:
+            # Creation flips the product to variant authority, so it takes
+            # the product row lock first (adjust_stock's order, as retire
+            # and delete already do) inside one transaction: a concurrent
+            # products.save() freeze guard either runs before this lock
+            # (no variant existed at its write) or after this commit (and
+            # sees the variant) — never in between (#187 F5).
+            with transaction.atomic():
+                products.objects.select_for_update().filter(pk=self.product_id).first()
+                self._save_with_generated_sku(*args, **kwargs)
+            return
         if not persisted:
             self._save_with_generated_sku(*args, **kwargs)
             return
