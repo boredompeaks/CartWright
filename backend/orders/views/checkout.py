@@ -52,6 +52,7 @@ from ..access import (
 )
 from ..inventory import (
     StockUnavailable,
+    coupon_committed_uses,
     lock_available_products,
     valid_coupon_hold_count,
     with_deadlock_retries,
@@ -921,7 +922,10 @@ def _reserve_coupon(coupon, order):
     # one, so an aged prepaid order that later pays cannot take a slot a
     # later checkout was admitted for.
     held_by_other_orders = valid_coupon_hold_count(locked_coupon, exclude_order=order)
-    if locked_coupon.used_count + held_by_other_orders >= locked_coupon.usage_limit:
+    if (
+        coupon_committed_uses(locked_coupon) + held_by_other_orders
+        >= locked_coupon.usage_limit
+    ):
         raise _CouponUsageUnavailable
 
 
@@ -1908,11 +1912,19 @@ def validate_redeemable_coupon(code, cart):
 
     now = timezone.now()
 
+    # wt38-delta1 (#236): committed uses alone understated a coupon whose
+    # last slot is held -- notably by an aged COD hold that outlives the
+    # TTL. Cart/preview refuse on effective uses + live holds (uniform
+    # body); the locked checkout admission stays authoritative.
     if (
         not coupon.active
         or now < coupon.valid_from
         or now > coupon.valid_until
-        or (coupon.usage_limit is not None and coupon.used_count >= coupon.usage_limit)
+        or (
+            coupon.usage_limit is not None
+            and coupon_committed_uses(coupon) + valid_coupon_hold_count(coupon)
+            >= coupon.usage_limit
+        )
     ):
         return None, None, _uniform_coupon_rejection()
 

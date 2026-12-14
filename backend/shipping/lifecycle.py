@@ -15,6 +15,7 @@ from django.utils import timezone
 
 from cart.models import Cart
 from orders.events import notify_transition
+from orders.inventory import coupon_committed_uses
 from orders.models import Coupon, Order, OrderStatusEvent
 from orders.state import (
     PAYMENT_METHOD_COD,
@@ -376,19 +377,27 @@ def _record_cod_collection_side_effects(order, shipment):
         # discount was granted at checkout and the cash was taken at the
         # door. The counter still never passes the limit: an order already
         # over-admitted before the durable hold (or by direct row writes)
-        # collects its money, increments nothing, and is flagged at ERROR
-        # for ops. Collection and money never block on the coupon.
-        if coupon.usage_limit is None or coupon.used_count < coupon.usage_limit:
+        # collects its money, is recorded capped on its own row
+        # (wt38-delta1: effective usage keeps counting it, so a later
+        # limit increase cannot re-issue its slot), and is flagged at
+        # ERROR for ops. Collection and money never block on the coupon.
+        committed = coupon_committed_uses(coupon)
+        if coupon.usage_limit is None or committed < coupon.usage_limit:
             coupon.used_count += 1
             coupon.save(update_fields=["used_count"])
         else:
+            if order.coupon_capped_at is None:
+                order.coupon_capped_at = timezone.now()
+                order.save(update_fields=["coupon_capped_at", "updated_at"])
             logger.error(
                 "COD collection for order %s redeemed coupon %s beyond "
-                "its limit; used_count stays %s of %s (operator review)",
+                "its limit; effective uses now %s of %s (used_count %s, "
+                "redemption recorded capped) (operator review)",
                 order.pk,
                 coupon.code,
-                coupon.used_count,
+                committed + 1,
                 coupon.usage_limit,
+                coupon.used_count,
             )
     linked_cart = Cart.objects.filter(order=order).first()
     if linked_cart is not None:
