@@ -39,7 +39,7 @@ TEST_RAZORPAY_KEY_SECRET = "TESTINGONLYSECRET-DO-NOT-USE"
 # fixture growing device-setup code.
 TEST_TOTP_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
 # Test uploads must never land in the developer's real media/ directory.
-TEST_MEDIA_ROOT = Path(mkdtemp(prefix="perfume-tests-media-"))
+TEST_MEDIA_ROOT = Path(mkdtemp(prefix="cartwright-tests-media-"))
 
 ApiSettings = override_settings(
     EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",

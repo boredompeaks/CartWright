@@ -1,5 +1,5 @@
 # Production image for the Django backend; build with backend/ as the context
-# so the sibling .dockerignore applies: docker build -t perfume-backend backend
+# so the sibling .dockerignore applies: docker build -t cartwright-backend backend
 # Multi-stage so the runtime image carries installed packages only, no build
 # residue. All configuration is environment-driven; no secret is baked in.
 

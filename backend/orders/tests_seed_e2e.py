@@ -642,7 +642,12 @@ class SeedE2ELifecycleTests(CredentialEnvMixin, TestCase):
             ).exists()
         )
         self.assertFalse(products.objects.filter(slug="marj").exists())
-        self.assertFalse(ShippingProvider.objects.exists())
+        # F5: cleanup removes only seed_e2e's TEST_PROVIDERS; the
+        # migration-seeded india_post row (shipping/0007) is not its row.
+        self.assertEqual(
+            list(ShippingProvider.objects.values_list("code", flat=True)),
+            ["india_post"],
+        )
 
     def test_l1_dispatch_moves_the_order_to_shipped(self):
         _run_lifecycle()

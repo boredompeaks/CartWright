@@ -63,7 +63,7 @@ def _lock_directory():
     configured = (os.environ.get("TEST_SUITE_LOCK_DIR") or "").strip()
     if configured:
         return Path(configured)
-    return Path(tempfile.gettempdir()) / "perfume_store_test_locks"
+    return Path(tempfile.gettempdir()) / "cartwright_store_test_locks"
 
 
 def _try_lock(fd):
