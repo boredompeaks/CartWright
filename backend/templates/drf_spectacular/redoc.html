@@ -1,10 +1,15 @@
 {% comment %}Override of drf-spectacular 0.30.0's redoc.html (pinned in
-requirements.in): byte-faithful except {% csp_nonce_attr %} on the inline
-<style> and inline <script> tags. SECURE_CSP is self+nonce only, so the
-stock template's nonce-free inline initializer is blocked and Redoc
-renders blank; the context processor (config.settings TEMPLATES) supplies
-this response's nonce. The Google Fonts links are blocked by the same
-policy and simply fall back. Re-copy when bumping drf-spectacular.{% endcomment %}
+requirements.in). Deviations: {% csp_nonce_attr %} on the inline <style>
+and <script> tags, and the body always calls Redoc.init() explicitly with
+the script's own nonce as the `nonce` option (merging any configured
+REDOC_UI_SETTINGS underneath). SECURE_CSP is self+nonce only: the stock
+template's nonce-free inline initializer is blocked, and its default
+<redoc> element path lets the bundle create its runtime stylesheet
+(styled-components) without a nonce, which the policy blocks and aborts
+rendering. The init-branch nonce option is consumed by the pinned Redoc
+bundle (options.nonce -> styled-components). The Google Fonts links are
+blocked by the same policy and simply fall back. Re-copy from upstream
+when bumping drf-spectacular.{% endcomment %}
 <!DOCTYPE html>
 <html>
   <head>
@@ -23,17 +28,19 @@ policy and simply fall back. Re-copy when bumping drf-spectacular.{% endcomment 
   </head>
   <body>
     {% block body %}
-    {% if settings %}
     <div id="redoc-container"></div>
     <script src="{{ redoc_standalone }}"></script>
     <script {% csp_nonce_attr %}>
-      const redocSettings = {{ settings|safe }};
-      Redoc.init("{{ schema_url }}", redocSettings, document.getElementById('redoc-container'))
+      const redocSettings = Object.assign(
+        {% if settings %}{{ settings|safe }}{% else %}{}{% endif %},
+        { nonce: document.currentScript.nonce }
+      );
+      Redoc.init(
+        "{{ schema_url|escapejs }}",
+        redocSettings,
+        document.getElementById('redoc-container')
+      );
     </script>
-    {% else %}
-    <redoc spec-url="{{ schema_url }}"></redoc>
-    <script src="{{ redoc_standalone }}"></script>
-    {% endif %}
     {% endblock body %}
   </body>
 </html>

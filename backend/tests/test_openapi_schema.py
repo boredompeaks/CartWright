@@ -29,6 +29,7 @@ inside the generated document.
 """
 
 import re
+from html.parser import HTMLParser
 from pathlib import Path
 
 from django.conf import settings
@@ -55,6 +56,26 @@ SENTINEL_PATHS = {
 PATH_FLOOR = 50
 # The ApiTestCase factory password (common/testing.py defaults).
 TEST_PASSWORD = "S3cure-Passphrase!"
+
+
+class _InlineTagCollector(HTMLParser):
+    """Attrs of every inline <script>/<style> in a UI page (src-less scripts).
+
+    HTMLParser, not a regexp: tag/attribute case is normalised by the
+    parser, so the check cannot drift from what a browser accepts.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.inline_scripts = []
+        self.inline_styles = []
+
+    def handle_starttag(self, tag, attrs):
+        parsed = dict(attrs)
+        if tag == "script" and "src" not in parsed:
+            self.inline_scripts.append(parsed)
+        elif tag == "style":
+            self.inline_styles.append(parsed)
 
 
 class OpenApiAccessTests(ApiTestCase):
@@ -103,10 +124,6 @@ class OpenApiAccessTests(ApiTestCase):
     def test_both_uis_inline_script_and_style_carry_the_response_nonce(self):
         client = self.fresh_client()
         self.assertTrue(client.login(username="openapi-staff", password=TEST_PASSWORD))
-        # Swagger's initializer is inline by design; Redoc with the default
-        # (empty) settings renders no inline script -- only its inline
-        # style. Both must nonce whatever inline elements they do emit.
-        expects_inline_script = {SWAGGER_URL: True, REDOC_URL: False}
         for url in (SWAGGER_URL, REDOC_URL):
             with self.subTest(url=url):
                 res = client.get(url)
@@ -114,20 +131,22 @@ class OpenApiAccessTests(ApiTestCase):
                 csp = res.headers["Content-Security-Policy"]
                 match = re.search(r"'nonce-([^']+)'", csp)
                 self.assertIsNotNone(match, csp)
-                nonce_attr = f'nonce="{match.group(1)}"'
-                html = res.content.decode()
-                inline_scripts = [
-                    attrs
-                    for attrs in re.findall(r"<script([^>]*)>", html)
-                    if "src=" not in attrs
-                ]
-                inline_styles = re.findall(r"<style([^>]*)>", html)
-                self.assertEqual(
-                    bool(inline_scripts), expects_inline_script[url], html[:500]
-                )
-                self.assertTrue(inline_styles, "no inline style to nonce")
-                for attrs in inline_scripts + inline_styles:
-                    self.assertIn(nonce_attr, attrs)
+                response_nonce = match.group(1)
+                collector = _InlineTagCollector()
+                collector.feed(res.content.decode())
+                self.assertTrue(collector.inline_scripts, "no inline script to nonce")
+                self.assertTrue(collector.inline_styles, "no inline style to nonce")
+                for attrs in collector.inline_scripts + collector.inline_styles:
+                    self.assertEqual(attrs.get("nonce"), response_nonce, attrs)
+        # Redoc creates its stylesheet at runtime (styled-components), so
+        # the template must hand the script's own nonce to Redoc.init --
+        # a nonced page shell alone leaves the renderer blocked.
+        client = self.fresh_client()
+        self.assertTrue(client.login(username="openapi-staff", password=TEST_PASSWORD))
+        res = client.get(REDOC_URL)
+        self.assertEqual(res.status_code, 200, res.content[:200])
+        self.assertIn(b"Redoc.init(", res.content)
+        self.assertIn(b"document.currentScript.nonce", res.content)
 
 
 class OpenApiContentTests(ApiTestCase):
