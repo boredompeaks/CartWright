@@ -127,22 +127,48 @@ def with_deadlock_retries(fn, /, *args, attempts=SALE_COMMIT_ATTEMPTS, **kwargs)
 
 
 def coupon_hold_cutoff():
-    """Oldest order creation that still counts as a live coupon hold."""
+    """Oldest creation that still counts as a live *prepaid* coupon hold.
+
+    wt38 (#236): the TTL bounds prepaid holds only. A COD order's cash
+    lands at the door, days after checkout, so its hold is tied to the
+    order lifecycle instead (see :func:`_live_coupon_holds`).
+    """
     return timezone.now() - timedelta(seconds=settings.RESERVATION_TTL)
 
 
 def _pending_coupon_holds(coupon):
-    """Orders that can still capture ``coupon``: not cancelled, not captured."""
+    """Orders that can still consume ``coupon``: not cancelled, not captured.
+
+    COD shapes: ``cod_pending`` can still collect. ``cod_collected`` is
+    already in ``used_count`` and ``cod_refused`` released its slot, so
+    neither is a hold. A cancelled COD order retains ``cod_pending`` by
+    design, which is why the cancelled exclusion must come first.
+    """
     return (
         Order.objects.filter(coupon_id=coupon.pk)
         .exclude(status="cancelled")
         .exclude(payment_status__in=CAPTURED_SALE_PAYMENT_STATUSES)
+        .exclude(payment_status__in=("cod_collected", "cod_refused"))
+    )
+
+
+def _live_coupon_holds(coupon):
+    """Holds that currently consume a slot of ``coupon``.
+
+    A COD ``cod_pending`` order holds at any age -- until it collects
+    (committed in ``used_count``), is cancelled, or is refused, the TTL
+    cannot free its slot for a second admission. Every other pending
+    order (prepaid) holds only inside the reservation window, exactly
+    as before wt38.
+    """
+    return _pending_coupon_holds(coupon).filter(
+        Q(payment_status="cod_pending") | Q(created_at__gte=coupon_hold_cutoff())
     )
 
 
 def valid_coupon_hold_count(coupon, *, exclude_order=None):
     """Live holds for ``coupon``, optionally excluding one order."""
-    holds = _pending_coupon_holds(coupon).filter(created_at__gte=coupon_hold_cutoff())
+    holds = _live_coupon_holds(coupon)
     if exclude_order is not None:
         holds = holds.exclude(pk=exclude_order.pk)
     return holds.count()
@@ -151,24 +177,27 @@ def valid_coupon_hold_count(coupon, *, exclude_order=None):
 def coupon_holds_ahead(coupon, order):
     """How many pending holds rank ahead of ``order`` for a capture slot.
 
-    Live holds rank ahead of lapsed ones, and within live holds the earlier
-    order wins (a deterministic winner if legacy/direct rows ever
-    over-subscribe the limit). A lapsed order has no reservation left to
-    defend, so other lapsed orders do not count against it: once the live
-    holds are gone, the first lapsed order to capture takes the slot.
+    Live holds (a durable COD hold at any age, or any hold inside the
+    reservation window) rank ahead of lapsed ones, and within live holds
+    the earlier order wins (a deterministic winner if legacy/direct rows
+    ever over-subscribe the limit). A lapsed prepaid order has no
+    reservation left to defend, so other lapsed orders do not count
+    against it: once the live holds are gone, the first lapsed order to
+    capture takes the slot. A COD order is always live while pending,
+    so it ranks by creation order against every other live hold.
     """
-    holds = _pending_coupon_holds(coupon).exclude(pk=order.pk)
+    holds = _live_coupon_holds(coupon).exclude(pk=order.pk)
     cutoff = coupon_hold_cutoff()
-    if order.created_at >= cutoff:
-        return (
-            holds.filter(created_at__gte=cutoff)
-            .filter(
-                Q(created_at__lt=order.created_at)
-                | Q(created_at=order.created_at, pk__lt=order.pk)
-            )
-            .count()
-        )
-    return holds.filter(created_at__gte=cutoff).count()
+    order_is_live = (
+        getattr(order, "payment_status", None) == "cod_pending"
+        or order.created_at >= cutoff
+    )
+    if order_is_live:
+        return holds.filter(
+            Q(created_at__lt=order.created_at)
+            | Q(created_at=order.created_at, pk__lt=order.pk)
+        ).count()
+    return holds.count()
 
 
 def coupon_capture_available(coupon, order):

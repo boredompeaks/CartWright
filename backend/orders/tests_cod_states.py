@@ -453,7 +453,9 @@ class CodScanOutcomeTests(CodOrderFactory):
             0,
         )
 
-    def test_limit_one_coupon_counts_both_cod_redemptions_and_flags_second(self):
+    def test_limit_one_coupon_collection_never_exceeds_and_flags_second(self):
+        # wt38 (#236): the delivered money stands, but used_count never
+        # passes the limit; the second redemption is ERROR-flagged instead.
         coupon = self.make_coupon(code="ONCEONLY", usage_limit=1)
         first = self._order(
             "ORD-2026-COD121", status="shipped", payment_status="cod_pending"
@@ -478,7 +480,7 @@ class CodScanOutcomeTests(CodOrderFactory):
         second.refresh_from_db()
         coupon.refresh_from_db()
         self.assertEqual(second.payment_status, "cod_collected")
-        self.assertEqual(coupon.used_count, 2)
+        self.assertEqual(coupon.used_count, 1)
         self.assertTrue(
             any("ONCEONLY" in line and str(second.pk) in line for line in logs.output),
             logs.output,
