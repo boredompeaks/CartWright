@@ -1129,9 +1129,10 @@ class ShippingProviderModelTests(ApiTestCase):
     def test_providers_are_ordered_by_code(self):
         ShippingProvider.objects.create(name="Delhivery", code="delhivery")
         ShippingProvider.objects.create(name="Blue Dart", code="bluedart")
+        # F5: the india_post row seeded by shipping/0007 sorts in too.
         self.assertEqual(
             list(ShippingProvider.objects.values_list("code", flat=True)),
-            ["bluedart", "delhivery"],
+            ["bluedart", "delhivery", "india_post"],
         )
 
     def test_the_model_field_types_are_the_spec_shape(self):

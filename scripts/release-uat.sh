@@ -24,7 +24,7 @@ run_manage() {
     -e DJANGO_ENV \
     -e DJANGO_ALLOWED_HOSTS \
     -e CSRF_TRUSTED_ORIGINS \
-    perfume-backend:latest \
+    "${CARTWRIGHT_IMAGE:-cartwright-backend:latest}" \
     python manage.py "$@"
 }
 
