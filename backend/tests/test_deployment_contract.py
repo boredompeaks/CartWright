@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -345,6 +346,34 @@ class ReleaseScriptTests(SimpleTestCase):
 
     def test_management_commands_run_on_the_released_image(self):
         self.assertIn('compose run --rm -T "$SERVICE" python manage.py', self.code)
+
+    def test_uat_management_commands_use_the_compose_image_override(self):
+        # run_manage must resolve the same image Compose builds: a bare
+        # hardcoded tag diverges whenever CARTWRIGHT_IMAGE is pinned in .env.
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash is required to probe the UAT image override")
+        uat = "\n".join(code_lines(read("scripts/release-uat.sh")))
+        match = re.search(r"\$\{CARTWRIGHT_IMAGE:-([^}]*)\}", uat)
+        self.assertIsNotNone(
+            match, "release-uat.sh must use the CARTWRIGHT_IMAGE override"
+        )
+        expansion = match.group(0)
+        base_env = {k: v for k, v in os.environ.items() if k != "CARTWRIGHT_IMAGE"}
+        for env, expected in (
+            ({}, "cartwright-backend:latest"),
+            ({"CARTWRIGHT_IMAGE": "pinned-backend:v9"}, "pinned-backend:v9"),
+        ):
+            with self.subTest(env=env):
+                result = subprocess.run(
+                    [bash, "-c", f'printf %s "{expansion}"'],
+                    capture_output=True,
+                    text=True,
+                    env={**base_env, **env},
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
 
     def test_worker_beat_recreated_before_backend_health_wait(self):
         # /health/ reports degraded while the notification outbox is stale, so
