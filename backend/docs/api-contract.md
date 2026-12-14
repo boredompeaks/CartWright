@@ -1,5 +1,13 @@
 # API contract — write endpoints (SPEC-9-08, [R-9.5])
 
+> **Schema pointer.** The machine-readable v1 schema is the committed
+> [`openapi.yaml`](openapi.yaml) beside this file (staff-only live schema and
+> UIs at `/api/v1/schema/`, `/api/v1/schema/swagger-ui/` and
+> `/api/v1/schema/redoc/`). It is generated code, not a substitute for this
+> file: the permission, transaction, idempotency, audit and notification
+> semantics below are not in the schema and remain authoritative here. CI
+> regenerates the schema and diffs it against the committed file.
+
 Per-endpoint contract for the **write** endpoints (POST/PUT/PATCH/DELETE) this
 API mounts, enumerated from the actual urlconfs (`config/urls.py` + the app
 urlconfs both families mount) rather than from an earlier version of this list.

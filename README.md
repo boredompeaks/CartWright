@@ -14,6 +14,9 @@ deployment URL lives in code.
   (Razorpay adapter by default), inventory reservations, shipping, returns,
   Celery async sweeps, ops `/health/`. Start at `backend/README.md` (API map,
   layout) and `backend/docs/architecture.md` (how the pieces fit together).
+  API docs: the committed OpenAPI schema at `backend/docs/openapi.yaml`
+  (staff-only live UI at `/api/v1/schema/swagger-ui/`); CI fails when the
+  file no longer matches the generator output.
 - **`frontend/`** — Next.js 16 storefront deployed to Cloudflare. Start at
   `frontend/PLAN.md` (route map, API surface, money rules).
 - **`backend/docs/`** — the documentation ledger set (see
