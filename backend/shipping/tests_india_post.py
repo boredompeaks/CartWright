@@ -90,27 +90,24 @@ class IndiaPostSeedMigrationTests(TestCase):
             row.tracking_url_template, "https://track.example.test/{tracking_number}"
         )
 
-    def test_reverse_deletes_an_unlinked_row_and_keeps_a_linked_one(self):
+    def test_reverse_preserves_a_preexisting_operator_row_and_its_settings(self):
+        # Devin round: get_or_create cannot tell a seeded row from an
+        # operator's, so downgrade must never delete either one's settings.
         row = india_post_row()
-        MIGRATION.unseed_india_post_provider(django_apps, None)
-        self.assertFalse(ShippingProvider.objects.filter(code="india_post").exists())
-
+        row.is_active = True
+        row.tracking_url_template = "https://track.example.test/{tracking_number}"
+        row.save(update_fields=["is_active", "tracking_url_template"])
         MIGRATION.seed_india_post_provider(django_apps, None)
-        row = india_post_row()
-        buyer = User.objects.create_user(username="ip-rev-buyer", password="x")
-        order = Order.objects.create(
-            user=buyer,
-            order_number="ORD-2026-IPREV",
-            full_name="Rev Buyer",
-            phone="9876500011",
-            address="1 Lane",
-            city="Mumbai",
-            state="Maharashtra",
-            pincode="400001",
-            total_amount=Decimal("100.00"),
+        MIGRATION.unseed_india_post_provider(django_apps, None)
+        row.refresh_from_db()
+        self.assertTrue(row.is_active)
+        self.assertEqual(
+            row.tracking_url_template, "https://track.example.test/{tracking_number}"
         )
-        Shipment.objects.create(order=order, tracking_number="IP-REV-1", provider=row)
-        # PROTECT would refuse a delete; the reverse must leave the link be.
+        # The seeded (inactive, unlinked) row also survives reversal.
+        row.is_active = False
+        row.tracking_url_template = ""
+        row.save(update_fields=["is_active", "tracking_url_template"])
         MIGRATION.unseed_india_post_provider(django_apps, None)
         self.assertTrue(ShippingProvider.objects.filter(code="india_post").exists())
 
