@@ -11,7 +11,9 @@ Named invariants (literal oracles):
 - SALE movements are variant-keyed with the variant's ``stock_after``;
 - a sole-variant (backfill-shaped) product runs the legacy flow
   end-to-end through its variant;
-- a mixed legacy+variant cart is refused deterministically;
+- a same-product mixed legacy+variant cart is refused deterministically,
+  while a legacy line for one product beside a variant line for another
+  checks out (the refusal scope is the product, #187-F7);
 - ``safety_stock`` stays a product-level aggregate (flagged assumption).
 """
 
@@ -282,28 +284,129 @@ class MixedCartShapeTests(ApiTestCase):
         self.variant = self.product.variants.get()
         self.other = self.make_product(name="Shape Oud", price="20.00", stock=10)
 
-    def test_mixed_legacy_and_variant_lines_rejected_deterministically(self):
-        self.client.get("/api/cart/")
-        res = self.client.post(
-            "/api/cart/",
-            {
-                "product_id": self.product.id,
-                "variant_id": self.variant.id,
-                "quantity": 1,
-            },
-            format="json",
+    def _zero_variant_product(self, name="Legacy Shape Rose", price="15.00", stock=3):
+        # A bare product row: no variant rows at all, so its line stays on
+        # the legacy column path (price/stock), unlike make_product's
+        # backfill-shaped sole variant.
+        return Product.objects.create(
+            name=name,
+            description="d",
+            price=Decimal(price),
+            size=50,
+            stock=stock,
+            category="Floral",
         )
-        self.assertEqual(res.status_code, 201, res.data)
-        cart = Cart.objects.get(user__username="buyer")
-        # A legacy (variant-less) line beside the variant line.
+
+    def _account_cart(self):
+        self.client.get("/api/cart/")
+        return Cart.objects.get(user__username="buyer")
+
+    def test_cross_product_zero_variant_and_variant_lines_checkout_together(self):
+        # #187-F7: the stock/price authority is per product, so a legacy
+        # line for one product must not refuse a variant line for another.
+        cart = self._account_cart()
+        legacy = self._zero_variant_product()
+        self.assertEqual(legacy.variants.count(), 0)
+        CartItem.objects.create(cart=cart, product=legacy, quantity=2)
+        CartItem.objects.create(
+            cart=cart, product=self.product, variant=self.variant, quantity=1
+        )
+
+        placed = self.checkout()
+        self.assertEqual(placed.status_code, 201, placed.data)
+        order = Order.objects.get(pk=placed.data["id"])
+        legacy_item = order.items.get(product=legacy)
+        self.assertIsNone(legacy_item.variant_id)
+        self.assertEqual(legacy_item.price, Decimal("15.00"))
+        self.assertEqual(legacy_item.sku, "")
+        self.assertEqual(legacy_item.quantity, 2)
+        variant_item = order.items.get(product=self.product)
+        self.assertEqual(variant_item.variant_id, self.variant.id)
+        self.assertEqual(variant_item.price, Decimal("10.00"))
+        self.assertEqual(variant_item.quantity, 1)
+        merchandise = sum(item.subtotal for item in order.items.all())
+        self.assertEqual(merchandise, Decimal("40.00"))
+        self.assertEqual(order.total_amount - order.shipping_amount, Decimal("40.00"))
+        holds = {
+            (hold.product_id, hold.variant_id): hold.quantity
+            for hold in order.stock_reservations.all()
+        }
+        self.assertEqual(
+            holds,
+            {(legacy.id, None): 2, (self.product.id, self.variant.id): 1},
+        )
+        # Checkout mints holds only; on-hand moves at capture.
+        legacy.refresh_from_db()
+        self.variant.refresh_from_db()
+        self.assertEqual(legacy.stock, 3)
+        self.assertEqual(self.variant.stock, 10)
+
+    def test_cross_product_legacy_ats_still_gates_with_variant_line_present(self):
+        # No oversell introduced by the wider scope: the legacy product's
+        # own ATS (stock - safety_stock) still refuses its overdraw even
+        # though the variant line beside it is fully available.
+        cart = self._account_cart()
+        legacy = self._zero_variant_product()
+        Product.objects.filter(pk=legacy.pk).update(safety_stock=2)
+        CartItem.objects.create(cart=cart, product=legacy, quantity=2)
+        CartItem.objects.create(
+            cart=cart, product=self.product, variant=self.variant, quantity=1
+        )
+
+        placed = self.checkout()
+        self.assertEqual(placed.status_code, 409, placed.data)
+        self.assertEqual(
+            placed.data["error"],
+            "An item is no longer available in the requested quantity",
+        )
+        self.assertEqual(Order.objects.count(), 0)
+        self.assertEqual(StockReservation.objects.count(), 0)
+
+    def test_mixed_lines_for_same_product_rejected_deterministically(self):
+        cart = self._account_cart()
+        # Same product: a named line and a legacy line for it. Both would
+        # resolve to the sole variant and collide on one hold key.
+        CartItem.objects.create(
+            cart=cart, product=self.product, variant=self.variant, quantity=1
+        )
+        CartItem.objects.create(cart=cart, product=self.product, quantity=1)
+
+        first = self.checkout()
+        self.assertEqual(first.status_code, 400, first.data)
+        self.assertEqual(
+            first.data["error"],
+            "Cart contains both variant-selected and legacy items; "
+            "remove the legacy items to continue.",
+        )
+        second = self.checkout()
+        self.assertEqual(second.status_code, 400, second.data)
+        self.assertEqual(first.json(), second.json())
+        self.assertEqual(Order.objects.count(), 0)
+        self.assertEqual(StockReservation.objects.count(), 0)
+
+    def test_ambiguous_legacy_line_on_other_product_still_refused(self):
+        # A legacy line that cannot resolve (multi-variant product) is a
+        # genuine per-line refusal, not the cross-product shape: the
+        # whole submitted cart is refused with the ambiguous body.
+        cart = self._account_cart()
+        self.make_variant(
+            product=self.other,
+            name="Large",
+            sku="SO-LARGE",
+            price="30.00",
+            stock=5,
+        )
         CartItem.objects.create(cart=cart, product=self.other, quantity=1)
+        CartItem.objects.create(
+            cart=cart, product=self.product, variant=self.variant, quantity=1
+        )
 
         placed = self.checkout()
         self.assertEqual(placed.status_code, 400, placed.data)
         self.assertEqual(
             placed.data["error"],
-            "Cart contains both variant-selected and legacy items; "
-            "remove the legacy items to continue.",
+            "An item in the cart does not name a variant; "
+            "remove and re-add it to continue.",
         )
         self.assertEqual(Order.objects.count(), 0)
 
