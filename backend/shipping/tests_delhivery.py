@@ -300,9 +300,7 @@ class AuthTests(CacheCleanTestCase):
         adapter.quote("411001", 500)
         self.assertEqual(len(transport.calls), 2)
         for call in transport.calls:
-            self.assertEqual(
-                call["headers"]["Authorization"], "Token token-1"
-            )
+            self.assertEqual(call["headers"]["Authorization"], "Token token-1")
         self.assertEqual(transport.count("/api/cmu/create.json"), 0)
 
     def test_missing_token_raises_before_any_call(self):
@@ -360,11 +358,7 @@ class ServiceabilityTests(CacheCleanTestCase):
             200,
             {
                 "delivery_codes": [
-                    {
-                        "postal_code": [
-                            {"pre_paid": "Y", "cod": "Y", "remarks": ""}
-                        ]
-                    }
+                    {"postal_code": [{"pre_paid": "Y", "cod": "Y", "remarks": ""}]}
                 ]
             },
         )
@@ -423,9 +417,15 @@ class QuoteTests(CacheCleanTestCase):
     def test_cache_key_shape(self):
         key = quote_cache_key("411001", 600, cod=True, origin="400001")
         self.assertTrue(key.startswith("delhivery:quote:"))
-        self.assertEqual(key, quote_cache_key("411001", 1000, cod=True, origin="400001"))
-        self.assertNotEqual(key, quote_cache_key("411002", 600, cod=True, origin="400001"))
-        self.assertNotEqual(key, quote_cache_key("411001", 600, cod=True, origin="110001"))
+        self.assertEqual(
+            key, quote_cache_key("411001", 1000, cod=True, origin="400001")
+        )
+        self.assertNotEqual(
+            key, quote_cache_key("411002", 600, cod=True, origin="400001")
+        )
+        self.assertNotEqual(
+            key, quote_cache_key("411001", 600, cod=True, origin="110001")
+        )
 
     def test_origin_switch_refetches_quote(self):
         transport = FakeTransport([QUOTE_OK, QUOTE_OK])
@@ -551,9 +551,7 @@ class BookingTests(CacheCleanTestCase):
         self.assertTrue(caught.exception.ambiguous)
         gateway = FakeTransport([(504, {"error": "gateway timeout"})])
         with self.assertRaises(ShippingProviderUnavailable) as caught:
-            make_adapter(gateway).book_shipment(
-                order=order, parcel=build_parcel(order)
-            )
+            make_adapter(gateway).book_shipment(order=order, parcel=build_parcel(order))
         self.assertTrue(caught.exception.ambiguous)
 
     def test_create_success_false_is_refused_no_waybill_is_ambiguous(self):
@@ -662,10 +660,19 @@ class TrackingMappingTests(CacheCleanTestCase):
         result = make_adapter(transport).fetch_tracking("DLH-AWB-1")
         self.assertEqual(
             [scan.status for scan in result],
-            ["picked_up", "in_transit", "out_for_delivery", "delivered", "rto", "exception"],
+            [
+                "picked_up",
+                "in_transit",
+                "out_for_delivery",
+                "delivered",
+                "rto",
+                "exception",
+            ],
         )
         self.assertEqual(result[0].occurred_at.day, 1)
-        self.assertIn("waybill=DLH-AWB-1", transport.last("/api/v1/packages/json/")["url"])
+        self.assertIn(
+            "waybill=DLH-AWB-1", transport.last("/api/v1/packages/json/")["url"]
+        )
 
     def test_status_only_body_synthesizes_one_scan(self):
         transport = FakeTransport([_tracking_body(None)])
@@ -885,10 +892,16 @@ class PollTaskTests(CacheCleanTestCase):
         order = make_order()
         add_item(order)
         Shipment.objects.create(
-            order=order, tracking_number="DLH-DONE", provider=provider, status="delivered"
+            order=order,
+            tracking_number="DLH-DONE",
+            provider=provider,
+            status="delivered",
         )
         live = Shipment.objects.create(
-            order=order, tracking_number="DLH-LIVE", provider=provider, status="dispatched"
+            order=order,
+            tracking_number="DLH-LIVE",
+            provider=provider,
+            status="dispatched",
         )
         transport = FakeTransport([_tracking_body([_scan("In Transit", 2)])])
         with override_settings(**DLH_SETTINGS, DELHIVERY_TRANSPORT=transport):
@@ -1079,9 +1092,7 @@ class BootCheckTests(CacheCleanTestCase):
         dlh = "shipping.delhivery.DelhiveryAdapter"
         self.assertEqual(_shipping_adapters_with_shiprocket([], False), [])
         self.assertEqual(_shipping_adapters_with_shiprocket([], False, True), [dlh])
-        self.assertEqual(
-            _shipping_adapters_with_shiprocket([], True, True), [sr, dlh]
-        )
+        self.assertEqual(_shipping_adapters_with_shiprocket([], True, True), [sr, dlh])
         self.assertEqual(
             _shipping_adapters_with_shiprocket([dlh], True, True), [dlh, sr]
         )

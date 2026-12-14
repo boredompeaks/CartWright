@@ -689,7 +689,9 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
 # The poll task resolves adapters by provider code, so one entry serves both.
 if SHIPROCKET_ENABLED or DELHIVERY_ENABLED:
     _poll_seconds = (
-        SHIPROCKET_TRACKING_POLL_SECONDS if SHIPROCKET_ENABLED else DELHIVERY_TRACKING_POLL_SECONDS
+        SHIPROCKET_TRACKING_POLL_SECONDS
+        if SHIPROCKET_ENABLED
+        else DELHIVERY_TRACKING_POLL_SECONDS
     )
     CELERY_BEAT_EXTRA_SCHEDULE["poll_shipment_tracking"] = {
         "task": "shipping.tasks.poll_shipment_tracking",
@@ -998,7 +1000,9 @@ SHIPROCKET_ADAPTER_PATH = "shipping.shiprocket.ShiprocketAdapter"
 DELHIVERY_ADAPTER_PATH = "shipping.delhivery.DelhiveryAdapter"
 
 
-def _shipping_adapters_with_shiprocket(paths, shiprocket_enabled, delhivery_enabled=False):
+def _shipping_adapters_with_shiprocket(
+    paths, shiprocket_enabled, delhivery_enabled=False
+):
     """Adapter list with carriers appended only when their switch is on."""
     adapters = list(paths)
     if shiprocket_enabled and SHIPROCKET_ADAPTER_PATH not in adapters:
