@@ -97,10 +97,15 @@ SCAN_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S"
 # (core rule: never guess); variants are folded by upper-casing. RTO-prefixed
 # words map to rto (the carrier's return leg); NDR/lost/cancelled are
 # exception, never rto.
+# Pre-pickup words (manifest created, pickup merely scheduled) are NOT here:
+# they must not advance the shipment/order to shipped (a staff member can
+# still cancel an unpaid COD order until the carrier actually collects).
+# Poll parsing skips them; a webhook carrying one raises UnknownCarrierStatus
+# and the view answers 400 with no writes.
+PRE_PICKUP_STATUSES = frozenset({"MANIFESTED", "PICKUP SCHEDULED"})
+
 DELHIVERY_STATUS_MAP = {
-    "MANIFESTED": "picked_up",
     "PICKED UP": "picked_up",
-    "PICKUP SCHEDULED": "picked_up",
     "SHIPPED": "picked_up",
     "DISPATCHED": "picked_up",
     "IN TRANSIT": "in_transit",
@@ -109,12 +114,14 @@ DELHIVERY_STATUS_MAP = {
     "OUT FOR DELIVERY": "out_for_delivery",
     "OFD": "out_for_delivery",
     "DELIVERED": "delivered",
-    "RTO": "rto",
-    "RTO INITIATED": "rto",
+    # Only a COMPLETED return settles COD as rto; an in-flight return is
+    # exception (non-settling) so a later delivery can still collect. The
+    # old RTO-prefix catch-all is deliberately gone: unknown RTO* raises.
     "RTO DELIVERED": "rto",
-    "RTO IN TRANSIT": "rto",
-    "RETURN TO ORIGIN": "rto",
     "RETURNED": "rto",
+    "RTO INITIATED": "exception",
+    "RTO IN TRANSIT": "exception",
+    "RTO": "exception",
     "NDR": "exception",
     "LOST": "exception",
     "EXCEPTION": "exception",
@@ -173,10 +180,14 @@ def weight_slab_grams(weight_grams):
     return int(math.ceil(int(weight_grams) / 500) * 500) if weight_grams else 0
 
 
-def quote_cache_key(pincode, weight_grams, cod=False):
-    """sha1(pincode|slab|cod) under the delhivery quote prefix."""
+def quote_cache_key(pincode, weight_grams, cod=False, origin=""):
+    """sha1(origin|pincode|slab|cod) under the delhivery quote prefix.
+
+    The origin rides the key: the live estimate prices o_pin->d_pin, so a
+    cached quote warmed at the old warehouse must not survive a move.
+    """
     slab = weight_slab_grams(weight_grams)
-    raw = f"{str(pincode or '').strip()}|{slab}|{1 if cod else 0}"
+    raw = f"{str(origin or '').strip()}|{str(pincode or '').strip()}|{slab}|{1 if cod else 0}"
     digest = hashlib.sha1(  # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- cache-key fingerprint only, never a security digest
         raw.encode("utf-8"), usedforsecurity=False
     ).hexdigest()
@@ -192,8 +203,6 @@ def map_carrier_status(label):
     normalized = _normalize_status_label(label)
     if normalized in DELHIVERY_STATUS_MAP:
         return DELHIVERY_STATUS_MAP[normalized]
-    if normalized.startswith("RTO"):
-        return "rto"
     raise UnknownCarrierStatus(f"unknown delhivery status: label={label!r}")
 
 
@@ -339,15 +348,19 @@ class DelhiveryAdapter:
             timeout=self._timeout(),
         )
 
-    def _require_success(self, status, body, *, refused_statuses=()):
+    def _require_success(self, status, body, *, refused_statuses=(), ambiguous_5xx=False):
         if status in refused_statuses:
             raise ShippingProviderRefused(
                 f"delhivery refused the request (status {status})"
             )
         if status != 200:
-            # Error RESPONSE received; this call booked nothing.
+            # Error RESPONSE received; this call booked nothing — except on
+            # the create path, where a gateway 5xx may mask a committed
+            # manifest (ambiguous_5xx parks the booking claim instead of
+            # releasing it for a duplicate retry).
             raise ShippingProviderUnavailable(
-                f"delhivery request failed (status {status})", ambiguous=False
+                f"delhivery request failed (status {status})",
+                ambiguous=bool(ambiguous_5xx and status >= 500),
             )
         return body if isinstance(body, (dict, list)) else {}
 
@@ -374,7 +387,9 @@ class DelhiveryAdapter:
 
     def _quote_price(self, pincode, weight_grams, cod=False):
         """Cached estimate price; only a priced (successful) fetch is cached."""
-        key = quote_cache_key(pincode, weight_grams, cod)
+        key = quote_cache_key(
+            pincode, weight_grams, cod, origin=self._pickup_pincode()
+        )
         try:
             cached = self._cache_backend.get(key)
         except Exception:
@@ -391,6 +406,15 @@ class DelhiveryAdapter:
         return price
 
     def quote(self, pincode, weight_grams, cod=False):
+        # The estimate is denominated in INR (domestic Indian shipping);
+        # relabelling it as the store currency would bill rupees as dollars.
+        # The boot check (shipping.E005) refuses this config at startup; the
+        # per-call guard keeps checkout on the static rate if it slips past.
+        if (getattr(settings, "DEFAULT_CURRENCY", "") or "").strip().upper() != "INR":
+            raise ShippingProviderUnavailable(
+                "delhivery quotes are INR-only; DEFAULT_CURRENCY is not INR",
+                ambiguous=False,
+            )
         price = self._quote_price(pincode, weight_grams, cod)
         if price is None:
             raise ShippingProviderUnavailable(
@@ -398,7 +422,7 @@ class DelhiveryAdapter:
             )
         return QuoteResult(
             price=quantize_money(price),
-            currency=settings.DEFAULT_CURRENCY,
+            currency="INR",
             eta_days=None,
         )
 
@@ -453,7 +477,9 @@ class DelhiveryAdapter:
         status, body = self._request(
             "create_shipment", form=self._manifest_form(order, parcel)
         )
-        body = self._require_success(status, body, refused_statuses=(400, 422))
+        body = self._require_success(
+            status, body, refused_statuses=(400, 422), ambiguous_5xx=True
+        )
         awb = _created_waybill(body)
         if awb is None:
             if isinstance(body, dict) and body.get(KEY_CREATE_SUCCESS) is False:
@@ -486,13 +512,25 @@ class DelhiveryAdapter:
         return _label_url(body)
 
     def _pickup_payload(self):
+        # Date and time resolve together in local time: a slot that has
+        # already elapsed today must roll to tomorrow, not be requested
+        # in the past (Delhivery rejects it and the parcel strands).
+        raw_time = (
+            getattr(settings, "DELHIVERY_PICKUP_TIME", "") or "14:00:00"
+        ).strip() or "14:00:00"
+        try:
+            slot = datetime.strptime(raw_time, "%H:%M:%S").time()
+        except ValueError:
+            slot = datetime.strptime("14:00:00", "%H:%M:%S").time()
+            raw_time = "14:00:00"
+        now = timezone.localtime()
+        pickup_date = now.date()
+        if slot <= now.time():
+            pickup_date = pickup_date + timezone.timedelta(days=1)
         return {
             "pickup_location": self._pickup_location_name(),
-            "pickup_date": timezone.localdate().isoformat(),
-            "pickup_time": (
-                getattr(settings, "DELHIVERY_PICKUP_TIME", "") or "14:00:00"
-            ).strip()
-            or "14:00:00",
+            "pickup_date": pickup_date.isoformat(),
+            "pickup_time": raw_time,
             "expected_package_count": 1,
         }
 
@@ -644,6 +682,11 @@ def _parse_tracking_scans(body):
         if not isinstance(raw, dict):
             continue
         detail = raw.get("ScanDetail") if isinstance(raw.get("ScanDetail"), dict) else {}
+        # Pre-pickup scans carry no lifecycle move (see PRE_PICKUP_STATUSES):
+        # skipping them here keeps a manifested parcel cancellable until
+        # Delhivery actually collects it.
+        if _normalize_status_label(detail.get("Scan")) in PRE_PICKUP_STATUSES:
+            continue
         scans.append(
             CarrierScan(
                 status=map_carrier_status(detail.get("Scan")),
@@ -653,7 +696,9 @@ def _parse_tracking_scans(body):
         )
     if not scans:
         status_block = shipment.get("Status") if isinstance(shipment.get("Status"), dict) else {}
-        if status_block.get("Status"):
+        if status_block.get("Status") and _normalize_status_label(
+            status_block.get("Status")
+        ) not in PRE_PICKUP_STATUSES:
             scans.append(
                 CarrierScan(
                     status=map_carrier_status(status_block.get("Status")),
