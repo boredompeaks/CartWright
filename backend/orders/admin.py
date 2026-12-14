@@ -1060,9 +1060,14 @@ class CouponAdmin(RoleAwareModelAdmin):
 
     @admin.display(description="Usage")
     def usage_display(self, obj):
+        # wt38-delta1 (#236): show effective uses (counter + capped COD
+        # redemptions) so a limit raise is judged against the truth.
+        from .inventory import coupon_committed_uses
+
+        committed = coupon_committed_uses(obj)
         if obj.usage_limit is None:
-            return f"{obj.used_count} / ∞"
-        return f"{obj.used_count} / {obj.usage_limit}"
+            return f"{committed} / ∞"
+        return f"{committed} / {obj.usage_limit}"
 
     @admin.display(description="Validity", ordering="valid_until")
     def validity_state(self, obj):

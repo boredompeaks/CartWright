@@ -1302,6 +1302,8 @@ SERIALIZER_EXCLUDED_FIELDS = {
     "safety_stock",
     # Parcel-booking weight (shipping seam): warehouse data, not catalogue copy.
     "weight_grams",
+    # Back-in-stock episode counter (#241): internal notification state.
+    "restock_cycle",
 }
 # task: T-20261120-009 — fields derived from ProductVariant, not columns on products.
 SERIALIZER_DERIVED_FIELDS = {"price", "stock", "in_stock", "variant_count", "variants"}

@@ -129,7 +129,7 @@ coverage==7.18.0
 # because formatter output is version-sensitive -- the pin is what makes a
 # local run and a CI run agree byte for byte, and dropping it would let the
 # gate silently start reformatting on whatever ruff is current.
-ruff==0.17.6
+ruff==0.17.7
 # TIER-2 item 3: pre-commit, the runner for .pre-commit-config.yaml (ruff +
 # trailing-whitespace + check-yaml, all on pinned revs). A DEVELOPMENT tool,
 # not a runtime one, but it is pinned here for the same reason ruff is: the
