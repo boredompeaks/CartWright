@@ -1,6 +1,7 @@
 from django.urls import path
 
 from .views import (
+    DelhiveryWebhookView,
     ShipmentTrackingView,
     ShippingEstimateView,
     ShiprocketWebhookView,
@@ -27,5 +28,10 @@ urlpatterns = [
         "webhooks/shiprocket/",
         ShiprocketWebhookView.as_view(),
         name="shiprocket-webhook",
+    ),
+    path(
+        "webhooks/delhivery/",
+        DelhiveryWebhookView.as_view(),
+        name="delhivery-webhook",
     ),
 ]

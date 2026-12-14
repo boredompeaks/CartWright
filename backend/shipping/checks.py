@@ -74,6 +74,31 @@ def _shipping_adapter_check(app_configs, **kwargs):
                         id="shipping.E003",
                     )
                 )
+        # Enabled-but-credential-less Delhivery (F4) is a boot error, the
+        # F2 pattern: messages name the settings only, never a credential.
+        if getattr(adapter, "code", None) == "delhivery":
+            missing_creds = [
+                name
+                for name in ("DELHIVERY_TOKEN", "DELHIVERY_CLIENT_NAME")
+                if not (getattr(settings, name, "") or "").strip()
+            ]
+            if missing_creds:
+                errors.append(
+                    Error(
+                        "SHIPPING_PROVIDER_ADAPTERS enables the Delhivery "
+                        "adapter but "
+                        + ", ".join(missing_creds)
+                        + " is not set; no Delhivery call can authenticate "
+                        "until the static partner token and registered "
+                        "client name are configured.",
+                        hint=(
+                            "Set DELHIVERY_TOKEN and DELHIVERY_CLIENT_NAME "
+                            "(env-only), or disable Delhivery "
+                            "(DELHIVERY_ENABLED=false)."
+                        ),
+                        id="shipping.E004",
+                    )
+                )
         # task: PR212-delta1 -- `code` is a str attribute, so it is checked
         # for presence, not callability like the seven methods.
         missing = []
