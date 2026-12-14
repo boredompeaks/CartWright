@@ -60,7 +60,11 @@ from ..models import Coupon, Order, OrderItem, OrderStatusEvent
 from ..serializers import CouponPreviewSerializer, OrderSerializer, money_string
 
 # Order-creation transition audit trigger.
-from ..state import TRIGGER_ORDER_CREATE
+from ..state import (
+    PAYMENT_METHOD_COD,
+    PAYMENT_METHOD_PREPAID,
+    TRIGGER_ORDER_CREATE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +123,26 @@ class _CouponUsageUnavailable(Exception):
 
     def __init__(self):
         super().__init__("This coupon has reached its usage limit")
+
+
+class _CodTotalOverCap(Exception):
+    """A COD checkout priced above the store's COD cap (settings)."""
+
+
+# The payment method the client names at checkout; absent means prepaid,
+# exactly the model default the row carried before COD input existed.
+def _requested_payment_method(body):
+    """``(method, rejection)`` for the body's payment_method, or a 400."""
+    raw = body.get("payment_method")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return PAYMENT_METHOD_PREPAID, None
+    normalized = str(raw).strip().lower()
+    if normalized not in (PAYMENT_METHOD_PREPAID, PAYMENT_METHOD_COD):
+        return None, Response(
+            {"error": "payment_method must be 'prepaid' or 'cod'"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    return normalized, None
 
 
 # Cap mirrors the Order.idempotency_key column width, so an oversized value is a
@@ -231,6 +255,10 @@ def _same_purchase(order, cart_items, coupon, payload):
         return False
     if order.coupon_id != (coupon.pk if coupon else None):
         # a deliberate coupon difference is a new purchase, not a retry
+        return False
+    requested_method, _rejection = _requested_payment_method(payload)
+    if requested_method is not None and requested_method != order.payment_method:
+        # a deliberate payment-method difference is a new purchase too
         return False
     if not _same_shipping_choice(order, payload):
         return False
@@ -1073,14 +1101,21 @@ def _replay_by_key(
 
 
 def _resolve_adapter_amount(body, cart_items, merchandise_total, line_variants=None):
-    """Carrier quote for checkout; callers run this OUTSIDE any tx/lock (PR215-delta1)."""
+    """Carrier quote for checkout; callers run this OUTSIDE any tx/lock (PR215-delta1).
+
+    F3: the COD flag is server-derived from the validated payment_method
+    (_requested_payment_method - the same parser _place_order rejects
+    invalid values through), never the F2 pre-F3 cod=False hardcode and
+    never a raw client flag: an invalid value parses to None here, which
+    prices prepaid, while _place_order has already refused it with a 400.
+    """
     threshold = settings.SHIPPING_FREE_THRESHOLD
     if threshold is not None and merchandise_total >= threshold:
         return None
     return adapter_shipping_amount(
         postal_code=body.get("pincode"),
         weight_grams=resolved_lines_weight_grams(cart_items, line_variants),
-        cod=False,
+        cod=_requested_payment_method(body)[0] == PAYMENT_METHOD_COD,
     )
 
 
@@ -1113,8 +1148,8 @@ def _price_delivery(
     """
     # F2 hybrid: adapter_amount (PR215-delta1: resolved pre-lock by the
     # caller) replaces the static amount below; None keeps the static rate.
-    # Payment method is never read from the body: creation mints prepaid,
-    # so a client-sent "cod" must not select COD pricing for that charge.
+    # F3: that pre-lock resolution derives its COD flag server-side from
+    # the validated payment_method (see _resolve_adapter_amount).
     # PR215-delta1: checkout passes a pre-lock resolved amount; the sentinel
     # path serves direct callers only and must not run under a lock/tx.
     if adapter_amount is _ADAPTER_NOT_RESOLVED:
@@ -1204,7 +1239,9 @@ def _price_delivery(
     )
 
 
-def _create_order_row(user, guest_email, body, coupon, discount_amount, shipping):
+def _create_order_row(
+    user, guest_email, body, coupon, discount_amount, shipping, payment_method
+):
     """Mint the order row, retrying lost number/token races in savepoints.
 
     [R-8.4] The order number and, for a guest, the retrieval token are minted
@@ -1245,6 +1282,14 @@ def _create_order_row(user, guest_email, body, coupon, discount_amount, shipping
                     state=body.get("state"),
                     pincode=body.get("pincode"),
                     coupon=coupon,
+                    # F3: a COD row is born cod_pending (cash promised at the
+                    # door); a prepaid row keeps the gateway's pending.
+                    payment_method=payment_method,
+                    payment_status=(
+                        "cod_pending"
+                        if payment_method == PAYMENT_METHOD_COD
+                        else "pending"
+                    ),
                     discount_amount=discount_amount,
                     shipping_method_id=shipping_method_id,
                     shipping_method_code=shipping_method_code,
@@ -1441,6 +1486,10 @@ def _place_order(request, idempotency_key):
     if rejection is not None:
         return rejection
 
+    payment_method, rejection = _requested_payment_method(body)
+    if rejection is not None:
+        return rejection
+
     (
         delisted,
         unavailable,
@@ -1485,6 +1534,7 @@ def _place_order(request, idempotency_key):
         request,
         unit_prices,
         line_variants,
+        payment_method,
         adapter_amount=adapter_amount,
     )
 
@@ -1503,6 +1553,7 @@ def _create_order_atomically(
     request,
     unit_prices,
     line_variants=None,
+    payment_method=PAYMENT_METHOD_PREPAID,
     adapter_amount=_ADAPTER_NOT_RESOLVED,
     _race_retried=False,
 ):
@@ -1571,8 +1622,22 @@ def _create_order_atomically(
                 adapter_amount=adapter_amount,
             )
 
+            # F3 cap: judged on the priced total (shipping[4]) inside the
+            # block, so a refusal rolls back whole like a shipping refusal.
+            # At the cap is allowed; above it is a 400, never a partial row.
+            if payment_method == PAYMENT_METHOD_COD:
+                cap = quantize_money(settings.COD_MAX_ORDER_TOTAL)
+                if shipping[4] > cap:
+                    raise _CodTotalOverCap
+
             order = _create_order_row(
-                user, guest_email, body, coupon, discount_amount, shipping
+                user,
+                guest_email,
+                body,
+                coupon,
+                discount_amount,
+                shipping,
+                payment_method,
             )
 
             # Bind the cart to the order in the same transaction so the capture
@@ -1654,10 +1719,22 @@ def _create_order_atomically(
                 line_variants,
                 adapter_amount=adapter_amount,
                 _race_retried=True,
+                payment_method=payment_method,
             )
         return Response(
             {"error": "idempotency_key_conflict"},
             status=status.HTTP_409_CONFLICT,
+        )
+    except _CodTotalOverCap:
+        cap = quantize_money(settings.COD_MAX_ORDER_TOTAL)
+        return Response(
+            {
+                "error": (
+                    "Cash on delivery is not available for orders above "
+                    f"{money_string(cap)}"
+                )
+            },
+            status=status.HTTP_400_BAD_REQUEST,
         )
     except ShippingUnavailable as exc:
         # The transaction rolled back whole: 400 with the reason, never a 500 and

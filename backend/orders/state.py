@@ -90,6 +90,11 @@ PAYMENT_STATUS_CHOICES = [
     ("failed", "Failed"),
     ("partially_refunded", "Partially refunded"),
     ("refunded", "Refunded"),
+    # F3 COD money states: the cash is promised at checkout, collected only
+    # at the door, and refused when the parcel comes back undelivered.
+    ("cod_pending", "Cash on delivery pending"),
+    ("cod_collected", "Cash on delivery collected"),
+    ("cod_refused", "Cash on delivery refused"),
 ]
 
 FULFILMENT_STATUS_CHOICES = [
@@ -112,12 +117,23 @@ PAYMENT_METHOD_CHOICES = [
 # transition_allowed (self-transitions stay legal for idempotent replays).
 # failed -> captured is the RETRY edge: a failed verification leaves the order
 # status untouched, so the next successful verify captures normally.
+# COD enters at creation as cod_pending (initial value, not an edge) and
+# moves only on carrier outcomes: collected at delivered, refused at RTO.
+# Exception moves no money (QC flag only - F1 ranks it recoverable, so a
+# redelivery can still collect). A pre-dispatch cancel writes NO payment
+# edge: cancelled +
+# cod_pending is terminal via the status machine and honestly says the cash
+# was never collected and never will be (the gateway's "pending" would lie
+# about a channel this order never had).
 PAYMENT_ALLOWED_TRANSITIONS = {
     "pending": {"captured", "failed"},
     "captured": {"partially_refunded", "refunded"},
     "partially_refunded": {"refunded"},
     "failed": {"captured"},
     "refunded": set(),
+    "cod_pending": {"cod_collected", "cod_refused"},
+    "cod_collected": set(),
+    "cod_refused": set(),
 }
 
 
@@ -138,8 +154,25 @@ LEGACY_STATUS_DIMENSIONS = {
 }
 
 
-def payment_for_status(status: str) -> str:
+# The COD payment dimension beside each legacy status: LEGACY above stays
+# the prepaid reading (the returns derivation reads it), so a COD order's
+# shipped/delivered rows never derive as captured.
+COD_STATUS_DIMENSIONS = {
+    "pending": "cod_pending",
+    "confirmed": "cod_pending",
+    "shipped": "cod_pending",
+    "delivered": "cod_collected",
+    "cancelled": "cod_pending",
+}
+
+# Every COD money value, for guards that must refuse the gateway seams.
+COD_PAYMENT_STATUSES = frozenset({"cod_pending", "cod_collected", "cod_refused"})
+
+
+def payment_for_status(status: str, payment_method: str | None = None) -> str:
     """The payment-dimension value implied by a legacy single status."""
+    if payment_method == PAYMENT_METHOD_COD:
+        return COD_STATUS_DIMENSIONS[status]
     return LEGACY_STATUS_DIMENSIONS[status][0]
 
 

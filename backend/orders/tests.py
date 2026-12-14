@@ -3950,11 +3950,19 @@ class ShippedPreconditionTests(OrderTestBase):
         self.assertEqual(order.fulfilment_status, "fulfilled")
 
     def _cod_row(self, *, with_item=True, status_value="confirmed"):
-        """A cash-on-delivery row: payment dimension still pending -- nothing captured, the money arrives at delivery."""
+        """A cash-on-delivery row (F3): born cod_pending -- cash promised at
+        the door, nothing captured. The checkout row is prepaid/pending, and
+        pending -> cod_pending is deliberately no FSM edge, so the fixture
+        stamps the initial COD value the way a COD checkout writes it."""
         order = self.create_order()
         order.status = status_value
         order.payment_method = order_state.PAYMENT_METHOD_COD
         order.save(update_fields=["status", "payment_method"])
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE orders_order SET payment_status = 'cod_pending' WHERE id = %s",
+                [order.pk],
+            )
         if not with_item:
             order.items.all().delete()
         order.refresh_from_db()
@@ -3973,14 +3981,14 @@ class ShippedPreconditionTests(OrderTestBase):
         self.assertNotEqual(order_state.precondition_failures(prepaid, "shipped"), [])
 
     def test_cod_order_ships_through_the_bulk_writer_without_capture(self):
-        """A COD confirmed row ships with payment_status still pending through the standard audit + dimension contract; no parallel COD writer exists."""
+        """A COD confirmed row ships with payment_status still cod_pending through the standard audit + dimension contract; no parallel COD writer exists."""
         order = self._cod_row()
 
         res = self._run_admin_action("mark_shipped", [order])
         self.assertEqual(res.status_code, 200)
         order.refresh_from_db()
         self.assertEqual(order.status, "shipped")
-        self.assertEqual(order.payment_status, "pending")
+        self.assertEqual(order.payment_status, "cod_pending")
         self.assertEqual(order.fulfilment_status, "fulfilled")
         event = order.status_events.exclude(
             trigger=order_state.TRIGGER_ORDER_CREATE
