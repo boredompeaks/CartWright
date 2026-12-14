@@ -107,6 +107,12 @@ SHIPROCKET_STATUS_MAP = {
     "MANIFEST GENERATED": "in_transit",
     "OUT FOR DELIVERY": "out_for_delivery",
     "DELIVERED": "delivered",
+    # Only a COMPLETED return settles as rto (task #237, mirroring the
+    # Delhivery map): in-flight return progress is non-settling
+    # in_transit, so a corrected DELIVERED update can still land and no
+    # COD refusal/restock fires before the parcel is actually back.
+    "RTO IN TRANSIT": "in_transit",
+    "RTO INITIATED": "in_transit",
     "RTO": "rto",
     "RTO DELIVERED": "rto",
     "RETURNED": "rto",
