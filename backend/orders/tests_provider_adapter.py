@@ -450,7 +450,13 @@ class RazorpayAdapterFakeSdkTests(SimpleTestCase):
             result = self.adapter.create_refund("pay_1", 1000, "refund-1-order-1")
         self.assertEqual(result, "rfnd_1")
         self.client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_1", "amount": 1000},
+            {
+                "payment_id": "pay_1",
+                "amount": 1000,
+                # The same key rides the body as a note, so reconciliation can
+                # attribute the provider refund to its attempt.
+                "notes": {"refund_attempt": "refund-1-order-1"},
+            },
             headers={"X-Refund-Idempotency": "refund-1-order-1"},
             timeout=7,
         )

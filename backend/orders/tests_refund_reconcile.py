@@ -22,7 +22,12 @@ from django.utils import timezone
 from common.models import AuditEvent
 from common.testing import ApiTestCase
 from orders.models import Order, Refund
-from orders.provider import ProviderUnavailable, RefundRecord
+from orders.provider import (
+    REFUND_ATTEMPT_NOTE,
+    ProviderRefundNotFound,
+    ProviderUnavailable,
+    RefundRecord,
+)
 from orders.refunds import (
     RefundGatewayError,
     RefundRefused,
@@ -54,14 +59,21 @@ class _ListAdapter:
         return self.records
 
 
-def _record(gateway_id, payment_id, amount_minor, status="processed", currency="INR"):
+def _record(
+    gateway_id,
+    payment_id,
+    amount_minor,
+    status="processed",
+    currency="INR",
+    notes=None,
+):
     return RefundRecord(
         id=gateway_id,
         payment_id=payment_id,
         amount_minor=amount_minor,
         currency=currency,
         status=status,
-        raw={},
+        raw={"notes": notes} if notes is not None else {},
     )
 
 
@@ -235,6 +247,53 @@ class AttemptEvidenceTests(RefundInFlightBase):
             2,
         )
 
+    def test_retry_after_unverified_lookup_keeps_attempt_evidence(self):
+        order = self.captured_order()
+        row = Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="possibly moved",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RECONCILE_REQUIRED,
+            gateway_attempted_at=timezone.now() - timedelta(hours=1),
+            idempotency_key="keep-1",
+            actor=self.staff,
+        )
+
+        class _NotFound:
+            def fetch_refund(self, payment_id, refund_id):
+                raise ProviderRefundNotFound(refund_id)
+
+        # The retry reopens the row (provider lookup with no gateway id is
+        # NotFound by construction) and then dies before the next attempt.
+        with mock.patch(
+            "orders.refunds.get_provider_adapter", return_value=_NotFound()
+        ):
+            with mock.patch(
+                "orders.refunds._execute_reservation",
+                side_effect=RuntimeError("process died"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    issue_refund(
+                        self.request_by(),
+                        order_id=order.pk,
+                        amount=Decimal("300.00"),
+                        reason="retry",
+                        idempotency_key="keep-1",
+                        source="test",
+                    )
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, "pending")
+        self.assertIsNotNone(row.gateway_attempted_at)
+        self.lapse(row)
+        call_command("sweep_refund_reservations", stdout=StringIO())
+        row.refresh_from_db()
+        self.assertEqual(row.failure_code, "reconcile_required")
+        with self.assertRaises(RefundRefused):
+            self.reserved(order, amount="100.00", key="keep-2")
+
     def test_gateway_is_not_called_when_the_row_left_pending_first(self):
         order = self.captured_order()
         reservation = reserve_refund(
@@ -290,10 +349,22 @@ class ReconcileCommandTests(RefundInFlightBase):
             call_command("reconcile_refund_attempts", *args, stdout=out)
         return out.getvalue()
 
+    def attempt_note(self, row):
+        return f"refund-{row.pk}-order-{row.order_id}"
+
+    def noted(self, gateway_id, order, row, amount_minor=30000, **kwargs):
+        return _record(
+            gateway_id,
+            order.razorpay_payment_id,
+            amount_minor,
+            notes={REFUND_ATTEMPT_NOTE: self.attempt_note(row)},
+            **kwargs,
+        )
+
     def test_unique_processed_match_is_bound_and_settled(self):
         order = self.captured_order()
         row = self.reconcile_row(order)
-        adapter = _ListAdapter([_record("rfnd_R1", order.razorpay_payment_id, 30000)])
+        adapter = _ListAdapter([self.noted("rfnd_R1", order, row)])
 
         output = self.run_command(adapter)
 
@@ -313,7 +384,63 @@ class ReconcileCommandTests(RefundInFlightBase):
             1,
         )
 
-    def test_verified_absence_rearms_the_reservation_and_unblocks(self):
+    def test_amount_match_without_attempt_note_is_never_adopted(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+        adapter = _ListAdapter(
+            [_record("rfnd_LEGACY", order.razorpay_payment_id, 30000)]
+        )
+
+        output = self.run_command(adapter)
+
+        row.refresh_from_db()
+        self.assertEqual(row.failure_code, "reconcile_required")
+        self.assertIsNone(row.gateway_refund_id)
+        self.assertIn("has no attempt note", output)
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                order=order, event_type="payment.refund_reconcile_verified_absent"
+            ).exists()
+        )
+
+    def test_unreadable_refund_is_not_treated_as_absent(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+        # No amount, no note: it cannot be excluded as this attempt's refund.
+        adapter = _ListAdapter([_record("rfnd_BLANK", order.razorpay_payment_id, None)])
+
+        output = self.run_command(adapter)
+
+        row.refresh_from_db()
+        self.assertEqual(row.failure_code, "reconcile_required")
+        self.assertIn("cannot be excluded", output)
+
+    def test_refund_with_another_attempt_note_is_excluded(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+        adapter = _ListAdapter(
+            [
+                _record(
+                    "rfnd_OTHER_ATTEMPT",
+                    order.razorpay_payment_id,
+                    30000,
+                    notes={REFUND_ATTEMPT_NOTE: "refund-999-order-1"},
+                )
+            ]
+        )
+
+        self.run_command(adapter)
+
+        row.refresh_from_db()
+        self.assertEqual(row.failure_code, "reconcile_required")
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                order=order, event_type="payment.refund_reconcile_verified_absent"
+            ).count(),
+            1,
+        )
+
+    def test_verified_absence_is_recorded_but_keeps_the_block(self):
         order = self.captured_order()
         row = self.reconcile_row(order)
         adapter = _ListAdapter([])
@@ -321,14 +448,9 @@ class ReconcileCommandTests(RefundInFlightBase):
         output = self.run_command(adapter)
 
         row.refresh_from_db()
-        self.assertEqual(row.status, "pending")
-        self.assertIsNone(row.failure_code)
-        # The marker is kept: a second lapse must reconcile again, not
-        # silently free the money.
-        self.assertIsNotNone(row.gateway_attempted_at)
-        self.assertGreater(row.reserved_until, timezone.now())
-        self.assertFalse(Refund.unresolved_attempts(order).exists())
-        self.assertIn("reservation re-armed", output)
+        self.assertEqual(row.status, "failed")
+        self.assertEqual(row.failure_code, "reconcile_required")
+        self.assertIn("retry the original request", output)
         self.assertEqual(
             AuditEvent.objects.filter(
                 order=order,
@@ -336,9 +458,46 @@ class ReconcileCommandTests(RefundInFlightBase):
             ).count(),
             1,
         )
-        # The re-armed row reserves its 300, so 600 is still admissible.
-        second = self.reserved(order, amount="100.00", key="after-absent")
-        self.assertEqual(second.status, "pending")
+        with self.assertRaises(RefundRefused):
+            self.reserved(order, amount="100.00", key="other-key")
+
+    def test_same_key_retry_after_verified_absence_reissues_and_settles(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+        row.idempotency_key = "inflight-retry"
+        row.save(update_fields=["idempotency_key"])
+        self.run_command(_ListAdapter([]))
+
+        class _RetryAdapter:
+            def __init__(self):
+                self.fetch_calls = []
+                self.create_calls = []
+
+            def fetch_refund(self, payment_id, refund_id):
+                self.fetch_calls.append((payment_id, refund_id))
+                raise ProviderRefundNotFound(refund_id)
+
+            def create_refund(self, payment_id, amount_minor, idempotency_key):
+                self.create_calls.append((payment_id, amount_minor, idempotency_key))
+                return "rfnd_REISSUED"
+
+        adapter = _RetryAdapter()
+        with mock.patch("orders.refunds.get_provider_adapter", return_value=adapter):
+            receipt = issue_refund(
+                self.request_by(),
+                order_id=order.pk,
+                amount=Decimal("300.00"),
+                reason="retry after verified absence",
+                idempotency_key="inflight-retry",
+                source="test",
+            )
+        self.assertEqual(adapter.fetch_calls, [(order.razorpay_payment_id, None)])
+        self.assertEqual(
+            adapter.create_calls,
+            [(order.razorpay_payment_id, 30000, f"refund-{row.pk}-order-{order.pk}")],
+        )
+        self.assertEqual(receipt.refund.status, "processed")
+        self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_REISSUED")
 
     def test_absence_inside_the_grace_window_is_not_proof(self):
         order = self.captured_order()
@@ -354,14 +513,19 @@ class ReconcileCommandTests(RefundInFlightBase):
         self.assertEqual(row.failure_code, "reconcile_required")
         self.assertIn("absence grace", output)
         self.assertTrue(Refund.unresolved_attempts(order).exists())
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                order=order, event_type="payment.refund_reconcile_verified_absent"
+            ).exists()
+        )
 
-    def test_multiple_matches_stay_blocked(self):
+    def test_multiple_attributable_matches_stay_blocked(self):
         order = self.captured_order()
         row = self.reconcile_row(order)
         adapter = _ListAdapter(
             [
-                _record("rfnd_A", order.razorpay_payment_id, 30000),
-                _record("rfnd_B", order.razorpay_payment_id, 30000),
+                self.noted("rfnd_A", order, row),
+                self.noted("rfnd_B", order, row),
             ]
         )
 
@@ -369,14 +533,12 @@ class ReconcileCommandTests(RefundInFlightBase):
 
         row.refresh_from_db()
         self.assertEqual(row.failure_code, "reconcile_required")
-        self.assertIn("2 gateway refunds match", output)
+        self.assertIn("2 attributable gateway refund(s)", output)
 
     def test_non_processed_match_stays_blocked(self):
         order = self.captured_order()
         row = self.reconcile_row(order)
-        adapter = _ListAdapter(
-            [_record("rfnd_P", order.razorpay_payment_id, 30000, status="pending")]
-        )
+        adapter = _ListAdapter([self.noted("rfnd_P", order, row, status="pending")])
 
         output = self.run_command(adapter)
 
@@ -396,13 +558,13 @@ class ReconcileCommandTests(RefundInFlightBase):
             gateway_refund_id="rfnd_R1",
             actor=self.staff,
         )
-        adapter = _ListAdapter([_record("rfnd_R1", order.razorpay_payment_id, 30000)])
+        adapter = _ListAdapter([self.noted("rfnd_R1", order, row)])
 
         output = self.run_command(adapter)
 
         row.refresh_from_db()
         self.assertEqual(row.failure_code, "reconcile_required")
-        self.assertIn("already bound to another refund row", output)
+        self.assertIn("already bound to another row", output)
 
     def test_adapter_without_listing_fails_closed(self):
         order = self.captured_order()
@@ -433,7 +595,7 @@ class ReconcileCommandTests(RefundInFlightBase):
     def test_dry_run_reports_without_writing(self):
         order = self.captured_order()
         row = self.reconcile_row(order)
-        adapter = _ListAdapter([_record("rfnd_R1", order.razorpay_payment_id, 30000)])
+        adapter = _ListAdapter([self.noted("rfnd_R1", order, row)])
 
         output = self.run_command(adapter, "--dry-run")
 
@@ -450,10 +612,15 @@ class ReconcileCommandTests(RefundInFlightBase):
         self.run_command(adapter)
 
         row.refresh_from_db()
-        # Not this payment's refund, so the complete listing proves absence
-        # and the reservation is re-armed; the marker stays as evidence.
-        self.assertEqual(row.status, "pending")
-        self.assertIsNotNone(row.gateway_attempted_at)
+        # Not this payment's refund: the complete listing proves absence, so
+        # the proof is recorded and the row stays blocked for a same-key retry.
+        self.assertEqual(row.failure_code, "reconcile_required")
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                order=order, event_type="payment.refund_reconcile_verified_absent"
+            ).count(),
+            1,
+        )
 
 
 @tag("orders")

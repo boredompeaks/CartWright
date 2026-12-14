@@ -691,7 +691,13 @@ class AdminDecisionTests(RefundRequestTestCase):
         self.assertEqual(refund.actor_id, self.finance.pk)
         self.assertEqual(refund.gateway_refund_id, "rfnd_E02")
         client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_E02", "amount": 10050},
+            {
+                "payment_id": "pay_E02",
+                "amount": 10050,
+                "notes": {
+                    "refund_attempt": f"refund-{refund.pk}-order-{refund.order_id}"
+                },
+            },
             headers={
                 "X-Refund-Idempotency": f"refund-{refund.pk}-order-{refund.order_id}"
             },

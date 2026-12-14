@@ -572,7 +572,11 @@ def reserve_refund(
                 attestation=attestation,
                 reserved_until=reserved_until,
                 failure_code=None,
-                gateway_attempted_at=None,  # fresh attempt, fresh evidence
+                # gateway_attempted_at is deliberately KEPT: a provider
+                # lookup with no refund id is NotFound by construction, so the
+                # retry carries the earlier evidence until a call actually
+                # settles it. Clearing it here would let a crash between this
+                # commit and the next attempt read as an untouched expiry.
                 reason=reason,
                 actor=request.user,
                 claim_token=None,  # task: PR193-delta2 clear any stuck worker claim
@@ -880,6 +884,18 @@ def _verify_expired_reopen(
     raise RefundGatewayError(detail)
 
 
+def _gateway_refund_key(refund):
+    """The provider idempotency key and attempt note for one refund row.
+
+    Derived from the row alone, so every retry of the same row presents the
+    same key (the provider collapses them) and the key doubles as the
+    provider-visible note reconciliation correlates a refund to its attempt
+    with. The ``-order-<id>`` tail keeps it inside Razorpay's documented
+    alphabet floor (>=10 chars of [A-Za-z0-9_-]) for low row numbers.
+    """
+    return f"refund-{refund.pk}-order-{refund.order_id}"
+
+
 def _execute_reservation(reservation, request, *, source, on_settled):
     """Gateway call + settlement for one committed PENDING reservation.
 
@@ -912,15 +928,13 @@ def _execute_reservation(reservation, request, *, source, on_settled):
         # Outside every transaction and outside the order lock. The gateway
         # key is derived from the reservation row, so a retry of the SAME row
         # presents the same key even if the response to the first call was
-        # lost, and the provider can collapse it rather than pay twice. The
-        # `-order-<id>` tail keeps the key inside Razorpay's documented
-        # alphabet floor (>=10 chars of [A-Za-z0-9_-]) for low row numbers -
-        # the integration reconcile adopted the lane/a derivation format for
-        # exactly that reason (its alphabet pin failed on `refund-<pk>`).
+        # lost, and the provider can collapse it rather than pay twice. It
+        # also rides the request as a note, so reconciliation can attribute a
+        # provider refund to this attempt without guessing from its amount.
         gateway_refund_id = refund_payment(
             payment_id=order.razorpay_payment_id,
             amount=amount,
-            idempotency_key=f"refund-{refund.pk}-order-{refund.order_id}",
+            idempotency_key=_gateway_refund_key(refund),
             currency=order.currency,
         )
     except RefundGatewayRefused as exc:
