@@ -137,6 +137,11 @@ INSTALLED_APPS = [
     # Registers the pg_trgm similarity lookups catalogue search uses on PG.
     "django.contrib.postgres",
     "rest_framework",
+    # The OpenAPI generator (S10) and its bundled UI assets: [sidecar] ships
+    # the Swagger UI / Redoc files so no CDN dist is ever fetched (SECURE_CSP
+    # below is self-only).
+    "drf_spectacular",
+    "drf_spectacular_sidecar",
     # Token tables behind refresh rotation, logout and session invalidation.
     "rest_framework_simplejwt.token_blacklist",
     "products",
@@ -1131,6 +1136,9 @@ REST_FRAMEWORK = {
     # Envelops DRF exceptions before rendering; the middleware above owns only
     # ad-hoc returns, so each response is wrapped once.
     "EXCEPTION_HANDLER": "common.errors.error_envelope_exception_handler",
+    # The schema class drf-spectacular registers; without it the generator
+    # behind /api/v1/schema/ falls back to DRF's empty default schema.
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
     # ObjectJSONParser is DRF's JSONParser plus the #72 central guard: a
     # non-object JSON body on a write reads as {} for every endpoint,
     # guarded or not. Form/multipart keep DRF's parsers untouched.
@@ -1191,6 +1199,58 @@ REST_FRAMEWORK = {
     # REMOTE_ADDR; set it only behind a proxy that appends the real address and
     # overwrites any client-supplied X-Forwarded-For.
     "NUM_PROXIES": max(0, _env_int("NUM_PROXIES", 0)),
+}
+
+
+def _repo_version():
+    """The repo-root VERSION stamp, so the schema version cannot drift from
+    releases. The Docker image copies only backend/ (the repo root and its
+    VERSION stay outside), so an absent file falls back to the stamped
+    value; tests/test_openapi_schema.py pins this setting's value against
+    the repo file on every checkout run."""
+    version_file = BASE_DIR.parent / "VERSION"
+    if version_file.is_file():
+        return version_file.read_text(encoding="utf-8").strip()
+    return "0.1.0"
+
+
+# The OpenAPI contract (S10). Staff-only (owner-approved default D7): the
+# schema enumerates the admin and webhook surface, so schema and both UIs
+# require is_staff -- anonymous callers are challenged (401: JWT is the
+# first authentication class, so it supplies the Bearer challenge) and
+# non-staff authenticated callers are refused (403). V1-only:
+# config.openapi.only_v1_endpoints drops the legacy /api/ aliases from
+# every generation (live endpoint and the `spectacular` CLI alike). The
+# ErrorEnvelope component documents the one wire shape every error takes
+# (common/errors.py); operations referencing it are the S12 annotation pass.
+SPECTACULAR_SETTINGS = {
+    "TITLE": "Cartwright API",
+    "DESCRIPTION": (
+        "Cartwright headless commerce core -- storefront, accounts, admin "
+        "operations and the payment/carrier webhooks, under /api/v1/. "
+        "Money travels as decimal JSON values (minor units exist only at "
+        "the payment gateway). Every error response uses one envelope: "
+        "{error, code, details}."
+    ),
+    "VERSION": _repo_version(),
+    "SERVE_PERMISSIONS": ["rest_framework.permissions.IsAdminUser"],
+    "PREPROCESSING_HOOKS": ["config.openapi.only_v1_endpoints"],
+    "SWAGGER_UI_DIST": "SIDECAR",
+    "SWAGGER_UI_FAVICON_HREF": "SIDECAR",
+    "REDOC_DIST": "SIDECAR",
+    "APPEND_COMPONENTS": {
+        "schemas": {
+            "ErrorEnvelope": {
+                "type": "object",
+                "required": ["error", "code", "details"],
+                "properties": {
+                    "error": {"type": "string"},
+                    "code": {"type": "string"},
+                    "details": {"type": "object", "additionalProperties": True},
+                },
+            },
+        },
+    },
 }
 
 # #71 step 1: strict error-envelope mode. When True, ErrorEnvelopeMiddleware

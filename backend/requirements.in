@@ -51,6 +51,12 @@ Django==6.1.4
 # serializer, view or exception behaviour changes.
 djangorestframework==3.18.3
 djangorestframework-simplejwt==5.5.1
+# S10 (rebrand plan §4.2): the OpenAPI generator behind the staff-only
+# /api/v1/schema/ routes (SPECTACULAR_SETTINGS in config/settings.py). The
+# [sidecar] extra bundles the Swagger UI / Redoc assets into a pinned,
+# hash-checked package served from this origin, because SECURE_CSP is
+# self-only -- a CDN dist (the library default) would never load.
+drf-spectacular[sidecar]==0.30.0
 django-cors-headers==4.9.0
 # SPEC-20-9: scannable MFA enrollment QR from the otpauth:// provisioning
 # URI (common/qr.py). Pure Python, no runtime dependencies, emits SVG
