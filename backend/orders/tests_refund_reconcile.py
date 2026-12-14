@@ -1,0 +1,539 @@
+"""Durable in-flight refund evidence + reconciliation pins (#233).
+
+Every oracle is a hand-written literal. The base (pre-fix) failures: the
+attempt marker and ``reconcile_required`` did not exist, the sweep released a
+possibly-moved reservation as ``reservation_expired``, a second reservation
+passed admission, and no command could bind the provider's answer.
+"""
+
+import threading
+from datetime import timedelta
+from decimal import Decimal
+from io import StringIO
+from unittest import mock
+
+from django.contrib.auth.models import User
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.db import connection
+from django.test import RequestFactory, TransactionTestCase, tag
+from django.utils import timezone
+
+from common.models import AuditEvent
+from common.testing import ApiTestCase
+from orders.models import Order, Refund
+from orders.provider import ProviderUnavailable, RefundRecord
+from orders.refunds import (
+    RefundGatewayError,
+    RefundRefused,
+    _execute_reservation,
+    execute_reserved_refund,
+    issue_refund,
+    reserve_refund,
+)
+
+RECONCILE_MESSAGE = (
+    "This order has a refund attempt whose gateway outcome is unknown; "
+    "reconcile it before refunding again"
+)
+COMMAND = "orders.management.commands.reconcile_refund_attempts"
+
+
+class _ListAdapter:
+    """Records the listing calls; optionally raises like a real adapter."""
+
+    def __init__(self, records=(), error=None):
+        self.records = list(records)
+        self.error = error
+        self.calls = []
+
+    def list_refunds_for_payment(self, payment_id):
+        self.calls.append(payment_id)
+        if self.error is not None:
+            raise self.error
+        return self.records
+
+
+def _record(gateway_id, payment_id, amount_minor, status="processed", currency="INR"):
+    return RefundRecord(
+        id=gateway_id,
+        payment_id=payment_id,
+        amount_minor=amount_minor,
+        currency=currency,
+        status=status,
+        raw={},
+    )
+
+
+class RefundInFlightBase(ApiTestCase):
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            "inflight-fin", "inflight-fin@example.com", "S3cure-Passphrase!"
+        )
+
+    def request_by(self):
+        request = RequestFactory().post("/")
+        request.user = self.staff
+        return request
+
+    def captured_order(self, total="900.00"):
+        return Order.objects.create(
+            user=self.staff,
+            full_name="Buyer Person",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            status="confirmed",
+            payment_status="captured",
+            total_amount=Decimal(total),
+            paid_at=timezone.now(),
+            razorpay_order_id=f"order_INF{Order.objects.count() + 1}",
+            razorpay_payment_id=f"pay_INF{Order.objects.count() + 1}",
+        )
+
+    def reserved(self, order, *, amount="300.00", key="inflight-1"):
+        return reserve_refund(
+            self.request_by(),
+            order_id=order.pk,
+            amount=Decimal(amount),
+            reason="inflight pin",
+            idempotency_key=key,
+        ).refund
+
+    def reconcile_row(self, order, *, amount="300.00", marker_age=3600):
+        return Refund.objects.create(
+            order=order,
+            amount=Decimal(amount),
+            reason="possibly moved",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RECONCILE_REQUIRED,
+            gateway_attempted_at=timezone.now() - timedelta(seconds=marker_age),
+            actor=self.staff,
+        )
+
+    def lapse(self, refund):
+        Refund.objects.filter(pk=refund.pk).update(
+            reserved_until=timezone.now() - timedelta(seconds=1)
+        )
+
+
+@tag("orders")
+class AttemptEvidenceTests(RefundInFlightBase):
+    def test_marker_is_committed_before_the_gateway_call(self):
+        order = self.captured_order()
+        seen = {}
+
+        def fake_gateway(**kwargs):
+            row = Refund.objects.get(order=order)
+            seen["marker"] = row.gateway_attempted_at
+            return "rfnd_M1"
+
+        with mock.patch("orders.refunds.refund_payment", side_effect=fake_gateway):
+            receipt = issue_refund(
+                self.request_by(),
+                order_id=order.pk,
+                amount=Decimal("100.00"),
+                reason="marker pin",
+                idempotency_key="marker-1",
+                source="test",
+            )
+        self.assertIsNotNone(seen["marker"])
+        self.assertEqual(receipt.refund.status, "processed")
+        self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_M1")
+
+    def test_crash_after_call_sweeps_to_reconcile_required_and_blocks_next(self):
+        order = self.captured_order()
+        with mock.patch(
+            "orders.refunds.refund_payment",
+            side_effect=RefundGatewayError("timeout"),
+        ):
+            with self.assertRaises(RefundGatewayError):
+                issue_refund(
+                    self.request_by(),
+                    order_id=order.pk,
+                    amount=Decimal("300.00"),
+                    reason="crash pin",
+                    idempotency_key="crash-1",
+                    source="test",
+                )
+        row = Refund.objects.get(idempotency_key="crash-1")
+        self.assertEqual(row.status, "pending")
+        self.assertIsNotNone(row.gateway_attempted_at)
+        self.lapse(row)
+
+        call_command("sweep_refund_reservations", stdout=StringIO())
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, "failed")
+        self.assertEqual(row.failure_code, "reconcile_required")
+
+        with mock.patch("orders.refunds.refund_payment") as gateway:
+            with self.assertRaises(RefundRefused) as caught:
+                issue_refund(
+                    self.request_by(),
+                    order_id=order.pk,
+                    amount=Decimal("100.00"),
+                    reason="second move pin",
+                    idempotency_key="crash-2",
+                    source="test",
+                )
+        self.assertEqual(caught.exception.message, RECONCILE_MESSAGE)
+        self.assertEqual(caught.exception.code, "conflict")
+        gateway.assert_not_called()
+
+    def test_unattempted_lapse_keeps_reservation_expired_and_does_not_block(self):
+        order = self.captured_order()
+        row = self.reserved(order, key="plain-1")
+        self.assertIsNone(row.gateway_attempted_at)
+        self.lapse(row)
+
+        call_command("sweep_refund_reservations", stdout=StringIO())
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, "failed")
+        self.assertEqual(row.failure_code, "reservation_expired")
+        second = self.reserved(order, amount="100.00", key="plain-2")
+        self.assertEqual(second.status, "pending")
+
+    def test_sweep_dry_run_reports_codes_and_writes_nothing(self):
+        order = self.captured_order()
+        attempted = Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="attempted",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            gateway_attempted_at=timezone.now() - timedelta(minutes=30),
+            reserved_until=timezone.now() - timedelta(seconds=1),
+            actor=self.staff,
+        )
+        plain = Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="plain",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=timezone.now() - timedelta(seconds=1),
+            actor=self.staff,
+        )
+
+        out = StringIO()
+        call_command("sweep_refund_reservations", "--dry-run", stdout=out)
+
+        output = out.getvalue()
+        self.assertIn(f"would sweep refund {attempted.pk}", output)
+        self.assertIn("reconcile_required", output)
+        self.assertIn(f"would sweep refund {plain.pk}", output)
+        self.assertIn("reservation_expired", output)
+        self.assertEqual(
+            Refund.objects.filter(
+                pk__in=[attempted.pk, plain.pk], status="pending"
+            ).count(),
+            2,
+        )
+
+    def test_gateway_is_not_called_when_the_row_left_pending_first(self):
+        order = self.captured_order()
+        reservation = reserve_refund(
+            self.request_by(),
+            order_id=order.pk,
+            amount=Decimal("300.00"),
+            reason="stale pin",
+            idempotency_key="stale-1",
+        )
+        self.lapse(reservation.refund)
+        call_command("sweep_refund_reservations", stdout=StringIO())
+
+        with mock.patch("orders.refunds.refund_payment") as gateway:
+            with self.assertRaises(RefundRefused) as caught:
+                _execute_reservation(
+                    reservation, self.request_by(), source="test", on_settled=None
+                )
+        self.assertEqual(
+            caught.exception.message,
+            "The refund reservation is no longer PENDING; the gateway was not called",
+        )
+        gateway.assert_not_called()
+        row = Refund.objects.get(pk=reservation.refund.pk)
+        self.assertEqual(row.failure_code, "reservation_expired")
+        self.assertIsNone(row.gateway_attempted_at)
+
+    def test_worker_readmission_is_refused_while_an_attempt_is_unresolved(self):
+        order = self.captured_order()
+        self.reconcile_row(order)
+        pending = Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="worker pin",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=timezone.now() + timedelta(minutes=5),
+            actor=self.staff,
+        )
+        with mock.patch("orders.refunds.refund_payment") as gateway:
+            with self.assertRaises(RefundRefused) as caught:
+                execute_reserved_refund(
+                    self.request_by(), refund_id=pending.pk, source="test"
+                )
+        self.assertEqual(caught.exception.message, RECONCILE_MESSAGE)
+        gateway.assert_not_called()
+
+
+@tag("orders")
+class ReconcileCommandTests(RefundInFlightBase):
+    def run_command(self, adapter, *args):
+        out = StringIO()
+        with mock.patch(f"{COMMAND}.get_provider_adapter", return_value=adapter):
+            call_command("reconcile_refund_attempts", *args, stdout=out)
+        return out.getvalue()
+
+    def test_unique_processed_match_is_bound_and_settled(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+        adapter = _ListAdapter([_record("rfnd_R1", order.razorpay_payment_id, 30000)])
+
+        output = self.run_command(adapter)
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, "processed")
+        self.assertEqual(row.gateway_refund_id, "rfnd_R1")
+        self.assertIsNone(row.reserved_until)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("600.00"))
+        self.assertEqual(adapter.calls, [order.razorpay_payment_id])
+        self.assertIn("adopted gateway refund rfnd_R1", output)
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                order=order, event_type="payment.refund_reconcile_adopted"
+            ).count(),
+            1,
+        )
+
+    def test_verified_absence_rearms_the_reservation_and_unblocks(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+        adapter = _ListAdapter([])
+
+        output = self.run_command(adapter)
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, "pending")
+        self.assertIsNone(row.failure_code)
+        # The marker is kept: a second lapse must reconcile again, not
+        # silently free the money.
+        self.assertIsNotNone(row.gateway_attempted_at)
+        self.assertGreater(row.reserved_until, timezone.now())
+        self.assertFalse(Refund.unresolved_attempts(order).exists())
+        self.assertIn("reservation re-armed", output)
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                order=order,
+                event_type="payment.refund_reconcile_verified_absent",
+            ).count(),
+            1,
+        )
+        # The re-armed row reserves its 300, so 600 is still admissible.
+        second = self.reserved(order, amount="100.00", key="after-absent")
+        self.assertEqual(second.status, "pending")
+
+    def test_absence_inside_the_grace_window_is_not_proof(self):
+        order = self.captured_order()
+        # Default RAZORPAY_TIMEOUT is 10s, so the grace window is 70s
+        # (10 + 60), written here as a literal on purpose.
+        row = self.reconcile_row(order, marker_age=69)
+        adapter = _ListAdapter([])
+
+        output = self.run_command(adapter)
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, "failed")
+        self.assertEqual(row.failure_code, "reconcile_required")
+        self.assertIn("absence grace", output)
+        self.assertTrue(Refund.unresolved_attempts(order).exists())
+
+    def test_multiple_matches_stay_blocked(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+        adapter = _ListAdapter(
+            [
+                _record("rfnd_A", order.razorpay_payment_id, 30000),
+                _record("rfnd_B", order.razorpay_payment_id, 30000),
+            ]
+        )
+
+        output = self.run_command(adapter)
+
+        row.refresh_from_db()
+        self.assertEqual(row.failure_code, "reconcile_required")
+        self.assertIn("2 gateway refunds match", output)
+
+    def test_non_processed_match_stays_blocked(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+        adapter = _ListAdapter(
+            [_record("rfnd_P", order.razorpay_payment_id, 30000, status="pending")]
+        )
+
+        output = self.run_command(adapter)
+
+        row.refresh_from_db()
+        self.assertEqual(row.failure_code, "reconcile_required")
+        self.assertIn("'pending', not processed", output)
+
+    def test_match_bound_to_another_row_is_ambiguity_not_absence(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="echo already bound",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_R1",
+            actor=self.staff,
+        )
+        adapter = _ListAdapter([_record("rfnd_R1", order.razorpay_payment_id, 30000)])
+
+        output = self.run_command(adapter)
+
+        row.refresh_from_db()
+        self.assertEqual(row.failure_code, "reconcile_required")
+        self.assertIn("already bound to another refund row", output)
+
+    def test_adapter_without_listing_fails_closed(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+
+        class _NoList:
+            pass
+
+        with self.assertRaises(CommandError) as caught:
+            self.run_command(_NoList())
+
+        self.assertIn("cannot list refunds for a payment", str(caught.exception))
+        row.refresh_from_db()
+        self.assertEqual(row.failure_code, "reconcile_required")
+
+    def test_listing_outage_aborts_and_changes_nothing(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+        adapter = _ListAdapter(error=ProviderUnavailable("socket timeout"))
+
+        with self.assertRaises(CommandError) as caught:
+            self.run_command(adapter)
+
+        self.assertIn("gateway refund listing failed", str(caught.exception))
+        row.refresh_from_db()
+        self.assertEqual(row.failure_code, "reconcile_required")
+
+    def test_dry_run_reports_without_writing(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+        adapter = _ListAdapter([_record("rfnd_R1", order.razorpay_payment_id, 30000)])
+
+        output = self.run_command(adapter, "--dry-run")
+
+        row.refresh_from_db()
+        self.assertEqual(row.failure_code, "reconcile_required")
+        self.assertIsNone(row.gateway_refund_id)
+        self.assertIn("would adopt gateway refund rfnd_R1", output)
+
+    def test_other_payments_refund_is_not_a_match(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+        adapter = _ListAdapter([_record("rfnd_OTHER", "pay_OTHER", 30000)])
+
+        self.run_command(adapter)
+
+        row.refresh_from_db()
+        # Not this payment's refund, so the complete listing proves absence
+        # and the reservation is re-armed; the marker stays as evidence.
+        self.assertEqual(row.status, "pending")
+        self.assertIsNotNone(row.gateway_attempted_at)
+
+
+@tag("orders")
+class SweepVersusInFlightRaceTests(TransactionTestCase):
+    """PG row-lock proof: a marker committed before the call is never swept
+    away as ``reservation_expired`` while the call is still in flight."""
+
+    reset_sequences = True
+
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            "race-fin", "race-fin@example.com", "S3cure-Passphrase!"
+        )
+        self.order = Order.objects.create(
+            user=self.staff,
+            full_name="Buyer Person",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            status="confirmed",
+            payment_status="captured",
+            total_amount=Decimal("900.00"),
+            paid_at=timezone.now(),
+            razorpay_order_id="order_RACE1",
+            razorpay_payment_id="pay_RACE1",
+        )
+        self.request = RequestFactory().post("/")
+        self.request.user = self.staff
+
+    def test_sweep_during_an_in_flight_call_records_reconcile_required(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("row-lock proof")
+        reservation = reserve_refund(
+            self.request,
+            order_id=self.order.pk,
+            amount=Decimal("300.00"),
+            reason="race pin",
+            idempotency_key="race-1",
+        )
+        Refund.objects.filter(pk=reservation.refund.pk).update(
+            reserved_until=timezone.now() - timedelta(seconds=1)
+        )
+        in_call = threading.Event()
+        swept = threading.Event()
+        observed = {}
+        errors = []
+
+        def fake_gateway(**kwargs):
+            in_call.set()
+            if not swept.wait(timeout=20):
+                raise AssertionError("sweep did not run")
+            row = Refund.objects.get(pk=reservation.refund.pk)
+            observed["failure_code"] = row.failure_code
+            return "rfnd_RACE1"
+
+        def run():
+            try:
+                with mock.patch(
+                    "orders.refunds.refund_payment", side_effect=fake_gateway
+                ):
+                    _execute_reservation(
+                        reservation, self.request, source="test", on_settled=None
+                    )
+            except Exception as exc:  # noqa: BLE001 -- asserted below
+                errors.append(repr(exc))
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.assertTrue(in_call.wait(timeout=20))
+        call_command("sweep_refund_reservations", stdout=StringIO())
+        swept.set()
+        thread.join(timeout=30)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(observed["failure_code"], "reconcile_required")
+        row = Refund.objects.get(pk=reservation.refund.pk)
+        self.assertEqual(row.status, "processed")
+        self.assertEqual(row.gateway_refund_id, "rfnd_RACE1")

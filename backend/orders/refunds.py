@@ -31,11 +31,14 @@ There is therefore no rollback of the attempt: a DEFINITIVE provider refusal
 leaves an honest FAILED row (``failure_code`` says why) and releases its
 reservation; an AMBIGUOUS outcome (timeout, transport error, 2xx without an
 id) leaves the PENDING row exactly as reserved, because money may have moved
-and only a human/reconciliation may release it. A crashed process leaves a
-PENDING reservation that stops reserving money when ``reserved_until``
-lapses; ``orders.management.commands.sweep_refund_reservations`` records that
-lapse as a FAILED ``reservation_expired`` row instead of silently forgetting
-it.
+and only a human/reconciliation may release it. Before the request can leave,
+``_execute_reservation`` commits ``gateway_attempted_at`` on the row; a
+crashed process therefore leaves a PENDING reservation that stops reserving
+money when ``reserved_until`` lapses, and ``sweep_refund_reservations``
+records a lapsed ATTEMPTED row as FAILED ``reconcile_required`` (an
+unattempted row keeps ``reservation_expired``). A ``reconcile_required`` row,
+or a lapsed attempted PENDING row, refuses every new reservation for the
+order until ``reconcile_refund_attempts`` binds the provider's answer.
 
 Credentials are read from settings, which resolve ``RAZORPAY_KEY_ID`` /
 ``RAZORPAY_KEY_SECRET`` from the environment - no credential is written here.
@@ -438,6 +441,25 @@ def reserve_refund(
                                 code="conflict",
                             )
 
+        now = timezone.now()
+        blocking = Refund.unresolved_attempts(
+            order,
+            now=now,
+            # A verified retry of the blocking row itself is not a NEW
+            # reservation: it reuses the row and its provider idempotency key.
+            exclude_pk=(
+                reservation.pk
+                if reservation is not None and expired_reopen_verified
+                else None
+            ),
+        ).exists()
+        if blocking:
+            raise RefundRefused(
+                "This order has a refund attempt whose gateway outcome is "
+                "unknown; reconcile it before refunding again",
+                code="conflict",
+            )
+
         # The balance gate comes first because it is the reason a fully
         # refunded order cannot be refunded again; the payment-status gate
         # below then covers the orders that were never captured. A FAILED
@@ -534,7 +556,10 @@ def reserve_refund(
             # amount is fixed by the idempotency contract; the fresh note
             # and actor describe this retry. The previous failure's code no
             # longer explains a PENDING row, so it is cleared here.
-            if reservation.failure_code == Refund.FailureCode.RESERVATION_EXPIRED:
+            if reservation.failure_code in (
+                Refund.FailureCode.RESERVATION_EXPIRED,
+                Refund.FailureCode.RECONCILE_REQUIRED,
+            ):
                 attestation = (
                     "expired_reopen_verified" if expired_reopen_verified else None
                 )
@@ -547,6 +572,7 @@ def reserve_refund(
                 attestation=attestation,
                 reserved_until=reserved_until,
                 failure_code=None,
+                gateway_attempted_at=None,  # fresh attempt, fresh evidence
                 reason=reason,
                 actor=request.user,
                 claim_token=None,  # task: PR193-delta2 clear any stuck worker claim
@@ -683,6 +709,7 @@ def _recover_and_settle(
                 gateway_refund_id=gateway_refund_id,
                 reserved_until=timezone.now() + RESERVATION_TTL,
                 failure_code=None,
+                gateway_attempted_at=None,  # no new call before this settle
             )
             if updated != 1:
                 raise _ExpiredRowChanged
@@ -734,6 +761,9 @@ def _verify_expired_reopen(
             failure_code__in=(
                 Refund.FailureCode.RESERVATION_EXPIRED,
                 Refund.FailureCode.SETTLE_OVERDRAWN,  # PR193-delta3 self-heal
+                # Possibly-moved attempt: the same provider verification the
+                # expired shape gets, and the same row-derived gateway key.
+                Refund.FailureCode.RECONCILE_REQUIRED,
             ),
         )
         .order_by("id")
@@ -863,6 +893,20 @@ def _execute_reservation(reservation, request, *, source, on_settled):
     refund = reservation.refund
     amount = refund.amount
     order_id = order.pk
+
+    # Durable attempt evidence BEFORE the request can leave: if the process
+    # dies after this commit, the sweep sees a possibly-moved attempt instead
+    # of treating the row as an untouched reservation. The conditional update
+    # also refuses the call when another writer already settled or swept the
+    # row: the reservation is no longer this attempt's to spend.
+    attempted = Refund.objects.filter(
+        pk=refund.pk, status=Refund.Status.PENDING
+    ).update(gateway_attempted_at=timezone.now())
+    if attempted != 1:
+        raise RefundRefused(
+            "The refund reservation is no longer PENDING; the gateway was not called",
+            code="conflict",
+        )
 
     try:
         # Outside every transaction and outside the order lock. The gateway
@@ -1125,6 +1169,15 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
         now = timezone.now()
         if row.reserved_until is not None and row.reserved_until <= now:
             return None
+        # Same admission authority as reserve_refund: while another attempt on
+        # this order may have moved money without a gateway id, no second
+        # attempt may call the gateway.
+        if Refund.unresolved_attempts(order, now=now, exclude_pk=row.pk).exists():
+            raise RefundRefused(
+                "This order has a refund attempt whose gateway outcome is "
+                "unknown; reconcile it before refunding again",
+                code="conflict",
+            )
         # PR193-delta3: one lease covering the gateway call, never shortened.
         lease_until = max(
             row.reserved_until or now,
@@ -1499,25 +1552,28 @@ def _settle_refund(
         # route can answer "who refunded what" without joining the refund
         # row. It rides this same transaction. A failed audit INSERT is logged
         # loudly but must not roll back a settlement the provider already
-        # made - the money invariant outranks the trail row.
-        try:
-            # savepoint: audit failure must not roll back the money move
-            with transaction.atomic():
-                log_api_action(
-                    request,
-                    refund,
-                    ADDITION,
-                    f"Refund {amount} {order.currency} ({refund.kind}) issued "
-                    f"via {source} for order #{order.id} "
-                    f"(gateway refund {gateway_refund_id}).",
+        # made - the money invariant outranks the trail row. A system caller
+        # (the reconciliation command) has no staff actor, so it records its
+        # own AuditEvent instead of a fake LogEntry.
+        if getattr(request, "user", None) is not None:
+            try:
+                # savepoint: audit failure must not roll back the money move
+                with transaction.atomic():
+                    log_api_action(
+                        request,
+                        refund,
+                        ADDITION,
+                        f"Refund {amount} {order.currency} ({refund.kind}) issued "
+                        f"via {source} for order #{order.id} "
+                        f"(gateway refund {gateway_refund_id}).",
+                    )
+            except Exception:
+                logger.exception(
+                    "Refund %s settled (gateway %s) but its audit record could "
+                    "not be written.",
+                    refund.pk,
+                    gateway_refund_id,
                 )
-        except Exception:
-            logger.exception(
-                "Refund %s settled (gateway %s) but its audit record could "
-                "not be written.",
-                refund.pk,
-                gateway_refund_id,
-            )
         # Issue #110 R1/R2: durable refund.settled notification in this same
         # transaction (direct site, not the on-commit lifecycle hook, whose
         # crash window would lose the mail). Intent-first; cannot roll back.
