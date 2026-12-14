@@ -248,6 +248,66 @@ class ConstantTotalRedistributionMovementTests(ApiTestCase):
         self.assertEqual(by_variant["Large"].delta, 6)
         self.assertEqual(by_variant["Large"].stock_after, 6)
 
+    def test_retired_retained_without_flag_stays_out_of_active_total(self):
+        # Devin pin (PR220): Retired (inactive, 4) retained by name with no
+        # is_active flag must not count toward the sellable total. A 10->6,
+        # B 4->8 is constant-total at 14, so per-variant movements only.
+        retired = self.make_variant(
+            product=self.product,
+            name="Retired",
+            price="10.00",
+            stock=4,
+            is_active=False,
+        )
+        res = self._patch(
+            [
+                {"name": "Default", "price": "10.00", "stock": 6},
+                {"name": "Large", "price": "10.00", "stock": 8},
+                {"name": "Retired", "price": "10.00", "stock": 4},
+            ]
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["stock"], 14)
+        by_variant = self._movements_by_variant()
+        self.assertEqual(set(by_variant), {"Default", "Large"})
+        self.assertEqual(by_variant["Default"].delta, -4)
+        self.assertEqual(by_variant["Large"].delta, 4)
+        self.assertEqual(
+            StockMovement.objects.filter(product=self.product, variant=retired).count(),
+            0,
+        )
+        retired.refresh_from_db()
+        self.assertIs(retired.is_active, False)
+
+    def test_retired_retained_without_flag_aggregate_decrease_stays_product_level(
+        self,
+    ):
+        # Same retained-retired shape, but the true total falls 14 -> 10:
+        # the pre-fix product-level -4 movement (stock_after=10) applies.
+        retired = self.make_variant(
+            product=self.product,
+            name="Retired",
+            price="10.00",
+            stock=4,
+            is_active=False,
+        )
+        res = self._patch(
+            [
+                {"name": "Default", "price": "10.00", "stock": 6},
+                {"name": "Large", "price": "10.00", "stock": 4},
+                {"name": "Retired", "price": "10.00", "stock": 4},
+            ]
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["stock"], 10)
+        movements = list(StockMovement.objects.filter(product=self.product))
+        self.assertEqual(len(movements), 1)
+        self.assertIsNone(movements[0].variant_id)
+        self.assertEqual(movements[0].delta, -4)
+        self.assertEqual(movements[0].stock_after, 10)
+        retired.refresh_from_db()
+        self.assertIs(retired.is_active, False)
+
     def test_direct_replace_without_authenticated_actor_records_no_creator(self):
         from products.serializers import _ProductWriteSerializer
 

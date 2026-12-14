@@ -177,8 +177,19 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
             matched = existing_by_name.get(payload.get("name", "").strip().lower())
             return matched.stock if matched is not None else 0
 
+        def effective_active(payload):
+            # An omitted ``is_active`` on a name-matched existing variant
+            # means "unchanged" too: the reconcile only assigns submitted
+            # fields, so a retained retired row stays retired. Defaulting
+            # it to active would count its stock as sellable here while
+            # the row never actually contributes.
+            if "is_active" in payload:
+                return payload["is_active"]
+            matched = existing_by_name.get(payload.get("name", "").strip().lower())
+            return matched.is_active if matched is not None else True
+
         return sum(
-            effective(variant) for variant in variants if variant.get("is_active", True)
+            effective(variant) for variant in variants if effective_active(variant)
         )
 
     def validate(self, attrs):
@@ -229,10 +240,18 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
                 matched = existing.get(payload.get("name", "").strip().lower())
                 return matched.stock if matched is not None else 0
 
+            def effective_active(payload):
+                # Same resolution as _requested_active_stock: an omitted
+                # flag on a retained row preserves its current activation.
+                if "is_active" in payload:
+                    return payload["is_active"]
+                matched = existing.get(payload.get("name", "").strip().lower())
+                return matched.is_active if matched is not None else True
+
             requested = {
                 variant.get("name", "").strip().lower(): effective_stock(variant)
                 for variant in variants
-                if variant.get("is_active", True)
+                if effective_active(variant)
             }
             if requested != current:
                 request = self.context.get("request")
