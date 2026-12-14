@@ -243,6 +243,10 @@ class RequestsTransportTests(TestCase):
                 timeout=3,
             )
         self.assertEqual((status, body), (200, {"ok": True}))
+        # Method and URL reach the wire as positional args (mutant: either
+        # dropped still "works" against a Mock, so pin them literally).
+        self.assertEqual(req.call_args.args[0], "POST")
+        self.assertEqual(req.call_args.args[1], "https://x.example/y")
         self.assertEqual(req.call_args.kwargs["timeout"], 3)
         self.assertEqual(req.call_args.kwargs["data"], {"format": "json", "data": "{}"})
         self.assertIsNone(req.call_args.kwargs["json"])
