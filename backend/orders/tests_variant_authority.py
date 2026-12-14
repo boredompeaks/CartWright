@@ -1207,21 +1207,30 @@ class MutationPinRound2Tests(ApiTestCase):
     """Round-2 pins from the mutmut survivor classification (slice E)."""
 
     def test_second_product_checked_after_first_product_aggregate(self):
+        # #187 C4: the first product must pass ONLY under variant
+        # authority, so a legacy (product-column) lock refuses it first
+        # and cannot reach the second product. Literal oracle: variants
+        # 5+5, safety 5 (product aggregate, subtracted once) -> demand
+        # 2+3=5 fits exactly; the tampered legacy column (stock 1) would
+        # offer 1-5=-4. The second product's sole variant holds 0.
         first = self.make_product(name="First Lines", price="10.00", stock=5)
         variant_a = first.variants.get()
         variant_b = self.make_variant(
             product=first, name="Second", price="10.00", stock=5
         )
+        Product.objects.filter(pk=first.pk).update(stock=1, safety_stock=5)
         second = self.make_product(name="Second Fails", price="10.00", stock=0)
         with self.assertRaises(StockUnavailable) as caught:
             lock_available_products(
                 [
-                    _line(first.id, variant_a.id, 1),
-                    _line(first.id, variant_b.id, 1),
+                    _line(first.id, variant_a.id, 2),
+                    _line(first.id, variant_b.id, 3),
                     _line(second.id, second.variants.get().id, 1),
                 ]
             )
         self.assertEqual(caught.exception.product_id, second.id)
+        self.assertEqual(caught.exception.requested, 1)
+        self.assertEqual(caught.exception.available, 0)
 
     def test_bare_product_checkout_stays_legacy(self):
         bare = Product.objects.create(
