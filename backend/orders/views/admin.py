@@ -283,6 +283,16 @@ def admin_order_cancel(request, order_id):
         notify_transition(order, previous_status, "cancelled")
         log_api_action(request, order, CHANGE, "Cancelled via API.")
 
+    if cod_unpaid_confirmed:
+        # Best-effort carrier cancellation after commit (the helper logs
+        # its own failures; a carrier refusal never un-cancels the order).
+        # The COD outcome hook also refuses to settle a cancelled order,
+        # so a parcel that still delivers cannot collect.
+        from shipping.lifecycle import cancel_shipment_booking
+
+        for shipment in order.shipments.all():
+            cancel_shipment_booking(shipment)
+
     return Response(
         {
             "message": "Order cancelled",

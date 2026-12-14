@@ -233,6 +233,18 @@ def _decrement_cod_sale_stock(order, shipment):
     note = f"cod-sale:{shipment.tracking_number}"
     groups: dict[tuple[int, int | None], int] = {}
     for item in order.items.all().order_by("pk"):
+        if item.product_id is None:
+            # The product was deleted after dispatch (OrderItem.product is
+            # SET_NULL): its units cannot be ledgered, and a None key must
+            # never reach the sort against numeric product ids.
+            logger.warning(
+                "COD collection decrement skipped deleted-product line "
+                "item %s on order %s (shipment %s)",
+                item.pk,
+                order.pk,
+                shipment.tracking_number,
+            )
+            continue
         key = (item.product_id, item.variant_id)
         groups[key] = groups.get(key, 0) + item.quantity
     # Per-group probe + per-group failure isolation: one short group logs
@@ -357,6 +369,11 @@ def _apply_cod_scan_outcome(shipment, carrier_status):
     """
     order = Order.objects.select_for_update().get(pk=shipment.order_id)
     if order.payment_method != PAYMENT_METHOD_COD:
+        return
+    if order.status == "cancelled":
+        # A cancelled order never settles money, whatever its parcels do:
+        # a booking cancelled too late can still be delivered by the
+        # carrier, and collecting against a cancelled sale would be a lie.
         return
     # Split orders settle only on the parcel that carries the collection:
     # a cod_amount=None parcel of a multi-parcel order never moves COD
