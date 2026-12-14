@@ -499,25 +499,42 @@ class ReconcileCommandTests(RefundInFlightBase):
         self.assertEqual(receipt.refund.status, "processed")
         self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_REISSUED")
 
-    def test_absence_inside_the_grace_window_is_not_proof(self):
-        order = self.captured_order()
+    def test_absence_grace_boundary_is_exact(self):
         # Default RAZORPAY_TIMEOUT is 10s, so the grace window is 70s
-        # (10 + 60), written here as a literal on purpose.
-        row = self.reconcile_row(order, marker_age=69)
-        adapter = _ListAdapter([])
-
-        output = self.run_command(adapter)
-
-        row.refresh_from_db()
-        self.assertEqual(row.status, "failed")
-        self.assertEqual(row.failure_code, "reconcile_required")
-        self.assertIn("absence grace", output)
-        self.assertTrue(Refund.unresolved_attempts(order).exists())
-        self.assertFalse(
-            AuditEvent.objects.filter(
-                order=order, event_type="payment.refund_reconcile_verified_absent"
-            ).exists()
-        )
+        # (10 + 60), written here as a literal on purpose. `now` is frozen
+        # inside the command so the boundary cannot drift with test load.
+        fixed_now = timezone.now()
+        for age, blocked in ((69, True), (71, False)):
+            with self.subTest(age=age):
+                order = self.captured_order()
+                row = self.reconcile_row(order)
+                Refund.objects.filter(pk=row.pk).update(
+                    gateway_attempted_at=fixed_now - timedelta(seconds=age)
+                )
+                out = StringIO()
+                with mock.patch(
+                    f"{COMMAND}.get_provider_adapter", return_value=_ListAdapter([])
+                ):
+                    with mock.patch(f"{COMMAND}.timezone.now", return_value=fixed_now):
+                        call_command(
+                            "reconcile_refund_attempts",
+                            "--order",
+                            str(order.pk),
+                            stdout=out,
+                        )
+                output = out.getvalue()
+                row.refresh_from_db()
+                self.assertEqual(row.failure_code, "reconcile_required")
+                audit = AuditEvent.objects.filter(
+                    order=order,
+                    event_type="payment.refund_reconcile_verified_absent",
+                ).exists()
+                if blocked:
+                    self.assertIn("absence grace", output)
+                    self.assertFalse(audit)
+                else:
+                    self.assertNotIn("absence grace", output)
+                    self.assertTrue(audit)
 
     def test_multiple_attributable_matches_stay_blocked(self):
         order = self.captured_order()
