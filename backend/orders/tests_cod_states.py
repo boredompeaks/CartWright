@@ -35,6 +35,7 @@ COD_REFUND_REFUSAL = (
     "Cash on delivery orders cannot be refunded through the payment gateway"
 )
 QC_MARKER = "QC hold (COD exception, no auto-restock)"
+RTO_TERMINAL_MARKER = "RTO terminal (returned undelivered)"
 MULTI_PARCEL_MARKER = "COD multi-parcel needs_attention"
 
 
@@ -788,16 +789,207 @@ class CodScanOutcomeTests(CodOrderFactory):
         self.assertEqual(order.payment_status, "cod_collected")
 
     def test_refused_cod_never_collects_on_late_delivered_scan(self):
+        # task #237 (TLA shard D): RTO is terminal for the parcel, not just
+        # for money. A later DELIVERED scan (rank 4 > RTO rank 3) must not
+        # move the shipment or the order to delivered, must not collect,
+        # and must not restock a second time.
         order = self._order(
             "ORD-2026-COD109", status="shipped", payment_status="cod_pending"
         )
+        self._decremented(order, quantity=2)
         shipment = self._shipment(order, "COD-RTO-3")
+        event = append_carrier_scan(shipment, CarrierScan(status="rto"))
+        self.assertIsNotNone(event)
+        order.refresh_from_db()
+        shipment.refresh_from_db()
+        self.variant.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_refused")
+        self.assertEqual(shipment.status, Shipment.Status.EXCEPTION)
+        self.assertEqual(order.status, "shipped")
+        self.assertIn(RTO_TERMINAL_MARKER, shipment.internal_note)
+        self.assertEqual(self.variant.stock, 10)
+
+        with self.assertLogs("shipping.lifecycle", level="WARNING") as logs:
+            late = append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        self.assertIsNone(late)
+        self.assertTrue(
+            any(
+                "after RTO terminal ignored" in line and "COD-RTO-3" in line
+                for line in logs.output
+            ),
+            logs.output,
+        )
+        order.refresh_from_db()
+        shipment.refresh_from_db()
+        self.variant.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_refused")
+        self.assertEqual(shipment.status, Shipment.Status.EXCEPTION)
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(self.variant.stock, 10)
+        self.assertEqual(
+            StockMovement.objects.filter(
+                order=order, reason=StockMovement.Reason.RETURNED
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            StockMovement.objects.filter(
+                order=order, note="cod-sale:COD-RTO-3"
+            ).count(),
+            0,
+        )
+        self.assertEqual(
+            shipment.events.filter(to_status=Shipment.Status.DELIVERED).count(), 0
+        )
+
+        # Replays of both scans stay no-ops: no second restock, no delivery.
+        self.assertIsNone(
+            append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        )
+        self.assertIsNone(append_carrier_scan(shipment, CarrierScan(status="rto")))
+        order.refresh_from_db()
+        shipment.refresh_from_db()
+        self.variant.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_refused")
+        self.assertEqual(shipment.status, Shipment.Status.EXCEPTION)
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(self.variant.stock, 10)
+        self.assertEqual(
+            StockMovement.objects.filter(
+                order=order, reason=StockMovement.Reason.RETURNED
+            ).count(),
+            1,
+        )
+        # Any other scan after the terminal is likewise ignored: an
+        # exception scan must not QC-flag a parcel already returned.
+        self.assertIsNone(
+            append_carrier_scan(shipment, CarrierScan(status="exception"))
+        )
+        self.assertIsNone(
+            append_carrier_scan(shipment, CarrierScan(status="in_transit"))
+        )
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.status, Shipment.Status.EXCEPTION)
+        self.assertNotIn(QC_MARKER, shipment.internal_note)
+
+    def test_exception_then_rto_is_terminal_for_late_delivered_qc_parcel(self):
+        # The QC path reaches RTO by the same-status door (exception flagged
+        # QC, then rto refuses without restocking); that terminal must also
+        # swallow a later delivered scan.
+        order = self._order(
+            "ORD-2026-COD109B", status="shipped", payment_status="cod_pending"
+        )
+        self._decremented(order, quantity=2)
+        shipment = self._shipment(order, "COD-RTO-3B")
+        append_carrier_scan(shipment, CarrierScan(status="exception"))
         append_carrier_scan(shipment, CarrierScan(status="rto"))
         order.refresh_from_db()
+        shipment.refresh_from_db()
+        self.variant.refresh_from_db()
         self.assertEqual(order.payment_status, "cod_refused")
-        append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        self.assertIn(QC_MARKER, shipment.internal_note)
+        self.assertIn(RTO_TERMINAL_MARKER, shipment.internal_note)
+        self.assertEqual(self.variant.stock, 8)
+
+        late = append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        self.assertIsNone(late)
         order.refresh_from_db()
+        shipment.refresh_from_db()
+        self.variant.refresh_from_db()
         self.assertEqual(order.payment_status, "cod_refused")
+        self.assertEqual(shipment.status, Shipment.Status.EXCEPTION)
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(self.variant.stock, 8)
+        self.assertEqual(
+            StockMovement.objects.filter(
+                order=order, reason=StockMovement.Reason.RETURNED
+            ).count(),
+            0,
+        )
+        self.assertEqual(
+            StockMovement.objects.filter(
+                order=order, note="cod-sale:COD-RTO-3B"
+            ).count(),
+            0,
+        )
+
+    def test_poll_delivered_after_rto_in_one_history_is_ignored(self):
+        order = self._order(
+            "ORD-2026-COD109C", status="shipped", payment_status="cod_pending"
+        )
+        self._decremented(order, quantity=2)
+        shipment = self._shipment(order, "COD-RTO-3C")
+        fake = FakeShippingAdapter(
+            scans=[CarrierScan(status="rto"), CarrierScan(status="delivered")]
+        )
+        events = sync_shipment_tracking(shipment, fake)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].to_status, Shipment.Status.EXCEPTION)
+        order.refresh_from_db()
+        shipment.refresh_from_db()
+        self.variant.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_refused")
+        self.assertEqual(shipment.status, Shipment.Status.EXCEPTION)
+        self.assertEqual(order.status, "shipped")
+        self.assertIn(RTO_TERMINAL_MARKER, shipment.internal_note)
+        self.assertEqual(self.variant.stock, 10)
+        # A later poll carrying only the stale delivered scan appends nothing.
+        self.assertEqual(sync_shipment_tracking(shipment, fake), [])
+        self.assertEqual(
+            StockMovement.objects.filter(
+                order=order, reason=StockMovement.Reason.RETURNED
+            ).count(),
+            1,
+        )
+
+    def test_prepaid_rto_terminal_swallows_late_delivered(self):
+        # The return is terminal for prepaid parcels too: no COD money is
+        # involved, but a returned parcel must never read delivered.
+        order = self._order(
+            "ORD-2026-COD109D",
+            status="shipped",
+            payment_status="captured",
+            payment_method="prepaid",
+            payment_id="pay_COD109D",
+        )
+        shipment = self._shipment(order, "PRE-RTO-TERM-1")
+        append_carrier_scan(shipment, CarrierScan(status="rto"))
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.status, Shipment.Status.EXCEPTION)
+        self.assertIn(RTO_TERMINAL_MARKER, shipment.internal_note)
+
+        late = append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        self.assertIsNone(late)
+        order.refresh_from_db()
+        shipment.refresh_from_db()
+        self.assertEqual(shipment.status, Shipment.Status.EXCEPTION)
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(order.payment_status, "captured")
+
+    def test_legacy_cod_refused_collectable_parcel_is_rto_terminal(self):
+        # Parcels refused before the terminal marker existed carry no note;
+        # the cod_refused payment state is their terminal evidence.
+        order = self._order(
+            "ORD-2026-COD109E", status="shipped", payment_status="cod_refused"
+        )
+        shipment = self._shipment(
+            order, "COD-RTO-LEGACY-1", status=Shipment.Status.EXCEPTION
+        )
+        late = append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        self.assertIsNone(late)
+        order.refresh_from_db()
+        shipment.refresh_from_db()
+        self.variant.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_refused")
+        self.assertEqual(shipment.status, Shipment.Status.EXCEPTION)
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(self.variant.stock, 10)
+        self.assertEqual(
+            StockMovement.objects.filter(
+                order=order, note="cod-sale:COD-RTO-LEGACY-1"
+            ).count(),
+            0,
+        )
 
     def test_rto_restock_credits_the_sold_variant_not_a_sibling(self):
         other = self.make_variant(
