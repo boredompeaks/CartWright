@@ -1099,6 +1099,50 @@ class RestockDurableTests(ApiTestCase):
         self.assertEqual(mail.outbox[0].to, ["durablebuyer@example.com"])
         self.assertIn("Back in stock", mail.outbox[0].subject)
 
+    def test_variant_deletion_sellout_rearms(self):
+        """Deleting the last stocked (unreferenced) variant sells out: the spent row re-arms and the sibling restock mails (#241 gate)."""
+        stocked = self.product.variants.get(name="Default")
+        sibling = self.make_variant(
+            product=self.product, name="Large", price="499.99", stock=0
+        )
+        stocked.__class__.objects.filter(pk=stocked.pk).update(stock=1)
+        preference = RestockNotification.objects.create(
+            user=self.buyer,
+            product=self.product,
+            notified_at=timezone.now(),
+        )
+        stocked.delete()
+        self.assertEqual(self.product.sellable_stock(), 0)
+        preference.refresh_from_db()
+        self.assertIsNone(preference.notified_at)
+        self.product.adjust_stock(None, 2, "restock", variant=sibling)
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["durablebuyer@example.com"])
+
+    def test_admin_bulk_delete_sellout_rearms(self):
+        """The admin bulk-delete path (queryset delete, bypassing the model override) re-arms on sellout too (#241 gate)."""
+        from types import SimpleNamespace
+
+        from django.contrib import admin as django_admin
+
+        stocked = self.product.variants.get(name="Default")
+        self.make_variant(product=self.product, name="Large", price="499.99", stock=0)
+        stocked.__class__.objects.filter(pk=stocked.pk).update(stock=1)
+        preference = RestockNotification.objects.create(
+            user=self.buyer,
+            product=self.product,
+            notified_at=timezone.now(),
+        )
+        variant_admin = django_admin.site._registry[ProductVariant]
+        variant_admin.delete_queryset(
+            SimpleNamespace(user=self.buyer),
+            ProductVariant.objects.filter(pk=stocked.pk),
+        )
+        self.assertEqual(self.product.sellable_stock(), 0)
+        preference.refresh_from_db()
+        self.assertIsNone(preference.notified_at)
+
     def test_serializer_correction_crossing_enqueues_durably(self):
         self._opt_in(self.buyer)
         self.make_staff()
@@ -1459,3 +1503,194 @@ class RestockConcurrencyTests(TransactionTestCase):
         self.assertEqual(product.sellable_stock(), 0)
         preference.refresh_from_db()
         self.assertIsNone(preference.notified_at)
+
+    def _staff_user(self, username):
+        from django.contrib.auth.models import Group, User
+
+        from common.roles import ROLE_ADMIN
+
+        user = User.objects.create_user(
+            username=username, email=f"{username}@example.com", password="x"
+        )
+        user.groups.add(Group.objects.get_or_create(name=ROLE_ADMIN)[0])
+        return user
+
+    def _patch_adjust_race(self, product, payload_stock=5):
+        """One PATCH thread vs one adjust_stock thread, barrier-synchronized; returns (statuses, errors)."""
+        from django.db import close_old_connections
+        from rest_framework.test import APIClient
+
+        staff = self._staff_user(f"patchstaff-{product.pk}")
+        barrier = threading.Barrier(2)
+        statuses, errors = [], []
+
+        def patch_thread():
+            close_old_connections()
+            try:
+                client = APIClient()
+                client.force_authenticate(user=staff)
+                barrier.wait(timeout=30)
+                res = client.patch(
+                    f"/api/products/{product.slug}/",
+                    {
+                        "variants": [
+                            {
+                                "name": "Default",
+                                "price": "10.00",
+                                "stock": payload_stock,
+                            }
+                        ]
+                    },
+                    format="json",
+                )
+                statuses.append(res.status_code)
+            except Exception as exc:  # collected, asserted empty below
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        def adjust_thread():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=30)
+                products.objects.get(pk=product.pk).adjust_stock(None, 3, "restock")
+            except Exception as exc:  # collected, asserted empty below
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        threads = [
+            threading.Thread(target=patch_thread),
+            threading.Thread(target=adjust_thread),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        return statuses, errors
+
+    def test_concurrent_patch_and_adjust_variantless_one_bump(self):
+        """Variant-less PATCH racing adjust_stock: exactly one cycle bump, one intent, one mail (#241 gate)."""
+        if not connection.features.has_select_for_update:
+            self.skipTest("row locks required: this pin runs on PostgreSQL")
+        from decimal import Decimal
+
+        from django.contrib.auth.models import User
+
+        product = products.objects.create(
+            name="Patch Race Legacy",
+            description="Variant-less race.",
+            price=Decimal("10.00"),
+            size=50,
+            category="Floral",
+            stock=0,
+        )
+        user = User.objects.create_user(
+            username="patchracer", email="patchracer@example.com", password="x"
+        )
+        RestockNotification.objects.create(user=user, product=product)
+        statuses, errors = self._patch_adjust_race(product)
+        self.assertEqual(errors, [])
+        self.assertEqual(statuses, [200])
+        product.refresh_from_db()
+        self.assertEqual(product.restock_cycle, 1)
+        self.assertEqual(NotificationIntent.objects.count(), 1)
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["patchracer@example.com"])
+
+    def test_concurrent_patch_and_adjust_variantful_one_bump(self):
+        """Variant-ful PATCH racing adjust_stock: exactly one cycle bump, one intent, one mail (#241 gate)."""
+        if not connection.features.has_select_for_update:
+            self.skipTest("row locks required: this pin runs on PostgreSQL")
+        from decimal import Decimal
+
+        from django.contrib.auth.models import User
+
+        product = products.objects.create(
+            name="Patch Race Variant",
+            description="Variant-ful race.",
+            price=Decimal("10.00"),
+            size=50,
+            category="Floral",
+            stock=0,
+        )
+        product.variants.create(name="Default", price=Decimal("10.00"), stock=0)
+        user = User.objects.create_user(
+            username="patchracer2", email="patchracer2@example.com", password="x"
+        )
+        RestockNotification.objects.create(user=user, product=product)
+        statuses, errors = self._patch_adjust_race(product)
+        self.assertEqual(errors, [])
+        self.assertEqual(statuses, [200])
+        product.refresh_from_db()
+        self.assertEqual(product.restock_cycle, 1)
+        self.assertEqual(NotificationIntent.objects.count(), 1)
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["patchracer2@example.com"])
+
+    def test_concurrent_stale_full_saves_never_regress_cycle(self):
+        """A stale instance full-saving in a tight loop while adjust_stock bumps 30 episodes: the cycle is monotonic and every occurrence is unique (#241 gate)."""
+        if not connection.features.has_select_for_update:
+            self.skipTest("row locks required: this pin runs on PostgreSQL")
+        from decimal import Decimal
+
+        from django.contrib.auth.models import User
+        from django.db import close_old_connections
+
+        product = products.objects.create(
+            name="Stale Save Rose",
+            description="Contended saves.",
+            price=Decimal("10.00"),
+            size=50,
+            category="Floral",
+            stock=0,
+        )
+        preference = RestockNotification.objects.create(
+            user=User.objects.create_user(
+                username="stalewatcher", email="stalewatcher@example.com", password="x"
+            ),
+            product=product,
+        )
+        stale = products.objects.get(pk=product.pk)
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def saver():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=30)
+                for i in range(200):
+                    stale.description = f"edit-{i}"
+                    stale.save()
+            except Exception as exc:  # collected, asserted empty below
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        def adjuster():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=30)
+                for _ in range(30):
+                    products.objects.get(pk=product.pk).adjust_stock(None, 1, "restock")
+                    products.objects.get(pk=product.pk).adjust_stock(None, -1, "sale")
+            except Exception as exc:  # collected, asserted empty below
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        threads = [threading.Thread(target=saver), threading.Thread(target=adjuster)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=120)
+        self.assertEqual(errors, [])
+        product.refresh_from_db()
+        self.assertEqual(product.restock_cycle, 30)
+        occurrences = set(
+            NotificationIntent.objects.values_list("occurrence", flat=True)
+        )
+        self.assertEqual(len(occurrences), 30)
+        self.assertIn(f"restock:{product.pk}:30:{preference.pk}", occurrences)

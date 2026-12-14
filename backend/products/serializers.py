@@ -371,11 +371,17 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         ``validate`` already ran. Creation is the opening balance and
         stays ledger-exempt.
         """
-        # Lock the existing variant rows first (id order): the reconcile
+        # Lock the product row first (adjust_stock's product->variant
+        # order), then the existing variant rows (id order): the reconcile
         # below writes absolute stocks for rows the payload names, and
         # an unlocked read-modify-write could resurrect units a sale
         # committed between the view's prefetch and this save. Omitted
-        # stocks resolve against these locked rows ("unchanged").
+        # stocks resolve against these locked rows ("unchanged"). The
+        # product lock also serializes the variant-less legacy balance
+        # below, which no variant lock covers (#241 gate).
+        locked_product = None
+        if not opening:
+            locked_product = products.objects.select_for_update().get(pk=product.pk)
         existing = (
             list(product.variants.select_for_update().order_by("id"))
             if not opening
@@ -392,7 +398,7 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
             current_stock = (
                 sum(row.stock for row in existing if row.is_active)
                 if existing
-                else product.stock
+                else locked_product.stock
             )
             delta = target_stock - current_stock
             if delta:

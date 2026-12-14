@@ -136,17 +136,25 @@ class products(models.Model):
     def save(self, *args, **kwargs):
         self._guard_legacy_frozen(kwargs.get("update_fields"))
         # A full save of a stale instance must not roll the episode counter
-        # back (#241 Devin): only stock-crossing writers advance it, via
-        # update_fields=["restock_cycle"] or F() updates, never via save().
+        # or the legacy stock column back (#241): both move only via the
+        # ledger writers (adjust_stock, F() updates), never via a catalogue
+        # save — forms expose neither on update. The re-read happens under
+        # the product row lock (adjust_stock's order) inside one
+        # transaction, so a bump committed mid-save is picked up instead
+        # of overwritten by the stale absolute write.
         if self.pk is not None and kwargs.get("update_fields") is None:
-            persisted_cycle = (
-                products.objects.filter(pk=self.pk)
-                .values_list("restock_cycle", flat=True)
-                .first()
-            )
-            if persisted_cycle is not None:
-                self.restock_cycle = persisted_cycle
+            with transaction.atomic():
+                persisted = (
+                    products.objects.select_for_update().filter(pk=self.pk).first()
+                )
+                if persisted is not None:
+                    self.restock_cycle = persisted.restock_cycle
+                    self.stock = persisted.stock
+                self._save_with_generated_slug(*args, **kwargs)
+            return
+        self._save_with_generated_slug(*args, **kwargs)
 
+    def _save_with_generated_slug(self, *args, **kwargs):
         if self.slug:
             super().save(*args, **kwargs)
             return
@@ -532,6 +540,32 @@ class ProductVariant(models.Model):
                 continue
 
         raise AssertionError("sku candidate walk exhausted")  # pragma: no cover
+
+    def delete(self, *args, **kwargs):
+        # Deleting the last stocked variant is a sellout too: under the
+        # parent product lock (the retirement order above), re-arm opt-ins
+        # when the aggregate reaches zero (#241 gate). Queryset deletes
+        # bypass this; the admin bulk-delete path re-arms explicitly.
+        if self.pk is None:
+            return super().delete(*args, **kwargs)
+        with transaction.atomic():
+            products.objects.select_for_update().filter(pk=self.product_id).first()
+            aggregate_before = (
+                ProductVariant.objects.filter(
+                    product_id=self.product_id, is_active=True
+                ).aggregate(total=models.Sum("stock"))["total"]
+                or 0
+            )
+            result = super().delete(*args, **kwargs)
+            aggregate_after = (
+                ProductVariant.objects.filter(
+                    product_id=self.product_id, is_active=True
+                ).aggregate(total=models.Sum("stock"))["total"]
+                or 0
+            )
+            if aggregate_before and aggregate_after == 0:
+                products._rearm_restock_notifications(self.product)
+            return result
 
     def available_to_sell(self, *, at=None, exclude_order=None):
         """Per-variant ATS: this variant's stock minus its live holds.
