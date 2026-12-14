@@ -198,27 +198,21 @@ def restock_notification(request, slug):
 
 
 # Landing page for the emailed link: the credential rides in the URL
-# fragment (never sent to the server or logged), this page reads it and
-# POSTs it back in the body only on an explicit click — so mail scanners
-# fetching the link cannot unsubscribe anyone (#241 Devin).
-_UNSUBSCRIBE_PAGE = """<!doctype html><title>Unsubscribe</title>
-<p>Stop back-in-stock emails?</p>
-<button id="u" type="button" disabled>Unsubscribe</button>
-<p id="m"></p>
-<script>
-const parts = location.hash.slice(1).split("/");
-const pk = parts[1], token = parts[2];
-const btn = document.getElementById("u"), msg = document.getElementById("m");
-if (pk && token) {
-  btn.disabled = false;
-  btn.onclick = async () => {
-    const body = new URLSearchParams({preference_id: pk, token: token});
-    const r = await fetch(location.pathname, {method: "POST", body: body});
-    msg.textContent = r.ok ? "You have been unsubscribed."
-      : "This unsubscribe link is invalid.";
-  };
-}
-</script>"""
+# fragment (never sent to the server or logged), the same-origin static
+# script reads it and POSTs it back in the body only on an explicit click
+# — so mail scanners fetching the link cannot unsubscribe anyone, and the
+# script runs under the backend CSP's script-src 'self' (#241 Devin).
+def _unsubscribe_page():
+    from django.contrib.staticfiles.storage import staticfiles_storage
+
+    script_url = staticfiles_storage.url("products/restock-unsubscribe.js")
+    return (
+        "<!doctype html><title>Unsubscribe</title>\n"
+        "<p>Stop back-in-stock emails?</p>\n"
+        '<button id="u" type="button" disabled>Unsubscribe</button>\n'
+        '<p id="m"></p>\n'
+        f'<script src="{script_url}" defer></script>'
+    )
 
 
 @api_view(["GET", "POST"])
@@ -235,7 +229,7 @@ def restock_unsubscribe(request):
     the same 404 so the surface is not an existence oracle.
     """
     if request.method == "GET":
-        return HttpResponse(_UNSUBSCRIBE_PAGE)
+        return HttpResponse(_unsubscribe_page())
     try:
         preference_id = int(request.data.get("preference_id"))
     except (TypeError, ValueError):

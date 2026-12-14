@@ -515,6 +515,13 @@ def commit_order_sale(order, *, actor=None):
             variant = resolved_variants[(item.product_id, item.variant_id)]
             key = (item.product_id, variant.pk if variant is not None else None)
             sale_groups[key] = sale_groups.get(key, 0) + item.quantity
+        # Pre-sale aggregates: a product-wide positive->zero crossing here
+        # must re-arm back-in-stock opt-ins exactly like the adjust_stock
+        # sellout does, or a spent row strands every later episode (#241).
+        aggregate_before = {
+            product_id: product.sellable_stock()
+            for product_id, product in locked_products.items()
+        }
         for (product_id, variant_id), quantity in sale_groups.items():
             product = locked_products[product_id]
             variant = resolved_variants.get((product_id, variant_id))
@@ -538,6 +545,12 @@ def commit_order_sale(order, *, actor=None):
                 note=f"Order #{locked_order.id}",
                 created_by=actor,
             )
+        for product_id, product in locked_products.items():
+            if (
+                aggregate_before.get(product_id, 0) > 0
+                and product.sellable_stock() == 0
+            ):
+                products._rearm_restock_notifications(product)
 
     emit(
         ORDER_SALE_COMMITTED,

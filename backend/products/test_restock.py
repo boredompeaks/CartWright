@@ -998,6 +998,48 @@ class RestockDurableTests(ApiTestCase):
         self.assertEqual(len(mail.outbox), 1)
         self.assertIn("Back in stock", mail.outbox[0].subject)
 
+    def test_prepaid_sale_sellout_rearms_for_the_next_episode(self):
+        """commit_order_sale selling the last unit re-arms the spent row, so the next restock mails again (#241 Devin); the stale episode-1 mail is suppressed at drain."""
+        from decimal import Decimal
+
+        from orders.inventory import commit_order_sale
+        from orders.models import Order, OrderItem
+
+        self._opt_in(self.buyer)
+        self.product.adjust_stock(None, 1, "restock")
+        order = Order.objects.create(
+            user=self.buyer,
+            full_name="Durable Buyer",
+            phone="9876543210",
+            address="3 Plain Street",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("499.99"),
+        )
+        OrderItem.objects.create(
+            order=order,
+            product=self.product,
+            product_name=self.product.name,
+            price=self.product.price,
+            quantity=1,
+            subtotal=Decimal("499.99"),
+        )
+        commit_order_sale(order)
+        self.assertEqual(self.product.sellable_stock(), 0)
+        preference = RestockNotification.objects.get(user=self.buyer)
+        self.assertIsNone(preference.notified_at)
+        result = notifications.drain_notifications()
+        self.assertEqual(result.sent, 1)
+        self.assertEqual(len(mail.outbox), 0)
+        self.product.adjust_stock(None, 2, "restock")
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.restock_cycle, 2)
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["durablebuyer@example.com"])
+        self.assertIn("Back in stock", mail.outbox[0].subject)
+
     def test_serializer_correction_crossing_enqueues_durably(self):
         self._opt_in(self.buyer)
         self.make_staff()
@@ -1139,13 +1181,19 @@ class RestockUnsubscribeTests(ApiTestCase):
         self.assertEqual(notifications.drain_notifications().sent, 1)
 
     def test_get_landing_page_unsubscribes_nobody(self):
-        """A scanner fetching the emailed link gets the confirmation page only; the opt-in survives untouched."""
+        """A scanner fetching the emailed link gets the confirmation page only; the opt-in survives untouched, and the logic ships as a same-origin static script the CSP allows (#241 Devin)."""
+        from django.contrib.staticfiles import finders
+
         self._arm_and_drain()
         pref_pk, _token = self._mailed_credentials()
+        self.assertIsNotNone(finders.find("products/restock-unsubscribe.js"))
         res = self.fresh_client().get(self.URL)
         self.assertEqual(res.status_code, 200)
         self.assertIn(b"Unsubscribe", res.content)
-        self.assertIn(b"location.hash", res.content)
+        self.assertIn(b"/static/products/restock-unsubscribe.js", res.content)
+        self.assertNotIn(b"location.hash", res.content)
+        self.assertIn("script-src", res.headers.get("Content-Security-Policy", ""))
+        self.assertIn("'self'", res.headers.get("Content-Security-Policy", ""))
         self.assertTrue(RestockNotification.objects.get(pk=pref_pk).active)
 
     def test_guest_signed_post_unsubscribes_without_login(self):
