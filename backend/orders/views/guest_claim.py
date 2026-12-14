@@ -290,11 +290,20 @@ def guest_claim_account(request):
         )
         if not updated:
             raise NotFound("Order not found")
+        # Provenance survives conversion in the audit trail: a fingerprint of
+        # the original guest email (never the address itself), so checkout
+        # can tell a converted order from a native account order and match a
+        # legacy placing session that recorded no email metadata.
         AuditEvent.record(
             "order.guest_converted",
             actor=request.user,
             order=order,
-            detail={"order_id": order.pk},
+            detail={
+                "order_id": order.pk,
+                "guest_email_sha256": hashlib.sha256(
+                    order.guest_email.encode("utf-8")
+                ).hexdigest(),
+            },
             source=AuditEvent.Source.API,
         )
         order.user = request.user
