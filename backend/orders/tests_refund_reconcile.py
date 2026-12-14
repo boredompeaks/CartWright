@@ -557,6 +557,51 @@ class ReconcileCommandTests(RefundInFlightBase):
                     self.assertTrue(audit)
                     self.assertIsNotNone(row.reconciled_absent_at)
 
+    def test_bound_unnoted_refund_of_a_different_amount_does_not_block(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="older local refund, no note",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_OLD",
+            actor=self.staff,
+        )
+        adapter = _ListAdapter(
+            [
+                _record("rfnd_OLD", order.razorpay_payment_id, 10000),
+                self.noted("rfnd_R1", order, row),
+            ]
+        )
+
+        output = self.run_command(adapter)
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, "processed")
+        self.assertEqual(row.gateway_refund_id, "rfnd_R1")
+        self.assertIn("adopted gateway refund rfnd_R1", output)
+
+    def test_bound_unnoted_refund_of_a_different_amount_allows_absence(self):
+        order = self.captured_order()
+        row = self.reconcile_row(order)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="older local refund, no note",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_OLD",
+            actor=self.staff,
+        )
+        adapter = _ListAdapter([_record("rfnd_OLD", order.razorpay_payment_id, 10000)])
+
+        self.run_command(adapter)
+
+        row.refresh_from_db()
+        self.assertIsNotNone(row.reconciled_absent_at)
+
     def test_multiple_attributable_matches_stay_blocked(self):
         order = self.captured_order()
         row = self.reconcile_row(order)

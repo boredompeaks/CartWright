@@ -178,34 +178,36 @@ class Command(BaseCommand):
             if note is not None and note != expected_note:
                 # Another attempt's refund, proven by its own note.
                 continue
+            if note is None:
+                # No note: it cannot be attributed to this attempt, and it is
+                # excludable only when its amount proves it is not ours. An
+                # unnoted refund of a different amount is not ambiguous even
+                # when its gateway id is already bound to another row.
+                if amount_readable and not amount_matches:
+                    continue
+                undecidable.append(
+                    (
+                        record,
+                        "has no attempt note, so it cannot be excluded as this "
+                        "attempt's refund",
+                    )
+                )
+                continue
             if record.id in bound:
                 undecidable.append(
                     (record, "its gateway id is already bound to another row")
                 )
                 continue
-            if note == expected_note:
-                if amount_matches:
-                    candidates.append(record)
-                else:
-                    undecidable.append(
-                        (
-                            record,
-                            "carries this attempt's note but its amount or "
-                            "currency cannot be bound",
-                        )
+            if amount_matches:
+                candidates.append(record)
+            else:
+                undecidable.append(
+                    (
+                        record,
+                        "carries this attempt's note but its amount or "
+                        "currency cannot be bound",
                     )
-                continue
-            # No note: it cannot be attributed to this attempt, and it is
-            # excludable only when its amount proves it is not ours.
-            if amount_readable and not amount_matches:
-                continue
-            undecidable.append(
-                (
-                    record,
-                    "has no attempt note, so it cannot be excluded as this "
-                    "attempt's refund",
                 )
-            )
 
         if len(candidates) > 1 or (candidates and undecidable):
             ids = ", ".join(str(record.id) for record in candidates)
