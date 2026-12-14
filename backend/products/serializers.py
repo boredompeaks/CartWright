@@ -1,3 +1,4 @@
+from django.db.models import F
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
@@ -399,6 +400,13 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
                     product, variant=None, delta=delta, stock_after=target_stock
                 )
                 if target_stock > 0 and current_stock <= 0:
+                    # New back-in-stock episode (#241): bump the cycle the
+                    # durable enqueue keys on, atomically (a variant-less
+                    # product holds no variant locks to serialize this).
+                    products.objects.filter(pk=product.pk).update(
+                        restock_cycle=F("restock_cycle") + 1
+                    )
+                    product.refresh_from_db(fields=["restock_cycle"])
                     products.register_back_in_stock_release(product)
                 elif target_stock == 0 and current_stock > 0:
                     products._rearm_restock_notifications(product)

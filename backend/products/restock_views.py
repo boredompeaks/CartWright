@@ -18,11 +18,12 @@ from rest_framework.decorators import (
     throttle_scope,
 )
 from rest_framework.exceptions import ParseError
-from rest_framework.permissions import BasePermission
+from rest_framework.permissions import AllowAny, BasePermission
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
 
 from .models import RestockNotification, products
+from .notifications import preference_id_for_token
 
 # validate_email checks format, not length, and SQLite does not enforce
 # varchar lengths — so the cap must live here or it binds on only one engine.
@@ -191,4 +192,23 @@ def restock_notification(request, slug):
     RestockNotification.objects.filter(user=request.user, product=product).update(
         active=False, notified_at=None
     )
+    return Response({"active": False})
+
+
+@api_view(["GET", "POST"])
+@permission_classes([AllowAny])
+def restock_unsubscribe(request, preference_id, token):
+    """Signed email-link opt-out (#241): the signature is the credential.
+
+    Works with no login (guest rows have no account to authenticate as);
+    the token must name the very row in the path, and every failure is the
+    same 404 so the surface is not an existence oracle.
+    """
+    if preference_id_for_token(token) != preference_id:
+        return Response({"error": "Not found"}, status=status.HTTP_404_NOT_FOUND)
+    updated = RestockNotification.objects.filter(pk=preference_id).update(
+        active=False, notified_at=None
+    )
+    if not updated:
+        return Response({"error": "Not found"}, status=status.HTTP_404_NOT_FOUND)
     return Response({"active": False})

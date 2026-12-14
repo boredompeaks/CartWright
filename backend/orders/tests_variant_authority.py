@@ -2047,8 +2047,13 @@ class AdjustCrossingPinTests(ApiTestCase):
     def test_restock_to_exactly_one_notifies(self):
         from django.core import mail
 
+        from common import notifications
+
         product, _sole, _note = self._armed_product(0)
         self._adjust(product, 1)
+        # Durable enqueue in the write path; mail lands at drain (#241).
+        self.assertEqual(len(mail.outbox), 0)
+        self.assertEqual(notifications.drain_notifications().sent, 1)
         self.assertEqual(len(mail.outbox), 1)
 
     def test_restock_from_one_does_not_notify(self):
@@ -2106,6 +2111,11 @@ class VariantReplacementCrossingTests(ApiTestCase):
         self.assertEqual(res.status_code, 200, res.data)
         from django.core import mail
 
+        from common import notifications
+
+        # Durable enqueue in the write path; mail lands at drain (#241).
+        self.assertEqual(len(mail.outbox), 0)
+        self.assertEqual(notifications.drain_notifications().sent, 1)
         self.assertEqual(len(mail.outbox), 1)
         movement = StockMovement.objects.get(product=product)
         self.assertEqual(movement.note, "catalogue variant replacement")
