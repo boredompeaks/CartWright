@@ -1,22 +1,29 @@
-"""Scheduled deletion of spent notification-outbox rows, the named deletion owner for ``NotificationOutbox``.
+"""Scheduled deletion of spent notification rows, the named deletion owner for ``NotificationOutbox`` and terminal ``NotificationIntent`` rows.
 
-The outbox payload deliberately keeps unscrubbed one-time token material, so every row past ``expires_at`` is deleted; rows inside their window are never touched.
+The outbox payload deliberately keeps unscrubbed one-time token material, so every row past ``expires_at`` is deleted; rows inside their window are never touched. A terminal intent's payload is scrubbed, but its ``dedup_key`` still embeds the payload, so terminal intents past the same TTL from creation are deleted too (PR225-delta2).
 """
 
 from datetime import timedelta
 
+from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.utils import timezone
 
-from common.models import NotificationOutbox
+from common.models import (
+    NOTIFICATION_OUTBOX_DEFAULT_TTL_SECONDS,
+    NotificationIntent,
+    NotificationOutbox,
+)
 
 
 class Command(BaseCommand):
     help = (
         "Delete notification-outbox rows whose expires_at has passed, which is "
         "the compensating control for the outbox payload not being scrubbed "
-        "of one-time token material. Rows inside their window are never "
-        "touched: a pending row there is a notification still owed. Idempotent."
+        "of one-time token material, plus DONE/DEAD intents older than the "
+        "same TTL (their dedup_key still embeds the payload). Rows inside "
+        "their window are never touched: a pending row there is a "
+        "notification still owed. Idempotent."
     )
 
     def add_arguments(self, parser):
@@ -45,15 +52,39 @@ class Command(BaseCommand):
         grace = max(0, options.get("grace_seconds") or 0)
         cutoff = timezone.now() - timedelta(seconds=grace)
         spent = NotificationOutbox.objects.filter(expires_at__lte=cutoff)
+        # PR225-delta2: terminal intents only (PENDING is still owed), aged
+        # from creation by the same TTL that bounds the outbox row.
+        ttl_seconds = max(
+            0,
+            int(
+                getattr(
+                    settings,
+                    "NOTIFICATION_OUTBOX_TTL_SECONDS",
+                    NOTIFICATION_OUTBOX_DEFAULT_TTL_SECONDS,
+                )
+            ),
+        )
+        intent_cutoff = cutoff - timedelta(seconds=ttl_seconds)
+        spent_intents = NotificationIntent.objects.filter(
+            created_at__lte=intent_cutoff,
+            status__in=[
+                NotificationIntent.Status.DONE,
+                NotificationIntent.Status.DEAD,
+            ],
+        )
         if options.get("dry_run"):
             doomed = spent.count()
+            intent_doomed = spent_intents.count()
         else:
-            # The delete is one statement and needs no atomic block: the
-            # predicate is re-evaluated in the database.
+            # The deletes are single statements and need no atomic block:
+            # the predicates are re-evaluated in the database.
             doomed, _ = spent.delete()
+            intent_doomed, _ = spent_intents.delete()
         if options.get("verbosity", 1) >= 1:
             verb = "would delete" if options.get("dry_run") else "deleted"
             self.stdout.write(
                 f"purge_notification_outbox: {verb} {doomed} expired "
-                f"notification outbox row(s) at or before {cutoff.isoformat()}."
+                f"notification outbox row(s) at or before {cutoff.isoformat()} "
+                f"and {intent_doomed} terminal notification intent(s) created "
+                f"at or before {intent_cutoff.isoformat()}."
             )

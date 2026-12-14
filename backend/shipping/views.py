@@ -202,3 +202,41 @@ class ShiprocketWebhookView(APIView):
             return Response(status=status.HTTP_404_NOT_FOUND)
         append_carrier_scan(shipment, event.scan)
         return Response(status=status.HTTP_200_OK)
+
+
+class DelhiveryWebhookView(APIView):
+    """POST /shipping/webhooks/delhivery/ - carrier tracking callbacks (F4).
+
+    Mirrors ShiprocketWebhookView exactly: anonymous by necessity, the
+    adapter's token check inside ``post`` is the only credential, answers
+    are bare status codes (403 bad token/no writes, 404 unknown AWB/no
+    create, 400 unreadable event, 200 recorded-or-replay), and the scan
+    lands through ``append_carrier_scan`` (stepwise webhook-only guard).
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "webhook"
+
+    def post(self, request):
+        adapter = get_adapter_for_code("delhivery")
+        if adapter is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        if not adapter.verify_webhook_signature(request.body, request.headers):
+            return Response(status=status.HTTP_403_FORBIDDEN)
+        try:
+            payload = json.loads(request.body or b"{}")
+        except ValueError:
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        try:
+            event = adapter.parse_webhook(payload)
+        except (UnknownCarrierStatus, ShippingProviderRefused, ValueError):
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        shipment = Shipment.objects.filter(
+            tracking_number=event.awb, provider__code="delhivery"
+        ).first()
+        if shipment is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        append_carrier_scan(shipment, event.scan)
+        return Response(status=status.HTTP_200_OK)

@@ -305,7 +305,9 @@ class NotificationIntent(models.Model):
     Written in the money/order transaction before the outbox enqueue is
     attempted; a failed enqueue leaves the row PENDING for the replay sweep
     instead of vanishing. ``dedup_key`` mirrors the outbox identity, DONE is
-    terminal, and attempts past the bound dead-letter loudly.
+    terminal, and attempts past the bound dead-letter loudly. Terminal rows
+    are deleted by ``purge_notification_outbox`` past the outbox TTL,
+    bounding any payload-derived residue in ``dedup_key`` (PR225-delta2).
     """
 
     class Status(models.TextChoices):
