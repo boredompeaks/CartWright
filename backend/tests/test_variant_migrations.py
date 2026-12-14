@@ -282,13 +282,14 @@ class VariantBackfillMigrationTests(TransactionTestCase):
         }
 
     # Live-model reads while the DB sits at a historical state must defer
-    # weight_grams (added by products/0023, after the backfill state): a
-    # plain get() would SELECT a column the historical schema does not have.
+    # weight_grams (added by products/0023, after the backfill state) and
+    # restock_cycle (products/0024, #241): a plain get() would SELECT a
+    # column the historical schema does not have.
     def _live_product(self, **lookup):
         from django.db.models import Prefetch
 
         return (
-            LiveProduct.objects.defer("weight_grams")
+            LiveProduct.objects.defer("weight_grams", "restock_cycle")
             .prefetch_related(
                 Prefetch(
                     "variants",
