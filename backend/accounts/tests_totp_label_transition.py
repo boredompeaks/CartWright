@@ -6,6 +6,7 @@ sha256 derivation independently of the code under test."""
 import base64
 import hashlib
 from io import StringIO
+from unittest import mock
 
 from cryptography.fernet import Fernet, InvalidToken
 from django.contrib.auth.models import User
@@ -14,6 +15,9 @@ from django.db import connection
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
+from accounts.management.commands.transition_totp_key_label import (
+    Command as TransitionCommand,
+)
 from accounts.models import TOTPDevice
 from common import totp
 from common.models import AuditEvent
@@ -219,6 +223,108 @@ class LabelTransitionTests(TestCase):
             S_LEGACY,
         )
         self.assertEqual(_raw(self.dev_new.pk), new_raw_before)
+
+
+@override_settings(SECRET_KEY=TEST_SECRET_KEY, TOTP_ENCRYPTION_KEY=NEW_KEY)
+class LabelTransitionInterruptionTests(TestCase):
+    def _device(self, username, raw_value):
+        user = User.objects.create_user(username=username, password="x")
+        device = TOTPDevice.objects.create(
+            user=user, secret=S_OLD, enabled=True, confirmed_at=timezone.now()
+        )
+        _write_raw(device.pk, raw_value)
+        return device
+
+    def _run(self, *flags):
+        out = StringIO()
+        call_command("transition_totp_key_label", *flags, stdout=out)
+        return out.getvalue()
+
+    def test_failed_write_counted_then_rerun_completes_remaining(self):
+        d1 = self._device("ltint1", _token(OLD_KEY, S_OLD))
+        d2 = self._device("ltint2", _token(OLD_KEY, S_NEW))
+        d3 = self._device("ltint3", _token(OLD_KEY, S_LEGACY))
+        original = TransitionCommand._write_row
+        blown = []
+
+        def flaky(self, pk, expected_raw, token):
+            if pk == d2.pk and not blown:
+                blown.append(pk)
+                raise RuntimeError("simulated interruption")
+            return original(self, pk, expected_raw, token)
+
+        with mock.patch.object(TransitionCommand, "_write_row", flaky):
+            out = StringIO()
+            with self.assertRaises(CommandError):
+                call_command("transition_totp_key_label", "--apply", stdout=out)
+        self.assertIn(
+            "mode=apply total=3 already_new=0 transitioned=2 legacy=0 "
+            "corrupt=0 empty=0 failed=1",
+            out.getvalue(),
+        )
+        # d1/d3 transitioned, d2 still under OLD (resumable mixed state).
+        self.assertEqual(
+            Fernet(NEW_KEY.encode()).decrypt(_raw(d1.pk).encode()).decode(), S_OLD
+        )
+        self.assertEqual(
+            Fernet(OLD_KEY.encode()).decrypt(_raw(d2.pk).encode()).decode(), S_NEW
+        )
+        self.assertEqual(
+            Fernet(NEW_KEY.encode()).decrypt(_raw(d3.pk).encode()).decode(),
+            S_LEGACY,
+        )
+        out2 = self._run("--apply")
+        self.assertIn(
+            "mode=apply total=3 already_new=2 transitioned=1 legacy=0 "
+            "corrupt=0 empty=0 failed=0",
+            out2,
+        )
+        self.assertEqual(
+            Fernet(NEW_KEY.encode()).decrypt(_raw(d2.pk).encode()).decode(), S_NEW
+        )
+
+
+@override_settings(SECRET_KEY=TEST_SECRET_KEY, TOTP_ENCRYPTION_KEY=NEW_KEY)
+class LabelTransitionConcurrentChangeTests(TestCase):
+    def _device(self, username, raw_value):
+        user = User.objects.create_user(username=username, password="x")
+        device = TOTPDevice.objects.create(
+            user=user, secret=S_OLD, enabled=True, confirmed_at=timezone.now()
+        )
+        _write_raw(device.pk, raw_value)
+        return device
+
+    def test_row_changed_under_us_counted_failed_and_left_untouched(self):
+        d1 = self._device("ltcc1", _token(OLD_KEY, S_OLD))
+        d2 = self._device("ltcc2", _token(OLD_KEY, S_NEW))
+        concurrent_token = _token(OTHER_KEY, S_CORRUPT)
+        original = TransitionCommand._write_row
+
+        def losing(self, pk, expected_raw, token):
+            if pk == d1.pk:
+                # Concurrent writer between scan and write: the real
+                # conditional UPDATE must match 0 rows and report False.
+                _write_raw(pk, concurrent_token)
+            return original(self, pk, expected_raw, token)
+
+        out = StringIO()
+        with mock.patch.object(TransitionCommand, "_write_row", losing):
+            with self.assertRaises(CommandError):
+                call_command("transition_totp_key_label", "--apply", stdout=out)
+        self.assertIn(
+            "mode=apply total=2 already_new=0 transitioned=1 legacy=0 "
+            "corrupt=0 empty=0 failed=1",
+            out.getvalue(),
+        )
+        # Concurrent value preserved byte-identical; never overwritten.
+        self.assertEqual(_raw(d1.pk), concurrent_token)
+        self.assertEqual(
+            Fernet(OTHER_KEY.encode()).decrypt(_raw(d1.pk).encode()).decode(),
+            S_CORRUPT,
+        )
+        self.assertEqual(
+            Fernet(NEW_KEY.encode()).decrypt(_raw(d2.pk).encode()).decode(), S_NEW
+        )
 
 
 class LabelTransitionRailTests(TestCase):

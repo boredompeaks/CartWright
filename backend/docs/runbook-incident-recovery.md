@@ -266,7 +266,9 @@ Three facts decide this procedure; do not improvise past them:
 renamed the derived-key label from `perfume-store/totp-encryption-key/v1:`
 to `cartwright-store/totp-encryption-key/v1:`, so rows encrypted by the old
 deployment under the old derived key raise `FieldDecryptionError` on the new
-code until re-encrypted. Deploy step, writes stopped, before reopening:
+code until re-encrypted. Deploy step: scale web/worker/beat to zero first
+(§3a step 1) and do not start new-code tiers yet — run the command from a
+one-off container/shell, writes stopped, before reopening:
 `manage.py transition_totp_key_label` (dry-run default), inspect the counts
 (`transitioned`/`legacy` rows will move; `corrupt` must be 0 or those row
 ids resolved first), then `manage.py transition_totp_key_label --apply`.
