@@ -331,6 +331,8 @@ class NotificationIntent(models.Model):
         db_index=True,
     )
     attempts = models.PositiveIntegerField(default=0)
+    # intent-claim-race: live until the claim's outcome stamp clears it.
+    claimed_until = models.DateTimeField(null=True, blank=True)
     last_error = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
