@@ -36,10 +36,11 @@ import json
 import logging
 import math
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 from decimal import Decimal, InvalidOperation
 from typing import Protocol
+from zoneinfo import ZoneInfo
 
 import requests
 from django.conf import settings
@@ -62,6 +63,11 @@ from .provider import (
 )
 
 logger = logging.getLogger("shipping.delhivery")
+
+# Delhivery is a domestic-India carrier: its pickup slot is Indian wall time,
+# regardless of the app's TIME_ZONE (a deployable setting), so the slot is
+# resolved in the warehouse's zone explicitly.
+WAREHOUSE_TIMEZONE = ZoneInfo("Asia/Kolkata")
 
 # --- THE table: every endpoint path and payload key the UAT pass owns.
 BASE_URL_DEFAULT = "https://track.delhivery.com"  # prod; staging host above
@@ -114,14 +120,17 @@ DELHIVERY_STATUS_MAP = {
     "OUT FOR DELIVERY": "out_for_delivery",
     "OFD": "out_for_delivery",
     "DELIVERED": "delivered",
-    # Only a COMPLETED return settles COD as rto; an in-flight return is
-    # exception (non-settling) so a later delivery can still collect. The
-    # old RTO-prefix catch-all is deliberately gone: unknown RTO* raises.
+    # Only a COMPLETED return settles COD as rto. In-flight return progress
+    # is non-settling in_transit, NEVER exception: exception flags a COD QC
+    # hold that would suppress the restock owed when the return completes
+    # (and in_transit cannot regress an already-exception parcel, rank 2 < 3).
+    # The old RTO-prefix catch-all is deliberately gone: unknown RTO* raises.
     "RTO DELIVERED": "rto",
     "RETURNED": "rto",
-    "RTO INITIATED": "exception",
-    "RTO IN TRANSIT": "exception",
-    "RTO": "exception",
+    "RTO INITIATED": "in_transit",
+    "RTO IN TRANSIT": "in_transit",
+    "RTO": "in_transit",
+    "RETURN TO ORIGIN": "in_transit",
     "NDR": "exception",
     "LOST": "exception",
     "EXCEPTION": "exception",
@@ -165,6 +174,11 @@ class RequestsTransport:
                 f"delhivery transport failed: {type(exc).__name__}", ambiguous=True
             ) from exc
         return response.status_code, _parse_body(response)
+
+
+def _warehouse_now():
+    """Now in the warehouse's timezone (the clock Delhivery slots refer to)."""
+    return timezone.now().astimezone(WAREHOUSE_TIMEZONE)
 
 
 def _parse_body(response):
@@ -525,10 +539,10 @@ class DelhiveryAdapter:
         except ValueError:
             slot = datetime.strptime("14:00:00", "%H:%M:%S").time()
             raw_time = "14:00:00"
-        now = timezone.localtime()
+        now = _warehouse_now()
         pickup_date = now.date()
         if slot <= now.time():
-            pickup_date = pickup_date + timezone.timedelta(days=1)
+            pickup_date = pickup_date + timedelta(days=1)
         return {
             "pickup_location": self._pickup_location_name(),
             "pickup_date": pickup_date.isoformat(),

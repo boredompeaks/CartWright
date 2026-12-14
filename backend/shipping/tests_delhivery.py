@@ -514,21 +514,46 @@ class BookingTests(CacheCleanTestCase):
             )
         self.assertEqual(record.awb, "DLH-AWB-1")
 
-    def test_pickup_slot_elapsed_today_rolls_to_tomorrow(self):
-        from django.utils import timezone
+    def test_pickup_slot_resolved_in_warehouse_timezone(self):
+        from datetime import datetime
+        from datetime import timezone as dt_tz
+        from unittest import mock
 
+        # 2026-01-02 06:30 UTC == 12:00 IST at the warehouse (14:30 in
+        # Singapore): the 14:00 slot is still today at the warehouse even
+        # though the app TIME_ZONE clock already passed it.
+        fixed = datetime(2026, 1, 2, 6, 30, tzinfo=dt_tz.utc)
         transport = FakeTransport([PICKUP_OK, PICKUP_OK])
         adapter = make_adapter(transport)
-        with override_settings(DELHIVERY_PICKUP_TIME="00:00:01"):
+        with (
+            override_settings(
+                DELHIVERY_PICKUP_TIME="14:00:00", TIME_ZONE="Asia/Singapore"
+            ),
+            mock.patch("shipping.delhivery.timezone.now", return_value=fixed),
+        ):
             adapter.generate_pickup()
-            past = transport.last("/fm/request/new/")["payload"]
-        tomorrow = timezone.localdate() + timezone.timedelta(days=1)
-        self.assertEqual(past["pickup_date"], tomorrow.isoformat())
-        self.assertEqual(past["pickup_time"], "00:00:01")
-        with override_settings(DELHIVERY_PICKUP_TIME="23:59:59"):
+            ahead = transport.last("/fm/request/new/")["payload"]
+        self.assertEqual(ahead["pickup_date"], "2026-01-02")
+        with (
+            override_settings(
+                DELHIVERY_PICKUP_TIME="11:00:00", TIME_ZONE="Asia/Singapore"
+            ),
+            mock.patch("shipping.delhivery.timezone.now", return_value=fixed),
+        ):
             adapter.generate_pickup()
-            future = transport.last("/fm/request/new/")["payload"]
-        self.assertEqual(future["pickup_date"], timezone.localdate().isoformat())
+            elapsed = transport.last("/fm/request/new/")["payload"]
+        self.assertEqual(elapsed["pickup_date"], "2026-01-03")
+        self.assertEqual(elapsed["pickup_time"], "11:00:00")
+
+    def test_pickup_invalid_time_falls_back_to_default_slot(self):
+        transport = FakeTransport([PICKUP_OK])
+        adapter = make_adapter(transport)
+        with override_settings(DELHIVERY_PICKUP_TIME="not-a-time"):
+            adapter.generate_pickup()
+        self.assertEqual(
+            transport.last("/fm/request/new/")["payload"]["pickup_time"],
+            "14:00:00",
+        )
 
     def test_pickup_standalone_201_is_success(self):
         transport = FakeTransport([PICKUP_OK])
@@ -701,15 +726,56 @@ class TrackingMappingTests(CacheCleanTestCase):
         result = make_adapter(transport).fetch_tracking("DLH-AWB-1")
         self.assertEqual([scan.status for scan in result], ["in_transit"])
 
-    def test_rto_prefix_and_unknown_raises(self):
+    def test_rto_progress_is_non_settling_and_unknown_raises(self):
         # Only a completed return settles COD; in-flight returns are
-        # non-settling exception and unknown RTO* words raise (no catch-all).
-        self.assertEqual(map_carrier_status("RTO INITIATED"), "exception")
-        self.assertEqual(map_carrier_status("RTO IN TRANSIT"), "exception")
+        # non-settling in_transit (never exception: a QC hold there would
+        # suppress the completion's restock) and unknown RTO* words raise.
+        for label in ("RTO INITIATED", "RTO IN TRANSIT", "RTO", "Return to Origin"):
+            self.assertEqual(map_carrier_status(label), "in_transit")
         self.assertEqual(map_carrier_status("RTO Delivered"), "rto")
         with self.assertRaises(UnknownCarrierStatus):
             map_carrier_status("RTO - WH")
         self.assertEqual(map_carrier_status(" out for delivery "), "out_for_delivery")
+
+    def test_rto_progress_then_completion_in_one_history(self):
+        # Devin round 2: an in-flight return entry must not abort the parse
+        # (even a later RTO Delivered would be discarded) nor QC-hold it.
+        scans = [_scan("Picked Up", 1), _scan("Return to Origin", 2)]
+        transport = FakeTransport([_tracking_body(scans)])
+        result = make_adapter(transport).fetch_tracking("DLH-AWB-1")
+        self.assertEqual([scan.status for scan in result], ["picked_up", "in_transit"])
+        transport = FakeTransport(
+            [_tracking_body([_scan("Return to Origin", 2), _scan("RTO Delivered", 3)])]
+        )
+        result = make_adapter(transport).fetch_tracking("DLH-AWB-1")
+        self.assertEqual([scan.status for scan in result], ["in_transit", "rto"])
+
+    def test_rto_completion_after_progress_still_restocks_cod(self):
+        from shipping.lifecycle import append_carrier_scan
+
+        order = make_order()
+        add_item(order)
+        provider = dlh_provider()
+        shipment = Shipment.objects.create(
+            order=order,
+            tracking_number="DLH-AWB-RTO",
+            provider=provider,
+            status="dispatched",
+            cod_amount=Decimal("1048.99"),
+        )
+        transport = FakeTransport(
+            [_tracking_body([_scan("RTO Initiated", 2), _scan("RTO Delivered", 3)])]
+        )
+        with override_settings(**DLH_SETTINGS, DELHIVERY_TRANSPORT=transport):
+            for scan in make_adapter(transport).fetch_tracking("DLH-AWB-RTO"):
+                append_carrier_scan(shipment, scan)
+        shipment.refresh_from_db()
+        order.refresh_from_db()
+        self.assertEqual(shipment.status, "exception")
+        self.assertEqual(order.payment_status, "cod_refused")
+        # No QC hold was flagged by the in-flight return, so the final scan
+        # took the ordinary refused path (note carries no QC marker).
+        self.assertNotIn("QC hold", shipment.internal_note or "")
         with self.assertRaises(UnknownCarrierStatus):
             map_carrier_status("TELEPORTED")
         transport = FakeTransport([_tracking_body([_scan("TELEPORTED", 1)])])
