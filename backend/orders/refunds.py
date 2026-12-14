@@ -654,6 +654,12 @@ def _echo_candidate(order, expired):
     """
     if expired.gateway_refund_id:
         return None
+    if expired.reconciled_absent_at is not None:
+        # A complete provider listing already proved this attempt moved
+        # nothing; an amount-only echo could be another attempt's money.
+        # The same-key retry reissues under the row-derived provider key,
+        # which the provider dedupes, so no echo adoption is needed.
+        return None
     # Window closes at the sweep stamp (expired.updated_at): a genuine
     # lost-response echo lands while the reservation is still pending,
     # never after it was already settled FAILED.

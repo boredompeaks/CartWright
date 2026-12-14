@@ -306,7 +306,10 @@ class Command(BaseCommand):
                 expected_from=Refund.Status.FAILED,
                 attestation="reconcile_verified_absent",
                 reconciled_absent_at=timezone.now(),
-                updated_at=timezone.now(),
+                # Keep the sweep stamp: _echo_candidate reads updated_at as
+                # the window-close, and a proof write must not widen it to
+                # admit another attempt's later webhook echo.
+                updated_at=fresh.updated_at,
             )
             if updated != 1:
                 self.stdout.write(f"{label}: row changed concurrently; skipped")

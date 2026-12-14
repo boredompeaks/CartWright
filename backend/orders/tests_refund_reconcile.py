@@ -518,6 +518,126 @@ class ReconcileCommandTests(RefundInFlightBase):
         row.refresh_from_db()
         self.assertIsNone(row.reconciled_absent_at)  # a retry invalidated it
 
+    def test_verified_absent_retry_never_claims_another_attempts_echo(self):
+        order = self.captured_order()
+        attempt = self.reconcile_row(order, amount="100.00")
+        Refund.objects.filter(pk=attempt.pk).update(idempotency_key="a-key")
+        sweep_stamp = timezone.now()
+        Refund.objects.filter(pk=attempt.pk).update(updated_at=sweep_stamp)
+        echo = Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="provider refund rfnd_B reported by webhook",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_B",
+            actor=self.staff,
+        )
+        Refund.objects.filter(pk=echo.pk).update(created_at=sweep_stamp)
+
+        # The listing proves B is another attempt (its own note) and A absent.
+        self.run_command(
+            _ListAdapter(
+                [
+                    _record(
+                        "rfnd_B",
+                        order.razorpay_payment_id,
+                        10000,
+                        notes={REFUND_ATTEMPT_NOTE: "refund-999-order-1"},
+                    )
+                ]
+            )
+        )
+
+        attempt.refresh_from_db()
+        self.assertIsNotNone(attempt.reconciled_absent_at)
+        # The proof write must not move the sweep stamp the echo window reads.
+        self.assertEqual(attempt.updated_at, sweep_stamp)
+
+        class _Adapter:
+            def __init__(self):
+                self.fetch_calls = []
+                self.create_calls = []
+
+            def fetch_refund(self, payment_id, refund_id):
+                self.fetch_calls.append((payment_id, refund_id))
+                if refund_id == "rfnd_B":
+                    return _record("rfnd_B", payment_id, 10000)
+                raise ProviderRefundNotFound(refund_id)
+
+            def create_refund(self, payment_id, amount_minor, idempotency_key):
+                self.create_calls.append((payment_id, amount_minor, idempotency_key))
+                return "rfnd_A_NEW"
+
+        adapter = _Adapter()
+        with mock.patch("orders.refunds.get_provider_adapter", return_value=adapter):
+            receipt = issue_refund(
+                self.request_by(),
+                order_id=order.pk,
+                amount=Decimal("100.00"),
+                reason="retry after verified absence",
+                idempotency_key="a-key",
+                source="test",
+            )
+        self.assertEqual(adapter.fetch_calls, [(order.razorpay_payment_id, None)])
+        self.assertEqual(
+            adapter.create_calls,
+            [
+                (
+                    order.razorpay_payment_id,
+                    10000,
+                    f"refund-{attempt.pk}-order-{order.pk}",
+                )
+            ],
+        )
+        self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_A_NEW")
+        echo.refresh_from_db()
+        self.assertEqual(echo.status, "processed")
+        self.assertEqual(echo.gateway_refund_id, "rfnd_B")
+
+    def test_verified_absent_attempt_does_not_block_no_refund_return_path(self):
+        from orders.models import ReturnRequest
+        from orders.returns import refund_due_for_return
+
+        # Resolved (proof present) at zero settled balance: no refund due.
+        order = self.captured_order(total="100.00")
+        ret = ReturnRequest.objects.create(order=order, reason_code="damaged")
+        proven = self.reconcile_row(order, amount="100.00")
+        Refund.objects.filter(pk=proven.pk).update(
+            idempotency_key=f"return-request-{ret.pk}",
+            reconciled_absent_at=timezone.now(),
+        )
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="staff full refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_FULL",
+            idempotency_key="staff-full",
+            actor=self.staff,
+        )
+        self.assertFalse(refund_due_for_return(ret))
+
+        # Unresolved counterpart (no proof) still forces the refund path.
+        order2 = self.captured_order(total="100.00")
+        ret2 = ReturnRequest.objects.create(order=order2, reason_code="damaged")
+        unresolved = self.reconcile_row(order2, amount="100.00")
+        Refund.objects.filter(pk=unresolved.pk).update(
+            idempotency_key=f"return-request-{ret2.pk}"
+        )
+        Refund.objects.create(
+            order=order2,
+            amount=Decimal("100.00"),
+            reason="staff full refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_FULL2",
+            idempotency_key="staff-full-2",
+            actor=self.staff,
+        )
+        self.assertTrue(refund_due_for_return(ret2))
+
     def test_absence_grace_boundary_is_exact(self):
         # Default RAZORPAY_TIMEOUT is 10s, so the grace window is 70s
         # (10 + 60), written here as a literal on purpose. `now` is frozen
