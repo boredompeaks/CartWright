@@ -5,8 +5,9 @@ inbox: the handler re-reads the claim-code row (and its order) at send time,
 so the drained mail names the current guest address. The plaintext code
 itself must travel in the queued context: ``GuestClaimCode`` stores only its
 SHA-256 digest, so the code exists nowhere else to re-read after the
-recovery request ends. The intent copy is scrubbed at a terminal status;
-the outbox row's retention window bounds the remaining copy (PR225-delta1).
+recovery request ends. At a terminal status the intent payload is scrubbed
+(PR225-delta1); its ``dedup_key`` still embeds the code, bounded by the
+purge sweep deleting terminal intents past the outbox TTL (PR225-delta2).
 """
 
 import logging

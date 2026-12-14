@@ -13,13 +13,15 @@ import re
 import threading
 from datetime import timedelta
 from decimal import Decimal
+from io import StringIO
 from unittest import mock
 
 from django.conf import settings
 from django.core import mail
 from django.core.cache import cache
+from django.core.management import call_command
 from django.db import close_old_connections, connection
-from django.test import TransactionTestCase, tag
+from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -251,6 +253,93 @@ class DurableClaimCodeMailTests(GuestOrderRowTestBase):
             {"claim_code": {"label": "orders.guestclaimcode", "pk": code_row.pk}},
         )
         self.assertNotIn("dead-code-value-123456", json.dumps(intent.payload))
+
+    def test_purge_removes_aged_terminal_intents_keeps_pending_and_fresh(self):
+        # PR225-delta2: payload is scrubbed at terminal, but dedup_key still
+        # embeds the code; the scheduled purge bounds that copy to the TTL.
+        order = self.make_guest_order()
+        self._recover(order)
+        code_row = GuestClaimCode.objects.get(order=order)
+        code = NotificationOutbox.objects.get().payload["code"]
+        done_intent = NotificationIntent.objects.get()
+        self.assertEqual(done_intent.status, NotificationIntent.Status.DONE)
+        self.assertIn(code, done_intent.dedup_key)
+        scrubbed = {"claim_code": {"label": "orders.guestclaimcode", "pk": code_row.pk}}
+        payload = notifications.serialize_context(
+            {"claim_code": code_row, "code": code}
+        )
+        dead_intent = NotificationIntent.objects.create(
+            event_type="guest.claim_code",
+            dedup_key=notifications._dedup_key(
+                "guest.claim_code", payload, "purge-dead-test"
+            ),
+            payload=scrubbed,
+            occurrence="purge-dead-test",
+            status=NotificationIntent.Status.DEAD,
+        )
+        pending_intent = NotificationIntent.objects.create(
+            event_type="guest.claim_code",
+            dedup_key=notifications._dedup_key(
+                "guest.claim_code", payload, "purge-pending-test"
+            ),
+            payload=payload,
+            occurrence="purge-pending-test",
+            status=NotificationIntent.Status.PENDING,
+        )
+        fresh_intent = NotificationIntent.objects.create(
+            event_type="guest.claim_code",
+            dedup_key=notifications._dedup_key(
+                "guest.claim_code", payload, "purge-fresh-test"
+            ),
+            payload=scrubbed,
+            occurrence="purge-fresh-test",
+            status=NotificationIntent.Status.DONE,
+        )
+        aged = timezone.now() - timedelta(days=4)
+        NotificationIntent.objects.filter(
+            pk__in=[done_intent.pk, dead_intent.pk, pending_intent.pk]
+        ).update(created_at=aged)
+        with override_settings(NOTIFICATION_OUTBOX_TTL_SECONDS=3 * 24 * 60 * 60):
+            out = StringIO()
+            call_command("purge_notification_outbox", dry_run=True, stdout=out)
+            self.assertIn("2 terminal notification intent", out.getvalue())
+            self.assertTrue(
+                NotificationIntent.objects.filter(pk=done_intent.pk).exists()
+            )
+            call_command("purge_notification_outbox", verbosity=0)
+        self.assertFalse(NotificationIntent.objects.filter(pk=done_intent.pk).exists())
+        self.assertFalse(NotificationIntent.objects.filter(pk=dead_intent.pk).exists())
+        self.assertTrue(
+            NotificationIntent.objects.filter(pk=pending_intent.pk).exists()
+        )
+        self.assertTrue(NotificationIntent.objects.filter(pk=fresh_intent.pk).exists())
+
+    def test_late_duplicate_matches_until_purge_then_queues_a_fresh_intent(self):
+        # PR225-delta2: idempotence ends with retention, like outbox dedup.
+        order = self.make_guest_order()
+        self._recover(order)
+        code_row = GuestClaimCode.objects.get(order=order)
+        code = NotificationOutbox.objects.get().payload["code"]
+        first = NotificationIntent.objects.get()
+        context = {"claim_code": code_row, "code": code}
+        again = notifications.enqueue_durable(
+            "guest.claim_code", context, occurrence=str(code_row.pk)
+        )
+        self.assertEqual(again.pk, first.pk)
+        self.assertEqual(NotificationIntent.objects.count(), 1)
+        NotificationIntent.objects.filter(pk=first.pk).update(
+            created_at=timezone.now() - timedelta(days=4)
+        )
+        with override_settings(NOTIFICATION_OUTBOX_TTL_SECONDS=3 * 24 * 60 * 60):
+            call_command("purge_notification_outbox", verbosity=0)
+        self.assertFalse(NotificationIntent.objects.filter(pk=first.pk).exists())
+        fresh = notifications.enqueue_durable(
+            "guest.claim_code", context, occurrence=str(code_row.pk)
+        )
+        self.assertNotEqual(fresh.pk, first.pk)
+        self.assertEqual(NotificationIntent.objects.count(), 1)
+        fresh.refresh_from_db()
+        self.assertEqual(fresh.status, NotificationIntent.Status.DONE)
 
     def test_superseded_codes_queue_distinct_intents_and_mails(self):
         order = self.make_guest_order()
