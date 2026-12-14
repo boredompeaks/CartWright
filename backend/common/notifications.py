@@ -99,6 +99,7 @@ class NotificationHandlerRegistration:
     channels: tuple = ("email",)
     category: str | None = None
     template: str | None = None
+    terminal_scrub_keys: tuple = ()
 
     @property
     def template_name(self):
@@ -152,14 +153,21 @@ def _derived_category(event_name):
 
 
 def register_notification_handler(
-    event, handler, *, channels=("email",), category=None, template=None
+    event,
+    handler,
+    *,
+    channels=("email",),
+    category=None,
+    template=None,
+    terminal_scrub_keys=(),
 ):
     """Register ``handler(ctx) -> list[SendRequest]`` for ``event``.
 
     ``channels`` names (or carries) the channels this event is queued per
     channel for; ``category`` declares the AuditEvent category for
     :meth:`AuditEvent.record`, defaulting to the dotted prefix when that
-    prefix is itself a category.
+    prefix is itself a category. ``terminal_scrub_keys`` names payload keys
+    removed at DONE/DEAD, when replay can no longer read them (PR225-delta1).
     """
     event_name = str(event)
     if not event_name:
@@ -193,6 +201,11 @@ def register_notification_handler(
         channels=tuple(names),
         category=category,
         template=template,
+        terminal_scrub_keys=(
+            (terminal_scrub_keys,)
+            if isinstance(terminal_scrub_keys, str)
+            else tuple(terminal_scrub_keys or ())
+        ),
     )
     _NOTIFICATION_HANDLERS[event_name] = entry
     wrapper = _legacy_handler(entry)
@@ -706,21 +719,26 @@ def _record_intent_failure_at(
     error_text = _error_text(error)
     if keep_error and intent.last_error:
         error_text = intent.last_error
+    # PR225-delta1: DEAD is terminal too, so declared scrub keys go with it.
+    scrubbed = _terminal_scrubbed_payload(intent) if exhausted else None
+    updates = {
+        "attempts": attempts,
+        "last_error": error_text,
+        "status": (
+            NotificationIntent.Status.DEAD
+            if exhausted
+            else NotificationIntent.Status.PENDING
+        ),
+    }
+    if scrubbed is not None:
+        updates["payload"] = scrubbed
     try:
         with transaction.atomic():
             updated = NotificationIntent.objects.filter(
                 pk=intent.pk,
                 status=NotificationIntent.Status.PENDING,
                 attempts=observed_attempts,
-            ).update(
-                attempts=attempts,
-                last_error=error_text,
-                status=(
-                    NotificationIntent.Status.DEAD
-                    if exhausted
-                    else NotificationIntent.Status.PENDING
-                ),
-            )
+            ).update(**updates)
     except Exception:
         logger.exception(
             "notification intent failure could not be recorded pk=%s", intent.pk
@@ -730,6 +748,8 @@ def _record_intent_failure_at(
         logger.warning("notification intent failure lost race pk=%s", intent.pk)
         return "failed"
     intent.attempts = attempts
+    if scrubbed is not None:
+        intent.payload = scrubbed
     if exhausted:
         logger.error(
             "notification intent dead-lettered pk=%s event=%s attempts=%d error=%s",
@@ -783,19 +803,36 @@ def _claim_intent(intent):
     return intent.attempts
 
 
+def _terminal_scrubbed_payload(intent):
+    # PR225-delta1: payload minus the event's declared terminal-scrub keys,
+    # or None when none are declared/present. Terminal rows are never replayed.
+    entry = _NOTIFICATION_HANDLERS.get(str(intent.event_type))
+    keys = getattr(entry, "terminal_scrub_keys", ()) if entry else ()
+    payload = intent.payload if isinstance(intent.payload, dict) else {}
+    if not keys or not any(key in payload for key in keys):
+        return None
+    return {key: value for key, value in payload.items() if key not in keys}
+
+
 def _mark_intent_done(intent):
     """Stamp DONE; never raises. Conditional (PR194-delta1) so a racing DEAD
     stamp is never overwritten. A failed stamp leaves PENDING for replay."""
+    scrubbed = _terminal_scrubbed_payload(intent)
+    updates = {"status": NotificationIntent.Status.DONE, "last_error": ""}
+    if scrubbed is not None:
+        updates["payload"] = scrubbed
     try:
         with transaction.atomic():
             updated = NotificationIntent.objects.filter(
                 pk=intent.pk,
                 status=NotificationIntent.Status.PENDING,
                 attempts=intent.attempts,
-            ).update(status=NotificationIntent.Status.DONE, last_error="")
+            ).update(**updates)
     except Exception:
         logger.exception("notification intent DONE stamp failed pk=%s", intent.pk)
         return False
+    if updated and scrubbed is not None:
+        intent.payload = scrubbed
     return bool(updated)
 
 
