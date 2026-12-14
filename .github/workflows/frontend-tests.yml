@@ -9,10 +9,10 @@ name: frontend-tests
 
 on:
   push:
-    branches: [spec-comp, feat/add-frontend, master]
+    branches: [spec-comp, feat/add-frontend, master, integration, main]
     paths: ["frontend/**", ".github/workflows/frontend-tests.yml"]
   pull_request:
-    branches: [spec-comp, feat/add-frontend, master]
+    branches: [spec-comp, feat/add-frontend, master, integration, main]
     paths: ["frontend/**", ".github/workflows/frontend-tests.yml"]
 
 # The suite only needs to read the checkout.
