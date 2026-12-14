@@ -306,7 +306,13 @@ class HeldCaptureShipPreconditionTests(ApiTestCase):
         self.assertEqual(refund.status, Refund.Status.PROCESSED)
         self.assertEqual(refund.gateway_refund_id, "rfnd_HELD1")
         gateway.refund.create.assert_called_once_with(
-            {"payment_id": "pay_HELDREFUND", "amount": 90000},
+            {
+                "payment_id": "pay_HELDREFUND",
+                "amount": 90000,
+                "notes": {
+                    "refund_attempt": f"refund-{refund.pk}-order-{refund.order_id}"
+                },
+            },
             headers={
                 "X-Refund-Idempotency": f"refund-{refund.pk}-order-{refund.order_id}"
             },

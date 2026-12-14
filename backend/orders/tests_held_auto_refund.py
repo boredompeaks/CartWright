@@ -282,7 +282,11 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(settled_seen[0].amount_minor, 120050)
         self.assertEqual(settled_seen[0].source, "held_capture_auto_refund")
         client_mock.refund.create.assert_called_once_with(
-            {"payment_id": "pay_TEST9", "amount": 120050},
+            {
+                "payment_id": "pay_TEST9",
+                "amount": 120050,
+                "notes": {"refund_attempt": f"refund-{refund.pk}-order-{order.pk}"},
+            },
             headers={"X-Refund-Idempotency": f"refund-{refund.pk}-order-{order.pk}"},
             timeout=10,
         )
@@ -525,9 +529,9 @@ class HeldAutoRefundTests(WebhookTestCase):
             call_command("sweep_refund_reservations", verbosity=0)
             refund.refresh_from_db()
             self.assertEqual(refund.status, Refund.Status.FAILED)
-            self.assertEqual(
-                refund.failure_code, Refund.FailureCode.RESERVATION_EXPIRED
-            )
+            # The gateway call was attempted: the sweep must not call it a
+            # plain expiry, and the held reconcile still verifies it.
+            self.assertEqual(refund.failure_code, Refund.FailureCode.RECONCILE_REQUIRED)
             # Reconcile re-enqueues; worker verifies clean at the provider
             # (#179/#189) and settles the SAME row with NO new create call.
             CountingAdapter.fetch_record = RefundRecord(
@@ -643,9 +647,7 @@ class HeldAutoRefundTests(WebhookTestCase):
             call_command("sweep_refund_reservations", verbosity=0)
             refund.refresh_from_db()
             self.assertEqual(refund.status, Refund.Status.FAILED)
-            self.assertEqual(
-                refund.failure_code, Refund.FailureCode.RESERVATION_EXPIRED
-            )
+            self.assertEqual(refund.failure_code, Refund.FailureCode.RECONCILE_REQUIRED)
             CountingAdapter.mode = "ok"  # fetch NotFound allows verified reopen
             with self._capture_enqueue():
                 self.assertEqual(reconcile_held_capture_refunds(), 1)
@@ -805,18 +807,22 @@ class HeldAutoRefundTests(WebhookTestCase):
                 seen["at"] = timezone.now()
                 seen["lease"] = Refund.objects.get(pk=refund.pk).reserved_until
                 seen["fired"] = True
-                # Mid-flight lapse, then a staff refund spends 200.00.
+                # Mid-flight lapse, then a competing staff reservation that
+                # was committed before this attempt (a pre-existing row, so
+                # it exercises the settle recheck rather than the new
+                # admission gate, which a fresh reserve would hit).
                 Refund.objects.filter(pk=refund.pk).update(
                     reserved_until=timezone.now() - timedelta(seconds=1)
                 )
-                seen["staff"] = issue_refund(
-                    SimpleNamespace(user=None),
-                    order_id=order.pk,
+                seen["staff"] = Refund.objects.create(
+                    order=order,
                     amount=Decimal("200.00"),
                     reason="staff mid-flight",
+                    kind=Refund.Kind.PARTIAL,
+                    status=Refund.Status.PENDING,
+                    reserved_until=timezone.now() + timedelta(minutes=5),
                     idempotency_key="staff-d3-overspend",
-                    source="API",
-                ).refund.pk
+                ).pk
 
             CountingAdapter.on_create = hook
             with self.assertLogs("orders.refunds", level="CRITICAL") as logs:
@@ -832,19 +838,19 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertIsNone(refund.reserved_until)
         self.assertIsNone(refund.claim_token)
         staff = Refund.objects.get(pk=seen["staff"])
-        self.assertEqual(staff.status, Refund.Status.PROCESSED)
-        self.assertEqual(Refund.refunded_total(order), Decimal("200.00"))
+        self.assertEqual(staff.status, Refund.Status.PENDING)
+        self.assertEqual(Refund.refunded_total(order), Decimal("0.00"))
         self.assertLessEqual(Refund.refunded_total(order), Decimal("1200.50"))
         held_creates = [c for c in CountingAdapter.create_calls() if c[2] == 120050]
         self.assertEqual(len(held_creates), 1)
-        self.assertEqual(len(CountingAdapter.create_calls()), 2)
+        self.assertEqual(len(CountingAdapter.create_calls()), 1)
         audit = AuditEvent.objects.get(
             event_type="payment.settle_overdrawn", order=order
         )
         self.assertEqual(audit.detail["refund_id"], refund.pk)
         self.assertEqual(audit.detail["failure_code"], "settle_overdrawn")
         order.refresh_from_db()
-        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.payment_status, "captured")
 
     def test_settle_overdrawn_self_heals_when_blocking_reservation_swept(self):
         order, _client_mock = self._stock_held_via_verify(flag=False)
@@ -866,12 +872,15 @@ class HeldAutoRefundTests(WebhookTestCase):
                 Refund.objects.filter(pk=refund.pk).update(
                     reserved_until=timezone.now() - timedelta(seconds=1)
                 )
-                # Blocking active reservation (no provider money yet).
-                reserve_refund(
-                    SimpleNamespace(user=None),
-                    order_id=order.pk,
+                # A reservation committed before this attempt (direct row, so
+                # the new admission gate is not what this test measures).
+                Refund.objects.create(
+                    order=order,
                     amount=Decimal("200.00"),
                     reason="staff block",
+                    kind=Refund.Kind.PARTIAL,
+                    status=Refund.Status.PENDING,
+                    reserved_until=timezone.now() + timedelta(minutes=5),
                     idempotency_key="staff-d3-block",
                 )
 

@@ -940,6 +940,14 @@ class Refund(models.Model):
     reservation is held indefinitely (legacy or never-expire rows).
     ``reserved_total`` counts those conservatively; new reservations always
     set an expiry, and settling (FAILED/PROCESSED) clears it.
+
+    ``gateway_attempted_at`` is durable evidence that a provider call may have
+    been made for this row. It is committed BEFORE the call, so a process that
+    dies after the request left cannot leave a PENDING row that reads as "no
+    money moved": the sweep settles such a row FAILED ``reconcile_required``
+    and admission stays blocked until ``reconcile_refund_attempts`` binds the
+    provider's answer. NULL means no call was attempted for the current
+    reservation.
     """
 
     class Status(models.TextChoices):
@@ -952,6 +960,9 @@ class Refund(models.Model):
         RESERVATION_EXPIRED = "reservation_expired", "Reservation expired"
         # PR193-delta3: settle recheck found no local balance (provider moved).
         SETTLE_OVERDRAWN = "settle_overdrawn", "Settle overdrawn"
+        # The gateway may have moved money but its answer was never applied:
+        # admission stays blocked until reconciliation (or a late settle).
+        RECONCILE_REQUIRED = "reconcile_required", "Reconcile required"
 
     class Kind(models.TextChoices):
         FULL = "full", "Full"
@@ -997,6 +1008,17 @@ class Refund(models.Model):
         null=True,
         unique=True,
     )
+
+    # Durable evidence, committed before the provider call, that this row's
+    # reservation may have moved money. A lapsed PENDING row carrying it is
+    # swept to FAILED reconcile_required, never plain reservation_expired.
+    gateway_attempted_at = models.DateTimeField(null=True, blank=True)
+
+    # Set only by reconcile_refund_attempts after a complete provider listing
+    # showed no refund this attempt could have created. It clears the
+    # admission block for THIS row while keeping the FAILED trail; a new
+    # gateway attempt for the row clears it again.
+    reconciled_absent_at = models.DateTimeField(null=True, blank=True)
 
     # SET_NULL, like OrderStatusEvent.actor: deleting a staff account must
     # never cascade into the financial trail.
@@ -1082,6 +1104,32 @@ class Refund(models.Model):
             .aggregate(total=Sum("amount"))["total"]
         )
         return quantize_money(total if total is not None else Decimal("0.00"))
+
+    @classmethod
+    def unresolved_attempts(cls, order, *, now=None, exclude_pk=None):
+        """Rows whose gateway outcome may have moved money, still unresolved.
+
+        Two shapes block a new reservation: a FAILED ``reconcile_required``
+        row, and a PENDING row that carries attempt evidence but whose
+        reservation has lapsed (the sweep has not recorded it yet). A row
+        whose absence was verified at the provider is resolved and blocks
+        nothing. The Order row lock is the caller's concurrency authority, as
+        it is for the balance gate.
+        """
+        now = now or timezone.now()
+        rows = cls.objects.filter(order=order, reconciled_absent_at__isnull=True)
+        if exclude_pk is not None:
+            rows = rows.exclude(pk=exclude_pk)
+        return rows.filter(
+            Q(
+                status=cls.Status.FAILED,
+                failure_code=cls.FailureCode.RECONCILE_REQUIRED,
+            )
+            | (
+                Q(status=cls.Status.PENDING, gateway_attempted_at__isnull=False)
+                & (Q(reserved_until__isnull=True) | Q(reserved_until__lte=now))
+            )
+        )
 
     def __str__(self):
         return f"Refund #{self.pk} {self.amount} ({self.kind})"
