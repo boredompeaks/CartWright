@@ -967,24 +967,151 @@ class RestockDurableTests(ApiTestCase):
             set(NotificationIntent.objects.values_list("occurrence", flat=True)),
         )
 
-    def test_intent_persist_failure_aborts_the_stock_write(self):
-        """enqueue_durable returning None aborts the enclosing transaction: no committed stock change with a spent claim and no intent (#241 Devin)."""
+    def test_intent_persist_failure_keeps_stock_write_and_releases_claim(self):
+        """A failed intent write never rolls back stock truth (#250): stock+cycle commit, the claim is released, and the next crossing mails."""
         self._opt_in(self.buyer)
         with (
             mock.patch(
                 "common.notifications._dedup_key",
                 side_effect=Exception("intent insert down"),
             ),
-            self.assertRaises(RuntimeError),
+            self.assertLogs("products.models", level="ERROR") as logs,
         ):
             self.product.adjust_stock(None, 5, "restock")
+        self.assertTrue(
+            any("could not be persisted" in line for line in logs.output), logs.output
+        )
         self.product.refresh_from_db()
-        self.assertEqual(self.product.sellable_stock(), 0)
-        self.assertEqual(self.product.restock_cycle, 0)
+        self.assertEqual(self.product.sellable_stock(), 5)
+        self.assertEqual(self.product.restock_cycle, 1)
         self.assertIsNone(RestockNotification.objects.get(user=self.buyer).notified_at)
         self.assertEqual(NotificationIntent.objects.count(), 0)
         self.assertEqual(NotificationOutbox.objects.count(), 0)
         self.assertEqual(len(mail.outbox), 0)
+        self.product.adjust_stock(None, -5, "sale")
+        self.product.adjust_stock(None, 3, "restock")
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["durablebuyer@example.com"])
+
+    def test_enqueue_none_keeps_stock_write_and_releases_claim(self):
+        """enqueue_durable -> None (intent insert failed) commits stock+cycle, releases the claim, and logs ERROR (#250)."""
+        self._opt_in(self.buyer)
+        with (
+            mock.patch.object(notifications, "enqueue_durable", return_value=None),
+            self.assertLogs("products.models", level="ERROR") as logs,
+        ):
+            self.product.adjust_stock(None, 5, "restock")
+        self.assertTrue(
+            any(str(self.product.pk) in line for line in logs.output), logs.output
+        )
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.sellable_stock(), 5)
+        self.assertEqual(self.product.restock_cycle, 1)
+        self.assertIsNone(RestockNotification.objects.get(user=self.buyer).notified_at)
+        self.assertEqual(NotificationIntent.objects.count(), 0)
+        self.assertEqual(NotificationOutbox.objects.count(), 0)
+        self.product.adjust_stock(None, -5, "sale")
+        self.product.adjust_stock(None, 3, "restock")
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["durablebuyer@example.com"])
+
+    def test_relist_intent_failure_keeps_release_and_rearms(self):
+        """Relist with a failed intent write releases the claim so the retry mails (#250)."""
+        self.product.adjust_stock(None, 5, "restock")
+        self._opt_in(self.buyer)
+        with (
+            mock.patch.object(notifications, "enqueue_durable", return_value=None),
+            self.assertLogs("products.models", level="ERROR"),
+        ):
+            products.register_back_in_stock_release(self.product)
+        self.assertIsNone(RestockNotification.objects.get(user=self.buyer).notified_at)
+        self.assertEqual(NotificationIntent.objects.count(), 0)
+        self.assertEqual(self.product.sellable_stock(), 5)
+        products.register_back_in_stock_release(self.product)
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(mail.outbox[0].to, ["durablebuyer@example.com"])
+
+    def test_serializer_intent_failure_keeps_correction_and_rearms(self):
+        """Serializer correction with a failed intent write commits stock+cycle and releases the claim (#250)."""
+        self._opt_in(self.buyer)
+        self.make_staff()
+        self.api_login("staff")
+        with (
+            mock.patch(
+                "common.notifications._dedup_key",
+                side_effect=Exception("intent insert down"),
+            ),
+            self.assertLogs("products.models", level="ERROR"),
+        ):
+            res = self.client.patch(
+                f"/api/products/{self.product.slug}/",
+                {"variants": [{"name": "Default", "price": "499.99", "stock": 5}]},
+                format="json",
+            )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["stock"], 5)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.restock_cycle, 1)
+        self.assertIsNone(RestockNotification.objects.get(user=self.buyer).notified_at)
+        self.assertEqual(NotificationIntent.objects.count(), 0)
+        self.product.adjust_stock(None, -5, "sale")
+        self.product.adjust_stock(None, 3, "restock")
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["durablebuyer@example.com"])
+
+    def test_cod_rto_intent_failure_keeps_restock_and_releases_claim(self):
+        """COD-RTO restock with a failed intent write commits the returned stock and releases the claim (#250)."""
+        from decimal import Decimal
+
+        from orders.models import Order
+        from products.models import StockMovement
+        from shipping.lifecycle import _restock_cod_rto_intact
+        from shipping.models import Shipment
+
+        self._opt_in(self.buyer)
+        order = Order.objects.create(
+            user=self.buyer,
+            full_name="Durable Buyer",
+            phone="9876543210",
+            address="3 Plain Street",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("499.99"),
+        )
+        variant = self.product.variants.get(name="Default")
+        StockMovement.objects.create(
+            product=self.product,
+            variant=variant,
+            order=order,
+            delta=-2,
+            stock_after=0,
+            reason=StockMovement.Reason.SALE,
+        )
+        shipment = Shipment.objects.create(order=order, tracking_number="RTO250DELTA1")
+        with (
+            mock.patch.object(notifications, "enqueue_durable", return_value=None),
+            self.assertLogs("products.models", level="ERROR"),
+        ):
+            _restock_cod_rto_intact(shipment, order)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.sellable_stock(), 2)
+        self.assertEqual(self.product.restock_cycle, 1)
+        self.assertIsNone(RestockNotification.objects.get(user=self.buyer).notified_at)
+        self.assertEqual(NotificationIntent.objects.count(), 0)
+        self.assertTrue(
+            StockMovement.objects.filter(
+                order=order, reason=StockMovement.Reason.RETURNED, delta=2
+            ).exists()
+        )
+        self.product.adjust_stock(None, -2, "sale")
+        self.product.adjust_stock(None, 1, "restock")
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["durablebuyer@example.com"])
 
     def test_sellout_before_drain_suppresses_the_stale_mail(self):
         """Stock hits zero again before the drain: no mail links to an unbuyable product; the next episode still mails (#241 Devin)."""
