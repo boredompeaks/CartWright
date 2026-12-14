@@ -158,6 +158,76 @@ SHIPMENT_STATUS_RANK = {
 # from refused, and the admin's manual status writes stay untouched.
 COD_QC_HOLD_MARKER = "QC hold (COD exception, no auto-restock)"
 
+# task: PR216-delta1 -- multi-parcel COD is not supported: at most one
+# collectable parcel per order, so a second booking is refused and a scan
+# on pre-existing multi-parcel data parks instead of settling money.
+COD_MULTI_PARCEL_MARKER = "COD multi-parcel needs_attention"
+
+
+def _cod_collectable_shipments(order_id, exclude_pk=None):
+    """Parcels carrying a collectable snapshot (cod_amount set), oldest first."""
+    parcels = Shipment.objects.filter(order_id=order_id, cod_amount__isnull=False)
+    if exclude_pk is not None:
+        parcels = parcels.exclude(pk=exclude_pk)
+    return list(parcels.order_by("pk"))
+
+
+def _is_cod_order(order):
+    return order.payment_method == PAYMENT_METHOD_COD or (
+        order.payment_status or ""
+    ).startswith("cod_")
+
+
+def _refuse_second_cod_parcel(order, exclude_pk=None):
+    """task: PR216-delta1 -- log ERROR and return the parcel to refuse over."""
+    if not _is_cod_order(order):
+        return None
+    existing = _cod_collectable_shipments(order.pk, exclude_pk=exclude_pk)
+    if not existing:
+        return None
+    first = existing[0]
+    logger.error(
+        "Second COD parcel refused for order %s: parcel %s is already "
+        "collectable; multi-parcel COD is not supported",
+        order.pk,
+        first.tracking_number,
+    )
+    return first
+
+
+def _second_cod_error(order, first):
+    return CodAmountMismatch(
+        f"order {order.pk} already has COD parcel {first.tracking_number}; "
+        "second COD parcel refused"
+    )
+
+
+def _park_cod_multi_parcel(order, shipment, carrier_status, collectables):
+    """Flag the scanned parcel for staff; money and stock untouched.
+
+    Only the scanned row is written: sibling scans park their own row, and
+    writing a sibling the caller may already hold locked would invert the
+    lock order (order lock first here, shipment lock first in the writers).
+    """
+    awbs = ", ".join(parcel.tracking_number for parcel in collectables)
+    logger.error(
+        "COD order %s has %d collectable parcels (%s); %s scan parked %s, "
+        "money untouched",
+        order.pk,
+        len(collectables),
+        awbs,
+        carrier_status,
+        COD_MULTI_PARCEL_MARKER,
+    )
+    locked = Shipment.objects.select_for_update().get(pk=shipment.pk)
+    if COD_MULTI_PARCEL_MARKER in locked.internal_note:
+        return
+    line = f"{COD_MULTI_PARCEL_MARKER}: order {order.pk} parcels {awbs}"
+    locked.internal_note = "\n".join(
+        part for part in (locked.internal_note, line) if part
+    )
+    locked.save(update_fields=["internal_note", "updated_at"])
+
 
 def _set_cod_payment_status(order, target):
     """Move a COD order's payment dimension along a declared FSM edge."""
@@ -382,6 +452,13 @@ def _apply_cod_scan_outcome(shipment, carrier_status):
         Shipment.objects.filter(order_id=order.pk).count() > 1
     ):
         return
+    # task: PR216-delta1 -- 2+ collectable parcels: park, never settle cash
+    # on a guess (an RTO would poison a later collection and vice versa).
+    if carrier_status in ("delivered", "rto") and shipment.cod_amount is not None:
+        collectables = _cod_collectable_shipments(order.pk)
+        if len(collectables) > 1:
+            _park_cod_multi_parcel(order, shipment, carrier_status, collectables)
+            return
     if carrier_status == "delivered":
         was_pending = order.payment_status == "cod_pending"
         _set_cod_payment_status(order, "cod_collected")
@@ -433,6 +510,10 @@ def book_shipment(order, adapter):
     parcel = build_parcel(order)
     if parcel.cod_amount is not None:
         validate_cod_collectable(order, parcel.cod_amount)
+    # task: PR216-delta1 -- refuse before the carrier mints a second AWB.
+    first_cod = _refuse_second_cod_parcel(order)
+    if first_cod is not None:
+        raise _second_cod_error(order, first_cod)
     record = adapter.book_shipment(order=order, parcel=parcel)
     if not record.awb:
         raise ValueError("adapter returned a booking with no AWB")
@@ -442,6 +523,10 @@ def book_shipment(order, adapter):
         ).first()
         if existing is not None:
             return existing
+        # task: PR216-delta1 -- re-check under the write lock (booking race).
+        first_cod = _refuse_second_cod_parcel(order)
+        if first_cod is not None:
+            raise _second_cod_error(order, first_cod)
         # Provider.name (100) can exceed Shipment.carrier (60): file the
         # display name at the column's own width so a valid provider books.
         carrier_width = Shipment._meta.get_field("carrier").max_length
@@ -825,6 +910,12 @@ def create_booking_intent(order, adapter, provider):
     if existing is not None:
         return existing, False
     parcel = build_parcel(order)
+    # task: PR216-delta1 -- no second collectable intent; the hook enqueues
+    # only on creation, so returning the live parcel books nothing new.
+    if parcel.cod_amount is not None:
+        first_cod = _refuse_second_cod_parcel(order)
+        if first_cod is not None:
+            return first_cod, False
     carrier_width = Shipment._meta.get_field("carrier").max_length
     try:
         with transaction.atomic():
@@ -867,6 +958,13 @@ def book_intent_shipment(shipment, adapter):
     """
     if not claim_booking_intent(shipment, adapter):
         raise BookingClaimLost(f"shipment {shipment.pk} already claimed/parked")
+    # task: PR216-delta1 -- a second collectable intent parks needs_attention
+    # before any carrier call, instead of minting a second COD AWB.
+    first_cod = _refuse_second_cod_parcel(shipment.order, exclude_pk=shipment.pk)
+    if first_cod is not None:
+        error = _second_cod_error(shipment.order, first_cod)
+        mark_booking_needs_attention(shipment, adapter, error)
+        raise error
     try:
         provider = _provider_row_for_adapter(adapter)
         if provider is None:

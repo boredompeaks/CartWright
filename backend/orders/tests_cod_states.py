@@ -20,10 +20,14 @@ from shipping.fake import FakeShippingAdapter
 from shipping.lifecycle import (
     _restock_cod_rto_intact,
     append_carrier_scan,
+    book_intent_shipment,
+    book_shipment,
+    booking_client_ref,
+    create_booking_intent,
     sync_shipment_tracking,
 )
-from shipping.models import Shipment
-from shipping.provider import CarrierScan
+from shipping.models import Shipment, ShippingProvider
+from shipping.provider import CarrierScan, CodAmountMismatch
 
 COD_CAP_ERROR = "Cash on delivery is not available for orders above 10000.00"
 COD_METHOD_ERROR = "payment_method must be 'prepaid' or 'cod'"
@@ -31,6 +35,7 @@ COD_REFUND_REFUSAL = (
     "Cash on delivery orders cannot be refunded through the payment gateway"
 )
 QC_MARKER = "QC hold (COD exception, no auto-restock)"
+MULTI_PARCEL_MARKER = "COD multi-parcel needs_attention"
 
 
 def cod_ship_failure(status):
@@ -1345,3 +1350,166 @@ class CodCancelTests(ApiTestCase):
         self.assertEqual(order.status, "shipped")
         self.assertEqual(order.payment_status, "cod_pending")
         self.assertIsNone(order.cancelled_at)
+
+
+@tag("orders")
+class CodMultiParcelGuardTests(CodOrderFactory):
+    """task: PR216-delta1 -- a COD order has at most one collectable parcel."""
+
+    def setUp(self):
+        super().setUp()
+        self.provider = ShippingProvider.objects.create(
+            code="fake", name="Fake", tracking_url_template=""
+        )
+
+    def test_second_cod_booking_via_book_shipment_refused_no_awb(self):
+        order = self._order("ORD-2026-COD401")
+        self._shipment(order, "COD-FIRST-1", Shipment.Status.LABEL_CREATED)
+        fake = FakeShippingAdapter()
+        with (
+            self.assertLogs("shipping.lifecycle", level="ERROR") as logs,
+            self.assertRaises(CodAmountMismatch),
+        ):
+            book_shipment(order, fake)
+        self.assertEqual(fake.bookings, {})
+        self.assertEqual(
+            list(
+                Shipment.objects.filter(order=order).values_list(
+                    "tracking_number", flat=True
+                )
+            ),
+            ["COD-FIRST-1"],
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "cod_pending")
+        joined = "\n".join(logs.output)
+        self.assertIn(str(order.pk), joined)
+        self.assertIn("COD-FIRST-1", joined)
+
+    def test_create_booking_intent_refuses_second_cod_parcel(self):
+        order = self._order("ORD-2026-COD402")
+        first = self._shipment(order, "COD-FIRST-2", Shipment.Status.LABEL_CREATED)
+        fake = FakeShippingAdapter()
+        with self.assertLogs("shipping.lifecycle", level="ERROR") as logs:
+            intent, created = create_booking_intent(order, fake, self.provider)
+        self.assertFalse(created)
+        self.assertEqual(intent.pk, first.pk)
+        self.assertEqual(Shipment.objects.filter(order=order).count(), 1)
+        joined = "\n".join(logs.output)
+        self.assertIn(str(order.pk), joined)
+        self.assertIn("COD-FIRST-2", joined)
+
+    def test_book_intent_parks_second_cod_intent_needs_attention(self):
+        order = self._order("ORD-2026-COD403")
+        self._shipment(order, "COD-FIRST-3", Shipment.Status.LABEL_CREATED)
+        fake = FakeShippingAdapter()
+        ref = booking_client_ref(fake, order)
+        intent = Shipment.objects.create(
+            order=order,
+            tracking_number=ref,
+            carrier="Fake",
+            provider=self.provider,
+            status=Shipment.Status.LABEL_CREATED,
+            provider_order_id=ref,
+            cod_amount=order.total_amount,
+            internal_note="booking queued",
+        )
+        with (
+            self.assertLogs("shipping.lifecycle", level="ERROR") as logs,
+            self.assertRaises(CodAmountMismatch),
+        ):
+            book_intent_shipment(intent, fake)
+        self.assertEqual(fake.bookings, {})
+        intent.refresh_from_db()
+        self.assertIn("booking needs_attention:", intent.internal_note)
+        self.assertIn("COD-FIRST-3", intent.internal_note)
+        self.assertEqual(intent.tracking_number, ref)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_pending")
+        joined = "\n".join(logs.output)
+        self.assertIn(str(order.pk), joined)
+        self.assertIn("COD-FIRST-3", joined)
+
+    def test_single_cod_booking_still_books(self):
+        order = self._order("ORD-2026-COD404")
+        fake = FakeShippingAdapter()
+        shipment = book_shipment(order, fake)
+        self.assertEqual(shipment.tracking_number, f"FAKE{order.pk:08d}")
+        self.assertEqual(shipment.cod_amount, Decimal("1000.00"))
+        self.assertEqual(Shipment.objects.filter(order=order).count(), 1)
+
+    def test_multi_cod_rto_parks_money_untouched_no_restock(self):
+        order = self._order(
+            "ORD-2026-COD405", status="shipped", payment_status="cod_pending"
+        )
+        self._decremented(order, quantity=2)
+        first = self._shipment(order, "COD-MULTI-A")
+        second = self._shipment(order, "COD-MULTI-B")
+        with self.assertLogs("shipping.lifecycle", level="ERROR") as logs:
+            append_carrier_scan(second, CarrierScan(status="rto"))
+        order.refresh_from_db()
+        self.variant.refresh_from_db()
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_pending")
+        self.assertEqual(self.variant.stock, 8)
+        self.assertEqual(
+            StockMovement.objects.filter(
+                order=order, reason=StockMovement.Reason.RETURNED
+            ).count(),
+            0,
+        )
+        self.assertEqual(second.status, Shipment.Status.EXCEPTION)
+        # Only the scanned parcel is written; its note names both AWBs.
+        self.assertEqual(first.internal_note.count(MULTI_PARCEL_MARKER), 0)
+        self.assertIn("COD-MULTI-A", second.internal_note)
+        self.assertEqual(second.internal_note.count(MULTI_PARCEL_MARKER), 1)
+        joined = "\n".join(logs.output)
+        self.assertIn(str(order.pk), joined)
+        self.assertIn("COD-MULTI-A", joined)
+        self.assertIn("COD-MULTI-B", joined)
+
+        # A later delivered scan on the sibling parks too: still no collect.
+        with self.assertLogs("shipping.lifecycle", level="ERROR"):
+            append_carrier_scan(first, CarrierScan(status="delivered"))
+        order.refresh_from_db()
+        self.variant.refresh_from_db()
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_pending")
+        self.assertEqual(self.variant.stock, 8)
+        self.assertEqual(
+            StockMovement.objects.filter(
+                order=order, note="cod-sale:COD-MULTI-A"
+            ).count(),
+            0,
+        )
+        self.assertEqual(first.internal_note.count(MULTI_PARCEL_MARKER), 1)
+        self.assertEqual(second.internal_note.count(MULTI_PARCEL_MARKER), 1)
+
+    def test_multi_cod_delivered_first_parks_no_collect(self):
+        order = self._order(
+            "ORD-2026-COD406", status="shipped", payment_status="cod_pending"
+        )
+        first = self._shipment(order, "COD-MULTI-C")
+        second = self._shipment(order, "COD-MULTI-D")
+        with self.assertLogs("shipping.lifecycle", level="ERROR") as logs:
+            append_carrier_scan(first, CarrierScan(status="delivered"))
+        order.refresh_from_db()
+        self.variant.refresh_from_db()
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_pending")
+        self.assertEqual(self.variant.stock, 10)
+        self.assertEqual(
+            StockMovement.objects.filter(
+                order=order, note="cod-sale:COD-MULTI-C"
+            ).count(),
+            0,
+        )
+        self.assertEqual(first.internal_note.count(MULTI_PARCEL_MARKER), 1)
+        self.assertEqual(second.internal_note.count(MULTI_PARCEL_MARKER), 0)
+        joined = "\n".join(logs.output)
+        self.assertIn("COD-MULTI-C", joined)
+        self.assertIn("COD-MULTI-D", joined)
