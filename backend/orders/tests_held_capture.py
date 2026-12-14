@@ -349,7 +349,14 @@ class VerifyHeldBindTests(WebhookTestCase):
         self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_HELDC1")
         _call_args = client_mock.refund.create.call_args
         self.assertEqual(
-            _call_args.args[0], {"payment_id": "pay_TEST9", "amount": 120050}
+            _call_args.args[0],
+            {
+                "payment_id": "pay_TEST9",
+                "amount": 120050,
+                "notes": {
+                    "refund_attempt": f"refund-{receipt.refund.pk}-order-{order.pk}"
+                },
+            },
         )
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
