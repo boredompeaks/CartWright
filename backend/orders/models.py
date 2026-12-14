@@ -92,6 +92,7 @@ ORDER_EVENT_TIMESTAMP_FIELDS = (
     "delivered_at",
     "cancelled_at",
     "refunded_at",
+    "coupon_capped_at",
 )
 
 # Gateway-owned columns (task: PR178-delta2): every legit writer stores them
@@ -339,6 +340,12 @@ class Order(models.Model):
     delivered_at = models.DateTimeField(null=True, blank=True)
     cancelled_at = models.DateTimeField(null=True, blank=True)
     refunded_at = models.DateTimeField(null=True, blank=True)
+    # wt38-delta1 (#236): written once at COD collection when the coupon
+    # was already at its limit and this redemption could not enter
+    # ``used_count``. The row stays keyed to the capped redemption so
+    # effective usage (used_count + capped rows) keeps counting it --
+    # notably after staff later raise ``usage_limit``.
+    coupon_capped_at = models.DateTimeField(null=True, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
 
