@@ -141,7 +141,9 @@ def make_order(**overrides):
         pincode="411001",
         total_amount=Decimal("1048.99"),
         status="confirmed",
-        payment_status="captured",
+        # F3: the default row is a COD order, so its honest money state is
+        # cod_pending - the only COD state the ship precondition admits.
+        payment_status="cod_pending",
         payment_method="cod",
     )
     fields.update(overrides)
@@ -1184,15 +1186,18 @@ class CheckoutHybridTests(CacheCleanTestCase):
             transport.last("/courier/serviceability/")["url"],
         )
 
-    def test_client_sent_cod_never_selects_cod_pricing(self):
-        # Devin SEC delta: order creation mints a PREPAID order, so a
-        # client-sent payment_method must not steer the shipping charge
-        # (a cheaper COD/static path must never discount a prepaid sale).
+    def test_client_sent_cod_selects_cod_pricing_via_validated_method(self):
+        # F3 supersedes the F2 premise (creation mints prepaid): checkout
+        # now mints COD orders, and the adapter quote's cod flag is derived
+        # server-side from the VALIDATED payment_method
+        # (_requested_payment_method in _resolve_adapter_amount), never a
+        # raw client flag. The COD snapshot must price off the cod-capable
+        # courier (82.50, wire cod=1), and the final total snapshots it.
         from orders.views.checkout import _price_delivery
 
         transport = FakeTransport([LOGIN_OK, SERVICEABLE])
         with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
-            _quote, amount, _mid, _code, _total = _price_delivery(
+            _quote, amount, _mid, _code, total = _price_delivery(
                 None,
                 {
                     "state": "Maharashtra",
@@ -1203,8 +1208,9 @@ class CheckoutHybridTests(CacheCleanTestCase):
                 None,
                 Decimal("500.00"),
             )
-        self.assertEqual(amount, Decimal("65.00"))
-        self.assertIn("cod=0", transport.last("/courier/serviceability/")["url"])
+        self.assertEqual(amount, Decimal("82.50"))
+        self.assertEqual(total, Decimal("582.50"))
+        self.assertIn("cod=1", transport.last("/courier/serviceability/")["url"])
 
     def test_resolved_variant_weight_is_the_quoted_weight(self):
         # Legacy product-only cart row: checkout resolves the variant for
