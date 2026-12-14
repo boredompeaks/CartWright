@@ -4,15 +4,14 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('products', '0023_products_weight_grams_productvariant_weight_grams'),
+        ("products", "0023_products_weight_grams_productvariant_weight_grams"),
     ]
 
     operations = [
         migrations.AddField(
-            model_name='products',
-            name='restock_cycle',
+            model_name="products",
+            name="restock_cycle",
             field=models.PositiveIntegerField(default=0),
         ),
     ]

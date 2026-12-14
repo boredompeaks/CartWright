@@ -409,9 +409,11 @@ class ConvertedCallSiteSchedulerTests(ApiTestCase):
                 "orders/views/guest_claim.py",
                 "orders/views/payment.py",
                 "orders/webhooks.py",
+                "products/models.py",
             ],
             "durable sites: lifecycle seam, browser verify, gateway hook, "
-            "refund settlement, return transitions and guest claim-code mail",
+            "refund settlement, return transitions, guest claim-code mail "
+            "and back-in-stock (#241)",
         )
 
     def _production_callers_of(self, method):
