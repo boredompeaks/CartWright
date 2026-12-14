@@ -301,6 +301,14 @@ ALLOWLIST.update(
         "the only credential.",
     )
 )
+ALLOWLIST.update(
+    _aliases(
+        "/api/shipping/webhooks/delhivery/",
+        "/api/v1/store/shipping/webhooks/delhivery/",
+        "Public: the carrier's x-delhivery-token header verified inside the "
+        "view is the only credential.",
+    )
+)
 
 # The three reviewed public shapes. A path may only be allowlisted when its
 # resolved permission set is one of these; anything else is an unreviewed gap,
