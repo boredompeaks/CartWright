@@ -3,4 +3,6 @@ Thank you for your order!
 Order number: {{ order.order_number }}
 Total: {{ order.total_amount }}
 
-Track your orders at {{ frontend_url }}/orders/
+{% if is_guest %}Track your order at {{ frontend_url }}/track-order using your order number and the guest token shown when you placed the order. If you lose that token, request a one-time claim code for this email to recover access.
+{% else %}Track your orders at {{ frontend_url }}/orders/
+{% endif %}
