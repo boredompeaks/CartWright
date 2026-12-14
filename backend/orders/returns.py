@@ -329,9 +329,14 @@ def refund_due_for_return(return_request):
             # order keeps the no-refund approval path (delta3).
             if settled > 0:
                 return True
-            if existing.failure_code == Refund.FailureCode.RECONCILE_REQUIRED:
+            if (
+                existing.failure_code == Refund.FailureCode.RECONCILE_REQUIRED
+                and existing.reconciled_absent_at is None
+            ):
                 # A possibly-moved attempt is never approved as "no refund
-                # due": the seam verifies it at the provider first.
+                # due": the seam verifies it at the provider first. A
+                # verified-absent attempt is resolved - at zero settled
+                # balance the return keeps the no-refund approval path.
                 return True
             return (
                 existing.failure_code == Refund.FailureCode.RESERVATION_EXPIRED
