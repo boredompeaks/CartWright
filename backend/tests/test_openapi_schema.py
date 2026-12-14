@@ -1,4 +1,4 @@
-"""S10: the staff-only, v1-only OpenAPI contract (config/urls.py schema routes).
+"""S10/S11: the staff-only, v1-only OpenAPI contract and its committed file.
 
 Hand-written oracles, derived from the URL tree and the owner-approved
 defaults (D7) -- not from captured generator output:
@@ -32,13 +32,25 @@ The hook unit test is the non-vacuity control for the v1 filter: fed a
 synthetic legacy+v1 endpoint list, it must keep only the v1 entries, so a
 filter that kept everything (or nothing) fails here rather than hiding
 inside the generated document.
+
+S11 adds the committed ``backend/docs/openapi.yaml``: it must parse, carry
+the same literal info/paths/security oracles as the live schema, and be
+byte-identical to a fresh generator run (the CI drift gate's comparison,
+mirrored in-process via a subprocess with ``PYTHONHASHSEED=0``). A tampered
+copy -- still valid YAML -- must fail that same byte comparison, so the
+gate cannot pass on a merely parseable file.
 """
 
+import difflib
+import os
 import re
+import subprocess
+import sys
 import tempfile
 from html.parser import HTMLParser
 from pathlib import Path
 
+import yaml
 from django.conf import settings
 from django.test import SimpleTestCase
 
@@ -47,6 +59,12 @@ from common.testing import ApiTestCase
 from config.openapi import only_v1_endpoints
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+COMMITTED_OPENAPI = BACKEND_DIR / "docs" / "openapi.yaml"
+HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
+# Measured at S11: the committed file carries 75 operations. A floor, not an
+# exact count, so legitimate additions never red this -- shrinkage does.
+OPERATION_FLOOR = 75
 
 SCHEMA_URL = "/api/v1/schema/"
 SWAGGER_URL = "/api/v1/schema/swagger-ui/"
@@ -322,3 +340,184 @@ class OnlyV1EndpointsHookTests(ApiTestCase):
                 "/api/v1/schema/",
             ],
         )
+
+
+class CommittedOpenApiFileTests(SimpleTestCase):
+    """S11: backend/docs/openapi.yaml -- committed, parseable, drift-free."""
+
+    # Literal operationIds for the sentinel paths, read off the generated
+    # document at S11. A rename here means the generator's naming changed,
+    # which a regenerated-client consumer would feel -- loud is correct.
+    SENTINEL_OPERATION_IDS = {
+        "/api/v1/store/products/": {
+            "get": "store_products_retrieve",
+            "post": "store_products_create",
+        },
+        "/api/v1/store/orders/checkout/": {"post": "store_orders_checkout_create"},
+        "/api/v1/account/login/": {"post": "account_login_create"},
+        "/api/v1/admin/orders/": {"get": "admin_orders_retrieve"},
+        "/api/v1/webhooks/razorpay/": {"post": "webhooks_razorpay_create"},
+        "/api/v1/schema/": {"get": "schema_retrieve"},
+    }
+
+    def _load_committed(self):
+        self.assertTrue(
+            COMMITTED_OPENAPI.is_file(),
+            f"missing committed schema: {COMMITTED_OPENAPI}",
+        )
+        return yaml.safe_load(COMMITTED_OPENAPI.read_text(encoding="utf-8"))
+
+    def _generate(self, directory):
+        """Fresh generator output, byte-for-byte the CI drift gate's input."""
+        target = Path(directory) / "openapi.yaml"
+        env = {**os.environ, "PYTHONHASHSEED": "0"}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(BACKEND_DIR / "manage.py"),
+                "spectacular",
+                "--color",
+                "--validate",
+                "--file",
+                str(target),
+            ],
+            cwd=BACKEND_DIR,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"spectacular failed:\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}",
+        )
+        return target.read_bytes()
+
+    def test_committed_file_parses_with_literal_info_v1_floor_and_sentinels(self):
+        document = self._load_committed()
+        self.assertEqual(document["openapi"], "3.0.3")
+        self.assertEqual(document["info"]["title"], "Cartwright API")
+        repo_version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertEqual(document["info"]["version"], repo_version)
+        self.assertIn("/api/v1/", document["info"]["description"])
+
+        paths = document["paths"]
+        self.assertGreaterEqual(
+            len(paths), PATH_FLOOR, f"only {len(paths)} committed paths"
+        )
+        self.assertTrue(
+            all(path.startswith("/api/v1/") for path in paths),
+            [path for path in paths if not path.startswith("/api/v1/")],
+        )
+        self.assertLessEqual(SENTINEL_PATHS, set(paths))
+        for path, operations in self.SENTINEL_OPERATION_IDS.items():
+            for method, operation_id in operations.items():
+                self.assertEqual(
+                    paths[path][method]["operationId"],
+                    operation_id,
+                    f"{method.upper()} {path}",
+                )
+        operation_count = sum(
+            1
+            for path_item in paths.values()
+            for method in path_item
+            if method.lower() in HTTP_METHODS
+        )
+        self.assertGreaterEqual(
+            operation_count,
+            OPERATION_FLOOR,
+            f"only {operation_count} committed operations",
+        )
+
+    def test_committed_file_carries_bearer_scheme_and_error_envelope(self):
+        document = self._load_committed()
+        schemes = document["components"]["securitySchemes"]
+        self.assertEqual(
+            schemes["jwtAuth"],
+            {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"},
+        )
+        self.assertEqual(
+            schemes["cookieAuth"],
+            {"type": "apiKey", "in": "cookie", "name": "sessionid"},
+        )
+        envelope = document["components"]["schemas"]["ErrorEnvelope"]
+        self.assertEqual(set(envelope["required"]), {"error", "code", "details"})
+        self.assertEqual(set(envelope["properties"]), {"error", "code", "details"})
+        self.assertEqual(envelope["properties"]["error"]["type"], "string")
+        self.assertEqual(envelope["properties"]["code"]["type"], "string")
+        self.assertEqual(envelope["properties"]["details"]["type"], "object")
+
+    def test_committed_file_is_byte_identical_to_generator_output(self):
+        committed = COMMITTED_OPENAPI.read_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            generated = self._generate(tmp)
+        if generated != committed:
+            diff = "\n".join(
+                list(
+                    difflib.unified_diff(
+                        committed.decode("utf-8", errors="replace").splitlines(),
+                        generated.decode("utf-8", errors="replace").splitlines(),
+                        fromfile="docs/openapi.yaml (committed)",
+                        tofile="docs/openapi.yaml (regenerated)",
+                        lineterm="",
+                    )
+                )[:80]
+            )
+            self.fail(
+                "committed docs/openapi.yaml has drifted from the generator; "
+                "regenerate it with `python manage.py spectacular --color "
+                f"--validate --file docs/openapi.yaml`.\nFirst diff lines:\n{diff}"
+            )
+
+    def test_tampered_copy_fails_the_same_byte_comparison(self):
+        committed = COMMITTED_OPENAPI.read_bytes()
+        tampered = committed.replace(
+            b"title: Cartwright API", b"title: Cartwright API DRIFTED", 1
+        )
+        # The tamper must actually bite, and must stay parseable: the gate
+        # under test is a byte diff, so a merely-invalid file would prove
+        # nothing about drift detection.
+        self.assertNotEqual(tampered, committed)
+        self.assertEqual(
+            yaml.safe_load(tampered.decode("utf-8"))["info"]["title"],
+            "Cartwright API DRIFTED",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            generated = self._generate(tmp)
+        self.assertNotEqual(
+            tampered,
+            generated,
+            "a tampered schema passed the drift comparison",
+        )
+        diff_lines = list(
+            difflib.unified_diff(
+                generated.decode("utf-8", errors="replace").splitlines(),
+                tampered.decode("utf-8", errors="replace").splitlines(),
+                lineterm="",
+            )
+        )
+        self.assertTrue(diff_lines, "unified diff of a tampered file was empty")
+        self.assertTrue(
+            any("Cartwright API DRIFTED" in line for line in diff_lines),
+            diff_lines[:20],
+        )
+
+    def test_ci_workflow_carries_the_drift_gate(self):
+        workflow = (
+            REPO_ROOT / ".github" / "workflows" / "backend-tests.yml"
+        ).read_text(encoding="utf-8")
+        # Exact step lines, not bare words: "PYTHONHASHSEED" and
+        # "--validate" also occur in this workflow's comments and error
+        # echoes, so loose substrings would keep passing after the env pin
+        # or the flag was deleted from the step that actually runs.
+        self.assertIn(
+            "- name: OpenAPI drift gate (committed docs/openapi.yaml)", workflow
+        )
+        self.assertIn('PYTHONHASHSEED: "0"', workflow)
+        self.assertIn(
+            'python manage.py spectacular --color --validate --file "${tmp}"',
+            workflow,
+        )
+        self.assertIn('if ! diff -u docs/openapi.yaml "${tmp}"; then', workflow)

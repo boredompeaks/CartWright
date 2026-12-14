@@ -25,6 +25,15 @@ in, and how to extend.
 ## API contracts
 
 - The endpoint-by-endpoint contract is [`backend/docs/api-contract.md`](backend/docs/api-contract.md).
+- The machine-readable v1 schema is the committed
+  [`backend/docs/openapi.yaml`](backend/docs/openapi.yaml), generated from the
+  code with `drf-spectacular`. The same schema is served live, staff-only, at
+  `/api/v1/schema/` with Swagger UI at `/api/v1/schema/swagger-ui/` and Redoc
+  at `/api/v1/schema/redoc/`. CI regenerates it and diffs it against the
+  committed file, so the file cannot silently go stale; regenerate it from
+  `backend/` with `python manage.py spectacular --color --validate --file docs/openapi.yaml`.
+  Permission, transaction and idempotency semantics are not in the schema --
+  `api-contract.md` above remains authoritative for those.
 - The design rationale is [`backend/docs/architecture.md`](backend/docs/architecture.md).
 - The current namespaced surface is `/api/v1/{store,account,admin,webhooks}/...`.
   The older `/api/...` paths remain aliases until the frontend base-URL cutover.
@@ -77,5 +86,8 @@ in, and how to extend.
 - Container: `ghcr.io/<owner>/<repo>-backend:vX.Y.Z` (see `RELEASING.md`).
 - CLI: `pip install cartwright-cli` (the PyPI name `cartwright` is already taken).
 - No SDK is published. The REST contract is the interface; generate a client from
-  it if you need one rather than depending on a hand-written wrapper.
+  the committed `backend/docs/openapi.yaml` (or the live staff-only
+  `/api/v1/schema/`) if you need one rather than depending on a hand-written
+  wrapper. Regenerate the file after any API change -- the CI drift gate
+  fails when it no longer matches the code.
 - Pre-1.0, minor versions may break; read `CHANGELOG.md` before upgrading.
