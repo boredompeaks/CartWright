@@ -6,7 +6,15 @@ defaults (D7) -- not from captured generator output:
 * access: the schema enumerates admin + webhook surface, so anonymous
   callers are challenged (401 -- JWT is the first authentication class, so
   it supplies the Bearer challenge) and authenticated non-staff callers
-  are refused (403); staff (``is_staff``) get 200 on the schema and UIs.
+  are refused (403); staff (``is_staff``) get 200 on the schema and UIs,
+  by admin session cookie (the browser path: ``SERVE_AUTHENTICATION``
+  recognises the Django session, which the DRF default chain's CSRF-gate
+  session class never authenticates) and by API JWT alike. Access tests
+  log in for real -- ``force_authenticate`` would skip both authenticators
+  and prove nothing about either path.
+* CSP: SECURE_CSP is self+nonce, so both UIs' inline initializer (and
+  inline style) must carry this response's nonce -- asserted against the
+  nonce in the response's own CSP header, or Swagger/Redoc render blank.
 * info: title is "Cartwright API"; version is the repo-root VERSION file.
 * paths: v1-only (every path under /api/v1/) with a count floor plus
   sentinel routes read off config/urls.py's four v1 families.
@@ -20,6 +28,7 @@ filter that kept everything (or nothing) fails here rather than hiding
 inside the generated document.
 """
 
+import re
 from pathlib import Path
 
 from django.conf import settings
@@ -44,6 +53,8 @@ SENTINEL_PATHS = {
     "/api/v1/schema/",
 }
 PATH_FLOOR = 50
+# The ApiTestCase factory password (common/testing.py defaults).
+TEST_PASSWORD = "S3cure-Passphrase!"
 
 
 class OpenApiAccessTests(ApiTestCase):
@@ -58,29 +69,65 @@ class OpenApiAccessTests(ApiTestCase):
                 res = client.get(url)
                 self.assertEqual(res.status_code, 401, res.content[:200])
 
-    def test_authenticated_non_staff_is_forbidden_on_schema_and_uis(self):
+    def test_authenticated_non_staff_session_is_forbidden_on_schema_and_uis(self):
         client = self.fresh_client()
-        client.force_authenticate(self.buyer)
+        self.assertTrue(client.login(username="openapi-buyer", password=TEST_PASSWORD))
         for url in (SCHEMA_URL, SWAGGER_URL, REDOC_URL):
             with self.subTest(url=url):
                 res = client.get(url)
                 self.assertEqual(res.status_code, 403, res.content[:200])
 
-    def test_staff_gets_the_schema(self):
+    def test_staff_session_gets_the_schema(self):
         client = self.fresh_client()
-        client.force_authenticate(self.staff)
+        self.assertTrue(client.login(username="openapi-staff", password=TEST_PASSWORD))
         res = client.get(SCHEMA_URL, HTTP_ACCEPT="application/json")
         self.assertEqual(res.status_code, 200, res.content[:200])
         self.assertIn("application/json", res["Content-Type"])
 
-    def test_staff_gets_both_uis_pointing_at_the_schema(self):
+    def test_staff_jwt_gets_the_schema(self):
         client = self.fresh_client()
-        client.force_authenticate(self.staff)
+        _res, token = self.api_login("openapi-staff", client=client)
+        self.assertIsNotNone(token, "staff JWT login failed")
+        res = client.get(SCHEMA_URL, HTTP_ACCEPT="application/json")
+        self.assertEqual(res.status_code, 200, res.content[:200])
+
+    def test_staff_session_gets_both_uis_pointing_at_the_schema(self):
+        client = self.fresh_client()
+        self.assertTrue(client.login(username="openapi-staff", password=TEST_PASSWORD))
         for url in (SWAGGER_URL, REDOC_URL):
             with self.subTest(url=url):
                 res = client.get(url)
                 self.assertEqual(res.status_code, 200, res.content[:200])
                 self.assertIn(b"/api/v1/schema/", res.content)
+
+    def test_both_uis_inline_script_and_style_carry_the_response_nonce(self):
+        client = self.fresh_client()
+        self.assertTrue(client.login(username="openapi-staff", password=TEST_PASSWORD))
+        # Swagger's initializer is inline by design; Redoc with the default
+        # (empty) settings renders no inline script -- only its inline
+        # style. Both must nonce whatever inline elements they do emit.
+        expects_inline_script = {SWAGGER_URL: True, REDOC_URL: False}
+        for url in (SWAGGER_URL, REDOC_URL):
+            with self.subTest(url=url):
+                res = client.get(url)
+                self.assertEqual(res.status_code, 200, res.content[:200])
+                csp = res.headers["Content-Security-Policy"]
+                match = re.search(r"'nonce-([^']+)'", csp)
+                self.assertIsNotNone(match, csp)
+                nonce_attr = f'nonce="{match.group(1)}"'
+                html = res.content.decode()
+                inline_scripts = [
+                    attrs
+                    for attrs in re.findall(r"<script([^>]*)>", html)
+                    if "src=" not in attrs
+                ]
+                inline_styles = re.findall(r"<style([^>]*)>", html)
+                self.assertEqual(
+                    bool(inline_scripts), expects_inline_script[url], html[:500]
+                )
+                self.assertTrue(inline_styles, "no inline style to nonce")
+                for attrs in inline_scripts + inline_styles:
+                    self.assertIn(nonce_attr, attrs)
 
 
 class OpenApiContentTests(ApiTestCase):
@@ -88,7 +135,9 @@ class OpenApiContentTests(ApiTestCase):
 
     def setUp(self):
         self.staff = self.make_staff("openapi-staff")
-        self.client.force_authenticate(self.staff)
+        self.assertTrue(
+            self.client.login(username="openapi-staff", password=TEST_PASSWORD)
+        )
 
     def _schema(self):
         if type(self)._schema_cache is None:
