@@ -131,6 +131,25 @@ class ShipmentAdmin(RoleAwareModelAdmin):
             kwargs["help_text"] = SHIPMENT_ORDER_HELP_TEXT
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        """Offer only active providers, plus this parcel's own if retired.
+
+        ``is_active`` is the provider retirement switch (the FK is PROTECT):
+        a retired row must not be newly selectable, but a parcel already
+        filed under it keeps its provider editable instead of being forced
+        to re-point. Adapter booking already requires an active row.
+        """
+        form = super().get_form(request, obj=obj, change=change, **kwargs)
+        provider_field = form.base_fields.get("provider")
+        if provider_field is not None:
+            providers = ShippingProvider.objects.filter(is_active=True)
+            if obj is not None and obj.provider_id:
+                providers = providers | ShippingProvider.objects.filter(
+                    pk=obj.provider_id
+                )
+            provider_field.queryset = providers
+        return form
+
     def save_model(self, request, obj, form, change):
         """Append the tracking event for this save, in the same transaction.
 
