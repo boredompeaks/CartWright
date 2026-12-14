@@ -350,6 +350,39 @@ class GuestConversionTests(GuestOrderRowTestBase):
         self.assertIsNone(order.user_id)
         self.assertEqual(order.guest_token, "legacy-guest-token-0001")
 
+    def test_two_guest_orders_sharing_a_key_convert_into_one_account(self):
+        # Devin #225-1: keys are scoped per owner namespace; conversion must
+        # not carry the guest key into the account namespace, where a second
+        # conversion would collide with the first import (500 every retry).
+        first = self.guest_post(idempotency_key="purchase-1", guest_email=GUEST_EMAIL)
+        self.assertEqual(first.status_code, 201, first.data)
+        other_guest = self.fresh_client()
+        self.seed_session_cart([(self.product, 2)], client=other_guest)
+        second = self.guest_post(
+            client=other_guest,
+            idempotency_key="purchase-1",
+            guest_email="other@example.com",
+        )
+        self.assertEqual(second.status_code, 201, second.data)
+
+        user = self.make_user("buyer")
+        self.api_login("buyer")
+        for placed in (first, second):
+            res = self._convert(self.client, placed.data["guest_token"])
+            self.assertEqual(res.status_code, 200, res.data)
+            self.assertEqual(res.data["id"], placed.data["id"])
+        converted = Order.objects.filter(user=user).order_by("pk")
+        self.assertEqual(
+            list(converted.values_list("id", flat=True)),
+            [first.data["id"], second.data["id"]],
+        )
+        self.assertEqual(
+            list(converted.values_list("idempotency_key", flat=True)), [None, None]
+        )
+        self.assertEqual(
+            AuditEvent.objects.filter(event_type="order.guest_converted").count(), 2
+        )
+
     def test_guest_checkout_replay_after_conversion_does_not_resurrect(self):
         # A real guest checkout mints the order; converting it spends the
         # token, and repeating the identical keyed guest submission from the
@@ -391,6 +424,27 @@ class GuestConversionTests(GuestOrderRowTestBase):
         )
         self.assertEqual(differing.status_code, 201, differing.data)
         self.assertNotEqual(differing.data["id"], order_id)
+
+    def test_replay_in_a_different_guest_namespace_mints_its_own_order(self):
+        # Devin #225-2: the converted-order guard is scoped to the guest
+        # email the order was minted under; the same key + identical purchase
+        # under another guest email is that namespace's own submission.
+        placed = self.guest_post(idempotency_key="purchase-9", guest_email=GUEST_EMAIL)
+        self.assertEqual(placed.status_code, 201, placed.data)
+        self.make_user("buyer")
+        self.api_login("buyer")
+        converted = self._convert(self.client, placed.data["guest_token"])
+        self.assertEqual(converted.status_code, 200, converted.data)
+
+        replay = self.guest.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(guest_email="gifts@example.com"),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="purchase-9",
+        )
+        self.assertEqual(replay.status_code, 201, replay.data)
+        self.assertNotEqual(replay.data["id"], placed.data["id"])
+        self.assertEqual(replay.data["guest_email"], "gifts@example.com")
 
 
 @tag("orders")
@@ -492,3 +546,71 @@ class GuestConversionRaceTests(TransactionTestCase):
         self.assertEqual(events.count(), 1)
         self.assertEqual(events.get().actor_id, users[winner_index].id)
         self.assertEqual(events.get().order_id, self.order.pk)
+
+    def test_a_conversion_committing_mid_claim_answers_the_uniform_400(self):
+        # Devin #225-3: the claim reads the guest order, then conversion
+        # commits before the token rotation. The rotation must match zero
+        # rows, roll the code spend back, and answer the uniform invalid
+        # body — never a 500 from the XOR constraint.
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL for two-connection contention")
+        from django.contrib.auth.models import User
+
+        user = User.objects.create_user(
+            "claimer", "claimer@example.com", "S3cure-Passphrase!"
+        )
+        code_row = GuestClaimCode.objects.create(
+            order=self.order,
+            code_hash=GuestClaimCode.hash_code("race-claim-vs-convert"),
+            expires_at=GuestClaimCode.expiry_from_now(),
+        )
+        original_consume = GuestClaimCode.consume
+        conversion_outcome = {}
+
+        def convert_first(row, code_hash, now):
+            def convert():
+                close_old_connections()
+                try:
+                    client = APIClient()
+                    client.force_authenticate(user)
+                    response = client.post(
+                        CONVERT_URL,
+                        {},
+                        format="json",
+                        **{TOKEN_HEADER: "race-convert-token"},
+                    )
+                    conversion_outcome["entry"] = (
+                        response.status_code,
+                        response.content,
+                    )
+                finally:
+                    connection.close()
+
+            thread = threading.Thread(target=convert)
+            thread.start()
+            thread.join(timeout=30)
+            assert not thread.is_alive(), "conversion thread hung"
+            return original_consume(row, code_hash, now)
+
+        with mock.patch.object(GuestClaimCode, "consume", convert_first):
+            claim = APIClient().post(
+                "/api/orders/guest/claim/",
+                {
+                    "order_number": self.order.order_number,
+                    "code": "race-claim-vs-convert",
+                },
+                format="json",
+            )
+
+        self.assertEqual(conversion_outcome["entry"][0], 200, conversion_outcome)
+        self.assertEqual(claim.status_code, 400, claim.data)
+        self.assertEqual(
+            claim.content,
+            b'{"error":"Invalid or expired claim code",'
+            b'"code":"validation_error","details":{}}',
+        )
+        code_row.refresh_from_db()
+        self.assertIsNone(code_row.consumed_at)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.user_id, user.id)
+        self.assertIsNone(self.order.guest_token)

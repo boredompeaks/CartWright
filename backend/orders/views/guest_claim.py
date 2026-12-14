@@ -230,7 +230,15 @@ def guest_claim(request):
         if not candidate.consume(digest, now):
             return _invalid_claim()
         new_token = secrets.token_urlsafe(32)
-        Order.objects.filter(pk=order.pk).update(guest_token=new_token)
+        # Conditional on still-guest: a conversion committed after the read
+        # above cleared the token, and rotating it back would violate the XOR
+        # constraint (a 500 oracle). Zero rows rolls the code spend back too.
+        rotated = Order.objects.filter(pk=order.pk, user__isnull=True).update(
+            guest_token=new_token
+        )
+        if not rotated:
+            transaction.set_rollback(True)
+            return _invalid_claim()
         order.guest_token = new_token
 
     logger.info("guest order %s token rotated via claim code", order.pk)
@@ -265,12 +273,21 @@ def guest_claim_account(request):
         # The rowcount gate is the race authority: exactly one concurrent
         # conversion's conditional UPDATE matches (guest_token still presented,
         # still user-less); the loser updates nothing and answers 404.
+        # The guest checkout key is cleared too: carried into the account
+        # namespace it could collide with the account's own keyed order (500
+        # on every retry) or hijack its replay lookup. The converted-order
+        # replay guard matches on session proof + email instead.
         updated = Order.objects.filter(
             pk=order.pk,
             guest_token=token,
             user__isnull=True,
             guest_email__gt="",
-        ).update(user=request.user, guest_email="", guest_token=None)
+        ).update(
+            user=request.user,
+            guest_email="",
+            guest_token=None,
+            idempotency_key=None,
+        )
         if not updated:
             raise NotFound("Order not found")
         AuditEvent.record(
@@ -283,4 +300,5 @@ def guest_claim_account(request):
         order.user = request.user
         order.guest_email = ""
         order.guest_token = None
+        order.idempotency_key = None
     return Response(OrderSerializer(order).data)

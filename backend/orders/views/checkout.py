@@ -154,6 +154,10 @@ IDEMPOTENCY_KEY_MAX_LENGTH = 128
 # the session cart so a retry from the same browser can prove it placed the
 # order without replaying the guest token; a fresh session cannot.
 GUEST_ORDER_SESSION_KEY = "guest_order_ids"
+# Beside the ids: the canonical guest email each placed order was minted
+# under, so a converted order (whose email column is cleared) can still be
+# matched to the guest namespace its keyed replay arrives in.
+GUEST_ORDER_EMAILS_SESSION_KEY = "guest_order_emails"
 GUEST_ORDER_SESSION_LIMIT = 20
 
 
@@ -895,7 +899,13 @@ def _remember_guest_order(request, order):
     placed = list(request.session.get(GUEST_ORDER_SESSION_KEY, []))
     if order.id not in placed:
         placed.append(order.id)
-        request.session[GUEST_ORDER_SESSION_KEY] = placed[-GUEST_ORDER_SESSION_LIMIT:]
+    emails = dict(request.session.get(GUEST_ORDER_EMAILS_SESSION_KEY, {}))
+    emails[str(order.id)] = order.guest_email
+    placed = placed[-GUEST_ORDER_SESSION_LIMIT:]
+    request.session[GUEST_ORDER_SESSION_KEY] = placed
+    request.session[GUEST_ORDER_EMAILS_SESSION_KEY] = {
+        str(pk): emails[str(pk)] for pk in placed if str(pk) in emails
+    }
 
 
 def _guest_replay_proof(user, request, order, cart):
@@ -1099,24 +1109,31 @@ def _replay_by_key(
 
     if user is None:
         # F6b: conversion clears the guest identity (guest_email/guest_token)
-        # the probes above key on, so an identical keyed replay of a converted
-        # order would otherwise mint a duplicate. The placing session's proof
-        # (the ids it recorded at checkout) plus a whole-purchase match names
-        # that converted submission; answer the uniform miss and disclose
-        # nothing. An account order merely sharing the key is another owner's
-        # independent submission and never matches here.
+        # and the checkout key the probes above key on, so an identical keyed
+        # replay of a converted order would otherwise mint a duplicate. The
+        # placing session's proof (ids + the guest email each was minted
+        # under) plus a whole-purchase match names that converted submission
+        # in this guest namespace; answer the uniform miss and disclose
+        # nothing. Another guest namespace, or an account order merely
+        # sharing the key, is an independent submission and never matches.
         placed_ids = (
             request.session.get(GUEST_ORDER_SESSION_KEY, [])
             if request is not None
             else []
         )
+        recorded_emails = (
+            request.session.get(GUEST_ORDER_EMAILS_SESSION_KEY, {})
+            if request is not None
+            else {}
+        )
+        submitted_email = owner.get("guest_email") if isinstance(owner, dict) else None
         converted_candidates = Order.objects.filter(
             pk__in=placed_ids,
-            idempotency_key=idempotency_key,
             user__isnull=False,
         ).prefetch_related("items")
         if any(
-            _same_purchase(candidate, cart_items, coupon, body)
+            recorded_emails.get(str(candidate.pk)) == submitted_email
+            and _same_purchase(candidate, cart_items, coupon, body)
             for candidate in converted_candidates
         ):
             return order_not_found()
