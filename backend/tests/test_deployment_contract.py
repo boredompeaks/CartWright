@@ -213,7 +213,7 @@ class ComposeOrchestrationTests(SimpleTestCase):
         self.assertIn("context: ./backend", self.code)
         # PR201-delta1: CARTWRIGHT_IMAGE override form, exact on all 3 app services.
         self.assertEqual(
-            self.code.count("image: ${CARTWRIGHT_IMAGE:-perfume-backend:latest}"), 3
+            self.code.count("image: ${CARTWRIGHT_IMAGE:-cartwright-backend:latest}"), 3
         )
 
     def test_database_service_is_postgres_with_a_pg_isready_healthcheck(self):
@@ -1591,5 +1591,5 @@ class MonitoringOverlayContractTests(SimpleTestCase):
         self.assertIn("streak=0", guard)
         override = read("docker-compose.guard.yml")
         self.assertEqual(
-            override.count("${CARTWRIGHT_IMAGE:-perfume-backend:latest}"), 3
+            override.count("${CARTWRIGHT_IMAGE:-cartwright-backend:latest}"), 3
         )

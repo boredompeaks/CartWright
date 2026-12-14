@@ -1,4 +1,4 @@
-name: perfume-tmpfs-test
+name: cartwright-tmpfs-test
 
 # Isolated by an invocation-unique project name in scripts/test-tmpfs.ps1.
 # This file has no env_file, production compose dependency, published port, or
