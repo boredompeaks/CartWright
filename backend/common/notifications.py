@@ -283,6 +283,9 @@ def _notify_order_paid(context):
             {
                 "order": order,
                 "frontend_url": settings.FRONTEND_URL,
+                # Guests have no account history; the template points them at
+                # the token-bound tracking form instead (never the token).
+                "is_guest": order.user_id is None,
             },
             order.pk,
         )

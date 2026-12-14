@@ -1097,6 +1097,30 @@ def _replay_by_key(
 
         return _checkout_response(replay, status.HTTP_200_OK)
 
+    if user is None:
+        # F6b: conversion clears the guest identity (guest_email/guest_token)
+        # the probes above key on, so an identical keyed replay of a converted
+        # order would otherwise mint a duplicate. The placing session's proof
+        # (the ids it recorded at checkout) plus a whole-purchase match names
+        # that converted submission; answer the uniform miss and disclose
+        # nothing. An account order merely sharing the key is another owner's
+        # independent submission and never matches here.
+        placed_ids = (
+            request.session.get(GUEST_ORDER_SESSION_KEY, [])
+            if request is not None
+            else []
+        )
+        converted_candidates = Order.objects.filter(
+            pk__in=placed_ids,
+            idempotency_key=idempotency_key,
+            user__isnull=False,
+        ).prefetch_related("items")
+        if any(
+            _same_purchase(candidate, cart_items, coupon, body)
+            for candidate in converted_candidates
+        ):
+            return order_not_found()
+
     return None
 
 
