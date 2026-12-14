@@ -13,14 +13,19 @@ from django.db import IntegrityError, transaction
 from django.db.models import F, Q
 from django.utils import timezone
 
+from cart.models import Cart
 from orders.events import notify_transition
-from orders.models import Order, OrderStatusEvent
+from orders.inventory import coupon_capture_eligible
+from orders.models import Coupon, Order, OrderStatusEvent
 from orders.state import (
+    PAYMENT_METHOD_COD,
     TRIGGER_ADMIN_CHANGE_FORM,
     fulfilment_for_status,
+    payment_transition_allowed,
     precondition_failures,
     transition_allowed,
 )
+from products.models import ProductVariant, StockMovement, products
 
 from .models import Shipment, ShipmentEvent, ShippingProvider
 from .parcel import build_parcel
@@ -147,6 +152,337 @@ SHIPMENT_STATUS_RANK = {
 }
 
 
+# F3 COD money outcomes, applied beside the order sync in the two carrier
+# scan writers below: the seam is the scan writers (not sync_order_status)
+# because only a carrier scan carries the core status that tells collected
+# from refused, and the admin's manual status writes stay untouched.
+COD_QC_HOLD_MARKER = "QC hold (COD exception, no auto-restock)"
+
+# task: PR216-delta1 -- multi-parcel COD is not supported: at most one
+# collectable parcel per order, so a second booking is refused and a scan
+# on pre-existing multi-parcel data parks instead of settling money.
+COD_MULTI_PARCEL_MARKER = "COD multi-parcel needs_attention"
+
+
+def _cod_collectable_shipments(order_id, exclude_pk=None):
+    """Parcels carrying a collectable snapshot (cod_amount set), oldest first."""
+    parcels = Shipment.objects.filter(order_id=order_id, cod_amount__isnull=False)
+    if exclude_pk is not None:
+        parcels = parcels.exclude(pk=exclude_pk)
+    return list(parcels.order_by("pk"))
+
+
+def _is_cod_order(order):
+    return order.payment_method == PAYMENT_METHOD_COD or (
+        order.payment_status or ""
+    ).startswith("cod_")
+
+
+def _refuse_second_cod_parcel(order, exclude_pk=None):
+    """task: PR216-delta1 -- log ERROR and return the parcel to refuse over."""
+    if not _is_cod_order(order):
+        return None
+    existing = _cod_collectable_shipments(order.pk, exclude_pk=exclude_pk)
+    if not existing:
+        return None
+    first = existing[0]
+    logger.error(
+        "Second COD parcel refused for order %s: parcel %s is already "
+        "collectable; multi-parcel COD is not supported",
+        order.pk,
+        first.tracking_number,
+    )
+    return first
+
+
+def _second_cod_error(order, first):
+    return CodAmountMismatch(
+        f"order {order.pk} already has COD parcel {first.tracking_number}; "
+        "second COD parcel refused"
+    )
+
+
+def _park_cod_multi_parcel(order, shipment, carrier_status, collectables):
+    """Flag the scanned parcel for staff; money and stock untouched.
+
+    Only the scanned row is written: sibling scans park their own row, and
+    writing a sibling the caller may already hold locked would invert the
+    lock order (order lock first here, shipment lock first in the writers).
+    """
+    awbs = ", ".join(parcel.tracking_number for parcel in collectables)
+    logger.error(
+        "COD order %s has %d collectable parcels (%s); %s scan parked %s, "
+        "money untouched",
+        order.pk,
+        len(collectables),
+        awbs,
+        carrier_status,
+        COD_MULTI_PARCEL_MARKER,
+    )
+    locked = Shipment.objects.select_for_update().get(pk=shipment.pk)
+    if COD_MULTI_PARCEL_MARKER in locked.internal_note:
+        return
+    line = f"{COD_MULTI_PARCEL_MARKER}: order {order.pk} parcels {awbs}"
+    locked.internal_note = "\n".join(
+        part for part in (locked.internal_note, line) if part
+    )
+    locked.save(update_fields=["internal_note", "updated_at"])
+
+
+def _set_cod_payment_status(order, target):
+    """Move a COD order's payment dimension along a declared FSM edge."""
+    if order.payment_status == target:
+        return
+    if not payment_transition_allowed(order.payment_status, target):
+        return
+    order.payment_status = target
+    order.save(update_fields=["payment_status", "updated_at"])
+
+
+def _restock_cod_rto_intact(shipment, order):
+    """Return RTO units to stock exactly once per shipment.
+
+    Only units the ledger shows actually sold (a SALE movement for this
+    order) come back: COD dispatch deducts through that same sale ledger
+    where it happened, and adding back units never deducted would invent
+    stock. The deterministic note is the idempotency key a webhook or poll
+    replay probes before any second adjustment.
+    """
+    note = f"cod-rto:{shipment.tracking_number}"
+    if StockMovement.objects.filter(
+        order=order, reason=StockMovement.Reason.RETURNED, note=note
+    ).exists():
+        return
+    sale_groups: dict[tuple[int, int | None], int] = {}
+    for movement in StockMovement.objects.filter(
+        order=order, reason=StockMovement.Reason.SALE
+    ).order_by("pk"):
+        key = (movement.product_id, movement.variant_id)
+        sale_groups[key] = sale_groups.get(key, 0) + (-movement.delta)
+    for (product_id, variant_id), quantity in sorted(
+        sale_groups.items(), key=lambda item: (item[0][0], item[0][1] or 0)
+    ):
+        if quantity <= 0:
+            continue
+        variant = (
+            ProductVariant.objects.filter(pk=variant_id).first()
+            if variant_id is not None
+            else None
+        )
+        products.objects.get(pk=product_id).adjust_stock(
+            None,
+            quantity,
+            StockMovement.Reason.RETURNED,
+            note,
+            variant=variant,
+            order=order,
+        )
+
+
+def _flag_cod_qc_hold(shipment):
+    """Mark an exception parcel for manual QC on its existing note field."""
+    locked = Shipment.objects.select_for_update().get(pk=shipment.pk)
+    if COD_QC_HOLD_MARKER in locked.internal_note:
+        return
+    locked.internal_note = "\n".join(
+        part for part in (locked.internal_note, COD_QC_HOLD_MARKER) if part
+    )
+    locked.save(update_fields=["internal_note", "updated_at"])
+
+
+def _decrement_cod_sale_stock(order, shipment):
+    """Decrement sold units at collection, once per shipment (note-probed).
+
+    Mirrors the prepaid sale ledger shape (one SALE row per
+    product/variant group) without ``commit_order_sale``: its eligibility
+    refusals must never roll back a scan that already happened at the
+    door, so a failure here is logged at ERROR and the collection stands.
+    The deterministic note is the idempotency key a poll/webhook replay
+    probes before any second decrement.
+    """
+    note = f"cod-sale:{shipment.tracking_number}"
+    groups: dict[tuple[int, int | None], int] = {}
+    for item in order.items.all().order_by("pk"):
+        if item.product_id is None:
+            # The product was deleted after dispatch (OrderItem.product is
+            # SET_NULL): its units cannot be ledgered, and a None key must
+            # never reach the sort against numeric product ids.
+            logger.warning(
+                "COD collection decrement skipped deleted-product line "
+                "item %s on order %s (shipment %s)",
+                item.pk,
+                order.pk,
+                shipment.tracking_number,
+            )
+            continue
+        key = (item.product_id, item.variant_id)
+        groups[key] = groups.get(key, 0) + item.quantity
+    # Per-group probe + per-group failure isolation: one short group logs
+    # and is skipped, later groups still decrement, and a replay retries
+    # only the groups the ledger does not yet show for this shipment.
+    for (product_id, variant_id), quantity in sorted(
+        groups.items(), key=lambda item: (item[0][0], item[0][1] or 0)
+    ):
+        if StockMovement.objects.filter(
+            order=order,
+            reason=StockMovement.Reason.SALE,
+            note=note,
+            product_id=product_id,
+            variant_id=variant_id,
+        ).exists():
+            continue
+        variant = (
+            ProductVariant.objects.filter(pk=variant_id).first()
+            if variant_id is not None
+            else None
+        )
+        try:
+            products.objects.get(pk=product_id).adjust_stock(
+                None,
+                -quantity,
+                StockMovement.Reason.SALE,
+                note,
+                variant=variant,
+                order=order,
+            )
+        except Exception:
+            logger.exception(
+                "COD collection stock decrement failed for order %s "
+                "(shipment %s, product %s variant %s); collection stands, "
+                "stock needs review",
+                order.pk,
+                shipment.tracking_number,
+                product_id,
+                variant_id,
+            )
+
+
+def _record_cod_collection_side_effects(order, shipment):
+    """The sale-commit bookkeeping collection owes and capture normally pays.
+
+    ``commit_order_sale`` cannot run here (its stock/coupon eligibility
+    refusals would roll back a scan that already happened at the door), so
+    collection records the facts that are already true: units sold
+    (decremented, logged-not-raised), the coupon slot redeemed, and the
+    linked cart's ordered lines consumed. Runs only on the
+    cod_pending->cod_collected transition, so replays cannot recount,
+    re-empty, or re-decrement.
+    """
+    _decrement_cod_sale_stock(order, shipment)
+    if order.coupon_id is not None:
+        coupon = Coupon.objects.select_for_update().get(pk=order.coupon_id)
+        # Re-ask prepaid's own eligibility (window + slot) at collection:
+        # the checkout hold lapsed days ago, so a slot another order took
+        # makes this redemption over-limit. The count still lands (the
+        # sale happened - audit truth) but the breach is flagged at ERROR
+        # for ops; collection and money never block on it.
+        over_limit = not coupon_capture_eligible(coupon, order)
+        coupon.used_count += 1
+        coupon.save(update_fields=["used_count"])
+        if over_limit:
+            logger.error(
+                "COD collection for order %s redeemed coupon %s beyond "
+                "its limit or window; used_count now %s (operator review)",
+                order.pk,
+                coupon.code,
+                coupon.used_count,
+            )
+    linked_cart = Cart.objects.filter(order=order).first()
+    if linked_cart is not None:
+        # Consume only the ordered lines: the cart stayed live between
+        # COD checkout and delivery, so anything the buyer added since
+        # must survive collection (prepaid's blanket empty is safe only
+        # because capture follows checkout by minutes, not days).
+        owed: dict[tuple[int, int | None], int] = {}
+        for item in order.items.all():
+            key = (item.product_id, item.variant_id)
+            owed[key] = owed.get(key, 0) + item.quantity
+        for cart_item in linked_cart.items.all().order_by("pk"):
+            key = (cart_item.product_id, cart_item.variant_id)
+            if cart_item.variant_id is None:
+                # A legacy cart line carries no variant; checkout resolved
+                # it onto the order line's variant, so it consumes from
+                # the owed entry for its product (exact-None first).
+                key = next(
+                    (
+                        candidate
+                        for candidate in sorted(
+                            owed,
+                            key=lambda candidate: (candidate[0], candidate[1] or 0),
+                        )
+                        if candidate[0] == cart_item.product_id and owed[candidate] > 0
+                    ),
+                    key,
+                )
+            remaining = owed.get(key, 0)
+            if remaining <= 0:
+                continue
+            if cart_item.quantity <= remaining:
+                owed[key] = remaining - cart_item.quantity
+                cart_item.delete()
+            else:
+                cart_item.quantity -= remaining
+                cart_item.save(update_fields=["quantity"])
+                owed[key] = 0
+
+
+def _apply_cod_scan_outcome(shipment, carrier_status):
+    """COD money follows the carrier word, honestly and recoverably.
+
+    Delivered collects (the carrier took the cash on that scan, whatever
+    the fulfilment sync decided). RTO refuses and restocks intact units -
+    unless an earlier exception flagged the parcel QC, in which case the
+    returning goods are for manual inspection, never auto-restock.
+    Exception alone moves no money: F1 ranks it recoverable (a failed
+    attempt can redeliver and collect), so it only raises the QC flag.
+    Prepaid orders are untouched.
+    """
+    order = Order.objects.select_for_update().get(pk=shipment.order_id)
+    if order.payment_method != PAYMENT_METHOD_COD:
+        return
+    if order.status == "cancelled":
+        # A cancelled order never settles money, whatever its parcels do:
+        # a booking cancelled too late can still be delivered by the
+        # carrier, and collecting against a cancelled sale would be a lie.
+        return
+    # Split orders settle only on the parcel that carries the collection:
+    # a cod_amount=None parcel of a multi-parcel order never moves COD
+    # money (single-parcel/manual parcels keep the settled-by-scan rule).
+    if shipment.cod_amount is None and (
+        Shipment.objects.filter(order_id=order.pk).count() > 1
+    ):
+        return
+    # task: PR216-delta1 -- 2+ collectable parcels: park, never settle cash
+    # on a guess (an RTO would poison a later collection and vice versa).
+    if carrier_status in ("delivered", "rto") and shipment.cod_amount is not None:
+        collectables = _cod_collectable_shipments(order.pk)
+        if len(collectables) > 1:
+            _park_cod_multi_parcel(order, shipment, carrier_status, collectables)
+            return
+    if carrier_status == "delivered":
+        was_pending = order.payment_status == "cod_pending"
+        _set_cod_payment_status(order, "cod_collected")
+        if was_pending and order.payment_status == "cod_collected":
+            _record_cod_collection_side_effects(order, shipment)
+        return
+    if carrier_status == "exception":
+        _flag_cod_qc_hold(shipment)
+        return
+    if carrier_status != "rto":
+        return
+    _set_cod_payment_status(order, "cod_refused")
+    if order.payment_status != "cod_refused":
+        return
+    note = (
+        Shipment.objects.filter(pk=shipment.pk)
+        .values_list("internal_note", flat=True)
+        .first()
+        or ""
+    )
+    if COD_QC_HOLD_MARKER not in note:
+        _restock_cod_rto_intact(shipment, order)
+
+
 def _provider_row_for_adapter(adapter):
     """The active ``ShippingProvider`` row an adapter books under, or None."""
     code = getattr(adapter, "code", None)
@@ -174,6 +510,10 @@ def book_shipment(order, adapter):
     parcel = build_parcel(order)
     if parcel.cod_amount is not None:
         validate_cod_collectable(order, parcel.cod_amount)
+    # task: PR216-delta1 -- refuse before the carrier mints a second AWB.
+    first_cod = _refuse_second_cod_parcel(order)
+    if first_cod is not None:
+        raise _second_cod_error(order, first_cod)
     record = adapter.book_shipment(order=order, parcel=parcel)
     if not record.awb:
         raise ValueError("adapter returned a booking with no AWB")
@@ -183,6 +523,10 @@ def book_shipment(order, adapter):
         ).first()
         if existing is not None:
             return existing
+        # task: PR216-delta1 -- re-check under the write lock (booking race).
+        first_cod = _refuse_second_cod_parcel(order)
+        if first_cod is not None:
+            raise _second_cod_error(order, first_cod)
         # Provider.name (100) can exceed Shipment.carrier (60): file the
         # display name at the column's own width so a valid provider books.
         carrier_width = Shipment._meta.get_field("carrier").max_length
@@ -224,9 +568,27 @@ def sync_shipment_tracking(shipment, adapter):
                 break
             target = SHIPMENT_STATUS_FOR_CARRIER[scan.status]
             if target == locked.status:
+                # A parcel staff already marked EXCEPTION still owes its
+                # carrier outcome: rto/exception scans apply COD money even
+                # though no shipment event is appended (all outcome helpers
+                # are replay-guarded, so a true replay is a no-op).
+                if scan.status in ("rto", "exception"):
+                    _apply_cod_scan_outcome(locked, scan.status)
                 continue
             if SHIPMENT_STATUS_RANK[target] < SHIPMENT_STATUS_RANK[locked.status]:
                 continue
+            # Poll mirror of the webhook's stepwise guard: a delivered
+            # scan arriving before any transit step walks the order
+            # confirmed -> shipped -> delivered instead of stranding a
+            # delivered parcel (and, for COD, collected cash) on a
+            # confirmed order the machine cannot advance past shipped.
+            if (
+                target == Shipment.Status.DELIVERED
+                and SHIPMENT_STATUS_RANK[locked.status]
+                < SHIPMENT_STATUS_RANK[Shipment.Status.IN_TRANSIT]
+            ):
+                appended.append(_apply_scan_step(locked, Shipment.Status.IN_TRANSIT))
+                shipment.status = locked.status
             previous = locked.status
             locked.status = target
             locked.save(update_fields=["status", "updated_at"])
@@ -243,6 +605,7 @@ def sync_shipment_tracking(shipment, adapter):
             # confirmed -> shipped -> delivered, so each appended scan
             # syncs before the next one lands.
             sync_order_status(shipment)
+            _apply_cod_scan_outcome(locked, scan.status)
         shipment.status = locked.status
     return appended
 
@@ -261,6 +624,10 @@ def append_carrier_scan(shipment, scan):
             return None
         target = SHIPMENT_STATUS_FOR_CARRIER[scan.status]
         if target == locked.status:
+            # Same already-EXCEPTION rule as the polling writer: the
+            # carrier outcome still applies to COD money (replay-guarded).
+            if scan.status in ("rto", "exception"):
+                _apply_cod_scan_outcome(locked, scan.status)
             return None
         if SHIPMENT_STATUS_RANK[target] < SHIPMENT_STATUS_RANK[locked.status]:
             return None
@@ -278,6 +645,7 @@ def append_carrier_scan(shipment, scan):
             _apply_scan_step(locked, Shipment.Status.IN_TRANSIT)
         event = _apply_scan_step(locked, target)
         shipment.status = locked.status
+        _apply_cod_scan_outcome(locked, scan.status)
         return event
 
 
@@ -542,6 +910,12 @@ def create_booking_intent(order, adapter, provider):
     if existing is not None:
         return existing, False
     parcel = build_parcel(order)
+    # task: PR216-delta1 -- no second collectable intent; the hook enqueues
+    # only on creation, so returning the live parcel books nothing new.
+    if parcel.cod_amount is not None:
+        first_cod = _refuse_second_cod_parcel(order)
+        if first_cod is not None:
+            return first_cod, False
     carrier_width = Shipment._meta.get_field("carrier").max_length
     try:
         with transaction.atomic():
@@ -584,6 +958,13 @@ def book_intent_shipment(shipment, adapter):
     """
     if not claim_booking_intent(shipment, adapter):
         raise BookingClaimLost(f"shipment {shipment.pk} already claimed/parked")
+    # task: PR216-delta1 -- a second collectable intent parks needs_attention
+    # before any carrier call, instead of minting a second COD AWB.
+    first_cod = _refuse_second_cod_parcel(shipment.order, exclude_pk=shipment.pk)
+    if first_cod is not None:
+        error = _second_cod_error(shipment.order, first_cod)
+        mark_booking_needs_attention(shipment, adapter, error)
+        raise error
     try:
         provider = _provider_row_for_adapter(adapter)
         if provider is None:

@@ -80,7 +80,11 @@ from .provider import (
     ProviderUnavailable,
     get_provider_adapter,
 )
-from .state import payment_transition_allowed
+from .state import (
+    COD_PAYMENT_STATUSES,
+    PAYMENT_METHOD_COD,
+    payment_transition_allowed,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -360,6 +364,20 @@ def reserve_refund(
             order = Order.objects.select_for_update().get(id=order_id)
         except Order.DoesNotExist:
             raise RefundRefused("Order not found", code="not_found")
+
+        # F3: COD money never touched the gateway - cod_pending captured
+        # nothing and cod_collected was cash at the door - so the gateway
+        # refund seam refuses both before any balance arithmetic. This is
+        # the sole admission path, so returns/admin/API all stop here.
+        if (
+            order.payment_method == PAYMENT_METHOD_COD
+            or order.payment_status in COD_PAYMENT_STATUSES
+        ):
+            raise RefundRefused(
+                "Cash on delivery orders cannot be refunded through the "
+                "payment gateway",
+                code="invalid",
+            )
 
         # This order's refund rows, locked beside the order row, and
         # materialized because that is what makes the lock take effect.
