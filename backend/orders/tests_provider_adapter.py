@@ -47,6 +47,7 @@ from orders.provider import (
     RefundRecord,
     confirm_payment,
     get_provider_adapter,
+    list_refunds_for_payment,
     validate_payment,
 )
 from orders.tests import OrderTestBase
@@ -533,6 +534,88 @@ class RazorpayAdapterFakeSdkTests(SimpleTestCase):
                 self.assertEqual(
                     str(caught.exception), "gateway refund response carried no id"
                 )
+
+    def test_list_refunds_for_payment_pages_until_a_short_page(self):
+        first_page = [
+            {
+                "id": f"rfnd_{index:03d}",
+                "payment_id": "pay_1",
+                "amount": 100,
+                "currency": "INR",
+                "status": "processed",
+            }
+            for index in range(100)
+        ]
+        last = {
+            "id": "rfnd_last",
+            "payment_id": "pay_1",
+            "amount": 100,
+            "currency": "INR",
+            "status": "processed",
+        }
+        self.client.payment.fetch_multiple_refund.side_effect = [
+            {"items": first_page},
+            {"items": [last]},
+        ]
+        with override_settings(RAZORPAY_TIMEOUT=7):
+            records = self.adapter.list_refunds_for_payment("pay_1")
+        self.assertEqual(len(records), 101)
+        self.assertEqual(records[0].id, "rfnd_000")
+        self.assertEqual(records[-1].id, "rfnd_last")
+        self.assertEqual(
+            self.client.payment.fetch_multiple_refund.call_args_list,
+            [
+                mock.call("pay_1", {"count": 100, "skip": 0}, timeout=7),
+                mock.call("pay_1", {"count": 100, "skip": 100}, timeout=7),
+            ],
+        )
+
+    def test_list_refunds_for_payment_fails_closed_on_unreadable_answers(self):
+        for response in ({}, {"items": "nope"}, ["not", "a", "dict"]):
+            with self.subTest(response=response):
+                self.client.payment.fetch_multiple_refund.side_effect = None
+                self.client.payment.fetch_multiple_refund.return_value = response
+                with self.assertRaises(ProviderUnavailable) as caught:
+                    self.adapter.list_refunds_for_payment("pay_1")
+                self.assertEqual(
+                    str(caught.exception), "non-list gateway refunds response"
+                )
+        self.client.payment.fetch_multiple_refund.return_value = {"items": [{}]}
+        with self.assertRaises(ProviderUnavailable) as caught:
+            self.adapter.list_refunds_for_payment("pay_1")
+        self.assertEqual(
+            str(caught.exception),
+            "gateway refund listing carried an item without an id",
+        )
+
+    def test_list_refunds_for_payment_translates_sdk_errors(self):
+        self.client.payment.fetch_multiple_refund.side_effect = (
+            razorpay.errors.ServerError("boom")
+        )
+        with self.assertRaises(ProviderUnavailable) as caught:
+            self.adapter.list_refunds_for_payment("pay_1")
+        self.assertEqual(str(caught.exception), "ServerError: boom")
+
+    def test_list_refunds_for_payment_refuses_an_endless_listing(self):
+        self.client.payment.fetch_multiple_refund.return_value = {
+            "items": [{"id": "rfnd_x"}] * 100
+        }
+        with self.assertRaises(ProviderUnavailable) as caught:
+            self.adapter.list_refunds_for_payment("pay_1")
+        self.assertEqual(
+            str(caught.exception), "gateway refund listing exceeded the page cap"
+        )
+        self.assertEqual(self.client.payment.fetch_multiple_refund.call_count, 50)
+
+    def test_list_helper_fails_closed_without_the_optional_seam(self):
+        class _NoList:
+            pass
+
+        with self.assertRaises(ProviderUnavailable) as caught:
+            list_refunds_for_payment(_NoList(), "pay_1")
+        self.assertEqual(
+            str(caught.exception), "adapter cannot list refunds for a payment"
+        )
 
     def test_verify_webhook_signature_accepts_only_the_exact_digest(self):
         body = b'{"event":"payment.captured"}'

@@ -48,8 +48,11 @@ class PaymentEventDedupBackfillTests(TransactionTestCase):
         self.assertIn(("orders", "0034_refund_claim_token"), graph.nodes)
         self.assertIn(("orders", "0035_held_for_refund_at"), graph.nodes)
         self.assertIn(("orders", "0036_cod_payment_states"), graph.nodes)
+        self.assertIn(("orders", "0037_refund_gateway_attempted_at"), graph.nodes)
         orders_leaves = [node for node in graph.leaf_nodes() if node[0] == "orders"]
-        self.assertEqual(orders_leaves, [("orders", "0036_cod_payment_states")])
+        self.assertEqual(
+            orders_leaves, [("orders", "0037_refund_gateway_attempted_at")]
+        )
 
     def test_backfill_keys_pre113_rows_so_redelivery_dedups(self):
         graph = MigrationLoader(connection).graph
