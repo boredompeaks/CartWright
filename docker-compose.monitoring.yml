@@ -302,7 +302,7 @@ services:
 
   redis-exporter:
     <<: *base
-    image: oliver006/redis_exporter:v1.67.0@sha256:120f7ec77293459ccfdad66bb1db75ab72e8bfeab99f58b1cc2564cadcd7a9e7
+    image: oliver006/redis_exporter:v1.100.0@sha256:726d1dfe7f19aba7118541081a4991e367f6e6fda012756ab3cea3a3a9852ea9
     profiles: [full]
     user: "59000:59000"
     deploy:
