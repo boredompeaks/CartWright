@@ -1292,6 +1292,26 @@ def monitoring_alerts():
     return rules
 
 
+# task: monitoring-pin-contract - #217 added @sha256 digests after the tag;
+# the tag precedes "@", so rsplit(":") read the digest hex as the tag.
+def parse_monitoring_image(image):
+    name_tag, at, digest = image.partition("@")
+    digest_value = None
+    if at:
+        if not digest.startswith("sha256:"):
+            return None
+        digest_value = digest.removeprefix("sha256:")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest_value):
+            return None
+    colon = name_tag.rfind(":", name_tag.rfind("/") + 1)
+    if colon <= 0:
+        return None
+    name, tag = name_tag[:colon], name_tag[colon + 1 :]
+    if not re.fullmatch(r"v?\d+\.\d+\.\d+", tag):
+        return None
+    return name, tag, digest_value
+
+
 class MonitoringOverlayContractTests(SimpleTestCase):
     def setUp(self):
         self.doc = monitoring_compose()
@@ -1357,17 +1377,17 @@ class MonitoringOverlayContractTests(SimpleTestCase):
                 self.assertIn("no-new-privileges:true", svc.get("security_opt", []))
 
     def test_every_image_is_an_explicit_version_pin_and_netdata_runs_as_itself(self):
-        # PR203-delta1: floating tags (stable/latest/major-only :1) slipped
-        # past every pin here; netdata as root under cap_drop ALL crash-loops
+        # PR203-delta1: floating tags slipped past; netdata as root crash-loops
         # on a fresh netdata-owned volume (verified live as 201:201).
+        pins = {}
         for name, svc in self.services.items():
             with self.subTest(service=name):
                 image = svc.get("image", "")
-                tag = image.rsplit(":", 1)[-1].split("@")[0]
-                self.assertRegex(
-                    tag,
-                    r"^v?\d+\.\d+\.\d+$",
-                    f"{name} image {image!r} is not an explicit version pin",
+                pins[name] = parse_monitoring_image(image)
+                self.assertIsNotNone(
+                    pins[name],
+                    f"{name} image {image!r} is not an explicit version pin "
+                    "(name:vX.Y.Z[@sha256:<64 lowercase hex>])",
                 )
         self.assertEqual(self.services["netdata"].get("user"), "201:201")
         # PR203-delta2: no docker.sock mount -- 201:201 cannot read the
@@ -1380,12 +1400,29 @@ class MonitoringOverlayContractTests(SimpleTestCase):
         readme = read("monitoring/README.md")
         self.assertNotIn("root-equivalent", readme)
         self.assertIn("Cadvisor covers container metrics", readme)
+        self.assertIsNotNone(pins["netdata"])
+        self.assertEqual(pins["netdata"][:2], ("netdata/netdata", "v2.13.0"))
+        self.assertIsNotNone(pins["uptime-kuma"])
+        self.assertEqual(pins["uptime-kuma"][:2], ("louislam/uptime-kuma", "1.23.17"))
+
+    def test_monitoring_image_pin_rejects_tagless_floating_and_bad_digests(self):
+        digest = "a" * 64
+        for fixture in (
+            "netdata/netdata:latest",
+            "netdata/netdata:2",
+            f"netdata/netdata@sha256:{digest}",
+            f"netdata/netdata:v2.13.0@sha256:{'A' * 64}",
+            "netdata/netdata:v2.13.0@sha256:short",
+        ):
+            with self.subTest(image=fixture):
+                self.assertIsNone(parse_monitoring_image(fixture), fixture)
         self.assertEqual(
-            self.services["netdata"].get("image"), "netdata/netdata:v2.13.0"
+            parse_monitoring_image("netdata/netdata:v2.13.0"),
+            ("netdata/netdata", "v2.13.0", None),
         )
         self.assertEqual(
-            self.services["uptime-kuma"].get("image"),
-            "louislam/uptime-kuma:1.23.17",
+            parse_monitoring_image(f"netdata/netdata:v2.13.0@sha256:{digest}"),
+            ("netdata/netdata", "v2.13.0", digest),
         )
 
     def test_persistence_bounds_and_network_shape(self):
