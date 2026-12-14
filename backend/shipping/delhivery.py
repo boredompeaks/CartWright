@@ -328,7 +328,9 @@ class DelhiveryAdapter:
             "Authorization": f"Token {token}",
             "Accept": "application/json",
             "Content-Type": (
-                "application/x-www-form-urlencoded" if form is not None else "application/json"
+                "application/x-www-form-urlencoded"
+                if form is not None
+                else "application/json"
             ),
         }
 
@@ -348,7 +350,9 @@ class DelhiveryAdapter:
             timeout=self._timeout(),
         )
 
-    def _require_success(self, status, body, *, refused_statuses=(), ambiguous_5xx=False):
+    def _require_success(
+        self, status, body, *, refused_statuses=(), ambiguous_5xx=False
+    ):
         if status in refused_statuses:
             raise ShippingProviderRefused(
                 f"delhivery refused the request (status {status})"
@@ -387,9 +391,7 @@ class DelhiveryAdapter:
 
     def _quote_price(self, pincode, weight_grams, cod=False):
         """Cached estimate price; only a priced (successful) fetch is cached."""
-        key = quote_cache_key(
-            pincode, weight_grams, cod, origin=self._pickup_pincode()
-        )
+        key = quote_cache_key(pincode, weight_grams, cod, origin=self._pickup_pincode())
         try:
             cached = self._cache_backend.get(key)
         except Exception:
@@ -583,15 +585,15 @@ class DelhiveryAdapter:
     def parse_webhook(self, payload):
         if not isinstance(payload, dict):
             raise ShippingProviderRefused("delhivery webhook payload must be an object")
-        shipment = payload.get("Shipment") if isinstance(payload.get("Shipment"), dict) else {}
+        shipment = (
+            payload.get("Shipment") if isinstance(payload.get("Shipment"), dict) else {}
+        )
         status_block = (
             shipment.get("Status") if isinstance(shipment.get("Status"), dict) else {}
         )
         awb = shipment.get("AWB") or payload.get("waybill") or payload.get("AWB")
         label = (
-            status_block.get("Status")
-            or payload.get("status")
-            or payload.get("Scan")
+            status_block.get("Status") or payload.get("status") or payload.get("Scan")
         )
         occurred = status_block.get("StatusDateTime") or payload.get("Status DateTime")
         location = (
@@ -629,9 +631,7 @@ def _parse_serviceability(body, cod=False):
         return ServiceabilityResult(serviceable=False, cod_available=False)
     if cod and not cod_ok:
         return ServiceabilityResult(serviceable=False, cod_available=False)
-    return ServiceabilityResult(
-        serviceable=True, cod_available=cod_ok, eta_days=None
-    )
+    return ServiceabilityResult(serviceable=True, cod_available=cod_ok, eta_days=None)
 
 
 def _parse_quote_price(body):
@@ -681,7 +681,9 @@ def _parse_tracking_scans(body):
     for raw in raw_scans:
         if not isinstance(raw, dict):
             continue
-        detail = raw.get("ScanDetail") if isinstance(raw.get("ScanDetail"), dict) else {}
+        detail = (
+            raw.get("ScanDetail") if isinstance(raw.get("ScanDetail"), dict) else {}
+        )
         # Pre-pickup scans carry no lifecycle move (see PRE_PICKUP_STATUSES):
         # skipping them here keeps a manifested parcel cancellable until
         # Delhivery actually collects it.
@@ -695,10 +697,14 @@ def _parse_tracking_scans(body):
             )
         )
     if not scans:
-        status_block = shipment.get("Status") if isinstance(shipment.get("Status"), dict) else {}
-        if status_block.get("Status") and _normalize_status_label(
+        status_block = (
+            shipment.get("Status") if isinstance(shipment.get("Status"), dict) else {}
+        )
+        if (
             status_block.get("Status")
-        ) not in PRE_PICKUP_STATUSES:
+            and _normalize_status_label(status_block.get("Status"))
+            not in PRE_PICKUP_STATUSES
+        ):
             scans.append(
                 CarrierScan(
                     status=map_carrier_status(status_block.get("Status")),
