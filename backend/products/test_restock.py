@@ -887,7 +887,9 @@ class RestockDurableTests(ApiTestCase):
             },
         )
         self.assertEqual(notifications.drain_notifications().sent, 2)
-        self.assertEqual(len(mail.outbox), 2)
+        # Both rows drain, but episode 1 is superseded by episode 2: the
+        # subscriber gets exactly one (latest-cycle) mail (#241 Devin).
+        self.assertEqual(len(mail.outbox), 1)
 
     def test_opt_out_before_drain_suppresses_the_mail(self):
         self._opt_in(self.buyer)
@@ -1039,6 +1041,41 @@ class RestockDurableTests(ApiTestCase):
         self.assertEqual(len(mail.outbox), 1)
         self.assertEqual(mail.outbox[0].to, ["durablebuyer@example.com"])
         self.assertIn("Back in stock", mail.outbox[0].subject)
+
+    def test_restock_before_drain_supersedes_the_older_episode(self):
+        """Sellout + restock before any drain: the older cycle's row suppresses at drain, the latest sends exactly one mail (#241 Devin)."""
+        from decimal import Decimal
+
+        from orders.inventory import commit_order_sale
+        from orders.models import Order, OrderItem
+
+        self._opt_in(self.buyer)
+        self.product.adjust_stock(None, 1, "restock")
+        order = Order.objects.create(
+            user=self.buyer,
+            full_name="Durable Buyer",
+            phone="9876543210",
+            address="3 Plain Street",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("499.99"),
+        )
+        OrderItem.objects.create(
+            order=order,
+            product=self.product,
+            product_name=self.product.name,
+            price=self.product.price,
+            quantity=1,
+            subtotal=Decimal("499.99"),
+        )
+        commit_order_sale(order)
+        self.product.adjust_stock(None, 2, "restock")
+        self.assertEqual(NotificationOutbox.objects.count(), 2)
+        result = notifications.drain_notifications()
+        self.assertEqual(result.sent, 2)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["durablebuyer@example.com"])
 
     def test_serializer_correction_crossing_enqueues_durably(self):
         self._opt_in(self.buyer)

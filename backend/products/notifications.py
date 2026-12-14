@@ -52,6 +52,11 @@ def _notify_back_in_stock(context):
     if not preference.active:
         return []
     product = preference.product
+    queued_cycle = context.get("restock_cycle")
+    if queued_cycle is not None and int(queued_cycle) != product.restock_cycle:
+        # A newer episode superseded this row before the drain (e.g. a
+        # prepaid sellout + restock): only the latest cycle mails (#241).
+        return []
     if not product.is_active:
         raise RuntimeError(
             f"product {product.pk} is delisted; back-in-stock mail deferred"
