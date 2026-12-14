@@ -710,6 +710,21 @@ def dockerfile_bases(text):
     return re.findall(r"^FROM\s+(\S+)", text, re.M)
 
 
+# task: base-pin-contract - a Renovate digest bump is a valid pin update; the
+# invariant is the exact tag plus a well-formed lowercase sha256 digest.
+BASE_IMAGE = re.compile(
+    r"^(?P<name>[a-z0-9][a-z0-9._/-]*):(?P<tag>[A-Za-z0-9][A-Za-z0-9._-]*)"
+    r"@sha256:(?P<digest>[0-9a-f]{64})$"
+)
+
+
+def parse_base_image(image):
+    """(name, tag, digest) of a digest-pinned FROM; a bare or malformed pin asserts."""
+    match = BASE_IMAGE.fullmatch(image)
+    assert match is not None, f"not a digest-pinned base image: {image!r}"
+    return match.group("name"), match.group("tag"), match.group("digest")
+
+
 def dockerfile_pin_targets(text):
     copied: set[str] = set()
     installed: list[str] = []
@@ -727,10 +742,17 @@ def dockerfile_pin_targets(text):
 
 def dockerfile_contract_problems(text, expected_bases, expected_installs):
     problems = []
-    if dockerfile_bases(text) != expected_bases:
-        problems.append(
-            f"base image mismatch: expected={expected_bases} got={dockerfile_bases(text)}"
-        )
+    bases = dockerfile_bases(text)
+    if len(bases) != len(expected_bases):
+        problems.append(f"base count mismatch: expected={expected_bases} got={bases}")
+    for image, expected in zip(bases, expected_bases):
+        try:
+            name, tag, _digest = parse_base_image(image)
+        except AssertionError as error:
+            problems.append(str(error))
+            continue
+        if f"{name}:{tag}" != expected:
+            problems.append(f"base image mismatch: expected={expected} got={image}")
     copied, installed = dockerfile_pin_targets(text)
     if installed != expected_installs:
         problems.append(
@@ -767,20 +789,16 @@ class ProdLockContractTests(SimpleTestCase):
         self.assertIn("sentry-sdk", names)
 
     def test_test_image_stays_on_314_with_the_full_lock(self):
+        # The full lock carries pony, which needs <3.15; a digest bump is fine.
         code = "\n".join(code_lines(read("backend/Dockerfile.test")))
-        self.assertIn("python:3.14-slim@sha256:f57c4c23", code)
+        bases = [parse_base_image(image) for image in dockerfile_bases(code)]
+        self.assertEqual(
+            [f"{name}:{tag}" for name, tag, _ in bases], ["python:3.14-slim"]
+        )
         self.assertIn("-r requirements.lock", code)
 
     # Counts derived by hand from the current tree: 23 in .in, 17 in
     # prod.in, 77 in .lock, 45 in prod.lock, 587 prod.lock --hash= lines.
-    PROD_BASE = (
-        "python:3.15-slim@sha256:"
-        "41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381"
-    )
-    TEST_BASE = (
-        "python:3.14-slim@sha256:"
-        "f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604"
-    )
 
     def test_prod_in_is_subset_of_runtime_pins_with_matching_versions(self):
         prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
@@ -828,7 +846,7 @@ class ProdLockContractTests(SimpleTestCase):
         self.assertEqual(
             dockerfile_contract_problems(
                 read("backend/Dockerfile"),
-                [self.PROD_BASE, self.PROD_BASE],
+                ["python:3.15-slim", "python:3.15-slim"],
                 ["requirements-prod.lock"],
             ),
             [],
@@ -836,7 +854,7 @@ class ProdLockContractTests(SimpleTestCase):
         self.assertEqual(
             dockerfile_contract_problems(
                 read("backend/Dockerfile.test"),
-                [self.TEST_BASE],
+                ["python:3.14-slim"],
                 ["requirements.lock"],
             ),
             [],
@@ -861,24 +879,48 @@ class ProdLockContractTests(SimpleTestCase):
                 self.assertEqual(mismatched, {"django": expected})
 
     def test_sabotage_dockerfile_test_divergence_is_detected(self):
+        digest = f"sha256:{'a' * 64}"
         divergent_base = (
-            f"FROM {self.PROD_BASE}\n"
+            f"FROM python:3.15-slim@{digest}\n"
             "COPY requirements.txt requirements.lock ./\n"
             "RUN pip install -r requirements.lock\n"
         )
         problems = dockerfile_contract_problems(
-            divergent_base, [self.TEST_BASE], ["requirements.lock"]
+            divergent_base, ["python:3.14-slim"], ["requirements.lock"]
         )
         self.assertTrue(any("base image" in p for p in problems), problems)
         divergent_pin = (
-            f"FROM {self.TEST_BASE}\n"
+            f"FROM python:3.14-slim@{digest}\n"
             "COPY requirements-prod.lock ./\n"
             "RUN pip install -r requirements-prod.lock\n"
         )
         problems = dockerfile_contract_problems(
-            divergent_pin, [self.TEST_BASE], ["requirements.lock"]
+            divergent_pin, ["python:3.14-slim"], ["requirements.lock"]
         )
         self.assertTrue(any("pin source" in p for p in problems), problems)
+
+    def test_sabotage_malformed_base_pins_are_detected(self):
+        # task: base-pin-contract - a bare tag or a bad digest is not a pin,
+        # and a tag swap must not pass as the expected base.
+        copy = "COPY requirements.lock ./\nRUN pip install -r requirements.lock\n"
+        for image in (
+            "python:3.14-slim",
+            f"python:3.14-slim@sha256:{'A' * 64}",
+            "python:3.14-slim@sha256:short",
+        ):
+            with self.subTest(image=image):
+                problems = dockerfile_contract_problems(
+                    f"FROM {image}\n" + copy,
+                    ["python:3.14-slim"],
+                    ["requirements.lock"],
+                )
+                self.assertTrue(any("digest" in p for p in problems), problems)
+        swapped = dockerfile_contract_problems(
+            f"FROM python:3.15-slim@sha256:{'a' * 64}\n" + copy,
+            ["python:3.14-slim"],
+            ["requirements.lock"],
+        )
+        self.assertTrue(any("base image mismatch" in p for p in swapped), swapped)
 
     def test_sabotage_hash_drift_is_detected(self):
         # PR195-delta1 (#164 audit row 4): same count/version, one hash
