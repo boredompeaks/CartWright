@@ -92,6 +92,9 @@ There are no tags yet. The current HEAD is a coherent baseline:
 ## Branch mapping
 
 - `lane/a`, `lane/b` - work in progress, never tagged.
-- `spec-comp` - integration; release candidates may be tagged here.
-- `feat/add-frontend` - promotion target; final tags land here.
+- `spec-comp`/`integration` - integration (dual names until the branch
+  cutover); release candidates may be tagged here.
+- `feat/add-frontend`/`main` - promotion target (dual names until the
+  cutover); final tags land here (the `release.yml` ancestor gate accepts
+  all four names).
 - `master` - frozen legacy, never released from.
