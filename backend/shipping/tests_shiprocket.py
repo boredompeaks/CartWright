@@ -730,7 +730,13 @@ class TrackingMappingTests(CacheCleanTestCase):
 
     def test_status_code_fallback_and_rto_prefix(self):
         self.assertEqual(map_carrier_status(None, "17"), "out_for_delivery")
-        self.assertEqual(map_carrier_status("RTO IN TRANSIT"), "rto")
+        # task #237 (Devin): in-flight returns are non-settling in_transit
+        # like Delhivery's; only completed returns are core `rto`.
+        self.assertEqual(map_carrier_status("RTO IN TRANSIT"), "in_transit")
+        self.assertEqual(map_carrier_status("RTO INITIATED"), "in_transit")
+        self.assertEqual(map_carrier_status("RTO DELIVERED"), "rto")
+        self.assertEqual(map_carrier_status("RETURNED"), "rto")
+        self.assertEqual(map_carrier_status("RTO"), "rto")
         self.assertEqual(map_carrier_status(" delivered "), "delivered")
 
     def test_non_dict_activity_skipped_and_code_fallback(self):
