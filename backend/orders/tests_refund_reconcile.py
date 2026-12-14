@@ -440,6 +440,48 @@ class ReconcileCommandTests(RefundInFlightBase):
             1,
         )
 
+    def test_retry_during_listing_is_not_proven_absent(self):
+        # Gate-audit pin: a same-key retry that attempts again WHILE the
+        # provider listing is in flight (marker moves, lapses, sweeps back
+        # to reconcile_required) must not be proven absent by the stale
+        # snapshot taken before that attempt.
+        for new_marker_age in (7200, 0):
+            with self.subTest(new_marker_age=new_marker_age):
+                order = self.captured_order()
+                row = self.reconcile_row(order)
+
+                class _RetryingAdapter:
+                    def list_refunds_for_payment(self, payment_id):
+                        Refund.objects.filter(pk=row.pk).update(
+                            gateway_attempted_at=timezone.now()
+                            - timedelta(seconds=new_marker_age)
+                        )
+                        return []
+
+                out = StringIO()
+                with mock.patch(
+                    f"{COMMAND}.get_provider_adapter",
+                    return_value=_RetryingAdapter(),
+                ):
+                    call_command(
+                        "reconcile_refund_attempts",
+                        "--order",
+                        str(order.pk),
+                        stdout=out,
+                    )
+
+                row.refresh_from_db()
+                self.assertIsNone(row.reconciled_absent_at)
+                self.assertEqual(row.failure_code, "reconcile_required")
+                self.assertTrue(Refund.unresolved_attempts(order).exists())
+                self.assertFalse(
+                    AuditEvent.objects.filter(
+                        order=order,
+                        event_type="payment.refund_reconcile_verified_absent",
+                    ).exists()
+                )
+                self.assertIn("row changed concurrently; skipped", out.getvalue())
+
     def test_verified_absence_records_proof_and_clears_the_block(self):
         order = self.captured_order()
         row = self.reconcile_row(order)

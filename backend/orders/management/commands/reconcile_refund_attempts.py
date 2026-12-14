@@ -293,10 +293,22 @@ class Command(BaseCommand):
         with transaction.atomic():
             locked_order = Order.objects.select_for_update().get(pk=order.pk)
             fresh = Refund.objects.select_for_update().get(pk=row.pk)
+            proof_now = timezone.now()
             if (
                 fresh.status != Refund.Status.FAILED
                 or fresh.failure_code != Refund.FailureCode.RECONCILE_REQUIRED
                 or fresh.reconciled_absent_at is not None
+                # The listing was taken against `row`'s marker. A retry that
+                # attempted again after that snapshot (marker moved, lapsed,
+                # swept back) is a different attempt whose money the snapshot
+                # says nothing about: proving it absent would clear the block
+                # for a possibly-moved attempt. The grace is re-checked on
+                # the FRESH marker for the same reason.
+                or fresh.gateway_attempted_at != row.gateway_attempted_at
+                or (
+                    fresh.gateway_attempted_at is not None
+                    and fresh.gateway_attempted_at > proof_now - ABSENCE_GRACE
+                )
             ):
                 self.stdout.write(f"{label}: row changed concurrently; skipped")
                 return "ambiguous"
@@ -305,7 +317,7 @@ class Command(BaseCommand):
                 Refund.Status.FAILED,
                 expected_from=Refund.Status.FAILED,
                 attestation="reconcile_verified_absent",
-                reconciled_absent_at=timezone.now(),
+                reconciled_absent_at=proof_now,
                 # Keep the sweep stamp: _echo_candidate reads updated_at as
                 # the window-close, and a proof write must not widen it to
                 # admit another attempt's later webhook echo.
