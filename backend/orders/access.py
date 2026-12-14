@@ -10,6 +10,7 @@ not own.
 
 import secrets
 
+from django.utils.crypto import salted_hmac
 from rest_framework import status
 from rest_framework.response import Response
 
@@ -81,3 +82,16 @@ def resolve_owned_order(request, order_id):
 def order_not_found():
     """The one answer an order-ownership miss gets, identical across surfaces."""
     return Response({"error": "Order not found"}, status=status.HTTP_404_NOT_FOUND)
+
+
+_GUEST_EMAIL_FINGERPRINT_SALT = "orders.guest_email_fingerprint"
+
+
+def guest_email_fingerprint(order_id, email):
+    """Opaque provenance digest for a converted guest order's email.
+
+    Keyed with SECRET_KEY, so a log reader cannot confirm a suspected address,
+    and scoped to the order id, so two orders for one mailbox never share a
+    digest and cannot be linked by email either.
+    """
+    return salted_hmac(_GUEST_EMAIL_FINGERPRINT_SALT, f"{order_id}:{email}").hexdigest()

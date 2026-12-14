@@ -27,12 +27,15 @@ from rest_framework.decorators import (
     throttle_classes,
     throttle_scope,
 )
-from rest_framework.permissions import AllowAny
+from rest_framework.exceptions import NotFound
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
 
 from common import notifications
+from common.models import AuditEvent
 
+from ..access import guest_email_fingerprint, guest_token
 from ..models import GuestClaimCode, Order
 from ..serializers import OrderSerializer
 
@@ -140,6 +143,7 @@ def guest_claim_recovery(request):
     if order is not None:
         code = secrets.token_urlsafe(32)
         now = timezone.now()
+        claim_code_row = None
         with transaction.atomic():
             if connection.vendor == "postgresql":
                 # Concurrent recoveries (#82 F6a): under READ COMMITTED each
@@ -159,22 +163,21 @@ def guest_claim_recovery(request):
             GuestClaimCode.objects.filter(order=order, consumed_at__isnull=True).update(
                 consumed_at=now
             )
-            GuestClaimCode.objects.create(
+            claim_code_row = GuestClaimCode.objects.create(
                 order=order,
                 code_hash=GuestClaimCode.hash_code(code),
                 expires_at=GuestClaimCode.expiry_from_now(now),
             )
         try:
-            notifications.send_email(
-                "guest_claim_code",
-                {
-                    "code": code,
-                    "order_number": order.order_number,
-                    "expires_minutes": int(GuestClaimCode.TTL.total_seconds() // 60),
-                },
-                f"Your Cartwright order {order.order_number}: claim code",
-                order.guest_email,
-                reference=order.pk,
+            # Durable intent (F0): the mail is queued per claim-code pk, so a
+            # superseded code's mail never collapses with its replacement's
+            # and a failed enqueue replays instead of vanishing. The handler
+            # re-reads the guest inbox at send time; the plaintext code rides
+            # the queued context because only its digest is stored.
+            notifications.enqueue_durable(
+                "guest.claim_code",
+                {"claim_code": claim_code_row, "code": code},
+                occurrence=str(claim_code_row.pk),
             )
         except Exception:
             # The uniform 200 stands either way: a mail outage must not turn
@@ -227,8 +230,86 @@ def guest_claim(request):
         if not candidate.consume(digest, now):
             return _invalid_claim()
         new_token = secrets.token_urlsafe(32)
-        Order.objects.filter(pk=order.pk).update(guest_token=new_token)
+        # Conditional on still-guest: a conversion committed after the read
+        # above cleared the token, and rotating it back would violate the XOR
+        # constraint (a 500 oracle). Zero rows rolls the code spend back too.
+        rotated = Order.objects.filter(pk=order.pk, user__isnull=True).update(
+            guest_token=new_token
+        )
+        if not rotated:
+            transaction.set_rollback(True)
+            return _invalid_claim()
         order.guest_token = new_token
 
     logger.info("guest order %s token rotated via claim code", order.pk)
     return Response(OrderSerializer(order, context={"include_guest_token": True}).data)
+
+
+@api_view(["POST"])
+# Authenticated: the account session is the credential after conversion, and
+# the presented guest token is spent proving ownership of this one order.
+@permission_classes([IsAuthenticated])
+def guest_claim_account(request):
+    """POST guest/claim-account/ with X-Guest-Order-Token: convert the guest
+    order the token names into an order of the caller's account.
+
+    Lookup is by token alone (never by id+user), so every miss - absent or
+    wrong token, already-converted order, another account's order - is the
+    one uniform 404 the guest read answers. Conversion locks only the order
+    row, so no code->order lock inversion against claim/recovery is possible.
+    """
+    token = guest_token(request)
+    if not token:
+        raise NotFound("Order not found")
+    with transaction.atomic():
+        order = (
+            Order.objects.select_for_update()
+            .filter(guest_token=token, user__isnull=True)
+            .exclude(guest_email="")
+            .first()
+        )
+        if order is None:
+            raise NotFound("Order not found")
+        # The rowcount gate is the race authority: exactly one concurrent
+        # conversion's conditional UPDATE matches (guest_token still presented,
+        # still user-less); the loser updates nothing and answers 404.
+        # The guest checkout key is cleared too: carried into the account
+        # namespace it could collide with the account's own keyed order (500
+        # on every retry) or hijack its replay lookup. The converted-order
+        # replay guard matches on session proof + email instead.
+        updated = Order.objects.filter(
+            pk=order.pk,
+            guest_token=token,
+            user__isnull=True,
+            guest_email__gt="",
+        ).update(
+            user=request.user,
+            guest_email="",
+            guest_token=None,
+            idempotency_key=None,
+        )
+        if not updated:
+            raise NotFound("Order not found")
+        # Provenance survives conversion in the audit trail: a keyed,
+        # order-scoped fingerprint of the original guest email (never the
+        # address itself), so checkout can tell a converted order from a
+        # native account order and match a legacy placing session that
+        # recorded no email metadata. Keyed and scoped so a log reader can
+        # neither confirm an address nor link orders that share one.
+        AuditEvent.record(
+            "order.guest_converted",
+            actor=request.user,
+            order=order,
+            detail={
+                "order_id": order.pk,
+                "guest_email_fingerprint": guest_email_fingerprint(
+                    order.pk, order.guest_email
+                ),
+            },
+            source=AuditEvent.Source.API,
+        )
+        order.user = request.user
+        order.guest_email = ""
+        order.guest_token = None
+        order.idempotency_key = None
+    return Response(OrderSerializer(order).data)
