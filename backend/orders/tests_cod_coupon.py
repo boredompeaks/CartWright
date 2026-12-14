@@ -21,7 +21,11 @@ from rest_framework.test import APIClient
 from cart.models import Cart, CartItem
 from common.roles import ROLE_SUPPORT
 from common.testing import ApiTestCase
-from orders.inventory import coupon_capture_available, valid_coupon_hold_count
+from orders.inventory import (
+    coupon_capture_available,
+    coupon_committed_uses,
+    valid_coupon_hold_count,
+)
 from orders.models import Coupon, Order, OrderItem
 from products.models import products
 from shipping.lifecycle import append_carrier_scan
@@ -202,6 +206,28 @@ class CodCouponDurableHoldTests(ApiTestCase):
         self.assertEqual(valid_coupon_hold_count(coupon), 0)
         self.assertEqual(Order.objects.filter(coupon=coupon).count(), 2)
 
+    def test_cart_and_preview_refuse_coupon_held_by_aged_cod_order(self):
+        """Devin delta2: while an aged COD hold takes the last slot, the
+        cart-apply and preview surfaces give the same uniform refusal
+        checkout would -- not a successful apply that later 400s."""
+        self.make_coupon(code="CODCART1", usage_limit=1)
+        first = self.checkout(payment_method="cod", coupon_code="CODCART1")
+        self.assertEqual(first.status_code, 201, first.data)
+        _age_past_ttl(Order.objects.get(id=first.data["id"]))
+
+        _buyer, client = self._separate_buyer("cart-blocked")
+        apply_res = client.post(
+            "/api/cart/coupon/", {"code": "CODCART1"}, format="json"
+        )
+        self.assertEqual(apply_res.status_code, 400, apply_res.data)
+        self.assertEqual(apply_res.data["error"], "Invalid coupon code")
+        preview_res = client.post(
+            "/api/orders/apply-coupon/", {"code": "CODCART1"}, format="json"
+        )
+        self.assertEqual(preview_res.status_code, 400, preview_res.data)
+        self.assertEqual(preview_res.data["error"], "Invalid coupon code")
+        self.assertIsNone(Cart.objects.get(user=_buyer).coupon_id)
+
     def test_prepaid_abandoned_hold_still_lapses_after_the_ttl(self):
         """Prepaid regression pin: only COD holds are durable. An aged
         prepaid pending order frees its slot exactly as before."""
@@ -325,6 +351,14 @@ class CodCouponCollectionCapTests(ApiTestCase):
         )
         return order
 
+    def _separate_buyer(self, username):
+        user = self.make_user(username)
+        client = self.fresh_client()
+        self.api_login(username, client=client)
+        cart = Cart.objects.create(user=user)
+        CartItem.objects.create(cart=cart, product=self.product, quantity=1)
+        return user, client
+
     def _deliver(self, order, tracking):
         shipment = Shipment.objects.create(
             order=order,
@@ -357,6 +391,78 @@ class CodCouponCollectionCapTests(ApiTestCase):
         joined = "\n".join(logs.output)
         self.assertIn("LEGACY1", joined)
         self.assertIn(str(second.pk), joined)
+
+    def test_limit_raise_after_capped_collection_does_not_reissue_the_slot(self):
+        """Devin delta1 (#236): a redemption collected at the cap is
+        recorded on its order row, so raising the limit afterwards does
+        not hand that slot to a fresh discount a second time."""
+        coupon = self.make_coupon(code="LEGRAISE", usage_limit=1)
+        first = self._cod_order("ORD-2026-RAI001", coupon)
+        self._deliver(first, "COD-RAI-1")
+        second = self._cod_order("ORD-2026-RAI002", coupon)
+        with self.assertLogs("shipping.lifecycle", level="ERROR"):
+            self._deliver(second, "COD-RAI-2")
+        first.refresh_from_db()
+        second.refresh_from_db()
+        coupon.refresh_from_db()
+        self.assertEqual(first.payment_status, "cod_collected")
+        self.assertIsNone(first.coupon_capped_at)
+        self.assertEqual(second.payment_status, "cod_collected")
+        self.assertIsNotNone(second.coupon_capped_at)
+        self.assertEqual(coupon.used_count, 1)
+        self.assertEqual(coupon_committed_uses(coupon), 2)
+
+        # Staff raise the limit to two, expecting it to cover the two
+        # sales already made: no fresh slot exists.
+        Coupon.objects.filter(pk=coupon.pk).update(usage_limit=2)
+        coupon.refresh_from_db()
+        _buyer, client = self._separate_buyer("raise-blocked")
+        refused = client.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(coupon_code="LEGRAISE", payment_method="cod"),
+            format="json",
+        )
+        self.assertEqual(refused.status_code, 400, refused.data)
+        self.assertEqual(refused.data["error"], LIMIT_ERROR)
+
+        # Raising to three admits exactly one more; its collection enters
+        # the counter while the capped row stays counted alongside it.
+        Coupon.objects.filter(pk=coupon.pk).update(usage_limit=3)
+        admitted = client.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(coupon_code="LEGRAISE", payment_method="cod"),
+            format="json",
+        )
+        self.assertEqual(admitted.status_code, 201, admitted.data)
+        third = Order.objects.get(id=admitted.data["id"])
+        self._deliver(third, "COD-RAI-3")
+        third.refresh_from_db()
+        coupon.refresh_from_db()
+        self.assertEqual(third.payment_status, "cod_collected")
+        self.assertIsNone(third.coupon_capped_at)
+        self.assertEqual(coupon.used_count, 2)
+        self.assertEqual(coupon_committed_uses(coupon), 3)
+        self.assertEqual(
+            Order.objects.filter(coupon=coupon, coupon_capped_at__isnull=False).count(),
+            1,
+        )
+
+        # Prepaid capture sees the same effective usage (3 of 3 taken).
+        prepaid = Order.objects.create(
+            user=self.buyer,
+            order_number="ORD-2026-RAI009",
+            full_name="Cod Buyer",
+            phone="9876500011",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            payment_method="prepaid",
+            payment_status="pending",
+            coupon=coupon,
+            total_amount=Decimal("500.00"),
+        )
+        self.assertFalse(coupon_capture_available(coupon, prepaid))
 
     def test_collection_counts_once_after_window_passes_but_slot_owned(self):
         """The coupon was valid at admission; shipping outlived the window.

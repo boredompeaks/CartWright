@@ -272,8 +272,9 @@ class MutatedGatewayFullSaveTests(OrderTestBase):
         # UPDATE prep) plus one: the #66 edge guard reads the stored
         # status/payment row on a full save (snapshot reuse was deleted as
         # unreachable — auditor round 2), plus one more for the #66-slice
-        # held_for_refund_at column materialising deferred, so +2 is honest.
-        self.assertLessEqual(len(captured.captured_queries), 31)
+        # held_for_refund_at column materialising deferred, plus one more
+        # for the wt38 coupon_capped_at stamp column, so +3 is honest.
+        self.assertLessEqual(len(captured.captured_queries), 32)
         fresh = Order.objects.get(pk=order.pk)
         self.assertEqual(fresh.city, "DeferredCity")
         self.assertEqual(fresh.razorpay_order_id, "order_DEFER1")

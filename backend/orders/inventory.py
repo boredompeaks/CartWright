@@ -166,6 +166,24 @@ def _live_coupon_holds(coupon):
     )
 
 
+def coupon_committed_uses(coupon):
+    """Effective committed uses of ``coupon``.
+
+    ``used_count`` plus COD redemptions that collected at the limit and
+    were recorded capped instead (wt38-delta1, #236). Without the capped
+    rows a later limit increase would hand their slots to fresh discounts
+    a second time. An unsaved coupon has no capped rows.
+    """
+    used = getattr(coupon, "used_count", 0) or 0
+    coupon_id = getattr(coupon, "pk", None)
+    if coupon_id is None:
+        return used
+    capped = Order.objects.filter(
+        coupon_id=coupon_id, coupon_capped_at__isnull=False
+    ).count()
+    return used + capped
+
+
 def valid_coupon_hold_count(coupon, *, exclude_order=None):
     """Live holds for ``coupon``, optionally excluding one order."""
     holds = _live_coupon_holds(coupon)
@@ -209,7 +227,10 @@ def coupon_capture_available(coupon, order):
     """
     if coupon.usage_limit is None:
         return True
-    return coupon.used_count + coupon_holds_ahead(coupon, order) < coupon.usage_limit
+    return (
+        coupon_committed_uses(coupon) + coupon_holds_ahead(coupon, order)
+        < coupon.usage_limit
+    )
 
 
 def coupon_capture_eligible(coupon, order, *, now=None):
@@ -460,7 +481,7 @@ def commit_order_sale(order, *, actor=None):
             coupon = Coupon.objects.select_for_update().get(pk=locked_order.coupon_id)
             if not coupon_capture_eligible(coupon, locked_order):
                 raise CouponUsageExceeded(
-                    coupon.pk, coupon.used_count, coupon.usage_limit
+                    coupon.pk, coupon_committed_uses(coupon), coupon.usage_limit
                 )
             coupon.used_count += 1
             coupon.save(update_fields=["used_count"])
