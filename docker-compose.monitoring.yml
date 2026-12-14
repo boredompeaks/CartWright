@@ -152,7 +152,7 @@ services:
 
   grafana:
     <<: *base
-    image: grafana/grafana:11.4.0@sha256:d8ea37798ccc41061a62ab080f2676dda6bf7815558499f901bdb0f533a456fb
+    image: grafana/grafana:11.6.16@sha256:d67af92050b8d93b393dc741864752a69c9da1ffa39c1bb9af49ad5d9e47d2c3
     profiles: [full]
     user: "472:0"
     deploy:
@@ -302,7 +302,7 @@ services:
 
   redis-exporter:
     <<: *base
-    image: oliver006/redis_exporter:v1.67.0@sha256:120f7ec77293459ccfdad66bb1db75ab72e8bfeab99f58b1cc2564cadcd7a9e7
+    image: oliver006/redis_exporter:v1.100.0@sha256:726d1dfe7f19aba7118541081a4991e367f6e6fda012756ab3cea3a3a9852ea9
     profiles: [full]
     user: "59000:59000"
     deploy:

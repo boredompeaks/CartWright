@@ -234,3 +234,37 @@ once variant stock becomes enforceable end to end.
 - **Ledger cutover:** `changes.md` was closed at 2,184 lines and restarted;
   the old ledger is recoverable at `04a8bce` and in the local archive. The
   byte baseline was re-recorded with the gate's `--update-baseline`.
+
+---
+
+## 2026-12-14 — Rebrand cutover: repo `cartwright`, branch names, behavior-neutral rule (owner)
+
+- **Project/repo name:** `cartwright` (not `cartwright-backend` — Cartwright
+  already denotes the backend itself). This supersedes the still-pending
+  rename gate recorded above: documentation prose already uses Cartwright;
+  infrastructure identifiers follow in later slices under the rule below.
+- **Branch cutover:** `feat/add-frontend` -> `main`; `spec-comp` ->
+  `integration`. **Deferred until the open PRs drain** — no branch rename
+  lands while PRs still target `feat/add-frontend`. When the window opens,
+  branch rulesets (which match literal refs and do not follow renames), the
+  default branch, and deploy-branch configuration move in the same window.
+- **Behavior-neutral rebase-only rule:** the rebrand train is strictly
+  rebase + rename only, with zero behavior changes. Any rename that would
+  change behavior — package/module names, import paths, settings keys,
+  docker service/db names, image names — is not made in the rebase train; it
+  is either given a neutral strategy or marked for a later,
+  separately-approved slice.
+- **Behavior-affecting register kept/marked later:** the rebrand recon's
+  §2.1 register stays the authority for those sites. In particular the
+  `_TOTP_KEY_LABEL` value is kept exact (renaming it breaks derived-key
+  decryption); email-subject/OTP-issuer wording is a separate wording slice;
+  the Celery default queue, Postgres user/db defaults, compose project
+  name, host network/container/path objects, GHCR image path, and Wrangler
+  worker name are later host/coupled slices, each with its own neutral
+  strategy or host steps. Nothing in that register rides the rebase train.
+- **Historical exclusion — never rewritten:** `scripts/figures/*.json` and
+  the ledger rows in `backend/docs/spec-run-state.md`,
+  `backend/docs/changes.md`, `backend/docs/decisions.md` (earlier entries in
+  this file), and `CHANGELOG.md` are historical evidence. They are excluded
+  from rename greps by allowlist and superseded only by appending a new
+  entry; history itself is not edited.

@@ -52,6 +52,7 @@ from ..access import (
 )
 from ..inventory import (
     StockUnavailable,
+    coupon_committed_uses,
     lock_available_products,
     valid_coupon_hold_count,
     with_deadlock_retries,
@@ -893,9 +894,12 @@ def _reserve_coupon(coupon, order):
     releases the slot without restoring a counter, and ``used_count`` stays
     the capture-time record of redemptions that the audit path reads.
 
-    A hold is bounded by the stock-reservation window and counts only orders
-    that can still capture: a captured order is already in ``used_count``,
-    and an abandoned pending one stops holding once its window lapses.
+    A prepaid hold is bounded by the stock-reservation window and counts
+    only orders that can still capture: a captured order is already in
+    ``used_count``, and an abandoned pending one stops holding once its
+    window lapses. A COD ``cod_pending`` hold is durable instead (wt38,
+    #236): it holds until collection, cancellation, or refusal, because
+    its cash lands after the window lapses.
     """
     if coupon is None:
         return
@@ -906,16 +910,22 @@ def _reserve_coupon(coupon, order):
     if locked_coupon.usage_limit is None:
         return
 
-    # A hold is an order that can still capture, so it has the same bounded
-    # life as the stock reservation minted beside it: an abandoned pending
-    # order stops consuming a slot once the window lapses, with no admin
-    # action. Captured orders are not holds -- used_count is their record --
-    # and a cancelled checkout holds nothing. The capture-time gate in
-    # commit_order_sale gives live holds priority over a lapsed one, so an
-    # aged order that later pays cannot take a slot a later checkout was
-    # admitted for.
+    # A prepaid hold has the same bounded life as the stock reservation
+    # minted beside it: an abandoned pending order stops consuming a slot
+    # once the window lapses, with no admin action. A COD hold instead
+    # rides the order lifecycle (``valid_coupon_hold_count``): it releases
+    # only on cancellation (a cancelled COD row retains ``cod_pending``,
+    # so the cancelled exclusion is load-bearing) or RTO refusal, and is
+    # committed at collection. Captured/collected orders are not holds --
+    # used_count is their record. The capture-time gate in
+    # commit_order_sale gives live holds priority over a lapsed prepaid
+    # one, so an aged prepaid order that later pays cannot take a slot a
+    # later checkout was admitted for.
     held_by_other_orders = valid_coupon_hold_count(locked_coupon, exclude_order=order)
-    if locked_coupon.used_count + held_by_other_orders >= locked_coupon.usage_limit:
+    if (
+        coupon_committed_uses(locked_coupon) + held_by_other_orders
+        >= locked_coupon.usage_limit
+    ):
         raise _CouponUsageUnavailable
 
 
@@ -1902,11 +1912,19 @@ def validate_redeemable_coupon(code, cart):
 
     now = timezone.now()
 
+    # wt38-delta1 (#236): committed uses alone understated a coupon whose
+    # last slot is held -- notably by an aged COD hold that outlives the
+    # TTL. Cart/preview refuse on effective uses + live holds (uniform
+    # body); the locked checkout admission stays authoritative.
     if (
         not coupon.active
         or now < coupon.valid_from
         or now > coupon.valid_until
-        or (coupon.usage_limit is not None and coupon.used_count >= coupon.usage_limit)
+        or (
+            coupon.usage_limit is not None
+            and coupon_committed_uses(coupon) + valid_coupon_hold_count(coupon)
+            >= coupon.usage_limit
+        )
     ):
         return None, None, _uniform_coupon_rejection()
 
