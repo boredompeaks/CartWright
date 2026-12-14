@@ -903,14 +903,14 @@ class ProdLockContractTests(SimpleTestCase):
         )
         self.assertIn("-r requirements.lock", code)
 
-    # Counts derived by hand from the current tree: 23 in .in, 17 in
-    # prod.in, 77 in .lock, 45 in prod.lock, 587 prod.lock --hash= lines.
+    # Counts derived by hand from the current tree: 24 in .in, 18 in
+    # prod.in, 77 in .lock, 46 in prod.lock, 589 prod.lock --hash= lines (PR234-delta1).
 
     def test_prod_in_is_subset_of_runtime_pins_with_matching_versions(self):
         prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
         runtime = parse_requirement_pins(read("backend/requirements.in"))
-        self.assertEqual(len(prod_in), 17)
-        self.assertEqual(len(runtime), 23)
+        self.assertEqual(len(prod_in), 18)
+        self.assertEqual(len(runtime), 24)
         missing, mismatched = pin_drift(prod_in, runtime)
         self.assertEqual(missing, {})
         self.assertEqual(mismatched, {})
@@ -921,7 +921,7 @@ class ProdLockContractTests(SimpleTestCase):
         prod_lock = parse_requirement_pins(prod_lock_text)
         full_lock = parse_requirement_pins(full_lock_text)
         prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
-        self.assertEqual(len(prod_lock), 45)
+        self.assertEqual(len(prod_lock), 46)
         self.assertEqual(len(full_lock), 77)
         for direct, lock in ((prod_lock, full_lock), (prod_in, prod_lock)):
             with self.subTest(direct=len(direct)):
@@ -944,8 +944,8 @@ class ProdLockContractTests(SimpleTestCase):
             with self.subTest(package=name):
                 self.assertTrue(spec.startswith("=="), f"{name}: {spec!r}")
         counts = lock_hash_counts(text)
-        self.assertEqual(len(counts), 45)
-        self.assertEqual(sum(counts.values()), 587)
+        self.assertEqual(len(counts), 46)
+        self.assertEqual(sum(counts.values()), 589)
         self.assertTrue(all(count >= 1 for count in counts.values()), counts)
 
     def test_both_dockerfiles_match_their_pinned_base_and_pin_source(self):
