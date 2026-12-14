@@ -476,6 +476,36 @@ class ProductVariant(models.Model):
             suffix += 1
 
     def save(self, *args, **kwargs):
+        # Retiring the last stocked variant is a product-wide sellout:
+        # re-arm back-in-stock opt-ins like every other sellout path, or a
+        # claimed row strands the next episode (#241 Devin). Queryset
+        # update() bypasses this, as everywhere else in Django.
+        aggregate_before = None
+        if self.pk is not None and not self.is_active:
+            persisted = (
+                ProductVariant.objects.filter(pk=self.pk)
+                .values_list("is_active", flat=True)
+                .first()
+            )
+            if persisted:
+                aggregate_before = (
+                    ProductVariant.objects.filter(
+                        product_id=self.product_id, is_active=True
+                    ).aggregate(total=models.Sum("stock"))["total"]
+                    or 0
+                )
+        self._save_with_generated_sku(*args, **kwargs)
+        if aggregate_before:
+            aggregate_after = (
+                ProductVariant.objects.filter(
+                    product_id=self.product_id, is_active=True
+                ).aggregate(total=models.Sum("stock"))["total"]
+                or 0
+            )
+            if aggregate_after == 0:
+                products._rearm_restock_notifications(self.product)
+
+    def _save_with_generated_sku(self, *args, **kwargs):
         # task: T-20261120-003
         if self.sku:
             super().save(*args, **kwargs)
