@@ -1014,6 +1014,12 @@ class Refund(models.Model):
     # swept to FAILED reconcile_required, never plain reservation_expired.
     gateway_attempted_at = models.DateTimeField(null=True, blank=True)
 
+    # Set only by reconcile_refund_attempts after a complete provider listing
+    # showed no refund this attempt could have created. It clears the
+    # admission block for THIS row while keeping the FAILED trail; a new
+    # gateway attempt for the row clears it again.
+    reconciled_absent_at = models.DateTimeField(null=True, blank=True)
+
     # SET_NULL, like OrderStatusEvent.actor: deleting a staff account must
     # never cascade into the financial trail.
     actor = models.ForeignKey(
@@ -1105,12 +1111,13 @@ class Refund(models.Model):
 
         Two shapes block a new reservation: a FAILED ``reconcile_required``
         row, and a PENDING row that carries attempt evidence but whose
-        reservation has lapsed (the sweep has not recorded it yet). The Order
-        row lock is the caller's concurrency authority, as it is for the
-        balance gate.
+        reservation has lapsed (the sweep has not recorded it yet). A row
+        whose absence was verified at the provider is resolved and blocks
+        nothing. The Order row lock is the caller's concurrency authority, as
+        it is for the balance gate.
         """
         now = now or timezone.now()
-        rows = cls.objects.filter(order=order)
+        rows = cls.objects.filter(order=order, reconciled_absent_at__isnull=True)
         if exclude_pk is not None:
             rows = rows.exclude(pk=exclude_pk)
         return rows.filter(

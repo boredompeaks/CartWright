@@ -9,10 +9,10 @@ It never guesses from local state - the provider listing is the oracle:
   is ``processed`` and unbound: bind its id and settle the row PROCESSED
   through the normal settlement path (payment dimension, audit, event);
 * no listed refund can be this attempt's: after a grace window longer than
-  the provider socket timeout, the attempt provably moved nothing. The proof
-  is audited but the row keeps its block: the same-key retry is the runnable
-  path (it re-verifies and executes), while re-arming a PENDING row would
-  leave it with no executor;
+  the provider socket timeout, the attempt provably moved nothing. The row
+  stays FAILED reconcile_required for its trail, but ``reconciled_absent_at``
+  is set so it stops blocking admission; a later gateway attempt for the same
+  row clears the proof again;
 * several matches, a non-processed match, a bound gateway id or an unreadable
   listing: report it and change nothing. Ambiguity keeps the gate closed.
 
@@ -32,7 +32,7 @@ from django.utils import timezone
 
 from common.models import AuditEvent
 from common.money import quantize_money, to_minor_units
-from orders.models import Refund
+from orders.models import Order, Refund
 from orders.provider import (
     REFUND_ATTEMPT_NOTE,
     ProviderUnavailable,
@@ -43,6 +43,7 @@ from orders.refunds import (
     _ExpiredRowChanged,
     _gateway_refund_key,
     _recover_and_settle,
+    _transition_refund,
 )
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,7 @@ class Command(BaseCommand):
         rows = Refund.objects.filter(
             status=Refund.Status.FAILED,
             failure_code=Refund.FailureCode.RECONCILE_REQUIRED,
+            reconciled_absent_at__isnull=True,
         ).select_related("order")
         if order_id is not None:
             rows = rows.filter(order_id=order_id)
@@ -286,14 +288,35 @@ class Command(BaseCommand):
                 "verified absence"
             )
             return "verified_absent"
-        self._audit(
-            "payment.refund_reconcile_verified_absent",
-            order,
-            {"refund_id": row.pk, "amount": str(row.amount)},
-        )
+        with transaction.atomic():
+            locked_order = Order.objects.select_for_update().get(pk=order.pk)
+            fresh = Refund.objects.select_for_update().get(pk=row.pk)
+            if (
+                fresh.status != Refund.Status.FAILED
+                or fresh.failure_code != Refund.FailureCode.RECONCILE_REQUIRED
+                or fresh.reconciled_absent_at is not None
+            ):
+                self.stdout.write(f"{label}: row changed concurrently; skipped")
+                return "ambiguous"
+            updated = _transition_refund(
+                fresh,
+                Refund.Status.FAILED,
+                expected_from=Refund.Status.FAILED,
+                attestation="reconcile_verified_absent",
+                reconciled_absent_at=timezone.now(),
+                updated_at=timezone.now(),
+            )
+            if updated != 1:
+                self.stdout.write(f"{label}: row changed concurrently; skipped")
+                return "ambiguous"
+            self._audit(
+                "payment.refund_reconcile_verified_absent",
+                locked_order,
+                {"refund_id": row.pk, "amount": str(row.amount)},
+            )
         self.stdout.write(
-            f"{label}: verified absent at the gateway; record kept - retry the "
-            "original request (same idempotency key) to re-issue"
+            f"{label}: verified absent at the gateway; admission block cleared "
+            "for this attempt"
         )
         return "verified_absent"
 

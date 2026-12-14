@@ -440,7 +440,7 @@ class ReconcileCommandTests(RefundInFlightBase):
             1,
         )
 
-    def test_verified_absence_is_recorded_but_keeps_the_block(self):
+    def test_verified_absence_records_proof_and_clears_the_block(self):
         order = self.captured_order()
         row = self.reconcile_row(order)
         adapter = _ListAdapter([])
@@ -450,7 +450,9 @@ class ReconcileCommandTests(RefundInFlightBase):
         row.refresh_from_db()
         self.assertEqual(row.status, "failed")
         self.assertEqual(row.failure_code, "reconcile_required")
-        self.assertIn("retry the original request", output)
+        self.assertIsNotNone(row.reconciled_absent_at)
+        self.assertFalse(Refund.unresolved_attempts(order).exists())
+        self.assertIn("admission block cleared", output)
         self.assertEqual(
             AuditEvent.objects.filter(
                 order=order,
@@ -458,8 +460,23 @@ class ReconcileCommandTests(RefundInFlightBase):
             ).count(),
             1,
         )
-        with self.assertRaises(RefundRefused):
-            self.reserved(order, amount="100.00", key="other-key")
+        # The FAILED row deducts nothing, so the balance is free again.
+        second = self.reserved(order, amount="100.00", key="other-key")
+        self.assertEqual(second.status, "pending")
+
+    def test_two_verified_absent_attempts_do_not_block_each_other(self):
+        order = self.captured_order()
+        first = self.reconcile_row(order, amount="200.00")
+        second = self.reconcile_row(order, amount="300.00")
+
+        self.run_command(_ListAdapter([]))
+
+        for row in (first, second):
+            row.refresh_from_db()
+            self.assertIsNotNone(row.reconciled_absent_at)
+        self.assertFalse(Refund.unresolved_attempts(order).exists())
+        third = self.reserved(order, amount="100.00", key="after-both")
+        self.assertEqual(third.status, "pending")
 
     def test_same_key_retry_after_verified_absence_reissues_and_settles(self):
         order = self.captured_order()
@@ -498,6 +515,8 @@ class ReconcileCommandTests(RefundInFlightBase):
         )
         self.assertEqual(receipt.refund.status, "processed")
         self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_REISSUED")
+        row.refresh_from_db()
+        self.assertIsNone(row.reconciled_absent_at)  # a retry invalidated it
 
     def test_absence_grace_boundary_is_exact(self):
         # Default RAZORPAY_TIMEOUT is 10s, so the grace window is 70s
@@ -532,9 +551,11 @@ class ReconcileCommandTests(RefundInFlightBase):
                 if blocked:
                     self.assertIn("absence grace", output)
                     self.assertFalse(audit)
+                    self.assertIsNone(row.reconciled_absent_at)
                 else:
                     self.assertNotIn("absence grace", output)
                     self.assertTrue(audit)
+                    self.assertIsNotNone(row.reconciled_absent_at)
 
     def test_multiple_attributable_matches_stay_blocked(self):
         order = self.captured_order()
@@ -629,9 +650,9 @@ class ReconcileCommandTests(RefundInFlightBase):
         self.run_command(adapter)
 
         row.refresh_from_db()
-        # Not this payment's refund: the complete listing proves absence, so
-        # the proof is recorded and the row stays blocked for a same-key retry.
+        # Not this payment's refund: the complete listing proves absence.
         self.assertEqual(row.failure_code, "reconcile_required")
+        self.assertIsNotNone(row.reconciled_absent_at)
         self.assertEqual(
             AuditEvent.objects.filter(
                 order=order, event_type="payment.refund_reconcile_verified_absent"

@@ -271,6 +271,13 @@ def _transition_refund(
             and expected_from == Refund.Status.PROCESSED
             and target == Refund.Status.PENDING
         ) or (attestation == "force_settle" and target == Refund.Status.PROCESSED)
+        # A proof field write on the same status: the provider listing showed
+        # this attempt moved nothing. Never a status change, never money.
+        exempt = exempt or (
+            attestation == "reconcile_verified_absent"
+            and expected_from == Refund.Status.FAILED
+            and target == Refund.Status.FAILED
+        )
         if not exempt:
             raise ValueError(
                 f"Refund cannot move from '{expected_from}' to '{target}'. "
@@ -577,6 +584,7 @@ def reserve_refund(
                 # retry carries the earlier evidence until a call actually
                 # settles it. Clearing it here would let a crash between this
                 # commit and the next attempt read as an untouched expiry.
+                reconciled_absent_at=None,  # a retry invalidates the proof
                 reason=reason,
                 actor=request.user,
                 claim_token=None,  # task: PR193-delta2 clear any stuck worker claim
@@ -714,6 +722,7 @@ def _recover_and_settle(
                 reserved_until=timezone.now() + RESERVATION_TTL,
                 failure_code=None,
                 gateway_attempted_at=None,  # no new call before this settle
+                reconciled_absent_at=None,
             )
             if updated != 1:
                 raise _ExpiredRowChanged
@@ -917,7 +926,7 @@ def _execute_reservation(reservation, request, *, source, on_settled):
     # row: the reservation is no longer this attempt's to spend.
     attempted = Refund.objects.filter(
         pk=refund.pk, status=Refund.Status.PENDING
-    ).update(gateway_attempted_at=timezone.now())
+    ).update(gateway_attempted_at=timezone.now(), reconciled_absent_at=None)
     if attempted != 1:
         raise RefundRefused(
             "The refund reservation is no longer PENDING; the gateway was not called",
