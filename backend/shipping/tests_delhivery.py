@@ -263,6 +263,8 @@ class RequestsTransportTests(TestCase):
         self.assertEqual((status, body), (201, {"pickup_id": 1}))
         self.assertEqual(req.call_args.kwargs["json"], {"a": 1})
         self.assertIsNone(req.call_args.kwargs["data"])
+        # Default headers normalise to an empty dict, never a crash.
+        self.assertEqual(req.call_args.kwargs["headers"], {})
 
     def test_non_json_body_falls_back_to_text(self):
         from unittest import mock
@@ -290,6 +292,9 @@ class RequestsTransportTests(TestCase):
             with self.assertRaises(ShippingProviderUnavailable) as caught:
                 RequestsTransport().request("GET", "https://x.example/y")
         self.assertIsInstance(caught.exception.__cause__, requests.ConnectionError)
+        # The message names the failure class (ops reads it in booking notes).
+        self.assertIn("delhivery transport failed", str(caught.exception))
+        self.assertIn("ConnectionError", str(caught.exception))
 
 
 class AuthTests(CacheCleanTestCase):
@@ -936,6 +941,44 @@ class WebhookEndpointTests(CacheCleanTestCase):
         with override_settings(SHIPPING_PROVIDER_ADAPTERS=[]):
             response = self._post(self._payload())
         self.assertEqual(response.status_code, 404)
+
+    def test_non_object_json_and_missing_awb_400(self):
+        with self._enabled(FakeTransport([])):
+            listed = self.client.post(
+                self.URL,
+                data=[1, 2],
+                format="json",
+                HTTP_X_DELHIVERY_TOKEN="whsec-dlh",
+            )
+            no_awb = self._post({"Shipment": {"Status": {"Status": "In Transit"}}})
+        self.assertEqual(listed.status_code, 400)
+        self.assertEqual(no_awb.status_code, 400)
+        self.shipment.refresh_from_db()
+        self.assertEqual(self.shipment.status, "dispatched")
+
+    def test_view_passes_raw_body_then_headers_to_verify(self):
+        from unittest import mock
+
+        seen = {}
+        real_adapter = DelhiveryAdapter(webhook_token="whsec-dlh")
+
+        def spy(raw_body, headers):
+            seen["raw_body"] = raw_body
+            seen["headers"] = dict(headers)
+            return real_adapter.verify_webhook_signature(raw_body, headers)
+
+        spy_adapter = mock.Mock(
+            verify_webhook_signature=spy,
+            parse_webhook=real_adapter.parse_webhook,
+        )
+        with override_settings(**DLH_SETTINGS):
+            with mock.patch(
+                "shipping.views.get_adapter_for_code", return_value=spy_adapter
+            ):
+                response = self._post(self._payload())
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"DLH-AWB-9", seen["raw_body"])
+        self.assertEqual(seen["headers"].get("X-Delhivery-Token"), "whsec-dlh")
 
     def test_manifested_scan_writes_nothing_order_stays_cancellable(self):
         # Pre-pickup: no shipment/order advance (order remains confirmed, so
