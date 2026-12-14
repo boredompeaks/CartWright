@@ -282,7 +282,11 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(settled_seen[0].amount_minor, 120050)
         self.assertEqual(settled_seen[0].source, "held_capture_auto_refund")
         client_mock.refund.create.assert_called_once_with(
-            {"payment_id": "pay_TEST9", "amount": 120050},
+            {
+                "payment_id": "pay_TEST9",
+                "amount": 120050,
+                "notes": {"refund_attempt": f"refund-{refund.pk}-order-{order.pk}"},
+            },
             headers={"X-Refund-Idempotency": f"refund-{refund.pk}-order-{order.pk}"},
             timeout=10,
         )

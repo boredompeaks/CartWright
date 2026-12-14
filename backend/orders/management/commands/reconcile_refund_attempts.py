@@ -8,11 +8,11 @@ It never guesses from local state - the provider listing is the oracle:
 * exactly one refund for the payment matches the row's amount and currency,
   is ``processed`` and unbound: bind its id and settle the row PROCESSED
   through the normal settlement path (payment dimension, audit, event);
-* no matching refund exists: after a grace window longer than the provider
-  socket timeout, the attempt provably moved nothing, so the row is re-armed
-  as a fresh reservation and may settle or lapse normally (the attempt marker
-  is kept: a second lapse re-enters reconciliation instead of silently
-  freeing the money);
+* no listed refund can be this attempt's: after a grace window longer than
+  the provider socket timeout, the attempt provably moved nothing. The proof
+  is audited but the row keeps its block: the same-key retry is the runnable
+  path (it re-verifies and executes), while re-arming a PENDING row would
+  leave it with no executor;
 * several matches, a non-processed match, a bound gateway id or an unreadable
   listing: report it and change nothing. Ambiguity keeps the gate closed.
 
@@ -32,17 +32,17 @@ from django.utils import timezone
 
 from common.models import AuditEvent
 from common.money import quantize_money, to_minor_units
-from orders.models import Order, Refund
+from orders.models import Refund
 from orders.provider import (
+    REFUND_ATTEMPT_NOTE,
     ProviderUnavailable,
     get_provider_adapter,
     list_refunds_for_payment,
 )
 from orders.refunds import (
-    RESERVATION_TTL,
     _ExpiredRowChanged,
+    _gateway_refund_key,
     _recover_and_settle,
-    _transition_refund,
 )
 
 logger = logging.getLogger(__name__)
@@ -72,7 +72,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--dry-run",
             action="store_true",
-            help="Report what would be adopted/re-armed without writing.",
+            help="Report what would be adopted/verified without writing.",
         )
 
     def handle(self, *args, **options):
@@ -114,16 +114,16 @@ class Command(BaseCommand):
 
         adapter = get_provider_adapter()
         adopted = 0
-        rearmed = 0
+        verified_absent = 0
         for row in rows:
             outcome = self._resolve(row, adapter, now=now, dry_run=dry_run)
             if outcome == "adopted":
                 adopted += 1
-            elif outcome == "rearmed":
-                rearmed += 1
+            elif outcome == "verified_absent":
+                verified_absent += 1
         self.stdout.write(
             f"reconciled {len(rows)} refund attempt(s): adopted {adopted}, "
-            f"re-armed {rearmed}"
+            f"verified absent {verified_absent}"
         )
 
     def _resolve(self, row, adapter, *, now, dry_run):
@@ -153,40 +153,70 @@ class Command(BaseCommand):
             self.stdout.write(f"{label}: amount has no minor unit ({exc})")
             return "ambiguous"
 
+        expected_note = _gateway_refund_key(row)
         candidates = []
-        bound_match = None
+        undecidable = []
         for record in records:
             if not record.id:
                 continue
             if record.payment_id and record.payment_id != payment_id:
                 continue
-            if isinstance(record.amount_minor, bool) or not isinstance(
-                record.amount_minor, int
-            ):
-                continue
-            if record.amount_minor != expected_minor:
-                continue
-            if str(record.currency or "").upper() != str(order.currency).upper():
+            notes = record.raw.get("notes") if isinstance(record.raw, dict) else None
+            note = notes.get(REFUND_ATTEMPT_NOTE) if isinstance(notes, dict) else None
+            amount_readable = (
+                not isinstance(record.amount_minor, bool)
+                and isinstance(record.amount_minor, int)
+                and isinstance(record.currency, str)
+            )
+            amount_matches = (
+                amount_readable
+                and record.amount_minor == expected_minor
+                and record.currency.upper() == str(order.currency).upper()
+            )
+            if note is not None and note != expected_note:
+                # Another attempt's refund, proven by its own note.
                 continue
             if record.id in bound:
-                # The same money is already represented by another row:
-                # adopting it here would double-count, and calling the
-                # attempt absent would be a lie. Operator decides.
-                bound_match = record
+                undecidable.append(
+                    (record, "its gateway id is already bound to another row")
+                )
                 continue
-            candidates.append(record)
-
-        if bound_match is not None:
-            self.stdout.write(
-                f"{label}: matching gateway refund {bound_match.id} is "
-                "already bound to another refund row; operator review"
+            if note == expected_note:
+                if amount_matches:
+                    candidates.append(record)
+                else:
+                    undecidable.append(
+                        (
+                            record,
+                            "carries this attempt's note but its amount or "
+                            "currency cannot be bound",
+                        )
+                    )
+                continue
+            # No note: it cannot be attributed to this attempt, and it is
+            # excludable only when its amount proves it is not ours.
+            if amount_readable and not amount_matches:
+                continue
+            undecidable.append(
+                (
+                    record,
+                    "has no attempt note, so it cannot be excluded as this "
+                    "attempt's refund",
+                )
             )
-            return "ambiguous"
-        if len(candidates) > 1:
+
+        if len(candidates) > 1 or (candidates and undecidable):
             ids = ", ".join(str(record.id) for record in candidates)
             self.stdout.write(
-                f"{label}: {len(candidates)} gateway refunds match ({ids}); "
+                f"{label}: {len(candidates)} attributable gateway refund(s) "
+                f"({ids or 'none'}) and {len(undecidable)} undecidable; "
                 "operator review"
+            )
+            return "ambiguous"
+        if not candidates and undecidable:
+            record, why = undecidable[0]
+            self.stdout.write(
+                f"{label}: gateway refund {record.id} {why}; operator review"
             )
             return "ambiguous"
         if len(candidates) == 1:
@@ -237,9 +267,11 @@ class Command(BaseCommand):
             )
             return "adopted"
 
-        # Verified absence: the listing is complete and authoritative, but an
-        # in-flight request could still land after it, so only an attempt older
-        # than the socket-timeout grace is provably finished.
+        # Verified absence: the listing is complete and nothing in it can be
+        # this attempt's refund. The proof is recorded, but the row is left
+        # FAILED reconcile_required: the same-key retry is the runnable path
+        # (it re-verifies and executes), while a re-armed PENDING row would
+        # have no executor and would just lapse back into reconciliation.
         if row.gateway_attempted_at is not None and (
             row.gateway_attempted_at > now - ABSENCE_GRACE
         ):
@@ -250,40 +282,20 @@ class Command(BaseCommand):
             return "ambiguous"
         if dry_run:
             self.stdout.write(
-                f"{label}: no gateway refund matches; would re-arm the reservation"
+                f"{label}: no gateway refund can be this attempt; would record "
+                "verified absence"
             )
-            return "rearmed"
-        with transaction.atomic():
-            locked_order = Order.objects.select_for_update().get(pk=order.pk)
-            fresh = Refund.objects.select_for_update().get(pk=row.pk)
-            if (
-                fresh.status != Refund.Status.FAILED
-                or fresh.failure_code != Refund.FailureCode.RECONCILE_REQUIRED
-            ):
-                self.stdout.write(f"{label}: row changed concurrently; skipped")
-                return "ambiguous"
-            updated = _transition_refund(
-                fresh,
-                Refund.Status.PENDING,
-                expected_from=Refund.Status.FAILED,
-                attestation="expired_reopen_verified",
-                reserved_until=timezone.now() + RESERVATION_TTL,
-                failure_code=None,
-                claim_token=None,
-                updated_at=timezone.now(),
-            )
-            if updated != 1:
-                self.stdout.write(f"{label}: row changed concurrently; skipped")
-                return "ambiguous"
-            self._audit(
-                "payment.refund_reconcile_verified_absent",
-                locked_order,
-                {"refund_id": row.pk, "amount": str(row.amount)},
-            )
-        self.stdout.write(
-            f"{label}: verified absent at the gateway; reservation re-armed"
+            return "verified_absent"
+        self._audit(
+            "payment.refund_reconcile_verified_absent",
+            order,
+            {"refund_id": row.pk, "amount": str(row.amount)},
         )
-        return "rearmed"
+        self.stdout.write(
+            f"{label}: verified absent at the gateway; record kept - retry the "
+            "original request (same idempotency key) to re-issue"
+        )
+        return "verified_absent"
 
     @staticmethod
     def _audit(event_type, order, detail):

@@ -65,6 +65,11 @@ PROVIDER_ADAPTER_METHODS = (
 _REFUND_PAGE_SIZE = 100
 _REFUND_MAX_PAGES = 50
 
+# The provider-visible note carrying a refund attempt's derived idempotency
+# key: reconciliation attributes a listed refund to its local row by reading
+# this back, never by amount alone.
+REFUND_ATTEMPT_NOTE = "refund_attempt"
+
 
 class ProviderUnavailable(Exception):
     """The provider could not be read; the caller may retry later."""
@@ -355,7 +360,14 @@ class RazorpayAdapter:
             # on, so a retry after a lost response could pay twice. The
             # timeout is the SDK's per-request kwarg, never a Client option.
             response = self._client().refund.create(
-                {"payment_id": payment_id, "amount": amount_minor},
+                {
+                    "payment_id": payment_id,
+                    "amount": amount_minor,
+                    # Attempt identity, readable back from the refund entity:
+                    # a later reconciliation can bind this refund to its row
+                    # without guessing from amount and currency.
+                    "notes": {REFUND_ATTEMPT_NOTE: idempotency_key},
+                },
                 headers={"X-Refund-Idempotency": idempotency_key},
                 timeout=settings.RAZORPAY_TIMEOUT,
             )
