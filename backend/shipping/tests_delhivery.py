@@ -449,6 +449,20 @@ class QuoteTests(CacheCleanTestCase):
         self.assertNotEqual(
             key, quote_cache_key("411001", 600, cod=True, origin="110001")
         )
+        # Gate audit: COD and prepaid quotes are different money answers and
+        # must never share a cache entry.
+        self.assertNotEqual(
+            key, quote_cache_key("411001", 600, cod=False, origin="400001")
+        )
+
+    def test_cod_quote_does_not_serve_prepaid_from_cache(self):
+        transport = FakeTransport([QUOTE_OK, QUOTE_OK])
+        adapter = make_adapter(transport)
+        adapter.quote("411001", 600, cod=True)
+        self.assertIn("pt=COD", transport.last("/invoice/charges/")["url"])
+        adapter.quote("411001", 600, cod=False)
+        self.assertEqual(transport.count("/invoice/charges/"), 2)
+        self.assertIn("pt=Pre-paid", transport.last("/invoice/charges/")["url"])
 
     def test_origin_switch_refetches_quote(self):
         transport = FakeTransport([QUOTE_OK, QUOTE_OK])
@@ -591,6 +605,12 @@ class BookingTests(CacheCleanTestCase):
         refused = FakeTransport([(422, {"error": "bad pin"})])
         with self.assertRaises(ShippingProviderRefused):
             make_adapter(refused).book_shipment(order=order, parcel=build_parcel(order))
+        # Gate audit: HTTP 400 is a definitive refusal on create too.
+        bad_request = FakeTransport([(400, {"error": "invalid address"})])
+        with self.assertRaises(ShippingProviderRefused):
+            make_adapter(bad_request).book_shipment(
+                order=order, parcel=build_parcel(order)
+            )
         down = FakeTransport([(503, {"error": "down"})])
         with self.assertRaises(ShippingProviderUnavailable) as caught:
             make_adapter(down).book_shipment(order=order, parcel=build_parcel(order))
@@ -822,6 +842,12 @@ class WebhookAdapterTests(CacheCleanTestCase):
                 b"{}", {"x-delhivery-token": "whsec-dlh"}
             )
         )
+        # Gate audit: an unconfigured token fails closed even when the
+        # presented header is absent or empty (never a both-empty match).
+        self.assertFalse(unconfigured.verify_webhook_signature(b"{}", {}))
+        self.assertFalse(
+            unconfigured.verify_webhook_signature(b"{}", {"x-delhivery-token": ""})
+        )
 
     def test_parse_webhook_official_nested_shape(self):
         adapter = make_adapter(FakeTransport([]))
@@ -902,6 +928,23 @@ class WebhookEndpointTests(CacheCleanTestCase):
             self.assertEqual(self._post(self._payload()).status_code, 200)
         self.assertEqual(
             ShipmentEvent.objects.filter(shipment=self.shipment).count(), 1
+        )
+
+    def test_unconfigured_token_fails_closed_403_zero_writes(self):
+        # Gate audit: adapter enabled but DELHIVERY_WEBHOOK_TOKEN unset —
+        # absent and empty presented headers both answer 403, no writes.
+        settings_kwargs = dict(DLH_SETTINGS, DELHIVERY_WEBHOOK_TOKEN="")
+        with override_settings(
+            **settings_kwargs, DELHIVERY_TRANSPORT=FakeTransport([])
+        ):
+            absent = self.client.post(self.URL, data=self._payload(), format="json")
+            empty = self._post(self._payload(), token="")
+        self.assertEqual(absent.status_code, 403)
+        self.assertEqual(empty.status_code, 403)
+        self.shipment.refresh_from_db()
+        self.assertEqual(self.shipment.status, "dispatched")
+        self.assertEqual(
+            ShipmentEvent.objects.filter(shipment=self.shipment).count(), 0
         )
 
     def test_bad_signature_403_and_no_writes(self):
@@ -1189,6 +1232,24 @@ class BootCheckTests(CacheCleanTestCase):
         with override_settings(
             SHIPPING_PROVIDER_ADAPTERS=["shipping.delhivery.DelhiveryAdapter"],
             DELHIVERY_TOKEN="",
+            DELHIVERY_CLIENT_NAME="",
+        ):
+            errors = _shipping_adapter_check(None)
+        self.assertEqual([e.id for e in errors], ["shipping.E004"])
+
+    def test_token_only_missing_is_e004(self):
+        with override_settings(
+            SHIPPING_PROVIDER_ADAPTERS=["shipping.delhivery.DelhiveryAdapter"],
+            DELHIVERY_TOKEN="",
+            DELHIVERY_CLIENT_NAME="TestClient",
+        ):
+            errors = _shipping_adapter_check(None)
+        self.assertEqual([e.id for e in errors], ["shipping.E004"])
+
+    def test_client_only_missing_is_e004(self):
+        with override_settings(
+            SHIPPING_PROVIDER_ADAPTERS=["shipping.delhivery.DelhiveryAdapter"],
+            DELHIVERY_TOKEN="token-1",
             DELHIVERY_CLIENT_NAME="",
         ):
             errors = _shipping_adapter_check(None)
