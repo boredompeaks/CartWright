@@ -5,8 +5,8 @@ inbox: the handler re-reads the claim-code row (and its order) at send time,
 so the drained mail names the current guest address. The plaintext code
 itself must travel in the queued context: ``GuestClaimCode`` stores only its
 SHA-256 digest, so the code exists nowhere else to re-read after the
-recovery request ends. The outbox row's retention window (and the code's
-30-minute claim expiry) bounds that copy.
+recovery request ends. The intent copy is scrubbed at a terminal status;
+the outbox row's retention window bounds the remaining copy (PR225-delta1).
 """
 
 import logging
@@ -70,4 +70,5 @@ def register():
         _notify_guest_claim_code,
         channels=("email",),
         category="order",
+        terminal_scrub_keys=("code",),
     )

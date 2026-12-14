@@ -142,18 +142,19 @@ class DurableClaimCodeMailTests(GuestOrderRowTestBase):
         self.assertEqual(intent.channel, "email")
         self.assertEqual(intent.occurrence, str(code_row.pk))
         self.assertEqual(intent.status, NotificationIntent.Status.DONE)
+        # PR225-delta1: the DONE intent keeps only the claim_code reference.
         self.assertEqual(
-            intent.payload["claim_code"],
-            {"label": "orders.guestclaimcode", "pk": code_row.pk},
+            intent.payload,
+            {"claim_code": {"label": "orders.guestclaimcode", "pk": code_row.pk}},
         )
         outbox_row = NotificationOutbox.objects.get()
         self.assertEqual(outbox_row.event_type, "guest.claim_code")
         self.assertEqual(outbox_row.channel, "email")
-        self.assertEqual(outbox_row.payload, intent.payload)
         self.assertIn(str(code_row.pk), outbox_row.dedup_key)
-        # The plaintext code rides the payload by design (only its digest is
-        # stored); the guest token never does.
-        code = intent.payload["code"]
+        # The plaintext code rides the outbox payload by design (only its
+        # digest is stored on the row); the guest token never does.
+        code = outbox_row.payload["code"]
+        self.assertEqual(outbox_row.payload, {**intent.payload, "code": code})
         self.assertEqual(code_hash, GuestClaimCode.hash_code(code))
         self.assertNotIn(order.guest_token, json.dumps(outbox_row.payload))
 
@@ -177,7 +178,8 @@ class DurableClaimCodeMailTests(GuestOrderRowTestBase):
             f"{order.order_number}:\n\n{code}\n\n"
             "It expires in 30 minutes and can be used once. Claiming with "
             "this code replaces your order access token; the old one stops "
-            "working.\n\n"
+            "working. If this code has expired, request a new one from the "
+            "storefront.\n\n"
             "If you did not request this, ignore this email \u2014 your order "
             "stays as it is.\n",
         )
@@ -190,6 +192,65 @@ class DurableClaimCodeMailTests(GuestOrderRowTestBase):
             format="json",
         )
         self.assertEqual(claim.status_code, 200, claim.data)
+
+    def test_done_intent_is_scrubbed_after_drain_and_replay_sends_nothing(self):
+        # PR225-delta1: mail carries the code; the DONE intent must not.
+        order = self.make_guest_order()
+        self._recover(order)
+        code_row = GuestClaimCode.objects.get(order=order)
+        result = notifications.drain_notifications()
+        self.assertEqual(result.sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+        message = mail.outbox[0]
+        self.assertIn(
+            "If this code has expired, request a new one from the storefront.",
+            message.body,
+        )
+        code = _code_from_mail(message)
+        intent = NotificationIntent.objects.get()
+        self.assertEqual(intent.status, NotificationIntent.Status.DONE)
+        self.assertEqual(
+            intent.payload,
+            {"claim_code": {"label": "orders.guestclaimcode", "pk": code_row.pk}},
+        )
+        self.assertNotIn(code, json.dumps(intent.payload))
+        replay = notifications.replay_pending_notification_intents()
+        self.assertEqual(replay.examined, 0)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_dead_intent_is_scrubbed_of_the_plaintext_code(self):
+        # PR225-delta1: DEAD is terminal too, so no replay can read it back.
+        order = self.make_guest_order()
+        code_row = GuestClaimCode.objects.create(
+            order=order,
+            code_hash=GuestClaimCode.hash_code("dead-code-value-123456"),
+            expires_at=GuestClaimCode.expiry_from_now(),
+        )
+        payload = notifications.serialize_context(
+            {"claim_code": code_row, "code": "dead-code-value-123456"}
+        )
+        intent = NotificationIntent.objects.create(
+            event_type="guest.claim_code",
+            dedup_key=notifications._dedup_key(
+                "guest.claim_code", payload, "dead-scrub-test"
+            ),
+            payload=payload,
+            occurrence=str(code_row.pk),
+            attempts=4,
+        )
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("outbox down")
+        ):
+            with self.assertLogs("common.notifications", level="WARNING"):
+                result = notifications.replay_pending_notification_intents()
+        self.assertEqual(result.dead, 1)
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.DEAD)
+        self.assertEqual(
+            intent.payload,
+            {"claim_code": {"label": "orders.guestclaimcode", "pk": code_row.pk}},
+        )
+        self.assertNotIn("dead-code-value-123456", json.dumps(intent.payload))
 
     def test_superseded_codes_queue_distinct_intents_and_mails(self):
         order = self.make_guest_order()
@@ -317,6 +378,7 @@ class GuestConversionTests(GuestOrderRowTestBase):
     def test_every_miss_is_the_uniform_guest_read_404(self):
         order = self.make_guest_order()
         user = self.make_user("buyer")
+        caller_id = user.id
         self.api_login("buyer")
         guest_miss = self.guest.get(GUEST_DETAIL_URL, **{TOKEN_HEADER: "nope"})
         self.assertEqual(guest_miss.content, NOT_FOUND_BODY)
@@ -332,7 +394,9 @@ class GuestConversionTests(GuestOrderRowTestBase):
         self.assertEqual(
             AuditEvent.objects.filter(event_type="order.guest_converted").count(), 0
         )
-        self.assertEqual(user.id, user.id)  # the caller exists; nothing moved
+        # PR225-delta1: the caller row is untouched by every miss above.
+        user.refresh_from_db()
+        self.assertEqual(user.id, caller_id)
 
     def test_reconversion_and_foreign_conversion_are_the_same_404(self):
         order = self.make_guest_order()
