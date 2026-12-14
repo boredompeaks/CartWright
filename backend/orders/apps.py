@@ -10,5 +10,7 @@ class OrdersConfig(AppConfig):
         # (the ops.apps precedent).
         from . import checks  # noqa: F401
         from .held_auto_refund import register
+        from .notifications import register as register_notifications
 
         register()
+        register_notifications()
