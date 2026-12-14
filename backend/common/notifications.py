@@ -723,6 +723,7 @@ def _record_intent_failure_at(
     scrubbed = _terminal_scrubbed_payload(intent) if exhausted else None
     updates = {
         "attempts": attempts,
+        "claimed_until": None,
         "last_error": error_text,
         "status": (
             NotificationIntent.Status.DEAD
@@ -785,21 +786,35 @@ def _record_intent_failure_at(
 
 
 def _claim_intent(intent):
-    # PR194-delta1: the conditional attempts increment IS the claim; exactly
-    # one concurrent sweep can win it, the rest skip this row.
+    # intent-claim-race: attempts CAS + a live lease IS the claim, released
+    # by the outcome stamp; a fresh post-claim snapshot sees the lease.
+    now = timezone.now()
+    lease = now + timedelta(
+        seconds=_setting(
+            "NOTIFICATION_OUTBOX_LEASE_SECONDS", DEFAULT_CLAIM_LEASE_SECONDS
+        )
+    )
     try:
         with transaction.atomic():
-            claimed = NotificationIntent.objects.filter(
-                pk=intent.pk,
-                status=NotificationIntent.Status.PENDING,
-                attempts=intent.attempts,
-            ).update(attempts=intent.attempts + 1)
+            claimed = (
+                NotificationIntent.objects.filter(
+                    pk=intent.pk,
+                    status=NotificationIntent.Status.PENDING,
+                    attempts=intent.attempts,
+                )
+                .filter(
+                    models.Q(claimed_until__isnull=True)
+                    | models.Q(claimed_until__lte=now)
+                )
+                .update(attempts=models.F("attempts") + 1, claimed_until=lease)
+            )
     except Exception:
         logger.exception("notification intent claim failed pk=%s", intent.pk)
         return None
     if not claimed:
         return None
     intent.attempts += 1
+    intent.claimed_until = lease
     return intent.attempts
 
 
@@ -818,7 +833,11 @@ def _mark_intent_done(intent):
     """Stamp DONE; never raises. Conditional (PR194-delta1) so a racing DEAD
     stamp is never overwritten. A failed stamp leaves PENDING for replay."""
     scrubbed = _terminal_scrubbed_payload(intent)
-    updates = {"status": NotificationIntent.Status.DONE, "last_error": ""}
+    updates = {
+        "status": NotificationIntent.Status.DONE,
+        "claimed_until": None,
+        "last_error": "",
+    }
     if scrubbed is not None:
         updates["payload"] = scrubbed
     try:
