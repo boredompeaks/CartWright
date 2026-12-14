@@ -201,6 +201,32 @@ jobs:
         if: steps.changes.outputs.real == 'true'
         run: python manage.py makemigrations --check --dry-run
 
+      # S11 OpenAPI drift gate: backend/docs/openapi.yaml is committed, so a
+      # view/serializer change that alters the schema without regenerating
+      # the file (or a hand-edit of the file) must fail here, not ship stale.
+      # Regeneration goes to a temp file and `diff` decides: nonzero = fail.
+      # `--validate` also runs, so an invalid regeneration fails on its own.
+      # Determinism: info.title/version come from settings constants and the
+      # repo VERSION file, paths/operations are emitted in sorted order, and
+      # no host, timestamp or env value is written into the document
+      # (verified byte-identical across PYTHONHASHSEED values at S11).
+      # PYTHONHASHSEED is still pinned because it is fixed at interpreter
+      # startup -- without the pin, any future unordered iteration in the
+      # generator would make the output runner-dependent.
+      - name: OpenAPI drift gate (committed docs/openapi.yaml)
+        if: steps.changes.outputs.real == 'true'
+        env:
+          PYTHONHASHSEED: "0"
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp)"
+          trap 'rm -f "${tmp}"' EXIT
+          python manage.py spectacular --color --validate --file "${tmp}"
+          if ! diff -u docs/openapi.yaml "${tmp}"; then
+            echo "::error::docs/openapi.yaml has drifted from the generator output above. Regenerate it from backend/ with: python manage.py spectacular --color --validate --file docs/openapi.yaml"
+            exit 1
+          fi
+
       # settings.py falls back to SQLite silently, so "the job ran" must not be
       # mistaken for "PG ran".
       - name: Assert the engine is PostgreSQL
