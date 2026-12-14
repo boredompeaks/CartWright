@@ -1,3 +1,4 @@
+import logging
 import os
 from datetime import timedelta
 
@@ -7,6 +8,8 @@ from django.db import IntegrityError, models, transaction
 from django.db.models.functions import Lower
 from django.utils import timezone
 from django.utils.text import slugify
+
+logger = logging.getLogger("products.models")
 
 
 # The type half is ImageField's Pillow check; this ceiling is the size half,
@@ -354,12 +357,16 @@ class products(models.Model):
                 occurrence=f"restock:{product.pk}:{cycle}:{preference.pk}",
             )
             if intent is None:
-                # The durable promise itself could not be persisted: abort
-                # the enclosing stock/relist transaction rather than commit
-                # a spent claim with no intent to replay (#241 Devin).
-                raise RuntimeError(
-                    "back-in-stock intent could not be persisted; "
-                    f"aborting stock write for product {product.pk}"
+                # task: PR250-delta1 — a failed notification write must
+                # never roll back stock truth; release the claim to re-arm.
+                RestockNotification.objects.filter(pk=preference.pk).update(
+                    notified_at=None
+                )
+                logger.error(
+                    "back-in-stock intent could not be persisted "
+                    "product=%s preference=%s",
+                    product.pk,
+                    preference.pk,
                 )
 
     @property
