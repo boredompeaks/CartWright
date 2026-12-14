@@ -1077,6 +1077,28 @@ class RestockDurableTests(ApiTestCase):
         self.assertEqual(len(mail.outbox), 1)
         self.assertEqual(mail.outbox[0].to, ["durablebuyer@example.com"])
 
+    def test_retiring_the_only_stocked_variant_rearms(self):
+        """Retiring the stocked variant (the variant-admin save seam) sells the product out: the spent row re-arms, the sibling restock enqueues a new episode, and only the latest cycle mails (#241 Devin)."""
+        self._opt_in(self.buyer)
+        stocked = self.product.variants.get(name="Default")
+        sibling = self.make_variant(
+            product=self.product, name="Large", price="499.99", stock=0
+        )
+        self.product.adjust_stock(None, 1, "restock", variant=stocked)
+        self.assertEqual(NotificationOutbox.objects.count(), 1)
+        stocked.is_active = False
+        stocked.save()
+        self.assertEqual(self.product.sellable_stock(), 0)
+        preference = RestockNotification.objects.get(user=self.buyer)
+        self.assertIsNone(preference.notified_at)
+        self.product.adjust_stock(None, 2, "restock", variant=sibling)
+        self.assertEqual(NotificationOutbox.objects.count(), 2)
+        result = notifications.drain_notifications()
+        self.assertEqual(result.sent, 2)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["durablebuyer@example.com"])
+        self.assertIn("Back in stock", mail.outbox[0].subject)
+
     def test_serializer_correction_crossing_enqueues_durably(self):
         self._opt_in(self.buyer)
         self.make_staff()
