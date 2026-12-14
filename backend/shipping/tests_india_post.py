@@ -533,11 +533,38 @@ class IndiaPostScanFunnelTests(ApiTestCase):
         self.assertEqual(moved.get().delta, 2)
         self.assertEqual(moved.get().note, "cod-rto:IP-RTO-1")
         self.assertEqual(moved.get().stock_after, 10)
+        # #238: a settling rto also marks the parcel terminal-returned.
+        self.assertIn("RTO terminal (returned undelivered)", shipment.internal_note)
 
         replay = append_carrier_scan(shipment, CarrierScan(status="rto"))
         self.assertIsNone(replay)
         order.refresh_from_db()
         self.variant.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_refused")
+        self.assertEqual(self.variant.stock, 10)
+        self.assertEqual(
+            StockMovement.objects.filter(
+                order=order, reason=StockMovement.Reason.RETURNED
+            ).count(),
+            1,
+        )
+
+    def test_delivered_scan_after_rto_never_revives_the_parcel_or_money(self):
+        # #238 terminal-for-RTO guard, through the same funnel on an
+        # India Post parcel: delivered outranks exception by rank, so
+        # only the terminal mark keeps the returned parcel returned.
+        order = self._order("ORD-2026-IPF04B")
+        self._decremented(order, quantity=2)
+        shipment = self._shipment(order, "IP-RTO-TERM-1")
+        append_carrier_scan(shipment, CarrierScan(status="rto"))
+        result = append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        self.assertIsNone(result)
+        shipment.refresh_from_db()
+        order.refresh_from_db()
+        self.variant.refresh_from_db()
+        self.assertEqual(shipment.status, "exception")
+        self.assertEqual(shipment.events.count(), 1)
+        self.assertEqual(order.status, "shipped")
         self.assertEqual(order.payment_status, "cod_refused")
         self.assertEqual(self.variant.stock, 10)
         self.assertEqual(
