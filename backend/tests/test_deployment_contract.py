@@ -20,6 +20,10 @@ RELEASE = "scripts/release.sh"
 DEPLOY_WORKFLOW = ".github/workflows/deploy.yml"
 FRONTEND_DEPLOY_WORKFLOW = ".github/workflows/frontend-deploy.yml"
 BACKEND_TESTS_WORKFLOW = ".github/workflows/backend-tests.yml"
+FRONTEND_TESTS_WORKFLOW = ".github/workflows/frontend-tests.yml"
+SECRET_SCAN_WORKFLOW = ".github/workflows/secret-scan.yml"
+GHCR_PUBLISH_WORKFLOW = ".github/workflows/ghcr-publish.yml"
+RELEASE_WORKFLOW = ".github/workflows/release.yml"
 RUNBOOK = "backend/docs/deploy-runbook.md"
 
 DEPLOYMENT_FILES = (
@@ -483,11 +487,17 @@ class DeployWorkflowTests(SimpleTestCase):
 class FrontendDeployWorkflowTests(SimpleTestCase):
     # #60 invariant (+ Devin round): no push trigger at all. A prod deploy
     # consumes the exact SHA approved by a successful frontend-tests run on a
-    # protected/release branch (spec-comp -- the release half of deploy.yml's
-    # RELEASE_BRANCHES default -- or main), or a manual workflow_dispatch
-    # from such a ref. feat/add-frontend appears nowhere in the workflow code.
-    PROTECTED_BRANCHES = ("spec-comp", "main")
-    PROTECTED_REFS = ("refs/heads/spec-comp", "refs/heads/main")
+    # protected/release branch (spec-comp/integration -- the release half of
+    # deploy.yml's RELEASE_BRANCHES default -- or main), or a manual
+    # workflow_dispatch from such a ref. feat/add-frontend appears nowhere in
+    # the workflow code. S2 (#244): integration is dual-named alongside
+    # spec-comp until the post-cutover cleanup drops the old name.
+    PROTECTED_BRANCHES = ("spec-comp", "integration", "main")
+    PROTECTED_REFS = (
+        "refs/heads/spec-comp",
+        "refs/heads/integration",
+        "refs/heads/main",
+    )
 
     def setUp(self):
         self.text = read(FRONTEND_DEPLOY_WORKFLOW)
@@ -496,6 +506,20 @@ class FrontendDeployWorkflowTests(SimpleTestCase):
     def test_no_push_trigger_and_feature_branch_absent_everywhere(self):
         self.assertNotRegex(self.code, r"(?m)^\s{2}push:\s*$")
         self.assertNotIn("feat/add-frontend", self.code)
+
+    def test_protected_sets_are_the_literal_dual_names(self):
+        # Hand-written literal oracle (#244): the loops below derive their
+        # expectations from these tuples, so pin the tuples themselves --
+        # dropping a name from both tuple and workflow must still fail here.
+        self.assertEqual(self.PROTECTED_BRANCHES, ("spec-comp", "integration", "main"))
+        self.assertEqual(
+            self.PROTECTED_REFS,
+            (
+                "refs/heads/spec-comp",
+                "refs/heads/integration",
+                "refs/heads/main",
+            ),
+        )
 
     def test_workflow_run_gate_on_successful_frontend_tests(self):
         self.assertIn("workflow_run:", self.code)
@@ -578,6 +602,59 @@ class BackendTestsGateTests(SimpleTestCase):
                     "backend-tests.yml paths must include the deployment wiring, "
                     "or a commit that only changes it can never be released",
                 )
+
+
+class DualBranchTriggerTests(SimpleTestCase):
+    # S2 (#244): additive dual branch names. main/integration are listed
+    # ALONGSIDE feat/add-frontend/spec-comp in every trigger below; the old
+    # names drop only in the post-cutover cleanup. Every expected set is a
+    # hand-written literal, never derived from the workflow under test.
+    # master stays exactly where it already was.
+    def _branch_sets(self, relative_path):
+        code = "\n".join(code_lines(read(relative_path)))
+        return [
+            {name.strip() for name in match.group(1).split(",") if name.strip()}
+            for match in re.finditer(r"branches:\s*\[([^\]]*)\]", code)
+        ]
+
+    def test_master_bearing_triggers_carry_both_name_pairs(self):
+        expected = {
+            "spec-comp",
+            "feat/add-frontend",
+            "master",
+            "integration",
+            "main",
+        }
+        for relative_path in (
+            BACKEND_TESTS_WORKFLOW,
+            FRONTEND_TESTS_WORKFLOW,
+            SECRET_SCAN_WORKFLOW,
+        ):
+            with self.subTest(workflow=relative_path):
+                branch_sets = self._branch_sets(relative_path)
+                self.assertEqual(len(branch_sets), 2)
+                for branches in branch_sets:
+                    self.assertEqual(branches, expected)
+
+    def test_ghcr_trigger_carries_both_name_pairs_without_master(self):
+        expected = {"spec-comp", "feat/add-frontend", "integration", "main"}
+        branch_sets = self._branch_sets(GHCR_PUBLISH_WORKFLOW)
+        self.assertEqual(len(branch_sets), 2)
+        for branches in branch_sets:
+            self.assertEqual(branches, expected)
+
+    def test_release_ancestor_gate_accepts_all_four_names(self):
+        code = "\n".join(code_lines(read(RELEASE_WORKFLOW)))
+        self.assertIn(
+            "for branch in origin/spec-comp origin/feat/add-frontend "
+            "origin/integration origin/main; do",
+            code,
+        )
+        self.assertIn(
+            "is not an ancestor of origin/spec-comp or origin/feat/add-frontend "
+            "or origin/integration or origin/main",
+            code,
+        )
 
 
 class NoHardcodedSecretsTests(SimpleTestCase):

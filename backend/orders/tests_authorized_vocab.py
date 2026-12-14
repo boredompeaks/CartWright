@@ -95,8 +95,8 @@ class AuthorizedVocabRemovalTests(SimpleTestCase):
     def test_provider_webhook_event_vocab_is_kept(self):
         self.assertEqual(state.WEBHOOK_EVENT_AUTHORIZED, "payment.authorized")
 
-    def test_orders_migration_graph_has_single_leaf_0037(self):
+    def test_orders_migration_graph_has_single_leaf_0038(self):
         loader = MigrationLoader(None)
         leaves = loader.graph.leaf_nodes()
         orders_leaves = [node for node in leaves if node[0] == "orders"]
-        self.assertEqual(orders_leaves, [("orders", "0037_refund_attempt_evidence")])
+        self.assertEqual(orders_leaves, [("orders", "0038_order_coupon_capped_at")])
