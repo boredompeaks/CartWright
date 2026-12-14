@@ -303,6 +303,18 @@ class RequestsTransportTests(TestCase):
         self.assertIn("ConnectionError", str(caught.exception))
 
 
+class DefaultTransportTests(TestCase):
+    def test_default_transport_is_lazy_created_then_cached(self):
+        from shipping.delhivery import RequestsTransport
+
+        adapter = DelhiveryAdapter()
+        # Unset -- not some falsy stand-in -- is the lazy sentinel.
+        self.assertIsNone(adapter._default_transport)
+        created = adapter._transport_now()
+        self.assertIsInstance(created, RequestsTransport)
+        self.assertIs(adapter._transport_now(), created)
+
+
 class AuthTests(CacheCleanTestCase):
     def test_static_token_header_on_every_call_no_login(self):
         transport = FakeTransport([SERVICEABLE, QUOTE_OK])
