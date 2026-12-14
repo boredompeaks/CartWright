@@ -1,7 +1,6 @@
 import logging
 import os
 from datetime import timedelta
-from functools import partial
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -10,9 +9,7 @@ from django.db.models.functions import Lower
 from django.utils import timezone
 from django.utils.text import slugify
 
-# Dedicated channel (mirrors common.notifications/ops.alerts) so restock
-# failures route independently in log tooling.
-logger = logging.getLogger("products.restock")
+logger = logging.getLogger("products.models")
 
 
 # The type half is ImageField's Pillow check; this ceiling is the size half,
@@ -54,6 +51,10 @@ class products(models.Model):
     # (variant override, then SHIPPING_DEFAULT_WEIGHT_GRAMS).
     weight_grams = models.PositiveIntegerField(null=True, blank=True)
     stock = models.PositiveBigIntegerField(default=0)
+    # Back-in-stock episode counter (#241): bumped on every 0->positive
+    # sellable crossing; a relist mints no StockMovement to key on, so the
+    # episode identity needs this stored column.
+    restock_cycle = models.PositiveIntegerField(default=0)
     # Units withheld from available-to-sell; on-hand stock stays the ledger
     # authority, safety stock only narrows what may be promised.
     safety_stock = models.PositiveBigIntegerField(default=0)
@@ -137,7 +138,26 @@ class products(models.Model):
 
     def save(self, *args, **kwargs):
         self._guard_legacy_frozen(kwargs.get("update_fields"))
+        # A full save of a stale instance must not roll the episode counter
+        # or the legacy stock column back (#241): both move only via the
+        # ledger writers (adjust_stock, F() updates), never via a catalogue
+        # save — forms expose neither on update. The re-read happens under
+        # the product row lock (adjust_stock's order) inside one
+        # transaction, so a bump committed mid-save is picked up instead
+        # of overwritten by the stale absolute write.
+        if self.pk is not None and kwargs.get("update_fields") is None:
+            with transaction.atomic():
+                persisted = (
+                    products.objects.select_for_update().filter(pk=self.pk).first()
+                )
+                if persisted is not None:
+                    self.restock_cycle = persisted.restock_cycle
+                    self.stock = persisted.stock
+                self._save_with_generated_slug(*args, **kwargs)
+            return
+        self._save_with_generated_slug(*args, **kwargs)
 
+    def _save_with_generated_slug(self, *args, **kwargs):
         if self.slug:
             super().save(*args, **kwargs)
             return
@@ -264,12 +284,13 @@ class products(models.Model):
                 else current_stock
             )
             # Fires on the aggregate 0 -> positive crossing (inverse
-            # re-arms spent rows) and never raises: mail must not fail
-            # the write.
+            # re-arms spent rows). The episode counter bump and the durable
+            # enqueue land in this transaction (DB rows only, no SMTP under
+            # the lock verify_payment shares); rollback drops both.
             if aggregate_after > 0 and previous_stock <= 0:
-                # Register on commit, don't send here: N SMTP round trips while
-                # the row lock verify_payment shares is held; rollback drops it.
-                transaction.on_commit(partial(self._notify_back_in_stock, locked))
+                locked.restock_cycle += 1
+                locked.save(update_fields=["restock_cycle"])
+                self._enqueue_back_in_stock_notifications(locked)
             elif aggregate_after == 0 and previous_stock > 0:
                 self._rearm_restock_notifications(locked)
 
@@ -288,23 +309,33 @@ class products(models.Model):
 
         A restock landing while delisted is suppressed rather than silently
         dropped: nothing is claimed, and the relist registers the same fan-out
-        so waiting opt-ins are released once the product is buyable.
+        (keyed on the cycle that restock already bumped) so waiting opt-ins
+        are released once the product is buyable.
         """
-        transaction.on_commit(partial(cls._notify_back_in_stock, product))
+        cls._enqueue_back_in_stock_notifications(product)
 
-    @staticmethod
-    def _notify_back_in_stock(product):
-        """Email every armed opt-in for ``product`` via the single send path.
+    @classmethod
+    def _enqueue_back_in_stock_notifications(cls, product):
+        """Claim every armed opt-in and enqueue its mail durably (#241).
 
-        Runs on ``transaction.on_commit`` so no row lock is held across SMTP;
-        each row is claimed by a conditional UPDATE before sending (the claim
-        is both the mutual exclusion and the spent stamp, released if the send
-        fails), and an inactive product claims nothing so the relist's fan-out
-        can deliver later.
+        Runs inside the caller's transaction: the conditional claim
+        (``notified_at`` stamp) and the ``enqueue_durable`` intent+outbox
+        rows commit or roll back together, and no SMTP round trip happens
+        here — the drain loop delivers, retries, or dead-letters. An
+        inactive product claims nothing so the relist can deliver later.
         """
         from common import notifications
 
+        from .notifications import BACK_IN_STOCK_EVENT
+
         if not products.objects.filter(pk=product.pk, is_active=True).exists():
+            return
+        cycle = (
+            products.objects.filter(pk=product.pk)
+            .values_list("restock_cycle", flat=True)
+            .first()
+        )
+        if cycle is None:
             return
 
         armed = RestockNotification.objects.filter(
@@ -313,45 +344,30 @@ class products(models.Model):
             notified_at__isnull=True,
         ).select_related("user")
         for preference in armed:
-            claimed_at = timezone.now()
-            # The captured list predates this post-commit claim, so re-check
-            # the whole arming predicate: an opt-out in between must not mail.
+            # Re-check the whole arming predicate at claim time: an opt-out
+            # or a competing cycle that landed first must not be enqueued.
             claimed = RestockNotification.objects.filter(
                 pk=preference.pk, active=True, notified_at__isnull=True
-            ).update(notified_at=claimed_at)
+            ).update(notified_at=timezone.now())
             if not claimed:
-                # Already claimed or disarmed: its email for this cycle is
-                # accounted for.
                 continue
-            try:
-                # Owner-shaped address: accounts mail user.email (a body email
-                # never redirects it); guests mail the stored email column.
-                recipient = (
-                    preference.email
-                    if preference.user_id is None
-                    else preference.user.email
+            intent = notifications.enqueue_durable(
+                BACK_IN_STOCK_EVENT,
+                {"preference": preference, "restock_cycle": cycle},
+                occurrence=f"restock:{product.pk}:{cycle}:{preference.pk}",
+            )
+            if intent is None:
+                # task: PR250-delta1 — a failed notification write must
+                # never roll back stock truth; release the claim to re-arm.
+                RestockNotification.objects.filter(pk=preference.pk).update(
+                    notified_at=None
                 )
-                notifications.send_email(
-                    "back_in_stock",
-                    {"product": product, "frontend_url": settings.FRONTEND_URL},
-                    f"Back in stock: {product.name}",
-                    recipient,
-                )
-            except Exception:
-                # Log-only: one SMTP failure must not abort the remaining
-                # opt-ins; release the claim so the next crossing retries.
-                logger.exception(
-                    "Back-in-stock email failed: %s, product %s",
-                    (
-                        f"guest {preference.email}"
-                        if preference.user_id is None
-                        else f"user {preference.user_id}"
-                    ),
+                logger.error(
+                    "back-in-stock intent could not be persisted "
+                    "product=%s preference=%s",
                     product.pk,
+                    preference.pk,
                 )
-                RestockNotification.objects.filter(
-                    pk=preference.pk, notified_at=claimed_at
-                ).update(notified_at=None)
 
     @property
     def stock_health(self) -> str:
@@ -475,6 +491,41 @@ class ProductVariant(models.Model):
             suffix += 1
 
     def save(self, *args, **kwargs):
+        # Retiring the last stocked variant is a product-wide sellout:
+        # re-arm back-in-stock opt-ins like every other sellout path, or a
+        # claimed row strands the next episode (#241 Devin). The parent
+        # product row is locked first (adjust_stock's lock order) so two
+        # concurrent retirements serialize: the second reads its aggregate
+        # after the first commits. Queryset update() bypasses this, as
+        # everywhere else in Django.
+        if self.pk is not None and not self.is_active:
+            persisted = (
+                ProductVariant.objects.filter(pk=self.pk)
+                .values_list("is_active", flat=True)
+                .first()
+            )
+        else:
+            persisted = None
+        if not persisted:
+            self._save_with_generated_sku(*args, **kwargs)
+            return
+        with transaction.atomic():
+            products.objects.select_for_update().filter(pk=self.product_id).first()
+
+            def _aggregate():
+                return (
+                    ProductVariant.objects.filter(
+                        product_id=self.product_id, is_active=True
+                    ).aggregate(total=models.Sum("stock"))["total"]
+                    or 0
+                )
+
+            aggregate_before = _aggregate()
+            self._save_with_generated_sku(*args, **kwargs)
+            if aggregate_before and _aggregate() == 0:
+                products._rearm_restock_notifications(self.product)
+
+    def _save_with_generated_sku(self, *args, **kwargs):
         # task: T-20261120-003
         if self.sku:
             super().save(*args, **kwargs)
@@ -496,6 +547,32 @@ class ProductVariant(models.Model):
                 continue
 
         raise AssertionError("sku candidate walk exhausted")  # pragma: no cover
+
+    def delete(self, *args, **kwargs):
+        # Deleting the last stocked variant is a sellout too: under the
+        # parent product lock (the retirement order above), re-arm opt-ins
+        # when the aggregate reaches zero (#241 gate). Queryset deletes
+        # bypass this; the admin bulk-delete path re-arms explicitly.
+        if self.pk is None:
+            return super().delete(*args, **kwargs)
+        with transaction.atomic():
+            products.objects.select_for_update().filter(pk=self.product_id).first()
+            aggregate_before = (
+                ProductVariant.objects.filter(
+                    product_id=self.product_id, is_active=True
+                ).aggregate(total=models.Sum("stock"))["total"]
+                or 0
+            )
+            result = super().delete(*args, **kwargs)
+            aggregate_after = (
+                ProductVariant.objects.filter(
+                    product_id=self.product_id, is_active=True
+                ).aggregate(total=models.Sum("stock"))["total"]
+                or 0
+            )
+            if aggregate_before and aggregate_after == 0:
+                products._rearm_restock_notifications(self.product)
+            return result
 
     def available_to_sell(self, *, at=None, exclude_order=None):
         """Per-variant ATS: this variant's stock minus its live holds.
