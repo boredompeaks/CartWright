@@ -207,9 +207,9 @@ jobs:
       # Regeneration goes to a temp file and `diff` decides: nonzero = fail.
       # `--validate` also runs, so an invalid regeneration fails on its own.
       # Determinism: info.title/version come from settings constants and the
-      # repo VERSION file, paths/operations are emitted in sorted order, and
-      # no host, timestamp or env value is written into the document
-      # (verified byte-identical across PYTHONHASHSEED values at S11).
+      # repo VERSION file, and no host, timestamp or env value is written
+      # into the document (verified byte-identical across PYTHONHASHSEED
+      # values at S11 -- seed-independence is the proven guarantee).
       # PYTHONHASHSEED is still pinned because it is fixed at interpreter
       # startup -- without the pin, any future unordered iteration in the
       # generator would make the output runner-dependent.

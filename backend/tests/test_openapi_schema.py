@@ -508,7 +508,16 @@ class CommittedOpenApiFileTests(SimpleTestCase):
         workflow = (
             REPO_ROOT / ".github" / "workflows" / "backend-tests.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn("OpenAPI drift gate", workflow)
-        self.assertIn("PYTHONHASHSEED", workflow)
-        self.assertIn("spectacular --color --validate", workflow)
-        self.assertIn("diff -u docs/openapi.yaml", workflow)
+        # Exact step lines, not bare words: "PYTHONHASHSEED" and
+        # "--validate" also occur in this workflow's comments and error
+        # echoes, so loose substrings would keep passing after the env pin
+        # or the flag was deleted from the step that actually runs.
+        self.assertIn(
+            "- name: OpenAPI drift gate (committed docs/openapi.yaml)", workflow
+        )
+        self.assertIn('PYTHONHASHSEED: "0"', workflow)
+        self.assertIn(
+            'python manage.py spectacular --color --validate --file "${tmp}"',
+            workflow,
+        )
+        self.assertIn('if ! diff -u docs/openapi.yaml "${tmp}"; then', workflow)
