@@ -404,7 +404,7 @@ class LockDiagnosticsTests(SimpleTestCase):
         with mock.patch.dict(os.environ, {"TEST_SUITE_LOCK_DIR": ""}):
             self.assertEqual(
                 test_isolation._lock_directory(),
-                Path(tempfile.gettempdir()) / "perfume_store_test_locks",
+                Path(tempfile.gettempdir()) / "cartwright_store_test_locks",
             )
 
     def test_release_on_an_unheld_lock_is_a_no_op(self):

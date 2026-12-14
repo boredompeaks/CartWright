@@ -382,7 +382,23 @@ class ProductVariantAdmin(RoleAwareModelAdmin):
                     "Cannot delete the last variant of a product; "
                     "retire it (set active off) instead."
                 )
-        return super().delete_queryset(request, queryset)
+        # Bulk delete bypasses ProductVariant.delete(), so the sellout
+        # re-arm runs here under the parent product locks (#241 gate).
+        with transaction.atomic():
+            locked = {
+                product.pk: product
+                for product in products.objects.select_for_update()
+                .filter(pk__in=by_product)
+                .order_by("id")
+            }
+            aggregate_before = {
+                pid: product.sellable_stock() for pid, product in locked.items()
+            }
+            result = super().delete_queryset(request, queryset)
+            for pid, product in locked.items():
+                if aggregate_before[pid] and product.sellable_stock() == 0:
+                    products._rearm_restock_notifications(product)
+            return result
 
     def delete_view(self, request, object_id, extra_context=None):
         # Surface the last-variant guard as an admin message + redirect

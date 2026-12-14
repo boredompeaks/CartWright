@@ -127,22 +127,66 @@ def with_deadlock_retries(fn, /, *args, attempts=SALE_COMMIT_ATTEMPTS, **kwargs)
 
 
 def coupon_hold_cutoff():
-    """Oldest order creation that still counts as a live coupon hold."""
+    """Oldest creation that still counts as a live *prepaid* coupon hold.
+
+    wt38 (#236): the TTL bounds prepaid holds only. A COD order's cash
+    lands at the door, days after checkout, so its hold is tied to the
+    order lifecycle instead (see :func:`_live_coupon_holds`).
+    """
     return timezone.now() - timedelta(seconds=settings.RESERVATION_TTL)
 
 
 def _pending_coupon_holds(coupon):
-    """Orders that can still capture ``coupon``: not cancelled, not captured."""
+    """Orders that can still consume ``coupon``: not cancelled, not captured.
+
+    COD shapes: ``cod_pending`` can still collect. ``cod_collected`` is
+    already in ``used_count`` and ``cod_refused`` released its slot, so
+    neither is a hold. A cancelled COD order retains ``cod_pending`` by
+    design, which is why the cancelled exclusion must come first.
+    """
     return (
         Order.objects.filter(coupon_id=coupon.pk)
         .exclude(status="cancelled")
         .exclude(payment_status__in=CAPTURED_SALE_PAYMENT_STATUSES)
+        .exclude(payment_status__in=("cod_collected", "cod_refused"))
     )
+
+
+def _live_coupon_holds(coupon):
+    """Holds that currently consume a slot of ``coupon``.
+
+    A COD ``cod_pending`` order holds at any age -- until it collects
+    (committed in ``used_count``), is cancelled, or is refused, the TTL
+    cannot free its slot for a second admission. Every other pending
+    order (prepaid) holds only inside the reservation window, exactly
+    as before wt38.
+    """
+    return _pending_coupon_holds(coupon).filter(
+        Q(payment_status="cod_pending") | Q(created_at__gte=coupon_hold_cutoff())
+    )
+
+
+def coupon_committed_uses(coupon):
+    """Effective committed uses of ``coupon``.
+
+    ``used_count`` plus COD redemptions that collected at the limit and
+    were recorded capped instead (wt38-delta1, #236). Without the capped
+    rows a later limit increase would hand their slots to fresh discounts
+    a second time. An unsaved coupon has no capped rows.
+    """
+    used = getattr(coupon, "used_count", 0) or 0
+    coupon_id = getattr(coupon, "pk", None)
+    if coupon_id is None:
+        return used
+    capped = Order.objects.filter(
+        coupon_id=coupon_id, coupon_capped_at__isnull=False
+    ).count()
+    return used + capped
 
 
 def valid_coupon_hold_count(coupon, *, exclude_order=None):
     """Live holds for ``coupon``, optionally excluding one order."""
-    holds = _pending_coupon_holds(coupon).filter(created_at__gte=coupon_hold_cutoff())
+    holds = _live_coupon_holds(coupon)
     if exclude_order is not None:
         holds = holds.exclude(pk=exclude_order.pk)
     return holds.count()
@@ -151,24 +195,27 @@ def valid_coupon_hold_count(coupon, *, exclude_order=None):
 def coupon_holds_ahead(coupon, order):
     """How many pending holds rank ahead of ``order`` for a capture slot.
 
-    Live holds rank ahead of lapsed ones, and within live holds the earlier
-    order wins (a deterministic winner if legacy/direct rows ever
-    over-subscribe the limit). A lapsed order has no reservation left to
-    defend, so other lapsed orders do not count against it: once the live
-    holds are gone, the first lapsed order to capture takes the slot.
+    Live holds (a durable COD hold at any age, or any hold inside the
+    reservation window) rank ahead of lapsed ones, and within live holds
+    the earlier order wins (a deterministic winner if legacy/direct rows
+    ever over-subscribe the limit). A lapsed prepaid order has no
+    reservation left to defend, so other lapsed orders do not count
+    against it: once the live holds are gone, the first lapsed order to
+    capture takes the slot. A COD order is always live while pending,
+    so it ranks by creation order against every other live hold.
     """
-    holds = _pending_coupon_holds(coupon).exclude(pk=order.pk)
+    holds = _live_coupon_holds(coupon).exclude(pk=order.pk)
     cutoff = coupon_hold_cutoff()
-    if order.created_at >= cutoff:
-        return (
-            holds.filter(created_at__gte=cutoff)
-            .filter(
-                Q(created_at__lt=order.created_at)
-                | Q(created_at=order.created_at, pk__lt=order.pk)
-            )
-            .count()
-        )
-    return holds.filter(created_at__gte=cutoff).count()
+    order_is_live = (
+        getattr(order, "payment_status", None) == "cod_pending"
+        or order.created_at >= cutoff
+    )
+    if order_is_live:
+        return holds.filter(
+            Q(created_at__lt=order.created_at)
+            | Q(created_at=order.created_at, pk__lt=order.pk)
+        ).count()
+    return holds.count()
 
 
 def coupon_capture_available(coupon, order):
@@ -180,7 +227,10 @@ def coupon_capture_available(coupon, order):
     """
     if coupon.usage_limit is None:
         return True
-    return coupon.used_count + coupon_holds_ahead(coupon, order) < coupon.usage_limit
+    return (
+        coupon_committed_uses(coupon) + coupon_holds_ahead(coupon, order)
+        < coupon.usage_limit
+    )
 
 
 def coupon_capture_eligible(coupon, order, *, now=None):
@@ -431,7 +481,7 @@ def commit_order_sale(order, *, actor=None):
             coupon = Coupon.objects.select_for_update().get(pk=locked_order.coupon_id)
             if not coupon_capture_eligible(coupon, locked_order):
                 raise CouponUsageExceeded(
-                    coupon.pk, coupon.used_count, coupon.usage_limit
+                    coupon.pk, coupon_committed_uses(coupon), coupon.usage_limit
                 )
             coupon.used_count += 1
             coupon.save(update_fields=["used_count"])
@@ -465,6 +515,13 @@ def commit_order_sale(order, *, actor=None):
             variant = resolved_variants[(item.product_id, item.variant_id)]
             key = (item.product_id, variant.pk if variant is not None else None)
             sale_groups[key] = sale_groups.get(key, 0) + item.quantity
+        # Pre-sale aggregates: a product-wide positive->zero crossing here
+        # must re-arm back-in-stock opt-ins exactly like the adjust_stock
+        # sellout does, or a spent row strands every later episode (#241).
+        aggregate_before = {
+            product_id: product.sellable_stock()
+            for product_id, product in locked_products.items()
+        }
         for (product_id, variant_id), quantity in sale_groups.items():
             product = locked_products[product_id]
             variant = resolved_variants.get((product_id, variant_id))
@@ -488,6 +545,12 @@ def commit_order_sale(order, *, actor=None):
                 note=f"Order #{locked_order.id}",
                 created_by=actor,
             )
+        for product_id, product in locked_products.items():
+            if (
+                aggregate_before.get(product_id, 0) > 0
+                and product.sellable_stock() == 0
+            ):
+                products._rearm_restock_notifications(product)
 
     emit(
         ORDER_SALE_COMMITTED,

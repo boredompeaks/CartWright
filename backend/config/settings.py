@@ -474,6 +474,10 @@ NOTIFICATION_INTENT_MAX_ATTEMPTS = _env_positive_int(
 )
 DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", EMAIL_HOST_USER)
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+# Public API origin for signed email links that must land on the backend
+# (restock unsubscribe, #241); defaults to FRONTEND_URL for single-origin
+# deployments, set it to the API host when the storefront is served apart.
+UNSUBSCRIBE_BASE_URL = (os.getenv("UNSUBSCRIBE_BASE_URL") or FRONTEND_URL).rstrip("/")
 
 # REDIS_URL is the single knob for the broker and the result backend; each can be
 # overridden. The localhost default carries no password, so a real deployment
@@ -1172,6 +1176,9 @@ REST_FRAMEWORK = {
         # Per-(IP + email) budget for anonymous opt-ins; separate from
         # 'restock' so the mail-bomb shape can be tightened independently.
         "restock-guest": os.getenv("THROTTLE_RESTOCK_GUEST_RATE", "5/min"),
+        # Signed-unsubscribe POSTs (#241): bounds repeated writes per IP;
+        # the signature itself is the authorization.
+        "restock-unsubscribe": os.getenv("THROTTLE_RESTOCK_UNSUBSCRIBE_RATE", "10/min"),
         # Server-to-server bursts, not brute force: signature verification is
         # the defence; this only bounds parsing work.
         "webhook": os.getenv("THROTTLE_WEBHOOK_RATE", "120/min"),

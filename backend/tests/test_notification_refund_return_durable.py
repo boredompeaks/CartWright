@@ -9,6 +9,7 @@ pre-existing ``outbox count == 0`` pins) and refund/return had no events.
 """
 
 import threading
+from datetime import timedelta
 from decimal import Decimal
 from unittest import mock
 
@@ -1073,7 +1074,14 @@ class ConcurrentReplayClaimTests(TransactionTestCase):
             self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
             self.assertEqual(intent.attempts, 1)
         real_enqueue = notifications.enqueue
-        gate = threading.Barrier(2)
+        # intent-claim-race: per-intent gates, 2s timeout. A double claim
+        # releases its gate at once and names the row in the per-intent
+        # count; a sole claimer proceeds after 2s, never a 15s stall.
+        order_to_intent = {
+            intent.payload["order"]["pk"]: intent.pk for intent in intents
+        }
+        calls = {intent.pk: 0 for intent in intents}
+        calls_lock = threading.Lock()
 
         def run_sweeps(fake_enqueue):
             results, errors = [], []
@@ -1097,36 +1105,58 @@ class ConcurrentReplayClaimTests(TransactionTestCase):
                 for thread in threads:
                     thread.join(timeout=30)
             self.assertFalse(any(t.is_alive() for t in threads))
-            self.assertEqual(errors, [])
+            self.assertEqual(errors, [], f"sweep threads raised: {errors!r}")
             return results
 
+        def make_fake(failing):
+            gates = {intent.pk: threading.Barrier(2) for intent in intents}
+
+            def fake_enqueue(*args, **kwargs):
+                context = args[1] if len(args) > 1 else {}
+                order_pk = (context.get("order") or {}).get("pk")
+                intent_pk = order_to_intent.get(order_pk, ("unknown", order_pk))
+                with calls_lock:
+                    calls[intent_pk] = calls.get(intent_pk, 0) + 1
+                    gate = gates.setdefault(intent_pk, threading.Barrier(2))
+                try:
+                    gate.wait(timeout=2)
+                except threading.BrokenBarrierError:
+                    pass
+                if failing:
+                    raise RuntimeError("outbox down")
+                return real_enqueue(*args, **kwargs)
+
+            return fake_enqueue
+
+        def assert_one_enqueue_per_intent(phase):
+            expected = {intent.pk: 1 for intent in intents}
+            self.assertEqual(
+                calls,
+                expected,
+                f"{phase} phase enqueue calls per intent pk "
+                f"(2 for a pk = double claim): {calls!r}",
+            )
+            self.assertEqual(sum(r for r in calls.values() if isinstance(r, int)), 2)
+
         # Failing sweeps: exactly one claim (attempts +1) and one enqueue per row.
-        calls = {"n": 0}
-
-        def failing_enqueue(*args, **kwargs):
-            calls["n"] += 1
-            gate.wait(timeout=15)
-            raise RuntimeError("outbox down")
-
-        results = run_sweeps(failing_enqueue)
-        self.assertEqual(calls["n"], 2)
+        results = run_sweeps(make_fake(failing=True))
+        assert_one_enqueue_per_intent("failing")
         self.assertEqual(sum(r.failed for r in results), 2)
         self.assertEqual(sum(r.delivered for r in results), 0)
         for intent in intents:
             intent.refresh_from_db()
             self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
-            self.assertEqual(intent.attempts, 2)
+            self.assertEqual(
+                intent.attempts,
+                2,
+                f"intent pk={intent.pk} attempts after failing phase",
+            )
         self.assertEqual(NotificationOutbox.objects.count(), 0)
         # Succeeding sweeps: one claim, one outbox row, DONE never overwritten.
-        calls["n"] = 0
+        calls.update(dict.fromkeys(calls, 0))
 
-        def delivering_enqueue(*args, **kwargs):
-            calls["n"] += 1
-            gate.wait(timeout=15)
-            return real_enqueue(*args, **kwargs)
-
-        results = run_sweeps(delivering_enqueue)
-        self.assertEqual(calls["n"], 2)
+        results = run_sweeps(make_fake(failing=False))
+        assert_one_enqueue_per_intent("delivering")
         self.assertEqual(sum(r.delivered for r in results), 2)
         for intent in intents:
             intent.refresh_from_db()
@@ -1135,3 +1165,108 @@ class ConcurrentReplayClaimTests(TransactionTestCase):
         self.assertEqual(
             NotificationOutbox.objects.filter(event_type="order.shipped").count(), 2
         )
+
+
+@tag("notifications")
+class IntentClaimRaceTests(TransactionTestCase):
+    # intent-claim-race: one sweep owns a claim until its outcome stamp;
+    # a snapshot read after that claim commits must not claim again.
+    reset_sequences = True
+
+    def _intent(self, key):
+        return NotificationIntent.objects.create(
+            event_type=AuditEvent.EventType.ORDER_SHIPPED,
+            dedup_key=key,
+            payload={},
+        )
+
+    def test_fresh_snapshot_after_claim_commit_cannot_claim_again(self):
+        if not connection.features.has_select_for_update:
+            self.skipTest("requires a row-locking engine (PG)")
+        intent = self._intent("intent-claim-race-fresh")
+        gate = threading.Barrier(2)
+        results, errors = {}, []
+
+        def worker(name, claim):
+            close_old_connections()
+            try:
+                results[name] = claim()
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                errors.append(exc)
+            finally:
+                close_old_connections()
+                connection.close()
+
+        def claim_a():
+            snap = NotificationIntent.objects.get(pk=intent.pk)
+            claimed = notifications._claim_intent(snap)
+            gate.wait(timeout=5)
+            return claimed
+
+        def claim_b():
+            gate.wait(timeout=5)
+            snap = NotificationIntent.objects.filter(
+                pk=intent.pk, status=NotificationIntent.Status.PENDING
+            ).first()
+            return (
+                notifications._claim_intent(snap)
+                if snap is not None
+                else "no-pending-row"
+            )
+
+        threads = [
+            threading.Thread(target=worker, args=("a", claim_a)),
+            threading.Thread(target=worker, args=("b", claim_b)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertFalse(any(t.is_alive() for t in threads), "claim threads stalled")
+        self.assertEqual(errors, [])
+        self.assertEqual(results.get("a"), 1)
+        self.assertIsNone(
+            results.get("b"),
+            f"fresh post-claim snapshot re-claimed intent pk={intent.pk}: "
+            f"attempts must stay 1, got claim={results.get('b')!r}",
+        )
+        intent.refresh_from_db()
+        self.assertEqual(intent.attempts, 1)
+
+    def test_same_object_cannot_claim_twice(self):
+        intent = self._intent("intent-claim-race-same")
+        snap = NotificationIntent.objects.get(pk=intent.pk)
+        self.assertEqual(notifications._claim_intent(snap), 1)
+        self.assertIsNone(
+            notifications._claim_intent(snap),
+            f"same snapshot claimed intent pk={intent.pk} twice",
+        )
+        intent.refresh_from_db()
+        self.assertEqual(intent.attempts, 1)
+
+    def test_expired_lease_allows_reclaim_after_crash(self):
+        intent = self._intent("intent-claim-race-lease")
+        snap = NotificationIntent.objects.get(pk=intent.pk)
+        self.assertEqual(notifications._claim_intent(snap), 1)
+        fresh = NotificationIntent.objects.get(pk=intent.pk)
+        self.assertIsNone(
+            notifications._claim_intent(fresh),
+            f"intent pk={intent.pk} re-claimed while its claim lease is live",
+        )
+        later = timezone.now() + timedelta(hours=1)
+        with mock.patch.object(notifications.timezone, "now", return_value=later):
+            crashed = NotificationIntent.objects.get(pk=intent.pk)
+            self.assertEqual(notifications._claim_intent(crashed), 2)
+        intent.refresh_from_db()
+        self.assertEqual(intent.attempts, 2)
+
+    def test_failure_stamp_releases_claim_for_next_claim(self):
+        intent = self._intent("intent-claim-race-release")
+        snap = NotificationIntent.objects.get(pk=intent.pk)
+        self.assertEqual(notifications._claim_intent(snap), 1)
+        outcome = notifications._record_intent_failure_at(
+            snap, RuntimeError("outbox down"), 1, 1
+        )
+        self.assertEqual(outcome, "failed")
+        fresh = NotificationIntent.objects.get(pk=intent.pk)
+        self.assertEqual(notifications._claim_intent(fresh), 2)
