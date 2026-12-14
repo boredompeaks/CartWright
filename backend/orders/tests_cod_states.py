@@ -991,6 +991,28 @@ class CodScanOutcomeTests(CodOrderFactory):
             0,
         )
 
+    def test_inflight_return_progress_then_delivered_still_collects(self):
+        # Boundary of the terminal guard (task #237): adapters map
+        # in-flight return progress (RTO initiated/in transit) to the
+        # non-settling core `in_transit`, never `rto` -- only a completed
+        # return is terminal, so a corrected delivered update still
+        # collects and delivers.
+        order = self._order(
+            "ORD-2026-COD109F", status="shipped", payment_status="cod_pending"
+        )
+        shipment = self._shipment(order, "COD-RTOPROG-1")
+        self.assertIsNone(
+            append_carrier_scan(shipment, CarrierScan(status="in_transit"))
+        )
+        event = append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        self.assertIsNotNone(event)
+        order.refresh_from_db()
+        shipment.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_collected")
+        self.assertEqual(order.status, "delivered")
+        self.assertEqual(shipment.status, Shipment.Status.DELIVERED)
+        self.assertNotIn(RTO_TERMINAL_MARKER, shipment.internal_note)
+
     def test_rto_restock_credits_the_sold_variant_not_a_sibling(self):
         other = self.make_variant(
             product=self.product, name="Other", sku="OTHER-1", stock=4
