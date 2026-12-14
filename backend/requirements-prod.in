@@ -10,6 +10,9 @@
 Django==6.1.4
 djangorestframework==3.18.3
 djangorestframework-simplejwt==5.5.1
+# OpenAPI schema generator for the staff-only /api/v1/schema/ routes; [sidecar]
+# serves the UI assets from this origin under the self-only CSP (see .in).
+drf-spectacular[sidecar]==0.30.0
 django-cors-headers==4.9.0
 # MFA QR enrollment (common/qr.py); pure Python, no runtime deps.
 segno==1.6.6
