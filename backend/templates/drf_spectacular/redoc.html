@@ -1,0 +1,39 @@
+{% comment %}Override of drf-spectacular 0.30.0's redoc.html (pinned in
+requirements.in): byte-faithful except {% csp_nonce_attr %} on the inline
+<style> and inline <script> tags. SECURE_CSP is self+nonce only, so the
+stock template's nonce-free inline initializer is blocked and Redoc
+renders blank; the context processor (config.settings TEMPLATES) supplies
+this response's nonce. The Google Fonts links are blocked by the same
+policy and simply fall back. Re-copy when bumping drf-spectacular.{% endcomment %}
+<!DOCTYPE html>
+<html>
+  <head>
+    {% block head %}
+    <title>{{ title|default:"Redoc" }}</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;700&family=Roboto:wght@300;400;700&display=swap">
+    <style {% csp_nonce_attr %}>
+      {# Redoc doesn't change outer page styles. #}
+      body { margin: 0; padding: 0; }
+    </style>
+    {% endblock head %}
+  </head>
+  <body>
+    {% block body %}
+    {% if settings %}
+    <div id="redoc-container"></div>
+    <script src="{{ redoc_standalone }}"></script>
+    <script {% csp_nonce_attr %}>
+      const redocSettings = {{ settings|safe }};
+      Redoc.init("{{ schema_url }}", redocSettings, document.getElementById('redoc-container'))
+    </script>
+    {% else %}
+    <redoc spec-url="{{ schema_url }}"></redoc>
+    <script src="{{ redoc_standalone }}"></script>
+    {% endif %}
+    {% endblock body %}
+  </body>
+</html>

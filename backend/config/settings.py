@@ -1234,6 +1234,17 @@ SPECTACULAR_SETTINGS = {
     ),
     "VERSION": _repo_version(),
     "SERVE_PERMISSIONS": ["rest_framework.permissions.IsAdminUser"],
+    # The schema/UIs are browser pages, so staff reach them with the Django
+    # admin session cookie, not a bearer token: JWT stays first (it supplies
+    # the 401 challenge for anonymous callers), plain SessionAuthentication
+    # recognises the admin session. The DRF default chain cannot do this --
+    # its session entry (SessionCartCSRFAuthentication) is a CSRF gate that
+    # authenticates nobody. GET-only views, so SessionAuthentication's CSRF
+    # enforcement on unsafe methods never engages here.
+    "SERVE_AUTHENTICATION": [
+        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "rest_framework.authentication.SessionAuthentication",
+    ],
     "PREPROCESSING_HOOKS": ["config.openapi.only_v1_endpoints"],
     "SWAGGER_UI_DIST": "SIDECAR",
     "SWAGGER_UI_FAVICON_HREF": "SIDECAR",
