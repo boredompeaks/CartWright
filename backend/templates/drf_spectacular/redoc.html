@@ -1,0 +1,44 @@
+{% comment %}Override of drf-spectacular 0.30.0's redoc.html (pinned in
+requirements.in). Deviations: {% csp_nonce_attr %} on the inline <style>
+and <script> tags, and the body always calls Redoc.init() explicitly with
+the script's own nonce as the `nonce` option (merging any configured
+REDOC_UI_SETTINGS underneath). SECURE_CSP is self+nonce only: the stock
+template's nonce-free inline initializer is blocked, and its default
+<redoc> element path lets the bundle create its runtime stylesheet
+(styled-components) without a nonce, which the policy blocks and aborts
+rendering. The init-branch nonce option is consumed by the pinned Redoc
+bundle (options.nonce -> styled-components). Upstream's Google Fonts
+<link> tags are dropped: the policy blocks them anyway, so shipping them
+only adds dead external requests. Re-copy from upstream when bumping
+drf-spectacular.{% endcomment %}
+<!DOCTYPE html>
+<html>
+  <head>
+    {% block head %}
+    <title>{{ title|default:"Redoc" }}</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <style {% csp_nonce_attr %}>
+      {# Redoc doesn't change outer page styles. #}
+      body { margin: 0; padding: 0; }
+    </style>
+    {% endblock head %}
+  </head>
+  <body>
+    {% block body %}
+    <div id="redoc-container"></div>
+    <script src="{{ redoc_standalone }}"></script>
+    <script {% csp_nonce_attr %}>
+      const redocSettings = Object.assign(
+        {% if settings %}{{ settings|safe }}{% else %}{}{% endif %},
+        { nonce: document.currentScript.nonce }
+      );
+      Redoc.init(
+        "{{ schema_url|escapejs }}",
+        redocSettings,
+        document.getElementById('redoc-container')
+      );
+    </script>
+    {% endblock body %}
+  </body>
+</html>

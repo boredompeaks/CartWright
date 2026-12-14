@@ -137,6 +137,11 @@ INSTALLED_APPS = [
     # Registers the pg_trgm similarity lookups catalogue search uses on PG.
     "django.contrib.postgres",
     "rest_framework",
+    # The OpenAPI generator (S10) and its bundled UI assets: [sidecar] ships
+    # the Swagger UI / Redoc files so no CDN dist is ever fetched (SECURE_CSP
+    # below is self-only).
+    "drf_spectacular",
+    "drf_spectacular_sidecar",
     # Token tables behind refresh rotation, logout and session invalidation.
     "rest_framework_simplejwt.token_blacklist",
     "products",
@@ -1131,6 +1136,9 @@ REST_FRAMEWORK = {
     # Envelops DRF exceptions before rendering; the middleware above owns only
     # ad-hoc returns, so each response is wrapped once.
     "EXCEPTION_HANDLER": "common.errors.error_envelope_exception_handler",
+    # The schema class drf-spectacular registers; without it the generator
+    # behind /api/v1/schema/ falls back to DRF's empty default schema.
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
     # ObjectJSONParser is DRF's JSONParser plus the #72 central guard: a
     # non-object JSON body on a write reads as {} for every endpoint,
     # guarded or not. Form/multipart keep DRF's parsers untouched.
@@ -1191,6 +1199,89 @@ REST_FRAMEWORK = {
     # REMOTE_ADDR; set it only behind a proxy that appends the real address and
     # overwrites any client-supplied X-Forwarded-For.
     "NUM_PROXIES": max(0, _env_int("NUM_PROXIES", 0)),
+}
+
+
+def _version_from(*candidates):
+    """The first readable VERSION stamp among candidates, stripped.
+
+    Loud by design: no stamp anywhere is a packaging error, and silently
+    inventing a version is how a schema ships the wrong one. The
+    Docker image carries backend/VERSION (copied with the sources); a
+    checkout carries the repo-root VERSION."""
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.read_text(encoding="utf-8").strip()
+    raise RuntimeError(
+        "No VERSION stamp found (looked for: "
+        + ", ".join(str(candidate) for candidate in candidates)
+        + "); refusing to invent a schema version."
+    )
+
+
+def _repo_version():
+    """The release VERSION stamp, so the schema version cannot drift from
+    releases. Checkouts read the repo-root VERSION; the Docker image
+    (backend/ build context, repo root outside it) carries the committed
+    backend/VERSION stamp instead. tests/test_openapi_schema.py pins the
+    stamp equal to the repo file, this setting equal to both, and the
+    no-stamp case raising -- a bump that misses the stamp fails loudly."""
+    return _version_from(BASE_DIR.parent / "VERSION", BASE_DIR / "VERSION")
+
+
+# The OpenAPI contract (S10). Staff-only (owner-approved default D7): the
+# schema enumerates the admin and webhook surface, so schema and both UIs
+# require is_staff -- anonymous callers are challenged (401: JWT is the
+# first authentication class, so it supplies the Bearer challenge) and
+# non-staff authenticated callers are refused (403). V1-only:
+# config.openapi.only_v1_endpoints drops the legacy /api/ aliases from
+# every generation (live endpoint and the `spectacular` CLI alike). The
+# ErrorEnvelope component documents the one wire shape every error takes
+# (common/errors.py); operations referencing it are the S12 annotation pass.
+SPECTACULAR_SETTINGS = {
+    "TITLE": "Cartwright API",
+    "DESCRIPTION": (
+        "Cartwright headless commerce core -- storefront, accounts, admin "
+        "operations and the payment/carrier webhooks, under /api/v1/. "
+        "Money travels as decimal JSON values (minor units exist only at "
+        "the payment gateway). Every error response uses one envelope: "
+        "{error, code, details}."
+    ),
+    "VERSION": _repo_version(),
+    "SERVE_PERMISSIONS": ["rest_framework.permissions.IsAdminUser"],
+    # The schema/UIs are browser pages, so staff reach them with the Django
+    # admin session cookie, not a bearer token: JWT stays first (it supplies
+    # the 401 challenge for anonymous callers), plain SessionAuthentication
+    # recognises the admin session. The DRF default chain cannot do this --
+    # its session entry (SessionCartCSRFAuthentication) is a CSRF gate that
+    # authenticates nobody. GET-only views, so SessionAuthentication's CSRF
+    # enforcement on unsafe methods never engages here.
+    "SERVE_AUTHENTICATION": [
+        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "rest_framework.authentication.SessionAuthentication",
+    ],
+    "PREPROCESSING_HOOKS": ["config.openapi.only_v1_endpoints"],
+    "SWAGGER_UI_DIST": "SIDECAR",
+    "SWAGGER_UI_FAVICON_HREF": "SIDECAR",
+    "REDOC_DIST": "SIDECAR",
+    # Redoc search runs in a blob: Web Worker; SECURE_CSP has no worker-src,
+    # so the policy blocks it and every search would silently return
+    # nothing. Deliberate choice (Devin #251): disable the control rather
+    # than ship it broken -- Swagger UI keeps its own filter/search.
+    "REDOC_UI_SETTINGS": {"disableSearch": True},
+    "APPEND_COMPONENTS": {
+        "schemas": {
+            "ErrorEnvelope": {
+                "type": "object",
+                "required": ["error", "code", "details"],
+                "properties": {
+                    "error": {"type": "string"},
+                    "code": {"type": "string"},
+                    "details": {"type": "object", "additionalProperties": True},
+                },
+            },
+        },
+    },
 }
 
 # #71 step 1: strict error-envelope mode. When True, ErrorEnvelopeMiddleware
