@@ -10,10 +10,12 @@ official site -- and staff fill in a validated https template in admin
 when they enable the row; ``clean`` guards whatever they enter.
 
 Forward is ``get_or_create`` on the code: a row an operator already made
-by hand keeps its name/template/active state untouched. Reverse deletes
-the seeded row only while no parcel points at it (the FK is PROTECT, and
-a linked parcel's tracking link must never be migration-deleted); a
-linked row is left in place, documented rather than implied.
+by hand keeps its name/template/active state untouched. Reverse is a
+no-op: ``get_or_create`` cannot record whether it inserted the row, so
+deleting on downgrade could destroy an operator-created row's settings
+(the code names the carrier, not who made the row). The seeded row is
+inert while inactive, so leaving it is the safe downgrade (0005
+precedent for non-invertible operations).
 """
 
 from django.db import migrations
@@ -35,14 +37,8 @@ def seed_india_post_provider(apps, schema_editor):
 
 
 def unseed_india_post_provider(apps, schema_editor):
-    ShippingProvider = apps.get_model("shipping", "ShippingProvider")
-    Shipment = apps.get_model("shipping", "Shipment")
-    seeded = ShippingProvider.objects.filter(code=INDIA_POST_CODE).first()
-    if (
-        seeded is not None
-        and not Shipment.objects.filter(provider_id=seeded.pk).exists()
-    ):
-        seeded.delete()
+    """Deliberate no-op: see the module docstring (provenance ambiguity)."""
+    return None
 
 
 class Migration(migrations.Migration):
