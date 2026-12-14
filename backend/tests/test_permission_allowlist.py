@@ -290,6 +290,14 @@ ALLOWLIST.update(
         "submitted email; GET and email-less POST stay auth-only.",
     )
 )
+ALLOWLIST.update(
+    _aliases(
+        "/api/products/restock-unsubscribe/<int:preference_id>/<str:token>/",
+        "/api/v1/store/products/restock-unsubscribe/<int:preference_id>/<str:token>/",
+        "Public: the signed token in the path is the only credential and it "
+        "names exactly one restock opt-in row (#241).",
+    )
+)
 ALLOWLIST["/api/v1/webhooks/razorpay/"] = (
     "Public: the provider's signature over the raw body is the only credential."
 )
