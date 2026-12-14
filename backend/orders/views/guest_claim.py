@@ -35,7 +35,7 @@ from rest_framework.throttling import SimpleRateThrottle
 from common import notifications
 from common.models import AuditEvent
 
-from ..access import guest_token
+from ..access import guest_email_fingerprint, guest_token
 from ..models import GuestClaimCode, Order
 from ..serializers import OrderSerializer
 
@@ -290,19 +290,21 @@ def guest_claim_account(request):
         )
         if not updated:
             raise NotFound("Order not found")
-        # Provenance survives conversion in the audit trail: a fingerprint of
-        # the original guest email (never the address itself), so checkout
-        # can tell a converted order from a native account order and match a
-        # legacy placing session that recorded no email metadata.
+        # Provenance survives conversion in the audit trail: a keyed,
+        # order-scoped fingerprint of the original guest email (never the
+        # address itself), so checkout can tell a converted order from a
+        # native account order and match a legacy placing session that
+        # recorded no email metadata. Keyed and scoped so a log reader can
+        # neither confirm an address nor link orders that share one.
         AuditEvent.record(
             "order.guest_converted",
             actor=request.user,
             order=order,
             detail={
                 "order_id": order.pk,
-                "guest_email_sha256": hashlib.sha256(
-                    order.guest_email.encode("utf-8")
-                ).hexdigest(),
+                "guest_email_fingerprint": guest_email_fingerprint(
+                    order.pk, order.guest_email
+                ),
             },
             source=AuditEvent.Source.API,
         )
