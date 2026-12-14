@@ -268,3 +268,19 @@ once variant stock becomes enforceable end to end.
   this file), and `CHANGELOG.md` are historical evidence. They are excluded
   from rename greps by allowlist and superseded only by appending a new
   entry; history itself is not edited.
+
+## 2026-12-14 — TOTP label transition is a one-time deploy step (#263)
+
+- The history rewrite changed the derived TOTP key label from
+  `perfume-store/totp-encryption-key/v1:` to
+  `cartwright-store/totp-encryption-key/v1:`, superseding the "kept exact"
+  line above for the derived key only: live rows under the old derived key
+  would raise `FieldDecryptionError` after deploy.
+- `transition_totp_key_label` (dry-run default) tries the configured new key
+  first, then the old-label key derived from the unchanged `SECRET_KEY`,
+  re-encrypts per row, audits `auth.totp_label_transitioned` per `--apply`,
+  and exits non-zero on any undecryptable row. Verification semantics and
+  the field are unchanged; no schema migration.
+- The old label survives only as the TRANSITION-ONLY `_OLD_LABEL` constant
+  in that command, marked for deletion with the command in a follow-up
+  once the production transition is verified (runbook §3d).
