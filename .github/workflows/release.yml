@@ -44,13 +44,13 @@ jobs:
       - name: Verify tagged SHA is on a promoted branch
         run: |
           set -euo pipefail
-          for branch in origin/spec-comp origin/feat/add-frontend; do
+          for branch in origin/spec-comp origin/feat/add-frontend origin/integration origin/main; do
             if git merge-base --is-ancestor "${GITHUB_SHA}" "${branch}"; then
               echo "tagged SHA ${GITHUB_SHA} is an ancestor of ${branch}"
               exit 0
             fi
           done
-          echo "::error::tagged SHA ${GITHUB_SHA} is not an ancestor of origin/spec-comp or origin/feat/add-frontend; refusing to publish an unpromoted commit."
+          echo "::error::tagged SHA ${GITHUB_SHA} is not an ancestor of origin/spec-comp or origin/feat/add-frontend or origin/integration or origin/main; refusing to publish an unpromoted commit."
           exit 1
 
       - name: Verify backend-tests succeeded for the tagged SHA

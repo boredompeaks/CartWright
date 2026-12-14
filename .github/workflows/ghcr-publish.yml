@@ -17,7 +17,7 @@ name: ghcr-publish
 
 on:
   push:
-    branches: [spec-comp, feat/add-frontend]
+    branches: [spec-comp, feat/add-frontend, integration, main]
     # Frontend-only or root-doc-only pushes skip; backend/docs/** matches
     # backend/**, so a backend docs-only change still spends a build.
     paths:
@@ -27,7 +27,7 @@ on:
       - "scripts/**"
       - ".github/workflows/ghcr-publish.yml"
   pull_request:
-    branches: [spec-comp, feat/add-frontend]
+    branches: [spec-comp, feat/add-frontend, integration, main]
     paths:
       - "backend/**"
       - "docker-compose.yml"
