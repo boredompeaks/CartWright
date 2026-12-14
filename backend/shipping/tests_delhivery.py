@@ -421,10 +421,30 @@ class QuoteTests(CacheCleanTestCase):
         self.assertEqual(weight_slab_grams(501), 1000)
 
     def test_cache_key_shape(self):
-        key = quote_cache_key("411001", 600, cod=True)
+        key = quote_cache_key("411001", 600, cod=True, origin="400001")
         self.assertTrue(key.startswith("delhivery:quote:"))
-        self.assertEqual(key, quote_cache_key("411001", 1000, cod=True))
-        self.assertNotEqual(key, quote_cache_key("411002", 600, cod=True))
+        self.assertEqual(key, quote_cache_key("411001", 1000, cod=True, origin="400001"))
+        self.assertNotEqual(key, quote_cache_key("411002", 600, cod=True, origin="400001"))
+        self.assertNotEqual(key, quote_cache_key("411001", 600, cod=True, origin="110001"))
+
+    def test_origin_switch_refetches_quote(self):
+        transport = FakeTransport([QUOTE_OK, QUOTE_OK])
+        adapter = make_adapter(transport)
+        with override_settings(SHIPPING_PICKUP_ADDRESS={"pincode": "400001"}):
+            adapter.quote("411001", 600)
+            adapter.quote("411001", 600)  # same origin: cache hit
+        self.assertEqual(transport.count("/invoice/charges/"), 1)
+        with override_settings(SHIPPING_PICKUP_ADDRESS={"pincode": "110001"}):
+            adapter.quote("411001", 600)  # warehouse moved: fresh estimate
+        self.assertEqual(transport.count("/invoice/charges/"), 2)
+        self.assertIn("o_pin=110001", transport.last("/invoice/charges/")["url"])
+
+    def test_non_inr_quote_raises_before_the_wire(self):
+        transport = FakeTransport([])
+        with override_settings(DEFAULT_CURRENCY="USD"):
+            with self.assertRaises(ShippingProviderUnavailable):
+                make_adapter(transport).quote("411001", 500)
+        self.assertEqual(transport.calls, [])
 
 
 class BookingTests(CacheCleanTestCase):
@@ -494,6 +514,22 @@ class BookingTests(CacheCleanTestCase):
             )
         self.assertEqual(record.awb, "DLH-AWB-1")
 
+    def test_pickup_slot_elapsed_today_rolls_to_tomorrow(self):
+        from django.utils import timezone
+
+        transport = FakeTransport([PICKUP_OK, PICKUP_OK])
+        adapter = make_adapter(transport)
+        with override_settings(DELHIVERY_PICKUP_TIME="00:00:01"):
+            adapter.generate_pickup()
+            past = transport.last("/fm/request/new/")["payload"]
+        tomorrow = timezone.localdate() + timezone.timedelta(days=1)
+        self.assertEqual(past["pickup_date"], tomorrow.isoformat())
+        self.assertEqual(past["pickup_time"], "00:00:01")
+        with override_settings(DELHIVERY_PICKUP_TIME="23:59:59"):
+            adapter.generate_pickup()
+            future = transport.last("/fm/request/new/")["payload"]
+        self.assertEqual(future["pickup_date"], timezone.localdate().isoformat())
+
     def test_pickup_standalone_201_is_success(self):
         transport = FakeTransport([PICKUP_OK])
         self.assertTrue(make_adapter(transport).generate_pickup())
@@ -510,7 +546,15 @@ class BookingTests(CacheCleanTestCase):
         down = FakeTransport([(503, {"error": "down"})])
         with self.assertRaises(ShippingProviderUnavailable) as caught:
             make_adapter(down).book_shipment(order=order, parcel=build_parcel(order))
-        self.assertFalse(caught.exception.ambiguous)
+        # A gateway 5xx on create may mask a committed manifest: ambiguous,
+        # so the booking claim parks instead of releasing a duplicate retry.
+        self.assertTrue(caught.exception.ambiguous)
+        gateway = FakeTransport([(504, {"error": "gateway timeout"})])
+        with self.assertRaises(ShippingProviderUnavailable) as caught:
+            make_adapter(gateway).book_shipment(
+                order=order, parcel=build_parcel(order)
+            )
+        self.assertTrue(caught.exception.ambiguous)
 
     def test_create_success_false_is_refused_no_waybill_is_ambiguous(self):
         order = self._cod_order()
@@ -612,7 +656,7 @@ class TrackingMappingTests(CacheCleanTestCase):
             _scan("Delivered", 4),
             _scan("Out for Delivery", 3),
             _scan("In Transit", 2),
-            _scan("Manifested", 1),
+            _scan("Picked Up", 1),
         ]
         transport = FakeTransport([_tracking_body(scans)])
         result = make_adapter(transport).fetch_tracking("DLH-AWB-1")
@@ -629,13 +673,35 @@ class TrackingMappingTests(CacheCleanTestCase):
         self.assertEqual([scan.status for scan in result], ["delivered"])
         self.assertEqual(result[0].location, "Pune Hub")
 
+    def test_pre_pickup_scans_are_skipped_not_applied(self):
+        manifested = {
+            "Status": "Manifested",
+            "StatusDateTime": "2026-01-01T10:00:00.000",
+            "StatusLocation": "Hub",
+        }
+        transport = FakeTransport(
+            [
+                _tracking_body(
+                    [_scan("Manifested", 1), _scan("Pickup Scheduled", 2)],
+                    status=manifested,
+                )
+            ]
+        )
+        self.assertEqual(make_adapter(transport).fetch_tracking("DLH-AWB-1"), [])
+
     def test_non_dict_scan_skipped(self):
         transport = FakeTransport([_tracking_body(["junk", _scan("In Transit", 2)])])
         result = make_adapter(transport).fetch_tracking("DLH-AWB-1")
         self.assertEqual([scan.status for scan in result], ["in_transit"])
 
     def test_rto_prefix_and_unknown_raises(self):
-        self.assertEqual(map_carrier_status("RTO - WH"), "rto")
+        # Only a completed return settles COD; in-flight returns are
+        # non-settling exception and unknown RTO* words raise (no catch-all).
+        self.assertEqual(map_carrier_status("RTO INITIATED"), "exception")
+        self.assertEqual(map_carrier_status("RTO IN TRANSIT"), "exception")
+        self.assertEqual(map_carrier_status("RTO Delivered"), "rto")
+        with self.assertRaises(UnknownCarrierStatus):
+            map_carrier_status("RTO - WH")
         self.assertEqual(map_carrier_status(" out for delivery "), "out_for_delivery")
         with self.assertRaises(UnknownCarrierStatus):
             map_carrier_status("TELEPORTED")
@@ -797,6 +863,20 @@ class WebhookEndpointTests(CacheCleanTestCase):
         with override_settings(SHIPPING_PROVIDER_ADAPTERS=[]):
             response = self._post(self._payload())
         self.assertEqual(response.status_code, 404)
+
+    def test_manifested_scan_writes_nothing_order_stays_cancellable(self):
+        # Pre-pickup: no shipment/order advance (order remains confirmed, so
+        # an unpaid COD cancellation is still available to staff).
+        with self._enabled(FakeTransport([])):
+            response = self._post(self._payload(label="Manifested"))
+        self.assertEqual(response.status_code, 400)
+        self.shipment.refresh_from_db()
+        self.assertEqual(self.shipment.status, "dispatched")
+        self.assertEqual(
+            ShipmentEvent.objects.filter(shipment=self.shipment).count(), 0
+        )
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "confirmed")
 
 
 class PollTaskTests(CacheCleanTestCase):
@@ -981,6 +1061,16 @@ class BootCheckTests(CacheCleanTestCase):
             DELHIVERY_CLIENT_NAME="TestClient",
         ):
             self.assertEqual(_shipping_adapter_check(None), [])
+
+    def test_non_inr_store_is_e005(self):
+        with override_settings(
+            SHIPPING_PROVIDER_ADAPTERS=["shipping.delhivery.DelhiveryAdapter"],
+            DELHIVERY_TOKEN="token-1",
+            DELHIVERY_CLIENT_NAME="TestClient",
+            DEFAULT_CURRENCY="USD",
+        ):
+            errors = _shipping_adapter_check(None)
+        self.assertEqual([e.id for e in errors], ["shipping.E005"])
 
     def test_settings_helper_appends_only_when_enabled(self):
         from config.settings import _shipping_adapters_with_shiprocket

@@ -99,6 +99,26 @@ def _shipping_adapter_check(app_configs, **kwargs):
                         id="shipping.E004",
                     )
                 )
+            # Delhivery estimates are INR-denominated (domestic Indian
+            # shipping); a non-INR store would bill rupees as its own
+            # currency. Refuse that config at boot (F4 Devin round).
+            if (
+                getattr(settings, "DEFAULT_CURRENCY", "") or ""
+            ).strip().upper() != "INR":
+                errors.append(
+                    Error(
+                        "SHIPPING_PROVIDER_ADAPTERS enables the Delhivery "
+                        "adapter but DEFAULT_CURRENCY is not INR; Delhivery "
+                        "quotes are denominated in rupees and cannot price "
+                        "a non-INR store.",
+                        hint=(
+                            "Set DEFAULT_CURRENCY=INR for a Delhivery-backed "
+                            "store, or disable Delhivery "
+                            "(DELHIVERY_ENABLED=false)."
+                        ),
+                        id="shipping.E005",
+                    )
+                )
         # task: PR212-delta1 -- `code` is a str attribute, so it is checked
         # for presence, not callability like the seven methods.
         missing = []
