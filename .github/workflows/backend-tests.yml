@@ -9,7 +9,7 @@ name: backend-tests
 
 on:
   push:
-    branches: [spec-comp, feat/add-frontend, master]
+    branches: [spec-comp, feat/add-frontend, master, integration, main]
     # Deployment wiring and scripts are part of the backend's production path:
     # deploy.yml triggers on THIS workflow's completion, so a commit that only
     # touches them could otherwise never be released. The named .sh entries are
@@ -26,7 +26,7 @@ on:
       - ".github/workflows/backend-tests.yml"
       - ".github/workflows/deploy.yml"
   pull_request:
-    branches: [spec-comp, feat/add-frontend, master]
+    branches: [spec-comp, feat/add-frontend, master, integration, main]
     # Ruleset 25129526 requires the `postgres` and `lint` contexts on every PR,
     # but rulesets cannot express path-conditional checks and a paths filter
     # meant a frontend-only PR started no run, blocking it on contexts that

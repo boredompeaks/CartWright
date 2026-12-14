@@ -2,9 +2,10 @@
 #
 # #60 + Devin round: no push trigger. A deploy consumes the exact SHA
 # approved by a successful frontend-tests run on a protected/release branch
-# (spec-comp -- the release half of deploy.yml's RELEASE_BRANCHES default --
-# or main), checked out via workflow_run.head_sha, or a manual
-# workflow_dispatch from such a ref (production-environment reviewers gate).
+# (spec-comp or its future name integration -- the release half of
+# deploy.yml's RELEASE_BRANCHES default -- or main), checked out via
+# workflow_run.head_sha, or a manual workflow_dispatch from such a ref
+# (production-environment reviewers gate).
 # workflow_run has no paths filter; frontend-tests' own paths filter keeps
 # backend-only pushes from ever starting this chain.
 name: frontend-deploy
@@ -29,9 +30,10 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       (github.event.workflow_run.head_branch == 'spec-comp' ||
+      github.event.workflow_run.head_branch == 'integration' ||
       github.event.workflow_run.head_branch == 'main')) ||
       (github.event_name == 'workflow_dispatch' &&
-      (github.ref == 'refs/heads/spec-comp' || github.ref == 'refs/heads/main'))
+      (github.ref == 'refs/heads/spec-comp' || github.ref == 'refs/heads/integration' || github.ref == 'refs/heads/main'))
     # Job-level: if-skipped jobs never queue, so cannot evict a deploy.
     concurrency:
       group: frontend-deploy
