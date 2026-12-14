@@ -613,8 +613,8 @@ def _scan_cart_lines(cart_items):
     #108/#130 slice E: the resolved variant per line is returned beside
     the price for the same reason (snapshot/mint never re-resolve), plus
     a cart-shape verdict: ``mixed`` when variant-named and legacy lines
-    share a cart, ``ambiguous`` when a legacy line cannot resolve to a
-    sole active variant.
+    share a *product* in the cart (#187-F7), ``ambiguous`` when a legacy
+    line cannot resolve to a sole active variant.
     """
     unavailable = []
 
@@ -623,17 +623,17 @@ def _scan_cart_lines(cart_items):
     subtotal_amount = Decimal("0.00")
     unit_prices = {}
     line_variants = {}
-    has_named_variant = False
-    has_legacy_line = False
+    named_variant_products: set[int] = set()
+    legacy_products: set[int] = set()
     has_ambiguous_line = False
 
     for cart_item in cart_items:
         product = cart_item.product
 
         if cart_item.variant_id is not None:
-            has_named_variant = True
+            named_variant_products.add(cart_item.product_id)
         else:
-            has_legacy_line = True
+            legacy_products.add(cart_item.product_id)
 
         resolved_variant, ambiguous = _resolve_line_variant(cart_item)
         has_ambiguous_line = has_ambiguous_line or ambiguous
@@ -677,12 +677,18 @@ def _scan_cart_lines(cart_items):
         subtotal_amount += price * cart_item.quantity
         unit_prices[cart_item.id] = price
 
-    # Cart shape (#108/#130 slice E): a cart is either variant-selected
-    # throughout or legacy (resolvable) throughout — never mixed, and a
-    # legacy line on a multi-variant product cannot resolve at all. Both
+    # Cart shape (#108/#130 slice E, #187-F7): a *product* is either
+    # variant-selected throughout or legacy throughout — never both for
+    # the same product, whose lines would resolve onto one stock
+    # authority and one hold key. Different products may mix freely:
+    # each line already resolved its own price and variant above, and
+    # lock_available_products enforces ATS per (product, variant), so a
+    # zero-variant product's legacy line beside another product's
+    # variant line is priceable and reservable line-by-line. A legacy
+    # line on a multi-variant product still cannot resolve at all. Both
     # refusals are deterministic and precede any money math answer.
     shape_rejection = None
-    if has_named_variant and has_legacy_line:
+    if named_variant_products & legacy_products:
         shape_rejection = "mixed"
     elif has_ambiguous_line:
         shape_rejection = "ambiguous"
@@ -700,9 +706,10 @@ def _scan_cart_lines(cart_items):
 def _cart_line_rejection(delisted, unavailable, shape_rejection=None):
     """The 400 for a bad cart shape, delisted products or short lines.
 
-    The shape refusal (#108/#130 slice E) takes precedence over both:
-    a mixed/ambiguous cart cannot be priced line-by-line at all, so
-    neither the delist nor the stock advice is well-defined. The delist
+    The shape refusal (#108/#130 slice E, #187-F7) takes precedence over
+    both: a same-product mixed cart, or a legacy line that cannot
+    resolve, cannot be priced line-by-line at all, so neither the
+    delist nor the stock advice is well-defined. The delist
     refusal takes precedence over the stock one: a line that is
     not for sale is unfixable by quantity, so telling the customer to
     "reduce the quantity" first would be wrong advice.
