@@ -28,6 +28,12 @@ gunicorn==26.2.0
 # Task queue/beat scheduler; redis is its broker client on the import path.
 celery==5.7.0
 redis==8.2.0
+# kombu's Redis transport imports packaging.version at runtime, but packaging
+# is only a kombu[redis] transitive and this file declares celery without the
+# [redis] extra, so pip-compile drops it from the prod lock and worker/beat
+# crash-loop on import. Declared (and locked) explicitly; same pin as
+# requirements.lock.
+packaging==26.4
 # Serves STATIC_ROOT from the app process under DEBUG=false.
 whitenoise==6.12.0
 python-dotenv==1.2.4
