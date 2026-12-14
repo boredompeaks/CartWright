@@ -63,6 +63,8 @@ the `api/...` paths above remain as legacy aliases until the frontend cutover.
 
 ## Docs
 
+- `docs/openapi.yaml` — committed OpenAPI schema for `/api/v1/` (regenerate with `python manage.py spectacular --color --validate --file docs/openapi.yaml`; the same schema is served staff-only at `/api/v1/schema/`)
+- `docs/api-contract.md` — write-endpoint permission/idempotency semantics (not in the schema)
 - `docs/architecture.md` — system design and data flow
 - `docs/conventions.md` — coding standards for contributions
 - `docs/audit.md` — full technical audit with runtime verification results
