@@ -8,9 +8,10 @@ urlpatterns = [
     # Deprecated alias kept reachable for existing clients; registered before
     # the slug catchall so the literal path is not swallowed.
     path("inventory/adjustments/", inventory_adjust, name="inventory-adjust"),
-    # Signed unsubscribe credential in the path; before the slug catchall.
+    # Signed unsubscribe (credential in the URL fragment, POSTed back in
+    # the body); before the slug catchall.
     path(
-        "restock-unsubscribe/<int:preference_id>/<str:token>/",
+        "restock-unsubscribe/",
         restock_unsubscribe,
         name="restock-unsubscribe",
     ),

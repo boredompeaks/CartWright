@@ -1176,6 +1176,9 @@ REST_FRAMEWORK = {
         # Per-(IP + email) budget for anonymous opt-ins; separate from
         # 'restock' so the mail-bomb shape can be tightened independently.
         "restock-guest": os.getenv("THROTTLE_RESTOCK_GUEST_RATE", "5/min"),
+        # Signed-unsubscribe POSTs (#241): bounds repeated writes per IP;
+        # the signature itself is the authorization.
+        "restock-unsubscribe": os.getenv("THROTTLE_RESTOCK_UNSUBSCRIBE_RATE", "10/min"),
         # Server-to-server bursts, not brute force: signature verification is
         # the defence; this only bounds parsing work.
         "webhook": os.getenv("THROTTLE_WEBHOOK_RATE", "120/min"),
