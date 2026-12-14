@@ -577,6 +577,54 @@ class CodScanOutcomeTests(CodOrderFactory):
         remaining = list(cart.items.values_list("product_id", "quantity"))
         self.assertEqual(remaining, [(tester.pk, 1)])
 
+    def test_cancelled_cod_order_never_settles_on_delivered_scan(self):
+        order = self._order(
+            "ORD-2026-COD128", status="cancelled", payment_status="cod_pending"
+        )
+        shipment = self._shipment(order, "COD-CANC-1")
+        append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        order.refresh_from_db()
+        self.variant.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_pending")
+        self.assertEqual(self.variant.stock, 10)
+        self.assertEqual(
+            StockMovement.objects.filter(
+                order=order, note="cod-sale:COD-CANC-1"
+            ).count(),
+            0,
+        )
+
+    def test_delivered_scan_with_deleted_product_line_still_collects(self):
+        from products.models import products as products_model
+
+        bare = products_model.objects.create(
+            name="Gone Attar",
+            description="desc",
+            price=Decimal("100.00"),
+            size=50,
+            stock=4,
+        )
+        order = self._order(
+            "ORD-2026-COD129", status="shipped", payment_status="cod_pending"
+        )
+        OrderItem.objects.create(
+            order=order,
+            product=bare,
+            product_name=bare.name,
+            price=bare.price,
+            quantity=1,
+            subtotal=bare.price,
+        )
+        bare.delete()
+        shipment = self._shipment(order, "COD-DEL-DELPROD")
+        with self.assertLogs("shipping.lifecycle", level="WARNING"):
+            append_carrier_scan(shipment, CarrierScan(status="delivered"))
+        order.refresh_from_db()
+        self.variant.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_collected")
+        self.assertEqual(order.status, "delivered")
+        self.assertEqual(self.variant.stock, 8)
+
     def test_prepaid_delivered_scan_leaves_payment_captured(self):
         order = self._order(
             "ORD-2026-COD103",
@@ -1230,7 +1278,16 @@ class CodCancelTests(ApiTestCase):
             quantity=1,
             expires_at=StockReservation.expiry_from_now(),
         )
-        res = self._staff_client().post(f"/api/admin/orders/{cod.id}/cancel/")
+        booked = Shipment.objects.create(
+            order=cod,
+            tracking_number="COD-CANC-BOOKED",
+            carrier="Shiprocket",
+            status=Shipment.Status.LABEL_CREATED,
+            cod_amount=cod.total_amount,
+        )
+        with mock.patch("shipping.lifecycle.cancel_shipment_booking") as cancel_booking:
+            res = self._staff_client().post(f"/api/admin/orders/{cod.id}/cancel/")
+        cancel_booking.assert_called_once_with(booked)
         self.assertEqual(res.status_code, 200, res.data)
         cod.refresh_from_db()
         hold.refresh_from_db()
