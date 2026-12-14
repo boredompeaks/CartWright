@@ -18,17 +18,20 @@ throttled public endpoints, Black 88 columns, conventional commit prefixes).
   proves it, the auditor re-verifies against the spec and pushes the audited
   tip, the gate is CI. No builder pushes; the auditor's push duty is what
   advances the lane branch and the integration PR head.
-- **`spec-comp` is the integration branch.** The release-engineer reconciles
-  the lanes' work into it at section boundaries, and pushes to `spec-comp`
-  run the full backend gates.
-- The **promotion pull request is `spec-comp` → `feat/add-frontend`**, opened
+- **`spec-comp` is the integration branch** (future name: `integration`;
+  dual-named until the branch cutover, after which the old name drops). The
+  release-engineer reconciles the lanes' work into it at section boundaries,
+  and pushes to `spec-comp`/`integration` run the full backend gates.
+- The **promotion pull request is `spec-comp`/`integration` →
+  `feat/add-frontend`/`main`** (dual names until the cutover), opened
   and merged **only by the release-engineer, and only on an all-green gate**
   — backend suite and coverage, lint, doc gates, and secret scan all green on
   the PR head. Nobody else opens or merges it. Merges landing on
-  `feat/add-frontend` are what trigger the storefront deploy.
+  `feat/add-frontend`/`main` are what trigger the storefront deploy.
 - **`master` is legacy and frozen.** Never target it, merge into it, or
   deploy from it: the deploy workflow's default release branches are
-  `spec-comp` and `feat/add-frontend`, with `master` deliberately absent.
+  `spec-comp` and `feat/add-frontend` (future names `integration` and
+  `main`), with `master` deliberately absent.
 
 ## Test commands
 
@@ -64,7 +67,7 @@ backend\venv\Scripts\python.exe scripts\changelog_figures.py check --base <base-
 |---|---|
 | `backend-tests` | Django system check, migration-drift check, PostgreSQL suite behind the coverage gate, the certified failure-set gate, the doc-claims and changelog-figure gates, the scripts' own tests — then lint: ruff check, ruff format, pre-commit, mypy |
 | `secret-scan` | gitleaks on pushes and pull requests |
-| `ghcr-publish` | runs on pushes **and** pull requests to `spec-comp`/`feat/add-frontend` when they touch `backend/**` (which includes `backend/docs/**`, so a backend docs-only change triggers it too), `docker-compose.yml`, `Procfile`, `scripts/**`, or the workflow file itself; every trigger builds the backend image, but the image is published only from push events (`push: ${{ github.event_name != 'pull_request' }}` — a pull request builds without publishing), and a change matching none of those paths (e.g. a frontend-only change or an edit to a root-level doc like this one) skips the run |
+| `ghcr-publish` | runs on pushes **and** pull requests to `spec-comp`/`integration`/`feat/add-frontend`/`main` when they touch `backend/**` (which includes `backend/docs/**`, so a backend docs-only change triggers it too), `docker-compose.yml`, `Procfile`, `scripts/**`, or the workflow file itself; every trigger builds the backend image, but the image is published only from push events (`push: ${{ github.event_name != 'pull_request' }}` — a pull request builds without publishing), and a change matching none of those paths (e.g. a frontend-only change or an edit to a root-level doc like this one) skips the run |
 | `frontend-tests` | vitest and the production build; the playwright e2e job self-skips unless explicitly armed |
 
 Deploys are separate: gated on green `backend-tests` and green `secret-scan`

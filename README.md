@@ -122,11 +122,11 @@ start db and redis (health-gated) → migration review (fail-closed
 `makemigrations --check`) → migrate → collectstatic → recreate the backend
 and wait for `/health/` → recreate worker and beat on the released image.
 
-**Storefront** — `.github/workflows/frontend-deploy.yml` on pushes to
-`feat/add-frontend` that touch `frontend/**` or the workflow file itself:
-OpenNext build, then `wrangler deploy` to the Cloudflare worker. It is not
-part of `docker-compose.yml`; the backend compose stack never serves the
-storefront.
+**Storefront** — `.github/workflows/frontend-deploy.yml` after a successful
+`frontend-tests` push run on `spec-comp`/`integration` or `main` that touches
+`frontend/**` or the workflow file itself: OpenNext build, then
+`wrangler deploy` to the Cloudflare worker. It is not part of
+`docker-compose.yml`; the backend compose stack never serves the storefront.
 
 ## Documentation gates & ledgers
 
@@ -151,12 +151,15 @@ evidence files), `changes.md` (append-only changelog, one row per task) and
 
 - `lane/a`, `lane/b` — builder lanes; each task commits on a lane branch and
   is merged into integration.
-- `spec-comp` — integration branch; pushes to it run the full backend gates.
-- `feat/add-frontend` — promotion target: PRs from `spec-comp` land here, and
-  pushes here are what trigger the storefront deploy.
+- `spec-comp`/`integration` — integration branch (dual names until the
+  branch cutover; `integration` is the future name): pushes to either run
+  the full backend gates.
+- `feat/add-frontend`/`main` — promotion target (dual names until the
+  cutover; `main` is the future name): PRs from the integration branch land
+  here.
 - `master` — frozen legacy: `deploy.yml` never treats it as a release branch
-  (the default release branches are `spec-comp` and `feat/add-frontend`) and
-  promotions do not target it.
+  (the default release branches are `spec-comp` and `feat/add-frontend`,
+  future names `integration` and `main`) and promotions do not target it.
 
 ## Versioning & releases
 
