@@ -4,7 +4,6 @@ anonymous caller becomes a guest order identified by a canonical ``guest_email``
 and a one-time bearer token. Order creation owns both collapse guards (duplicate
 window and header-keyed idempotency)."""
 
-import hashlib
 import logging
 import secrets
 from datetime import timedelta
@@ -45,6 +44,7 @@ from ..access import (
 )
 from ..access import (
     GUEST_TOKEN_MAX_LENGTH,
+    guest_email_fingerprint,
     guest_token,
     order_not_found,
     owns_order,
@@ -295,17 +295,19 @@ def _same_shipping_choice(order, payload):
 
 
 def _converted_guest_fingerprints(order_ids):
-    """``{order_id: original-guest-email sha256}`` for converted orders.
+    """``{order_id: keyed guest-email fingerprint}`` for converted orders.
 
     Conversion (orders.views.guest_claim) is the only writer of the
     ``order.guest_converted`` audit event, and its detail carries the
     fingerprint — provenance that survives the guest columns being cleared.
+    The digest is keyed and order-scoped (orders.access), so it is neither
+    confirmable nor linkable from the audit log alone.
     """
     events = AuditEvent.objects.filter(
         event_type="order.guest_converted", order_id__in=list(order_ids)
     ).values_list("order_id", "detail")
     return {
-        order_id: (detail or {}).get("guest_email_sha256")
+        order_id: (detail or {}).get("guest_email_fingerprint")
         for order_id, detail in events
     }
 
@@ -1167,11 +1169,6 @@ def _replay_by_key(
         fingerprints = _converted_guest_fingerprints(
             [candidate.pk for candidate in converted_candidates]
         )
-        submitted_fingerprint = (
-            hashlib.sha256(submitted_email.encode("utf-8")).hexdigest()
-            if submitted_email
-            else None
-        )
         if any(
             (
                 (
@@ -1179,8 +1176,9 @@ def _replay_by_key(
                     and recorded_emails.get(str(candidate.pk)) == submitted_email
                 )
                 or (
-                    submitted_fingerprint is not None
-                    and fingerprints.get(candidate.pk) == submitted_fingerprint
+                    submitted_email
+                    and fingerprints.get(candidate.pk)
+                    == guest_email_fingerprint(candidate.pk, submitted_email)
                 )
             )
             and _same_purchase(candidate, cart_items, coupon, body)

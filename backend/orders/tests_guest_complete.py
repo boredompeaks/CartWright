@@ -25,6 +25,7 @@ from rest_framework.test import APIClient
 
 from common import notifications
 from common.models import AuditEvent, NotificationIntent, NotificationOutbox
+from orders.access import guest_email_fingerprint
 from orders.models import GuestClaimCode, Order
 from orders.tests_guest import GUEST_EMAIL, TOKEN_HEADER, GuestOrderRowTestBase
 
@@ -286,16 +287,23 @@ class GuestConversionTests(GuestOrderRowTestBase):
         self.assertEqual(event.source, "api")
         self.assertEqual(event.actor_id, user.id)
         self.assertEqual(event.order_id, order.id)
+        fingerprint = guest_email_fingerprint(order.id, GUEST_EMAIL)
         self.assertEqual(
             event.detail,
             {
                 "order_id": order.id,
-                "guest_email_sha256": hashlib.sha256(
-                    GUEST_EMAIL.encode("utf-8")
-                ).hexdigest(),
+                "guest_email_fingerprint": fingerprint,
             },
         )
         self.assertNotIn(GUEST_EMAIL, json.dumps(event.detail))
+        # Keyed and order-scoped: not the confirmable bare digest of the
+        # address, and not shared with another order for the same mailbox.
+        self.assertNotEqual(
+            fingerprint, hashlib.sha256(GUEST_EMAIL.encode("utf-8")).hexdigest()
+        )
+        self.assertNotEqual(
+            fingerprint, guest_email_fingerprint(order.id + 1, GUEST_EMAIL)
+        )
 
         listing = self.client.get(ACCOUNT_ORDERS_URL)
         self.assertEqual(listing.status_code, 200, listing.data)
