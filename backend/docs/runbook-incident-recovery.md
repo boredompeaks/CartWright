@@ -30,16 +30,16 @@ venv\Scripts\python manage.py restore_drill --simulate-failure   # exits 1
 # 4. THE REAL DRILL: restore an actual backup artifact and verify it against
 #    the manifest backup_db wrote beside it (row counts per table + every
 #    foreign key). exit 0 = this file is a usable backup.
-venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/perfume-<stamp>.dump
+venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/cartwright-<stamp>.dump
 
 # 4b. the same plan without creating a database: reads the dump and its
 #     manifest (including the content hash), writes nothing.
-venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/perfume-<stamp>.dump --dry-run
+venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/cartwright-<stamp>.dump --dry-run
 
 # 4c. the real drill's failure path: delete one row from the restored copy
 #     after pg_restore, so the comparison must fail. A parent table is not
 #     attempted while a child still references it. exit 1.
-venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/perfume-<stamp>.dump --simulate-failure
+venv\Scripts\python manage.py restore_drill --from-backup <BACKUP_DIR>/cartwright-<stamp>.dump --simulate-failure
 ```
 
 The deploy host runs step 4 monthly via `scripts/restore-drill.sh`; see
@@ -149,8 +149,10 @@ evidence of health — `GET /health/` is the authority.
 
 ### 3a. Restore from a snapshot
 
-0. Pick the dump: `ls -1t <BACKUP_DIR>/perfume-*.dump` — the schedule keeps the
-   newest `BACKUP_RETENTION` of them (deploy runbook, "Backups"). `backup_db`
+0. Pick the dump: `ls -1t <BACKUP_DIR>/cartwright-*.dump` (legacy
+   `perfume-*.dump` dumps from before the rename are equally restorable) — the
+   schedule keeps the newest `BACKUP_RETENTION` of them (deploy runbook,
+   "Backups"). `backup_db`
    writes PostgreSQL dumps in pg_dump's **custom** format, so they restore with
    `pg_restore` (the plain-SQL `psql` route does not apply):
    `pg_restore --no-owner --no-privileges -d <fresh-database> <dump>`. A

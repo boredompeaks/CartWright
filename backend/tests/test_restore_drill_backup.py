@@ -593,6 +593,8 @@ class FromBackupCommandTests(SimpleTestCase):
                 keep_target=False,
             )
         self.assertIn("no artifact", str(caught.exception))
+        self.assertIn("cartwright-*.dump", str(caught.exception))
+        self.assertIn("perfume-*.dump", str(caught.exception))
 
     def test_a_sqlite_alias_is_refused_with_the_reason(self):
         """A pg_dump archive can only be restored by a Postgres server."""

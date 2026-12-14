@@ -677,6 +677,59 @@ class RetentionTests(BackupTestCase):
 
         self.assertEqual(self.dumps(), [f"{PREFIX}-20260102T000000Z.sqlite3"])
 
+    def test_prune_counts_both_prefixes_in_one_pool_by_stamp_not_by_name(self):
+        # A raw name sort ranks every "perfume-..." above every
+        # "cartwright-...", so only a stamp key can keep the newest two here.
+        self.write_foreign("perfume-20260101T000000Z.dump", SIGNATURES[".dump"])
+        self.write_foreign("cartwright-20260102T000000Z.dump", SIGNATURES[".dump"])
+        self.write_foreign("perfume-20260103T000000Z.dump", SIGNATURES[".dump"])
+
+        removed = prune(self.backup_dir, 2)
+
+        self.assertEqual(removed, ["perfume-20260101T000000Z.dump"])
+        self.assertEqual(
+            sorted(path.name for path in self.backup_dir.iterdir()),
+            [
+                "cartwright-20260102T000000Z.dump",
+                "perfume-20260103T000000Z.dump",
+            ],
+        )
+
+    def test_prune_collision_suffix_outranks_the_bare_stamp_across_prefixes(self):
+        self.write_foreign("perfume-20260101T000000Z.dump", SIGNATURES[".dump"])
+        self.write_foreign("perfume-20260102T000000Z.dump", SIGNATURES[".dump"])
+        self.write_foreign("cartwright-20260102T000000Z-1.dump", SIGNATURES[".dump"])
+
+        removed = prune(self.backup_dir, 2)
+
+        self.assertEqual(removed, ["perfume-20260101T000000Z.dump"])
+        self.assertEqual(
+            sorted(path.name for path in self.backup_dir.iterdir()),
+            [
+                "cartwright-20260102T000000Z-1.dump",
+                "perfume-20260102T000000Z.dump",
+            ],
+        )
+
+    def test_prune_never_counts_a_corrupt_dump_under_either_prefix(self):
+        corrupt = self.write_foreign(
+            "cartwright-20260103T000000Z.dump", b"not a custom-format dump"
+        )
+        self.write_foreign("perfume-20260101T000000Z.dump", SIGNATURES[".dump"])
+        self.write_foreign("cartwright-20260102T000000Z.dump", SIGNATURES[".dump"])
+
+        removed = prune(self.backup_dir, 1)
+
+        self.assertEqual(removed, ["perfume-20260101T000000Z.dump"])
+        self.assertTrue(corrupt.is_file())
+        self.assertEqual(
+            sorted(path.name for path in self.backup_dir.iterdir()),
+            [
+                "cartwright-20260102T000000Z.dump",
+                "cartwright-20260103T000000Z.dump",
+            ],
+        )
+
     def test_prune_never_touches_a_file_it_did_not_create(self):
         keeper = self.write_foreign("notes.txt", b"an operator's own file")
         borrowed = self.write_foreign("someone-elses-backup.dump", SIGNATURES[".dump"])
@@ -1001,6 +1054,7 @@ class BackupScheduleArtifactTests(SimpleTestCase):
 
     def test_the_restore_drill_script_runs_the_real_drill_on_the_newest_dump(self):
         text = self.read(self.RESTORE_SCRIPT)
+        self.assertIn("cartwright-*.dump", text)
         self.assertIn("perfume-*.dump", text)
         self.assertIn("manage restore_drill --from-backup", text)
         self.assertIn('"$SERVICE" python manage.py', text)
@@ -1138,6 +1192,8 @@ class RestoreDrillScriptExecutionTests(SimpleTestCase):
         with_manifest=True,
         with_archive=False,
         with_collision=False,
+        primary_prefix="perfume",
+        extra_files=(),
     ):
         bash = self.bash_executable()
         if not bash:
@@ -1159,28 +1215,35 @@ class RestoreDrillScriptExecutionTests(SimpleTestCase):
         backups = root / "backups"
         backups.mkdir()
         if with_dump:
-            (backups / "perfume-20260101T000000Z.dump").write_bytes(b"PGDMP")
-            newest = backups / "perfume-20260102T000000Z.dump"
+            (backups / f"{primary_prefix}-20260101T000000Z.dump").write_bytes(b"PGDMP")
+            newest = backups / f"{primary_prefix}-20260102T000000Z.dump"
             newest.write_bytes(b"PGDMP")
             if with_manifest:
-                (backups / "perfume-20260102T000000Z.dump.manifest.json").write_text(
-                    "{}", encoding="utf-8"
-                )
+                (
+                    backups / f"{primary_prefix}-20260102T000000Z.dump.manifest.json"
+                ).write_text("{}", encoding="utf-8")
             if with_collision:
-                collision = backups / "perfume-20260102T000000Z-1.dump"
+                collision = backups / f"{primary_prefix}-20260102T000000Z-1.dump"
                 collision.write_bytes(b"PGDMP")
                 if with_manifest:
                     (
-                        backups / "perfume-20260102T000000Z-1.dump.manifest.json"
+                        backups
+                        / f"{primary_prefix}-20260102T000000Z-1.dump.manifest.json"
                     ).write_text("{}", encoding="utf-8")
             if with_archive:
                 # Sorts after every stamped name; with the manifest present,
                 # the old wildcard selected it over the real newest dump.
-                archive = backups / "perfume-archive.dump"
+                archive = backups / f"{primary_prefix}-archive.dump"
                 archive.write_bytes(b"PGDMP")
-                (backups / "perfume-archive.dump.manifest.json").write_text(
+                (backups / f"{primary_prefix}-archive.dump.manifest.json").write_text(
                     "{}", encoding="utf-8"
                 )
+            for name in extra_files:
+                (backups / name).write_bytes(b"PGDMP")
+                if name.endswith(".dump"):
+                    (backups / f"{name}.manifest.json").write_text(
+                        "{}", encoding="utf-8"
+                    )
         log = root / "docker-calls.log"
 
         environment = {
@@ -1240,6 +1303,55 @@ class RestoreDrillScriptExecutionTests(SimpleTestCase):
         self.assertIn("/backups/perfume-20260102T000000Z-1.dump", calls[0])
         self.assertNotIn("/backups/perfume-20260102T000000Z.dump", calls[0])
 
+    def test_a_cartwright_only_backup_dir_is_drillable(self):
+        completed, calls = self.run_the_documented_invocation(
+            primary_prefix="cartwright", with_archive=True
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn("/backups/cartwright-20260102T000000Z.dump", calls[0])
+        self.assertNotIn("cartwright-archive", calls[0])
+        self.assertNotIn("perfume-", calls[0])
+
+    def test_the_newest_dump_wins_across_both_prefixes(self):
+        completed, calls = self.run_the_documented_invocation(
+            extra_files=("cartwright-20260103T000000Z.dump",)
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("/backups/cartwright-20260103T000000Z.dump", calls[0])
+        self.assertNotIn("perfume-20260102T000000Z.dump", calls[0])
+
+    def test_a_legacy_newest_dump_still_wins_over_an_older_cartwright_dump(self):
+        completed, calls = self.run_the_documented_invocation(
+            primary_prefix="cartwright",
+            extra_files=("perfume-20260103T000000Z.dump",),
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("/backups/perfume-20260103T000000Z.dump", calls[0])
+        self.assertNotIn("cartwright-20260102T000000Z.dump", calls[0])
+
+    def test_a_cartwright_collision_suffix_outranks_a_legacy_bare_stamp(self):
+        completed, calls = self.run_the_documented_invocation(
+            extra_files=("cartwright-20260102T000000Z-1.dump",)
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("/backups/cartwright-20260102T000000Z-1.dump", calls[0])
+        self.assertNotIn("/backups/perfume-20260102T000000Z.dump", calls[0])
+
+    def test_a_partial_cartwright_dump_is_never_a_candidate(self):
+        completed, calls = self.run_the_documented_invocation(
+            primary_prefix="cartwright",
+            extra_files=("cartwright-20260104T000000Z.dump.partial",),
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("/backups/cartwright-20260102T000000Z.dump", calls[0])
+        self.assertNotIn("partial", calls[0])
+
     def test_uat_uses_the_external_network_and_skips_the_bundled_database(self):
         completed, calls = self.run_the_documented_invocation(
             {"DOCKER_INSPECT_STATUS": "0"}
@@ -1261,7 +1373,7 @@ class RestoreDrillScriptExecutionTests(SimpleTestCase):
         completed, _ = self.run_the_documented_invocation(with_dump=False)
 
         self.assertEqual(completed.returncode, 1)
-        self.assertIn("no perfume-*.dump", completed.stderr)
+        self.assertIn("no cartwright-*.dump or perfume-*.dump", completed.stderr)
 
     def test_a_relative_backup_dir_is_refused(self):
         completed, _ = self.run_the_documented_invocation(
@@ -1348,10 +1460,19 @@ class HelperTests(SimpleTestCase):
         )
 
     def test_backup_names_carry_the_scheme_retention_matches(self):
+        self.assertEqual(PREFIX, "cartwright")
         self.assertEqual(
             backup_name("20260101T000000Z", ".sqlite3"),
-            f"{PREFIX}-20260101T000000Z.sqlite3",
+            "cartwright-20260101T000000Z.sqlite3",
         )
+        self.assertEqual(
+            backup_name("20260101T000000Z", ".dump"),
+            "cartwright-20260101T000000Z.dump",
+        )
+        self.assertIn("cartwright-????????T??????Z", backup_module.STAMP_GLOBS)
+        self.assertIn("cartwright-????????T??????Z-[0-9]*", backup_module.STAMP_GLOBS)
+        self.assertIn("perfume-????????T??????Z", backup_module.STAMP_GLOBS)
+        self.assertIn("perfume-????????T??????Z-[0-9]*", backup_module.STAMP_GLOBS)
 
     def test_pg_dump_lookup_is_a_plain_path_lookup(self):
         with patch.object(

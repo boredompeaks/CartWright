@@ -745,7 +745,9 @@ outlives nothing.
 ### Retention
 
 Keeping the newest `BACKUP_RETENTION` dumps, by filename, on every run. Filenames
-are `perfume-<UTC timestamp>.dump` (or `.sqlite3`); the timestamps are
+are `cartwright-<UTC timestamp>.dump` (or `.sqlite3`); legacy
+`perfume-<UTC timestamp>` dumps written before the rename stay in the same
+retention pool (newest stamp wins, either prefix) until they age out. The timestamps are
 fixed-width, so "newest" is a name sort rather than a filesystem-metadata sort.
 Two dumps inside the same second both survive - the second is disambiguated
 (`…-1.dump`) rather than overwriting the first. Pruning matches **only** this
@@ -809,9 +811,10 @@ the committed `scripts/restore-drill.sh`:
 30 3 1 * * cd /srv/perfume-store && BACKUP_DIR=/srv/perfume-store/backups ./scripts/restore-drill.sh >> /var/log/perfume-store-restore-drill.log 2>&1
 ```
 
-The script picks the newest stamped `perfume-<UTC timestamp>.dump` by the
+The script picks the newest stamped `cartwright-<UTC timestamp>.dump` (or a
+legacy `perfume-<UTC timestamp>.dump` from before the rename) by the
 same fixed-width name scheme retention uses (including a same-second `-N`
-collision suffix). A renamed archive such as `perfume-archive.dump` is not a
+collision suffix). A renamed archive such as `cartwright-archive.dump` is not a
 candidate, so it cannot mask a newer backup. The selected dump's manifest is
 required, and the drill exits non-zero if the drill cannot run or the backup
 does not verify - cron mails that. It needs `pg_restore`, `createdb`, `dropdb`
@@ -844,7 +847,7 @@ producing nothing quietly. Either remedy, in order of preference:
 
    ```bash
    cd /srv/perfume-store
-   dump="$BACKUP_DIR/perfume-$(date -u +%Y%m%dT%H%M%SZ).dump"
+   dump="$BACKUP_DIR/cartwright-$(date -u +%Y%m%dT%H%M%SZ).dump"
    docker compose exec -T db sh -c \
      'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom --no-owner --no-privileges --no-password' \
      > "$dump"

@@ -20,16 +20,50 @@ from ops import backup_artifact as artifact
 
 # Fixed-width UTC stamps sort lexicographically, which is what makes "keep the
 # newest N" a name sort rather than a filesystem-metadata sort.
-PREFIX = "perfume"
+PREFIX = "cartwright"
+# Dumps written before the Cartwright rename carry the legacy prefix. They
+# stay restorable and stay in the same retention pool until they age out;
+# the writer never emits them again.
+LEGACY_PREFIX = "perfume"
+ACCEPTED_PREFIXES = (PREFIX, LEGACY_PREFIX)
 POSTGRES_SUFFIX = ".dump"
 SQLITE_SUFFIX = ".sqlite3"
 PARTIAL_SUFFIX = ".partial"
 DEFAULT_KEEP = 7
 
 # Both stamped shapes are spelled out rather than wildcarded, so files that
-# merely borrow the prefix are never retention candidates.
+# merely borrow the prefix are never retention candidates. Both prefixes are
+# retention candidates during the transition (see ACCEPTED_PREFIXES).
 STAMP_GLOB = f"{PREFIX}-????????T??????Z"
-STAMP_GLOBS = (STAMP_GLOB, f"{STAMP_GLOB}-[0-9]*")
+STAMP_GLOBS = tuple(
+    pattern
+    for prefix in ACCEPTED_PREFIXES
+    for pattern in (
+        f"{prefix}-????????T??????Z",
+        f"{prefix}-????????T??????Z-[0-9]*",
+    )
+)
+
+_DUMP_NAME_RE = re.compile(r"^[^-\s]+-(\S{8}T\S{6}Z)(?:-([0-9]+))?\.(?:dump|sqlite3)$")
+
+
+def _dump_sort_key(path):
+    """Newest-first key: stamp, then collision number, then the new prefix.
+
+    A raw name sort cannot order a mixed-prefix directory ("perfume-..."
+    sorts above every "cartwright-..."), and '.' sorts above '-', which
+    would rank a bare stamp above its own later -1 collision. The stamp is
+    fixed-width, so this stays a name sort, just not a raw one. The prefix
+    rank makes a same-stamp tie deterministic: the current writer's dump
+    wins over a legacy one from the same second.
+    """
+    name = Path(path).name
+    match = _DUMP_NAME_RE.match(name)
+    stamp = match.group(1) if match else ""
+    suffix = int(match.group(2)) if match and match.group(2) else 0
+    current = 1 if name.startswith(f"{PREFIX}-") else 0
+    return (stamp, suffix, current, name)
+
 
 # The first bytes of a file the named engine writes; retention reads only
 # these to decide whether a candidate is one of ours.
@@ -156,9 +190,10 @@ def prune(directory, keep):
                 for path in directory.glob(f"{pattern}{suffix}")
                 if is_own_dump(path)
             )
-    # Newest first; same-second ties are ordered by their disambiguator, which
-    # does not matter because retention counts files, not seconds.
-    newest = sorted(candidates, key=lambda path: path.name, reverse=True)
+    # Newest first by stamp, then collision number (see _dump_sort_key):
+    # a raw name sort would misorder both the collision suffix and the
+    # legacy/current prefix pair.
+    newest = sorted(candidates, key=_dump_sort_key, reverse=True)
     retained = set(newest[:keep])
     removed = []
     for stale in newest[keep:]:

@@ -37,27 +37,35 @@ esac
 # Fixed-width UTC stamps sort chronologically, so the last match is the newest.
 # Only the writer's stamped shapes (including its -N collision suffix) are
 # candidates: an operator's renamed archive must not mask a newer backup.
-STAMP_GLOB='perfume-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z'
-STAMP_RE='^perfume-([0-9]{8}T[0-9]{6}Z)(-([0-9]+))?\.dump$'
+# Both prefixes are candidates during the rename transition: the writer
+# emits cartwright-*, legacy perfume-* dumps stay drillable until they age
+# out, and the newest stamp wins regardless of prefix. cartwright- globs
+# run first and the comparison is strict, so an exact stamp+suffix tie
+# deterministically keeps the current-prefix dump.
+STAMP_SUFFIX='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z'
+STAMP_GLOBS=("cartwright-$STAMP_SUFFIX" "perfume-$STAMP_SUFFIX")
+STAMP_RE='^(cartwright|perfume)-([0-9]{8}T[0-9]{6}Z)(-([0-9]+))?\.dump$'
 latest=""
 latest_key=""
-# shellcheck disable=SC2231  # STAMP_GLOB is a glob pattern, not a word list.
-for candidate in "$BACKUP_DIR"/$STAMP_GLOB.dump "$BACKUP_DIR"/$STAMP_GLOB-[0-9]*.dump; do
-  [ -f "$candidate" ] || continue
-  name=${candidate##*/}
-  [[ "$name" =~ $STAMP_RE ]] || continue
-  stamp=${BASH_REMATCH[1]}
-  suffix=${BASH_REMATCH[3]:-0}
-  # A same-second -N dump was written after the bare name, so compare the
-  # stamp first and then the collision number, not the raw '.' versus '-'.
-  printf -v key '%s-%010d' "$stamp" "$((10#$suffix))"
-  if [ -z "$latest" ] || [[ "$key" > "$latest_key" ]]; then
-    latest=$candidate
-    latest_key=$key
-  fi
+for stamp_glob in "${STAMP_GLOBS[@]}"; do
+  # shellcheck disable=SC2231  # stamp_glob is a glob pattern, not a word list.
+  for candidate in "$BACKUP_DIR"/$stamp_glob.dump "$BACKUP_DIR"/$stamp_glob-[0-9]*.dump; do
+    [ -f "$candidate" ] || continue
+    name=${candidate##*/}
+    [[ "$name" =~ $STAMP_RE ]] || continue
+    stamp=${BASH_REMATCH[2]}
+    suffix=${BASH_REMATCH[4]:-0}
+    # A same-second -N dump was written after the bare name, so compare the
+    # stamp first and then the collision number, not the raw '.' versus '-'.
+    printf -v key '%s-%010d' "$stamp" "$((10#$suffix))"
+    if [ -z "$latest" ] || [[ "$key" > "$latest_key" ]]; then
+      latest=$candidate
+      latest_key=$key
+    fi
+  done
 done
 [ -n "$latest" ] || fail \
-  "no perfume-*.dump in '$BACKUP_DIR'; take a backup before scheduling the drill."
+  "no cartwright-*.dump or perfume-*.dump in '$BACKUP_DIR'; take a backup before scheduling the drill."
 [ -f "${latest}.manifest.json" ] || fail \
   "no manifest beside '$(basename "$latest")'; the drill cannot verify an artifact without the manifest backup_db writes."
 

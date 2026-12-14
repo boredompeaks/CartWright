@@ -298,7 +298,8 @@ class Command(BaseCommand):
         if not dump.exists():
             raise CommandError(
                 f"restore_drill --from-backup: no artifact at '{dump}'. Point it "
-                f"at a dump in BACKUP_DIR (ls -1t <BACKUP_DIR>/perfume-*.dump)."
+                f"at a dump in BACKUP_DIR (ls -1t <BACKUP_DIR>/cartwright-*.dump "
+                f"<BACKUP_DIR>/perfume-*.dump)."
             )
         config = self._pg_connection(options["database"])
         manifest_path = (
