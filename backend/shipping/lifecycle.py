@@ -15,7 +15,6 @@ from django.utils import timezone
 
 from cart.models import Cart
 from orders.events import notify_transition
-from orders.inventory import coupon_capture_eligible
 from orders.models import Coupon, Order, OrderStatusEvent
 from orders.state import (
     PAYMENT_METHOD_COD,
@@ -371,21 +370,25 @@ def _record_cod_collection_side_effects(order, shipment):
     _decrement_cod_sale_stock(order, shipment)
     if order.coupon_id is not None:
         coupon = Coupon.objects.select_for_update().get(pk=order.coupon_id)
-        # Re-ask prepaid's own eligibility (window + slot) at collection:
-        # the checkout hold lapsed days ago, so a slot another order took
-        # makes this redemption over-limit. The count still lands (the
-        # sale happened - audit truth) but the breach is flagged at ERROR
-        # for ops; collection and money never block on it.
-        over_limit = not coupon_capture_eligible(coupon, order)
-        coupon.used_count += 1
-        coupon.save(update_fields=["used_count"])
-        if over_limit:
+        # wt38 (#236): admission now holds a COD slot durably until this
+        # collection, so a legitimately admitted order counts here even
+        # though the coupon window may have passed during shipping -- the
+        # discount was granted at checkout and the cash was taken at the
+        # door. The counter still never passes the limit: an order already
+        # over-admitted before the durable hold (or by direct row writes)
+        # collects its money, increments nothing, and is flagged at ERROR
+        # for ops. Collection and money never block on the coupon.
+        if coupon.usage_limit is None or coupon.used_count < coupon.usage_limit:
+            coupon.used_count += 1
+            coupon.save(update_fields=["used_count"])
+        else:
             logger.error(
                 "COD collection for order %s redeemed coupon %s beyond "
-                "its limit or window; used_count now %s (operator review)",
+                "its limit; used_count stays %s of %s (operator review)",
                 order.pk,
                 coupon.code,
                 coupon.used_count,
+                coupon.usage_limit,
             )
     linked_cart = Cart.objects.filter(order=order).first()
     if linked_cart is not None:
