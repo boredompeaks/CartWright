@@ -406,11 +406,12 @@ class ConvertedCallSiteSchedulerTests(ApiTestCase):
                 "orders/events.py",
                 "orders/refunds.py",
                 "orders/returns.py",
+                "orders/views/guest_claim.py",
                 "orders/views/payment.py",
                 "orders/webhooks.py",
             ],
             "durable sites: lifecycle seam, browser verify, gateway hook, "
-            "refund settlement and return transitions",
+            "refund settlement, return transitions and guest claim-code mail",
         )
 
     def _production_callers_of(self, method):
@@ -423,7 +424,7 @@ class ConvertedCallSiteSchedulerTests(ApiTestCase):
             rel = path.relative_to(backend_dir)
             if rel.parts[0] in ("venv", "tests", "migrations"):
                 continue
-            if path.name == "tests.py":
+            if path.name.startswith("tests"):
                 continue
             if rel.as_posix() in ("common/notifications.py", "common/tasks.py"):
                 continue

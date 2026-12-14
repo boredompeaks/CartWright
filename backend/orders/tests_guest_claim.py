@@ -25,6 +25,7 @@ from rest_framework.settings import api_settings
 from rest_framework.test import APIClient
 from rest_framework.throttling import SimpleRateThrottle
 
+from common import notifications
 from orders.models import GuestClaimCode, Order
 from orders.tests_guest import GUEST_EMAIL, TOKEN_HEADER, GuestOrderRowTestBase
 from orders.views.guest_claim import (
@@ -56,6 +57,8 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
+        # F6b: recovery queues durably; the drain delivers the mail.
+        notifications.drain_notifications()
         self.assertEqual(len(mail.outbox), 1, mail.outbox)
         code = _code_from_mail(mail.outbox[0])
         row = GuestClaimCode.objects.filter(order=order).order_by("-id").first()
@@ -121,6 +124,7 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
             {"email": GUEST_EMAIL, "order_number": order.order_number},
             format="json",
         )
+        notifications.drain_notifications()
         self.assertEqual(len(mail.outbox), 1)
 
         for payload in (
@@ -379,7 +383,7 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
         order = self.make_guest_order()
         with (
             mock.patch(
-                "orders.views.guest_claim.notifications.send_email",
+                "orders.views.guest_claim.notifications.enqueue_durable",
                 side_effect=RuntimeError("smtp down"),
             ),
             self.assertLogs("orders.views.guest_claim", "WARNING") as logs,
@@ -409,6 +413,7 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
+        notifications.drain_notifications()
         self.assertEqual(len(mail.outbox), 1, mail.outbox)
         # Mailed to the stored spelling; the code claims normally.
         self.assertEqual(mail.outbox[0].to, ["Guest@Example.COM"])
@@ -428,6 +433,7 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
+        notifications.drain_notifications()
         self.assertEqual(len(mail.outbox), 1, mail.outbox)
         self.assertEqual(mail.outbox[0].to, [GUEST_EMAIL])
 
@@ -444,6 +450,7 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
+        notifications.drain_notifications()
         self.assertEqual(mail.outbox[0].to, ["corrected@example.com"])
         new_code = _code_from_mail(mail.outbox[0])
 
@@ -525,6 +532,7 @@ class GuestClaimThrottleTests(GuestOrderRowTestBase):
         self.assertEqual(different.status_code, 200, different.data)
         # Mails: the first hit sent one; the throttled retry sent none; the
         # other-email miss sent none.
+        notifications.drain_notifications()
         self.assertEqual(len(mail.outbox), 1)
 
     def test_claim_is_throttled_per_ip_and_order(self):
@@ -904,6 +912,7 @@ class GuestClaimRaceTests(TransactionTestCase):
         self.assertEqual(outcomes, [uniform, uniform])
 
         # Both recoveries mailed a code to the order's inbox...
+        notifications.drain_notifications()
         self.assertEqual(len(mail.outbox), 2)
         mailed = {_code_from_mail(message) for message in mail.outbox}
         self.assertEqual(len(mailed), 2)

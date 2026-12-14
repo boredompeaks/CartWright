@@ -60,6 +60,16 @@ PROVIDER_ADAPTER_METHODS = (
     "verify_webhook_signature",
 )
 
+# Bounded read for the optional refund-listing seam: a full page at the cap is
+# refused, never truncated, because a partial list reads like "no refund".
+_REFUND_PAGE_SIZE = 100
+_REFUND_MAX_PAGES = 50
+
+# The provider-visible note carrying a refund attempt's derived idempotency
+# key: reconciliation attributes a listed refund to its local row by reading
+# this back, never by amount alone.
+REFUND_ATTEMPT_NOTE = "refund_attempt"
+
 
 class ProviderUnavailable(Exception):
     """The provider could not be read; the caller may retry later."""
@@ -262,6 +272,18 @@ def fetch_order_intent_by_receipt(adapter, receipt, amount_minor, currency):
     return method(receipt, amount_minor, currency)
 
 
+def list_refunds_for_payment(adapter, payment_id):
+    """Every provider refund for ``payment_id``, or ProviderUnavailable.
+
+    Optional seam: an adapter that cannot list refunds fails closed instead of
+    letting reconciliation read an empty answer as "no money moved".
+    """
+    method = getattr(adapter, "list_refunds_for_payment", None)
+    if not callable(method):
+        raise ProviderUnavailable("adapter cannot list refunds for a payment")
+    return method(payment_id)
+
+
 class RazorpayAdapter:
     """The default adapter: today's Razorpay SDK calls, unchanged in shape.
 
@@ -338,7 +360,14 @@ class RazorpayAdapter:
             # on, so a retry after a lost response could pay twice. The
             # timeout is the SDK's per-request kwarg, never a Client option.
             response = self._client().refund.create(
-                {"payment_id": payment_id, "amount": amount_minor},
+                {
+                    "payment_id": payment_id,
+                    "amount": amount_minor,
+                    # Attempt identity, readable back from the refund entity:
+                    # a later reconciliation can bind this refund to its row
+                    # without guessing from amount and currency.
+                    "notes": {REFUND_ATTEMPT_NOTE: idempotency_key},
+                },
                 headers={"X-Refund-Idempotency": idempotency_key},
                 timeout=settings.RAZORPAY_TIMEOUT,
             )
@@ -378,6 +407,43 @@ class RazorpayAdapter:
         if not isinstance(fetched, dict):
             raise ProviderUnavailable(f"non-object refund response for {refund_id}")
         return refund_record_from_raw(fetched)
+
+    def list_refunds_for_payment(self, payment_id):
+        """Every refund the provider has for ``payment_id``, translated.
+
+        Optional seam (like ``fetch_order_intent_by_receipt``): the refund
+        reconciliation command asks for it and fails closed when an adapter
+        cannot answer. A listing is all-or-nothing - a page cap or a malformed
+        item raises rather than returning a partial list, because a truncated
+        list reads exactly like "the provider has no refund".
+        """
+        items = []
+        skip = 0
+        while True:
+            try:
+                response = self._client().payment.fetch_multiple_refund(
+                    payment_id,
+                    {"count": _REFUND_PAGE_SIZE, "skip": skip},
+                    timeout=settings.RAZORPAY_TIMEOUT,
+                )
+            except Exception as exc:
+                raise ProviderUnavailable(f"{type(exc).__name__}: {exc}") from exc
+            batch = response.get("items") if isinstance(response, dict) else None
+            if not isinstance(batch, list):
+                raise ProviderUnavailable("non-list gateway refunds response")
+            for item in batch:
+                if not isinstance(item, dict) or not item.get("id"):
+                    raise ProviderUnavailable(
+                        "gateway refund listing carried an item without an id"
+                    )
+                items.append(refund_record_from_raw(item))
+            if len(batch) < _REFUND_PAGE_SIZE:
+                return items
+            skip += _REFUND_PAGE_SIZE
+            if skip >= _REFUND_PAGE_SIZE * _REFUND_MAX_PAGES:
+                raise ProviderUnavailable(
+                    "gateway refund listing exceeded the page cap"
+                )
 
     def verify_webhook_signature(self, raw_body, signature):
         """True when ``signature`` is the HMAC-SHA256 hex digest of the body.

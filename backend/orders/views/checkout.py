@@ -44,6 +44,7 @@ from ..access import (
 )
 from ..access import (
     GUEST_TOKEN_MAX_LENGTH,
+    guest_email_fingerprint,
     guest_token,
     order_not_found,
     owns_order,
@@ -154,6 +155,10 @@ IDEMPOTENCY_KEY_MAX_LENGTH = 128
 # the session cart so a retry from the same browser can prove it placed the
 # order without replaying the guest token; a fresh session cannot.
 GUEST_ORDER_SESSION_KEY = "guest_order_ids"
+# Beside the ids: the canonical guest email each placed order was minted
+# under, so a converted order (whose email column is cleared) can still be
+# matched to the guest namespace its keyed replay arrives in.
+GUEST_ORDER_EMAILS_SESSION_KEY = "guest_order_emails"
 GUEST_ORDER_SESSION_LIMIT = 20
 
 
@@ -289,6 +294,24 @@ def _same_shipping_choice(order, payload):
     return priced_as == requested
 
 
+def _converted_guest_fingerprints(order_ids):
+    """``{order_id: keyed guest-email fingerprint}`` for converted orders.
+
+    Conversion (orders.views.guest_claim) is the only writer of the
+    ``order.guest_converted`` audit event, and its detail carries the
+    fingerprint — provenance that survives the guest columns being cleared.
+    The digest is keyed and order-scoped (orders.access), so it is neither
+    confirmable nor linkable from the audit log alone.
+    """
+    events = AuditEvent.objects.filter(
+        event_type="order.guest_converted", order_id__in=list(order_ids)
+    ).values_list("order_id", "detail")
+    return {
+        order_id: (detail or {}).get("guest_email_fingerprint")
+        for order_id, detail in events
+    }
+
+
 def _find_duplicate_pending_order(owner, cart_items, coupon, payload):
     """Return the owner's recent pending order with the identical payload, or
     None to create. Checkout doesn't clear the cart, so a double-click would
@@ -305,6 +328,17 @@ def _find_duplicate_pending_order(owner, cart_items, coupon, payload):
         .prefetch_related("items")
         .order_by("-created_at")
     )
+    candidates = list(candidates)
+    if isinstance(owner, dict) and owner.get("user") is not None:
+        # An account probe must not adopt a converted guest order: conversion
+        # cleared its key, so adoption would bind the fresh account key to
+        # the import and every later keyed retry would return it instead of
+        # the purchase made under the account. Genuinely keyless account
+        # orders (no conversion event) still adopt as before.
+        converted_ids = _converted_guest_fingerprints(
+            [candidate.pk for candidate in candidates]
+        )
+        candidates = [c for c in candidates if c.pk not in converted_ids]
     for candidate in candidates:
         if _same_purchase(candidate, cart_items, coupon, payload):
             return candidate
@@ -895,7 +929,13 @@ def _remember_guest_order(request, order):
     placed = list(request.session.get(GUEST_ORDER_SESSION_KEY, []))
     if order.id not in placed:
         placed.append(order.id)
-        request.session[GUEST_ORDER_SESSION_KEY] = placed[-GUEST_ORDER_SESSION_LIMIT:]
+    emails = dict(request.session.get(GUEST_ORDER_EMAILS_SESSION_KEY, {}))
+    emails[str(order.id)] = order.guest_email
+    placed = placed[-GUEST_ORDER_SESSION_LIMIT:]
+    request.session[GUEST_ORDER_SESSION_KEY] = placed
+    request.session[GUEST_ORDER_EMAILS_SESSION_KEY] = {
+        str(pk): emails[str(pk)] for pk in placed if str(pk) in emails
+    }
 
 
 def _guest_replay_proof(user, request, order, cart):
@@ -1096,6 +1136,55 @@ def _replay_by_key(
         )
 
         return _checkout_response(replay, status.HTTP_200_OK)
+
+    if user is None:
+        # F6b: conversion clears the guest identity (guest_email/guest_token)
+        # and the checkout key the probes above key on, so an identical keyed
+        # replay of a converted order would otherwise mint a duplicate. The
+        # placing session's proof (ids + the guest email each was minted
+        # under) plus a whole-purchase match names that converted submission
+        # in this guest namespace; answer the uniform miss and disclose
+        # nothing. Another guest namespace, or an account order merely
+        # sharing the key, is an independent submission and never matches.
+        placed_ids = (
+            request.session.get(GUEST_ORDER_SESSION_KEY, [])
+            if request is not None
+            else []
+        )
+        recorded_emails = (
+            request.session.get(GUEST_ORDER_EMAILS_SESSION_KEY, {})
+            if request is not None
+            else {}
+        )
+        submitted_email = owner.get("guest_email") if isinstance(owner, dict) else None
+        converted_candidates = list(
+            Order.objects.filter(
+                pk__in=placed_ids,
+                user__isnull=False,
+            ).prefetch_related("items")
+        )
+        # A placing session from before email recording has the id but no
+        # email entry; the conversion audit fingerprint matches the submitted
+        # namespace instead. No session proof, no match either way.
+        fingerprints = _converted_guest_fingerprints(
+            [candidate.pk for candidate in converted_candidates]
+        )
+        if any(
+            (
+                (
+                    submitted_email
+                    and recorded_emails.get(str(candidate.pk)) == submitted_email
+                )
+                or (
+                    submitted_email
+                    and fingerprints.get(candidate.pk)
+                    == guest_email_fingerprint(candidate.pk, submitted_email)
+                )
+            )
+            and _same_purchase(candidate, cart_items, coupon, body)
+            for candidate in converted_candidates
+        ):
+            return order_not_found()
 
     return None
 

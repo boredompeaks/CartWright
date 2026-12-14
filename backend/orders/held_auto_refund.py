@@ -85,6 +85,10 @@ def auto_refund_held_capture(event):
             Refund.FailureCode.RESERVATION_EXPIRED,
             Refund.FailureCode.SETTLE_OVERDRAWN,
             Refund.FailureCode.PROVIDER_REFUSED,  # task: PR193-delta4
+            # A possibly-moved attempt: the worker's verify-then-reopen branch
+            # fetches the provider before any retry, and the row-derived
+            # idempotency key makes the retry unable to move new money.
+            Refund.FailureCode.RECONCILE_REQUIRED,
         )
     ):
         _enqueue_safely(event.order_pk, event.gateway_payment_id)
@@ -163,6 +167,7 @@ def execute_held_capture_refund(order_pk, gateway_payment_id):
                 Refund.FailureCode.RESERVATION_EXPIRED,
                 Refund.FailureCode.SETTLE_OVERDRAWN,  # PR193-delta3 self-heal
                 Refund.FailureCode.PROVIDER_REFUSED,  # task: PR193-delta4
+                Refund.FailureCode.RECONCILE_REQUIRED,  # possibly moved
             ):
                 # #179/#189: verify at the provider, then reopen/settle the
                 # same row — never a blind second attempt.
@@ -233,6 +238,8 @@ def reconcile_held_capture_refunds():
             # task: PR193-delta4 -- refused re-create must not strand the
             # held intent; held-key prefix + one enqueue/tick is the bound.
             Refund.FailureCode.PROVIDER_REFUSED,
+            # Possibly-moved attempt: the worker fetches the provider first.
+            Refund.FailureCode.RECONCILE_REQUIRED,
         ),
     ).order_by("pk")
     targets.extend(failed.values_list("pk", "order_id", "idempotency_key"))
@@ -258,12 +265,19 @@ def reconcile_held_capture_refunds():
             )
             if locked is None:
                 continue
+            # Same decision as sweep_refund_reservations: a row whose gateway
+            # attempt was committed is not a plain expiry.
+            failure_code = (
+                Refund.FailureCode.RECONCILE_REQUIRED
+                if locked.gateway_attempted_at is not None
+                else Refund.FailureCode.RESERVATION_EXPIRED
+            )
             updated = _transition_refund(
                 locked,
                 Refund.Status.FAILED,
                 expected_from=Refund.Status.PENDING,
                 attestation="sweep",
-                failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
+                failure_code=failure_code,
                 reserved_until=None,
                 claim_token=None,
                 updated_at=now,

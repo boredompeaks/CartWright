@@ -560,6 +560,27 @@ SHIPROCKET_TRACKING_POLL_SECONDS = _env_positive_int(
     "SHIPROCKET_TRACKING_POLL_SECONDS", 900
 )
 
+# Delhivery B2C (F4): default OFF. The partner token is static (Delhivery
+# FAQ: it never expires) and env-only; enabling without the token or the
+# registered client name fails the shipping boot check (shipping.E004).
+# DELHIVERY_RATE_CARD is intentionally NOT a setting: quote() prices off
+# Delhivery's live charge-estimate endpoint (approximate per its docs,
+# cached), so no carrier prices are invented here.
+DELHIVERY_ENABLED = _env_bool("DELHIVERY_ENABLED", False)
+DELHIVERY_TOKEN = (os.getenv("DELHIVERY_TOKEN") or "").strip()
+DELHIVERY_CLIENT_NAME = (os.getenv("DELHIVERY_CLIENT_NAME") or "").strip()
+DELHIVERY_WEBHOOK_TOKEN = (os.getenv("DELHIVERY_WEBHOOK_TOKEN") or "").strip()
+DELHIVERY_BASE_URL = (os.getenv("DELHIVERY_BASE_URL") or "").strip().rstrip(
+    "/"
+) or "https://track.delhivery.com"
+DELHIVERY_PICKUP_LOCATION = (os.getenv("DELHIVERY_PICKUP_LOCATION") or "").strip()
+DELHIVERY_PICKUP_TIME = (os.getenv("DELHIVERY_PICKUP_TIME") or "").strip()
+DELHIVERY_QUOTE_TTL_SECONDS = _env_positive_int("DELHIVERY_QUOTE_TTL_SECONDS", 3600)
+DELHIVERY_TIMEOUT_SECONDS = _env_positive_int("DELHIVERY_TIMEOUT_SECONDS", 10)
+DELHIVERY_TRACKING_POLL_SECONDS = _env_positive_int(
+    "DELHIVERY_TRACKING_POLL_SECONDS", 900
+)
+
 
 def _interval_schedule(seconds):
     """Return a beat entry firing every ``seconds``; crontab cannot express a
@@ -663,12 +684,18 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
     },
 }
 
-# Tracking poll (F2): registered ONLY when Shiprocket is enabled, so the
-# disabled-by-default beat schedule is byte-identical to before F2.
-if SHIPROCKET_ENABLED:
+# Tracking poll (F2/F4): registered ONLY when a carrier adapter is enabled,
+# so the disabled-by-default beat schedule is byte-identical to before F2.
+# The poll task resolves adapters by provider code, so one entry serves both.
+if SHIPROCKET_ENABLED or DELHIVERY_ENABLED:
+    _poll_seconds = (
+        SHIPROCKET_TRACKING_POLL_SECONDS
+        if SHIPROCKET_ENABLED
+        else DELHIVERY_TRACKING_POLL_SECONDS
+    )
     CELERY_BEAT_EXTRA_SCHEDULE["poll_shipment_tracking"] = {
         "task": "shipping.tasks.poll_shipment_tracking",
-        "schedule": _interval_schedule(SHIPROCKET_TRACKING_POLL_SECONDS),
+        "schedule": _interval_schedule(_poll_seconds),
     }
 
 
@@ -970,18 +997,25 @@ def _env_dotted_path_list(name):
 # shipping behaviour byte-identical. Per-carrier env switches (e.g. a future
 # SHIPROCKET_ENABLED) belong to that carrier's settings glue, not here.
 SHIPROCKET_ADAPTER_PATH = "shipping.shiprocket.ShiprocketAdapter"
+DELHIVERY_ADAPTER_PATH = "shipping.delhivery.DelhiveryAdapter"
 
 
-def _shipping_adapters_with_shiprocket(paths, shiprocket_enabled):
-    """Adapter list with Shiprocket appended only when its switch is on."""
+def _shipping_adapters_with_shiprocket(
+    paths, shiprocket_enabled, delhivery_enabled=False
+):
+    """Adapter list with carriers appended only when their switch is on."""
     adapters = list(paths)
     if shiprocket_enabled and SHIPROCKET_ADAPTER_PATH not in adapters:
         adapters.append(SHIPROCKET_ADAPTER_PATH)
+    if delhivery_enabled and DELHIVERY_ADAPTER_PATH not in adapters:
+        adapters.append(DELHIVERY_ADAPTER_PATH)
     return adapters
 
 
 SHIPPING_PROVIDER_ADAPTERS = _shipping_adapters_with_shiprocket(
-    _env_dotted_path_list("SHIPPING_PROVIDER_ADAPTERS"), SHIPROCKET_ENABLED
+    _env_dotted_path_list("SHIPPING_PROVIDER_ADAPTERS"),
+    SHIPROCKET_ENABLED,
+    DELHIVERY_ENABLED,
 )
 
 # Parcel-weight fallback chain: variant weight, then product weight, then this.

@@ -136,7 +136,11 @@ class RefundGatewaySeamTests(SimpleTestCase):
         )
 
         client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_1", "amount": 1000},
+            {
+                "payment_id": "pay_1",
+                "amount": 1000,
+                "notes": {"refund_attempt": "k-seam-test"},
+            },
             headers={"X-Refund-Idempotency": "k-seam-test"},
             timeout=10,
         )
@@ -153,7 +157,11 @@ class RefundGatewaySeamTests(SimpleTestCase):
         )
 
         client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_1", "amount": 1000},
+            {
+                "payment_id": "pay_1",
+                "amount": 1000,
+                "notes": {"refund_attempt": "k-seam-test"},
+            },
             headers={"X-Refund-Idempotency": "k-seam-test"},
             timeout=10,
         )
@@ -172,7 +180,11 @@ class RefundGatewaySeamTests(SimpleTestCase):
         )
 
         client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_1", "amount": 2},
+            {
+                "payment_id": "pay_1",
+                "amount": 2,
+                "notes": {"refund_attempt": "k-seam-test"},
+            },
             headers={"X-Refund-Idempotency": "k-seam-test"},
             timeout=10,
         )
@@ -345,11 +357,20 @@ class RefundTestBase(ApiTestCase):
         """
         self.assertEqual(client.refund.create.call_count, 1)
         args, kwargs = client.refund.create.call_args
-        self.assertEqual(args, ({"payment_id": payment_id, "amount": minor_units},))
         self.assertEqual(kwargs["timeout"], 10)
         header = kwargs["headers"]["X-Refund-Idempotency"]
         self.assertRegex(header, r"^[A-Za-z0-9_-]{10,}$")
         self.assertEqual(header, f"refund-{refund.pk}-order-{refund.order_id}")
+        self.assertEqual(
+            args,
+            (
+                {
+                    "payment_id": payment_id,
+                    "amount": minor_units,
+                    "notes": {"refund_attempt": header},
+                },
+            ),
+        )
 
     def request_by(self, user):
         """A request-shaped object for driving the writer core directly."""
@@ -382,7 +403,13 @@ class FullRefundTests(RefundTestBase):
         self.assertEqual(refund.gateway_refund_id, "rfnd_TEST1")
         self.assertEqual(refund.actor_id, self.finance.pk)
         client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_CAPTURED1", "amount": 90000},
+            {
+                "payment_id": "pay_CAPTURED1",
+                "amount": 90000,
+                "notes": {
+                    "refund_attempt": f"refund-{refund.pk}-order-{refund.order_id}"
+                },
+            },
             headers={
                 "X-Refund-Idempotency": f"refund-{refund.pk}-order-{refund.order_id}"
             },
@@ -480,7 +507,13 @@ class PartialRefundTests(RefundTestBase):
         self.assertEqual(refund.kind, Refund.Kind.PARTIAL)
         self.assertEqual(refund.amount, Decimal("300.00"))
         client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_CAPTURED1", "amount": 30000},
+            {
+                "payment_id": "pay_CAPTURED1",
+                "amount": 30000,
+                "notes": {
+                    "refund_attempt": f"refund-{refund.pk}-order-{refund.order_id}"
+                },
+            },
             headers={
                 "X-Refund-Idempotency": f"refund-{refund.pk}-order-{refund.order_id}"
             },
@@ -545,7 +578,13 @@ class PartialRefundTests(RefundTestBase):
         refund = Refund.objects.get()
         self.assertEqual(refund.amount, Decimal("0.02"))
         client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_CAPTURED1", "amount": 2},
+            {
+                "payment_id": "pay_CAPTURED1",
+                "amount": 2,
+                "notes": {
+                    "refund_attempt": f"refund-{refund.pk}-order-{refund.order_id}"
+                },
+            },
             headers={
                 "X-Refund-Idempotency": f"refund-{refund.pk}-order-{refund.order_id}"
             },
@@ -2176,7 +2215,13 @@ class RefundAdminActionTests(RefundTestBase):
         self.assertEqual(order.refundable_remaining, Decimal("0.00"))
         self.assertIsNotNone(order.refunded_at)
         client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_CAPTURED1", "amount": 90000},
+            {
+                "payment_id": "pay_CAPTURED1",
+                "amount": 90000,
+                "notes": {
+                    "refund_attempt": f"refund-{refund.pk}-order-{refund.order_id}"
+                },
+            },
             headers={
                 "X-Refund-Idempotency": f"refund-{refund.pk}-order-{refund.order_id}"
             },
