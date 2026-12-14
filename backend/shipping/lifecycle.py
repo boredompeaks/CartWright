@@ -163,6 +163,15 @@ COD_QC_HOLD_MARKER = "QC hold (COD exception, no auto-restock)"
 # on pre-existing multi-parcel data parks instead of settling money.
 COD_MULTI_PARCEL_MARKER = "COD multi-parcel needs_attention"
 
+# task #237 -- a settling `rto` scan is terminal for its parcel, like
+# DELIVERED is: rto and ordinary exception both land on EXCEPTION, so the
+# rank guard alone lets a late DELIVERED scan (rank 4 > 3) revive a
+# returned parcel (and its order) while COD correctly stays refused. The
+# marker rides internal_note (no migration, as the QC/multi-parcel marks
+# above) and distinguishes a completed return from a recoverable
+# exception, whose redelivery must still collect.
+RTO_TERMINAL_MARKER = "RTO terminal (returned undelivered)"
+
 
 def _cod_collectable_shipments(order_id, exclude_pk=None):
     """Parcels carrying a collectable snapshot (cod_amount set), oldest first."""
@@ -288,6 +297,46 @@ def _flag_cod_qc_hold(shipment):
         part for part in (locked.internal_note, COD_QC_HOLD_MARKER) if part
     )
     locked.save(update_fields=["internal_note", "updated_at"])
+
+
+def _flag_rto_terminal(shipment):
+    """Mark a returned parcel terminal for delivery, exactly once.
+
+    Written beside the COD outcome for every settling `rto` scan --
+    prepaid parcels included -- because the return is terminal for the
+    parcel whatever its money path. The caller's instance is synced so a
+    poll walk that keeps scanning sees the mark it just wrote.
+    """
+    locked = Shipment.objects.select_for_update().get(pk=shipment.pk)
+    if RTO_TERMINAL_MARKER not in locked.internal_note:
+        locked.internal_note = "\n".join(
+            part for part in (locked.internal_note, RTO_TERMINAL_MARKER) if part
+        )
+        locked.save(update_fields=["internal_note", "updated_at"])
+    shipment.internal_note = locked.internal_note
+
+
+def _rto_terminal(shipment):
+    """Whether ``shipment`` has completed a return and must never deliver.
+
+    The marker is the authority; a collectable COD parcel whose order is
+    already `cod_refused` is the same fact recorded before the marker
+    existed, so pre-existing refusals stay terminal. Scoped to the
+    collectable parcel: a sibling's refusal never terminalises this one.
+    """
+    note = (
+        Shipment.objects.filter(pk=shipment.pk)
+        .values_list("internal_note", flat=True)
+        .first()
+        or ""
+    )
+    if RTO_TERMINAL_MARKER in note:
+        return True
+    if shipment.cod_amount is None:
+        return False
+    return Order.objects.filter(
+        pk=shipment.order_id, payment_status="cod_refused"
+    ).exists()
 
 
 def _decrement_cod_sale_stock(order, shipment):
@@ -448,7 +497,13 @@ def _apply_cod_scan_outcome(shipment, carrier_status):
     Exception alone moves no money: F1 ranks it recoverable (a failed
     attempt can redeliver and collect), so it only raises the QC flag.
     Prepaid orders are untouched.
+
+    The RTO terminal mark is written first, before every COD early return
+    below: cancelling, parking or prepaying a parcel does not un-return
+    it, and the scan writers consult the mark before any later scan.
     """
+    if carrier_status == "rto":
+        _flag_rto_terminal(shipment)
     order = Order.objects.select_for_update().get(pk=shipment.order_id)
     if order.payment_method != PAYMENT_METHOD_COD:
         return
@@ -568,7 +623,8 @@ def sync_shipment_tracking(shipment, adapter):
     carry no carrier id, so a scan is recorded only when it moves the parcel
     to a status it has not reached (same status, or a lower rank, is a
     replay/out-of-order scan and writes nothing). A delivered parcel is
-    terminal. The order itself moves only through :func:`sync_order_status`.
+    terminal, and so is a returned one (task #237). The order itself moves
+    only through :func:`sync_order_status`.
     Returns the events this sync appended.
     """
     scans = adapter.fetch_tracking(shipment.tracking_number)
@@ -578,6 +634,19 @@ def sync_shipment_tracking(shipment, adapter):
         for scan in scans:
             if locked.status == Shipment.Status.DELIVERED:
                 break
+            # task #237 -- the RTO twin of the delivered terminal above:
+            # scans after a completed return change nothing (a stale
+            # delivered scan would otherwise outrank EXCEPTION and revive
+            # the parcel). The walk continues past the ignored scan, as
+            # it does past duplicates and stale scans.
+            if locked.status == Shipment.Status.EXCEPTION and _rto_terminal(locked):
+                if scan.status == "delivered":
+                    logger.warning(
+                        "Delivered scan after RTO terminal ignored for "
+                        "shipment %s; parcel remains returned",
+                        locked.tracking_number,
+                    )
+                continue
             target = SHIPMENT_STATUS_FOR_CARRIER[scan.status]
             if target == locked.status:
                 # A parcel staff already marked EXCEPTION still owes its
@@ -627,12 +696,24 @@ def append_carrier_scan(shipment, scan):
 
     The single-scan twin of :func:`sync_shipment_tracking`'s gates:
     forward-only by rank, a replay (same or lower status) writes nothing,
-    and a delivered parcel is terminal. Returns the event written, or
-    None when the scan changed nothing.
+    and a delivered parcel is terminal -- as is a returned one (task
+    #237). Returns the event written, or None when the scan changed
+    nothing.
     """
     with transaction.atomic():
         locked = Shipment.objects.select_for_update().get(pk=shipment.pk)
         if locked.status == Shipment.Status.DELIVERED:
+            return None
+        # task #237 -- the RTO twin of the delivered terminal above: a
+        # completed return is terminal, so no later scan (delivered above
+        # all, whose rank would otherwise revive the parcel) moves it.
+        if locked.status == Shipment.Status.EXCEPTION and _rto_terminal(locked):
+            if scan.status == "delivered":
+                logger.warning(
+                    "Delivered scan after RTO terminal ignored for "
+                    "shipment %s; parcel remains returned",
+                    locked.tracking_number,
+                )
             return None
         target = SHIPMENT_STATUS_FOR_CARRIER[scan.status]
         if target == locked.status:
