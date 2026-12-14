@@ -4,6 +4,11 @@ from django.conf import settings
 from django.contrib import admin
 from django.urls import include, path, re_path
 from django.views.static import serve as serve_media
+from drf_spectacular.views import (
+    SpectacularAPIView,
+    SpectacularRedocView,
+    SpectacularSwaggerView,
+)
 
 from common.admin_search import global_search
 from common.onboarding import onboarding
@@ -121,6 +126,21 @@ urlpatterns = [
     path("api/orders/", include("orders.urls")),
     path("api/shipping/", include("shipping.urls")),
     path("api/accounts/", include("accounts.urls")),
+    # S10: the OpenAPI contract and its UIs, v1-only and staff-only
+    # (SPECTACULAR_SETTINGS["SERVE_PERMISSIONS"]). Before the v1 include so
+    # "schema/" is never offered to the store/account/admin/webhooks
+    # families. url_name="schema" names the top-level route above.
+    path("api/v1/schema/", SpectacularAPIView.as_view(), name="schema"),
+    path(
+        "api/v1/schema/swagger-ui/",
+        SpectacularSwaggerView.as_view(url_name="schema"),
+        name="swagger-ui",
+    ),
+    path(
+        "api/v1/schema/redoc/",
+        SpectacularRedocView.as_view(url_name="schema"),
+        name="redoc",
+    ),
     path("api/v1/", include((v1_urlpatterns, "v1"), namespace="v1")),
 ]
 
