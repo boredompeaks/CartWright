@@ -296,6 +296,8 @@ class RequestsTransportTests(TestCase):
             with self.assertRaises(ShippingProviderUnavailable) as caught:
                 RequestsTransport().request("GET", "https://x.example/y")
         self.assertIsInstance(caught.exception.__cause__, requests.ConnectionError)
+        # No response arrived: the outcome is ambiguous (never released).
+        self.assertTrue(caught.exception.ambiguous)
         # The message names the failure class (ops reads it in booking notes).
         self.assertIn("delhivery transport failed", str(caught.exception))
         self.assertIn("ConnectionError", str(caught.exception))
