@@ -147,6 +147,13 @@ class OpenApiAccessTests(ApiTestCase):
         self.assertEqual(res.status_code, 200, res.content[:200])
         self.assertIn(b"Redoc.init(", res.content)
         self.assertIn(b"document.currentScript.nonce", res.content)
+        # Search is deliberately disabled (its blob: worker is CSP-blocked);
+        # the served settings must carry it, not a silently broken control.
+        self.assertEqual(
+            settings.SPECTACULAR_SETTINGS["REDOC_UI_SETTINGS"],
+            {"disableSearch": True},
+        )
+        self.assertIn(b"disableSearch", res.content)
 
 
 class OpenApiContentTests(ApiTestCase):
