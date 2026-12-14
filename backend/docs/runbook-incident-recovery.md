@@ -262,6 +262,29 @@ Three facts decide this procedure; do not improvise past them:
   key**. It cannot rotate old-key rows by itself; the migration-pair fallback
   below remains for emergencies.
 
+**One-time label transition (history-rewrite deploy, #263).** The rewrite
+renamed the derived-key label from `perfume-store/totp-encryption-key/v1:`
+to `cartwright-store/totp-encryption-key/v1:`, so rows encrypted by the old
+deployment under the old derived key raise `FieldDecryptionError` on the new
+code until re-encrypted. Deploy step: scale web/worker/beat to zero first
+(§3a step 1) and do not start new-code tiers yet — run the command from a
+one-off container/shell, writes stopped, before reopening:
+`manage.py transition_totp_key_label` (dry-run default), inspect the counts
+(`transitioned`/`legacy` rows will move; `corrupt` must be 0 or those row
+ids resolved first), then `manage.py transition_totp_key_label --apply`.
+It tries the configured new key first, then the key derived from the
+unchanged `SECRET_KEY` under the old label, writes per-row conditional
+UPDATEs (resumable, rerun is a no-op), and records one
+`auth.totp_label_transitioned` audit event per `--apply`. It covers
+derived-key deployments with an unchanged `SECRET_KEY`; an explicit-key
+deployment whose key changed uses `rotate_totp_encryption_key` instead.
+Then run the Verification below. **Mark for deletion:** the old label lives
+only as `_OLD_LABEL` in
+`accounts/management/commands/transition_totp_key_label.py`, marked
+TRANSITION-ONLY; delete that constant and command in a follow-up once this
+transition is verified in production, after which no code decrypts
+old-label rows.
+
 **Preconditions**
 
 1. Maintenance window announced; writes stopped (web and workers scaled to
