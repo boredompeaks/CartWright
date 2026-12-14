@@ -342,7 +342,7 @@ class products(models.Model):
                 continue
             intent = notifications.enqueue_durable(
                 BACK_IN_STOCK_EVENT,
-                {"preference": preference},
+                {"preference": preference, "restock_cycle": cycle},
                 occurrence=f"restock:{product.pk}:{cycle}:{preference.pk}",
             )
             if intent is None:
