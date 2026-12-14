@@ -163,7 +163,9 @@ class DatabaseIdentityTests(SimpleTestCase):
 
     def test_same_database_yields_the_same_key(self):
         # A literal key, not identity(x) == identity(x): the key is SHA-256("engine:host:port:test name")[:16].
-        self.assertEqual(test_database_identity(self._PG), "0f1b75ebb67d345f")
+        # For _PG that is SHA-256("django.db.backends.postgresql:127.0.0.1:5432:test_cartwright_store_a")[:16];
+        # recompute this literal if _PG's NAME (hence the test DB name) is ever renamed.
+        self.assertEqual(test_database_identity(self._PG), "2e09f97502a7e232")
 
     def test_different_databases_yield_different_keys(self):
         other = {"default": {**self._PG["default"], "NAME": "cartwright_store_b"}}
