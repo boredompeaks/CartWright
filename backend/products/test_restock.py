@@ -13,7 +13,7 @@ from rest_framework.throttling import ScopedRateThrottle
 from common import notifications
 from common.models import NotificationIntent, NotificationOutbox
 from common.testing import ApiTestCase
-from products.models import RestockNotification, products
+from products.models import ProductVariant, RestockNotification, products
 
 
 @tag("restock")
@@ -1406,3 +1406,56 @@ class RestockConcurrencyTests(TransactionTestCase):
             sorted(message.to[0] for message in mail.outbox),
             ["racer1@example.com", "racer2@example.com"],
         )
+
+    def test_concurrent_retirements_rearm_exactly_once(self):
+        """Two staff retirements racing to zero serialize on the product lock: the spent row is re-armed (#241 Devin), whichever save commits last."""
+        if not connection.features.has_select_for_update:
+            self.skipTest("row locks required: this pin runs on PostgreSQL")
+        from decimal import Decimal
+
+        from django.contrib.auth.models import User
+        from django.db import close_old_connections
+
+        product = products.objects.create(
+            name="Retire Race Rose",
+            description="Contended retirements.",
+            price=Decimal("10.00"),
+            size=50,
+            category="Floral",
+            stock=0,
+        )
+        small = product.variants.create(name="Small", price=Decimal("10.00"), stock=1)
+        large = product.variants.create(name="Large", price=Decimal("10.00"), stock=1)
+        user = User.objects.create_user(
+            username="retirewatcher", email="retirewatcher@example.com", password="x"
+        )
+        preference = RestockNotification.objects.create(
+            user=user, product=product, notified_at=timezone.now()
+        )
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def retire(variant_pk):
+            close_old_connections()
+            try:
+                barrier.wait(timeout=30)
+                variant = ProductVariant.objects.get(pk=variant_pk)
+                variant.is_active = False
+                variant.save()
+            except Exception as exc:  # collected, asserted empty below
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        threads = [
+            threading.Thread(target=retire, args=(small.pk,)),
+            threading.Thread(target=retire, args=(large.pk,)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        self.assertEqual(errors, [])
+        self.assertEqual(product.sellable_stock(), 0)
+        preference.refresh_from_db()
+        self.assertIsNone(preference.notified_at)

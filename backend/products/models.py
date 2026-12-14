@@ -478,31 +478,36 @@ class ProductVariant(models.Model):
     def save(self, *args, **kwargs):
         # Retiring the last stocked variant is a product-wide sellout:
         # re-arm back-in-stock opt-ins like every other sellout path, or a
-        # claimed row strands the next episode (#241 Devin). Queryset
-        # update() bypasses this, as everywhere else in Django.
-        aggregate_before = None
+        # claimed row strands the next episode (#241 Devin). The parent
+        # product row is locked first (adjust_stock's lock order) so two
+        # concurrent retirements serialize: the second reads its aggregate
+        # after the first commits. Queryset update() bypasses this, as
+        # everywhere else in Django.
         if self.pk is not None and not self.is_active:
             persisted = (
                 ProductVariant.objects.filter(pk=self.pk)
                 .values_list("is_active", flat=True)
                 .first()
             )
-            if persisted:
-                aggregate_before = (
+        else:
+            persisted = None
+        if not persisted:
+            self._save_with_generated_sku(*args, **kwargs)
+            return
+        with transaction.atomic():
+            products.objects.select_for_update().filter(pk=self.product_id).first()
+
+            def _aggregate():
+                return (
                     ProductVariant.objects.filter(
                         product_id=self.product_id, is_active=True
                     ).aggregate(total=models.Sum("stock"))["total"]
                     or 0
                 )
-        self._save_with_generated_sku(*args, **kwargs)
-        if aggregate_before:
-            aggregate_after = (
-                ProductVariant.objects.filter(
-                    product_id=self.product_id, is_active=True
-                ).aggregate(total=models.Sum("stock"))["total"]
-                or 0
-            )
-            if aggregate_after == 0:
+
+            aggregate_before = _aggregate()
+            self._save_with_generated_sku(*args, **kwargs)
+            if aggregate_before and _aggregate() == 0:
                 products._rearm_restock_notifications(self.product)
 
     def _save_with_generated_sku(self, *args, **kwargs):
