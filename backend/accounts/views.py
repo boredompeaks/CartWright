@@ -735,7 +735,7 @@ def _send_verification_email(user):
             "uid": uid,
             "token": token,
         },
-        "Verify your Perfume Store email",
+        "Verify your Cartwright email",
         user.email,
     )
 
@@ -982,7 +982,7 @@ def forgot_username(request):
             notifications.send_email(
                 "username_reminder",
                 {"username": user.username},
-                "Your Perfume Store username",
+                "Your Cartwright username",
                 user.email,
             )
         except Exception:
@@ -1014,7 +1014,7 @@ def request_password_reset(request):
                     "uid": uid,
                     "token": token,
                 },
-                "Reset your Perfume Store password",
+                "Reset your Cartwright password",
                 user.email,
             )
         except Exception:

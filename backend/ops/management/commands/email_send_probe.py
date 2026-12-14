@@ -20,7 +20,7 @@ NON_DELIVERING_BACKENDS = frozenset(
 )
 
 PROBE_TEMPLATE = "email_probe"
-PROBE_SUBJECT = "Perfume Store delivery probe"
+PROBE_SUBJECT = "Cartwright delivery probe"
 
 
 def allowlisted_recipients():

@@ -53,7 +53,7 @@ def totp(secret, at_time):
     return hotp(secret, int(at_time) // STEP)
 
 
-def otpauth_uri(secret, account_label, issuer="Perfume Store"):
+def otpauth_uri(secret, account_label, issuer="Cartwright"):
     """The otpauth:// enrollment URI: label ``issuer:account``, each side
     percent-encoded, and params pinning the algorithm ``hotp`` implements."""
     label = f"{quote(issuer)}:{quote(account_label)}"

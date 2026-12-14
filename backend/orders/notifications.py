@@ -53,7 +53,7 @@ def _notify_guest_claim_code(context):
             "email",
             order.guest_email,
             "guest_claim_code",
-            f"Your Perfume Store order {order.order_number}: claim code",
+            f"Your Cartwright order {order.order_number}: claim code",
             {
                 "code": code,
                 "order_number": order.order_number,

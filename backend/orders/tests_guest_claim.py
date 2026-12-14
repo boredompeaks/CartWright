@@ -88,7 +88,7 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
         self.assertEqual(message.to, [GUEST_EMAIL])
         self.assertEqual(
             message.subject,
-            f"Your Perfume Store order {order.order_number}: claim code",
+            f"Your Cartwright order {order.order_number}: claim code",
         )
         self.assertIn(order.order_number, message.body)
         self.assertIn("30 minutes", message.body)

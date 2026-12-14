@@ -34,9 +34,9 @@ SUPERADMIN_PASSWORD = "seed-superadmin-fixture"  # ggignore 2026-10-22 low-entro
 CUSTOMER_PASSWORD = "seed-customer-fixture"  # ggignore 2026-10-22 low-entropy seed_e2e test fixture, not a credential
 SEEDED_TOTP_SECRET = "SEEDE2ETOTPFIXTURE"  # ggignore 2026-10-22 seed_e2e test fixture (base32 alphabet, low entropy), not a credential
 SEEDED_OTPAUTH_URI = (
-    "otpauth://totp/Perfume%20Store:superadmin"
+    "otpauth://totp/Cartwright:superadmin"
     "?secret=SEEDE2ETOTPFIXTURE"
-    "&issuer=Perfume%20Store&algorithm=SHA1&digits=6&period=30"
+    "&issuer=Cartwright&algorithm=SHA1&digits=6&period=30"
 )
 
 CREDENTIAL_ENV = {

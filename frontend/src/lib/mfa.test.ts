@@ -97,7 +97,7 @@ describe("sign-in doors (SPEC-20-10)", () => {
 describe("enrollment QR (SPEC-20-9)", () => {
   const SETUP = {
     secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
-    otpauth_uri: "otpauth://totp/Perfume%20Store:boss?secret=GEZ",
+    otpauth_uri: "otpauth://totp/Cartwright:boss?secret=GEZ",
     qr_data_uri: `${QR_DATA_URI_PREFIX}PHN2Zy8+`,
   };
 

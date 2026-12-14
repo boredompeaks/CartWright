@@ -64,7 +64,7 @@ class OrderConfirmationGuestCopyTests(GuestOrderRowTestBase):
         self.assertEqual(message.to, [GUEST_EMAIL])
         self.assertEqual(
             message.subject,
-            f"Your Perfume Store order {order.order_number} is confirmed",
+            f"Your Cartwright order {order.order_number} is confirmed",
         )
         self.assertEqual(
             message.body,
@@ -172,7 +172,7 @@ class DurableClaimCodeMailTests(GuestOrderRowTestBase):
         self.assertEqual(message.to, [GUEST_EMAIL])
         self.assertEqual(
             message.subject,
-            f"Your Perfume Store order {order.order_number}: claim code",
+            f"Your Cartwright order {order.order_number}: claim code",
         )
         self.assertEqual(
             message.body,

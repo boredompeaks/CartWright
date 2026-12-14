@@ -91,7 +91,7 @@ TOTP_SECRET_ENV = "SEED_E2E_TOTP_SECRET"
 # once and forgotten; the database check below is the second, independent half.
 TEST_DB_FLAG = "--i-know-this-is-a-test-db"
 
-TEST_TOTP_ISSUER = "Perfume Store"
+TEST_TOTP_ISSUER = "Cartwright"
 
 # The only hosts this command treats as local. A remote Postgres is exactly the
 # production shape this guard exists to refuse.

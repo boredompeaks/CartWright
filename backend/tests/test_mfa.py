@@ -166,9 +166,9 @@ class TOTPHelperTests(SimpleTestCase):
 
     def test_otpauth_uri_shape(self):
         uri = totp.otpauth_uri("GEZDGNBV234567", "alice@example.com")
-        self.assertTrue(uri.startswith("otpauth://totp/Perfume%20Store:alice"))
+        self.assertTrue(uri.startswith("otpauth://totp/Cartwright:alice"))
         self.assertIn("secret=GEZDGNBV234567", uri)
-        self.assertIn("issuer=Perfume%20Store", uri)
+        self.assertIn("issuer=Cartwright", uri)
         self.assertIn("algorithm=SHA1", uri)
         self.assertIn("digits=6", uri)
         self.assertIn("period=30", uri)

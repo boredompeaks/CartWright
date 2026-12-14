@@ -108,7 +108,7 @@ class RefundSettledNotificationTests(ApiTestCase):
         self.assertEqual(msg.to, [buyer.email])
         self.assertEqual(
             msg.subject,
-            f"Your Perfume Store order {order.order_number} refund has been settled",
+            f"Your Cartwright order {order.order_number} refund has been settled",
         )
         self.assertIn("Your refund has been settled!", msg.body)
         self.assertIn(f"Order number: {order.order_number}", msg.body)
@@ -220,10 +220,10 @@ class ReturnNotificationTests(ApiTestCase):
         self.assertEqual(len(mail.outbox), 2)
         by_subject = {m.subject: m for m in mail.outbox}
         approved_mail = by_subject[
-            f"Your Perfume Store order {order.order_number} return was approved"
+            f"Your Cartwright order {order.order_number} return was approved"
         ]
         received_mail = by_subject[
-            f"Your Perfume Store order {order.order_number} return was received"
+            f"Your Cartwright order {order.order_number} return was received"
         ]
         for msg in (approved_mail, received_mail):
             self.assertEqual(msg.to, [buyer.email])

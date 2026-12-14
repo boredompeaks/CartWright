@@ -78,9 +78,9 @@ class TransitionHandlerCoverageTests(ApiTestCase):
             "cancelled": "cancelled",
         }
         subjects = {
-            "shipped": "Your Perfume Store order {oid} has shipped",
-            "delivered": "Your Perfume Store order {oid} has been delivered",
-            "cancelled": "Your Perfume Store order {oid} was cancelled",
+            "shipped": "Your Cartwright order {oid} has shipped",
+            "delivered": "Your Cartwright order {oid} has been delivered",
+            "cancelled": "Your Cartwright order {oid} was cancelled",
         }
         for transition, event_type in TRANSITION_EVENTS.items():
             with self.subTest(transition=transition):

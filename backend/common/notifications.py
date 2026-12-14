@@ -292,7 +292,7 @@ def _notify_order_paid(context):
             order.recipient,
             "order_confirmation",
             # PR #148: customer-facing reference is order_number, as in status mails.
-            f"Your Perfume Store order {order.order_number} is confirmed",
+            f"Your Cartwright order {order.order_number} is confirmed",
             {
                 "order": order,
                 "frontend_url": settings.FRONTEND_URL,
@@ -337,7 +337,7 @@ def _notify_order_shipped(context):
     return _send_order_status(
         context,
         "order_shipped",
-        "Your Perfume Store order {order_number} has shipped",
+        "Your Cartwright order {order_number} has shipped",
         event_label="order.shipped",
     )
 
@@ -347,7 +347,7 @@ def _notify_order_delivered(context):
     return _send_order_status(
         context,
         "order_delivered",
-        "Your Perfume Store order {order_number} has been delivered",
+        "Your Cartwright order {order_number} has been delivered",
         event_label="order.delivered",
     )
 
@@ -357,7 +357,7 @@ def _notify_order_cancelled(context):
     return _send_order_status(
         context,
         "order_cancelled",
-        "Your Perfume Store order {order_number} was cancelled",
+        "Your Cartwright order {order_number} was cancelled",
         event_label="order.cancelled",
     )
 
@@ -367,7 +367,7 @@ def _notify_refund_settled(context):
     return _send_order_status(
         context,
         "refund_settled",
-        "Your Perfume Store order {order_number} refund has been settled",
+        "Your Cartwright order {order_number} refund has been settled",
         event_label="refund.settled",
     )
 
@@ -377,7 +377,7 @@ def _notify_return_approved(context):
     return _send_order_status(
         context,
         "return_approved",
-        "Your Perfume Store order {order_number} return was approved",
+        "Your Cartwright order {order_number} return was approved",
         event_label="return.approved",
     )
 
@@ -387,7 +387,7 @@ def _notify_return_received(context):
     return _send_order_status(
         context,
         "return_received",
-        "Your Perfume Store order {order_number} return was received",
+        "Your Cartwright order {order_number} return was received",
         event_label="return.received",
     )
 

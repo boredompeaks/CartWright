@@ -1,4 +1,4 @@
-A delivery probe from the Perfume Store, sent by an operator on purpose.
+A delivery probe from Cartwright, sent by an operator on purpose.
 
 environment: {{ environment }}
 server:      {{ server }}

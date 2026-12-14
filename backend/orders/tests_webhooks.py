@@ -1918,7 +1918,7 @@ class RefundEventTests(WebhookTestCase):
         for message in _mail.outbox:
             self.assertEqual(
                 message.subject,
-                f"Your Perfume Store order {order.order_number} refund has been settled",
+                f"Your Cartwright order {order.order_number} refund has been settled",
             )
             self.assertIn("Refund amount: 1200.50", message.body)
 
@@ -2575,7 +2575,7 @@ class RefundEventTests(WebhookTestCase):
         for message in refund_mails:
             self.assertEqual(
                 message.subject,
-                f"Your Perfume Store order {order.order_number} "
+                f"Your Cartwright order {order.order_number} "
                 "refund has been settled",
             )
             self.assertIn(f"Order number: {order.order_number}", message.body)

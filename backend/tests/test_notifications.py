@@ -45,7 +45,7 @@ class MigratedEmailContractTests(ApiTestCase):
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(len(mail.outbox), 1)
         message = mail.outbox[0]
-        self.assertEqual(message.subject, "Verify your Perfume Store email")
+        self.assertEqual(message.subject, "Verify your Cartwright email")
         self.assertEqual(message.to, ["pinme@example.com"])
         self.assertEqual(message.from_email, settings.DEFAULT_FROM_EMAIL)
         uid, token = extract_link_params(message.body, "verify-email")
@@ -66,7 +66,7 @@ class MigratedEmailContractTests(ApiTestCase):
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(len(mail.outbox), 1)
         message = mail.outbox[0]
-        self.assertEqual(message.subject, "Your Perfume Store username")
+        self.assertEqual(message.subject, "Your Cartwright username")
         self.assertEqual(message.to, ["pinuser@example.com"])
         self.assertEqual(message.body, "Your username is: pinuser")
 
@@ -80,7 +80,7 @@ class MigratedEmailContractTests(ApiTestCase):
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(len(mail.outbox), 1)
         message = mail.outbox[0]
-        self.assertEqual(message.subject, "Reset your Perfume Store password")
+        self.assertEqual(message.subject, "Reset your Cartwright password")
         self.assertEqual(message.to, ["pinreset@example.com"])
         uid, token = extract_link_params(message.body, "reset-password")
         self.assertEqual(
@@ -156,7 +156,7 @@ class DispatchTests(ApiTestCase):
         # consistent with shipped/delivered/cancelled mails.
         self.assertEqual(
             message.subject,
-            f"Your Perfume Store order {order.order_number} is confirmed",
+            f"Your Cartwright order {order.order_number} is confirmed",
         )
         self.assertIn(f"Order number: {order.order_number}", message.body)
         self.assertNotIn(f"#{order.id}", message.subject)
@@ -225,7 +225,7 @@ class OrderPaidProofEventTests(ApiTestCase):
         # PR #148: checkout-minted order_number, never the pk.
         self.assertEqual(
             message.subject,
-            f"Your Perfume Store order {order.order_number} is confirmed",
+            f"Your Cartwright order {order.order_number} is confirmed",
         )
         self.assertIn(f"Order number: {order.order_number}", message.body)
         self.assertNotIn(f"#{order.id}", message.subject)

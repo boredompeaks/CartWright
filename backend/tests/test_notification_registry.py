@@ -438,5 +438,5 @@ class SyntheticEventRegistrationTests(ApiTestCase):
         self.assertEqual(mail.outbox[0].to, [user.email])
         self.assertEqual(
             mail.outbox[0].subject,
-            f"Your Perfume Store order {order.order_number} is confirmed",
+            f"Your Cartwright order {order.order_number} is confirmed",
         )
