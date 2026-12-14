@@ -1120,6 +1120,7 @@ class RefundAdmin(RoleAwareModelAdmin):
         "status",
         "gateway_refund_id",
         "gateway_attempted_at",
+        "reconciled_absent_at",
         "actor",
         "idempotency_key",
         "created_at",

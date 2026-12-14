@@ -99,6 +99,4 @@ class AuthorizedVocabRemovalTests(SimpleTestCase):
         loader = MigrationLoader(None)
         leaves = loader.graph.leaf_nodes()
         orders_leaves = [node for node in leaves if node[0] == "orders"]
-        self.assertEqual(
-            orders_leaves, [("orders", "0037_refund_gateway_attempted_at")]
-        )
+        self.assertEqual(orders_leaves, [("orders", "0037_refund_attempt_evidence")])
