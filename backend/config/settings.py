@@ -1249,6 +1249,11 @@ SPECTACULAR_SETTINGS = {
     "SWAGGER_UI_DIST": "SIDECAR",
     "SWAGGER_UI_FAVICON_HREF": "SIDECAR",
     "REDOC_DIST": "SIDECAR",
+    # Redoc search runs in a blob: Web Worker; SECURE_CSP has no worker-src,
+    # so the policy blocks it and every search would silently return
+    # nothing. Deliberate choice (Devin #251): disable the control rather
+    # than ship it broken -- Swagger UI keeps its own filter/search.
+    "REDOC_UI_SETTINGS": {"disableSearch": True},
     "APPEND_COMPONENTS": {
         "schemas": {
             "ErrorEnvelope": {
