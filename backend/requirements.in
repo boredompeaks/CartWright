@@ -98,6 +98,8 @@ celery==5.7.0
 # not a constraint - a deployment pointing CELERY_BROKER_URL elsewhere installs
 # that broker's own client.
 redis==8.2.0
+# Explicitly required by kombu Redis transport at runtime in prod image (PR234-delta1).
+packaging==26.4
 # Serves STATIC_ROOT from the app process, so DEBUG=false deployments still
 # ship admin CSS/JS without a separate web server or object store.
 whitenoise==6.12.0
