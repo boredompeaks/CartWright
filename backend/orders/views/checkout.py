@@ -4,6 +4,7 @@ anonymous caller becomes a guest order identified by a canonical ``guest_email``
 and a one-time bearer token. Order creation owns both collapse guards (duplicate
 window and header-keyed idempotency)."""
 
+import hashlib
 import logging
 import secrets
 from datetime import timedelta
@@ -293,6 +294,22 @@ def _same_shipping_choice(order, payload):
     return priced_as == requested
 
 
+def _converted_guest_fingerprints(order_ids):
+    """``{order_id: original-guest-email sha256}`` for converted orders.
+
+    Conversion (orders.views.guest_claim) is the only writer of the
+    ``order.guest_converted`` audit event, and its detail carries the
+    fingerprint — provenance that survives the guest columns being cleared.
+    """
+    events = AuditEvent.objects.filter(
+        event_type="order.guest_converted", order_id__in=list(order_ids)
+    ).values_list("order_id", "detail")
+    return {
+        order_id: (detail or {}).get("guest_email_sha256")
+        for order_id, detail in events
+    }
+
+
 def _find_duplicate_pending_order(owner, cart_items, coupon, payload):
     """Return the owner's recent pending order with the identical payload, or
     None to create. Checkout doesn't clear the cart, so a double-click would
@@ -309,6 +326,17 @@ def _find_duplicate_pending_order(owner, cart_items, coupon, payload):
         .prefetch_related("items")
         .order_by("-created_at")
     )
+    candidates = list(candidates)
+    if isinstance(owner, dict) and owner.get("user") is not None:
+        # An account probe must not adopt a converted guest order: conversion
+        # cleared its key, so adoption would bind the fresh account key to
+        # the import and every later keyed retry would return it instead of
+        # the purchase made under the account. Genuinely keyless account
+        # orders (no conversion event) still adopt as before.
+        converted_ids = _converted_guest_fingerprints(
+            [candidate.pk for candidate in candidates]
+        )
+        candidates = [c for c in candidates if c.pk not in converted_ids]
     for candidate in candidates:
         if _same_purchase(candidate, cart_items, coupon, payload):
             return candidate
@@ -1127,12 +1155,34 @@ def _replay_by_key(
             else {}
         )
         submitted_email = owner.get("guest_email") if isinstance(owner, dict) else None
-        converted_candidates = Order.objects.filter(
-            pk__in=placed_ids,
-            user__isnull=False,
-        ).prefetch_related("items")
+        converted_candidates = list(
+            Order.objects.filter(
+                pk__in=placed_ids,
+                user__isnull=False,
+            ).prefetch_related("items")
+        )
+        # A placing session from before email recording has the id but no
+        # email entry; the conversion audit fingerprint matches the submitted
+        # namespace instead. No session proof, no match either way.
+        fingerprints = _converted_guest_fingerprints(
+            [candidate.pk for candidate in converted_candidates]
+        )
+        submitted_fingerprint = (
+            hashlib.sha256(submitted_email.encode("utf-8")).hexdigest()
+            if submitted_email
+            else None
+        )
         if any(
-            recorded_emails.get(str(candidate.pk)) == submitted_email
+            (
+                (
+                    submitted_email
+                    and recorded_emails.get(str(candidate.pk)) == submitted_email
+                )
+                or (
+                    submitted_fingerprint is not None
+                    and fingerprints.get(candidate.pk) == submitted_fingerprint
+                )
+            )
             and _same_purchase(candidate, cart_items, coupon, body)
             for candidate in converted_candidates
         ):

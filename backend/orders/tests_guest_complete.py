@@ -7,6 +7,7 @@ exact 404 bytes, exact audit row. On base (pre-F6b) the conversion route
 mail carries the account tracking line to guests too.
 """
 
+import hashlib
 import json
 import re
 import threading
@@ -285,7 +286,16 @@ class GuestConversionTests(GuestOrderRowTestBase):
         self.assertEqual(event.source, "api")
         self.assertEqual(event.actor_id, user.id)
         self.assertEqual(event.order_id, order.id)
-        self.assertEqual(event.detail, {"order_id": order.id})
+        self.assertEqual(
+            event.detail,
+            {
+                "order_id": order.id,
+                "guest_email_sha256": hashlib.sha256(
+                    GUEST_EMAIL.encode("utf-8")
+                ).hexdigest(),
+            },
+        )
+        self.assertNotIn(GUEST_EMAIL, json.dumps(event.detail))
 
         listing = self.client.get(ACCOUNT_ORDERS_URL)
         self.assertEqual(listing.status_code, 200, listing.data)
@@ -445,6 +455,69 @@ class GuestConversionTests(GuestOrderRowTestBase):
         self.assertEqual(replay.status_code, 201, replay.data)
         self.assertNotEqual(replay.data["id"], placed.data["id"])
         self.assertEqual(replay.data["guest_email"], "gifts@example.com")
+
+    def test_replay_from_a_legacy_placing_session_without_email_metadata(self):
+        # Devin #225-4: a session that recorded only the order id (placed
+        # before email recording) still matches via the conversion audit
+        # fingerprint, in the original guest namespace only.
+        from orders.views.checkout import GUEST_ORDER_EMAILS_SESSION_KEY
+
+        placed = self.guest_post(
+            idempotency_key="purchase-legacy", guest_email=GUEST_EMAIL
+        )
+        self.assertEqual(placed.status_code, 201, placed.data)
+        self.make_user("buyer")
+        self.api_login("buyer")
+        converted = self._convert(self.client, placed.data["guest_token"])
+        self.assertEqual(converted.status_code, 200, converted.data)
+
+        session = self.guest.session
+        session[GUEST_ORDER_EMAILS_SESSION_KEY] = {}
+        session.save()
+
+        replay = self.guest.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(guest_email=GUEST_EMAIL),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="purchase-legacy",
+            **{TOKEN_HEADER: placed.data["guest_token"]},
+        )
+        self.assertEqual(replay.status_code, 404, replay.data)
+        self.assertEqual(replay.content, NOT_FOUND_BODY)
+
+        other_namespace = self.guest.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(guest_email="gifts@example.com"),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="purchase-legacy",
+        )
+        self.assertEqual(other_namespace.status_code, 201, other_namespace.data)
+        self.assertNotEqual(other_namespace.data["id"], placed.data["id"])
+
+    def test_an_account_purchase_never_adopts_a_converted_order(self):
+        # Devin #225-5: a fresh identical account checkout mints its own
+        # order; it must not bind its key to the converted import.
+        placed = self.guest_post(idempotency_key="guest-1", guest_email=GUEST_EMAIL)
+        self.assertEqual(placed.status_code, 201, placed.data)
+        self.make_user("buyer")
+        self.api_login("buyer")
+        converted = self._convert(self.client, placed.data["guest_token"])
+        self.assertEqual(converted.status_code, 200, converted.data)
+
+        self.seed_session_cart([(self.product, 2)])
+        purchase = self.client.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="account-1",
+        )
+        self.assertEqual(purchase.status_code, 201, purchase.data)
+        self.assertNotEqual(purchase.data["id"], placed.data["id"])
+        imported = Order.objects.get(pk=placed.data["id"])
+        self.assertIsNone(imported.idempotency_key)
+        fresh = Order.objects.get(pk=purchase.data["id"])
+        self.assertEqual(fresh.idempotency_key, "account-1")
+        self.assertEqual(fresh.user.username, "buyer")
 
 
 @tag("orders")
