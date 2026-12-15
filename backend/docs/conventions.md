@@ -6,6 +6,7 @@ Rules for all future changes to this repo. Existing code predates some of these;
 
 - Models: singular, `CapWords` (`Product`, not `products`).
 - Views: verb-first (`product_list_create`, not `product_list` handling 5 methods).
+- View modules are never Python keywords: `orders/views/returns.py`, not `return.py` (ratified for #73; distinct from the `orders/returns.py` lifecycle seam — `orders.views.returns` vs `orders.returns`).
 - Private helpers prefixed `_` (existing pattern: `_send_email`).
 
 ## Django / DRF
