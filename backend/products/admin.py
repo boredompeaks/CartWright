@@ -5,14 +5,16 @@ from django import forms
 from django.contrib import admin, messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.http import HttpResponse
+from django.http import HttpResponse, HttpResponseRedirect
 from django.shortcuts import render
+from django.urls import reverse
 from django.utils.html import format_html, mark_safe
 
 from common.admin import DEFAULT_CONFIRM_WARNING, RoleAwareModelAdmin
 from common.saved_filters import SavedFilterMixin
 
 from .models import Product, ProductVariant, StockMovement
+from .serializers import ProductSerializer
 
 INLINE_STOCK_FIELD = "stock"
 INLINE_STOCK_REASON = StockMovement.Reason.CORRECTION
@@ -136,8 +138,6 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
 
     @admin.display(description="Price")
     def display_price(self, obj):
-        from .serializers import ProductSerializer
-
         return ProductSerializer(obj).data["price"] or "—"
 
     @admin.display(description="Stock")
@@ -405,9 +405,6 @@ class ProductVariantAdmin(RoleAwareModelAdmin):
         # instead of an uncaught ValidationError 500 (single and bulk
         # deletes both confirm through this view).
         if request.method == "POST":
-            from django.http import HttpResponseRedirect
-            from django.urls import reverse
-
             obj = self.get_object(request, object_id) if object_id else None
             # No oracle: staff without delete permission get Django's
             # uniform denial from super().delete_view(), never the

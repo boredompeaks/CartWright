@@ -23,7 +23,10 @@ class MultiUserIsolationTests(ApiTestCase):
 
         self.seed_session_cart([(product, 2)], client=self.client_a)
         res = self.client_a.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="isolation-alice-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
         alice_order_id = res.data["id"]
@@ -61,7 +64,10 @@ class MultiUserIsolationTests(ApiTestCase):
         res = self.client_b.get("/api/cart/")
         self.assertEqual(res.data["items"], [])
         res = self.client_b.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="isolation-bob-checkout",
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["error"], "Cart is empty")

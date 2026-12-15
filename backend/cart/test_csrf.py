@@ -184,6 +184,7 @@ class JWTAndAuthFlowInterplayTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="csrf-jwt-checkout",
         )
 
         self.assertEqual(res.status_code, 201, res.data)

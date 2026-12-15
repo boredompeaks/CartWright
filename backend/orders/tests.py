@@ -221,12 +221,12 @@ class CurrencyExposureTests(OrderTestBase):
         self.assertIn("currency", OrderItemSerializer.Meta.fields)
         self.assertIn("currency", OrderItemSerializer.Meta.read_only_fields)
 
-        checkout = self.checkout()
+        checkout = self.checkout(idempotency_key="currency-replay-checkout")
         self.assertEqual(checkout.status_code, 201, checkout.data)
         self.assertEqual(checkout.data["currency"], "INR")
         self.assertEqual(checkout.data["items"][0]["currency"], "INR")
 
-        replay = self.checkout()
+        replay = self.checkout(idempotency_key="currency-replay-checkout")
         self.assertEqual(replay.status_code, 200, replay.data)
         self.assertEqual(replay.data["currency"], "INR")
 
@@ -594,7 +594,12 @@ class CheckoutTests(OrderTestBase):
             with self.subTest(field=field):
                 payload = self.checkout_payload()
                 payload.pop(field)
-                res = self.client.post("/api/orders/checkout/", payload, format="json")
+                res = self.client.post(
+                    "/api/orders/checkout/",
+                    payload,
+                    format="json",
+                    HTTP_IDEMPOTENCY_KEY="missing-field-checkout",
+                )
                 self.assertEqual(res.status_code, 400, res.data)
                 self.assertEqual(res.data["error"], f"{field} is required")
 
@@ -609,7 +614,10 @@ class CheckoutTests(OrderTestBase):
         self.api_login("buyer", client=client)
         self.current_cart(client).delete()
         res = client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="cartless-checkout",
         )
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Cart not found")
@@ -620,7 +628,10 @@ class CheckoutTests(OrderTestBase):
         guest = self.fresh_client()
         self.seed_session_cart([(self.product, 1)], client=guest)
         res = guest.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="guest-no-email-checkout",
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["error"], "guest_email is required")
@@ -718,7 +729,10 @@ class CheckoutStockGateTests(OrderTestBase):
         self.seed_session_cart([(self.product, 2)], client=client)
 
         res = client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="stock-gate-second-checkout",
         )
 
         self.assertEqual(res.status_code, 409, res.data)
@@ -775,10 +789,10 @@ class CheckoutDedupTests(OrderTestBase):
     """The accidental double-click retry resubmits a byte-identical payload against an unchanged cart, so identical still-payable pending submissions collapse onto the first order."""
 
     def test_double_click_resubmission_replays_the_same_order(self):
-        first = self.checkout()
+        first = self.checkout(idempotency_key="double-click-checkout")
         self.assertEqual(first.status_code, 201, first.data)
 
-        second = self.checkout()
+        second = self.checkout(idempotency_key="double-click-checkout")
 
         self.assertEqual(second.status_code, 200, second.data)
         self.assertEqual(second.data["id"], first.data["id"])
@@ -793,8 +807,8 @@ class CheckoutDedupTests(OrderTestBase):
         )
 
     def test_replayed_order_is_the_one_that_gets_paid(self):
-        self.checkout()
-        replay = self.checkout()
+        self.checkout(idempotency_key="replayed-paid-checkout")
+        replay = self.checkout(idempotency_key="replayed-paid-checkout")
         self.assertEqual(replay.status_code, 200, replay.data)
 
         client_mock = self.razorpay_mock()
@@ -813,7 +827,10 @@ class CheckoutDedupTests(OrderTestBase):
         self.api_login("other", client=other_client)
         self.seed_session_cart([(self.product, 2)], client=other_client)
         res = other_client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="other-user-checkout",
         )
 
         # The guard is keyed per user: two buyers racing the same stock keep two orders, and the
@@ -4308,9 +4325,9 @@ class ReservationLifecycleTests(OrderTestBase):
 
     def test_replayed_checkout_collapses_without_touching_the_hold(self):
         """The dedup reuse path returns the original order before the mint runs, so a retried checkout re-targets the existing hold without creating a second (order, product) row."""
-        first = self.checkout()
+        first = self.checkout(idempotency_key="replayed-hold-checkout")
         self.assertEqual(first.status_code, 201, first.data)
-        second = self.checkout()
+        second = self.checkout(idempotency_key="replayed-hold-checkout")
         self.assertEqual(second.status_code, 200, second.data)
         self.assertEqual(second.data["id"], first.data["id"])
 
@@ -4414,7 +4431,10 @@ class ReservationLifecycleTests(OrderTestBase):
         self.api_login("other", client=client)
         self.seed_session_cart([(self.product, 2)], client=client)
         res = client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="late-capture-second-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
         second = Order.objects.get(id=res.data["id"])
@@ -4958,6 +4978,7 @@ class CartOrderCaptureClearTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(guest_email="guest@example.com"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="guest-cart-link-checkout",
         )
 
         self.assertEqual(res.status_code, 201, res.data)
@@ -5104,6 +5125,7 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="ONCE"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-once",
         )
         self.assertEqual(second.status_code, 400, second.data)
         self.assertEqual(
@@ -5136,6 +5158,7 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="STALE"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-stale",
         )
 
         self.assertEqual(res.status_code, 201, res.data)
@@ -5157,6 +5180,7 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="OLDCAP"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-oldcap",
         )
 
         self.assertEqual(res.status_code, 400, res.data)
@@ -5185,6 +5209,7 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="CBEXP"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-cbexp",
         )
         self.assertEqual(admitted.status_code, 201, admitted.data)
 
@@ -5224,6 +5249,7 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="PAYEXP"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-payexp",
         )
         self.assertEqual(admitted.status_code, 201, admitted.data)
 
@@ -5253,6 +5279,7 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="PAYOLD"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-payold",
         )
         self.assertEqual(admitted.status_code, 201, admitted.data)
 
@@ -5292,6 +5319,7 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="LAPSED2"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-lapsed2",
         )
         self.assertEqual(admitted.status_code, 201, admitted.data)
         second = Order.objects.get(id=admitted.data["id"])
@@ -5317,6 +5345,7 @@ class CouponUsageReservationTests(OrderTestBase):
                 "/api/orders/checkout/",
                 self.checkout_payload(coupon_code="ONCE2"),
                 format="json",
+                HTTP_IDEMPOTENCY_KEY="coupon-checkout-once2",
             )
             gateway.assert_not_called()
 
@@ -5337,6 +5366,7 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="ONCE-AUDIT"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-once-audit",
         )
         self.assertEqual(second.status_code, 400, second.data)
 
@@ -5375,6 +5405,7 @@ class CouponUsageReservationRaceTests(TransactionTestCase):
                 "coupon_code": coupon.code,
             },
             format="json",
+            HTTP_IDEMPOTENCY_KEY=f"coupon-race-{coupon.code}",
         )
 
     @staticmethod
