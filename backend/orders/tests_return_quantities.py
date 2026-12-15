@@ -11,8 +11,10 @@ anchors on, snapshotted at filing) is never conflated with ``received_at``
 import threading
 from datetime import timedelta
 from decimal import Decimal
+from unittest import mock
 
 from django.contrib.auth.models import User
+from django.contrib.messages import get_messages
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Q, Sum
@@ -20,8 +22,14 @@ from django.test import RequestFactory, TransactionTestCase
 from django.utils import timezone
 
 from common.testing import ApiTestCase
-from orders.models import Order, OrderItem, ReturnRequest, ReturnRequestLine
-from orders.returns import refund_amount_for_return, transition_return
+from orders.models import Order, OrderItem, Refund, ReturnRequest, ReturnRequestLine
+from orders.refunds import RefundRefused
+from orders.returns import (
+    ReturnTransitionRefused,
+    refund_amount_for_return,
+    refund_due_for_return,
+    transition_return,
+)
 from orders.serializers import ReturnRequestLineSerializer, ReturnRequestSerializer
 from orders.state import (
     CAPTURED_MONEY_PAYMENT_STATUSES,
@@ -1176,6 +1184,271 @@ class DevinRegressionTests(ReturnQuantityTestCase):
         self.assertEqual(posted.status_code, 302, posted.content[:500])
         row.refresh_from_db()
         self.assertEqual(row.status, ReturnRequest.Status.REJECTED)
+
+    def test_a_kwd_return_gross_inexact_in_storage_is_refused(self):
+        # #114 slice 2: a 2.01 line of 4.00 merchandise with a 2.00 discount
+        # allocates 1.005 - a whole number of fils, but not representable
+        # in (10, 2) storage. Refused at the gross, before money moves.
+        order = self._custom_order("QTY-2026-000027", "2.00", discount="2.00")
+        Order.objects.filter(pk=order.pk).update(
+            currency="KWD", razorpay_order_minor_units=2000
+        )
+        order.refresh_from_db()
+        line = self._item(order, "Returned", "2.01", 1)
+        self._item(order, "Kept", "1.99", 1)
+
+        res = self.ask(order, lines=[{"order_item": line.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        with self.assertRaises(RefundRefused) as caught:
+            refund_amount_for_return(row)
+        self.assertEqual(caught.exception.code, "invalid")
+        self.assertEqual(
+            caught.exception.message,
+            "Return refund of 1.005 KWD is not exactly representable "
+            "in the store's 2-decimal money columns",
+        )
+
+        with self.assertRaises(ReturnTransitionRefused):
+            self.walk(row, ReturnRequest.Status.APPROVED)
+        row.refresh_from_db()
+        self.assertEqual(row.status, ReturnRequest.Status.REQUESTED)
+        self.assertEqual(Refund.objects.count(), 0)
+        self.gateway.refund.create.assert_not_called()
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("2.00"))
+
+    def test_a_jpy_fractional_return_gross_is_refused_explicitly(self):
+        # #114 slice 2: 500.60 JPY is not a whole number of yen; refusal is
+        # explicit at the gross (direct call raises), not only downstream.
+        order = self._custom_order("QTY-2026-000028", "1000.00")
+        Order.objects.filter(pk=order.pk).update(
+            currency="JPY", razorpay_order_minor_units=1000
+        )
+        order.refresh_from_db()
+        line = self._item(order, "Returned", "500.60", 1)
+        self._item(order, "Kept", "499.40", 1)
+
+        res = self.ask(order, lines=[{"order_item": line.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        with self.assertRaises(RefundRefused) as caught:
+            refund_amount_for_return(row)
+        self.assertEqual(caught.exception.code, "invalid")
+        self.assertIn(
+            "not an exact number of JPY minor units", caught.exception.message
+        )
+
+        with self.assertRaises(ReturnTransitionRefused):
+            self.walk(row, ReturnRequest.Status.APPROVED)
+        row.refresh_from_db()
+        self.assertEqual(row.status, ReturnRequest.Status.REQUESTED)
+        self.assertEqual(Refund.objects.count(), 0)
+        self.gateway.refund.create.assert_not_called()
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("1000.00"))
+
+    def test_a_jpy_whole_return_gross_refunds_in_yen(self):
+        order = self._custom_order("QTY-2026-000029", "1000.00")
+        Order.objects.filter(pk=order.pk).update(
+            currency="JPY", razorpay_order_minor_units=1000
+        )
+        order.refresh_from_db()
+        line = self._item(order, "Returned", "500.00", 1)
+        self._item(order, "Kept", "500.00", 1)
+
+        res = self.ask(order, lines=[{"order_item": line.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        self.assertEqual(refund_amount_for_return(row), Decimal("500.00"))
+
+        approved = self.walk(row, ReturnRequest.Status.APPROVED)
+        self.assertEqual(approved.refund.amount, Decimal("500.00"))
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("500.00"))
+
+    def test_a_zero_gross_return_owes_no_refund(self):
+        # The zero-lines amount is a no-refund answer: the seam refuses a
+        # zero amount, so approval must not try to issue one.
+        order = self._custom_order("QTY-2026-000033", "500.00")
+        self._item(order, "Paid", "500.00", 1)
+        free = self._item(order, "Free sample", "0.00", 1)
+
+        res = self.ask(order, lines=[{"order_item": free.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+
+        self.assertFalse(refund_due_for_return(row))
+
+    def test_a_rejected_return_does_not_check_refund_capability(self):
+        # The capability check belongs to the approval edge only: a
+        # rejected decision on an order with money due must not be
+        # refused for a refund it never issues.
+        order = self._custom_order("QTY-2026-000034", "500.00")
+        line = self._item(order, "Returned", "500.00", 1)
+        res = self.ask(order, lines=[{"order_item": line.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        self.assertTrue(refund_due_for_return(row))
+
+        from orders import admin as orders_admin
+
+        self.client.force_login(self.staff)
+        with mock.patch.object(orders_admin, "ensure_refund_capability") as capability:
+            posted = self.client.post(
+                f"/admin/orders/returnrequest/{row.pk}/change/",
+                {"status": ReturnRequest.Status.REJECTED, "_save": "Save"},
+            )
+
+        self.assertEqual(posted.status_code, 302, posted.status_code)
+        capability.assert_not_called()
+        row.refresh_from_db()
+        self.assertEqual(row.status, ReturnRequest.Status.REJECTED)
+        self.gateway.refund.create.assert_not_called()
+
+    def test_admin_approval_checks_refund_capability_on_the_edge(self):
+        # The positive half of the same pin: the approval EDGE must run the
+        # early capability check (the seam re-checks it later).
+        order = self._custom_order("QTY-2026-000036", "500.00")
+        line = self._item(order, "Returned", "500.00", 1)
+        res = self.ask(order, lines=[{"order_item": line.pk, "quantity_returned": 1}])
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        from orders import admin as orders_admin
+
+        with mock.patch.object(orders_admin, "ensure_refund_capability") as capability:
+            posted = self._admin_approve(row)
+
+        self.assertEqual(posted.status_code, 302, posted.status_code)
+        capability.assert_called_once()
+        self.assertEqual(capability.call_args.args[0], self.staff)
+
+    def test_a_self_save_of_approved_does_not_check_capability_early(self):
+        # The early capability check belongs to the approval EDGE: a
+        # re-save of an already-approved return re-drives its refund
+        # through the seam, which checks capability itself.
+        order = self._custom_order("QTY-2026-000035", "500.00")
+        row = ReturnRequest.objects.create(
+            order=order,
+            reason_code=REASON,
+            status=ReturnRequest.Status.APPROVED,
+        )
+        self.assertTrue(refund_due_for_return(row))
+        from orders import admin as orders_admin
+
+        self.client.force_login(self.staff)
+        with mock.patch.object(orders_admin, "ensure_refund_capability") as capability:
+            posted = self.client.post(
+                f"/admin/orders/returnrequest/{row.pk}/change/",
+                {"status": ReturnRequest.Status.APPROVED, "_save": "Save"},
+            )
+
+        self.assertEqual(posted.status_code, 302, posted.status_code)
+        capability.assert_not_called()
+
+    def _admin_approve(self, row):
+        self.client.force_login(self.staff)
+        return self.client.post(
+            f"/admin/orders/returnrequest/{row.pk}/change/",
+            {"status": ReturnRequest.Status.APPROVED, "_save": "Save"},
+        )
+
+    def test_admin_approval_of_an_inexact_gross_is_a_graceful_refusal(self):
+        # Gate pin (Devin#2): admin save_model's due check must surface the
+        # exactness refusal as an operator message (302), never a 500.
+        order = self._custom_order("QTY-2026-000030", "1000.00")
+        Order.objects.filter(pk=order.pk).update(
+            currency="JPY", razorpay_order_minor_units=1000
+        )
+        order.refresh_from_db()
+        line = self._item(order, "Returned", "500.60", 1)
+        self._item(order, "Kept", "499.40", 1)
+
+        res = self.ask(order, lines=[{"order_item": line.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+
+        approved = self._admin_approve(row)
+
+        self.assertEqual(approved.status_code, 302, approved.status_code)
+        messages = [str(message) for message in get_messages(approved.wsgi_request)]
+        self.assertTrue(
+            any("not an exact number of JPY minor units" in m for m in messages),
+            messages,
+        )
+        row.refresh_from_db()
+        self.assertEqual(row.status, ReturnRequest.Status.REQUESTED)
+        self.assertEqual(Refund.objects.count(), 0)
+        self.gateway.refund.create.assert_not_called()
+
+    def test_admin_approval_of_a_fractional_return_with_no_money_due_approves(self):
+        # Gate pin (Devin#2): settled==0 (fully refunded elsewhere) means no
+        # refund is due, so the fractional gross is never exactness-checked
+        # and approval takes the no-refund path.
+        order = self._custom_order("QTY-2026-000031", "1000.00")
+        Order.objects.filter(pk=order.pk).update(
+            currency="JPY", razorpay_order_minor_units=1000
+        )
+        order.refresh_from_db()
+        line = self._item(order, "Returned", "500.60", 1)
+        self._item(order, "Kept", "499.40", 1)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("1000.00"),
+            reason="staff full refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_FULL_OTHER",
+            idempotency_key="staff-full-other",
+        )
+
+        res = self.ask(order, lines=[{"order_item": line.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+        self.assertFalse(refund_due_for_return(row))
+
+        approved = self._admin_approve(row)
+
+        self.assertEqual(approved.status_code, 302, approved.status_code)
+        row.refresh_from_db()
+        self.assertEqual(row.status, ReturnRequest.Status.APPROVED)
+        self.assertIsNone(row.refund_id)
+        self.assertEqual(Refund.objects.count(), 1)
+        self.gateway.refund.create.assert_not_called()
+
+    def test_no_refund_is_due_for_a_fractional_return_on_an_uncaptured_order(self):
+        # Same gate pin, eligibility arm: a COD/uncaptured order owes no
+        # gateway refund, so an inexact gross must not block approval.
+        # Minted cod_pending at create (queryset update() refuses the
+        # lifecycle column), mirroring _custom_order with a COD payment.
+        order = Order.objects.create(
+            user=self.buyer,
+            order_number="QTY-2026-000032",
+            full_name="Qty Buyer",
+            phone="9876500099",
+            address="1 Qty Lane",
+            city="Indore",
+            state="MP",
+            pincode="452001",
+            status="delivered",
+            total_amount=Decimal("1000.00"),
+            payment_status="cod_pending",
+            payment_method="cod",
+            fulfilment_status="fulfilled",
+        )
+        Order.objects.filter(pk=order.pk).update(
+            currency="JPY",
+            razorpay_order_minor_units=1000,
+            delivered_at=timezone.now(),
+        )
+        order.refresh_from_db()
+        line = self._item(order, "Returned", "500.60", 1)
+        self._item(order, "Kept", "499.40", 1)
+
+        res = self.ask(order, lines=[{"order_item": line.pk, "quantity_returned": 1}])
+        self.assertEqual(res.status_code, 201, res.data)
+        row = ReturnRequest.objects.get(pk=res.data["id"])
+
+        self.assertFalse(refund_due_for_return(row))
 
 
 class DirectOrmLineRaceTests(TransactionTestCase):

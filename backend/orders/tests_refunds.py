@@ -52,9 +52,12 @@ from orders.provider import (
 from orders.refunds import (
     RefundGatewayError,
     RefundGatewayRefused,
+    RefundRefused,
+    _parse_amount,
     issue_refund,
     refund_payment,
 )
+from orders.returns import _exact_return_amount
 
 
 @tag("orders")
@@ -488,6 +491,124 @@ class FullRefundTests(RefundTestBase):
         client.refund.create.assert_called_once()
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
+
+
+@tag("orders")
+class CurrencyExponentParseTests(SimpleTestCase):
+    """#114 slice 2 literal oracles for the threaded refund parse."""
+
+    def test_the_pinned_two_decimal_rounding_is_unchanged(self):
+        self.assertEqual(_parse_amount("0.015", "INR"), Decimal("0.02"))
+        self.assertEqual(_parse_amount("10.00", "USD"), Decimal("10.00"))
+
+    def test_amounts_exact_in_minor_units_and_storage_are_accepted(self):
+        for value, currency, expected in (
+            ("1000.00", "JPY", Decimal("1000.00")),
+            ("1.000", "KWD", Decimal("1.00")),
+            ("1.02", "KWD", Decimal("1.02")),
+            ("1.20", "CLF", Decimal("1.20")),
+        ):
+            with self.subTest(value=value, currency=currency):
+                self.assertEqual(_parse_amount(value, currency), expected)
+
+    def test_amounts_not_exact_end_to_end_are_refused(self):
+        for value, currency, message in (
+            ("1.005", "KWD", "not exactly representable"),
+            ("1.2345", "CLF", "not exactly representable"),
+            ("0.60", "JPY", "not an exact number of JPY minor units"),
+            ("1000.60", "JPY", "not an exact number of JPY minor units"),
+        ):
+            with self.subTest(value=value, currency=currency):
+                with self.assertRaises(RefundRefused) as caught:
+                    _parse_amount(value, currency)
+                self.assertEqual(caught.exception.code, "invalid")
+                self.assertIn(message, caught.exception.message)
+
+    def test_a_currency_with_no_minor_unit_is_refused(self):
+        with self.assertRaises(RefundRefused) as caught:
+            _parse_amount("1.00", "XAU")
+        self.assertEqual(caught.exception.code, "invalid")
+        self.assertIn("has no minor unit", caught.exception.message)
+
+    def test_a_return_amount_without_currency_keeps_legacy_quantize(self):
+        # The orderless defensive branch of the return gross: no currency
+        # known, so the historical 2-dp quantization applies unchanged.
+        self.assertEqual(_exact_return_amount(Decimal("1.005"), None), Decimal("1.00"))
+
+    def test_a_return_amount_without_minor_unit_is_refused(self):
+        with self.assertRaises(RefundRefused) as caught:
+            _exact_return_amount(Decimal("1.00"), "XAU")
+        self.assertEqual(caught.exception.code, "invalid")
+        self.assertIn("has no minor unit", caught.exception.message)
+
+
+@tag("orders")
+class CurrencyExponentRefundTests(RefundTestBase):
+    """#114 slice 2: refusals land before any refund row or gateway call."""
+
+    def test_a_kwd_sub_cent_amount_is_refused_before_money_moves(self):
+        order = self.captured_order(total="2.00")
+        Order.objects.filter(pk=order.pk).update(
+            currency="KWD", razorpay_order_minor_units=2000
+        )
+        order.refresh_from_db()
+        client = self.gateway()
+
+        res = self.refund(order, amount="1.005")
+
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("not exactly representable", res.data["error"])
+        self.assertEqual(Refund.objects.count(), 0)
+        client.refund.create.assert_not_called()
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.refundable_remaining, Decimal("2.00"))
+        self.assertEqual(Refund.refunded_total(order), Decimal("0.00"))
+
+    def test_a_kwd_storage_exact_amount_pays_its_fils(self):
+        order = self.captured_order(total="2.00")
+        Order.objects.filter(pk=order.pk).update(
+            currency="KWD", razorpay_order_minor_units=2000
+        )
+        order.refresh_from_db()
+        client = self.gateway(prefix="rfnd_KWD")
+
+        res = self.refund(order, amount="1.02")
+
+        self.assertEqual(res.status_code, 201, res.data)
+        refund = Refund.objects.get(order=order)
+        self.assertEqual(refund.amount, Decimal("1.02"))
+        self.assert_gateway_call(
+            client, payment_id="pay_CAPTURED1", minor_units=1020, refund=refund
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("0.98"))
+
+    def test_a_legacy_fractional_jpy_balance_is_not_rounded_up(self):
+        # Gate decision (Devin#1): balances are sums of stored (10, 2)
+        # values and are deliberately NOT exponent-quantized — threading
+        # the currency there silently rounded this legacy fractional-JPY
+        # total to 1000. The stored 999.60 stays the balance, and a sweep
+        # refund of it is refused by the seam's minor-unit guard instead
+        # of paying a rounded-up 1000.
+        order = self.captured_order(total="999.60")
+        Order.objects.filter(pk=order.pk).update(
+            currency="JPY", razorpay_order_minor_units=1000
+        )
+        order.refresh_from_db()
+        client = self.gateway()
+
+        self.assertEqual(order.refundable_remaining, Decimal("999.60"))
+        self.assertEqual(Refund.refunded_total(order), Decimal("0.00"))
+
+        res = self.refund(order)
+
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("not an exact number of JPY minor units", res.data["error"])
+        self.assertEqual(Refund.objects.count(), 0)
+        client.refund.create.assert_not_called()
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("999.60"))
 
 
 @tag("orders")
