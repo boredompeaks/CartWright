@@ -663,10 +663,9 @@ class Audit186DjangoAdminAutoLogTests(ApiTestCase):
         # when the order transition now succeeds it must reach the audit
         # page even though the parcel form itself changed nothing.
         from django.contrib import admin as django_admin
+        from django.contrib.messages.storage.cookie import CookieStorage
 
         from shipping.models import Shipment
-
-        from django.contrib.messages.storage.cookie import CookieStorage
 
         chief = make_role_user(ROLE_ADMIN, "a186-shipboss")
         request = RequestFactory().post("/admin/")
