@@ -30,8 +30,8 @@ throttled public endpoints, Black 88 columns, conventional commit prefixes).
   `feat/add-frontend`/`main` are what trigger the storefront deploy.
 - **`master` is legacy and frozen.** Never target it, merge into it, or
   deploy from it: the deploy workflow's default release branches are
-  `spec-comp` and `feat/add-frontend` (future names `integration` and
-  `main`), with `master` deliberately absent.
+  `spec-comp`, `feat/add-frontend` and `main` (future name `integration`
+  for `spec-comp`), with `master` deliberately absent.
 
 ## Test commands
 
