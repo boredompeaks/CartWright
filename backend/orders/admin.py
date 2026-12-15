@@ -445,7 +445,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 request,
                 f"Order #{obj.pk}: cannot cancel — a captured payment is "
                 f"held against this order. Issue a refund via "
-                f"POST /api/admin/orders/<id>/refund/.",
+                f"POST /api/v1/admin/orders/<id>/refund/.",
                 messages.ERROR,
             )
             return True
@@ -457,7 +457,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 f"Order #{obj.pk}: cannot cancel — a captured payment is "
                 f"queued against this order and has not been applied yet. "
                 f"Wait for the queued capture to settle, then refund via "
-                f"POST /api/admin/orders/<id>/refund/ if needed.",
+                f"POST /api/v1/admin/orders/<id>/refund/ if needed.",
                 messages.ERROR,
             )
             return True
@@ -469,7 +469,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 f"Allowed from '{old}': {allowed}. "
                 + (
                     "Cancelling a paid order needs a refund — issue "
-                    "one via POST /api/admin/orders/<id>/refund/."
+                    "one via POST /api/v1/admin/orders/<id>/refund/."
                     if old in ("confirmed", "shipped", "delivered")
                     else ""
                 ),
@@ -835,7 +835,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 request,
                 f"{skipped - queued_skipped} order(s) skipped — paid orders cannot be "
                 f"cancelled (refund them via "
-                f"POST /api/admin/orders/<id>/refund/).",
+                f"POST /api/v1/admin/orders/<id>/refund/).",
                 messages.WARNING,
             )
 

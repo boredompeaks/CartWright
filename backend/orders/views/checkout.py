@@ -1959,7 +1959,7 @@ def _create_order_atomically(
 # credential and the lookup below only finds the candidate row.
 @permission_classes([AllowAny])
 def guest_order_detail(request, order_number=None):
-    """GET /api/orders/guest/[<order_number>/] — a guest's own order."""
+    """GET /api/v1/store/orders/guest/[<order_number>/] — a guest's own order."""
     token = guest_token(request)
     if not token or len(token) > GUEST_TOKEN_MAX_LENGTH:
         return _guest_lookup_miss()

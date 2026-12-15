@@ -133,9 +133,67 @@ class QueuedCaptureCancelGuardTests(WebhookTestCase):
             ),
             seen,
         )
+        # #79 PR4: the staff hint names the canonical v1 refund endpoint.
+        queued_text = " ".join(text for _level, text in seen)
+        self.assertIn("POST /api/v1/admin/orders/<id>/refund/", queued_text)
+        self.assertNotIn("/api/admin/orders/", queued_text)
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
         self.assertIsNone(order.cancelled_at)
+
+    def _make_order(self, status, payment_status):
+        """Direct-insert an order in a captured shape (no lifecycle edges)."""
+        order = Order.objects.create(
+            user=self.make_user(username=f"buyer-{status}-{payment_status}"),
+            full_name="Buyer Person",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("1200.50"),
+            status=status,
+            payment_status=payment_status,
+            razorpay_payment_id=f"pay_{status}_{payment_status}",
+        )
+        order.order_number = f"ORD-2026-{order.pk:08d}"
+        order.save(update_fields=["order_number"])
+        return order
+
+    def test_admin_change_form_cancel_refused_for_held_capture_names_v1_refund(self):
+        # #79 PR4: the held-capture hint is emitted with the v1 endpoint.
+        order = self._make_order("pending", "captured")
+        self._admin_login()
+        res = self._change_form_cancel(order)
+        self.assertEqual(res.status_code, 200)
+        content = res.content.decode()
+        # Rendered through Django's message list, so the angle brackets are
+        # HTML-escaped on the wire.
+        self.assertIn("POST /api/v1/admin/orders/&lt;id&gt;/refund/", content)
+        self.assertNotIn("POST /api/admin/orders/&lt;id&gt;/refund/", content)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertIsNone(order.cancelled_at)
+
+    def test_bulk_cancel_paid_skip_names_v1_refund_endpoint(self):
+        # #79 PR4: the bulk paid-skip warning is emitted with the v1 endpoint.
+        paid = self._make_order("confirmed", "captured")
+        self._admin_login()
+        res = self.client.post(
+            "/admin/orders/order/",
+            {
+                "action": "cancel_pending",
+                "_selected_action": [str(paid.id)],
+                "select_across": "0",
+            },
+            follow=True,
+        )
+        self.assertEqual(res.status_code, 200)
+        content = res.content.decode()
+        self.assertIn("POST /api/v1/admin/orders/&lt;id&gt;/refund/", content)
+        self.assertNotIn("POST /api/admin/orders/&lt;id&gt;/refund/", content)
+        paid.refresh_from_db()
+        self.assertEqual(paid.status, "confirmed")
 
     def test_change_form_resyncs_stale_payment_status_under_lock(self):
         # Devin #199-1 follow-through: a form instance loaded before the
