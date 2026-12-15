@@ -10,6 +10,7 @@ import StickyPurchaseBar from "@/components/StickyPurchaseBar";
 import { ApiError } from "@/lib/api";
 import { mediaUrl } from "@/lib/config";
 import { toJsonLdScriptContent } from "@/lib/json-ld";
+import { cspNonce } from "@/lib/nonce";
 import { formatINR } from "@/lib/money";
 import { fetchProduct, toOlfactoryTiers } from "@/lib/products-api";
 import { getReturnWindow, shippingPolicy } from "@/lib/policies";
@@ -54,6 +55,7 @@ export default async function ProductPage({ params }: Props) {
   });
   if (!product) return <ProductLoadFailed slug={slug} />;
 
+  const nonce = await cspNonce();
   const image = mediaUrl(product.image);
   const inStock = product.stock > 0;
   // When sold out, the restock form replaces the add-to-cart row entirely.
@@ -111,10 +113,12 @@ export default async function ProductPage({ params }: Props) {
     <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6">
       <script
         type="application/ld+json"
+        nonce={nonce}
         dangerouslySetInnerHTML={{ __html: toJsonLdScriptContent(productJsonLd) }}
       />
       <script
         type="application/ld+json"
+        nonce={nonce}
         dangerouslySetInnerHTML={{
           __html: toJsonLdScriptContent(breadcrumbJsonLd),
         }}
