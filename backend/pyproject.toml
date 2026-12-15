@@ -92,14 +92,14 @@ ignore = ["E501", "DJ001", "DJ012", "SIM117"]
 [tool.mypy]
 # mypy, scoped and incremental (TIER-2, item 4).
 #
-# SCOPE, and it is deliberate: `common/` plus `orders/state.py` and the
-# money-path order modules enumerated in backend-tests.yml (#87; the list
-# lives only there, so CI and local runs cannot diverge). Two files carry
-# the RBAC capability maps and the order lifecycle machine -- the two
-# places where a wrong value is a security or money defect rather than a
-# cosmetic one -- and `orders/state.py` is additionally the file the weekly
-# mutation job targets (`paths_to_mutate` below), so a type error there is an
-# error in the code the mutation gate is already reasoning about.
+# SCOPE lives HERE, in `files` below, and nowhere else (#87): CI runs bare
+# `mypy` from backend/, so the gate and a local run cannot diverge. The list is
+# `common/` plus the money-path order modules and shipping/pricing. Two of
+# those files carry the RBAC capability maps and the order lifecycle machine
+# -- the two places where a wrong value is a security or money defect rather
+# than a cosmetic one -- and `orders/state.py` is additionally the file the
+# weekly mutation job targets (`paths_to_mutate` below), so a type error there
+# is an error in the code the mutation gate is already reasoning about.
 # `orders/admin.py` is the one orders module still excluded: its
 # capability_map override conflicts with the frozenset-typed base attribute
 # in common/permissions.py (30 errors at #87 baseline), a type-design fix
@@ -107,14 +107,42 @@ ignore = ["E501", "DJ001", "DJ012", "SIM117"]
 #
 # This is a SCOPE, not a claim that the rest of the tree is typed. Turning
 # mypy loose on all of backend/ is a different and much larger piece of work;
-# widening this one line is how that work is scheduled. Measured baseline for
+# widening this list is how that work is scheduled. Measured baseline for
 # the record: `mypy common/ orders/state.py` over the tree as it stood before
 # this config reported 86 errors in 24 of 26 files, of which all but 8 were
 # `import-untyped` noise from Django and DRF shipping no stubs. With
 # `ignore_missing_imports` the real figure is 8, in 2 files, and all 8 are
 # fixed by this commit: 7 `var-annotated` (bare `{}` / `frozenset()` defaults
 # with nothing to infer from) and 1 `return-value`.
-#
+files = [
+    "common/",
+    "orders/access.py",
+    "orders/checks.py",
+    "orders/events.py",
+    "orders/held_auto_refund.py",
+    "orders/inventory.py",
+    "orders/lifecycle.py",
+    "orders/maintenance.py",
+    "orders/models.py",
+    "orders/provider.py",
+    "orders/refunds.py",
+    "orders/replay.py",
+    "orders/returns.py",
+    "orders/serializers.py",
+    "orders/state.py",
+    "orders/tasks.py",
+    "orders/urls.py",
+    "orders/views/admin.py",
+    "orders/views/checkout.py",
+    "orders/views/guest_claim.py",
+    "orders/views/order.py",
+    "orders/views/payment.py",
+    "orders/views/refund.py",
+    "orders/views/return.py",
+    "orders/webhooks.py",
+    "shipping/pricing.py",
+]
+
 # `ignore_missing_imports = true` is the load-bearing setting and NOT a
 # silencing of real errors. Django and DRF ship no `py.typed` marker, so
 # without it every import in scope is an `import-untyped` error and the gate
@@ -139,10 +167,42 @@ check_untyped_defs = true
 # instead of invisible.
 warn_unused_configs = true
 
-# No `strict`: `disallow_untyped_defs` would demand a signature on every
-# function in scope, which is the whole-tree annotation task this gate exists to
-# defer. Adding it would make this config permanently red rather than
-# incrementally useful.
+# Partial annotations are the same hole one step narrower: a def with SOME
+# annotations checks the annotated parts and silently accepts the rest.
+# Measured at adoption on this scope: 12 errors, all `no-untyped-def`
+# (orders/provider.py 3, shipping/provider.py 7, common/notifications.py 1,
+# products/models.py 1). Those four modules carry a measured exception in the
+# overrides below rather than annotations here: this slice is config/CI only
+# (#87 S0), and each is owned by a later annotation slice (shipping/provider.py
+# S3, orders/provider.py S4; the other two are Phase 2). Everything else --
+# and every new module -- is locked against partial signatures from now on.
+disallow_incomplete_defs = true
+
+# Five cheap safety flags, each measured at 0 new errors on this scope before
+# being enabled (2026-12-15, mypy 2.4.1): unused ignores, redundant casts,
+# `Any` returns, implicit Optional, and non-overlapping equality comparisons.
+# They cost nothing today and stop those classes from appearing later.
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_return_any = true
+no_implicit_optional = true
+strict_equality = true
+
+# THE RATCHET. `disallow_untyped_defs` is the only flag that actually moves
+# annotation coverage, but turning it on globally demands a signature on every
+# untyped def in scope -- permanently red. So it is enabled one module at a
+# time:
+#
+#   A module enters the ratchet ONLY when it is FULLY ANNOTATED and
+#   BASE-CLEAN (zero errors under the scope, flags and suppressions above).
+#   Adding it then cannot introduce a new error; it only locks in annotations
+#   the module already has. Entries are removed only by an explicit
+#   ratchet-release diff, never quietly.
+#
+# The list is empty today: no module in scope is fully annotated yet. Fill it
+# as the annotation slices land, never pre-populate it. The mechanism is the
+# `disallow_untyped_defs` override at the bottom; `module = []` is inert and
+# mypy accepts it (measured), so the empty state is a real config, not prose.
 
 # Two per-module suppressions, and each is a MEASURED absence of stubs rather
 # than a tolerated defect. Both were checked against the runtime before being
@@ -174,6 +234,29 @@ module = ["common.saved_filters", "orders.models"]
 # annotations in these files are still checked; only these three codes, which
 # are all artifacts of an unstubbed framework, are silenced.
 disable_error_code = ["attr-defined", "misc", "arg-type"]
+
+# Measured exception to `disallow_incomplete_defs` (12 errors at adoption).
+# Each entry is a module with a partial signature its annotation slice will
+# finish; they are listed so the flag stays on everywhere else. Removing an
+# entry is part of that slice, not of this config: shipping/provider.py S3,
+# orders/provider.py S4, common/notifications.py and products/models.py in
+# Phase 2. A module here may NOT enter the ratchet below until its entry is
+# gone -- the ratchet requires fully annotated, and this override is exactly
+# the statement that the module is not.
+[[tool.mypy.overrides]]
+module = [
+    "common.notifications",
+    "orders.provider",
+    "products.models",
+    "shipping.provider",
+]
+disallow_incomplete_defs = false
+
+# The ratchet. Keep this list sorted and only ever add to it; a removal is a
+# ratchet release and needs its own reviewed diff. See the rule above `files`.
+[[tool.mypy.overrides]]
+module = []
+disallow_untyped_defs = true
 
 [tool.mutmut]
 # Mutation-runner config for the weekly job (.github/workflows/mutation-weekly.yml). The hand-written prose evidence this complements lives in

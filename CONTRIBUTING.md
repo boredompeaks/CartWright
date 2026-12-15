@@ -65,7 +65,7 @@ backend\venv\Scripts\python.exe scripts\changelog_figures.py check --base <base-
 
 | Check | What it runs |
 |---|---|
-| `backend-tests` | Django system check, migration-drift check, PostgreSQL suite behind the coverage gate, the certified failure-set gate, the doc-claims and changelog-figure gates, the scripts' own tests — then lint: ruff check, ruff format, pre-commit, mypy |
+| `backend-tests` | Django system check, migration-drift check, PostgreSQL suite behind the coverage gate, the certified failure-set gate, the doc-claims and changelog-figure gates, the scripts' own tests — then lint: ruff check, ruff format, pre-commit, mypy (scope from `backend/pyproject.toml`) |
 | `release-level` | the PR body's `Release-Level:` footer: present, one of `none`/`patch`/`minor`/`major`, at or above the path floor, and `major` only with the owner's `semver:major-approved` label |
 | `secret-scan` | gitleaks on pushes and pull requests |
 | `ghcr-publish` | runs on pushes **and** pull requests to `spec-comp`/`integration`/`feat/add-frontend`/`main` when they touch `backend/**` (which includes `backend/docs/**`, so a backend docs-only change triggers it too), `docker-compose.yml`, `Procfile`, `scripts/**`, or the workflow file itself; every trigger builds the backend image, but the image is published only from push events (`push: ${{ github.event_name != 'pull_request' }}` — a pull request builds without publishing), and a change matching none of those paths (e.g. a frontend-only change or an edit to a root-level doc like this one) skips the run |
@@ -73,6 +73,20 @@ backend\venv\Scripts\python.exe scripts\changelog_figures.py check --base <base-
 
 Deploys are separate: gated on green `backend-tests` and green `secret-scan`
 on the same commit, opt-in via a repository variable.
+
+## Type checking (mypy)
+
+The mypy scope is `[tool.mypy]` `files=` in `backend/pyproject.toml`; CI runs
+bare `mypy` from `backend/`, so run the same locally. A path argument on the
+command line is not how you widen it - edit `files=` so the gate and your run
+cannot diverge.
+
+The scope grows through a ratchet: a module enters the `disallow_untyped_defs`
+override list only when it is **fully annotated** and **base-clean** (zero
+errors under the current scope and flags). Adding it then cannot introduce a
+new error - it only locks in annotations the module already has - and entries
+are removed only by an explicit ratchet-release diff. Never pre-populate the
+list; annotate the module first.
 
 ## Changelog
 
