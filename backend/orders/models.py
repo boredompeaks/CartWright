@@ -690,7 +690,10 @@ class Order(models.Model):
                     effective_fulfilment,
                 ) != (stored_status, stored_payment, stored_fulfilment):
                     joint_failures = joint_guard_failures(
-                        effective_status, effective_payment, effective_fulfilment
+                        effective_status,
+                        effective_payment,
+                        effective_fulfilment,
+                        stored=(stored_status, stored_payment, stored_fulfilment),
                     )
                     if joint_failures:
                         raise ValueError(

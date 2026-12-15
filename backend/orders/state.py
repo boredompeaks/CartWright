@@ -330,20 +330,39 @@ JOINT_GUARD_RULES = {
 }
 
 
-def joint_guard_failures(status, payment_status, fulfilment_status):
-    """Every joint-combination reason for proposing this tuple.
+def joint_guard_failures(status, payment_status, fulfilment_status, stored=None):
+    """Every NEW joint-combination reason for proposing this tuple.
 
     Each dimension's edge table says a move is legal on its own; this says the
     resulting tuple is not a state any writer produces. Empty list = clear.
+
+    ``stored`` is the persisted ``(status, payment_status, fulfilment_status)``
+    when there is one: a violation the row ALREADY had is not new, so a legacy
+    row can still take a legal step WITHIN a forbidden combo - a partial refund
+    on a cancelled order moves ``captured`` -> ``partially_refunded``, both
+    "captured money", and must settle because the gateway already moved the
+    money - while every move that ADDS a violation is refused.
     """
     proposed = {
         "payment_status": payment_status,
         "fulfilment_status": fulfilment_status,
     }
+    already_violated = set()
+    if stored is not None:
+        stored_status, stored_payment, stored_fulfilment = stored
+        persisted = {
+            "payment_status": stored_payment,
+            "fulfilment_status": stored_fulfilment,
+        }
+        already_violated = {
+            (stored_status, dimension)
+            for dimension, forbidden, _ in JOINT_GUARD_RULES.get(stored_status, ())
+            if persisted[dimension] in forbidden
+        }
     failures = []
     for dimension, forbidden, reason in JOINT_GUARD_RULES.get(status, ()):
         value = proposed[dimension]
-        if value in forbidden:
+        if value in forbidden and (status, dimension) not in already_violated:
             failures.append(f"{dimension} is '{value}' ({reason})")
     return failures
 

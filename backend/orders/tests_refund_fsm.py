@@ -36,6 +36,7 @@ from orders.refunds import (
     _settle_refund,
     _transition_refund,
     _verify_expired_reopen,
+    apply_refund_to_payment,
     issue_refund,
     reserve_refund,
 )
@@ -639,6 +640,29 @@ class OrderHardeningTests(RefundFSMBase):
                     order_state.joint_guard_failures(status, payment, fulfilment) == [],
                     legal,
                 )
+        # Stored-tuple semantics: a violation the row already had is excused,
+        # a new one is not.
+        self.assertEqual(
+            order_state.joint_guard_failures(
+                "cancelled",
+                "partially_refunded",
+                "unfulfilled",
+                stored=("cancelled", "captured", "unfulfilled"),
+            ),
+            [],
+        )
+        self.assertEqual(
+            order_state.joint_guard_failures(
+                "cancelled",
+                "captured",
+                "unfulfilled",
+                stored=("pending", "captured", "unfulfilled"),
+            ),
+            [
+                "payment_status is 'captured' (captured money is still "
+                "held; refund it before cancelling)"
+            ],
+        )
 
     def test_joint_guard_refuses_cancel_of_captured_money(self):
         for payment in ("captured", "partially_refunded"):
@@ -711,14 +735,35 @@ class OrderHardeningTests(RefundFSMBase):
 
     def test_joint_guard_only_fires_when_the_tuple_changes(self):
         # Legacy row already in a forbidden combo: an unchanged-tuple save
-        # must not be refused (no new false rejections), and a move that
-        # leaves the combo (refund) passes.
+        # must not be refused (no new false rejections), a move WITHIN the
+        # same violation must settle, and a NEW violation is still refused.
         order = self._lifecycle_order(status="cancelled", payment="captured")
         order.save(update_fields=["status"])
-        order.payment_status = "refunded"
+        order.payment_status = "partially_refunded"
         order.save(update_fields=["payment_status"])
         order.refresh_from_db()
-        self.assertEqual(order.payment_status, "refunded")
+        self.assertEqual(order.payment_status, "partially_refunded")
+        order.fulfilment_status = "fulfilled"
+        with self.assertRaises(ValueError) as caught:
+            order.save(update_fields=["fulfilment_status"])
+        self.assertEqual(
+            str(caught.exception),
+            f"Order #{order.pk} cannot be 'cancelled': fulfilment_status is "
+            "'fulfilled' (a cancelled order cannot be fulfilled).",
+        )
+
+    def test_legacy_cancelled_partial_refund_settles(self):
+        # Devin on #324: the gateway may partially refund a cancelled order
+        # that still holds captured money. Both values are "captured money",
+        # so the move is within the violation the row already had and must
+        # not roll settlement back after the provider moved the money.
+        order = self._lifecycle_order(status="cancelled", payment="captured")
+        self.refund_row(order, amount="5.00", status=Refund.Status.PROCESSED)
+        fields = apply_refund_to_payment(order)
+        self.assertEqual(fields, ["payment_status", "refunded_at"])
+        order.save(update_fields=fields)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
 
     def test_shipped_without_items_refused_in_save(self):
         order = self._lifecycle_order(status="confirmed", payment="captured")
