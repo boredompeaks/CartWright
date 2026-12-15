@@ -81,7 +81,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(() => {
     // Only the backend can revoke the HttpOnly cookie, so this call is
     // best-effort; local state clears regardless so the UI never traps users.
-    void apiFetch("/api/accounts/logout/", { method: "POST", auth: true }).catch(
+    void apiFetch("/api/v1/account/logout/", { method: "POST", auth: true }).catch(
       () => {},
     );
     clearTokens();

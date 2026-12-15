@@ -4,8 +4,8 @@
  * stored or logged here.
  */
 
-export const MFA_SETUP_PATH = "/api/accounts/mfa/setup/";
-export const MFA_CONFIRM_PATH = "/api/accounts/mfa/confirm/";
+export const MFA_SETUP_PATH = "/api/v1/account/mfa/setup/";
+export const MFA_CONFIRM_PATH = "/api/v1/account/mfa/confirm/";
 
 /** RFC 6238 codes are 6 digits; the backend accepts them space-separated. */
 export const TOTP_DIGITS = 6;
@@ -93,8 +93,8 @@ export function isPlausibleCode(code: string): boolean {
 export type LoginSurface = "customer" | "staff";
 
 export const LOGIN_PATHS: Record<LoginSurface, string> = {
-  customer: "/api/accounts/storefront/login/",
-  staff: "/api/accounts/login/",
+  customer: "/api/v1/account/storefront/login/",
+  staff: "/api/v1/account/login/",
 };
 
 export function loginEndpoint(surface: LoginSurface): string {

@@ -75,8 +75,8 @@ export async function apiLogin(
 ) {
   const path =
     surface === "staff"
-      ? `${API}/api/accounts/login/`
-      : `${API}/api/accounts/storefront/login/`;
+      ? `${API}/api/v1/account/login/`
+      : `${API}/api/v1/account/storefront/login/`;
   const res = await page.request.post(path, { data: creds });
   expect(res.ok()).toBeTruthy();
   return (await res.json()) as { access: string };
