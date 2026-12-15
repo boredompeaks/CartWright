@@ -15,6 +15,7 @@ from django.db.models import Q
 from common.money import quantize_money
 
 from .models import ShippingMethod, ShippingProvider, ShippingRate
+from .provider import ShippingProviderUnavailable, get_shipping_adapters
 
 logger = logging.getLogger("shipping.pricing")
 
@@ -216,8 +217,6 @@ def adapter_shipping_amount(*, postal_code, weight_grams, cod=False):
     checkout never fails for a shipping quote. With no adapter enabled
     this is a strict no-op, keeping the default path byte-identical.
     """
-    from .provider import ShippingProviderUnavailable, get_shipping_adapters
-
     for adapter in get_shipping_adapters():
         # Parity with the booking hook: an adapter with no active provider
         # row can never book, so its quote must never price an order.
