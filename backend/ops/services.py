@@ -5,7 +5,9 @@ from datetime import timedelta
 from decimal import Decimal
 
 from django.conf import settings
-from django.db import OperationalError
+from django.contrib.auth.models import User
+from django.db import OperationalError, ProgrammingError, transaction
+from django.db.migrations.recorder import MigrationRecorder
 from django.db.models import (
     Case,
     Count,
@@ -18,9 +20,22 @@ from django.db.models import (
     Value,
     When,
 )
-from django.db.models.functions import Coalesce, Greatest
+from django.db.models.functions import Coalesce, Greatest, TruncDate
+from django.utils import timezone
 
+from cart.models import Cart
+from common.models import (
+    NotificationDrainHeartbeat,
+    NotificationIntent,
+    NotificationOutbox,
+)
 from common.money import quantize_money
+from orders.models import Order, Refund
+from products.models import products
+from shipping.pricing import shipping_configured
+
+from .alerts import _recipients, notify_low_stock, notify_out_of_stock
+from .models import SiteSettings
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +46,6 @@ def sellable_queryset():
     only for products with no variant rows at all. A product whose
     variants are all inactive is sellable 0, never its frozen legacy
     count."""
-    from products.models import products
-
     return products.objects.annotate(
         _variant_sum=Sum("variants__stock", filter=Q(variants__is_active=True)),
         _variant_count=Count("variants"),
@@ -63,8 +76,6 @@ def _net_paid_orders(queryset):
     """Annotate per-order net revenue: captured minus PROCESSED refunds, clamped at 0.00.
 
     Attribution is by order created_at (existing period semantics): a late refund restates the order day rather than making the refund day negative."""
-    from orders.models import Refund
-
     # Subquery (not a join-aggregate) so the clamped net can be Sum()ed by day.
     refunded_subquery = (
         Refund.objects.filter(order=OuterRef("pk"), status=Refund.Status.PROCESSED)
@@ -108,11 +119,6 @@ def get_sales_series(days=None):
     of PROCESSED refunds attributed to the order's day (see
     :func:`_net_paid_orders`), stays Decimal and is quantized to the paisa.
     """
-    from django.db.models.functions import TruncDate
-    from django.utils import timezone
-
-    from orders.models import Order
-
     if days is None:
         # Read at call time, not import time: env-driven and test-overridable.
         days = settings.DASHBOARD_SALES_WINDOW_DAYS
@@ -175,16 +181,12 @@ def _razorpay_mode() -> str:
 
 
 def _shipping_configured() -> bool:
-    """Whether the store has at least one ACTIVE shipping method; the lazy import keeps the shipping app out of this module's import time."""
-    from shipping.pricing import shipping_configured
-
+    """Whether the store has at least one ACTIVE shipping method."""
     return shipping_configured()
 
 
 def _alert_recipients_configured() -> bool:
     """Reuse the alert gate itself so the reported status cannot disagree with the sends it describes (T-20261118-010)."""
-    from .alerts import _recipients
-
     return bool(_recipients())
 
 
@@ -201,30 +203,69 @@ def _channel_status_checks() -> dict:
 HEARTBEAT_MIGRATION = ("common", "0020_notificationdrainheartbeat")
 
 
+def _drain_interval_seconds() -> int:
+    """Cadence of the scheduler actually running the drain (PR280-devin).
+
+    Celery beat is the default scheduler, so an undeclared cadence follows
+    ``CELERY_BEAT_DRAIN_OUTBOX_SECONDS`` and the stale window stays five
+    beat ticks. A cron deployment (minute-based; see .env.example) declares
+    its real period via ``NOTIFICATION_DRAIN_INTERVAL_SECONDS`` instead:
+    expiring stamps on a shorter Celery interval 503s health between
+    successful cron drains. Non-positive/unparseable values are ignored
+    rather than expiring every stamp.
+    """
+    for value in (
+        getattr(settings, "NOTIFICATION_DRAIN_INTERVAL_SECONDS", None),
+        getattr(settings, "CELERY_BEAT_DRAIN_OUTBOX_SECONDS", 60),
+    ):
+        try:
+            seconds = int(value)
+        except (TypeError, ValueError):
+            continue
+        if seconds > 0:
+            return seconds
+    return 60
+
+
+def _is_missing_heartbeat_table(exc, db_table) -> bool:
+    """True only for a confirmed missing heartbeat relation (PR280-devin).
+
+    When the driver reports a SQLSTATE/pgcode it is trusted exclusively:
+    only 42P01 (UndefinedTable) qualifies, so e.g. 42703 (missing column
+    on a present table) propagates instead of reading healthy -- a
+    partially-migrated schema is a deploy defect, not the pre-heartbeat
+    compatibility case. The message heuristic applies only when no code
+    exists (SQLite "no such table"). Anything else must propagate, not
+    degrade to the compatibility fallback.
+    """
+    cause = exc.__cause__
+    code = getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)
+    if code is not None:
+        return code == "42P01"
+    message = str(exc).lower()
+    return db_table in message and (
+        "does not exist" in message or "no such table" in message
+    )
+
+
 def _heartbeat_fresh(now) -> bool:
     """Drain liveness from the heartbeat stamp (#122 C4, owner Option A).
 
     A completed drain pass stamps ``NotificationDrainHeartbeat``; a stamp
-    older than five beat ticks (the same window as the stale-row rule) is a
-    dead pipeline, even with an empty outbox. Before the first stamp ever
-    lands, the grace clock runs from when the heartbeat migration was
-    applied -- the deploy moment -- for
-    ``NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS``: within it, no stamp is
-    healthy (the first drain simply has not run yet, so a fresh deploy's
+    older than five drain intervals (the same window as the stale-row
+    rule; see ``_drain_interval_seconds``) is a dead pipeline, even with an
+    empty outbox. Before the first stamp ever lands, the grace clock runs
+    from when the heartbeat migration was applied -- the deploy moment --
+    for ``NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS``: within it, no stamp
+    is healthy (the first drain simply has not run yet, so a fresh deploy's
     health gate cannot flap); past it, no stamp is a pipeline that never
     started. No migration record means the deploy cannot be dated, so the
     pre-heartbeat empty-is-healthy reading is preserved.
     """
-    from django.db.migrations.recorder import MigrationRecorder
-
-    from common.models import NotificationDrainHeartbeat
-
-    stamped_at = NotificationDrainHeartbeat.last_stamped_at()
-    stale_before = now - timedelta(
-        seconds=5 * settings.CELERY_BEAT_DRAIN_OUTBOX_SECONDS
-    )
-    if stamped_at is not None:
-        return stamped_at >= stale_before
+    # PR280-devin finding 1: detect the unapplied heartbeat migration
+    # BEFORE touching the heartbeat table. On a DB migrated only through
+    # common.0019 the table does not exist, so querying it first crashed
+    # /health/ with UndefinedTable instead of reaching this fallback.
     applied_at = (
         MigrationRecorder.Migration.objects.filter(
             app=HEARTBEAT_MIGRATION[0], name=HEARTBEAT_MIGRATION[1]
@@ -234,6 +275,23 @@ def _heartbeat_fresh(now) -> bool:
     )
     if applied_at is None:
         return True
+    try:
+        # The atomic savepoint keeps a failed query from poisoning an
+        # outer transaction (PostgreSQL aborts it on error).
+        with transaction.atomic():
+            stamped_at = NotificationDrainHeartbeat.last_stamped_at()
+    except (ProgrammingError, OperationalError) as exc:
+        # PR280-devin finding 1, second line: only a confirmed missing
+        # heartbeat table takes the compatibility fallback; unrelated
+        # database errors stay loud.
+        if not _is_missing_heartbeat_table(
+            exc, NotificationDrainHeartbeat._meta.db_table
+        ):
+            raise
+        return True
+    stale_before = now - timedelta(seconds=5 * _drain_interval_seconds())
+    if stamped_at is not None:
+        return stamped_at >= stale_before
     grace = timedelta(
         seconds=getattr(settings, "NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS", 86400)
     )
@@ -242,15 +300,12 @@ def _heartbeat_fresh(now) -> bool:
 
 def _notification_pipeline_healthy() -> bool:
     """Beat/worker liveness, two independent proofs, either can fail it: a
-    claimable row (the drain's own predicate) still unclaimed five beat ticks
-    after it came due, or more claimable rows than one drain pass claims, is
-    stale/backlogged; and the drain heartbeat stamp must be fresh (see
-    ``_heartbeat_fresh`` -- this is what catches a dead pipeline whose
-    outbox happens to be empty, #122 C4 Option A)."""
-    from django.utils import timezone
-
-    from common.models import NotificationOutbox
-
+    claimable row (the drain's own predicate) still unclaimed five drain
+    intervals after it came due (see ``_drain_interval_seconds``), or more
+    claimable rows than one drain pass claims, is stale/backlogged; and the
+    drain heartbeat stamp must be fresh (see ``_heartbeat_fresh`` -- this is
+    what catches a dead pipeline whose outbox happens to be empty, #122 C4
+    Option A)."""
     now = timezone.now()
     claimable = NotificationOutbox.objects.filter(
         status__in=(
@@ -260,9 +315,10 @@ def _notification_pipeline_healthy() -> bool:
         next_attempt_at__lte=now,
         expires_at__gt=now,
     )
-    stale_before = now - timedelta(
-        seconds=5 * settings.CELERY_BEAT_DRAIN_OUTBOX_SECONDS
-    )
+    # PR280-devin finding 2: the unclaimed-row window follows the same
+    # active-scheduler cadence as the stamp (a minute-cron row legitimately
+    # waits up to one cron period for the next drain).
+    stale_before = now - timedelta(seconds=5 * _drain_interval_seconds())
     if claimable.filter(next_attempt_at__lt=stale_before).exists():
         return False
     limit = getattr(settings, "NOTIFICATION_OUTBOX_DRAIN_BATCH_SIZE", 100)
@@ -273,8 +329,6 @@ def _notification_pipeline_healthy() -> bool:
 
 def notifications_dead_letter_count() -> int:
     """Dead outbox rows + dead durable intents (issue #110 R3, reported only)."""
-    from common.models import NotificationIntent, NotificationOutbox
-
     return (
         NotificationOutbox.objects.filter(status=NotificationOutbox.Status.DEAD).count()
         + NotificationIntent.objects.filter(
@@ -285,8 +339,6 @@ def notifications_dead_letter_count() -> int:
 
 def notifications_pending_intent_count() -> int:
     """Pending durable intents awaiting replay (PR194-delta1, reported only)."""
-    from common.models import NotificationIntent
-
     return NotificationIntent.objects.filter(
         status=NotificationIntent.Status.PENDING
     ).count()
@@ -294,9 +346,6 @@ def notifications_pending_intent_count() -> int:
 
 def get_health() -> dict:
     """Cheap checks only — no network calls, safe to poll."""
-    from cart.models import Cart
-    from orders.models import Order
-
     checks = _channel_status_checks()
     try:
         pending_orders = Order.objects.filter(status="pending").count()
@@ -368,8 +417,6 @@ def _alert_rows(queryset):
 
 def check_stock_alerts():
     """Low/out-of-stock breach detection + admin alert, using the same threshold the dashboard renders; dispatch is cooldown-deduped and log-only."""
-    from .alerts import notify_low_stock, notify_out_of_stock
-
     threshold = _low_stock_threshold()
     notify_low_stock(
         _alert_rows(sellable_queryset().filter(sellable__gt=0, sellable__lte=threshold))
@@ -378,13 +425,6 @@ def check_stock_alerts():
 
 
 def get_stats() -> dict:
-    from django.contrib.auth.models import User
-
-    from orders.models import Order
-    from products.models import products
-
-    from .models import SiteSettings
-
     by_status = {status: 0 for status, _ in Order.STATUS_CHOICES}
     for row in Order.objects.values("status").annotate(n=Count("id")):
         by_status[row["status"]] = row["n"]
