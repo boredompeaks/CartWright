@@ -200,10 +200,15 @@ def audit_log(request):
     Filters: ``actor`` (exact username), ``type`` (exact ``event_type`` value),
     ``date`` (``YYYY-MM-DD`` on ``created_at``; malformed/impossible dates are ignored).
 
-    Decision (#186): ``AuditEvent`` is the sole source for this page. Privileged
-    staff actions recorded in Django's ``LogEntry`` trail (admin UI
-    auto-logging and API staff writes) are a separate ledger, intentionally
-    not shown or unioned here.
+    Decision (#186): ``AuditEvent`` is the sole source for this page, and
+    every money/order-state writer feeds it at write time — the refund
+    seam, the admin fulfil/cancel API and Django-admin auto-logging all
+    record their ``AuditEvent`` beside the ``LogEntry`` (the admin mirror
+    in ``common.admin.RoleAwareModelAdmin`` skips writers that already
+    recorded a structured twin, so each action appears exactly once).
+    No read-time union is needed, which keeps the page on the single
+    indexed ledger. ``LogEntry`` rows remain the Django-admin object
+    history, not a second page source.
     The ``-created_at, -id`` ordering is backed by the ``AuditEvent`` Meta
     index ``auditevent_created_id_idx``.
     """
