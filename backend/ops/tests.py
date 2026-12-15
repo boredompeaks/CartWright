@@ -27,6 +27,7 @@ from common.roles import (
 )
 from common.testing import ApiTestCase
 from ops import alerts
+from ops import services as ops_services
 from ops.services import REVENUE_STATUSES, get_health, get_sales_series, get_stats
 
 TEST_PASSWORD = "S3cure-Passphrase!"
@@ -98,9 +99,9 @@ class HealthEndpointTests(ApiTestCase):
     def test_health_degraded_when_database_unavailable(self):
         from unittest.mock import patch
 
-        with patch(
-            "orders.models.Order.objects.filter", side_effect=Exception("db gone")
-        ):
+        from orders.models import Order
+
+        with patch.object(Order.objects, "filter", side_effect=Exception("db gone")):
             data = get_health()
 
         self.assertEqual(data["status"], "degraded")
@@ -116,14 +117,15 @@ class HealthEndpointTests(ApiTestCase):
 
         from django.db import OperationalError
 
-        with patch(
-            "ops.services._shipping_configured",
+        with patch.object(
+            ops_services,
+            "_shipping_configured",
             side_effect=OperationalError("no such table: shipping_shippingmethod"),
         ):
             data = get_health()
         self.assertFalse(data["checks"]["shipping_configured"])
-        with patch(
-            "ops.services._shipping_configured", side_effect=RuntimeError("boom")
+        with patch.object(
+            ops_services, "_shipping_configured", side_effect=RuntimeError("boom")
         ):
             with self.assertRaises(RuntimeError):
                 get_health()

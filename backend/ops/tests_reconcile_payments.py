@@ -1072,7 +1072,7 @@ class ArgumentTests(ReconcilePaymentsBase):
 
     @override_settings(RAZORPAY_KEY_ID=None, RAZORPAY_KEY_SECRET=None)
     def test_missing_credentials_are_refused_before_the_client_is_built(self):
-        with mock.patch("razorpay.Client") as client_class:
+        with mock.patch.object(razorpay, "Client") as client_class:
             with self.assertRaises(CommandError) as caught:
                 self.run_command()
         client_class.assert_not_called()
