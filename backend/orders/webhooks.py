@@ -621,6 +621,19 @@ def _apply_captured(event, body):
                 order.payment_method != PAYMENT_METHOD_COD
                 and payment_transition_allowed(order.payment_status, PAYMENT_CAPTURED)
             ):
+                if maintenance_active():
+                    # Same policy as the pending path below (Devin #299):
+                    # a closed store records the signed capture and defers
+                    # every write, including this held bind and the event it
+                    # emits; replay binds after the store reopens.
+                    logger.info(
+                        "Payment webhook %s: order %s held bind deferred "
+                        "while the store is in maintenance; recorded for "
+                        "reconciliation",
+                        event.event_id,
+                        order.id,
+                    )
+                    return PaymentEvent.Outcome.RECORDED
                 AuditEvent.record(
                     AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
                     order=order,

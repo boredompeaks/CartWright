@@ -1368,6 +1368,51 @@ class CaptureReconciliationTests(WebhookTestCase):
         self.assertIsNotNone(order.held_for_refund_at)
         self.assertFalse(OrderStatusEvent.objects.exists())
 
+    def test_cancelled_capture_during_maintenance_defers_the_held_bind(self):
+        # Devin #299: a closed store defers every write, including the
+        # transition-refused held bind; the recorded delivery replays the
+        # same handler after reopening and binds then.
+        from orders import webhooks as webhook_module
+
+        row = apps.get_model("ops", "SiteSettings").load()
+        row.maintenance_mode = True
+        row.save()
+        self.addCleanup(self._reopen_store)
+        order = self.make_pending_order()
+        order.status = "cancelled"
+        order.cancelled_at = order.created_at
+        order.save(update_fields=["status", "cancelled_at"])
+
+        response = self.deliver(self.capture_event(order), event_id="evt_G4MAINT")
+
+        self.assertEqual(response.status_code, 200)
+        event = PaymentEvent.objects.get(event_id="evt_G4MAINT")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.RECORDED)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+        self.assertIsNone(order.razorpay_payment_id)
+        self.assertIsNone(order.held_for_refund_at)
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH
+            ).exists()
+        )
+
+        self._reopen_store()
+        outcome = webhook_module.replay_recorded_event(event)
+
+        self.assertEqual(outcome, PaymentEvent.Outcome.REFUSED)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "cancelled")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        self.assertIsNotNone(order.held_for_refund_at)
+
+    def _reopen_store(self):
+        row = apps.get_model("ops", "SiteSettings").load()
+        row.maintenance_mode = False
+        row.save()
+
     def test_cod_capture_transition_refusal_binds_nothing(self):
         # #86 S2/G4 guard: COD money declares no captured edge and the
         # refund seam refuses COD outright, so a gateway capture naming a
