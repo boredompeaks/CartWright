@@ -171,7 +171,12 @@ def evaluate(body: str, paths: Iterable[str], labels: Iterable[str] = ()) -> lis
 
 
 def changed_paths(base: str, repo_root: Path | None = None) -> list[str]:
-    """Paths changed between ``base`` and HEAD, renames split into both sides.
+    """Paths changed on the PR side of ``base``, renames split into both sides.
+
+    Three dots, not two: the diff is taken from ``merge-base(base, HEAD)``, so
+    commits that landed on the base branch after the PR branched are not
+    counted (a two-dot diff shows them reversed -- a base-side backend commit
+    would read as a deletion in a docs-only PR and reject ``none``).
 
     ``repo_root`` defaults to the current directory, matching git's own
     repository discovery; the CLI is run from the checkout root.
@@ -182,7 +187,7 @@ def changed_paths(base: str, repo_root: Path | None = None) -> list[str]:
     is never quoted; ``os.fsdecode`` keeps a non-UTF-8 name usable.
     """
     result = subprocess.run(
-        ["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD"],
+        ["git", "diff", "--no-renames", "--name-only", "-z", f"{base}...HEAD"],
         cwd=repo_root or Path.cwd(),
         check=False,
         capture_output=True,

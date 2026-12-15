@@ -300,6 +300,17 @@ class CommandTests(unittest.TestCase):
         passed = self.run_check("Release-Level: major", labels=f"bug,{MAJOR_LABEL}")
         self.assertEqual(passed.returncode, 0, passed.stderr)
 
+    def test_base_side_commits_do_not_set_the_floor(self):
+        # main advanced after the PR branched: a two-dot diff would count the
+        # base-side backend commit (as a deletion) and reject `none` for a
+        # docs-only PR. The PR's own diff is the three-dot one.
+        self.commit("backend/orders/views.py")
+        advanced_base = self.git("rev-parse", "HEAD").strip()
+        self.git("checkout", "-q", "-b", "pr", self.base)
+        self.commit("notes.md")
+        result = self.run_check("Release-Level: none", base=advanced_base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_deleted_backend_path_still_counts(self):
         self.commit("backend/orders/views.py")
         added = self.git("rev-parse", "HEAD").strip()
