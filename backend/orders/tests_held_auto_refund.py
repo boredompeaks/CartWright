@@ -589,6 +589,10 @@ class HeldAutoRefundTests(WebhookTestCase):
                         )
 
         self.assertIsNotNone(logs.records[0].exc_info)
+        self.assertEqual(
+            logs.records[0].getMessage(),
+            f"Held-capture self-heal failed for order {broken.pk}.",
+        )
         self.assertTrue(Refund.objects.filter(order=heals).exists())
         self.assertEqual(self.enqueued, [(heals.pk, "pay_NEW2")])
 
@@ -710,6 +714,7 @@ class HeldAutoRefundTests(WebhookTestCase):
         )
         audit = AuditEvent.objects.get(event_type="payment.held_refund_narrowed")
         self.assertEqual(audit.order, order)
+        self.assertEqual(audit.detail["refund_id"], intent.pk)
         self.assertEqual(audit.detail["previous_amount"], "1200.50")
         self.assertEqual(audit.detail["narrowed_amount"], "1000.50")
         self.assertEqual(audit.detail["reason"], "provider_refused_oversized")
