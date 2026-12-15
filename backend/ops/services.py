@@ -13,6 +13,7 @@ from django.db.models import (
     Count,
     F,
     IntegerField,
+    Min,
     OuterRef,
     Q,
     Subquery,
@@ -298,50 +299,134 @@ def _heartbeat_fresh(now) -> bool:
     return now - applied_at <= grace
 
 
-def _notification_pipeline_healthy() -> bool:
-    """Beat/worker liveness, two independent proofs, either can fail it: a
-    claimable row (the drain's own predicate) still unclaimed five drain
-    intervals after it came due (see ``_drain_interval_seconds``), or more
-    claimable rows than one drain pass claims, is stale/backlogged; and the
-    drain heartbeat stamp must be fresh (see ``_heartbeat_fresh`` -- this is
-    what catches a dead pipeline whose outbox happens to be empty, #122 C4
-    Option A)."""
-    now = timezone.now()
-    claimable = NotificationOutbox.objects.filter(
-        status__in=(
-            NotificationOutbox.Status.PENDING,
-            NotificationOutbox.Status.FAILED,
+def _notification_outbox_counts(now, stale_before) -> dict:
+    """Every outbox bucket health reports, from one grouped aggregate query (#110 S2).
+
+    ``claimable``/``claimable_stale`` are the drain's own predicate (PENDING/
+    FAILED, due, unexpired): a due row still unclaimed five drain intervals
+    after it came due (see ``_drain_interval_seconds``), or more claimable rows
+    than one drain pass claims, is stale/backlogged worker evidence.
+    ``failed_backoff`` and ``expired_undelivered`` are visibility only in the
+    gate: a FAILED row inside its retry backoff is healthy, while a PENDING/
+    FAILED row past ``expires_at`` can never be claimed again -- the mail is
+    owed but unsendable, so that one *does* degrade (R4 count half).
+    """
+    status = NotificationOutbox.Status
+    undelivered = Q(status__in=(status.PENDING, status.FAILED))
+    return NotificationOutbox.objects.aggregate(
+        dead=Count("pk", filter=Q(status=status.DEAD)),
+        claimable=Count(
+            "pk",
+            filter=undelivered & Q(next_attempt_at__lte=now, expires_at__gt=now),
         ),
-        next_attempt_at__lte=now,
-        expires_at__gt=now,
+        claimable_stale=Count(
+            "pk",
+            filter=undelivered
+            & Q(next_attempt_at__lt=stale_before, expires_at__gt=now),
+        ),
+        failed_backoff=Count(
+            "pk", filter=Q(status=status.FAILED, next_attempt_at__gt=now)
+        ),
+        expired_undelivered=Count("pk", filter=undelivered & Q(expires_at__lte=now)),
     )
-    # PR280-devin finding 2: the unclaimed-row window follows the same
-    # active-scheduler cadence as the stamp (a minute-cron row legitimately
-    # waits up to one cron period for the next drain).
-    stale_before = now - timedelta(seconds=5 * _drain_interval_seconds())
-    if claimable.filter(next_attempt_at__lt=stale_before).exists():
+
+
+def _notification_intent_counts(now) -> dict:
+    """Pending/dead intents plus the oldest replay-eligible pending age, one query.
+
+    Only an unleased PENDING intent is replay-eligible: a live claim
+    (``claimed_until`` in the future) means the replay worker is on it, so its
+    age is not evidence of a stall (#110 S2). A pending intent older than five
+    drain intervals with no lease is a replay that silently stopped.
+    """
+    status = NotificationIntent.Status
+    row = NotificationIntent.objects.aggregate(
+        pending=Count("pk", filter=Q(status=status.PENDING)),
+        dead=Count("pk", filter=Q(status=status.DEAD)),
+        oldest_pending_created_at=Min(
+            "created_at",
+            filter=Q(status=status.PENDING)
+            & (Q(claimed_until__isnull=True) | Q(claimed_until__lte=now)),
+        ),
+    )
+    oldest = row.pop("oldest_pending_created_at")
+    row["oldest_pending_age_seconds"] = (
+        max(0, int((now - oldest).total_seconds())) if oldest else 0
+    )
+    return row
+
+
+def _notification_pipeline_healthy(now, stale_after, outbox, intents) -> bool:
+    """Drain liveness from the S2 buckets: stale/backlogged claimable rows,
+    expired-undelivered rows, an aged unleased intent, or a stale heartbeat
+    stamp (see ``_heartbeat_fresh`` -- what catches a dead pipeline whose
+    outbox happens to be empty, #122 C4 Option A).
+
+    Deliberately NOT gated: DEAD counts and FAILED rows inside a future
+    backoff. Both are reported, but a dead row is already terminal (alerting
+    owns it) and a backed-off row is a retry in progress; gating on either
+    would degrade deploys for the whole TTL (pinned, plan §5)."""
+    if outbox["claimable_stale"]:
         return False
     limit = getattr(settings, "NOTIFICATION_OUTBOX_DRAIN_BATCH_SIZE", 100)
-    if claimable.count() > limit:
+    if outbox["claimable"] > limit:
+        return False
+    if outbox["expired_undelivered"]:
+        return False
+    if intents["oldest_pending_age_seconds"] > stale_after:
         return False
     return _heartbeat_fresh(now)
 
 
-def notifications_dead_letter_count() -> int:
-    """Dead outbox rows + dead durable intents (issue #110 R3, reported only)."""
-    return (
-        NotificationOutbox.objects.filter(status=NotificationOutbox.Status.DEAD).count()
-        + NotificationIntent.objects.filter(
-            status=NotificationIntent.Status.DEAD
-        ).count()
+# The notification check schema: every key health reports, with the value it
+# takes when the database probe already failed. The DB-up computation starts
+# from this and overwrites, so the two paths can never drift apart.
+_NOTIFICATION_HEALTH_EMPTY = {
+    "notification_outbox_healthy": False,
+    "notification_dead_letters": 0,
+    "notification_dead_letter_outbox": 0,
+    "notification_dead_letter_intents": 0,
+    "notification_pending_intents": 0,
+    "notification_failed_backoff": 0,
+    "notification_expired_undelivered": 0,
+    "notification_oldest_pending_intent_age_seconds": 0,
+}
+
+
+def _notification_health_checks() -> dict:
+    """All notification checks, from two grouped queries plus the heartbeat.
+
+    ``notification_outbox_healthy`` is the only one of these the public probe
+    carries (bool, no counts); the rest are staff-only visibility (#110 S2).
+    """
+    now = timezone.now()
+    stale_after = 5 * _drain_interval_seconds()
+    stale_before = now - timedelta(seconds=stale_after)
+    outbox = _notification_outbox_counts(now, stale_before)
+    intents = _notification_intent_counts(now)
+    checks = dict(_NOTIFICATION_HEALTH_EMPTY)
+    checks.update(
+        notification_outbox_healthy=_notification_pipeline_healthy(
+            now, stale_after, outbox, intents
+        ),
+        # Combined key kept for operators; the split says which store holds them.
+        notification_dead_letters=outbox["dead"] + intents["dead"],
+        notification_dead_letter_outbox=outbox["dead"],
+        notification_dead_letter_intents=intents["dead"],
+        notification_pending_intents=intents["pending"],
+        notification_failed_backoff=outbox["failed_backoff"],
+        notification_expired_undelivered=outbox["expired_undelivered"],
+        notification_oldest_pending_intent_age_seconds=intents[
+            "oldest_pending_age_seconds"
+        ],
     )
+    return checks
 
 
-def notifications_pending_intent_count() -> int:
-    """Pending durable intents awaiting replay (PR194-delta1, reported only)."""
-    return NotificationIntent.objects.filter(
-        status=NotificationIntent.Status.PENDING
-    ).count()
+def _notification_health_unavailable() -> dict:
+    """The notification checks when the database probe already failed: same
+    keys, zeros/false, no second query that would raise the same error."""
+    return dict(_NOTIFICATION_HEALTH_EMPTY)
 
 
 def get_health() -> dict:
@@ -373,15 +458,12 @@ def get_health() -> dict:
     low_stock = 0
     out_of_stock = 0
     threshold = _low_stock_threshold()
-    # Staff-only (not whitelisted public); skipped when DB down, already degraded.
-    checks["notification_outbox_healthy"] = (
-        _notification_pipeline_healthy() if checks["database"] else False
-    )
-    checks["notification_dead_letters"] = (
-        notifications_dead_letter_count() if checks["database"] else 0
-    )
-    checks["notification_pending_intents"] = (
-        notifications_pending_intent_count() if checks["database"] else 0
+    # Staff-only counts; the public probe carries only the healthy bool. Skipped
+    # when DB down, already degraded (same key set, zeros/false).
+    checks.update(
+        _notification_health_checks()
+        if checks["database"]
+        else _notification_health_unavailable()
     )
     if checks["database"]:
         low_stock = (
