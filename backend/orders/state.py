@@ -10,7 +10,7 @@ and views alike."""
 # ``Callable`` is a runtime import, not typing-only: it appears in the
 # module-level annotation below, evaluated at import. ``TYPE_CHECKING`` gates
 # the model reference so this module stays dependency-free.
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -120,6 +120,51 @@ def fulfilment_transition_allowed(old_fulfilment: str, new_fulfilment: str) -> b
     return new_fulfilment == old_fulfilment or new_fulfilment in (
         FULFILMENT_ALLOWED_TRANSITIONS.get(old_fulfilment, set())
     )
+
+
+# The parcel states that mean a parcel has left the store, as the fulfilment
+# aggregate reads them. The shipment vocabulary itself is owned by
+# shipping.models; this is the fulfilment READING of it, and a shipping test
+# pins the two together so a new parcel state cannot silently drop out.
+# ``exception`` is deliberately absent: it can precede dispatch (a label that
+# never left) and is not proof the parcel shipped, so it never counts toward
+# fulfilled on its own.
+PARCEL_DISPATCHED_OR_BEYOND = frozenset({"dispatched", "in_transit", "delivered"})
+
+
+def fulfilment_for_parcels(statuses: Iterable[str]) -> str:
+    """The fulfilment dimension an order's parcels imply, by dispatch count.
+
+    No parcel dispatched-or-beyond -> ``unfulfilled``; some but not all ->
+    ``partially_fulfilled``; every parcel -> ``fulfilled``. A split order is
+    therefore never reported fulfilled on its first dispatched parcel. Pure
+    over the given statuses: callers own the read, this owns the aggregate.
+    """
+    statuses = list(statuses)
+    dispatched = sum(1 for status in statuses if status in PARCEL_DISPATCHED_OR_BEYOND)
+    if not dispatched:
+        return "unfulfilled"
+    if dispatched == len(statuses):
+        return "fulfilled"
+    return "partially_fulfilled"
+
+
+# Rank of the fulfilment dimension, derived from the declared choices so the
+# never-regress merge and the edge table cannot disagree about the order.
+FULFILMENT_RANK = {
+    value: rank for rank, (value, _label) in enumerate(FULFILMENT_STATUS_CHOICES)
+}
+
+
+def max_fulfilment(current: str, proposed: str) -> str:
+    """The further-along of two fulfilment values: the dimension never regresses.
+
+    Parcel events arrive out of order (a returned parcel after a dispatched
+    sibling, a replay, a late label), and the save() edge guard refuses a
+    backwards move, so the aggregate is merged with the stored value by rank
+    rather than written raw.
+    """
+    return max((current, proposed), key=lambda value: FULFILMENT_RANK.get(value, -1))
 
 
 # COD needs a marker on the order so the machine can branch its preconditions;

@@ -11,6 +11,7 @@ from django.test import tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
+from common import models as common_models
 from common.models import AuditEvent
 from common.roles import (
     CAPABILITY_ROLES,
@@ -232,7 +233,7 @@ class AuditEventAuditLogReadTests(ApiTestCase):
     def _record_at(self, when, event_type, actor, detail=None):
         # auto_now_add reads timezone.now(); pinning it stamps one exact
         # instant (append-only rows cannot be backdated afterwards).
-        with mock.patch("django.utils.timezone.now", return_value=when):
+        with mock.patch.object(timezone, "now", return_value=when):
             return AuditEvent.record(event_type, actor=actor, detail=detail or {})
 
     def _page_pks(self, query=""):
@@ -243,8 +244,8 @@ class AuditEventAuditLogReadTests(ApiTestCase):
 
     def test_recorded_event_appears_with_mapped_fields(self):
         actor = make_role_user(ROLE_CATALOGUE, "ledger-scribe")
-        with mock.patch(
-            "common.models.current_request_id", return_value="req-g61-marker"
+        with mock.patch.object(
+            common_models, "current_request_id", return_value="req-g61-marker"
         ):
             event = AuditEvent.record(
                 AuditEvent.EventType.CATALOGUE_CREATED,

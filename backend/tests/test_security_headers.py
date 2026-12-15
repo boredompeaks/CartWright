@@ -65,3 +65,14 @@ class ContentSecurityPolicyTests(TestCase):
         api = self.client.get("/health/")
         self.assertIn("Content-Security-Policy", api.headers)
         self.assertIn("default-src 'self'", api.headers["Content-Security-Policy"])
+
+    def test_csp_is_enforced_never_report_only(self):
+        # Report-Only monitors without blocking; the backend policy is meant to
+        # block, so a switch to the report-only header must fail here.
+        for url in ("/health/", "/admin/login/"):
+            with self.subTest(url=url):
+                response = self.client.get(url)
+                self.assertIn("Content-Security-Policy", response.headers)
+                self.assertNotIn(
+                    "Content-Security-Policy-Report-Only", response.headers
+                )
