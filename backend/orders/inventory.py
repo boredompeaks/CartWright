@@ -8,12 +8,10 @@ CouponUsageExceeded before writing anything, and empties the linked cart only
 past those gates."""
 
 import logging
-import random
-import time
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import OperationalError, transaction
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -26,6 +24,14 @@ from products.models import (
     StockReservation,
 )
 
+# The retry block lived here; it is a leaf now so orders.refunds can import it
+# without importing this module. Re-exported for existing callers/tests.
+from ._deadlock import (  # noqa: F401
+    _DEADLOCK_CODES,
+    SALE_COMMIT_ATTEMPTS,
+    _is_deadlock,
+    with_deadlock_retries,
+)
 from .lifecycle import (
     ORDER_SALE_COMMITTED,
     PAYMENT_CAPTURE_HELD,
@@ -33,6 +39,7 @@ from .lifecycle import (
     emit,
 )
 from .models import Coupon, Order
+from .recorded_refunds import _reconcile_recorded_refunds
 from .state import (
     CAPTURED_SALE_PAYMENT_STATUSES,
     COD_SETTLED_PAYMENT_STATUSES,
@@ -74,60 +81,6 @@ class CouponUsageExceeded(Exception):
         super().__init__(
             f"coupon {coupon_id}: {used_count} of {usage_limit} uses captured"
         )
-
-
-# Bounded sale-commit retries (#115 residual): only a PostgreSQL deadlock or
-# serialization failure is retryable — any other OperationalError propagates.
-SALE_COMMIT_ATTEMPTS = 3
-_DEADLOCK_CODES = frozenset({"40P01", "40001"})
-
-
-def _is_deadlock(exc):
-    cause = getattr(exc, "__cause__", None)
-    pgcode = getattr(exc, "pgcode", None) or getattr(cause, "pgcode", None)
-    if pgcode in _DEADLOCK_CODES:
-        return True
-    text = str(exc).lower()
-    return "deadlock" in text or "40p01" in text or "40001" in text
-
-
-def with_deadlock_retries(fn, /, *args, attempts=SALE_COMMIT_ATTEMPTS, **kwargs):
-    """Run ``fn(*args, **kwargs)``; on a PG deadlock, retry with backoff.
-
-    The sale writer runs under its own savepoint, so a deadlocked attempt
-    rolls back before this retry and the captured-state guard keeps a
-    successful retry a single sale. Non-deadlock errors propagate untouched.
-    """
-    for attempt in range(attempts):
-        try:
-            return fn(*args, **kwargs)
-        except OperationalError as exc:
-            if not _is_deadlock(exc):
-                raise
-            if attempt == attempts - 1:
-                # Exhaustion is the signal: transients were absorbed above.
-                # Logged at ERROR with no exc_info, so Sentry's logging
-                # integration reports it (an OperationalError exc_info
-                # would be denylisted in common.sentry) without turning
-                # every DB-outage OperationalError into an event.
-                subject_pk = getattr(args[0], "pk", None) if args else None
-                logger.error(
-                    "Sale commit deadlock retries exhausted for %s "
-                    "subject=%s after %s attempt(s): %s",
-                    getattr(fn, "__name__", "callable"),
-                    subject_pk,
-                    attempts,
-                    exc,
-                )
-                raise
-            delay = 0.05 * (2**attempt) * (0.5 + random.random())
-            logger.info(
-                "Sale commit deadlocked (attempt %s/%s); retrying in %.3fs",
-                attempt + 1,
-                attempts,
-                delay,
-            )
-            time.sleep(delay)
 
 
 def coupon_hold_cutoff():
@@ -586,8 +539,7 @@ def bind_held_capture(order, *, gateway_payment_id, amount_minor, source):
     ``settlement="held_for_refund"`` beside this bind; ``source`` names the
     refusing surface for the log line. Refunds recorded before the payment
     was bound are reconciled here, inside the same transaction, via the
-    webhook module's reconciler (imported lazily: this module is imported
-    by that one).
+    reconciler in the recorded-refunds leaf this module imports at top.
     """
     order.payment_status = PAYMENT_CAPTURED
     order.razorpay_payment_id = gateway_payment_id
@@ -612,8 +564,6 @@ def bind_held_capture(order, *, gateway_payment_id, amount_minor, source):
         source,
         gateway_payment_id,
     )
-    from .webhooks import _reconcile_recorded_refunds
-
     _reconcile_recorded_refunds(order, gateway_payment_id)
     emit(
         PAYMENT_CAPTURE_HELD,

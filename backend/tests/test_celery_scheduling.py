@@ -413,6 +413,7 @@ class ConvertedCallSiteSchedulerTests(ApiTestCase):
             self._production_callers_of("enqueue_durable"),
             [
                 "orders/events.py",
+                "orders/recorded_refunds.py",
                 "orders/refunds.py",
                 "orders/returns.py",
                 "orders/views/guest_claim.py",
