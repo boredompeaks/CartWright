@@ -10,7 +10,12 @@ excluded as non-runtime edges. Two literal counts are pinned:
   Update the literal in the same PR that breaks a cycle.
 
 Slice 1 (ops hoists) removes function-level edges that were in no SCC,
-so both counts are unchanged from the pre-slice tree.
+so both counts are unchanged from the pre-slice tree. Slice 3 (common core
+cycle, plan §4.1) breaks the 7-module SCC A down to the products pair
+{products.models, products.notifications}: the count stays 4 until slice 4
+(plan §4.3) breaks that pair. Slice 4 (products restock) removes the last
+SCC A edges, leaving only SCCs B, C and D (orders inventory/webhooks/refunds,
+shipping lifecycle/tasks, held-auto-refund/tasks): the count falls to 3.
 """
 
 import ast
@@ -171,6 +176,6 @@ class ImportGraphTests(SimpleTestCase):
         )
         self.assertEqual(
             _scc_count(universe, top_plus_func),
-            4,
+            3,
             "update only in a #70 slice PR that breaks a cycle",
         )

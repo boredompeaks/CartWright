@@ -199,11 +199,10 @@ def admin_order_fulfill(request, order_id):
 
         previous_status = order.status
         order.status = target
-        # Fulfilment dimension rides the transition, in a second
-        # same-transaction write to the already-locked row.
+        # Fulfilment dimension rides the transition in the SAME UPDATE: the
+        # edge check sees the final tuple and no split row is ever persisted.
         order.fulfilment_status = fulfilment_for_status(target)
-        order.save(update_fields=["status"])
-        order.save(update_fields=["fulfilment_status"])
+        order.save(update_fields=["status", "fulfilment_status", "updated_at"])
         # Audit row lands in the same transaction, so a rolled-back fulfil
         # leaves no phantom event.
         OrderStatusEvent.objects.create(
@@ -344,10 +343,11 @@ def admin_order_cancel(request, order_id):
         previous_status = order.status
         order.status = "cancelled"
         order.cancelled_at = order.cancelled_at or timezone.now()
-        # Fulfilment dimension rides the cancel transition.
+        # Fulfilment dimension rides the cancel transition in the SAME UPDATE.
         order.fulfilment_status = fulfilment_for_status("cancelled")
-        order.save(update_fields=["status", "cancelled_at"])
-        order.save(update_fields=["fulfilment_status"])
+        order.save(
+            update_fields=["status", "cancelled_at", "fulfilment_status", "updated_at"]
+        )
         # Audit row lands in this transaction; the replay above returns before
         # it, so a re-cancel never appends a second event.
         OrderStatusEvent.objects.create(
