@@ -853,6 +853,93 @@ class HeldAutoRefundTests(WebhookTestCase):
         audit = AuditEvent.objects.get(event_type="payment.held_refund_narrowed")
         self.assertEqual(audit.detail["narrowed_amount"], "900.50")
 
+    def test_narrowing_skips_a_failed_row_with_another_failure_code(self):
+        # Only a definitive provider refusal is safe to resize.
+        from common.models import AuditEvent
+        from orders import held_auto_refund
+
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("200.00"),
+            reason="Early partial",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_OTHERCODE",
+        )
+        refund = Refund.objects.create(
+            order=order,
+            amount=Decimal("1200.50"),
+            reason="Held capture auto-refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.SETTLE_OVERDRAWN,
+            idempotency_key=f"held-capture-{order.pk}-pay_TEST9",
+        )
+
+        held_auto_refund._narrow_refused_intent(refund.pk, order.pk, "pay_TEST9")
+
+        refund.refresh_from_db()
+        self.assertEqual(refund.amount, Decimal("1200.50"))
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type="payment.held_refund_narrowed"
+            ).exists()
+        )
+
+    def test_narrowing_handles_a_one_unit_remainder(self):
+        # A sub-one-currency-unit remainder is still money to send.
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("1199.50"),
+            reason="Early partial",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_NEARLY",
+        )
+        intent = Refund.objects.create(
+            order=order,
+            amount=Decimal("1200.50"),
+            reason="Held capture auto-refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.PROVIDER_REFUSED,
+            idempotency_key=f"held-capture-{order.pk}-pay_TEST9",
+        )
+
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            self._drain(order.pk)
+
+        intent.refresh_from_db()
+        self.assertEqual(intent.amount, Decimal("1.00"))
+        self.assertEqual(intent.status, Refund.Status.PROCESSED)
+        self.assertEqual(CountingAdapter.create_calls()[0][2], 100)
+
+    def test_heal_sweep_continues_after_a_swept_row(self):
+        from io import StringIO
+
+        from orders import held_auto_refund
+
+        swept = self._stamped_held_order("pay_SWP1", "held-swept")
+        heals = self._stamped_held_order("pay_NEW4", "held-heals4")
+        real = held_auto_refund._reserve_held_intent
+
+        def fake(order_pk, gateway):
+            if order_pk == swept.pk:
+                raise ValueError("swept")
+            return real(order_pk, gateway)
+
+        with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
+            with patch.object(
+                held_auto_refund, "_reserve_held_intent", side_effect=fake
+            ):
+                with self._capture_enqueue():
+                    call_command("reconcile_held_capture_refunds", stdout=StringIO())
+
+        self.assertTrue(Refund.objects.filter(order=heals).exists())
+        self.assertEqual(self.enqueued, [(heals.pk, "pay_NEW4")])
+
     def test_narrowing_skips_an_exact_fit_intent(self):
         # amount == remaining needs no resize: no audit, straight to send.
         from common.models import AuditEvent
