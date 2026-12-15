@@ -115,6 +115,67 @@ keys is still refused by name. So neither file can drift back into an
 unbuildable image or a crash-looping container without a red test, and the
 production guard cannot be quietly weakened from the deployment side.
 
+### Database connections and session timeouts (#63)
+
+Every app service (backend, worker, beat) opens pooled Django connections
+with **`CONN_MAX_AGE`: 60** seconds and **`CONN_HEALTH_CHECKS`: `True`** by
+default (`DB_CONN_MAX_AGE` / `DB_CONN_HEALTH_CHECKS` override; `0` is
+Django's close-per-request, a malformed int falls back to 60). Compose pins
+the same defaults on all three services, so a deployment that sets
+neither name in the repo-root `.env` still runs 60 / `true`; that is the
+value in force in local, CI, staging and production alike, because none
+of those environments sets the names in committed files.
+
+The Postgres **session** timeouts are a different thing, and the honest
+per-environment statement is that **this repository sets none of them
+anywhere** — not `settings.py`, not compose, not the build layer:
+
+| Setting | Committed value in every environment | How an environment could set it |
+| --- | --- | --- |
+| `lock_timeout` | unset → server default (`0` = no timeout on a stock Postgres) | `DATABASE_URL` `?options=-c lock_timeout=…` |
+| `statement_timeout` | unset → server default (`0` on stock) | `?options=-c statement_timeout=…` |
+| `idle_in_transaction_session_timeout` | unset → server default (`0` on stock) | `?options=-c idle_in_transaction_session_timeout=…` |
+
+Compose's `DATABASE_URL` anchor carries only `sslmode=disable`, and CI's
+and the local test `DATABASE_URL` carry no `options` pair, so 0 is the
+value actually in force for those; a staging/production host whose
+repo-root `.env` overrides `DATABASE_URL` with `-c` pairs runs *those*
+values instead — record them here when you set them, per environment, or
+nobody can confirm them (that confirmation gap is #63). Two traps, both
+probed live: a bare `?lock_timeout=5000` is forwarded into `OPTIONS` by
+`settings.py` but psycopg rejects it at connect (`invalid connection
+option`) — only the `?options=-c …` form reaches the server (URL-encode
+it, see `backend/.env.example`); and `SET LOCAL lock_timeout` inside
+backup/migration code is per-transaction, not a session value.
+
+Verify on a live connection (`manage.py shell`):
+
+```python
+from django.db import connection
+with connection.cursor() as cursor:
+    for name in ("lock_timeout", "statement_timeout",
+                 "idle_in_transaction_session_timeout"):
+        cursor.execute(f"SHOW {name}")
+        print(name, cursor.fetchone()[0])
+```
+
+`DatabaseSessionTimeoutSmokeTests` runs exactly this check in the suite
+(skipped on sqlite, which has no such settings): it asserts each `SHOW`
+value equals the `-c` value its `DATABASE_URL` supplied, or the
+documented server default `0` when none was supplied.
+
+Django **session/cookie ages** are the same in every environment because
+`settings.py` sets neither: **`SESSION_COOKIE_AGE` 1209600** (two weeks,
+Django's default; `SESSION_EXPIRE_AT_BROWSER_CLOSE` is `False`, so the
+age governs) and **`CSRF_COOKIE_AGE` 31449600** (52 weeks, Django's
+default), probed on the pinned Django. Setting those env names changes
+nothing until `settings.py` reads them. The sign-in lifetimes that do
+read env are the JWT pair: access 900s and refresh 604800s (seven days;
+the refresh cookie's `Max-Age` is synced to it), rotatable/revocable per
+`backend/.env.example`. `DatabaseConnectionContractTests` pins every
+literal in this section against compose, the boot env and this file, so
+changing a value without updating its pin fails the deployment contract.
+
 ## Non-production data: the controlled process (SPEC-22-09, closes R-22.4)
 
 The staging contract above says the staging database is "restored from a

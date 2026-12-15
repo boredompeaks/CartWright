@@ -1318,6 +1318,101 @@ class TlsHardeningDeployContractTests(SimpleTestCase):
         self.assertIn("NAIVE 301", res.stdout)
 
 
+class DatabaseConnectionContractTests(SimpleTestCase):
+    # #63: connections are bounded and health-checked in every deployed
+    # environment, and the session/cookie timeouts in force are documented
+    # with their real (probed) values. Every expected value below is a
+    # hand-written literal -- never derived from config.settings at import --
+    # so the pin fails if settings, compose or the docs drift from it.
+    CONNECTION_KEYS = ("DB_CONN_MAX_AGE", "DB_CONN_HEALTH_CHECKS")
+
+    def setUp(self):
+        self.environment = compose_backend_environment()
+        self.text = read(COMPOSE)
+
+    def compose_default(self, key):
+        value = self.environment[key].strip()
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1]
+        match = re.match(r"^\$\{" + key + r":-([^}]*)\}$", value)
+        assert match, f"{key} is not a defaulted pass-through: {value!r}"
+        return match.group(1)
+
+    def test_every_app_service_pins_connection_age_and_health_checks(self):
+        # backend, worker and beat all open database connections; the
+        # literal defaults are the oracle, on all three services.
+        self.assertEqual(
+            self.text.count('DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE:-60}"'), 3
+        )
+        self.assertEqual(
+            self.text.count('DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS:-true}"'),
+            3,
+        )
+        self.assertEqual(self.compose_default("DB_CONN_MAX_AGE"), "60")
+        self.assertEqual(self.compose_default("DB_CONN_HEALTH_CHECKS"), "true")
+
+    def test_compose_connection_defaults_boot_to_the_documented_values(self):
+        defaults = {key: self.compose_default(key) for key in self.CONNECTION_KEYS}
+        snippet = (
+            "import config.settings as s;"
+            "from django.conf import settings as ds;"
+            "d = s.DATABASES['default'];"
+            "print('CONN', repr(d['CONN_MAX_AGE']), repr(d['CONN_HEALTH_CHECKS']));"
+            # Unset in config.settings: only the LazySettings global
+            # fallback carries these, which is exactly the point.
+            "print('SESSION_AGE', ds.SESSION_COOKIE_AGE);"
+            "print('CSRF_AGE', ds.CSRF_COOKIE_AGE);"
+            "print('EXPIRE_AT_CLOSE', ds.SESSION_EXPIRE_AT_BROWSER_CLOSE)"
+        )
+        res = run_settings_import(
+            {
+                "DJANGO_SECRET_KEY": "x" * 50,
+                "DJANGO_ENV": "production",
+                "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
+                "DJANGO_ALLOWED_HOSTS": "shop.example.test",
+                "CSRF_TRUSTED_ORIGINS": "https://shop.example.test",
+                **defaults,
+                **TOTP_ENV,
+            },
+            snippet=snippet,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("CONN 60 True", res.stdout)
+        # Unset in settings.py: Django's own defaults, probed on the pinned
+        # Django (1209600 = 2 weeks; 31449600 = 52 weeks).
+        self.assertIn("SESSION_AGE 1209600", res.stdout)
+        self.assertIn("CSRF_AGE 31449600", res.stdout)
+        self.assertIn("EXPIRE_AT_CLOSE False", res.stdout)
+
+    def test_runbook_documents_the_timeout_values_in_force_per_environment(self):
+        runbook = read(RUNBOOK)
+        for token in (
+            "`CONN_MAX_AGE`: 60",
+            "`CONN_HEALTH_CHECKS`: `True`",
+            "lock_timeout",
+            "statement_timeout",
+            "idle_in_transaction_session_timeout",
+            "`SESSION_COOKIE_AGE` 1209600",
+            "`CSRF_COOKIE_AGE` 31449600",
+            "604800",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, runbook)
+
+    def test_env_example_documents_the_timeout_values(self):
+        example = read("backend/.env.example")
+        for token in (
+            "DB_CONN_MAX_AGE=60",
+            "lock_timeout",
+            "statement_timeout",
+            "idle_in_transaction_session_timeout",
+            "1209600",
+            "31449600",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, example)
+
+
 class ComposeRuntimeEnvContractTests(SimpleTestCase):
     def setUp(self):
         self.environment = compose_backend_environment()
