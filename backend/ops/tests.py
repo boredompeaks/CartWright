@@ -11,9 +11,9 @@ from django.contrib.auth.models import User
 from django.core.checks import run_checks
 from django.core.management import call_command
 from django.core.management.base import SystemCheckError
-from django.db import models
+from django.db import connection, models
 from django.template import RequestContext, Template
-from django.test import TestCase, override_settings, tag
+from django.test import TestCase, TransactionTestCase, override_settings, tag
 from django.test.client import RequestFactory
 from django.utils import timezone
 
@@ -190,6 +190,68 @@ class HealthEndpointTests(ApiTestCase):
         staff = get_health()
         self.assertFalse(staff["checks"]["notification_outbox_healthy"])
 
+    def test_health_ok_for_minute_cron_with_short_celery_interval(self):
+        # PR280-devin finding 2: cron drains every minute, but the Celery
+        # interval is configured at 10s. A stamp 59s old is a healthy
+        # minute-cron pipeline (the next drain is due within a second);
+        # five Celery ticks (50s) would 503 between successful drains, so
+        # the declared cron cadence governs the expiry (5 * 60s).
+        self._stamp_drain(seconds_ago=59)
+        with override_settings(
+            CELERY_BEAT_DRAIN_OUTBOX_SECONDS=10,
+            NOTIFICATION_DRAIN_INTERVAL_SECONDS=60,
+        ):
+            res = self.client.get("/health/")
+            staff = get_health()
+        self.assertEqual(res.status_code, 200, res.json())
+        self.assertEqual(res.json()["status"], "ok")
+        self.assertTrue(staff["checks"]["notification_outbox_healthy"])
+
+    def test_health_degraded_when_stamp_older_than_five_cron_intervals(self):
+        # The declared cadence is a window, not a blanket pass: five missed
+        # minute-cron drains (301s) still degrade even with celery=10 set.
+        self._stamp_drain(seconds_ago=301)
+        with override_settings(
+            CELERY_BEAT_DRAIN_OUTBOX_SECONDS=10,
+            NOTIFICATION_DRAIN_INTERVAL_SECONDS=60,
+        ):
+            data = get_health()
+        self.assertEqual(data["status"], "degraded")
+        self.assertFalse(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_degraded_when_stamp_older_than_five_celery_ticks_by_default(
+        self,
+    ):
+        # PR280-devin finding 2, Celery side preserved: with no declared
+        # cadence the expiry stays five beat ticks of the configured
+        # Celery interval (5 * 10s), so 55s without a stamp degrades.
+        self._stamp_drain(seconds_ago=55)
+        with override_settings(
+            CELERY_BEAT_DRAIN_OUTBOX_SECONDS=10,
+            NOTIFICATION_DRAIN_INTERVAL_SECONDS=None,
+        ):
+            data = get_health()
+        self.assertEqual(data["status"], "degraded")
+        self.assertFalse(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_propagates_unrelated_heartbeat_query_errors(self):
+        # PR280-devin finding 1, narrowness: only a confirmed missing
+        # heartbeat table takes the compatibility fallback; an unrelated
+        # database error stays loud instead of reading healthy.
+        from unittest.mock import patch
+
+        from django.db import OperationalError
+
+        from common.models import NotificationDrainHeartbeat
+
+        with patch.object(
+            NotificationDrainHeartbeat,
+            "last_stamped_at",
+            side_effect=OperationalError("connection lost"),
+        ):
+            with self.assertRaises(OperationalError):
+                get_health()
+
     def test_health_degraded_when_stamp_fresh_but_backlog_exceeds_one_batch(self):
         # A fresh stamp proves the drain runs; it must not mask a backlog
         # larger than one pass can claim (existing behavior kept).
@@ -297,6 +359,38 @@ class HealthEndpointTests(ApiTestCase):
                 with override_settings(RAZORPAY_KEY_ID=key or None):
                     data = get_health()
                 self.assertEqual(data["checks"]["razorpay_mode"], expected)
+
+
+@tag("ops")
+class HealthEndpointPreHeartbeatSchemaTests(TransactionTestCase):
+    """PR280-devin finding 1: a DB migrated only through common.0019 has
+    neither the heartbeat table nor its migration record."""
+
+    def _migrate(self, targets):
+        from django.db.migrations.executor import MigrationExecutor
+
+        MigrationExecutor(connection).migrate(targets)
+
+    def _leaves(self):
+        from django.db.migrations.executor import MigrationExecutor
+
+        return MigrationExecutor(connection).loader.graph.leaf_nodes()
+
+    def test_health_view_ok_on_pre_heartbeat_schema(self):
+        # Previous schema (common at 0019), empty outbox, actual /health/
+        # view: the pre-heartbeat empty-is-healthy fallback must answer
+        # 200 ok, not 500 on the missing heartbeat table. Fails on main
+        # (ProgrammingError: relation does not exist) by construction.
+        from common.models import NotificationOutbox
+
+        try:
+            self._migrate([("common", "0019_notificationintent_claimed_until")])
+            self.assertEqual(NotificationOutbox.objects.count(), 0)
+            res = self.client.get("/health/")
+        finally:
+            self._migrate(self._leaves())
+        self.assertEqual(res.status_code, 200, res.content[:200])
+        self.assertEqual(res.json()["status"], "ok")
 
 
 @tag("ops")
