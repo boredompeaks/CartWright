@@ -612,9 +612,10 @@ def bind_held_capture(order, *, gateway_payment_id, amount_minor, source):
         source,
         gateway_payment_id,
     )
-    from .webhooks import _reconcile_recorded_refunds
+    from .webhooks import _reconcile_after_commit, _reconcile_recorded_refunds
 
     _reconcile_recorded_refunds(order, gateway_payment_id)
+    _reconcile_after_commit(gateway_payment_id)
     emit(
         PAYMENT_CAPTURE_HELD,
         LifecycleEvent(

@@ -593,6 +593,7 @@ def _apply_captured(event, body):
             # The capture fact is a duplicate, but a refund recorded before
             # any capture bound this payment may still be unreconciled.
             _reconcile_recorded_refunds(order, gateway_payment_id)
+            _reconcile_after_commit(gateway_payment_id)
             return PaymentEvent.Outcome.REFUSED
 
         if not transition_allowed(order.status, target_status) or (
@@ -803,6 +804,7 @@ def _apply_captured(event, body):
         # capture transaction, so the refundable balance is already true
         # when the next writer (a return approval) reads it.
         _reconcile_recorded_refunds(order, gateway_payment_id)
+        _reconcile_after_commit(gateway_payment_id)
 
     return PaymentEvent.Outcome.APPLIED
 
@@ -1012,6 +1014,42 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
             order.save(update_fields=payment_fields)
 
 
+def _reconcile_bound_refunds(gateway_payment_id):
+    """Reconcile recorded refunds for a payment in its own transaction.
+
+    Runnable from ``transaction.on_commit``: after a commit there is no
+    surrounding transaction or order lock, so this opens both and reads the
+    committed state the in-transaction reconcile could not see.
+    """
+    if not gateway_payment_id:
+        return
+    with transaction.atomic():
+        order = (
+            Order.objects.select_for_update()
+            .filter(razorpay_payment_id=gateway_payment_id)
+            .first()
+        )
+        if order is not None:
+            _reconcile_recorded_refunds(order, gateway_payment_id)
+
+
+def _reconcile_after_commit(gateway_payment_id):
+    """Schedule a post-commit reconcile of a payment's recorded refunds.
+
+    The in-transaction reconcile runs under the bind's order lock, but a
+    refund delivery that has looked up its order (not bound yet) keeps its
+    event row uncommitted; if it commits after that reconcile, its refund is
+    left bare and no capture write ever revisits it (Devin #299). The refund
+    delivery schedules this same callback after its own commit, so whichever
+    of the bind and the refund commits last reconciles against the other's
+    committed row -- and a redelivery of either event heals what a crash
+    between commit and callback would leave.
+    """
+    if not gateway_payment_id:
+        return
+    transaction.on_commit(lambda: _reconcile_bound_refunds(gateway_payment_id))
+
+
 def _apply_refunded(event, body):
     """Record a provider refund and move the order's refund dimension.
 
@@ -1063,6 +1101,12 @@ def _apply_refunded(event, body):
                 gateway_payment_id,
                 gateway_refund_id,
             )
+            # A capture bind may be racing this delivery: it can commit after
+            # this lookup but before this event commits, and its reconcile
+            # then cannot see the uncommitted row. Reconcile once committed;
+            # the bind schedules the same callback, so the last commit sees
+            # the other side (Devin #299).
+            _reconcile_after_commit(event.gateway_payment_id)
             return PaymentEvent.Outcome.RECORDED
 
         # C6 (mirror of the capture currency gate): a present entity
@@ -1175,33 +1219,44 @@ def replay_recorded_event(event):
     already applied or refused is left as it is. The stored payload is the
     authority, so the caller supplies none.
     """
+    heal_payment_id = ""
     with transaction.atomic():
         locked = PaymentEvent.objects.select_for_update().get(pk=event.pk)
         if locked.outcome != PaymentEvent.Outcome.RECORDED:
-            return locked.outcome
-        payload = locked.payload
-        if locked.event_type == WEBHOOK_EVENT_CAPTURED:
-            # Pre-C4 skeleton payloads (oversized deliveries stored before
-            # status joined _SKELETON_ENTITY_FIELDS) carry no entity status.
-            # They were signature-verified and passed every other capture
-            # gate before the maintenance deferral, so on REPLAY ONLY a
-            # missing status reads as the captured it was validated as; a
-            # live delivery without status still refuses in _apply_captured.
-            entity = _entity(payload, "payment")
-            if entity and "status" not in entity:
-                payload = {
-                    **payload,
-                    "payload": {
-                        **payload.get("payload", {}),
-                        "payment": {
-                            **payload["payload"]["payment"],
-                            "entity": {**entity, "status": "captured"},
+            # A redelivery of a terminal capture is still the provider's
+            # durable evidence that this payment was captured: heal a refund
+            # recorded bare while the bind was in flight (Devin #299). Done
+            # below, after this event row lock is released.
+            if locked.event_type == WEBHOOK_EVENT_CAPTURED:
+                heal_payment_id = locked.gateway_payment_id
+        else:
+            payload = locked.payload
+            if locked.event_type == WEBHOOK_EVENT_CAPTURED:
+                # Pre-C4 skeleton payloads (oversized deliveries stored before
+                # status joined _SKELETON_ENTITY_FIELDS) carry no entity status.
+                # They were signature-verified and passed every other capture
+                # gate before the maintenance deferral, so on REPLAY ONLY a
+                # missing status reads as the captured it was validated as; a
+                # live delivery without status still refuses in _apply_captured.
+                entity = _entity(payload, "payment")
+                if entity and "status" not in entity:
+                    payload = {
+                        **payload,
+                        "payload": {
+                            **payload.get("payload", {}),
+                            "payment": {
+                                **payload["payload"]["payment"],
+                                "entity": {**entity, "status": "captured"},
+                            },
                         },
-                    },
-                }
-        locked.outcome = _apply_event(locked, payload)
-        locked.save(update_fields=["outcome", "order", "amount", "gateway_payment_id"])
-        return locked.outcome
+                    }
+            locked.outcome = _apply_event(locked, payload)
+            locked.save(
+                update_fields=["outcome", "order", "amount", "gateway_payment_id"]
+            )
+    if heal_payment_id:
+        _reconcile_bound_refunds(heal_payment_id)
+    return locked.outcome
 
 
 _RAZORPAY_WEBHOOK_REQUEST = inline_serializer(
