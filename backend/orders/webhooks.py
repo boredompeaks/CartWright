@@ -234,9 +234,11 @@ def _minimised_payload(body):
                 continue
             if isinstance(value, str):
                 kept[field] = value[:100]
-            elif isinstance(value, bool) or isinstance(value, (dict, list)):
-                continue
-            elif isinstance(value, int) and not -(10**18) < value < 10**18:
+            elif (
+                type(value) is bool
+                or isinstance(value, (dict, list))
+                or (isinstance(value, int) and not -(10**18) < value < 10**18)
+            ):
                 continue
             elif isinstance(value, (int, float)):
                 kept[field] = value
