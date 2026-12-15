@@ -520,7 +520,7 @@ def _apply_captured(event, body):
         # entity itself must say "captured" (authorized/failed/etc. move no
         # sale and commit no stock).
         entity_status = payment.get("status")
-        if entity_status != "captured":
+        if entity_status != PAYMENT_CAPTURED:
             logger.warning(
                 "Payment webhook %s: payment entity status %r is not "
                 "'captured' for order %s; nothing applied",
@@ -534,7 +534,7 @@ def _apply_captured(event, body):
                 detail={
                     "event_id": event.event_id,
                     "entity_status": entity_status,
-                    "expected_status": "captured",
+                    "expected_status": PAYMENT_CAPTURED,
                 },
             )
             return PaymentEvent.Outcome.REFUSED

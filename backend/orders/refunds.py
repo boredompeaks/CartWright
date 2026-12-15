@@ -86,6 +86,7 @@ from .provider import (
 from .state import (
     COD_PAYMENT_STATUSES,
     PAYMENT_METHOD_COD,
+    REFUND_TARGET_PAYMENT_STATUSES,
     payment_transition_allowed,
 )
 
@@ -484,7 +485,7 @@ def reserve_refund(
         # they are refused before anything is written.
         if not any(
             payment_transition_allowed(order.payment_status, target)
-            for target in ("refunded", "partially_refunded")
+            for target in REFUND_TARGET_PAYMENT_STATUSES
         ):
             raise RefundRefused(
                 f"Order payment is '{order.payment_status}'; "

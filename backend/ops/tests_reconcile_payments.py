@@ -28,6 +28,7 @@ from django.utils import timezone
 from common.testing import ApiTestCase
 from ops.management.commands import reconcile_payments as command_module
 from orders.models import Order, Refund
+from orders.state import CAPTURED_SALE_PAYMENT_STATUSES
 from orders.webhooks import CAPTURED_PAYMENT_STATES
 
 
@@ -137,9 +138,25 @@ class CapturedVocabularyTests(ReconcilePaymentsBase):
         # knows which payment states mean "the money is in", and this command
         # must not hold a narrower answer -- a narrower one reports every
         # refunded gateway payment as a capture the provider never made.
+        # Hand-written literal AND value-equality, never identity: the gateway
+        # set stays provider-side (#66 S1 pins it, does not alias it to the
+        # local captured-sale constant), so a machine edit on either side
+        # fails here rather than silently moving both.
+        self.assertEqual(
+            command_module.GATEWAY_CAPTURED_STATUSES,
+            frozenset({"captured", "partially_refunded", "refunded"}),
+        )
         self.assertEqual(
             command_module.GATEWAY_CAPTURED_STATUSES,
             frozenset(CAPTURED_PAYMENT_STATES),
+        )
+        self.assertEqual(
+            set(command_module.GATEWAY_CAPTURED_STATUSES),
+            set(CAPTURED_SALE_PAYMENT_STATUSES),
+        )
+        self.assertIsNot(
+            command_module.GATEWAY_CAPTURED_STATUSES,
+            CAPTURED_SALE_PAYMENT_STATUSES,
         )
 
 
