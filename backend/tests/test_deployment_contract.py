@@ -345,6 +345,38 @@ class ReleaseScriptTests(SimpleTestCase):
             uat.index("run_manage migrate --noinput"),
         )
 
+    def test_totp_backfill_runs_after_migrate_fail_loud_in_both_release_scripts(self):
+        # #122 S1/C2: a deploy must never leave legacy plaintext TOTP secrets
+        # readable after migrate. The backfill is a plain management call
+        # between migrate and collectstatic in both release scripts (exact
+        # line, so no `|| true`/`if !` swallowing can hide on it), under
+        # `set -euo pipefail`, so a failure aborts before collectstatic.
+        uat = "\n".join(code_lines(read("scripts/release-uat.sh")))
+        self.assertIn("set -euo pipefail", uat)
+        for code, backfill, migrate, collectstatic in (
+            (
+                self.code,
+                "manage backfill_totp_encryption",
+                "manage migrate --noinput",
+                "manage collectstatic --noinput",
+            ),
+            (
+                uat,
+                "run_manage backfill_totp_encryption",
+                "run_manage migrate --noinput",
+                "run_manage collectstatic --noinput",
+            ),
+        ):
+            with self.subTest(backfill=backfill):
+                lines = [
+                    line.strip()
+                    for line in code.splitlines()
+                    if line.strip().startswith(backfill)
+                ]
+                self.assertEqual(lines, [backfill])
+                self.assertLess(code.index(migrate), code.index(backfill))
+                self.assertLess(code.index(backfill), code.index(collectstatic))
+
     def test_management_commands_run_on_the_released_image(self):
         self.assertIn('compose run --rm -T "$SERVICE" python manage.py', self.code)
 
