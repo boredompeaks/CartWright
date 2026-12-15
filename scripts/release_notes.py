@@ -505,14 +505,35 @@ def last_tag(to: str, repo_root: Path) -> str | None:
     return output or None
 
 
+def _merge_carries_own_change(sha: str, repo_root: Path) -> bool:
+    """Whether ``sha`` or a merge it promoted added content no parent has.
+
+    A conflict resolution lives only in the merge commit: it is in neither
+    parent's diff and in no non-merge commit, so ownership of the commits a
+    promotion brought cannot represent it. The combined diff (``--cc``)
+    prints exactly the lines that differ from every parent, so empty output
+    means the merge is a pure promotion.
+    """
+    history = _git(["rev-list", "--merges", f"{sha}^2", "--not", f"{sha}^1"], repo_root)
+    for merge_sha in [sha, *history.split()]:
+        if _git(
+            ["show", "--cc", "--format=", merge_sha], repo_root, check=False
+        ).strip():
+            return True
+    return False
+
+
 def collect_commits(
     since: str | None, to: str, repo_root: Path
 ) -> tuple[list[Commit], tuple[str, ...]]:
-    """Non-merge commits in ``since..to``, annotated with their PR numbers.
+    """Commits in ``since..to``, annotated with their PR numbers.
 
-    A merge commit's PR commits are exactly ``merge^2 --not merge^1``, so the
-    annotation is exact even when the branch commits never mention ``#N``
-    (issue references in this repository are not PR references).
+    Non-merge commits are the changes; a merge commit's PR commits are
+    exactly ``merge^2 --not merge^1``, so the annotation is exact even when
+    the branch commits never mention ``#N`` (issue references in this
+    repository are not PR references). A merge that added a change of its own
+    (a conflict resolution) is also returned, as a commit of its PR, so that
+    change cannot vanish from the notes.
 
     Also returns every commit SHA in the range (merge commits included): the
     caller needs it to prove that a PR's merge or squash commit really is in
@@ -531,6 +552,7 @@ def collect_commits(
         sha, subject, body = record.split("\x1f", 2)
         commits.append(Commit(sha=sha, subject=subject, body=body.strip()))
     merge_shas: list[str] = []
+    merge_only: list[Commit] = []
     pr_by_sha: dict[str, int] = {}
     merges = _git(["log", "--merges", "--format=%H%x1f%P%x1f%s", range_spec], repo_root)
     for line in merges.splitlines():
@@ -547,7 +569,12 @@ def collect_commits(
         )
         for owned_sha in owned.split():
             pr_by_sha[owned_sha] = number
+        if _merge_carries_own_change(sha, repo_root):
+            # PR303-devin-delta1: the resolution is this PR's change even
+            # though no non-merge commit carries it.
+            merge_only.append(Commit(sha=sha, subject=subject, pr=number))
     annotated = [replace(commit, pr=pr_by_sha.get(commit.sha)) for commit in commits]
+    annotated.extend(merge_only)
     range_shas = tuple(commit.sha for commit in commits) + tuple(merge_shas)
     return annotated, range_shas
 

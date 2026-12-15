@@ -632,6 +632,91 @@ class GitIntegrationTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(rn.main([*args, "--strict"]), 1)
 
+    def test_conflict_resolution_merge_is_rendered_once(self):
+        # PR303-devin-delta1: a conflict resolution exists only in the merge
+        # commit, so the promotion must keep its note instead of being
+        # suppressed as a pure promotion - and it must render only once.
+        (self.root / "checkout.py").write_text("base\n", encoding="utf-8")
+        self.git("add", "checkout.py")
+        self.git("commit", "-m", "chore: base")
+        self.git("tag", "-a", "v1.0.0", "-m", "v1.0.0")
+
+        (self.root / "checkout.py").write_text("retry\n", encoding="utf-8")
+        self.git("commit", "-am", "fix: retry checkout (#50)")
+        retry = self.git("rev-parse", "HEAD").strip()
+
+        self.git("checkout", "-b", "integration", "v1.0.0")
+        (self.root / "checkout.py").write_text("checkout\n", encoding="utf-8")
+        self.git("commit", "-am", "fix: checkout (#42)")
+        checkout = self.git("rev-parse", "HEAD").strip()
+
+        # main into integration: the conflict is resolved only in the merge.
+        subprocess.run(
+            ["git", "merge", "main"], cwd=self.root, capture_output=True, check=False
+        )
+        (self.root / "checkout.py").write_text("checkout+retry\n", encoding="utf-8")
+        self.git("add", "checkout.py")
+        self.git("commit", "--no-edit")
+
+        self.git("checkout", "main")
+        self.git(
+            "merge",
+            "--no-ff",
+            "integration",
+            "-m",
+            "Merge pull request #100 from boredompeaks/integration",
+        )
+        promotion = self.git("rev-parse", "HEAD").strip()
+        prs = self.root / "prs.json"
+        prs.write_text(
+            json.dumps(
+                [
+                    {
+                        "number": 42,
+                        "title": "fix: checkout",
+                        "body": "Release-Level: patch",
+                        "mergeCommit": {"oid": checkout},
+                    },
+                    {
+                        "number": 50,
+                        "title": "fix: retry checkout",
+                        "body": "Release-Level: patch",
+                        "mergeCommit": {"oid": retry},
+                    },
+                    {
+                        "number": 100,
+                        "title": "Promotion: checkout now retry-safe",
+                        "body": "Release-Level: minor",
+                        "mergeCommit": {"oid": promotion},
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(
+                rn.main(
+                    [
+                        "changelog",
+                        "--version",
+                        "1.1.0",
+                        "--date",
+                        "2026-01-01",
+                        "--repo-root",
+                        str(self.root),
+                        "--prs",
+                        str(prs),
+                    ]
+                ),
+                0,
+            )
+        rendered = out.getvalue()
+        self.assertEqual(rendered.count("(#100)"), 1)
+        self.assertEqual(rendered.count("(#42)"), 1)
+        self.assertEqual(rendered.count("(#50)"), 1)
+        self.assertEqual(rendered.count("\n- "), 3)
+
     def test_version_file_is_never_touched(self):
         version_file = self.root / "VERSION"
         version_file.write_text("0.1.0\n", encoding="utf-8")
