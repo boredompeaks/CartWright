@@ -442,6 +442,19 @@ class DeployWorkflowTests(SimpleTestCase):
         self.assertNotIn("master", default.group(1))
         self.assertTrue(default.group(1).strip())
 
+    def test_release_branch_default_is_the_literal_set_including_main(self):
+        # #122 S5-base (C5): main joins the existing release branches so a
+        # push to main runs the release gate exactly as feat/add-frontend
+        # did; the hand-written literal below is the oracle, never derived
+        # from the workflow under test.
+        default = re.search(r"vars\.DEPLOY_BRANCHES \|\| '([^']*)'", self.code)
+        self.assertIsNotNone(default, "the release branch list must be explicit")
+        self.assertEqual(default.group(1), "spec-comp,feat/add-frontend,main")
+        self.assertEqual(
+            {name.strip() for name in default.group(1).split(",") if name.strip()},
+            {"spec-comp", "feat/add-frontend", "main"},
+        )
+
     def test_depends_on_the_existing_gates_and_invents_no_new_one(self):
         self.assertIn("workflow_run:", self.code)
         self.assertIn("workflows: [backend-tests]", self.code)
