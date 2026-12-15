@@ -121,7 +121,7 @@ describe("cart requests carry the account credential", () => {
 });
 
 describe("applyCartCoupon", () => {
-  it("POSTs the code to /api/cart/coupon/ and returns the cart body", async () => {
+  it("POSTs the code to /api/v1/store/cart/coupon/ and returns the cart body", async () => {
     const fetchMock = vi.fn().mockResolvedValue(ok(cartBody));
     vi.stubGlobal("fetch", fetchMock);
 
@@ -129,7 +129,7 @@ describe("applyCartCoupon", () => {
 
     expect(result.coupon_code).toBe("SAVE10");
     const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toContain("/api/cart/coupon/");
+    expect(String(url)).toContain("/api/v1/store/cart/coupon/");
     expect(init.method).toBe("POST");
     expect(init.body).toBe(JSON.stringify({ code: "SAVE10" }));
     expect(init.credentials).toBe("include");
@@ -173,7 +173,7 @@ describe("applyCartCoupon", () => {
 });
 
 describe("deleteCartItem — the cart line removal path", () => {
-  it("DELETEs /api/cart/{id}/ with the session credentials and returns the cart body", async () => {
+  it("DELETEs /api/v1/store/cart/{id}/ with the session credentials and returns the cart body", async () => {
     const remaining = { ...cartBody, items: [{ id: 9, quantity: 2 }] };
     const fetchMock = vi.fn().mockResolvedValue(ok(remaining));
     vi.stubGlobal("fetch", fetchMock);
@@ -183,7 +183,7 @@ describe("deleteCartItem — the cart line removal path", () => {
     // Mutated cart body is returned so no follow-up GET is needed.
     expect(result.items).toHaveLength(1);
     const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toContain("/api/cart/7/");
+    expect(String(url)).toContain("/api/v1/store/cart/7/");
     expect(init.method).toBe("DELETE");
     expect(init.credentials).toBe("include");
     expect(init.body).toBeUndefined();
@@ -203,7 +203,7 @@ describe("deleteCartItem — the cart line removal path", () => {
 });
 
 describe("removeCartCoupon", () => {
-  it("DELETEs /api/cart/coupon/ and returns the cart body with coupon cleared", async () => {
+  it("DELETEs /api/v1/store/cart/coupon/ and returns the cart body with coupon cleared", async () => {
     const cleared = { ...cartBody, coupon_code: null };
     const fetchMock = vi.fn().mockResolvedValue(ok(cleared));
     vi.stubGlobal("fetch", fetchMock);
@@ -212,7 +212,7 @@ describe("removeCartCoupon", () => {
 
     expect(result.coupon_code).toBeNull();
     const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toContain("/api/cart/coupon/");
+    expect(String(url)).toContain("/api/v1/store/cart/coupon/");
     expect(init.method).toBe("DELETE");
     expect(init.credentials).toBe("include");
   });

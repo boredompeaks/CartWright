@@ -54,7 +54,7 @@ export type ApiProduct = {
   stock: number;
 };
 
-/** POST /api/orders/apply-coupon/ — the numbers the cart form renders. */
+/** POST /api/v1/store/orders/apply-coupon/ — the numbers the cart form renders. */
 export type CouponPreviewBody = {
   coupon: string;
   subtotal: string;
@@ -96,7 +96,7 @@ export async function apiLogin(
  */
 export async function loginCustomer(page: Page) {
   // Session cookie for the cart — the same jar the browser will use.
-  await page.request.get(`${API}/api/cart/`);
+  await page.request.get(`${API}/api/v1/store/cart/`);
   await apiLogin(page, CUSTOMER);
   await page.addInitScript(() => {
     try {
@@ -125,7 +125,7 @@ export async function couponPreview(
   page: Page,
   code: string,
 ): Promise<CouponPreviewBody> {
-  const res = await page.request.post(`${API}/api/orders/apply-coupon/`, {
+  const res = await page.request.post(`${API}/api/v1/store/orders/apply-coupon/`, {
     data: { code },
   });
   expect(res.ok()).toBeTruthy();
@@ -133,7 +133,7 @@ export async function couponPreview(
 }
 
 /**
- * Newest order for the JWT caller. GET /api/orders/ answers the house
+ * Newest order for the JWT caller. GET /api/v1/store/orders/ answers the house
  * page-number envelope ({count, total_pages, results, ...}) — never a bare
  * array — and orders are newest-first.
  */
@@ -141,7 +141,7 @@ export async function fetchLatestOrder(
   page: Page,
   access: string,
 ): Promise<ApiOrder> {
-  const res = await page.request.get(`${API}/api/orders/`, {
+  const res = await page.request.get(`${API}/api/v1/store/orders/`, {
     headers: { Authorization: `Bearer ${access}` },
   });
   expect(res.ok()).toBeTruthy();
