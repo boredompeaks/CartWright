@@ -544,7 +544,7 @@ jobs:
             orders/held_auto_refund.py orders/checks.py orders/models.py \
             orders/serializers.py orders/urls.py orders/views/payment.py \
             orders/views/checkout.py orders/views/refund.py \
-            orders/views/return.py orders/views/order.py \
+            orders/views/returns.py orders/views/order.py \
             orders/views/guest_claim.py orders/views/admin.py \
             shipping/pricing.py
 

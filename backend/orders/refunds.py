@@ -77,7 +77,7 @@ from common.money import (
     to_minor_units,
 )
 
-from .inventory import with_deadlock_retries
+from ._deadlock import with_deadlock_retries
 from .lifecycle import REFUND_SETTLED, LifecycleEvent, emit
 from .models import REFUND_ALLOWED_TRANSITIONS, Order, Refund
 from .provider import (

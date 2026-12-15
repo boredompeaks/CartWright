@@ -171,8 +171,9 @@ class OutboxTransactionTests(ApiTestCase):
     def test_a_failed_enqueue_propagates_instead_of_being_swallowed(self):
         # Deliberately unlike dispatch, which logs and swallows: here the write is the transaction's record of what it owes, so the failure propagates and checkout rolls back.
         order = _make_order(self.make_user("outboxfail"))
-        with mock.patch(
-            "common.notifications.NotificationOutbox.objects.create",
+        with mock.patch.object(
+            NotificationOutbox.objects,
+            "create",
             side_effect=DatabaseError("outbox table missing"),
         ):
             with self.assertRaises(DatabaseError):
@@ -477,7 +478,7 @@ class CallSiteConvertedTests(ApiTestCase):
         from orders.events import notify_transition
 
         order = _make_order(self.user)
-        with mock.patch("orders.events.notifications.enqueue") as enqueue_mock:
+        with mock.patch.object(notifications, "enqueue") as enqueue_mock:
             notify_transition(order, "confirmed", "shipped")
         enqueue_mock.assert_called_once_with("order.shipped", {"order": order})
         self.assertEqual(len(mail.outbox), 0)

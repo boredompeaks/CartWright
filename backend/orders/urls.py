@@ -1,5 +1,3 @@
-from importlib import import_module
-
 from django.urls import path
 
 from .views.checkout import (
@@ -12,11 +10,7 @@ from .views.guest_claim import guest_claim, guest_claim_account, guest_claim_rec
 from .views.order import order_detail, order_list
 from .views.payment import create_payment, verify_payment
 from .views.refund import refund_request
-
-# ``return`` is a Python keyword, so the module is loaded by name.
-_return = import_module("orders.views.return")
-return_request_detail = _return.return_request_detail
-return_requests = _return.return_requests
+from .views.returns import return_request_detail, return_requests
 
 urlpatterns = [
     path("", order_list, name="order-list"),

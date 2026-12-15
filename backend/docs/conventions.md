@@ -26,7 +26,7 @@ Rules every change is held to. Much of the tree predates them: when you touch a 
 - Models: singular `CapWords` (`Product`, not `products`).
 - One view per endpoint, named for what it does (`product_list`, `order_detail`, `admin_order_fulfill`); do not grow a dispatcher that handles unrelated methods.
 - Private helpers are prefixed `_` (`_same_purchase`, `_maintenance_gated`).
-- A view module is never named after a Python keyword. `orders/views/return.py` is the open rename (#73); the name to use is `returns`, and it must not be confused with the `orders/returns.py` lifecycle seam.
+- A view module is never named after a Python keyword: the HTTP views live in `orders/views/returns.py` (ratified for #73), while `orders/returns.py` stays the return lifecycle seam (`orders.views.returns` vs `orders.returns`).
 
 ## Django / DRF
 
