@@ -864,6 +864,51 @@ class GitIntegrationTests(unittest.TestCase):
             )
         self.assertIn("PR #100", stderr.getvalue())
 
+    def test_control_characters_in_commit_messages_stay_in_their_record(self):
+        # PR303-r5 P3 (Devin PRRT_kwDOUfM2k87Erkv1): a git message may carry
+        # any byte except NUL, so U+001E in a body is data, not a record
+        # boundary - it used to split the record and crash the field unpack
+        # (ValueError) in the merge walk and the non-merge walk alike.
+        self.commit("chore: base", "base.txt")
+        self.git("tag", "-a", "v1.0.0", "-m", "v1.0.0")
+        self.git("checkout", "-b", "agent/topic")
+        self.commit("fix: branch work\n\nunit body \x1e stays", "branch.txt")
+        self.git("checkout", "main")
+        self.git(
+            "merge",
+            "--no-ff",
+            "agent/topic",
+            "-m",
+            "Merge pull request #42 from boredompeaks/agent/topic",
+            "-m",
+            "promotion title \x1e stays",
+        )
+        commits, _range_shas = rn.collect_commits("v1.0.0", "HEAD", self.root)
+        unit = [c for c in commits if not c.merge]
+        self.assertEqual([c.subject for c in unit], ["fix: branch work"])
+        self.assertIn("unit body \x1e stays", unit[0].body)
+        merge = [c for c in commits if c.merge]
+        self.assertEqual(len(merge), 1)
+        self.assertEqual(merge[0].pr, 42)
+        self.assertIn("promotion title \x1e stays", merge[0].body)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(
+                rn.main(
+                    [
+                        "changelog",
+                        "--version",
+                        "1.1.0",
+                        "--date",
+                        "2026-01-01",
+                        "--repo-root",
+                        str(self.root),
+                    ]
+                ),
+                0,
+            )
+        self.assertIn("- fix: branch work", out.getvalue())
+
     def test_undeclared_promotion_record_still_renders_and_strict_refuses(self):
         # PR303-r2 P3: the same own-change merge must not vanish from the
         # default changelog just because its export record exists without a

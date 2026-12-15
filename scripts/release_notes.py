@@ -645,12 +645,15 @@ def collect_commits(
     the release, not merely present in an export.
     """
     range_spec = f"{since}..{to}" if since else to
+    # PR303-r5: a message may contain any byte except NUL, so NUL is the only
+    # safe record separator - U+001E in a body used to split a record and crash
+    # the field unpack below.
     raw = _git(
-        ["log", "--no-merges", "--format=%H%x1f%s%x1f%b%x1e", range_spec],
+        ["log", "--no-merges", "--format=%H%x1f%s%x1f%b%x00", range_spec],
         repo_root,
     )
     commits: list[Commit] = []
-    for record in raw.split("\x1e"):
+    for record in raw.split("\x00"):
         record = record.strip("\n")
         if not record:
             continue
@@ -660,10 +663,10 @@ def collect_commits(
     merge_markers: list[Commit] = []
     pr_by_sha: dict[str, int] = {}
     merges = _git(
-        ["log", "--merges", "--format=%H%x1f%P%x1f%s%x1f%b%x1e", range_spec],
+        ["log", "--merges", "--format=%H%x1f%P%x1f%s%x1f%b%x00", range_spec],
         repo_root,
     )
-    for record in merges.split("\x1e"):
+    for record in merges.split("\x00"):
         record = record.strip("\n")
         if not record:
             continue
