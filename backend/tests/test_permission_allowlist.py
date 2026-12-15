@@ -55,7 +55,7 @@ def _aliases(legacy, v1, reason):
     """Both mounts of one urlconf object (``config/urls.py`` re-uses them)."""
     return {
         legacy: reason,
-        v1: "v1 alias of %s: the same view object, included twice." % legacy,
+        v1: f"v1 alias of {legacy}: the same view object, included twice.",
     }
 
 

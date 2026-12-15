@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 import yaml
@@ -617,6 +618,23 @@ class BackendTestsGateTests(SimpleTestCase):
                 )
 
 
+class RuffLintConfigTests(SimpleTestCase):
+    # #75: the select list in backend/pyproject.toml is the single source for
+    # the ruff gate (no CLI --select in CI), so pin it here: a silent narrowing
+    # back to E,F,W,I -- or a dropped carve-out -- must fail a test, not pass
+    # unnoticed. The ignore set is exactly the measured carve-outs documented
+    # beside it in pyproject.toml (E501, plus DJ001/DJ012/SIM117).
+    def test_ruff_select_is_the_widened_pinned_set(self):
+        config = tomllib.loads(
+            (BACKEND_DIR / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        lint = config["tool"]["ruff"]["lint"]
+        self.assertEqual(
+            lint["select"], ["E", "F", "W", "I", "B", "C4", "DJ", "UP", "SIM"]
+        )
+        self.assertEqual(set(lint["ignore"]), {"E501", "DJ001", "DJ012", "SIM117"})
+
+
 class DualBranchTriggerTests(SimpleTestCase):
     # S2 (#244): additive dual branch names. main/integration are listed
     # ALONGSIDE feat/add-frontend/spec-comp in every trigger below; the old
@@ -864,7 +882,7 @@ def dockerfile_contract_problems(text, expected_bases, expected_installs):
     bases = dockerfile_bases(text)
     if len(bases) != len(expected_bases):
         problems.append(f"base count mismatch: expected={expected_bases} got={bases}")
-    for image, expected in zip(bases, expected_bases):
+    for image, expected in zip(bases, expected_bases, strict=False):
         try:
             name, tag, _digest = parse_base_image(image)
         except AssertionError as error:

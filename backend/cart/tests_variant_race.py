@@ -119,10 +119,10 @@ class CartVariantRaceTests(TransactionTestCase):
             payload = {"quantity": 2, "variant_id": self.variant_a.id}
             results = self._race(
                 [
-                    lambda client: client.patch(
+                    lambda client, item_b=item_b, payload=payload: client.patch(
                         f"/api/cart/{item_b.id}/", payload, format="json"
                     ),
-                    lambda client: client.patch(
+                    lambda client, item_c=item_c, payload=payload: client.patch(
                         f"/api/cart/{item_c.id}/", payload, format="json"
                     ),
                 ]
@@ -145,7 +145,7 @@ class CartVariantRaceTests(TransactionTestCase):
             item_b = self._line(self.variant_b, 3)
             results = self._race(
                 [
-                    lambda client: client.patch(
+                    lambda client, item_b=item_b: client.patch(
                         f"/api/cart/{item_b.id}/",
                         {"quantity": 4, "variant_id": self.variant_a.id},
                         format="json",
@@ -222,8 +222,12 @@ class CartVariantRaceTests(TransactionTestCase):
             }
             results = self._race(
                 [
-                    lambda client: client.post("/api/cart/", payload, format="json"),
-                    lambda client: client.post("/api/cart/", payload, format="json"),
+                    lambda client, payload=payload: client.post(
+                        "/api/cart/", payload, format="json"
+                    ),
+                    lambda client, payload=payload: client.post(
+                        "/api/cart/", payload, format="json"
+                    ),
                 ]
             )
             self.assertEqual(results, [(201, None), (201, None)], results)
@@ -241,8 +245,12 @@ class CartVariantRaceTests(TransactionTestCase):
             }
             results = self._race(
                 [
-                    lambda client: client.post("/api/cart/", payload, format="json"),
-                    lambda client: client.post("/api/cart/", payload, format="json"),
+                    lambda client, payload=payload: client.post(
+                        "/api/cart/", payload, format="json"
+                    ),
+                    lambda client, payload=payload: client.post(
+                        "/api/cart/", payload, format="json"
+                    ),
                 ]
             )
             self.assertEqual(results, [(201, None), (201, None)], results)
@@ -259,7 +267,12 @@ class CartVariantRaceTests(TransactionTestCase):
             window_open = threading.Event()
             original = cart_views._line_variant_unavailable
 
-            def slow_gate(product, gated_variant):
+            def slow_gate(
+                product,
+                gated_variant,
+                window_open=window_open,
+                original=original,
+            ):
                 window_open.set()
                 time.sleep(0.5)
                 return original(product, gated_variant)
@@ -267,7 +280,7 @@ class CartVariantRaceTests(TransactionTestCase):
             observed, during = [], []
             outcome = []
 
-            def add():
+            def add(outcome=outcome):
                 close_old_connections()
                 client = APIClient()
                 client.force_authenticate(user=self.user)
@@ -375,9 +388,15 @@ class CartVariantRaceTests(TransactionTestCase):
             }
             results = self._race(
                 [
-                    lambda client: client.post("/api/cart/", payload, format="json"),
-                    lambda client: client.post("/api/cart/", payload, format="json"),
-                    lambda client: client.post("/api/cart/", payload, format="json"),
+                    lambda client, payload=payload: client.post(
+                        "/api/cart/", payload, format="json"
+                    ),
+                    lambda client, payload=payload: client.post(
+                        "/api/cart/", payload, format="json"
+                    ),
+                    lambda client, payload=payload: client.post(
+                        "/api/cart/", payload, format="json"
+                    ),
                 ]
             )
             self.assertEqual(results, [(201, None)] * 3, results)
@@ -397,9 +416,15 @@ class CartVariantRaceTests(TransactionTestCase):
             }
             results = self._race(
                 [
-                    lambda client: client.post("/api/cart/", payload, format="json"),
-                    lambda client: client.post("/api/cart/", payload, format="json"),
-                    lambda client: client.post("/api/cart/", payload, format="json"),
+                    lambda client, payload=payload: client.post(
+                        "/api/cart/", payload, format="json"
+                    ),
+                    lambda client, payload=payload: client.post(
+                        "/api/cart/", payload, format="json"
+                    ),
+                    lambda client, payload=payload: client.post(
+                        "/api/cart/", payload, format="json"
+                    ),
                 ]
             )
             self.assertEqual(
@@ -425,7 +450,13 @@ class CartVariantRaceTests(TransactionTestCase):
             state = threading.local()
             window_open = threading.Event()
 
-            def slow_available(product, variant):
+            def slow_available(
+                product,
+                variant,
+                state=state,
+                window_open=window_open,
+                original=original,
+            ):
                 state.calls = getattr(state, "calls", 0) + 1
                 if threading.current_thread().name == "writer" and state.calls == 2:
                     window_open.set()
@@ -434,7 +465,7 @@ class CartVariantRaceTests(TransactionTestCase):
 
             outcome = {}
 
-            def writer():
+            def writer(outcome=outcome):
                 close_old_connections()
                 try:
                     client = APIClient()
