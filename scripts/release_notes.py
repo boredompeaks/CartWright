@@ -381,19 +381,32 @@ def collect_entries(
     # vanishing. A pure promotion carries no own change and stays out.
     for number, markers in sorted(merge_markers.items()):
         key = ("pr", number)
+        # PR303-r2 CHANGELOG_GAP: the content a merge promoted is a lower
+        # bound in every branch, including when an export record exists but
+        # declares no Release-Level (its title may infer `none`). A declared
+        # level stays authoritative.
+        inherited = _promotion_level(number, entries, owned, attributed)
         if key in entries:
+            current = entries[key]
+            if (
+                not current.declared
+                and LEVEL_RANK[inherited] > LEVEL_RANK[current.level]
+            ):
+                entries[key] = replace(current, level=inherited)
             continue
         metadata = by_number.get(number)
         if metadata is not None:
-            entries[key] = _entry_from(
+            entry = _entry_from(
                 title=metadata.title,
                 body=metadata.body,
                 number=number,
                 sha=None,
                 declared_level=parse_release_level(metadata.body),
             )
+            if not entry.declared and LEVEL_RANK[inherited] > LEVEL_RANK[entry.level]:
+                entry = replace(entry, level=inherited)
+            entries[key] = entry
             continue
-        inherited = _promotion_level(number, entries, owned, attributed)
         for marker in markers:
             entry = _entry_from(
                 title=_marker_title(marker),

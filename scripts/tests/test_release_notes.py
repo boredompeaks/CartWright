@@ -53,8 +53,23 @@ def entry(
     )
 
 
-def commit(sha: str, subject: str, body: str = "", pr: int | None = None) -> rn.Commit:
-    return rn.Commit(sha=sha, subject=subject, body=body, pr=pr)
+def commit(
+    sha: str,
+    subject: str,
+    body: str = "",
+    pr: int | None = None,
+    *,
+    merge: bool = False,
+    own_change: bool = False,
+) -> rn.Commit:
+    return rn.Commit(
+        sha=sha,
+        subject=subject,
+        body=body,
+        pr=pr,
+        merge=merge,
+        own_change=own_change,
+    )
 
 
 def pull_request(
@@ -284,6 +299,33 @@ class CollectEntriesTests(unittest.TestCase):
         self.assertEqual(entries[0].number, 5)
         self.assertEqual(entries[0].title, "feat: re-merged title")
         self.assertEqual(entries[0].level, "major")
+
+    def test_undeclared_metadata_does_not_rank_a_merge_below_its_content(self):
+        # PR303-r2 P3: a record with no Release-Level and a non-conventional
+        # title infers `none`, but the merge it describes promoted a minor
+        # change - the record must not demote it below what it carries, the
+        # same lower bound the marker-only branch applies.
+        entries = rn.collect_entries(
+            [
+                commit(SHA_A, "fix: promoted", pr=100),
+                commit(
+                    MERGE_SHA,
+                    "Merge pull request #100 from owner/feat",
+                    "Promote checkout fixes",
+                    pr=100,
+                    merge=True,
+                    own_change=True,
+                ),
+            ],
+            [
+                pull_request(42, "fix: promoted", "Release-Level: minor", SHA_A),
+                pull_request(100, "Promote checkout fixes", ""),
+            ],
+        )
+        self.assertEqual(
+            [(e.number, e.level, e.declared) for e in entries],
+            [(42, "minor", True), (100, "minor", False)],
+        )
 
 
 class ChangelogRenderTests(unittest.TestCase):
@@ -765,6 +807,49 @@ class GitIntegrationTests(unittest.TestCase):
                         str(self.root),
                         "--prs",
                         str(subset),
+                        "--strict",
+                    ]
+                ),
+                1,
+            )
+        self.assertIn("PR #100", stderr.getvalue())
+
+    def test_undeclared_promotion_record_still_renders_and_strict_refuses(self):
+        # PR303-r2 P3: the same own-change merge must not vanish from the
+        # default changelog just because its export record exists without a
+        # Release-Level and its title is not conventional. The record only
+        # supplies title/body; the level keeps the promoted content's lower
+        # bound, exactly as when the record is absent. --strict refuses the
+        # undeclared level in both cases, never silently accepting either.
+        prs = self._conflict_resolution_repo()
+        records = json.loads(prs.read_text(encoding="utf-8"))
+        for record in records:
+            if record["number"] == 100:
+                record["body"] = ""
+        prs.write_text(json.dumps(records), encoding="utf-8")
+        for command, extra in (
+            ("changelog", ()),
+            ("changelog", ("--include-none",)),
+            ("release-body", ()),
+        ):
+            with self.subTest(command=command, extra=extra):
+                rendered = self._notes(prs, command, *extra)
+                self.assertEqual(rendered.count("(#100)"), 1)
+                self.assertEqual(rendered.count("(#42)"), 1)
+                self.assertEqual(rendered.count("(#50)"), 1)
+                self.assertEqual(rendered.count("\n- "), 3)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(
+                rn.main(
+                    [
+                        "changelog",
+                        "--version",
+                        "1.1.0",
+                        "--repo-root",
+                        str(self.root),
+                        "--prs",
+                        str(prs),
                         "--strict",
                     ]
                 ),
