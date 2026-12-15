@@ -5,11 +5,14 @@ from django.core.paginator import Paginator
 from django.http import JsonResponse
 from django.shortcuts import render
 from django.utils.dateparse import parse_date
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
 from common.models import AuditEvent
 from common.permissions import HasReportsRead, capability_required
+from config.openapi import ERROR_ENVELOPE_REF
 from orders.models import Order
 from products.models import StockMovement
 
@@ -78,6 +81,16 @@ def health(request):
     )
 
 
+@extend_schema(
+    description="The full probe payload behind ``reports.read``: a ``status`` "
+    "of ok/degraded, a ``checks`` object, and staff counters (pending "
+    "orders, carts, low/out-of-stock counts and threshold).",
+    responses={
+        200: OpenApiTypes.OBJECT,
+        401: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["GET"])
 @permission_classes([HasReportsRead])
 def health_detail(request):

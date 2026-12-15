@@ -9,6 +9,7 @@ ENDPOINTS table so the UAT pass edits one place.
 """
 
 import json
+from datetime import UTC
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -106,15 +107,15 @@ LABEL_OK = (
 )
 PICKUP_OK = (201, {"pickup_id": 77, "message": "Pickup scheduled"})
 
-DLH_SETTINGS = dict(
-    SHIPPING_PROVIDER_ADAPTERS=["shipping.delhivery.DelhiveryAdapter"],
-    DELHIVERY_TOKEN="token-1",
-    DELHIVERY_CLIENT_NAME="TestClient",
-    DELHIVERY_WEBHOOK_TOKEN="whsec-dlh",
-    DELHIVERY_PICKUP_LOCATION="Warehouse",
-    SHIPPING_PICKUP_ADDRESS={"pincode": "400001"},
-    SHIPPING_PICKUP_NAME="Warehouse",
-)
+DLH_SETTINGS = {
+    "SHIPPING_PROVIDER_ADAPTERS": ["shipping.delhivery.DelhiveryAdapter"],
+    "DELHIVERY_TOKEN": "token-1",
+    "DELHIVERY_CLIENT_NAME": "TestClient",
+    "DELHIVERY_WEBHOOK_TOKEN": "whsec-dlh",
+    "DELHIVERY_PICKUP_LOCATION": "Warehouse",
+    "SHIPPING_PICKUP_ADDRESS": {"pincode": "400001"},
+    "SHIPPING_PICKUP_NAME": "Warehouse",
+}
 
 
 class FakeTransport:
@@ -173,20 +174,20 @@ def make_order(**overrides):
         username=f"dlh-{number.lower()}",
         defaults={"email": f"{number.lower()}@example.com"},
     )
-    fields = dict(
-        user=buyer,
-        order_number=number,
-        full_name="Delh Buyer",
-        phone="9876500011",
-        address="1 Rose Lane",
-        city="Pune",
-        state="Maharashtra",
-        pincode="411001",
-        total_amount=Decimal("1048.99"),
-        status="confirmed",
-        payment_status="cod_pending",
-        payment_method="cod",
-    )
+    fields = {
+        "user": buyer,
+        "order_number": number,
+        "full_name": "Delh Buyer",
+        "phone": "9876500011",
+        "address": "1 Rose Lane",
+        "city": "Pune",
+        "state": "Maharashtra",
+        "pincode": "411001",
+        "total_amount": Decimal("1048.99"),
+        "status": "confirmed",
+        "payment_status": "cod_pending",
+        "payment_method": "cod",
+    }
     fields.update(overrides)
     return Order.objects.create(**fields)
 
@@ -553,13 +554,12 @@ class BookingTests(CacheCleanTestCase):
 
     def test_pickup_slot_resolved_in_warehouse_timezone(self):
         from datetime import datetime
-        from datetime import timezone as dt_tz
         from unittest import mock
 
         # 2026-01-02 06:30 UTC == 12:00 IST at the warehouse (14:30 in
         # Singapore): the 14:00 slot is still today at the warehouse even
         # though the app TIME_ZONE clock already passed it.
-        fixed = datetime(2026, 1, 2, 6, 30, tzinfo=dt_tz.utc)
+        fixed = datetime(2026, 1, 2, 6, 30, tzinfo=UTC)
         transport = FakeTransport([PICKUP_OK, PICKUP_OK])
         adapter = make_adapter(transport)
         with (

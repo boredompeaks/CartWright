@@ -1237,7 +1237,7 @@ def _repo_version():
 # config.openapi.only_v1_endpoints drops the legacy /api/ aliases from
 # every generation (live endpoint and the `spectacular` CLI alike). The
 # ErrorEnvelope component documents the one wire shape every error takes
-# (common/errors.py); operations referencing it are the S12 annotation pass.
+# (common/errors.py); annotated operations reference it directly (S12).
 SPECTACULAR_SETTINGS = {
     "TITLE": "Cartwright API",
     "DESCRIPTION": (

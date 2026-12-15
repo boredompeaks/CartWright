@@ -9,6 +9,7 @@ pre-existing ``outbox count == 0`` pins) and refund/return had no events.
 """
 
 import threading
+from contextlib import suppress
 from datetime import timedelta
 from decimal import Decimal
 from unittest import mock
@@ -31,17 +32,17 @@ from orders.returns import transition_return
 
 
 def _order(user, total="900.00", number="ORD-110-900", **kw):
-    defaults = dict(
-        user=user,
-        full_name="Durable Buyer",
-        phone="9876543210",
-        address="12 Rose Lane",
-        city="Mumbai",
-        state="Maharashtra",
-        pincode="400001",
-        total_amount=Decimal(total),
-        order_number=number,
-    )
+    defaults = {
+        "user": user,
+        "full_name": "Durable Buyer",
+        "phone": "9876543210",
+        "address": "12 Rose Lane",
+        "city": "Mumbai",
+        "state": "Maharashtra",
+        "pincode": "400001",
+        "total_amount": Decimal(total),
+        "order_number": number,
+    }
     defaults.update(kw)
     return Order.objects.create(**defaults)
 
@@ -738,7 +739,9 @@ class DurableIntentReplayTests(ApiTestCase):
                 )
                 captured = {}
 
-                def fake_send(template, context, subject, recipient, **kw):
+                def fake_send(
+                    template, context, subject, recipient, captured=captured, **kw
+                ):
                     captured.update(context)
 
                 with mock.patch.object(notifications, "send_email", fake_send):
@@ -1118,10 +1121,8 @@ class ConcurrentReplayClaimTests(TransactionTestCase):
                 with calls_lock:
                     calls[intent_pk] = calls.get(intent_pk, 0) + 1
                     gate = gates.setdefault(intent_pk, threading.Barrier(2))
-                try:
+                with suppress(threading.BrokenBarrierError):
                     gate.wait(timeout=2)
-                except threading.BrokenBarrierError:
-                    pass
                 if failing:
                     raise RuntimeError("outbox down")
                 return real_enqueue(*args, **kwargs)

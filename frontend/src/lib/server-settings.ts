@@ -23,7 +23,7 @@ export const fallbackContact: ContactSettings = {
  */
 export async function getContactSettings(): Promise<ContactSettings> {
   try {
-    const res = await fetch(`${API_BASE}/api/settings/`, {
+    const res = await fetch(`${API_BASE}/api/v1/store/config/`, {
       next: { revalidate: 60 },
     });
     if (!res.ok) return fallbackContact;

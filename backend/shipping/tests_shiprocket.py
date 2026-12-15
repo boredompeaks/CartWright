@@ -68,14 +68,14 @@ UNSERVICEABLE = (200, {"data": {"available_courier_companies": []}})
 LABEL_OK = (200, {"label_url": "https://labels.example/SR-AWB-1.pdf"})
 PICKUP_OK = (200, {"status": "success"})
 
-SR_SETTINGS = dict(
-    SHIPPING_PROVIDER_ADAPTERS=["shipping.shiprocket.ShiprocketAdapter"],
-    SHIPROCKET_EMAIL="api@example.com",
-    SHIPROCKET_PASSWORD="secret",
-    SHIPROCKET_WEBHOOK_TOKEN="whsec",
-    SHIPPING_PICKUP_ADDRESS={"pincode": "400001"},
-    SHIPPING_PICKUP_NAME="Warehouse",
-)
+SR_SETTINGS = {
+    "SHIPPING_PROVIDER_ADAPTERS": ["shipping.shiprocket.ShiprocketAdapter"],
+    "SHIPROCKET_EMAIL": "api@example.com",
+    "SHIPROCKET_PASSWORD": "secret",
+    "SHIPROCKET_WEBHOOK_TOKEN": "whsec",
+    "SHIPPING_PICKUP_ADDRESS": {"pincode": "400001"},
+    "SHIPPING_PICKUP_NAME": "Warehouse",
+}
 
 
 class FakeTransport:
@@ -130,22 +130,22 @@ def make_order(**overrides):
         username=f"sr-{number.lower()}",
         defaults={"email": f"{number.lower()}@example.com"},
     )
-    fields = dict(
-        user=buyer,
-        order_number=number,
-        full_name="Ship Buyer",
-        phone="9876500011",
-        address="1 Rose Lane",
-        city="Pune",
-        state="Maharashtra",
-        pincode="411001",
-        total_amount=Decimal("1048.99"),
-        status="confirmed",
+    fields = {
+        "user": buyer,
+        "order_number": number,
+        "full_name": "Ship Buyer",
+        "phone": "9876500011",
+        "address": "1 Rose Lane",
+        "city": "Pune",
+        "state": "Maharashtra",
+        "pincode": "411001",
+        "total_amount": Decimal("1048.99"),
+        "status": "confirmed",
         # F3: the default row is a COD order, so its honest money state is
         # cod_pending - the only COD state the ship precondition admits.
-        payment_status="cod_pending",
-        payment_method="cod",
-    )
+        "payment_status": "cod_pending",
+        "payment_method": "cod",
+    }
     fields.update(overrides)
     return Order.objects.create(**fields)
 
@@ -2373,11 +2373,11 @@ class CheckoutNoLockAcrossNetworkTests(TransactionTestCase):
             finally:
                 connections.close_all()
 
-        settings_kwargs = dict(
-            SHIPPING_PROVIDER_ADAPTERS=[
+        settings_kwargs = {
+            "SHIPPING_PROVIDER_ADAPTERS": [
                 "shipping.tests_shiprocket.BlockingQuoteAdapter"
             ]
-        )
+        }
         with override_settings(**settings_kwargs):
             worker = threading.Thread(target=run_checkout)
             worker.start()

@@ -9,11 +9,19 @@ import json
 
 from django.conf import settings
 from django.utils.cache import patch_vary_headers
-from rest_framework import status
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    extend_schema,
+    inline_serializer,
+)
+from rest_framework import serializers, status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
+
+from config.openapi import ERROR_ENVELOPE_REF
 
 from .lifecycle import append_carrier_scan
 from .models import Shipment
@@ -44,6 +52,35 @@ class ShippingEstimateView(APIView):
 
     permission_classes = [AllowAny]
 
+    @extend_schema(
+        auth=[],
+        parameters=[
+            OpenApiParameter(
+                name="state",
+                type=str,
+                location=OpenApiParameter.QUERY,
+                required=True,
+            ),
+            OpenApiParameter(
+                name="pincode",
+                type=str,
+                location=OpenApiParameter.QUERY,
+                required=True,
+            ),
+        ],
+        responses={
+            200: inline_serializer(
+                name="ShippingEstimateResponse",
+                fields={
+                    "state": serializers.CharField(),
+                    "pincode": serializers.CharField(),
+                    "currency": serializers.CharField(),
+                    "options": ShippingOptionSerializer(many=True, read_only=True),
+                },
+            ),
+            400: ERROR_ENVELOPE_REF,
+        },
+    )
     def get(self, request):
         region = (request.query_params.get("state") or "").strip()
         postal_code = (request.query_params.get("pincode") or "").strip()
@@ -153,6 +190,28 @@ class ShipmentTrackingView(APIView):
         patch_vary_headers(response, (GUEST_ORDER_TOKEN_HEADER,))
         return response
 
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name=GUEST_ORDER_TOKEN_HEADER,
+                type=str,
+                location=OpenApiParameter.HEADER,
+                required=False,
+                description="Guest credential for an anonymous caller; an "
+                "authenticated account owner needs no header.",
+            )
+        ],
+        responses={
+            200: inline_serializer(
+                name="ShipmentTrackingResponse",
+                fields={
+                    "shipments": ShipmentTrackingSerializer(many=True, read_only=True),
+                },
+            ),
+            404: ERROR_ENVELOPE_REF,
+            429: ERROR_ENVELOPE_REF,
+        },
+    )
     def get(self, request, order_number):
         shipments = _trackable_shipments(request, order_number)
         if not shipments:
@@ -181,6 +240,21 @@ class ShiprocketWebhookView(APIView):
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "webhook"
 
+    @extend_schema(
+        request=OpenApiTypes.OBJECT,
+        auth=[],
+        parameters=[
+            OpenApiParameter(
+                name="x-api-key",
+                type=str,
+                location=OpenApiParameter.HEADER,
+                required=True,
+                description="Shiprocket webhook security token; checked "
+                "inside the handler, fails closed when unconfigured.",
+            )
+        ],
+        responses={200: None, 400: None, 403: None, 404: None},
+    )
     def post(self, request):
         adapter = get_adapter_for_code("shiprocket")
         if adapter is None:
@@ -219,6 +293,21 @@ class DelhiveryWebhookView(APIView):
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "webhook"
 
+    @extend_schema(
+        request=OpenApiTypes.OBJECT,
+        auth=[],
+        parameters=[
+            OpenApiParameter(
+                name="x-delhivery-token",
+                type=str,
+                location=OpenApiParameter.HEADER,
+                required=True,
+                description="Delhivery webhook token; checked inside the "
+                "handler, fails closed when unconfigured.",
+            )
+        ],
+        responses={200: None, 400: None, 403: None, 404: None},
+    )
     def post(self, request):
         adapter = get_adapter_for_code("delhivery")
         if adapter is None:

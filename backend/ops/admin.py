@@ -113,7 +113,7 @@ class SiteSettingsAdmin(RoleAwareModelAdmin):
             if f.name not in ("id", "updated_at")
         )
         stored = type(obj).objects.filter(pk=obj.pk).values_list(*fields).first()
-        before = dict(zip(fields, stored or ()))
+        before = dict(zip(fields, stored or (), strict=False))
         super().save_model(request, obj, form, change)
         # FieldFile.__eq__ compares by name, so stored path vs obj.logo diffs
         # only when the logo actually moved.

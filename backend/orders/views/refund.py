@@ -6,13 +6,15 @@ customer's refund REQUEST. The admin writer moves only the payment dimension
 from decimal import Decimal
 
 from django.db import IntegrityError, transaction
-from rest_framework import status
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from common.money import quantize_money
 from common.permissions import HasRefundsCreate
+from config.openapi import ERROR_ENVELOPE_REF
 
 from ..models import Order, Refund, RefundRequest
 
@@ -62,6 +64,73 @@ def _refund_payload(refund):
     }
 
 
+_REFUND_REQUEST = inline_serializer(
+    name="AdminRefundRequest",
+    fields={
+        "amount": serializers.DecimalField(
+            max_digits=10,
+            decimal_places=2,
+            required=False,
+            allow_null=True,
+            help_text="Amount to refund; null or omitted refunds the "
+            "remaining refundable balance.",
+        ),
+        "reason": serializers.CharField(
+            help_text="Required: every refund names its operator reason."
+        ),
+    },
+)
+_REFUND_RECEIPT = inline_serializer(
+    name="AdminRefundReceipt",
+    fields={
+        "message": serializers.CharField(),
+        "order_id": serializers.IntegerField(),
+        "status": serializers.CharField(),
+        "payment_status": serializers.CharField(),
+        "refunded_total": serializers.DecimalField(max_digits=10, decimal_places=2),
+        "refundable_remaining": serializers.DecimalField(
+            max_digits=10, decimal_places=2
+        ),
+        "refund": inline_serializer(
+            name="AdminRefundRow",
+            fields={
+                "id": serializers.IntegerField(),
+                "amount": serializers.DecimalField(max_digits=10, decimal_places=2),
+                "kind": serializers.CharField(),
+                "status": serializers.CharField(),
+                "reason": serializers.CharField(),
+                "gateway_refund_id": serializers.CharField(allow_null=True),
+                "actor_id": serializers.IntegerField(allow_null=True),
+                "created_at": serializers.DateTimeField(),
+            },
+        ),
+    },
+)
+
+
+@extend_schema(
+    request=_REFUND_REQUEST,
+    parameters=[
+        OpenApiParameter(
+            name=IDEMPOTENCY_KEY_HEADER,
+            type=str,
+            location=OpenApiParameter.HEADER,
+            required=True,
+            description="Required operator action id; a keyed retry collapses "
+            "onto the refund it already produced.",
+        )
+    ],
+    responses={
+        200: _REFUND_RECEIPT,
+        201: _REFUND_RECEIPT,
+        400: ERROR_ENVELOPE_REF,
+        401: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
+        502: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 @permission_classes([HasRefundsCreate])
 def admin_order_refund(request, order_id):
@@ -201,6 +270,16 @@ def refund_request_amount(order, item_ids):
     return quantize_money(sum((line.subtotal for line in lines), Decimal("0.00")))
 
 
+@extend_schema(
+    request=RefundRequestSerializer,
+    responses={
+        201: RefundRequestSerializer,
+        400: ERROR_ENVELOPE_REF,
+        401: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def refund_request(request, order_id):
