@@ -87,7 +87,7 @@ def _collect(root):
             pkg = ""
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
-        def visit_top(node):
+        def visit_top(node, name=name, pkg=pkg):
             for child in ast.iter_child_nodes(node):
                 if isinstance(child, (ast.Import, ast.ImportFrom)):
                     top_edges[name] |= _resolve(child, pkg, universe)
@@ -106,7 +106,7 @@ def _collect(root):
 
         visit_top(tree)
 
-        def visit_func(node, in_func=False):
+        def visit_func(node, in_func=False, name=name, pkg=pkg):
             for child in ast.iter_child_nodes(node):
                 nested = in_func or isinstance(
                     child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
