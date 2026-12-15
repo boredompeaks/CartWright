@@ -626,6 +626,106 @@ class Audit186DjangoAdminAutoLogTests(ApiTestCase):
         )
         self.assertNotIn("9999999999", "\n".join(logs.output))
 
+    def test_reason_before_later_note_marker_is_fully_redacted(self):
+        # Devin SEC round 2: redaction must cut at the EARLIEST marker —
+        # contact details sitting between Reason: and a later Note: must
+        # not survive in the retained prefix (detail or INFO log line).
+        from django.contrib import admin as django_admin
+
+        from shipping.models import ShippingProvider
+
+        finance = make_role_user(ROLE_FINANCE, "a186-noteboss2")
+        request = RequestFactory().post("/admin/")
+        request.user = finance
+        provider = ShippingProvider.objects.create(
+            name="Note2 Carrier", code="note2-carrier"
+        )
+        provider_admin = django_admin.site._registry[ShippingProvider]
+        with self.assertLogs("common.audit", level="INFO") as logs:
+            provider_admin.log_change(
+                request,
+                provider,
+                "Bulk action: order cancelled. "
+                "Reason: call customer at 9999999999. Note: leave at door",
+            )
+        mirrors = AuditEvent.objects.filter(event_type="staff.admin_change")
+        self.assertEqual(mirrors.count(), 1)
+        self.assertEqual(
+            mirrors.get().detail["change_message"],
+            "Bulk action: order cancelled. Reason: <redacted>",
+        )
+        joined = "\n".join(logs.output)
+        self.assertNotIn("9999999999", joined)
+        self.assertNotIn("leave at door", joined)
+
+    def test_shipment_retry_sync_transition_appears_on_the_page(self):
+        # Devin BUG: an unchanged shipment resave retries the order sync;
+        # when the order transition now succeeds it must reach the audit
+        # page even though the parcel form itself changed nothing.
+        from django.contrib import admin as django_admin
+
+        from shipping.models import Shipment
+
+        from django.contrib.messages.storage.cookie import CookieStorage
+
+        chief = make_role_user(ROLE_ADMIN, "a186-shipboss")
+        request = RequestFactory().post("/admin/")
+        request.user = chief
+        request._messages = CookieStorage(request)
+        buyer = self.make_user("a186-ship-buyer")
+        order = Order.objects.create(
+            user=buyer,
+            full_name="Seam Buyer",
+            phone="9999999999",
+            address="1 Test Lane",
+            city="Indore",
+            state="MP",
+            pincode="452001",
+            total_amount=Decimal("750.00"),
+            status="pending",
+            payment_status="pending",
+        )
+        from orders.models import OrderItem
+
+        product = self.make_product(name="Ship Rose", stock=5)
+        OrderItem.objects.create(
+            order=order,
+            product=product,
+            product_name=product.name,
+            price=product.price,
+            quantity=1,
+            subtotal=product.price,
+        )
+        shipment = Shipment.objects.create(
+            order=order, tracking_number="A186TRK1", status="dispatched"
+        )
+        shipment_admin = django_admin.site._registry[Shipment]
+        # First save: the order cannot ship yet (pending) — no transition,
+        # no order AuditEvent.
+        shipment_admin.save_model(request, shipment, form=None, change=True)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(
+            AuditEvent.objects.filter(event_type="order.shipped", order=order).count(),
+            0,
+        )
+        # The order becomes eligible, then the unchanged parcel is resaved.
+        order.status = "confirmed"
+        order.payment_status = "captured"
+        order.save(update_fields=["status", "payment_status"])
+        shipment_admin.save_model(request, shipment, form=None, change=True)
+        shipment_admin.log_change(request, shipment, [])
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        events = AuditEvent.objects.filter(event_type="order.shipped", order=order)
+        self.assertEqual(events.count(), 1)
+        event = events.get()
+        self.assertEqual(event.actor, chief)
+        self.assertEqual(event.source, AuditEvent.Source.ADMIN)
+        self.assertEqual(event.detail["from_status"], "confirmed")
+        self.assertEqual(event.detail["to_status"], "shipped")
+        self.assertEqual(event.detail["shipment_id"], shipment.pk)
+
     def test_coupon_toggle_with_structured_twin_is_not_doubled(self):
         # CouponAdmin.save_model already writes a structured AuditEvent;
         # the generic admin mirror must not add a second page row.

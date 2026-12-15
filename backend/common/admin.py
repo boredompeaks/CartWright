@@ -324,13 +324,17 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
             # Free-text staff messages can carry confirmation notes with
             # customer contact details; AuditEvent.record mirrors detail
             # into INFO logs, outside admin-history access checks. Keep
-            # the action, redact the note (#186/Devin SEC).
+            # the action, redact everything from the earliest note/reason
+            # marker onward — a later marker must not let contact details
+            # in the retained prefix survive (#186/Devin SEC).
+            cut = None
             for marker in (" Note:", " Reason:"):
-                if marker in message:
-                    message = (
-                        message.split(marker, 1)[0].rstrip() + marker + " <redacted>"
-                    )
-                    break
+                position = message.find(marker)
+                if position != -1 and (cut is None or position < cut[0]):
+                    cut = (position, marker)
+            if cut is not None:
+                position, marker = cut
+                message = message[:position].rstrip() + marker + " <redacted>"
         detail = {
             "model": obj._meta.label_lower,
             "object_id": str(obj.pk),
