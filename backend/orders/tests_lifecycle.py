@@ -12,7 +12,7 @@ from orders import lifecycle
 from orders.lifecycle import LifecycleEvent
 from orders.models import Order
 from orders.tests_webhooks import WebhookTestCase
-from products.models import products
+from products.models import Product
 
 
 def _payload(event="payment.verified", order_pk=42):
@@ -220,7 +220,7 @@ class LifecycleSiteTests(_RegistryCleanup, WebhookTestCase):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
         self.hold_for(order, product, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
         order.razorpay_order_minor_units = 120050
         order.save(update_fields=["razorpay_order_minor_units"])
@@ -289,7 +289,7 @@ class LifecycleSiteTests(_RegistryCleanup, WebhookTestCase):
     def test_webhook_stock_refusal_fires_capture_held(self):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
         held_seen = self._collect("payment.capture_held")
         with self.captureOnCommitCallbacks(execute=True):
@@ -355,7 +355,7 @@ class LifecycleSiteTests(_RegistryCleanup, WebhookTestCase):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
         self.hold_for(order, product, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
         order.razorpay_order_minor_units = 120050
         order.save(update_fields=["razorpay_order_minor_units"])

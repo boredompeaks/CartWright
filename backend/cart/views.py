@@ -19,7 +19,7 @@ from rest_framework.throttling import ScopedRateThrottle
 
 from config.openapi import ERROR_ENVELOPE_REF
 from orders.views.checkout import validate_redeemable_coupon
-from products.models import ProductVariant, products
+from products.models import Product, ProductVariant
 
 from .models import Cart, CartItem
 from .serializers import CartSerializer
@@ -168,9 +168,9 @@ def cart_detail(request):
             )
 
         try:
-            product = products.objects.get(id=product_id)
+            product = Product.objects.get(id=product_id)
 
-        except (products.DoesNotExist, ValueError, TypeError):
+        except (Product.DoesNotExist, ValueError, TypeError):
             # ValueError/TypeError: non-numeric product_id must 404, not 500
             return Response(
                 {"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND

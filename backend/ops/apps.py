@@ -8,5 +8,6 @@ class OpsConfig(AppConfig):
 
     def ready(self):
         # Import is the registration: ops.checks decorates its Error checks with
-        # django.core.checks.register when this module loads (task T-20261119-001).
+        # django.core.checks.register when this module loads (task T-20261119-001)
+        # and registers the dead-letter alert hook.
         from . import checks  # noqa: F401

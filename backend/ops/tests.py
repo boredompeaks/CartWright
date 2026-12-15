@@ -816,7 +816,7 @@ class OpsServicesTests(ApiTestCase):
         self.assertEqual(stats["orders_by_status"]["pending"], 1)
 
     def test_low_stock_threshold_is_env_driven(self):
-        from products.models import products as Product
+        from products.models import Product
 
         self.make_product(name="Barely There", stock=2)
         Product.objects.create(
@@ -1073,7 +1073,7 @@ class DashboardAccessTests(ApiTestCase):
         self.assertContains(res, "42.00")
 
     def test_dashboard_shows_low_and_out_of_stock(self):
-        from products.models import products as Product
+        from products.models import Product
 
         User.objects.create_superuser("boss", "boss@example.com", "boss-pass-123")
         self.client.login(username="boss", password="boss-pass-123")
@@ -1089,7 +1089,7 @@ class DashboardAccessTests(ApiTestCase):
         self.assertNotContains(res, healthy.name)
 
     def test_dashboard_low_stock_classification_follows_threshold(self):
-        from products.models import products as Product
+        from products.models import Product
 
         User.objects.create_superuser("boss", "boss@example.com", "boss-pass-123")
         self.client.login(username="boss", password="boss-pass-123")

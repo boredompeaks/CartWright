@@ -40,7 +40,7 @@ from orders.state import (
     status_for_payment,
 )
 from orders.webhooks import razorpay_webhook
-from products.models import StockMovement, StockReservation, products
+from products.models import Product, StockMovement, StockReservation
 
 WEBHOOK_URL = "/api/v1/webhooks/razorpay/"
 WEBHOOK_SECRET = "TESTINGONLY-WEBHOOK-SECRET-DO-NOT-USE"
@@ -1645,7 +1645,7 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
     def test_capture_with_stock_gone_sells_nothing_and_is_recorded(self):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
 
         response = self.deliver(self.capture_event(order))
@@ -1661,7 +1661,7 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
     def test_the_stock_conflict_is_recorded_for_reconciliation(self):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
 
         self.deliver(self.capture_event(order), event_id="evt_RACE1")
@@ -1679,7 +1679,7 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
         hold = self.hold_for(order, product, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
 
         self.deliver(self.capture_event(order))
@@ -1692,7 +1692,7 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
         # refund (task: GH-105/T3), so paid_at records the gateway capture.
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
 
         self.deliver(self.capture_event(order))
@@ -1717,7 +1717,7 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
         order = self.make_pending_order(username="late-buyer")
         product = self.add_item(order, quantity=1)
         self.attach_coupon(order, coupon)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
         own_hold = self.hold_for(order, product, quantity=1)
 
@@ -3369,7 +3369,7 @@ class WebhookCouponUsageTests(WebhookTestCase):
         coupon = self.make_coupon(code="WEBHOOK20", usage_limit=1)
         product = self.add_item(order, quantity=4)
         self.attach_coupon(order, coupon)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
 
         self.deliver(self.capture_event(order))
@@ -3554,10 +3554,10 @@ class SaleCommitCouponTests(WebhookTestCase):
             commit_order_sale(order)
 
         acquired = [name for name, _ in recorded.locked_reads]
-        self.assertIn(products._meta.db_table, acquired)
+        self.assertIn(Product._meta.db_table, acquired)
         self.assertIn(Coupon._meta.db_table, acquired)
         self.assertLess(
-            acquired.index(products._meta.db_table),
+            acquired.index(Product._meta.db_table),
             acquired.index(Coupon._meta.db_table),
             "the Coupon was locked before the products: a lock-order inversion",
         )
@@ -3845,7 +3845,7 @@ class SaleCommitServiceTests(WebhookTestCase):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=5)
         hold = self.hold_for(order, product, quantity=5)
-        products.objects.filter(pk=product.pk).update(stock=2)
+        Product.objects.filter(pk=product.pk).update(stock=2)
         product.variants.update(stock=2)
 
         with self.assertRaises(StockUnavailable) as caught:
@@ -3940,7 +3940,7 @@ class SaleCommitServiceTests(WebhookTestCase):
         with _LockedReadRecorder() as recorded:
             commit_order_sale(order)
 
-        product_locks = recorded.for_table(products._meta.db_table)
+        product_locks = recorded.for_table(Product._meta.db_table)
         self.assertEqual(
             len(product_locks),
             1,

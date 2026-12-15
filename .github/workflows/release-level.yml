@@ -1,0 +1,66 @@
+# Enforces the per-PR `Release-Level:` classification contract (RV2).
+#
+# Presence and the path floor only - the checker never guesses a level.
+# `major` additionally requires the owner-applied `semver:major-approved`
+# label, so `labeled`/`unlabeled` are triggers as well as body edits.
+#
+# Every action is pinned to a full commit SHA with its tag in a trailing
+# comment: a mutable tag is a remote-controlled pointer, so pinning is
+# supply-chain hardening. Never widen a pin back to a tag.
+name: release-level
+
+on:
+  pull_request:
+    branches: [spec-comp, feat/add-frontend, master, integration, main]
+    # `edited` re-checks the body, `labeled`/`unlabeled` re-check a major
+    # approval, `synchronize` re-checks the changed paths.
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+
+# The check only reads the checkout and the event payload.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-level-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-level:
+    runs-on: ubuntu-latest
+    steps:
+      # Full history: the checker diffs the PR head against the base branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      # The PR body and labels are untrusted text: they reach the script
+      # through env, never interpolated into the shell script itself.
+      - name: Check Release-Level
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PR_BODY" > "${RUNNER_TEMP}/pr-body.md"
+          # Judge the PR with the checker as merged into its BASE branch, not
+          # the copy the PR itself ships: a PR must not be able to weaken the
+          # gate that judges it. The first PR to introduce the checker has no
+          # base copy and bootstraps from its own head.
+          checker="scripts/pr_release_level.py"
+          if git cat-file -e "${BASE_SHA}:${checker}" 2>/dev/null; then
+            git show "${BASE_SHA}:${checker}" > "${RUNNER_TEMP}/pr_release_level.py"
+            checker="${RUNNER_TEMP}/pr_release_level.py"
+          fi
+          # Diff against the base BRANCH, not the event's base SHA: a stale
+          # SHA makes the three-dot diff include commits main gained after
+          # the PR branched, and a docs-only PR then reads as backend work.
+          python "$checker" check \
+            --base "origin/${BASE_REF}" \
+            --body-file "${RUNNER_TEMP}/pr-body.md" \
+            --labels "$PR_LABELS"

@@ -36,7 +36,7 @@ from config.openapi import ERROR_ENVELOPE_REF
 
 # verify_payment releases the holds create_order minted; the sale itself is
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
-from products.models import StockReservation, products
+from products.models import Product, StockReservation
 
 from ..access import (
     GUEST_TOKEN_HEADER,
@@ -1242,7 +1242,7 @@ def verify_payment(request):
         # StockUnavailable branch below records the same stock-conflict
         # audit and held-for-refund bind with the variant figure.
         list(
-            products.objects.select_for_update()
+            Product.objects.select_for_update()
             .filter(id__in=product_ids)
             .order_by("id")
             .values_list("id", flat=True)

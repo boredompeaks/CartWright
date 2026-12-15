@@ -41,8 +41,7 @@ from orders.inventory import (
     required_quantities,
 )
 from orders.models import Order, OrderItem
-from products.models import ProductVariant, StockMovement, StockReservation
-from products.models import products as Product
+from products.models import Product, ProductVariant, StockMovement, StockReservation
 
 
 def _line(product_id, variant_id, quantity):

@@ -11,12 +11,13 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
-from common.audit import clean_audit_payload
+from common.audit_sanitize import clean_audit_payload
 from common.middleware import (
     NO_REQUEST_ID,
     REQUEST_ID_MAX_LENGTH,
     current_request_id,
 )
+from common.notification_registry import AuditCategory, category_for_event
 from common.querysets import AppendOnlyQuerySet
 
 # Dedicated channel (not __name__) so log tooling can route the trail; pinned
@@ -49,12 +50,9 @@ class AuditEvent(models.Model):
     trigger for direct SQL (see migration ``0013``).
     """
 
-    class Category(models.TextChoices):
-        ORDER = "order", "Order"
-        PAYMENT = "payment", "Payment"
-        AUTH = "auth", "Authentication"
-        CATALOGUE = "catalogue", "Catalogue"
-        STAFF = "staff", "Staff"
+    # The vocabulary lives in the notification-registry leaf so the registry
+    # can derive categories without importing this module; same enum object.
+    Category = AuditCategory
 
     # The surface the mutation arrived through, as a filterable field. ``SYSTEM``
     # means "not attributable", never "admin".
@@ -191,10 +189,8 @@ class AuditEvent(models.Model):
         ``ValueError`` loudly. The detail is sanitized here so no caller can
         bypass the scrubber.
         """
-        # Lazy: notifications imports this module, so the registry lookup
-        # cannot run at import time.
-        from common.notifications import category_for_event
-
+        # The registry leaf derives from the event's prefix without importing
+        # this module, so the lookup is safe at call time.
         category = category_for_event(event_type)
         if category is None:
             raise ValueError(

@@ -20,10 +20,10 @@ from django.utils import timezone
 # The string FK on Cart.order ("orders.Order") means no import cycle.
 from cart.models import Cart
 from products.models import (
+    Product,
     ProductVariant,
     StockMovement,
     StockReservation,
-    products,
 )
 
 from .lifecycle import (
@@ -285,7 +285,7 @@ def lock_available_products(lines, *, exclude_order=None):
     product_ids = {product_id for product_id, _variant_id in required}
     locked_products = {
         product.id: product
-        for product in products.objects.select_for_update()
+        for product in Product.objects.select_for_update()
         .filter(id__in=product_ids)
         .order_by("id")
     }
@@ -554,7 +554,7 @@ def commit_order_sale(order, *, actor=None):
                 aggregate_before.get(product_id, 0) > 0
                 and product.sellable_stock() == 0
             ):
-                products._rearm_restock_notifications(product)
+                Product._rearm_restock_notifications(product)
 
     emit(
         ORDER_SALE_COMMITTED,

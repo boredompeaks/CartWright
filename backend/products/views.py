@@ -44,7 +44,7 @@ from common.permissions import (
 )
 from config.openapi import ERROR_ENVELOPE_REF
 
-from .models import ProductVariant, StockMovement, products
+from .models import Product, ProductVariant, StockMovement
 from .serializers import ProductSerializer, _ProductWriteSerializer
 
 
@@ -56,7 +56,7 @@ def _catalogue_queryset():
     variant_rows = ProductVariant.objects.filter(product=OuterRef("pk"))
     active_variant = variant_rows.filter(is_active=True)
     return (
-        products.objects.filter(is_active=True)
+        Product.objects.filter(is_active=True)
         .annotate(_has_variants=Exists(variant_rows))
         .filter(Q(_has_variants=False) | Q(Exists(active_variant)))
         .annotate(
@@ -112,7 +112,7 @@ def _order_by_relevance(queryset, search):
 
 
 def _apply_in_stock(queryset):
-    """``products.sellable_stock()`` as a query: active-variant stock sum,
+    """``Product.sellable_stock()`` as a query: active-variant stock sum,
     or the legacy column for a variant-less product. No safety/hold
     subtraction — that is ``available_to_sell``, a different truth."""
     return queryset.annotate(
@@ -123,12 +123,12 @@ def _apply_in_stock(queryset):
     ).filter(_sellable__gt=0)
 
 
-# ``products.size`` is a PositiveBigIntegerField, so its bound is the size bound.
+# ``Product.size`` is a PositiveBigIntegerField, so its bound is the size bound.
 _MAX_SIZE = 9223372036854775807
 
 
 def _parse_size(raw):
-    """Whole-number sizes only: ``size`` matches ``products.size`` or an
+    """Whole-number sizes only: ``size`` matches ``Product.size`` or an
     active variant's integral ``size_value``; fractional values are a 400."""
     # task: PR210-delta1 — list detail: common.errors only envelops
     # list-valued field errors, so a bare string bypassed the envelope.
@@ -501,14 +501,14 @@ def _save_product_update(request, serializer):
 def product_detail(request, slug):
 
     try:
-        product = products.objects.prefetch_related(
+        product = Product.objects.prefetch_related(
             Prefetch(
                 "variants",
                 queryset=ProductVariant.objects.order_by("position", "id"),
             )
         ).get(slug=slug)
 
-    except products.DoesNotExist:
+    except Product.DoesNotExist:
         return Response(
             {"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND
         )
@@ -691,8 +691,8 @@ def inventory_adjust(request):
         )
 
     try:
-        product = products.objects.get(id=product_id)
-    except products.DoesNotExist:
+        product = Product.objects.get(id=product_id)
+    except Product.DoesNotExist:
         return Response(
             {"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND
         )

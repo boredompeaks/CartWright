@@ -15,10 +15,10 @@ from django.test import RequestFactory, tag
 from common.roles import ROLE_ADMIN, ROLE_INVENTORY
 from common.testing import ApiTestCase
 from products.admin import ProductAdmin
-from products.models import ProductVariant, StockMovement, products
+from products.models import Product, ProductVariant, StockMovement
 
 TEST_PASSWORD = "S3cure-Passphrase!"
-CHANGELIST = "/admin/products/products/"
+CHANGELIST = "/admin/products/product/"
 
 
 def make_role_user(role, username):
@@ -74,7 +74,7 @@ class InlineSurfaceFrozenTests(ApiTestCase):
         self.assertEqual(StockMovement.objects.count(), 0)
 
     def test_changelist_view_does_not_narrow_the_registered_admin(self):
-        product_admin = admin.site._registry[products]
+        product_admin = admin.site._registry[Product]
         request = RequestFactory().get(CHANGELIST)
         request.user = self.chief
         before = product_admin.list_editable
@@ -105,7 +105,7 @@ class AdminFreezeSurfacePinTests(ApiTestCase):
     def setUp(self):
         self.chief = make_role_user(ROLE_ADMIN, "freeze-chief")
         self.client.force_login(self.chief)
-        self.product_admin = admin.site._registry[products]
+        self.product_admin = admin.site._registry[Product]
 
     def test_readonly_fields_freeze_price_and_stock_on_variant_products(self):
         variant_product = self.make_product(name="Frozen Rose", stock=3)
@@ -114,7 +114,7 @@ class AdminFreezeSurfacePinTests(ApiTestCase):
         )
         self.assertIn("price", fields)
         self.assertIn("stock", fields)
-        bare = products.objects.create(
+        bare = Product.objects.create(
             name="Bare Admin",
             description="d",
             price="10.00",
@@ -153,11 +153,9 @@ class AdminFreezeSurfacePinTests(ApiTestCase):
         empty.variants.update(stock=0)
         one = self.make_product(name="Relist One", stock=0)
         one.variants.update(stock=1)
-        products.objects.filter(pk__in=[empty.pk, one.pk]).update(is_active=False)
+        Product.objects.filter(pk__in=[empty.pk, one.pk]).update(is_active=False)
         registered = []
-        with patch.object(
-            products, "register_back_in_stock_release", registered.append
-        ):
+        with patch.object(Product, "register_back_in_stock_release", registered.append):
             res = self.client.post(
                 CHANGELIST,
                 {

@@ -38,7 +38,7 @@ from orders.provider import (
 from orders.refunds import issue_refund, reserve_refund
 from orders.state import precondition_failures
 from orders.tests_webhooks import WebhookTestCase
-from products.models import products
+from products.models import Product
 
 HELD = "payment.capture_held"
 
@@ -213,7 +213,7 @@ class HeldAutoRefundTests(WebhookTestCase):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
         self.hold_for(order, product, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
         self.api_login()
         client_mock = self.razorpay_mock(order_id=order.razorpay_order_id)
@@ -1023,7 +1023,7 @@ class HeldAutoRefundTests(WebhookTestCase):
     def test_webhook_held_path_reserves_and_enqueues_then_worker_settles(self):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
         client_mock = self.razorpay_mock(order_id=order.razorpay_order_id)
         client_mock.refund.create.return_value = {"id": "rfnd_AUTOWH"}

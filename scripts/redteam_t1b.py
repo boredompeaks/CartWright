@@ -933,7 +933,7 @@ def phase7(H: Http, F, bare: Http):
             "price": "1.00",
         },
     )
-    admin_form = H.request("/admin/products/products/add/")
+    admin_form = H.request("/admin/products/product/add/")
     anon_write = stored["status"] in (401, 403)
     admin_gated = admin_form["status"] in (302, 401, 403)
     _blocked(
