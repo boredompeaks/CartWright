@@ -330,6 +330,27 @@ class LifecycleSiteTests(_RegistryCleanup, WebhookTestCase):
             source="commit_order_sale",
         )
 
+    def test_webhook_transition_refusal_fires_capture_held(self):
+        # #86 S2/G4: a capture refused by the status machine still binds held,
+        # and its lifecycle payload names the refusing surface.
+        order = self.make_pending_order()
+        order.status = "cancelled"
+        order.cancelled_at = order.created_at
+        order.save(update_fields=["status", "cancelled_at"])
+        held_seen = self._collect("payment.capture_held")
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.deliver(self.capture_event(order), event_id="evt_LIFE4")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(len(held_seen), 1)
+        self._assert_payload(
+            held_seen[0],
+            event="payment.capture_held",
+            order_pk=order.pk,
+            gateway="pay_TEST9",
+            amount=120050,
+            source="webhook_transition_refused",
+        )
+
     def test_webhook_coupon_refusal_fires_capture_held(self):
         order = self.make_pending_order()
         coupon = self.make_coupon(code="LIFECOUP", usage_limit=1, used_count=1)
