@@ -634,10 +634,11 @@ class GitIntegrationTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(rn.main([*args, "--strict"]), 1)
 
-    def test_conflict_resolution_merge_is_rendered_once(self):
-        # PR303-devin-delta1: a conflict resolution exists only in the merge
-        # commit, so the promotion must keep its note instead of being
-        # suppressed as a pure promotion - and it must render only once.
+    def _conflict_resolution_repo(self) -> Path:
+        """A promotion whose only own change is a conflict resolution.
+
+        Returns the full PR export; the promotion (#100) is in it.
+        """
         (self.root / "checkout.py").write_text("base\n", encoding="utf-8")
         self.git("add", "checkout.py")
         self.git("commit", "-m", "chore: base")
@@ -695,29 +696,81 @@ class GitIntegrationTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
+        return prs
+
+    def _notes(self, prs: Path, command: str = "changelog", *extra: str) -> str:
+        args = [
+            command,
+            "--version",
+            "1.1.0",
+            "--repo-root",
+            str(self.root),
+            "--prs",
+            str(prs),
+        ]
+        if command == "changelog":
+            args += ["--date", "2026-01-01"]
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
+            self.assertEqual(rn.main([*args, *extra]), 0)
+        return out.getvalue()
+
+    def test_conflict_resolution_merge_is_rendered_once(self):
+        # PR303-devin-delta1: a conflict resolution exists only in the merge
+        # commit, so the promotion must keep its note instead of being
+        # suppressed as a pure promotion - and it must render only once.
+        rendered = self._notes(self._conflict_resolution_repo())
+        self.assertEqual(rendered.count("(#100)"), 1)
+        self.assertEqual(rendered.count("(#42)"), 1)
+        self.assertEqual(rendered.count("(#50)"), 1)
+        self.assertEqual(rendered.count("\n- "), 3)
+
+    def test_promotion_resolution_survives_a_subset_export(self):
+        # PR303-devin-delta4: an export is an include-list, not an exclusion
+        # list. With #100 omitted, the resolution it authored must still get a
+        # note (once, under #100) in every renderer, and --strict must refuse
+        # its undeclared level instead of silently accepting the omission.
+        prs = self._conflict_resolution_repo()
+        subset = self.root / "prs-subset.json"
+        subset.write_text(
+            json.dumps(
+                [
+                    record
+                    for record in json.loads(prs.read_text(encoding="utf-8"))
+                    if record["number"] != 100
+                ]
+            ),
+            encoding="utf-8",
+        )
+        for command, extra in (
+            ("changelog", ()),
+            ("changelog", ("--include-none",)),
+            ("release-body", ()),
+        ):
+            with self.subTest(command=command, extra=extra):
+                rendered = self._notes(subset, command, *extra)
+                self.assertEqual(rendered.count("(#100)"), 1)
+                self.assertEqual(rendered.count("(#42)"), 1)
+                self.assertEqual(rendered.count("(#50)"), 1)
+                self.assertEqual(rendered.count("\n- "), 3)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
             self.assertEqual(
                 rn.main(
                     [
                         "changelog",
                         "--version",
                         "1.1.0",
-                        "--date",
-                        "2026-01-01",
                         "--repo-root",
                         str(self.root),
                         "--prs",
-                        str(prs),
+                        str(subset),
+                        "--strict",
                     ]
                 ),
-                0,
+                1,
             )
-        rendered = out.getvalue()
-        self.assertEqual(rendered.count("(#100)"), 1)
-        self.assertEqual(rendered.count("(#42)"), 1)
-        self.assertEqual(rendered.count("(#50)"), 1)
-        self.assertEqual(rendered.count("\n- "), 3)
+        self.assertIn("PR #100", stderr.getvalue())
 
     def test_superseded_nested_resolution_is_not_rendered(self):
         # PR303-devin-delta2: the integration merge resolved a conflict to a

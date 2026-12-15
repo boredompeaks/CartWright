@@ -252,6 +252,38 @@ def _prefer(candidate: Entry, current: Entry) -> Entry:
     return candidate if candidate.title < current.title else current
 
 
+def _marker_title(commit: Commit) -> str:
+    """The title of a merge marker: GitHub appends the PR title to its message."""
+    for line in commit.body.splitlines():
+        if line.strip():
+            return line.strip()
+    return commit.subject
+
+
+def _promotion_level(
+    number: int,
+    entries: dict[tuple[str, object], Entry],
+    owned: dict[int, set[str]],
+    attributed: dict[str, int],
+) -> str:
+    """The highest level among the changes ``number`` brought, or ``none``.
+
+    Without the promotion's own PR record its declared level is unknown, and
+    the changes it carries are the only honest lower bound: a note is never
+    ranked below the content it promotes.
+    """
+    level = "none"
+    for sha in owned.get(number, set()):
+        keys: list[tuple[str, object]] = [("sha", sha)]
+        if sha in attributed:
+            keys.append(("pr", attributed[sha]))
+        for key in keys:
+            entry = entries.get(key)
+            if entry is not None and LEVEL_RANK[entry.level] > LEVEL_RANK[level]:
+                level = entry.level
+    return level
+
+
 def collect_entries(
     commits: list[Commit],
     prs: list[PullRequest] = (),
@@ -283,11 +315,13 @@ def collect_entries(
     owned: dict[int, set[str]] = {}
     merge_prs: set[int] = set()
     merge_only: set[int] = set()
+    merge_markers: dict[int, list[Commit]] = {}
     for commit in commits:
         if commit.merge:
             merge_prs.add(commit.pr)
             if commit.own_change:
                 merge_only.add(commit.pr)
+                merge_markers.setdefault(commit.pr, []).append(commit)
             continue
         if commit.pr is not None:
             owned.setdefault(commit.pr, set()).add(commit.sha)
@@ -339,6 +373,38 @@ def collect_entries(
             sha=None,
             declared_level=parse_release_level(pr.body),
         )
+    # PR303-devin-delta4: a PR export is an include-list, so an absent record
+    # means the list was filtered (a subset, --limit, a search) - never that
+    # the user excluded that number. Only an explicit by-number exclusion may
+    # suppress a merge's own resolution, and the CLI has no such input, so an
+    # own-change merge with no entry is rendered from its marker instead of
+    # vanishing. A pure promotion carries no own change and stays out.
+    for number, markers in sorted(merge_markers.items()):
+        key = ("pr", number)
+        if key in entries:
+            continue
+        metadata = by_number.get(number)
+        if metadata is not None:
+            entries[key] = _entry_from(
+                title=metadata.title,
+                body=metadata.body,
+                number=number,
+                sha=None,
+                declared_level=parse_release_level(metadata.body),
+            )
+            continue
+        inherited = _promotion_level(number, entries, owned, attributed)
+        for marker in markers:
+            entry = _entry_from(
+                title=_marker_title(marker),
+                body=marker.body,
+                number=number,
+                sha=None,
+                declared_level=None,
+            )
+            if LEVEL_RANK[inherited] > LEVEL_RANK[entry.level]:
+                entry = replace(entry, level=inherited)
+            entries[key] = _prefer(entry, entries[key]) if key in entries else entry
     return sorted(
         entries.values(),
         key=lambda entry: (
