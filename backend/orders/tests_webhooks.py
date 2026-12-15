@@ -2966,7 +2966,9 @@ class RefundEventTests(WebhookTestCase):
         with self.assertLogs("orders.webhooks", level="WARNING") as logs:
             _reconcile_recorded_refunds(order, "pay_INEXACT")
 
-        self.assertTrue(any("evt_REFUND_INEXACT" in line for line in logs.output))
+        output = "\n".join(logs.output)
+        self.assertIn("evt_REFUND_INEXACT", output)
+        self.assertIn("KWD; not reconciled into the ledger", output)
         event.refresh_from_db()
         self.assertEqual(event.outcome, PaymentEvent.Outcome.RECORDED)
         self.assertFalse(Refund.objects.exists())
