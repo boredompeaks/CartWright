@@ -102,6 +102,17 @@ class CheckoutInputValidationTests(ApiTestCase):
     def test_explicit_null_payment_method_is_refused(self):
         self.assert_refused(self.post_checkout(payment_method=None))
 
+    def test_format_refusals_name_the_offending_field(self):
+        # The API error payload is the external contract: the message names
+        # the field and the expected shape, so a client can show it verbatim.
+        phone = self.post_checkout(phone="1")
+        self.assert_refused(phone)
+        self.assertEqual(phone.data["error"], "phone must be 10 to 15 digits")
+
+        pincode = self.post_checkout(pincode="ABCDEF")
+        self.assert_refused(pincode)
+        self.assertEqual(pincode.data["error"], "pincode must be a 6-digit pincode")
+
     def test_blank_payment_method_still_means_prepaid(self):
         response = self.post_checkout(payment_method="  ")
         self.assertEqual(response.status_code, 201, response.data)
