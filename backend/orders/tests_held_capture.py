@@ -1025,3 +1025,110 @@ class ConcurrentHeldBindTests(TransactionTestCase):
         )
         self.assertEqual(held_audits.count(), 1)
         self.assertEqual(held_audits.get().detail["settlement"], "held_for_refund")
+
+    def test_ic8_concurrent_cancelled_captures_bind_exactly_once(self):
+        # #86 S2/G4: two concurrent deliveries (distinct event ids) of one
+        # captured payment for a cancelled order serialize on the order
+        # lock; exactly one binds held, the loser takes the
+        # already-captured path, and no second settlement audit appears.
+        if connection.vendor != "postgresql":
+            self.skipTest(
+                "IC8 is a two-connection row-lock race; only PostgreSQL "
+                "locks make the exactly-one-bind property real"
+            )
+        buyer = User.objects.create_user(
+            username="ic8-buyer", password="S3cure-Passphrase!"
+        )
+        order = Order.objects.create(
+            user=buyer,
+            full_name="Buyer Person",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("1200.50"),
+            status="cancelled",
+            razorpay_order_id="order_RACE8",
+        )
+        order.order_number = f"ORD-2026-{order.pk:08d}"
+        order.save(update_fields=["order_number"])
+
+        body = {
+            "entity": "event",
+            "event": "payment.captured",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": "pay_RACE8",
+                        "amount": 120050,
+                        "currency": "INR",
+                        "order_id": "order_RACE8",
+                        "captured": True,
+                        "status": "captured",
+                    }
+                }
+            },
+        }
+        raw = json.dumps(body).encode("utf-8")
+        signature = hmac.new(
+            WEBHOOK_SECRET.encode("utf-8"), raw, hashlib.sha256
+        ).hexdigest()
+
+        barrier = threading.Barrier(3)
+        results = {}
+        errors = {}
+
+        def run_delivery(name, event_id):
+            client = APIClient()
+            try:
+                barrier.wait(timeout=10)
+                res = client.post(
+                    "/api/v1/webhooks/razorpay/",
+                    data=raw,
+                    content_type="application/json",
+                    HTTP_X_RAZORPAY_EVENT_ID=event_id,
+                    HTTP_X_RAZORPAY_SIGNATURE=signature,
+                )
+                results[name] = res.status_code
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                errors[name] = exc
+            finally:
+                connection.close()
+
+        threads = [
+            threading.Thread(target=run_delivery, args=("first", "evt_IC8A")),
+            threading.Thread(target=run_delivery, args=("second", "evt_IC8B")),
+        ]
+        for thread in threads:
+            thread.start()
+        barrier.wait(timeout=10)
+        for thread in threads:
+            thread.join(timeout=30)
+
+        for thread in threads:
+            self.assertFalse(thread.is_alive(), "delivery thread hung")
+        self.assertEqual(errors, {})
+        self.assertEqual(results, {"first": 200, "second": 200})
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, "cancelled")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_RACE8")
+        self.assertIsNotNone(order.paid_at)
+        self.assertIsNotNone(order.held_for_refund_at)
+        self.assertEqual(order.razorpay_order_minor_units, 120050)
+        # Identical signed payloads collapse on the dedup_key: exactly one
+        # recorded delivery (REFUSED), whichever thread inserted it.
+        self.assertEqual(
+            PaymentEvent.objects.filter(outcome=PaymentEvent.Outcome.REFUSED).count(),
+            1,
+        )
+        held_audits = AuditEvent.objects.filter(
+            event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+            detail__settlement="held_for_refund",
+        )
+        self.assertEqual(held_audits.count(), 1)
+        self.assertEqual(
+            held_audits.get().detail["reason"], "capture_transition_refused"
+        )

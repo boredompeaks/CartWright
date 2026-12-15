@@ -679,6 +679,63 @@ class HeldCaptureTests(ReconcilePaymentsBase):
             self.assertIn(f"order #{held.id}", message.body)
             self.assertIn("800.00", message.body)
 
+    def test_cancelled_held_capture_alerts_while_a_balance_remains(self):
+        # #86 S2/G4: a transition-refused capture binds held on a cancelled
+        # order; the retained held stamp keeps it in the held class until
+        # settled refunds cover the total.
+        client = self.gateway()
+        held = self.order(
+            payment_id="pay_G4HELD",
+            gateway_order_id="order_G4HELD",
+            status="cancelled",
+            payment_status="captured",
+        )
+        Order.objects.filter(pk=held.pk).update(held_for_refund_at=timezone.now())
+        payment = self.gateway_payment(
+            id="pay_G4HELD", order_id="order_G4HELD", status="captured"
+        )
+        client.payment.fetch.side_effect = fetch_by_id({"pay_G4HELD": payment})
+        client.payment.all.return_value = {"items": [payment]}
+        client.refund.all.return_value = {"items": []}
+        message = self.assert_divergence("held capture without refund")
+        self.assertIn(f"order #{held.id}", message.body)
+        self.assertIn("900.00", message.body)
+        self.assertIn("cancelled", message.body)
+
+    def test_fully_refunded_cancelled_held_capture_is_clean(self):
+        # #86 S2/G4 stamp arm: once settled refunds cover the total the
+        # payment dimension leaves the captured-money set, so a settled
+        # cancelled hold alerts nowhere.
+        client = self.gateway()
+        held = self.order(
+            payment_id="pay_G4DONE",
+            gateway_order_id="order_G4DONE",
+            status="cancelled",
+            payment_status="refunded",
+        )
+        Order.objects.filter(pk=held.pk).update(held_for_refund_at=timezone.now())
+        self.refund(
+            held,
+            gateway_refund_id="rfnd_G4DONE",
+            amount="900.00",
+            status=Refund.Status.PROCESSED,
+        )
+        payment = self.gateway_payment(
+            id="pay_G4DONE", order_id="order_G4DONE", status="refunded"
+        )
+        refund_payload = {
+            "id": "rfnd_G4DONE",
+            "amount": 90000,
+            "currency": "INR",
+        }
+        client.payment.fetch.side_effect = fetch_by_id({"pay_G4DONE": payment})
+        client.refund.fetch.side_effect = fetch_by_id({"rfnd_G4DONE": refund_payload})
+        client.payment.all.return_value = {"items": [payment]}
+        client.refund.all.return_value = {"items": [refund_payload]}
+        with alert_recipients():
+            self.run_command()
+        self.assertEqual(mail.outbox, [])
+
     def test_ic5_gateway_side_paid_at_null_orphan_reports_one_held_line(self):
         # #86 N1: the local window keys on paid_at, so a pre-bind orphan
         # (paid_at NULL, payment_status pending, matched only by the

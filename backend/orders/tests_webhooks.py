@@ -1274,10 +1274,15 @@ class CaptureReconciliationTests(WebhookTestCase):
         self.assertIsNone(order.paid_at)
 
     def test_capture_of_a_cancelled_order_is_recorded_and_refused(self):
+        # #86 S2/G4: the amount/currency/entity gates prove this cancelled
+        # order's captured money, so the capture is refused as a sale but
+        # bound held-for-refund (status unmoved, no sale) instead of
+        # vanishing unbound.
         order = self.make_pending_order()
         order.status = "cancelled"
         order.cancelled_at = order.created_at
         order.save(update_fields=["status", "cancelled_at"])
+        hold = self.hold_stock(order)
 
         response = self.deliver(self.capture_event(order))
 
@@ -1286,7 +1291,197 @@ class CaptureReconciliationTests(WebhookTestCase):
             PaymentEvent.objects.get().outcome, PaymentEvent.Outcome.REFUSED
         )
         order.refresh_from_db()
-        self.assertEqual(order.payment_status, "pending")
+        self.assertEqual(order.status, "cancelled")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        self.assertIsNotNone(order.paid_at)
+        self.assertIsNotNone(order.held_for_refund_at)
+        self.assertEqual(order.razorpay_order_minor_units, 120050)
+        self.assertEqual(order.refundable_remaining, Decimal("1200.50"))
+        self.assertFalse(OrderStatusEvent.objects.exists())
+        self.assertEqual(StockMovement.objects.count(), 0)
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, StockReservation.Status.RELEASED)
+        audit = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH
+        )
+        self.assertEqual(audit.order, order)
+        self.assertEqual(audit.detail["reason"], "capture_transition_refused")
+        self.assertEqual(audit.detail["settlement"], "held_for_refund")
+        self.assertEqual(audit.detail["order_status"], "cancelled")
+        self.assertEqual(audit.detail["payment_status"], "pending")
+        self.assertEqual(audit.detail["razorpay_payment_id"], "pay_TEST9")
+
+        # The bound held money is compensatable through the existing seam:
+        # a staff reservation for the full captured balance succeeds.
+        from django.test import RequestFactory
+
+        from orders.refunds import reserve_refund
+
+        staff = self.make_user("cancelled-refund-staff")
+        staff.is_staff = True
+        staff.save(update_fields=["is_staff"])
+        request = RequestFactory().post("/")
+        request.user = staff
+        reservation = reserve_refund(
+            request,
+            order_id=order.pk,
+            reason="Cancelled held capture",
+            idempotency_key="g4-cancelled-held",
+        )
+        self.assertEqual(reservation.refund.status, Refund.Status.PENDING)
+        self.assertEqual(reservation.refund.amount, Decimal("1200.50"))
+
+    def test_capture_of_an_advanced_order_binds_held_without_moving_it(self):
+        # #86 S2/G4: shipped/delivered are equally un-transitionable to
+        # confirmed; a provably-this-order capture binds held there too
+        # and the order's status/fulfilment do not move.
+        # Created in the advanced state: the save guards rightly refuse a
+        # pending -> delivered shortcut after the fact.
+        order = Order.objects.create(
+            user=self.make_user(username="advanced-buyer"),
+            full_name="Buyer Person",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("1200.50"),
+            status="delivered",
+            fulfilment_status="fulfilled",
+            razorpay_order_id="order_TEST9",
+        )
+        order.order_number = f"ORD-2026-{order.pk:08d}"
+        order.save(update_fields=["order_number"])
+
+        response = self.deliver(self.capture_event(order))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            PaymentEvent.objects.get().outcome, PaymentEvent.Outcome.REFUSED
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.status, "delivered")
+        self.assertEqual(order.fulfilment_status, "fulfilled")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        self.assertIsNotNone(order.held_for_refund_at)
+        self.assertFalse(OrderStatusEvent.objects.exists())
+
+    def test_cod_capture_transition_refusal_binds_nothing(self):
+        # #86 S2/G4 guard: COD money declares no captured edge and the
+        # refund seam refuses COD outright, so a gateway capture naming a
+        # COD order keeps the log-only refusal (its detector alert stays
+        # gateway-side) and binds nothing.
+        # Created in the COD state: cod_pending is an initial value, not
+        # a payment edge an existing pending row may move along.
+        order = Order.objects.create(
+            user=self.make_user(username="cod-buyer"),
+            full_name="Buyer Person",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("1200.50"),
+            status="cancelled",
+            payment_method="cod",
+            payment_status="cod_pending",
+            razorpay_order_id="order_TEST9",
+        )
+        order.order_number = f"ORD-2026-{order.pk:08d}"
+        order.save(update_fields=["order_number"])
+
+        response = self.deliver(self.capture_event(order))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            PaymentEvent.objects.get().outcome, PaymentEvent.Outcome.REFUSED
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_pending")
+        self.assertIsNone(order.razorpay_payment_id)
+        self.assertIsNone(order.held_for_refund_at)
+        self.assertIsNone(order.paid_at)
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                detail__settlement="held_for_refund",
+            ).exists()
+        )
+
+    def test_early_refund_reconciles_when_a_cancelled_capture_binds_held(self):
+        # #86 S2/G4: bind_held_capture reconciles refunds recorded before
+        # the payment was bound, on the transition-refused site too.
+        order = self.make_pending_order()
+        early = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_G4EARLY",
+                            "payment_id": "pay_TEST9",
+                            "amount": 20000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_G4",
+        )
+        self.assertEqual(early.status_code, 200)
+        self.assertFalse(Refund.objects.exists())
+        order.status = "cancelled"
+        order.cancelled_at = order.created_at
+        order.save(update_fields=["status", "cancelled_at"])
+
+        response = self.deliver(self.capture_event(order))
+
+        self.assertEqual(response.status_code, 200)
+        refund = Refund.objects.get(gateway_refund_id="rfnd_G4EARLY")
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.amount, Decimal("200.00"))
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "cancelled")
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertIsNotNone(order.held_for_refund_at)
+        self.assertEqual(order.refundable_remaining, Decimal("1000.50"))
+
+    def test_duplicate_capture_after_transition_bind_moves_nothing_twice(self):
+        # #86 S2/G4 idempotency: a second delivery (new event id) of the
+        # same captured payment lands on the already-captured branch; the
+        # bind, stamp and single settlement audit are unchanged.
+        order = self.make_pending_order()
+        order.status = "cancelled"
+        order.cancelled_at = order.created_at
+        order.save(update_fields=["status", "cancelled_at"])
+
+        first = self.deliver(self.capture_event(order))
+        self.assertEqual(first.status_code, 200)
+        order.refresh_from_db()
+        held_at = order.held_for_refund_at
+        self.assertIsNotNone(held_at)
+
+        second = self.deliver(self.capture_event(order), event_id="evt_TEST0002_DUP")
+
+        self.assertEqual(second.status_code, 200)
+        # Same signed payload collapses on the dedup_key: one recorded
+        # delivery, replayed without a second effect.
+        self.assertEqual(PaymentEvent.objects.count(), 1)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        self.assertEqual(order.held_for_refund_at, held_at)
+        self.assertEqual(Refund.objects.count(), 0)
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                detail__settlement="held_for_refund",
+            ).count(),
+            1,
+        )
 
     def test_capture_with_a_malformed_entity_is_recorded_and_refused(self):
         order = self.make_pending_order()
