@@ -79,20 +79,20 @@ def make_order(**overrides):
         username=f"seam-{number.lower()}",
         defaults={"email": f"{number.lower()}@example.com"},
     )
-    fields = dict(
-        user=buyer,
-        order_number="ORD-2026-009901",
-        full_name="Seam Buyer",
-        phone="9876500011",
-        address="1 Rose Lane",
-        city="Mumbai",
-        state="Maharashtra",
-        pincode="400001",
-        total_amount=Decimal("1048.99"),
-        status="confirmed",
-        payment_status="captured",
-        payment_method="prepaid",
-    )
+    fields = {
+        "user": buyer,
+        "order_number": "ORD-2026-009901",
+        "full_name": "Seam Buyer",
+        "phone": "9876500011",
+        "address": "1 Rose Lane",
+        "city": "Mumbai",
+        "state": "Maharashtra",
+        "pincode": "400001",
+        "total_amount": Decimal("1048.99"),
+        "status": "confirmed",
+        "payment_status": "captured",
+        "payment_method": "prepaid",
+    }
     fields.update(overrides)
     return Order.objects.create(**fields)
 

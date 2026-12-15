@@ -39,6 +39,17 @@ byte-identical to a fresh generator run (the CI drift gate's comparison,
 mirrored in-process via a subprocess with ``PYTHONHASHSEED=0``). A tampered
 copy -- still valid YAML -- must fail that same byte comparison, so the
 gate cannot pass on a merely parseable file.
+
+S12 annotates the function-based/APIView views the generator could not
+describe (money/admin/webhook first, then the rest) and attaches the
+committed schema to every GitHub Release. The S12 tests below pin the
+annotated wire contracts read off those views -- required request fields,
+signature headers, Idempotency-Key, ErrorEnvelope error refs, and the
+bare-body exceptions (204 deletes, carrier-webhook status codes, and the
+cart-item DELETE that really returns the cart) -- so an annotation that
+drifts from its view fails here, not in a generated client. They also pin
+that annotation changed no endpoint: same 60 paths / 75 operations the
+S11 file carried.
 """
 
 import difflib
@@ -521,3 +532,244 @@ class CommittedOpenApiFileTests(SimpleTestCase):
             workflow,
         )
         self.assertIn('if ! diff -u docs/openapi.yaml "${tmp}"; then', workflow)
+
+
+REF = "#/components/schemas/"
+ERROR_REF = {"$ref": REF + "ErrorEnvelope"}
+
+
+def _ref_schema(responses, code):
+    return responses[str(code)]["content"]["application/json"]["schema"]
+
+
+def _request_ref(operation):
+    return operation["requestBody"]["content"]["application/json"]["schema"]
+
+
+class S12AnnotationContractTests(SimpleTestCase):
+    """S12: annotated wire contracts, hand-read off the views (not captured).
+
+    Counts are the S11 file's exact shape (60 paths / 75 operations):
+    annotation must enrich descriptions, never add/remove an endpoint.
+    """
+
+    def setUp(self):
+        self.assertTrue(COMMITTED_OPENAPI.is_file())
+        self.document = yaml.safe_load(COMMITTED_OPENAPI.read_text(encoding="utf-8"))
+        self.paths = self.document["paths"]
+        self.schemas = self.document["components"]["schemas"]
+
+    def _op(self, path, method):
+        return self.paths[path][method]
+
+    def test_endpoint_set_is_unchanged_at_60_paths_75_operations(self):
+        self.assertEqual(len(self.paths), 60)
+        operation_count = sum(
+            1
+            for path_item in self.paths.values()
+            for method in path_item
+            if method.lower() in HTTP_METHODS
+        )
+        self.assertEqual(operation_count, 75)
+
+    def test_only_legitimate_bare_responses_have_no_body(self):
+        # Every other operation now describes its body. The exceptions are
+        # real wire facts read off the views: DRF 204 deletes, and the
+        # carrier webhooks answering bare status codes by design.
+        bare = {
+            (method, path, code)
+            for path, path_item in self.paths.items()
+            for method, operation in path_item.items()
+            for code, response in operation.get("responses", {}).items()
+            if response.get("description") == "No response body"
+        }
+        self.assertEqual(
+            bare,
+            {
+                ("delete", "/api/v1/account/addresses/{id}/", "204"),
+                ("delete", "/api/v1/account/wishlist/{id}/", "204"),
+                ("delete", "/api/v1/store/products/{slug}/", "204"),
+                ("post", "/api/v1/store/shipping/webhooks/delhivery/", "200"),
+                ("post", "/api/v1/store/shipping/webhooks/delhivery/", "400"),
+                ("post", "/api/v1/store/shipping/webhooks/delhivery/", "403"),
+                ("post", "/api/v1/store/shipping/webhooks/delhivery/", "404"),
+                ("post", "/api/v1/store/shipping/webhooks/shiprocket/", "200"),
+                ("post", "/api/v1/store/shipping/webhooks/shiprocket/", "400"),
+                ("post", "/api/v1/store/shipping/webhooks/shiprocket/", "403"),
+                ("post", "/api/v1/store/shipping/webhooks/shiprocket/", "404"),
+            },
+        )
+
+    def test_coverage_floors_request_bodies_and_error_envelope_refs(self):
+        operations = [
+            operation
+            for path_item in self.paths.values()
+            for operation in path_item.values()
+        ]
+        with_body = [op for op in operations if "requestBody" in op]
+        self.assertGreaterEqual(len(with_body), 40)
+
+        def _has_envelope_ref(operation):
+            return any(
+                media.get("schema") == ERROR_REF
+                for response in operation["responses"].values()
+                for media in response.get("content", {}).values()
+            )
+
+        with_envelope = [op for op in operations if _has_envelope_ref(op)]
+        self.assertGreaterEqual(len(with_envelope), 50)
+
+    def test_admin_refund_requires_reason_and_idempotency_key(self):
+        op = self._op("/api/v1/admin/orders/{order_id}/refund/", "post")
+        self.assertEqual(_request_ref(op), {"$ref": REF + "AdminRefundRequest"})
+        request = self.schemas["AdminRefundRequest"]
+        self.assertEqual(set(request["required"]), {"reason"})
+        self.assertTrue(request["properties"]["amount"]["nullable"])
+        header = {p["name"]: p for p in op["parameters"]}
+        self.assertEqual(header["Idempotency-Key"]["in"], "header")
+        self.assertTrue(header["Idempotency-Key"]["required"])
+        self.assertEqual(
+            _ref_schema(op["responses"], 201), {"$ref": REF + "AdminRefundReceipt"}
+        )
+        self.assertEqual(
+            _ref_schema(op["responses"], 200), {"$ref": REF + "AdminRefundReceipt"}
+        )
+        for code in (400, 404, 409, 502):
+            self.assertEqual(_ref_schema(op["responses"], code), ERROR_REF, code)
+        self.assertEqual(op["security"], [{"jwtAuth": []}])
+
+    def test_payment_verify_requires_the_gateway_triple(self):
+        op = self._op("/api/v1/store/orders/payment/verify/", "post")
+        self.assertEqual(_request_ref(op), {"$ref": REF + "VerifyPaymentRequest"})
+        request = self.schemas["VerifyPaymentRequest"]
+        self.assertEqual(
+            set(request["required"]),
+            {
+                "order_id",
+                "razorpay_order_id",
+                "razorpay_payment_id",
+                "razorpay_signature",
+            },
+        )
+        self.assertEqual(
+            _ref_schema(op["responses"], 200),
+            {"$ref": REF + "VerifyPaymentResponse"},
+        )
+        for code in (400, 404, 409, 503):
+            self.assertEqual(_ref_schema(op["responses"], code), ERROR_REF, code)
+
+    def test_create_payment_amount_is_minor_units_int(self):
+        response = self.schemas["CreatePaymentResponse"]
+        self.assertEqual(response["properties"]["amount"]["type"], "integer")
+        self.assertEqual(response["properties"]["amount_in_rupees"]["type"], "string")
+        self.assertEqual(
+            response["properties"]["amount_in_rupees"]["format"], "decimal"
+        )
+
+    def test_checkout_requires_the_six_shipping_fields(self):
+        op = self._op("/api/v1/store/orders/checkout/", "post")
+        self.assertEqual(_request_ref(op), {"$ref": REF + "CheckoutRequest"})
+        request = self.schemas["CheckoutRequest"]
+        self.assertEqual(
+            set(request["required"]),
+            {"full_name", "phone", "address", "city", "state", "pincode"},
+        )
+        enum = self.schemas["CheckoutRequestPaymentMethodEnum"]
+        self.assertEqual(enum["enum"], ["prepaid", "cod"])
+        header = {p["name"]: p for p in op["parameters"]}
+        self.assertFalse(header["Idempotency-Key"].get("required", False))
+        self.assertEqual(_ref_schema(op["responses"], 201), {"$ref": REF + "Order"})
+
+    def test_razorpay_webhook_is_signature_documented_not_jwt_secured(self):
+        op = self._op("/api/v1/webhooks/razorpay/", "post")
+        self.assertNotIn("security", op)
+        params = {p["name"]: p for p in op["parameters"]}
+        for name in ("X-Razorpay-Signature", "X-Razorpay-Event-Id"):
+            self.assertEqual(params[name]["in"], "header", name)
+            self.assertTrue(params[name]["required"], name)
+        self.assertEqual(_request_ref(op), {"$ref": REF + "RazorpayWebhookRequest"})
+        for code in (400, 503):
+            self.assertEqual(_ref_schema(op["responses"], code), ERROR_REF, code)
+
+    def test_carrier_webhooks_document_token_header_and_bare_codes(self):
+        for path, header in (
+            ("/api/v1/store/shipping/webhooks/shiprocket/", "x-api-key"),
+            ("/api/v1/store/shipping/webhooks/delhivery/", "x-delhivery-token"),
+        ):
+            with self.subTest(path=path):
+                op = self._op(path, "post")
+                self.assertNotIn("security", op)
+                params = {p["name"]: p for p in op["parameters"]}
+                self.assertEqual(params[header]["in"], "header")
+                self.assertTrue(params[header]["required"])
+                for code in ("200", "400", "403", "404"):
+                    self.assertEqual(
+                        op["responses"][code]["description"],
+                        "No response body",
+                        code,
+                    )
+
+    def test_shipping_estimate_requires_state_and_pincode(self):
+        op = self._op("/api/v1/store/shipping/estimate/", "get")
+        params = {p["name"]: p for p in op["parameters"] if p["in"] == "query"}
+        self.assertEqual(set(params), {"state", "pincode"})
+        self.assertTrue(params["state"]["required"])
+        self.assertTrue(params["pincode"]["required"])
+        self.assertEqual(_ref_schema(op["responses"], 400), ERROR_REF)
+
+    def test_inventory_adjust_reason_vocabulary_and_int_delta(self):
+        op = self._op("/api/v1/admin/inventory/adjustments/", "post")
+        self.assertEqual(_request_ref(op), {"$ref": REF + "InventoryAdjustRequest"})
+        request = self.schemas["InventoryAdjustRequest"]
+        self.assertEqual(set(request["required"]), {"product_id", "delta", "reason"})
+        self.assertEqual(
+            self.schemas["ReasonEnum"]["enum"],
+            ["sale", "restock", "correction", "damage", "returned", "other"],
+        )
+        self.assertEqual(
+            _ref_schema(op["responses"], 201),
+            {"$ref": REF + "InventoryAdjustResponse"},
+        )
+
+    def test_cart_item_delete_returns_the_cart_not_204(self):
+        # Read off cart.views.cart_item_detail: DELETE answers 200 + cart.
+        op = self._op("/api/v1/store/cart/{item_id}/", "delete")
+        self.assertEqual(_ref_schema(op["responses"], 200), {"$ref": REF + "Cart"})
+        self.assertNotIn("204", op["responses"])
+
+    def test_product_serializer_field_types_are_not_all_strings(self):
+        product = self.schemas["Product"]
+        self.assertEqual(product["properties"]["price"]["type"], "string")
+        self.assertTrue(product["properties"]["price"]["nullable"])
+        self.assertEqual(product["properties"]["stock"]["type"], "integer")
+        self.assertEqual(product["properties"]["in_stock"]["type"], "boolean")
+        self.assertEqual(product["properties"]["variant_count"]["type"], "integer")
+        self.assertEqual(
+            product["properties"]["variants"]["items"],
+            {"$ref": REF + "_ProductVariant"},
+        )
+
+    def test_guest_order_detail_token_header_is_the_credential(self):
+        op = self._op("/api/v1/store/orders/guest/{order_number}/", "get")
+        self.assertNotIn("security", op)
+        params = {p["name"]: p for p in op["parameters"]}
+        self.assertEqual(params["X-Guest-Order-Token"]["in"], "header")
+        self.assertTrue(params["X-Guest-Order-Token"]["required"])
+        self.assertEqual(_ref_schema(op["responses"], 200), {"$ref": REF + "Order"})
+
+
+class S12ReleaseAssetTests(SimpleTestCase):
+    """S12(a): release.yml attaches the committed schema to every Release."""
+
+    def test_release_workflow_attaches_openapi_yaml(self):
+        workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+            encoding="utf-8"
+        )
+        # Exact create-command lines: the asset path must ride the
+        # `gh release create` invocation itself, not sit in a comment.
+        self.assertIn('          gh release create "$GITHUB_REF_NAME" \\\n', workflow)
+        self.assertIn("            $prerelease \\\n", workflow)
+        self.assertIn("            backend/docs/openapi.yaml\n", workflow)
+        create_at = workflow.index('gh release create "$GITHUB_REF_NAME"')
+        asset_at = workflow.index("backend/docs/openapi.yaml")
+        self.assertGreater(asset_at, create_at)

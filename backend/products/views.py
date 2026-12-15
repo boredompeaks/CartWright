@@ -18,7 +18,13 @@ from django.db.models import (
     Sum,
     When,
 )
-from rest_framework import status
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    extend_schema,
+    extend_schema_view,
+    inline_serializer,
+)
+from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
@@ -35,6 +41,7 @@ from common.permissions import (
     HasProductsWriteOrReadOnly,
     user_has_capability,
 )
+from config.openapi import ERROR_ENVELOPE_REF
 
 from .models import ProductVariant, StockMovement, products
 from .serializers import ProductSerializer, _ProductWriteSerializer
@@ -206,6 +213,60 @@ def _variants_visible_to(product, staff):
 
 # Writes are staff/capability-gated via permission_classes (never inline
 # is_staff); catalogue reads stay public.
+def _qparam(name, type_=str, required=False, **kwargs):
+    return OpenApiParameter(
+        name=name,
+        type=type_,
+        location=OpenApiParameter.QUERY,
+        required=required,
+        **kwargs,
+    )
+
+
+_PRODUCT_PAGE = inline_serializer(
+    name="ProductPage",
+    fields={
+        "count": serializers.IntegerField(),
+        "total_pages": serializers.IntegerField(),
+        "current_page": serializers.IntegerField(),
+        "next_page": serializers.BooleanField(),
+        "previous_page": serializers.BooleanField(),
+        "results": ProductSerializer(many=True, read_only=True),
+        "facets": serializers.DictField(required=False),
+    },
+)
+
+
+@extend_schema_view(
+    get=extend_schema(
+        parameters=[
+            _qparam("search"),
+            _qparam("category"),
+            _qparam("min_price", description="Decimal lower bound on the from-price."),
+            _qparam("max_price", description="Decimal upper bound on the from-price."),
+            _qparam(
+                "ordering",
+                description="One of price, -price, name, -name, created_at, -created_at.",
+            ),
+            _qparam(
+                "in_stock", description="Only 'true'/'1' filters to sellable rows."
+            ),
+            _qparam("size", description="Whole-number size filter."),
+            _qparam("facets", description="Only '1' adds category/price/size facets."),
+            _qparam("page", type_=int),
+        ],
+        responses={200: _PRODUCT_PAGE, 400: ERROR_ENVELOPE_REF},
+    ),
+    post=extend_schema(
+        request=_ProductWriteSerializer,
+        responses={
+            201: ProductSerializer,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+        },
+    ),
+)
 @api_view(["GET", "POST"])
 @permission_classes([HasProductsWriteOrReadOnly])
 def product_list(request):
@@ -399,6 +460,43 @@ def _save_product_update(request, serializer):
     return product
 
 
+@extend_schema_view(
+    get=extend_schema(
+        responses={
+            200: ProductSerializer,
+            404: ERROR_ENVELOPE_REF,
+        }
+    ),
+    put=extend_schema(
+        request=_ProductWriteSerializer,
+        responses={
+            200: ProductSerializer,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+    patch=extend_schema(
+        request=_ProductWriteSerializer,
+        responses={
+            200: ProductSerializer,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+    delete=extend_schema(
+        responses={
+            204: None,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+            409: ERROR_ENVELOPE_REF,
+        }
+    ),
+)
 @api_view(["GET", "PUT", "PATCH", "DELETE"])
 @permission_classes([HasProductsWriteOrReadOnly])
 def product_detail(request, slug):
@@ -513,6 +611,39 @@ def _object_body(data):
     return data if isinstance(data, dict) else {}
 
 
+_INVENTORY_ADJUST_REQUEST = inline_serializer(
+    name="InventoryAdjustRequest",
+    fields={
+        "product_id": serializers.IntegerField(),
+        "variant_id": serializers.IntegerField(required=False, allow_null=True),
+        "delta": serializers.IntegerField(),
+        "reason": serializers.ChoiceField(choices=list(StockMovement.Reason.values)),
+        "note": serializers.CharField(required=False, allow_blank=True),
+    },
+)
+_INVENTORY_ADJUST_RESPONSE = inline_serializer(
+    name="InventoryAdjustResponse",
+    fields={
+        "movement_id": serializers.IntegerField(),
+        "product_id": serializers.IntegerField(),
+        "delta": serializers.IntegerField(),
+        "stock_after": serializers.IntegerField(),
+        "reason": serializers.CharField(),
+        "note": serializers.CharField(),
+    },
+)
+
+
+@extend_schema(
+    request=_INVENTORY_ADJUST_REQUEST,
+    responses={
+        201: _INVENTORY_ADJUST_RESPONSE,
+        400: ERROR_ENVELOPE_REF,
+        401: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 @permission_classes([HasInventoryAdjust])
 def inventory_adjust(request):

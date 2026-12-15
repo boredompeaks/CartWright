@@ -4,6 +4,7 @@ The rate table is staff configuration with no customer-facing write API, and
 the amount rides as a decimal string so a JSON double cannot change the price.
 """
 
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from .models import Shipment, ShipmentEvent
@@ -53,6 +54,7 @@ class ShipmentTrackingSerializer(serializers.ModelSerializer):
     tracking_url = serializers.CharField(read_only=True, allow_null=True)
     events = ShipmentEventSerializer(many=True, read_only=True)
 
+    @extend_schema_field({"type": "string", "nullable": True})
     def get_provider(self, obj):
         """The provider's slug code, or ``None`` when the parcel is unlinked.
 
