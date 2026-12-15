@@ -12,11 +12,11 @@ export type CartWithCoupon = Cart & { coupon_code: string | null };
 
 /** GET lazily creates the resolved cart on the backend. */
 export function getCart(): Promise<CartWithCoupon> {
-  return apiFetch<CartWithCoupon>("/api/cart/", CART_AUTH);
+  return apiFetch<CartWithCoupon>("/api/v1/store/cart/", CART_AUTH);
 }
 
 export function addToCart(product_id: number, quantity: number): Promise<Cart> {
-  return apiFetch<Cart>("/api/cart/", {
+  return apiFetch<Cart>("/api/v1/store/cart/", {
     ...CART_AUTH,
     method: "POST",
     body: { product_id, quantity },
@@ -24,7 +24,7 @@ export function addToCart(product_id: number, quantity: number): Promise<Cart> {
 }
 
 export function patchCartItem(itemId: number, quantity: number): Promise<Cart> {
-  return apiFetch<Cart>(`/api/cart/${itemId}/`, {
+  return apiFetch<Cart>(`/api/v1/store/cart/${itemId}/`, {
     ...CART_AUTH,
     method: "PATCH",
     body: { quantity },
@@ -32,7 +32,7 @@ export function patchCartItem(itemId: number, quantity: number): Promise<Cart> {
 }
 
 export function deleteCartItem(itemId: number): Promise<Cart> {
-  return apiFetch<Cart>(`/api/cart/${itemId}/`, {
+  return apiFetch<Cart>(`/api/v1/store/cart/${itemId}/`, {
     ...CART_AUTH,
     method: "DELETE",
   });
@@ -43,7 +43,7 @@ export function deleteCartItem(itemId: number): Promise<Cart> {
  * cart mutation; 400 for an invalid code, 404 when the session has no cart.
  */
 export function applyCartCoupon(code: string): Promise<CartWithCoupon> {
-  return apiFetch<CartWithCoupon>("/api/cart/coupon/", {
+  return apiFetch<CartWithCoupon>("/api/v1/store/cart/coupon/", {
     ...CART_AUTH,
     method: "POST",
     body: { code },
@@ -55,7 +55,7 @@ export function applyCartCoupon(code: string): Promise<CartWithCoupon> {
  * the client can re-render without a follow-up GET.
  */
 export function removeCartCoupon(): Promise<CartWithCoupon> {
-  return apiFetch<CartWithCoupon>("/api/cart/coupon/", {
+  return apiFetch<CartWithCoupon>("/api/v1/store/cart/coupon/", {
     ...CART_AUTH,
     method: "DELETE",
   });
