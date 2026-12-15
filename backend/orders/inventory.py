@@ -615,10 +615,14 @@ def bind_held_capture(order, *, gateway_payment_id, amount_minor, source):
     from .webhooks import _reconcile_after_commit, _reconcile_recorded_refunds
 
     _reconcile_recorded_refunds(order, gateway_payment_id)
-    _reconcile_after_commit(gateway_payment_id)
+    # task: PR299-deadlock-fix -- on_commit callbacks run in registration
+    # order, so the held emit (the durable refund intent) is registered
+    # before the best-effort reconcile: a deadlocked reconcile callback must
+    # never leave captured money with no intent.
     emit(
         PAYMENT_CAPTURE_HELD,
         LifecycleEvent(
             PAYMENT_CAPTURE_HELD, order.pk, gateway_payment_id, amount_minor, source
         ),
     )
+    _reconcile_after_commit(gateway_payment_id)

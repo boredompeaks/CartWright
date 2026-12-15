@@ -18,7 +18,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from .lifecycle import PAYMENT_CAPTURE_HELD, register_lifecycle_hook
-from .models import Refund
+from .models import Order, Refund
 from .refunds import (
     RefundGatewayError,
     RefundRefused,
@@ -27,6 +27,7 @@ from .refunds import (
     issue_refund,
     reserve_refund,
 )
+from .state import CAPTURED_MONEY_PAYMENT_STATUSES
 
 logger = logging.getLogger(__name__)
 
@@ -220,12 +221,77 @@ def _held_gateway_id(refund):
     return gateway
 
 
+def _heal_missing_held_intents():
+    """Reserve the held intent for stamped orders whose emit was lost.
+
+    task: PR299-deadlock-fix -- the after-commit emit can be skipped (a
+    deadlocked or raising callback drops every callback after it) and a
+    redelivery cannot re-emit: an already-captured delivery is a no-op and a
+    terminal event replay never re-runs the hook. ``held_for_refund_at`` is
+    the bind's retained evidence, so a captured, still-outstanding order
+    carrying it with no held-capture intent is exactly a lost intent; the
+    deterministic key makes the reserve idempotent against a concurrent emit.
+    The flag gates it like any new intent: with auto-refund off the detector
+    and an operator own the held money.
+    """
+    if not settings.PAYMENT_HELD_CAPTURE_AUTO_REFUND:
+        return 0
+    healed = 0
+    orders = (
+        Order.objects.filter(
+            held_for_refund_at__isnull=False,
+            payment_status__in=CAPTURED_MONEY_PAYMENT_STATUSES,
+        )
+        .exclude(razorpay_payment_id__isnull=True)
+        .exclude(razorpay_payment_id="")
+        .order_by("pk")
+    )
+    for order in orders.iterator():
+        key = _key(order.pk, order.razorpay_payment_id)
+        if Refund.objects.filter(order_id=order.pk, idempotency_key=key).exists():
+            continue
+        if order.refundable_remaining <= 0:
+            continue
+        try:
+            reservation = reserve_refund(
+                SimpleNamespace(user=None),
+                order_id=order.pk,
+                reason=REASON,
+                idempotency_key=key,
+            )
+        except ValueError:
+            continue  # swept between the balance read and the reserve
+        except RefundRefused as exc:
+            if "already in progress" not in exc.message:
+                logger.critical(
+                    "Held-capture self-heal refused for order %s: %s [%s]",
+                    order.pk,
+                    exc.message,
+                    exc.code,
+                )
+            continue
+        except Exception:
+            # One contended or broken order must not stop the sweep; the next
+            # tick retries it.
+            logger.critical(
+                "Held-capture self-heal failed for order %s.", order.pk, exc_info=True
+            )
+            continue
+        if reservation.replayed:
+            continue
+        _enqueue_safely(order.pk, order.razorpay_payment_id)
+        healed += 1
+    return healed
+
+
 def reconcile_held_capture_refunds():
     """Re-enqueue healable held intents; return the count. PR193-delta3.
 
     FAILED expired/settle_overdrawn re-enqueue (worker verify-fetches).
     Lapsed PENDING with no claim is driven to FAILED expired here (no
     live worker); a live claim or unexpired PENDING is never touched.
+    A stamped held order with no held-capture intent at all is a lost emit
+    and gets its intent reserved again (PR299-deadlock-fix).
     """
     now = timezone.now()
     targets = []
@@ -302,7 +368,7 @@ def reconcile_held_capture_refunds():
             )
             continue
         enqueued += 1
-    return enqueued
+    return enqueued + _heal_missing_held_intents()
 
 
 def register():

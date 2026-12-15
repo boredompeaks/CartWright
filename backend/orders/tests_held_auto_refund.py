@@ -17,6 +17,7 @@ from unittest.mock import patch
 from django.conf import settings as dj_settings
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
+from django.db import transaction
 from django.test import SimpleTestCase, TransactionTestCase, override_settings, tag
 from django.utils import timezone
 
@@ -762,6 +763,66 @@ class HeldAutoRefundTests(WebhookTestCase):
                 held_tasks.issue_held_capture_refund(order.pk, "")
         self.assertEqual(Refund.objects.filter(order=order).count(), 2)
         self.assertEqual(CountingAdapter.calls, [])
+
+    # task: PR299-deadlock-fix -- a lost held emit heals from the stamp.
+
+    def _held_without_intent(self, gateway="pay_LOSTINTENT"):
+        order = self.make_pending_order()
+        with transaction.atomic():
+            locked = Order.objects.select_for_update().get(pk=order.pk)
+            locked.payment_status = "captured"
+            locked.razorpay_payment_id = gateway
+            locked.held_for_refund_at = timezone.now()
+            locked.save(
+                update_fields=[
+                    "payment_status",
+                    "razorpay_payment_id",
+                    "held_for_refund_at",
+                ]
+            )
+        return order
+
+    def test_reconcile_recreates_lost_held_intent_from_held_stamp(self):
+        # The after-commit emit can be dropped when an earlier callback
+        # deadlocks; a redelivery cannot re-emit an already-captured payment,
+        # so the sweep must reserve the deterministic intent from the stamp.
+        order = self._held_without_intent()
+        with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
+            with self._capture_enqueue():
+                self.assertEqual(reconcile_held_capture_refunds(), 1)
+            self.assertEqual(self.enqueued, [(order.pk, "pay_LOSTINTENT")])
+            intent = Refund.objects.get(
+                order=order,
+                idempotency_key=f"held-capture-{order.pk}-pay_LOSTINTENT",
+            )
+            self.assertEqual(intent.status, Refund.Status.PENDING)
+            # Idempotent: the intent now exists, so the next tick is quiet.
+            with self._capture_enqueue():
+                self.assertEqual(reconcile_held_capture_refunds(), 0)
+            self.assertEqual(self.enqueued, [(order.pk, "pay_LOSTINTENT")])
+
+    def test_reconcile_does_not_recreate_intent_when_flag_is_off(self):
+        order = self._held_without_intent("pay_LOSTOFF")
+        with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=False):
+            with self._capture_enqueue():
+                self.assertEqual(reconcile_held_capture_refunds(), 0)
+        self.assertEqual(self.enqueued, [])
+        self.assertFalse(Refund.objects.filter(order=order).exists())
+
+    def test_reconcile_does_not_recreate_intent_when_balance_is_settled(self):
+        order = self._held_without_intent("pay_SETTLED")
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("1200.50"),
+            reason="operator settled it",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_SETTLED",
+        )
+        with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
+            with self._capture_enqueue():
+                self.assertEqual(reconcile_held_capture_refunds(), 0)
+        self.assertEqual(self.enqueued, [])
 
     def test_flag_off_after_reserve_queued_intent_drains_by_design(self):
         # Decision pin (PR193-delta2): flag gates new intents (hook) only;

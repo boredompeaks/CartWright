@@ -1033,6 +1033,27 @@ def _reconcile_bound_refunds(gateway_payment_id):
             _reconcile_recorded_refunds(order, gateway_payment_id)
 
 
+def _reconcile_bound_refunds_robust(gateway_payment_id):
+    """Post-commit reconcile that cannot drop callbacks registered after it.
+
+    task: PR299-deadlock-fix -- Django runs ``on_commit`` callbacks
+    sequentially and a raising callback discards the rest; the held-capture
+    emit is registered beside this one, and losing it strands captured money.
+    A refund replay locks PaymentEvent then Order, the reverse of this
+    callback, so a deadlock is retried like every other money-path deadlock;
+    whatever still fails is logged, never raised.
+    """
+    try:
+        with_deadlock_retries(_reconcile_bound_refunds, gateway_payment_id)
+    except Exception:
+        logger.critical(
+            "Post-commit refund reconcile failed for payment %s; a delivery "
+            "replay or the held-capture sweep will heal it.",
+            gateway_payment_id,
+            exc_info=True,
+        )
+
+
 def _reconcile_after_commit(gateway_payment_id):
     """Schedule a post-commit reconcile of a payment's recorded refunds.
 
@@ -1047,7 +1068,7 @@ def _reconcile_after_commit(gateway_payment_id):
     """
     if not gateway_payment_id:
         return
-    transaction.on_commit(lambda: _reconcile_bound_refunds(gateway_payment_id))
+    transaction.on_commit(lambda: _reconcile_bound_refunds_robust(gateway_payment_id))
 
 
 def _apply_refunded(event, body):
