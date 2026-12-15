@@ -16,7 +16,8 @@ on:
     # a text contract the suite pins (tests/test_backup_db.py,
     # tests/test_deployment_contract.py); scripts/** covers new scripts, e.g.
     # doc_claims.py, itself a build gate run below. VERSION, cli/** and
-    # frontend/package.json carry version copies the RV1 sync guard reads
+    # frontend/package.json and frontend/package-lock.json carry version copies
+    # the RV1 sync guard reads
     # (tests/test_version_sync.py), so a drift-only change is real-gate too.
     paths:
       - "backend/**"
@@ -25,6 +26,7 @@ on:
       - "VERSION"
       - "cli/**"
       - "frontend/package.json"
+      - "frontend/package-lock.json"
       - "scripts/backup.sh"
       - "scripts/release.sh"
       - "scripts/**"
@@ -47,6 +49,7 @@ on:
       - "VERSION"
       - "cli/**"
       - "frontend/package.json"
+      - "frontend/package-lock.json"
       - "scripts/backup.sh"
       - "scripts/release.sh"
       - "scripts/**"
@@ -162,13 +165,13 @@ jobs:
             real=false
             while IFS= read -r file; do
               case "${file}" in
-                backend/*|docker-compose.yml|Procfile|scripts/*|VERSION|cli/*|frontend/package.json|.github/workflows/backend-tests.yml|.github/workflows/deploy.yml)
+                backend/*|docker-compose.yml|Procfile|scripts/*|VERSION|cli/*|frontend/package.json|frontend/package-lock.json|.github/workflows/backend-tests.yml|.github/workflows/deploy.yml)
                   echo "backend-relevant: ${file}"
                   real=true
                   break
                   ;;
               esac
-            done < <(git diff --name-only "${base}" HEAD)
+            done < <(git diff --no-renames --name-only "${base}" HEAD)
           fi
           echo "real=${real}"
           echo "real=${real}" >> "${GITHUB_OUTPUT}"
@@ -179,7 +182,7 @@ jobs:
       - name: "Sentinel: no backend-relevant changes (postgres context reports green)"
         if: steps.changes.outputs.real != 'true'
         run: |
-          echo "backend-tests/postgres sentinel: this change touches none of backend/**, docker-compose.yml, Procfile, scripts/**, VERSION, cli/**, frontend/package.json, backend-tests.yml, deploy.yml."
+          echo "backend-tests/postgres sentinel: this change touches none of backend/**, docker-compose.yml, Procfile, scripts/**, VERSION, cli/**, frontend/package.json, frontend/package-lock.json, backend-tests.yml, deploy.yml."
           echo "The real PostgreSQL suite (migrations, coverage gate, pg_gate, claim scan, changelog gate) is not applicable and did not run."
           echo "Any backend-relevant change still runs the full suite in this same job; owner-directed ruleset fix PROMOTE-39b."
 
@@ -471,13 +474,13 @@ jobs:
             real=false
             while IFS= read -r file; do
               case "${file}" in
-                backend/*|docker-compose.yml|Procfile|scripts/*|VERSION|cli/*|frontend/package.json|.github/workflows/backend-tests.yml|.github/workflows/deploy.yml)
+                backend/*|docker-compose.yml|Procfile|scripts/*|VERSION|cli/*|frontend/package.json|frontend/package-lock.json|.github/workflows/backend-tests.yml|.github/workflows/deploy.yml)
                   echo "backend-relevant: ${file}"
                   real=true
                   break
                   ;;
               esac
-            done < <(git diff --name-only "${base}" HEAD)
+            done < <(git diff --no-renames --name-only "${base}" HEAD)
           fi
           echo "real=${real}"
           echo "real=${real}" >> "${GITHUB_OUTPUT}"
@@ -486,7 +489,7 @@ jobs:
       - name: "Sentinel: no backend-relevant changes (lint context reports green)"
         if: steps.changes.outputs.real != 'true'
         run: |
-          echo "backend-tests/lint sentinel: this change touches none of backend/**, docker-compose.yml, Procfile, scripts/**, VERSION, cli/**, frontend/package.json, backend-tests.yml, deploy.yml."
+          echo "backend-tests/lint sentinel: this change touches none of backend/**, docker-compose.yml, Procfile, scripts/**, VERSION, cli/**, frontend/package.json, frontend/package-lock.json, backend-tests.yml, deploy.yml."
           echo "ruff check, ruff format --check, pre-commit --all-files and mypy are not applicable and did not run."
           echo "Any backend-relevant change still runs the full lint gate in this same job; owner-directed ruleset fix PROMOTE-39b."
 

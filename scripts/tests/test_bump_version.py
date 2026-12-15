@@ -34,6 +34,7 @@ SYNC_PATHS = [
     "cli/pyproject.toml",
     "cli/cartwright/__init__.py",
     "frontend/package.json",
+    "frontend/package-lock.json",
 ]
 OPENAPI_PATH = "backend/docs/openapi.yaml"
 
@@ -71,6 +72,26 @@ def build_tree(root, version=OLD):
     (root / "frontend" / "package.json").write_text(
         json.dumps(
             {"name": "cartwright-storefront", "version": version, "private": True},
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # PR284-delta1: lockfile root copies, plus a dependency decoy version.
+    (root / "frontend" / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "name": "cartwright-storefront",
+                "version": version,
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {
+                        "name": "cartwright-storefront",
+                        "version": version,
+                    },
+                    "node_modules/foo": {"version": "9.9.9"},
+                },
+            },
             indent=2,
         )
         + "\n",
@@ -253,6 +274,69 @@ class BumpVersionTests(unittest.TestCase):
         )
         self.assertEqual(package["name"], "cartwright-storefront")
         self.assertEqual(package["version"], NEW)
+        # PR284-delta1: dependency entries keep their own versions.
+        lock = json.loads(
+            (self.root / "frontend" / "package-lock.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(lock["version"], NEW)
+        self.assertEqual(lock["packages"][""]["version"], NEW)
+        self.assertEqual(lock["packages"]["node_modules/foo"]["version"], "9.9.9")
+
+    def test_lockfile_root_package_drift_is_detected_and_named(self):
+        # PR284-delta1: drift in packages[""] alone must not pass check.
+        target = self.root / "frontend" / "package-lock.json"
+        document = json.loads(target.read_text(encoding="utf-8"))
+        document["packages"][""]["version"] = DRIFT
+        target.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        problems = bump_version.find_problems(self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("frontend/package-lock.json", problems[0])
+
+    def test_malformed_package_json_aborts_before_any_write(self):
+        # PR284-delta1: a missing closing quote must not corrupt the manifest.
+        target = self.root / "frontend" / "package.json"
+        broken = target.read_text(encoding="utf-8").replace(
+            f'"version": "{OLD}",', f'"version": "{OLD},', 1
+        )
+        target.write_text(broken, encoding="utf-8")
+        before = {
+            relative: (self.root / relative).read_text(encoding="utf-8")
+            for relative in SYNC_PATHS
+        }
+        with self.assertRaises(bump_version.BumpError):
+            bump_version.apply_version(self.root, version=NEW, skip_openapi=True)
+        for relative, text in before.items():
+            self.assertEqual(
+                (self.root / relative).read_text(encoding="utf-8"), text, relative
+            )
+        self.assertEqual(
+            (self.root / "VERSION").read_text(encoding="utf-8"), f"{OLD}\n"
+        )
+
+    def test_missing_or_malformed_openapi_is_regenerated(self):
+        # PR284-delta1: regen creates/repairs the schema instead of blocking.
+        def recreating_runner(argv, cwd, env):
+            root = Path(cwd).parent
+            version = (root / "VERSION").read_text(encoding="utf-8").strip()
+            (root / OPENAPI_PATH).write_text(
+                "openapi: 3.0.3\ninfo:\n  title: t\n"
+                f"  version: {version}\npaths: {{}}\n",
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        for label, setup in (
+            ("missing", lambda path: path.unlink()),
+            ("malformed", lambda path: path.write_text("garbage\n", encoding="utf-8")),
+        ):
+            with self.subTest(case=label):
+                root = self.fresh_tree(f"openapi-{label}")
+                setup(root / OPENAPI_PATH)
+                changed = bump_version.apply_version(
+                    root, version=NEW, runner=recreating_runner
+                )
+                self.assertIn(OPENAPI_PATH, changed)
+                self.assertEqual(bump_version.find_problems(root), [])
 
     def test_apply_writes_nothing_when_a_mirror_is_unparsable(self):
         target = self.root / "cli" / "pyproject.toml"
@@ -288,13 +372,44 @@ class BumpVersionTests(unittest.TestCase):
             bump_version.apply_version(self.root, version=NEW)
 
     def test_invalid_versions_are_rejected(self):
-        for bad in ("", "1.2", "1.2.3.4", "v1.2.3", "1.2.x", "../1.2.3", "1.2.3+build"):
+        # PR284-delta1: rc.01-style numeric ids are invalid SemVer.
+        for bad in (
+            "",
+            "1.2",
+            "1.2.3.4",
+            "v1.2.3",
+            "1.2.x",
+            "../1.2.3",
+            "1.2.3+build",
+            "1.2.3-rc.01",
+            "1.2.3-01",
+            "01.2.3",
+        ):
             with self.subTest(version=bad):
                 with self.assertRaises(bump_version.BumpError):
                     bump_version.validate_version(bad)
-        for good in ("0.1.0", "1.2.3", "10.20.30", "1.2.3-rc.1", "1.2.3-beta.2"):
+        for good in (
+            "0.1.0",
+            "1.2.3",
+            "10.20.30",
+            "1.2.3-rc.1",
+            "1.2.3-beta.2",
+            "1.2.3-rc.0",
+            "1.2.3-0a",
+        ):
             with self.subTest(version=good):
                 self.assertEqual(bump_version.validate_version(good), good)
+
+    def test_apply_with_leading_zero_prerelease_writes_nothing(self):
+        # PR284-delta1: rc.01 is rejected before any file is touched.
+        with self.assertRaises(bump_version.BumpError):
+            bump_version.apply_version(
+                self.root, version="1.2.3-rc.01", skip_openapi=True
+            )
+        self.assertEqual(
+            (self.root / "VERSION").read_text(encoding="utf-8"), f"{OLD}\n"
+        )
+        self.assertEqual(bump_version.find_problems(self.root), [])
 
     def test_missing_or_multiline_root_version_cannot_be_judged(self):
         (self.root / "VERSION").unlink()

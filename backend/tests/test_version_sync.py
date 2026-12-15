@@ -28,6 +28,7 @@ EXPECTED_COPIES = (
     "cli/pyproject.toml",
     "cli/cartwright/__init__.py",
     "frontend/package.json",
+    "frontend/package-lock.json",
     "backend/docs/openapi.yaml",
 )
 EXPECTED_SYNC_COPIES = (
@@ -36,10 +37,15 @@ EXPECTED_SYNC_COPIES = (
     "cli/pyproject.toml",
     "cli/cartwright/__init__.py",
     "frontend/package.json",
+    "frontend/package-lock.json",
 )
 EXPECTED_GENERATED_COPIES = ("backend/docs/openapi.yaml",)
 
-VERSION_SHAPE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
+# PR284-delta1: hand-written SemVer shape; numeric prerelease ids reject leading zeroes.
+_PRE_ID = r"(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
+VERSION_SHAPE = re.compile(
+    rf"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-{_PRE_ID}(?:\.{_PRE_ID})*)?$"
+)
 CLI_VERSION_LINE = re.compile(r'^__version__\s*=\s*"([^"]+)"', re.M)
 
 
@@ -65,7 +71,9 @@ def pyproject_version(text, relative_path):
         document = tomllib.loads(text)
         version = document["project"]["version"]
     except (tomllib.TOMLDecodeError, KeyError, TypeError) as error:
-        raise AssertionError(f"{relative_path}: no [project].version ({error})")
+        raise AssertionError(
+            f"{relative_path}: no [project].version ({error})"
+        ) from error
     assert isinstance(version, str), f"{relative_path}: version is not a string"
     return version
 
@@ -80,8 +88,25 @@ def package_json_version(text, relative_path):
     try:
         version = json.loads(text)["version"]
     except (json.JSONDecodeError, KeyError, TypeError) as error:
-        raise AssertionError(f"{relative_path}: no top-level version ({error})")
+        raise AssertionError(
+            f"{relative_path}: no top-level version ({error})"
+        ) from error
     assert isinstance(version, str), f"{relative_path}: version is not a string"
+    return version
+
+
+def package_lock_version(text, relative_path):
+    # PR284-delta1: both lockfile root fields must agree with each other.
+    try:
+        document = json.loads(text)
+        version = document["version"]
+        root_version = document["packages"][""]["version"]
+    except (json.JSONDecodeError, KeyError, TypeError) as error:
+        raise AssertionError(f"{relative_path}: no root versions ({error})") from error
+    assert isinstance(version, str), f"{relative_path}: version is not a string"
+    assert version == root_version, (
+        f"{relative_path}: lockfile root versions differ ({version} != {root_version})"
+    )
     return version
 
 
@@ -89,7 +114,7 @@ def openapi_version(text, relative_path):
     try:
         version = yaml.safe_load(text)["info"]["version"]
     except (yaml.YAMLError, KeyError, TypeError) as error:
-        raise AssertionError(f"{relative_path}: no info.version ({error})")
+        raise AssertionError(f"{relative_path}: no info.version ({error})") from error
     return str(version)
 
 
@@ -99,6 +124,7 @@ PARSERS = {
     "cli/pyproject.toml": pyproject_version,
     "cli/cartwright/__init__.py": cli_init_version,
     "frontend/package.json": package_json_version,
+    "frontend/package-lock.json": package_lock_version,
     "backend/docs/openapi.yaml": openapi_version,
 }
 
@@ -124,6 +150,7 @@ class VersionCopyListTests(SimpleTestCase):
                 "cli/pyproject.toml",
                 "cli/cartwright/__init__.py",
                 "frontend/package.json",
+                "frontend/package-lock.json",
                 "backend/docs/openapi.yaml",
             ),
         )
@@ -135,6 +162,7 @@ class VersionCopyListTests(SimpleTestCase):
                 "cli/pyproject.toml",
                 "cli/cartwright/__init__.py",
                 "frontend/package.json",
+                "frontend/package-lock.json",
             ),
         )
         self.assertEqual(EXPECTED_GENERATED_COPIES, ("backend/docs/openapi.yaml",))
@@ -185,25 +213,25 @@ class VersionSyncRealTreeTests(SimpleTestCase):
 
 class VersionSyncSabotageTests(SimpleTestCase):
     def test_a_clean_dict_has_no_drift(self):
-        actual = {path: "9.9.9" for path in EXPECTED_COPIES}
+        actual = dict.fromkeys(EXPECTED_COPIES, "9.9.9")
         self.assertEqual(drifted_copies("9.9.9", actual), [])
 
     def test_drifting_any_one_copy_is_detected_and_named(self):
         for path in EXPECTED_COPIES:
             with self.subTest(copy=path):
-                actual = {p: "9.9.9" for p in EXPECTED_COPIES}
+                actual = dict.fromkeys(EXPECTED_COPIES, "9.9.9")
                 actual[path] = "0.0.0-drift"
                 self.assertEqual(drifted_copies("9.9.9", actual), [path])
 
     def test_a_missing_copy_is_detected_and_named(self):
         for path in EXPECTED_COPIES:
             with self.subTest(copy=path):
-                actual = {p: "9.9.9" for p in EXPECTED_COPIES}
+                actual = dict.fromkeys(EXPECTED_COPIES, "9.9.9")
                 del actual[path]
                 self.assertEqual(drifted_copies("9.9.9", actual), [path])
 
     def test_drifting_two_copies_names_both_in_declared_order(self):
-        actual = {p: "9.9.9" for p in EXPECTED_COPIES}
+        actual = dict.fromkeys(EXPECTED_COPIES, "9.9.9")
         actual["frontend/package.json"] = "0.0.0-drift"
         actual["backend/VERSION"] = "0.0.0-drift"
         self.assertEqual(
@@ -215,15 +243,15 @@ class VersionSyncSabotageTests(SimpleTestCase):
 class VersionSyncGateWiringTests(SimpleTestCase):
     """A drift-only PR must run the real suite, not the sentinel.
 
-    ``VERSION``, ``cli/*`` and ``frontend/package.json`` carry version
-    copies this guard reads; without them in backend-tests.yml's change
+    ``VERSION``, ``cli/*``, ``frontend/package.json`` and its lockfile carry
+    version copies this guard reads; without them in backend-tests.yml's change
     detection, a PR touching only those paths reports green without the
     guard ever running.
     """
 
     DETECTION = (
         "backend/*|docker-compose.yml|Procfile|scripts/*|VERSION|"
-        "cli/*|frontend/package.json|"
+        "cli/*|frontend/package.json|frontend/package-lock.json|"
         ".github/workflows/backend-tests.yml|.github/workflows/deploy.yml)"
     )
 
@@ -235,6 +263,11 @@ class VersionSyncGateWiringTests(SimpleTestCase):
 
     def test_push_and_pr_paths_include_the_version_files(self):
         workflow = read_repo_text(".github/workflows/backend-tests.yml")
-        for trigger in ("VERSION", "cli/**", "frontend/package.json"):
+        for trigger in (
+            "VERSION",
+            "cli/**",
+            "frontend/package.json",
+            "frontend/package-lock.json",
+        ):
             with self.subTest(path=trigger):
                 self.assertEqual(workflow.count(f'"{trigger}"'), 2)

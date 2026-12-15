@@ -168,9 +168,10 @@ evidence files), `changes.md` (append-only changelog, one row per task) and
 ## Versioning & releases
 
 The core is versioned with SemVer. `VERSION` is canonical and is mirrored in
-`backend/VERSION`, both `pyproject.toml` files, the CLI `__version__` and
-`frontend/package.json` by `scripts/bump_version.py` (`check`/`apply`, guarded
-in CI); `CHANGELOG.md` records releases and `RELEASING.md` is the process,
+`backend/VERSION`, both `pyproject.toml` files, the CLI `__version__`,
+`frontend/package.json` and the root versions in `frontend/package-lock.json`
+by `scripts/bump_version.py` (`check`/`apply`, guarded in CI); `CHANGELOG.md`
+records releases and `RELEASING.md` is the process,
 including the `:latest` policy.
 Pushing an annotated `vX.Y.Z` tag runs `.github/workflows/release.yml`, which
 publishes the image and creates the GitHub Release.

@@ -8,7 +8,8 @@ mirror of it, rewritten here rather than by hand:
 - ``backend/pyproject.toml`` and ``cli/pyproject.toml`` (``[project].version``),
 - ``cli/cartwright/__init__.py`` (``__version__``),
 - ``frontend/package.json`` (top-level ``version``; the storefront carries the
-  unified version even though it deploys separately).
+  unified version even though it deploys separately), and the same two
+  root-package fields in ``frontend/package-lock.json``.
 
 ``backend/docs/openapi.yaml`` ``info.version`` is generated, not hand-set:
 ``apply`` regenerates it with ``manage.py spectacular`` (which reads the root
@@ -51,6 +52,8 @@ SYNC_MIRRORS = (
     ("cli/pyproject.toml", "pyproject"),
     ("cli/cartwright/__init__.py", "python"),
     ("frontend/package.json", "json"),
+    # PR284-delta1: lockfile root fields are version copies too.
+    ("frontend/package-lock.json", "json-lock"),
 )
 GENERATED_MIRRORS = (("backend/docs/openapi.yaml", "openapi"),)
 DECLARED_COPIES = SYNC_MIRRORS + GENERATED_MIRRORS
@@ -58,18 +61,24 @@ DECLARED_COPIES = SYNC_MIRRORS + GENERATED_MIRRORS
 ROOT_RELATIVE = "VERSION"
 OPENAPI_RELATIVE = GENERATED_MIRRORS[0][0]
 
+# PR284-delta1: numeric prerelease identifiers reject leading zeroes (SemVer).
+_PRE_ID = r"(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
 VERSION_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
-    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+    rf"(?:-{_PRE_ID}(?:\.{_PRE_ID})*)?$"
 )
 SECTION_RE = re.compile(r"^\s*\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?$")
-PYPROJECT_VERSION_RE = re.compile(r"^(\s*version\s*=\s*)(\"[^\"]*\"|'[^']*')")
+PYPROJECT_VERSION_RE = re.compile(r"^(\s*version\s*=\s*)(\"[^\n\"]*\"|'[^\n']*')")
 PYTHON_VERSION_RE = re.compile(
-    r"^(__version__\s*=\s*)(\"[^\"]*\"|'[^']*')", re.MULTILINE
+    r"^(__version__\s*=\s*)(\"[^\n\"]*\"|'[^\n']*')", re.MULTILINE
 )
+# PR284-delta1: [^"\n] keeps a missing closing quote from swallowing the next key.
 # Anchored to the two-space indent of the committed top-level key, so a
 # nested "version" (e.g. under overrides) is never read or rewritten.
-JSON_VERSION_RE = re.compile(r'^(  "version"[ \t]*:[ \t]*)("[^"]*")', re.MULTILINE)
+JSON_VERSION_RE = re.compile(r'^(  "version"[ \t]*:[ \t]*)("[^"\n]*")', re.MULTILINE)
+LOCK_ROOT_OPEN_RE = re.compile(r'^    "":\s*\{$')
+LOCK_ROOT_VERSION_RE = re.compile(r'^(      "version"[ \t]*:[ \t]*)("[^"\n]*")')
+LOCK_NEXT_PACKAGE_RE = re.compile(r'^    "[^"]*":')
 OPENAPI_INFO_RE = re.compile(r"^info:\s*$")
 OPENAPI_VERSION_RE = re.compile(r"^  version:\s*(\S+)\s*$")
 
@@ -125,6 +134,26 @@ def _unquote(token):
     return token[1:-1]
 
 
+# PR284-delta1: both lockfile root fields must be present strings.
+def _lock_versions(document, relative):
+    packages = document.get("packages") if isinstance(document, dict) else None
+    root_pkg = packages.get("") if isinstance(packages, dict) else None
+    versions = []
+    for holder in (document, root_pkg):
+        value = holder.get("version") if isinstance(holder, dict) else None
+        if not isinstance(value, str) or not value:
+            raise BumpError(f"{relative}: no root-package string version")
+        versions.append(value)
+    return tuple(versions)
+
+
+def _parse_json(text, relative):
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as error:
+        raise BumpError(f"{relative}: invalid JSON ({error})") from error
+
+
 def read_mirror_text(text, kind, relative):
     if kind == "plain":
         return _read_plain(text)
@@ -144,10 +173,7 @@ def read_mirror_text(text, kind, relative):
             )
         return _unquote(found[0].group(2))
     if kind == "json":
-        try:
-            document = json.loads(text)
-        except json.JSONDecodeError as error:
-            raise BumpError(f"{relative}: invalid JSON ({error})") from error
+        document = _parse_json(text, relative)
         version = document.get("version") if isinstance(document, dict) else None
         if not isinstance(version, str) or not version:
             raise BumpError(f"{relative}: no top-level string version")
@@ -158,6 +184,11 @@ def read_mirror_text(text, kind, relative):
                 f"found {len(found)}"
             )
         return version
+    if kind == "json-lock":
+        top, root_pkg = _lock_versions(_parse_json(text, relative), relative)
+        if top != root_pkg:
+            raise BumpError(f"{relative}: root versions differ ({top} != {root_pkg})")
+        return top
     if kind == "openapi":
         return _read_openapi_version(text, relative)
     raise BumpError(f"{relative}: unknown mirror kind {kind!r}")
@@ -235,13 +266,46 @@ def _rewritten_text(text, kind, relative, version):
         match = found[0]
         return text[: match.start(2)] + f'"{version}"' + text[match.end(2) :]
     if kind == "json":
+        # PR284-delta1: parse before and after, so malformed JSON aborts pre-write.
+        read_mirror_text(text, kind, relative)
         found = list(JSON_VERSION_RE.finditer(text))
         if len(found) != 1:
             raise BumpError(
                 f"{relative}: expected exactly one version key, found {len(found)}"
             )
         match = found[0]
-        return text[: match.start(2)] + f'"{version}"' + text[match.end(2) :]
+        rewritten = text[: match.start(2)] + f'"{version}"' + text[match.end(2) :]
+        if read_mirror_text(rewritten, kind, relative) != version:
+            raise BumpError(f"{relative}: rewrite did not set the target version")
+        return rewritten
+    if kind == "json-lock":
+        # PR284-delta1: rewrite only the two root fields, never dependency entries.
+        _lock_versions(_parse_json(text, relative), relative)
+        lines = text.splitlines()
+        top = [i for i, line in enumerate(lines) if JSON_VERSION_RE.match(line)]
+        opens = [i for i, line in enumerate(lines) if LOCK_ROOT_OPEN_RE.match(line)]
+        if len(top) != 1 or len(opens) != 1:
+            raise BumpError(f"{relative}: expected one top-level and root version")
+        root_indexes = []
+        for index in range(opens[0] + 1, len(lines)):
+            if LOCK_NEXT_PACKAGE_RE.match(lines[index]):
+                break
+            if LOCK_ROOT_VERSION_RE.match(lines[index]):
+                root_indexes.append(index)
+        if len(root_indexes) != 1:
+            raise BumpError(f"{relative}: expected exactly one root-package version")
+        for index in (top[0], root_indexes[0]):
+            regex = JSON_VERSION_RE if index == top[0] else LOCK_ROOT_VERSION_RE
+            match = regex.match(lines[index])
+            lines[index] = (
+                lines[index][: match.start(2)]
+                + f'"{version}"'
+                + lines[index][match.end(2) :]
+            )
+        rewritten = "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+        if read_mirror_text(rewritten, kind, relative) != version:
+            raise BumpError(f"{relative}: rewrite did not set the target version")
+        return rewritten
     raise BumpError(f"{relative}: {kind} copies are generated, never hand-written")
 
 
@@ -300,6 +364,14 @@ def apply_version(root, version=None, skip_openapi=False, runner=None):
         if rewritten[relative] == original:
             del rewritten[relative]
 
+    # PR284-delta1: snapshot the old schema optionally, before any write.
+    before = None
+    if not skip_openapi:
+        try:
+            before = read_copy_version(root, OPENAPI_RELATIVE, "openapi")
+        except (BumpError, OSError):
+            before = None
+
     changed = []
     if current != target:
         (root / ROOT_RELATIVE).write_text(f"{target}\n", encoding="utf-8")
@@ -309,7 +381,6 @@ def apply_version(root, version=None, skip_openapi=False, runner=None):
         changed.append(relative)
 
     if not skip_openapi:
-        before = read_copy_version(root, OPENAPI_RELATIVE, "openapi")
         regen_openapi(root, runner=runner)
         after = read_copy_version(root, OPENAPI_RELATIVE, "openapi")
         if after != target:

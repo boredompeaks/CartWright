@@ -17,6 +17,7 @@ is no SDK yet; see `INTEGRATION.md`.
 | `cli/pyproject.toml` `[project].version` | CLI package metadata |
 | `cli/cartwright/__init__.py` `__version__` | CLI runtime version |
 | `frontend/package.json` `version` | storefront version — the same unified version, though it deploys separately |
+| `frontend/package-lock.json` root `version` + `packages[""].version` | lockfile copies of the storefront version — synced by the script, never hand-edited |
 | `backend/docs/openapi.yaml` `info.version` | generated from `VERSION` by `spectacular`, never hand-set |
 | `CHANGELOG.md` | the human-readable release record |
 | `backend/docs/changes.md` | the per-task engineering ledger (not a release log) |
