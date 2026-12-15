@@ -18,8 +18,10 @@ cp .env.example .env              # then fill in values
 ```
 
 PostgreSQL is the engine CI certifies. With `DATABASE_URL` unset the settings
-fall back to SQLite for a quick smoke run - never for evidence about locking,
-constraints or concurrency.
+fall back to SQLite only in development (`DJANGO_DEBUG=true`; `.env.example`
+ships `false`, which refuses the boot instead); an explicit `sqlite://` URL is
+honoured in any environment. Never for evidence about locking, constraints or
+concurrency.
 
 ## Test commands
 
@@ -66,10 +68,13 @@ it over the whole corpus and also trends comment/doc volume.
 - `feat/add-frontend` is the other promotion target, `spec-comp`/`integration`
   are the dual-named integration pair, and `lane/a`/`lane/b` are the factory's
   permanent builder lanes. `RELEASING.md` owns how a release moves between
-  them; an ordinary change does not touch them.
+  them; an ordinary change does not touch them. The promotion PR is opened and
+  merged only by the release-engineer, and only on an all-green gate.
 - `master` is frozen legacy: never target it, merge into it, or deploy from it.
-- One task per branch (`agent/<slug>` for agents, or a `fix/`, `feat/`,
-  `docs/` prefix), and one task per commit; fix cycles add commits rather than
+- One task per branch: a factory task commits on a lane branch
+  (`lane/a`/`lane/b`), and the pull request that ships it is opened from a
+  per-PR `agent/<slug>` branch; ordinary changes use a `fix/`, `feat/` or
+  `docs/` prefix. One task per commit; fix cycles add commits rather than
   rewriting the branch.
 
 ## What CI checks
