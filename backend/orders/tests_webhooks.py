@@ -2580,6 +2580,102 @@ class RefundEventTests(WebhookTestCase):
             self.assertIn(f"Order number: {order.order_number}", message.body)
             self.assertIn("Refund amount: 200.00", message.body)
 
+    def _early_refund_pending_order(self):
+        # Issue #86 S1/G3: a provider refund recorded (bare, RECORDED) before
+        # any capture binds pay_TEST9, on an order the callback will verify.
+        order = self.make_pending_order(
+            total="1000.00", gateway_order="order_EARLYV", gateway_payment=None
+        )
+        self.add_item(order, quantity=1)
+        early = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_EARLYV",
+                            "payment_id": "pay_TEST9",
+                            "amount": 20000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_EARLYV",
+        )
+        self.assertEqual(early.status_code, 200)
+        self.assertFalse(Refund.objects.exists())
+        return order
+
+    def test_a_refund_recorded_before_verify_is_reconciled_on_verify_success(self):
+        order = self._early_refund_pending_order()
+        self.api_login()
+        self.razorpay_mock(order_id=order.razorpay_order_id)
+
+        res = self._verify(order)
+
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(
+            res.data,
+            {
+                "message": "Payment verified successfully",
+                "order_id": order.id,
+                "status": "confirmed",
+                "razorpay_payment_id": "pay_TEST9",
+            },
+        )
+        refund = Refund.objects.get(gateway_refund_id="rfnd_EARLYV")
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.amount, Decimal("200.00"))
+        self.assertEqual(refund.kind, Refund.Kind.PARTIAL)
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        early_event = PaymentEvent.objects.get(event_id="evt_REFUND_EARLYV")
+        self.assertEqual(early_event.order, order)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertIsNotNone(order.refunded_at)
+        self.assertEqual(order.refundable_remaining, Decimal("800.00"))
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="refund.settled").count(), 1
+        )
+
+    def test_verify_reconcile_of_an_already_reconciled_refund_moves_nothing_twice(
+        self,
+    ):
+        order = self._early_refund_pending_order()
+        self.api_login()
+        self.razorpay_mock(order_id=order.razorpay_order_id)
+        first = self._verify(order)
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(Refund.objects.count(), 1)
+
+        # The verify retry takes the already-processed branch and moves
+        # nothing; the duplicate capture below then re-reconciles the same
+        # recorded refund through the webhook path, also a no-op.
+        second = self._verify(order)
+        self.assertEqual(second.status_code, 400, second.data)
+        self.assertEqual(second.data["error"], "This order has already been processed")
+
+        # A later duplicate capture delivery reconciles a third time.
+        captured = self.deliver(
+            self.capture_event(order, payment_id="pay_TEST9", amount_minor=100000),
+            event_id="evt_CAPTURE_EARLYV_AFTER",
+        )
+        self.assertEqual(captured.status_code, 200)
+
+        self.assertEqual(Refund.objects.count(), 1)
+        refund = Refund.objects.get(gateway_refund_id="rfnd_EARLYV")
+        self.assertEqual(refund.amount, Decimal("200.00"))
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="refund.settled").count(), 1
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("800.00"))
+
     def test_an_early_wrong_currency_refund_is_never_reconciled_into_the_ledger(
         self,
     ):
