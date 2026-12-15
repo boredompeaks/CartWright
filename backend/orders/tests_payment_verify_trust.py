@@ -36,7 +36,7 @@ from orders.provider import (
     validate_payment,
 )
 from orders.tests import OrderTestBase
-from products.models import StockMovement, StockReservation, products
+from products.models import Product, StockMovement, StockReservation
 
 TRUST_SECRET = "trust-fake-adapter-secret"
 
@@ -369,7 +369,7 @@ class ConcurrentPaymentVerifyTrustTests(TransactionTestCase):
         buyer = User.objects.create_user(
             username="trustracebuyer", password="S3cure-Passphrase!"
         )
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Trust Race Attar",
             description="",
             price=Decimal("500.00"),

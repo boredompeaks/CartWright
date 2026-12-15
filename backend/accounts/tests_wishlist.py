@@ -6,7 +6,7 @@ from django.test import TransactionTestCase, override_settings, tag
 from rest_framework.test import APIClient
 
 from common.testing import ApiTestCase
-from products.models import products as Product
+from products.models import Product
 
 
 def _rows():

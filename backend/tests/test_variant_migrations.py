@@ -10,8 +10,8 @@ from django.db.migrations.loader import MigrationLoader
 from django.test import TransactionTestCase, tag
 from rest_framework.test import APIClient
 
+from products.models import Product as LiveProduct
 from products.models import ProductVariant as LiveVariant
-from products.models import products as LiveProduct
 from products.serializers import ProductSerializer
 
 # task: T-20261120-003

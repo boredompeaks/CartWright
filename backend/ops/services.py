@@ -31,7 +31,7 @@ from common.models import (
 )
 from common.money import quantize_money
 from orders.models import Order, Refund
-from products.models import products
+from products.models import Product
 from shipping.pricing import shipping_configured
 
 from .alerts import _recipients, notify_low_stock, notify_out_of_stock
@@ -46,7 +46,7 @@ def sellable_queryset():
     only for products with no variant rows at all. A product whose
     variants are all inactive is sellable 0, never its frozen legacy
     count."""
-    return products.objects.annotate(
+    return Product.objects.annotate(
         _variant_sum=Sum("variants__stock", filter=Q(variants__is_active=True)),
         _variant_count=Count("variants"),
     ).annotate(
@@ -444,7 +444,7 @@ def get_stats() -> dict:
     settings_row = SiteSettings.load()
     return {
         "users": User.objects.count(),
-        "products": products.objects.count(),
+        "products": Product.objects.count(),
         "orders_total": sum(by_status.values()),
         "orders_by_status": by_status,
         "average_order_value": str(average_order_value),

@@ -39,7 +39,7 @@ from common.money import to_minor_units
 from common.permissions import requires_mfa
 from common.roles import ROLE_ADMIN
 from orders.models import Coupon, Order
-from products.models import ProductVariant, products
+from products.models import Product, ProductVariant
 
 TEST_RAZORPAY_KEY_ID = "rzp_test_TESTINGONLYDO NOTUSE"
 TEST_RAZORPAY_KEY_SECRET = "TESTINGONLYSECRET-DO-NOT-USE"
@@ -126,7 +126,7 @@ class ApiTestCase(TestCase):
             "category": category,
         }
         fields.update(overrides)
-        product = products.objects.create(**fields)
+        product = Product.objects.create(**fields)
         # task: T-20261120-003 — test-only bridge: production stays additive
         # with no default-variant backfill, but every fixture product needs a
         # variant for the suite to read.
@@ -154,7 +154,7 @@ class ApiTestCase(TestCase):
             # make_product routes its default variant through this helper, so
             # calling back into it here would make the two fixtures recurse if
             # ever the product guard is wrong.
-            product = products.objects.create(
+            product = Product.objects.create(
                 name="Variant Product",
                 description="A fragrance with rose and musk notes.",
                 price=Decimal("0.00"),

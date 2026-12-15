@@ -12,11 +12,11 @@ from common.admin import RoleAwareModelAdmin
 from common.testing import ApiTestCase
 from orders.models import OrderItem
 from products.models import (
+    Product,
     ProductVariant,
     RestockNotification,
     StockMovement,
     StockReservation,
-    products,
 )
 
 
@@ -65,7 +65,7 @@ class ProductVariantSchemaTests(ApiTestCase):
 
     def test_fk_targets_product_with_cascade_and_reverse_accessor(self):
         field = ProductVariant._meta.get_field("product")
-        self.assertIs(field.related_model, products)
+        self.assertIs(field.related_model, Product)
         self.assertIs(field.remote_field.on_delete, models.CASCADE)
 
         variant = self.make_variant()
@@ -433,7 +433,7 @@ class ProductVariantSkuGenerationRaceTests(TransactionTestCase):
 
         from django.db import OperationalError, close_old_connections
 
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Contended Variant Product",
             description="d",
             price=Decimal("10.00"),

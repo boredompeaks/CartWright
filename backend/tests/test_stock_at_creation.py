@@ -4,7 +4,7 @@ from django.test import tag
 from common.roles import ROLE_CATALOGUE
 from common.testing import ApiTestCase
 from products.admin import ProductAdmin
-from products.models import StockMovement, products
+from products.models import Product, StockMovement
 
 TEST_PASSWORD = "S3cure-Passphrase!"
 
@@ -43,7 +43,7 @@ class ApiStockAtCreationTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(res.data["stock"], 7)
-        created = products.objects.get(name="Opening Rose")
+        created = Product.objects.get(name="Opening Rose")
         self.assertEqual(created.stock, 7)
         self.assertEqual(StockMovement.objects.count(), 0)
 
@@ -56,7 +56,7 @@ class ApiStockAtCreationTests(ApiTestCase):
                 )
                 self.assertEqual(res.status_code, 201, res.data)
                 self.assertEqual(res.data["stock"], stock)
-                self.assertEqual(products.objects.get(name=name).stock, stock)
+                self.assertEqual(Product.objects.get(name=name).stock, stock)
 
     def test_api_create_without_a_stock_field_keeps_the_model_default(self):
         payload = self._payload("No Stock Given", 5)
@@ -64,7 +64,7 @@ class ApiStockAtCreationTests(ApiTestCase):
         res = self.client.post("/api/products/", payload, format="json")
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(res.data["stock"], 0)
-        self.assertEqual(products.objects.get(name="No Stock Given").stock, 0)
+        self.assertEqual(Product.objects.get(name="No Stock Given").stock, 0)
 
 
 @tag("e2e")
@@ -89,22 +89,22 @@ class AdminStockAtCreationTests(ApiTestCase):
         }
 
     def test_add_form_renders_the_stock_input(self):
-        res = self.client.get("/admin/products/products/add/")
+        res = self.client.get("/admin/products/product/add/")
         self.assertEqual(res.status_code, 200)
         self.assertContains(res, 'name="stock"')
 
     def test_admin_add_persists_the_opening_stock(self):
         res = self.client.post(
-            "/admin/products/products/add/", self._payload("Admin Opening", 17)
+            "/admin/products/product/add/", self._payload("Admin Opening", 17)
         )
         self.assertEqual(res.status_code, 302)
-        created = products.objects.get(name="Admin Opening")
+        created = Product.objects.get(name="Admin Opening")
         self.assertEqual(created.stock, 17)
         self.assertEqual(StockMovement.objects.count(), 0)
 
     def test_add_form_forced_readonly_would_drop_the_value(self):
-        product_admin = ProductAdmin(products, None)
-        request = self.client.get("/admin/products/products/add/").wsgi_request
+        product_admin = ProductAdmin(Product, None)
+        request = self.client.get("/admin/products/product/add/").wsgi_request
         self.assertNotIn("stock", product_admin.get_readonly_fields(request, None))
         self.assertIn(
             "stock",

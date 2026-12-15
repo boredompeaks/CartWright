@@ -17,7 +17,7 @@ from accounts.models import TOTPDevice
 from common import totp
 from orders.management.commands import seed_e2e
 from orders.models import Coupon, Order, OrderItem
-from products.models import products
+from products.models import Product
 from shipping.lifecycle import sync_order_status
 from shipping.models import (
     Shipment,
@@ -112,14 +112,14 @@ class SeedE2ETests(CredentialEnvMixin, TestCase):
         self.assertEqual(res.status_code, 200, res.content)
         self.assertIn("access", res.json())
 
-        marj = products.objects.get(slug="marj")
+        marj = Product.objects.get(slug="marj")
         self.assertEqual(marj.name, "Marj")
         self.assertEqual(marj.price, Decimal("2499.00"))
         self.assertEqual(marj.size, 50)
         self.assertEqual(marj.stock, 50)
         self.assertEqual(marj.category, "floral")
         self.assertTrue(marj.is_active)
-        oud = products.objects.get(slug="oud-noir")
+        oud = Product.objects.get(slug="oud-noir")
         self.assertEqual(oud.name, "Oud Noir")
         self.assertEqual(oud.price, Decimal("4999.00"))
         self.assertEqual(oud.size, 100)
@@ -322,7 +322,7 @@ class SeedE2ETests(CredentialEnvMixin, TestCase):
         counts = {
             "users": User.objects.filter(username="superadmin").count(),
             "customers": User.objects.filter(username="customer").count(),
-            "products": products.objects.filter(slug__in=["marj", "oud-noir"]).count(),
+            "products": Product.objects.filter(slug__in=["marj", "oud-noir"]).count(),
             "coupons": Coupon.objects.filter(code__in=["FREESHIP", "SAVE10"]).count(),
             "providers": ShippingProvider.objects.filter(
                 code__in=["delhivery", "bluedart"]
@@ -415,7 +415,7 @@ class SeedE2ETests(CredentialEnvMixin, TestCase):
 class SeedE2ECleanupTests(CredentialEnvMixin, TestCase):
     def _foreign_rows(self):
         buyer = User.objects.create_user(username="other-buyer", password="fixture")
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Bergamot Noir",
             slug="bergamot-noir",
             description="A real product.",
@@ -464,9 +464,7 @@ class SeedE2ECleanupTests(CredentialEnvMixin, TestCase):
         self.assertFalse(User.objects.filter(username="superadmin").exists())
         self.assertFalse(User.objects.filter(username="customer").exists())
         self.assertEqual(TOTPDevice.objects.count(), 0)
-        self.assertFalse(
-            products.objects.filter(slug__in=["marj", "oud-noir"]).exists()
-        )
+        self.assertFalse(Product.objects.filter(slug__in=["marj", "oud-noir"]).exists())
         self.assertFalse(
             Coupon.objects.filter(code__in=["FREESHIP", "SAVE10"]).exists()
         )
@@ -484,7 +482,7 @@ class SeedE2ECleanupTests(CredentialEnvMixin, TestCase):
         )
 
         self.assertTrue(User.objects.filter(pk=buyer.pk).exists())
-        self.assertTrue(products.objects.filter(pk=product.pk).exists())
+        self.assertTrue(Product.objects.filter(pk=product.pk).exists())
         self.assertTrue(Coupon.objects.filter(pk=coupon.pk).exists())
         self.assertTrue(Order.objects.filter(pk=foreign_order.pk).exists())
         self.assertTrue(Shipment.objects.filter(pk=foreign_shipment.pk).exists())
@@ -516,7 +514,7 @@ class SeedE2ECleanupTests(CredentialEnvMixin, TestCase):
         _run("--cleanup")
         self.assertEqual(User.objects.count(), 0)
         self.assertEqual(Order.objects.count(), 0)
-        self.assertEqual(products.objects.count(), 0)
+        self.assertEqual(Product.objects.count(), 0)
         self.assertEqual(TOTPDevice.objects.count(), 0)
 
         _run()
@@ -641,7 +639,7 @@ class SeedE2ELifecycleTests(CredentialEnvMixin, TestCase):
                 ]
             ).exists()
         )
-        self.assertFalse(products.objects.filter(slug="marj").exists())
+        self.assertFalse(Product.objects.filter(slug="marj").exists())
         # F5: cleanup removes only seed_e2e's TEST_PROVIDERS; the
         # migration-seeded india_post row (shipping/0007) is not its row.
         self.assertEqual(

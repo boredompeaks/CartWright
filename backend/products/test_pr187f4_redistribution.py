@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from django.test import tag
 
 from common.testing import ApiTestCase
-from products.models import StockMovement, products
+from products.models import Product, StockMovement
 
 
 @tag("products")
@@ -333,7 +333,7 @@ class LegacyNoVariantRedistributionTests(ApiTestCase):
     def setUp(self):
         self.make_staff()
         self.api_login("staff")
-        self.bare = products.objects.create(
+        self.bare = Product.objects.create(
             name="Legacy Bare",
             description="No variant rows.",
             price=Decimal("10.00"),
