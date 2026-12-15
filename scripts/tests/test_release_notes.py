@@ -167,6 +167,27 @@ class CollectEntriesTests(unittest.TestCase):
         )
         self.assertEqual(entries, [])
 
+    def test_open_pr_without_a_merge_sha_is_skipped(self):
+        # `gh pr list` defaults to OPEN pull requests: no merge commit means
+        # no proof it is in the release, so it must not appear in the notes.
+        entries = rn.collect_entries(
+            [], [pull_request(99, "feat: unmerged", "Release-Level: minor")]
+        )
+        self.assertEqual(entries, [])
+
+    def test_squash_merge_matches_metadata_by_commit_sha(self):
+        # The squash commit's subject was edited after the merge, so it has
+        # no `(#N)`; the PR's mergeCommit.oid is that commit's SHA.
+        entries = rn.collect_entries(
+            [commit(SHA_A, "edited squash subject")],
+            [pull_request(42, "feat: real title", "Release-Level: minor", SHA_A)],
+            (SHA_A,),
+        )
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].number, 42)
+        self.assertEqual(entries[0].title, "feat: real title")
+        self.assertEqual(entries[0].level, "minor")
+
     def test_unassociated_commit_is_keyed_by_sha(self):
         entries = rn.collect_entries([commit(SHA_A, "fix: direct")])
         self.assertEqual(entries[0].number, None)
@@ -327,6 +348,15 @@ class ChangelogRenderTests(unittest.TestCase):
     def test_unknown_version_has_no_summary(self):
         self.assertIsNone(rn.summary_from_changelog("## [9.9.9]\n\nHi\n", "1.2.0"))
 
+    def test_version_is_anchored_exactly(self):
+        # 1.2.3 must not read 1.2.30's section through a prefix match.
+        text = "## [1.2.30] - 2026-12-01\n\nSummary for 1.2.30.\n\n### Added\n"
+        self.assertIsNone(rn.summary_from_changelog(text, "1.2.3"))
+
+    def test_generated_empty_notice_is_not_a_summary(self):
+        text = "## [1.2.3] - 2026-12-01\n\n_No notable changes._\n\n### Added\n"
+        self.assertIsNone(rn.summary_from_changelog(text, "1.2.3"))
+
 
 class ReleaseBodyTests(unittest.TestCase):
     def test_level_groups_in_major_minor_patch_order(self):
@@ -387,6 +417,12 @@ class ReleaseBodyTests(unittest.TestCase):
     def test_digest_slot_when_unknown(self):
         rendered = rn.render_release_body("1.2.3", [], image="ghcr.io/o/r-backend")
         self.assertIn("**Digest:** _filled at publish_", rendered)
+
+    def test_prerelease_advertises_no_moving_aliases(self):
+        rendered = rn.render_release_body("1.2.3-rc.1", [], image="ghcr.io/o/r-backend")
+        self.assertIn("**Image:** `ghcr.io/o/r-backend:v1.2.3-rc.1`", rendered)
+        self.assertNotIn("latest", rendered)
+        self.assertNotIn("`v1.2`", rendered)
 
     def test_tag_message_has_no_image_lines(self):
         rendered = rn.render_release_body(
@@ -476,7 +512,7 @@ class GitIntegrationTests(unittest.TestCase):
         self.git("tag", "-a", "v1.0.0", "-m", "v1.0.0")
         self.commit("fix: two", "two.txt")
         self.assertEqual(rn.last_tag("HEAD", self.root), "v1.0.0")
-        commits, _merges = rn.collect_commits("v1.0.0", "HEAD", self.root)
+        commits, _range_shas = rn.collect_commits("v1.0.0", "HEAD", self.root)
         self.assertEqual([c.subject for c in commits], ["fix: two"])
 
     def test_merge_commit_annotates_pr_commits(self):
@@ -492,9 +528,11 @@ class GitIntegrationTests(unittest.TestCase):
             "-m",
             "Merge pull request #42 from boredompeaks/agent/topic",
         )
-        commits, merge_shas = rn.collect_commits("v1.0.0", "HEAD", self.root)
+        commits, range_shas = rn.collect_commits("v1.0.0", "HEAD", self.root)
         self.assertEqual([c.pr for c in commits], [42])
-        self.assertEqual(len(merge_shas), 1)
+        merge = self.git("rev-parse", "HEAD").strip()
+        self.assertIn(merge, range_shas)
+        self.assertIn(commits[0].sha, range_shas)
 
     def test_cli_renders_and_strict_refuses_missing_level(self):
         self.commit("feat: one", "one.txt")
