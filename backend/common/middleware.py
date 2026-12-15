@@ -8,7 +8,7 @@ import logging
 import re
 import uuid
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import format_datetime
 
 from django.core.handlers.exception import response_for_exception
@@ -103,7 +103,7 @@ class RequestIDMiddleware:
 
 # --- Legacy /api/ deprecation signal (issue #79, cutover PR1) ---
 # PR274-delta1: one removal instant drives every header so they cannot drift.
-LEGACY_API_REMOVAL_INSTANT = datetime(2027, 6, 30, tzinfo=timezone.utc)
+LEGACY_API_REMOVAL_INSTANT = datetime(2027, 6, 30, tzinfo=UTC)
 LEGACY_API_REMOVE_BY = LEGACY_API_REMOVAL_INSTANT.date().isoformat()
 LEGACY_API_SUNSET = format_datetime(LEGACY_API_REMOVAL_INSTANT, usegmt=True)
 LEGACY_API_DEPRECATION = f"@{int(LEGACY_API_REMOVAL_INSTANT.timestamp())}"
@@ -134,7 +134,7 @@ def log_safe(value):
     """Escape non-printable characters so attacker-supplied text cannot
     forge or split a log record (CWE-117), mirroring ``sanitize_request_id``."""
     return "".join(
-        char if char.isprintable() else "\\x%02x" % ord(char) for char in value
+        char if char.isprintable() else f"\\x{ord(char):02x}" for char in value
     )
 
 

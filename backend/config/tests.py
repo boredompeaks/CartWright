@@ -19,7 +19,7 @@ is mounted, and where.
 """
 
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
 from django.test import TestCase, override_settings
@@ -290,12 +290,12 @@ class LegacyAPIDeprecationTests(TestCase):
         self.assertEqual(value, "@1814313600")
         self.assertIsNotNone(re.fullmatch(r"@\d{10}", value))
         self.assertEqual(
-            datetime.fromtimestamp(int(value[1:]), tz=timezone.utc),
-            datetime(2027, 6, 30, tzinfo=timezone.utc),
+            datetime.fromtimestamp(int(value[1:]), tz=UTC),
+            datetime(2027, 6, 30, tzinfo=UTC),
         )
         self.assertEqual(
             parsedate_to_datetime(response.get("Sunset")),
-            datetime(2027, 6, 30, tzinfo=timezone.utc),
+            datetime(2027, 6, 30, tzinfo=UTC),
         )
 
     def test_head_options_and_redirect_carry_deprecation_headers(self):
