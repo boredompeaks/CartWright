@@ -97,3 +97,98 @@ class RequestIDMiddleware:
             _request_id.reset(token)
         response[REQUEST_ID_HEADER] = request_id
         return response
+
+
+# --- Legacy /api/ deprecation signal (issue #79, cutover PR1) ---
+# REMOVE_BY 2027-06-30 in API release 0.2.0: the legacy /api/ mount is removed
+# then (config/urls.py); /api/v1/ is the stable surface. The window starts at
+# PR1 landing so frontend/external callers can migrate before removal.
+LEGACY_API_REMOVE_BY = "2027-06-30"
+LEGACY_API_REMOVAL_VERSION = "0.2.0"
+LEGACY_API_SUNSET = "Wed, 30 Jun 2027 00:00:00 GMT"
+
+_LEGACY_API_PREFIX = "/api/"
+_V1_API_PREFIX = "/api/v1/"
+
+# Accepted residual (cutover plan §7): already-emailed restock-unsubscribe
+# links carry this legacy URL with a fragment credential and stay mounted
+# after the legacy removal, so this one path is exempt from the sunset.
+_KEPT_LEGACY_PATH = "/api/products/restock-unsubscribe"
+
+# Ordered longest/specific first; remainder after the prefix is carried over.
+_LEGACY_TO_V1_PREFIXES = (
+    ("/api/settings/", "/api/v1/store/config/"),
+    ("/api/accounts/", "/api/v1/account/"),
+    ("/api/admin/", "/api/v1/admin/"),
+    ("/api/products/", "/api/v1/store/products/"),
+    ("/api/cart/", "/api/v1/store/cart/"),
+    ("/api/orders/", "/api/v1/store/orders/"),
+    ("/api/shipping/", "/api/v1/store/shipping/"),
+)
+
+logger = logging.getLogger(__name__)
+
+
+def v1_path_for_legacy_path(path):
+    """Map a legacy ``/api/`` path to its v1 twin, or ``""`` if underivable."""
+    for legacy_prefix, v1_prefix in _LEGACY_TO_V1_PREFIXES:
+        if path == legacy_prefix.rstrip("/"):
+            return v1_prefix
+        if path.startswith(legacy_prefix):
+            return v1_prefix + path[len(legacy_prefix) :]
+    return ""
+
+
+def is_deprecated_legacy_api_path(path):
+    """True for legacy-mounted paths inside the deprecation window.
+
+    Everything under ``/api/`` except ``/api/v1/`` (and the bare ``/api/v1``)
+    and except the kept restock-unsubscribe alias.
+    """
+    if path.rstrip("/") == _KEPT_LEGACY_PATH:
+        return False
+    if path == "/api/v1" or path.startswith(_V1_API_PREFIX):
+        return False
+    return path.startswith(_LEGACY_API_PREFIX)
+
+
+class LegacyAPIDeprecationMiddleware:
+    """Add the deprecation signal to legacy-mounted responses only.
+
+    Behaviour, body and status are untouched: the same views serve both
+    mounts. Every legacy hit is logged (method, path, status, mapped v1
+    path) for the migration census -- never the query string, body or
+    headers, so no credentials or secrets reach the log. Registered second,
+    outside the error-envelope middleware, so enveloped errors carry the
+    headers too; v1 responses pass through unchanged.
+    """
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        response = self.get_response(request)
+        path = request.path
+        if not is_deprecated_legacy_api_path(path):
+            return response
+        v1_path = v1_path_for_legacy_path(path)
+        response["Deprecation"] = "true"
+        response["Sunset"] = LEGACY_API_SUNSET
+        if v1_path:
+            response["Link"] = f'<{v1_path}>; rel="successor-version"'
+        logger.info(
+            "legacy_api_hit method=%s path=%s status=%s v1_path=%s",
+            request.method,
+            path,
+            response.status_code,
+            v1_path or "-",
+            extra={
+                "legacy_event": "legacy_api_hit",
+                "legacy_method": request.method,
+                "legacy_path": path,
+                "legacy_status": response.status_code,
+                "legacy_v1_path": v1_path or "-",
+                "legacy_remove_by": LEGACY_API_REMOVE_BY,
+            },
+        )
+        return response

@@ -160,6 +160,9 @@ MIDDLEWARE = [
     # First so X-Request-ID is on every response, including ones produced above
     # the view and the unhandled-exception 500.
     "common.middleware.RequestIDMiddleware",
+    # Outside the error-envelope middleware so legacy /api/ error responses
+    # also carry the #79 deprecation headers + census log; v1 untouched.
+    "common.middleware.LegacyAPIDeprecationMiddleware",
     "django.middleware.security.SecurityMiddleware",
     # Above WhiteNoise, or static short-circuits would escape the policy. The
     # nonce reaches admin templates through the csp context processor below.
