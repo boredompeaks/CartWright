@@ -1042,13 +1042,24 @@ def _reconcile_bound_refunds_robust(gateway_payment_id):
     A refund replay locks PaymentEvent then Order, the reverse of this
     callback, so a deadlock is retried like every other money-path deadlock;
     whatever still fails is logged, never raised.
+
+    task: PR299-delta4 -- the residual is accepted, not hidden: the refund
+    event row is already committed with its payload, so the next capture
+    delivery for the payment reconciles it through
+    ``_reconcile_recorded_refunds``. Nothing scheduled replays refund events
+    (``orders.replay`` drains captures only), so an order that never sees
+    another capture keeps an overstated balance until a durable refund-event
+    reconciler lands; the PR risks record that later slice. The swallow is
+    what protects later callbacks, and ``_reconcile_after_commit`` also
+    registers ``robust=True`` so that guarantee survives an edit that lets
+    this callback raise.
     """
     try:
         with_deadlock_retries(_reconcile_bound_refunds, gateway_payment_id)
     except Exception:
         logger.critical(
-            "Post-commit refund reconcile failed for payment %s; a delivery "
-            "replay or the held-capture sweep will heal it.",
+            "Post-commit refund reconcile failed for payment %s; the refund "
+            "event stays recorded for the next capture delivery to reconcile.",
             gateway_payment_id,
             exc_info=True,
         )
@@ -1065,10 +1076,15 @@ def _reconcile_after_commit(gateway_payment_id):
     of the bind and the refund commits last reconciles against the other's
     committed row -- and a redelivery of either event heals what a crash
     between commit and callback would leave.
+
+    Registered ``robust``: if this callback ever raises, Django logs it and
+    still runs every callback registered after it.
     """
     if not gateway_payment_id:
         return
-    transaction.on_commit(lambda: _reconcile_bound_refunds_robust(gateway_payment_id))
+    transaction.on_commit(
+        lambda: _reconcile_bound_refunds_robust(gateway_payment_id), robust=True
+    )
 
 
 def _apply_refunded(event, body):

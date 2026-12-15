@@ -489,7 +489,10 @@ class HeldIntentDeadlockTests(TransactionTestCase):
         def capture(func, robust=False):
             captured.append((func, robust))
 
-        with mock.patch("django.db.transaction.on_commit", side_effect=capture):
+        # Same target identity through the imported module, not its string
+        # path: the #74 ratchet forbids new string-path patches.
+        # task: PR299-delta4
+        with mock.patch.object(transaction, "on_commit", side_effect=capture):
             with transaction.atomic():
                 locked = Order.objects.select_for_update().get(pk=order.pk)
                 bind_held_capture(
