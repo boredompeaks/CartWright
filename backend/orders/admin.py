@@ -1606,11 +1606,19 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
             # changes rather than inventing a transition.
             return super().save_model(request, obj, form, change)
 
-        if (
-            old != ReturnRequest.Status.APPROVED
-            and obj.status == ReturnRequest.Status.APPROVED
-            and refund_due_for_return(obj)
-        ):
+        # The due check computes the return gross, which since #114 slice 2
+        # refuses inexact amounts with RefundRefused; surface that through
+        # the same ReturnTransitionRefused channel changeform_view already
+        # turns into an operator message, instead of a 500.
+        try:
+            refund_due = (
+                old != ReturnRequest.Status.APPROVED
+                and obj.status == ReturnRequest.Status.APPROVED
+                and refund_due_for_return(obj)
+            )
+        except refunds_core.RefundRefused as exc:
+            raise ReturnTransitionRefused(exc.message) from exc
+        if refund_due:
             # Approval is the money move now, so it carries the same
             # capability as direct refund issuance; returns.write alone
             # must not become a refund backdoor. The hook checks again at
