@@ -418,6 +418,36 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(client_mock.refund.create.call_count, 1)
         self.assertEqual(Refund.objects.count(), 1)
 
+    def test_transition_refused_capture_binds_held_and_auto_refunds(self):
+        # Owner-reported gap pin: a capture that passes every money-proof
+        # gate but is refused by the transition machine (cancelled order,
+        # maintenance off) binds held AND the auto-refund subscriber is
+        # reachable: held stamp, keyed intent and one enqueued task.
+        order = self.make_pending_order()
+        order.status = "cancelled"
+        order.cancelled_at = order.created_at
+        order.save(update_fields=["status", "cancelled_at"])
+
+        with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
+            with self._capture_enqueue():
+                with self.captureOnCommitCallbacks(execute=True):
+                    response = self.deliver(
+                        self.capture_event(order), event_id="evt_G4_AUTOREFUND"
+                    )
+
+        self.assertEqual(response.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "cancelled")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        self.assertIsNotNone(order.held_for_refund_at)
+        intent = Refund.objects.get(
+            order=order, idempotency_key=f"held-capture-{order.pk}-pay_TEST9"
+        )
+        self.assertEqual(intent.status, Refund.Status.PENDING)
+        self.assertEqual(intent.amount, Decimal("1200.50"))
+        self.assertEqual(self.enqueued, [(order.pk, "pay_TEST9")])
+
     def test_reconcile_failure_defers_dispatch_and_the_heal_tick_recovers(self):
         # Devin #299: an unprovable balance reserves nothing; the stamped
         # order is durable intent and the 60s heal tick reconciles then
