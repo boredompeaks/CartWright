@@ -5,6 +5,7 @@ and a one-time bearer token. Order creation owns both collapse guards (duplicate
 window and header-keyed idempotency)."""
 
 import logging
+import re
 import secrets
 from datetime import timedelta
 from decimal import Decimal
@@ -136,11 +137,19 @@ class _CodTotalOverCap(Exception):
 # The payment method the client names at checkout; absent means prepaid,
 # exactly the model default the row carried before COD input existed.
 def _requested_payment_method(body):
-    """``(method, rejection)`` for the body's payment_method, or a 400."""
-    raw = body.get("payment_method")
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
+    """``(method, rejection)`` for the body's payment_method, or a 400.
+
+    Absent (or a blank string) still means prepaid, the pre-COD default. An
+    explicit JSON ``null`` is NOT absent: it names no allowed choice, so it is
+    refused like any other non-string value instead of silently pricing
+    prepaid.
+    """
+    if "payment_method" not in body:
         return PAYMENT_METHOD_PREPAID, None
-    normalized = str(raw).strip().lower()
+    raw = body.get("payment_method")
+    if isinstance(raw, str) and not raw.strip():
+        return PAYMENT_METHOD_PREPAID, None
+    normalized = raw.strip().lower() if isinstance(raw, str) else None
     if normalized not in (PAYMENT_METHOD_PREPAID, PAYMENT_METHOD_COD):
         return None, Response(
             {"error": "payment_method must be 'prepaid' or 'cod'"},
@@ -153,6 +162,19 @@ def _requested_payment_method(body):
 # 400 here instead of a database error at insert time.
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 IDEMPOTENCY_KEY_MAX_LENGTH = 128
+# The key is an opaque client token: stored in a text column and compared by
+# the replay query, so it must be a stable, printable identity. Whitespace
+# (including the newline), commas, controls (Postgres refuses NUL outright)
+# and non-ASCII confusables (zero-width, emoji) are refused; letters, digits
+# and the punctuation real clients mint (UUIDs, slugs, dotted versions) stay.
+IDEMPOTENCY_KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]+")
+
+# The checkout address formats, shared with the storefront's client-side
+# rules (frontend AddressForm): a phone is 10-15 digits, optionally separated
+# by spaces or hyphens, and an Indian pincode is six digits whose first digit
+# is 1-9 (so "000000" is not a pincode).
+PHONE_PATTERN = re.compile(r"[0-9]{10,15}")
+PINCODE_PATTERN = re.compile(r"[1-9][0-9]{5}")
 
 # Guest orders placed by this browser session. Checkout stores the ids beside
 # the session cart so a retry from the same browser can prove it placed the
@@ -448,12 +470,17 @@ def _resolve_checkout_cart(request):
 
 
 def _validate_checkout_payload(body):
-    """The shipping payload's required fields and column widths, or a 400.
+    """The shipping payload's required fields, shapes and column widths, or a 400.
 
-    The two loops stay separate on purpose: every missing field is answered
-    before any width is checked, which is the order this endpoint has always
-    answered in, so merging them would make an over-long present field win
-    over a missing one.
+    Every check runs at the boundary, before the atomic block (and therefore
+    before any order row, stock hold, coupon reservation or provider call).
+    A non-string JSON value is the trap this closes: ``["560001"]`` survives a
+    truthiness test and reaches ``.strip()`` in shipping pricing (AttributeError
+    -> 500), a list ``full_name`` is stringified into the INSERT, and a NUL byte
+    is the one character PostgreSQL text cannot store (psycopg DataError ->
+    500). The loops stay separate on purpose: every missing field is answered
+    before any shape or width is checked, which is the order this endpoint has
+    always answered in.
     """
     required_fields = [
         "full_name",
@@ -470,6 +497,23 @@ def _validate_checkout_payload(body):
                 {"error": f"{field} is required"}, status=status.HTTP_400_BAD_REQUEST
             )
 
+    for field in _SHIPPING_FIELDS:
+        value = body[field]
+        if not isinstance(value, str):
+            return Response(
+                {"error": f"{field} must be a string"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if "\x00" in value:
+            return Response(
+                {"error": f"{field} must not contain NUL bytes"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not value.strip():
+            return Response(
+                {"error": f"{field} is required"}, status=status.HTTP_400_BAD_REQUEST
+            )
+
     # [R-1.13] The same varchar-width trap the guest email had, on the rest
     # of the shipping payload: SQLite does not enforce `full_name`'s 150 or
     # `phone`'s 15, so an over-length value is a 201 in the suite and a
@@ -480,6 +524,19 @@ def _validate_checkout_payload(body):
 
         if length_rejection is not None:
             return length_rejection
+
+    phone_digits = body["phone"].strip().replace(" ", "").replace("-", "")
+    if not PHONE_PATTERN.fullmatch(phone_digits):
+        return Response(
+            {"error": "phone must be 10 to 15 digits"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if not PINCODE_PATTERN.fullmatch(body["pincode"]):
+        return Response(
+            {"error": "pincode must be a 6-digit pincode"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
     return None
 
@@ -1617,6 +1674,21 @@ def create_order(request):
     if len(idempotency_key) > IDEMPOTENCY_KEY_MAX_LENGTH:
         return Response(
             {"error": "Idempotency-Key is too long"}, status=status.HTTP_400_BAD_REQUEST
+        )
+
+    # The key is stored and later replayed by an equality query, so a value
+    # carrying controls (NUL crashes PostgreSQL), whitespace or non-ASCII
+    # confusables is refused here -- before any DB write -- rather than at
+    # the INSERT/ORM query. See IDEMPOTENCY_KEY_PATTERN.
+    if not IDEMPOTENCY_KEY_PATTERN.fullmatch(idempotency_key):
+        return Response(
+            {
+                "error": (
+                    "Idempotency-Key may contain only letters, digits, "
+                    "'.', '_', ':' and '-'"
+                )
+            },
+            status=status.HTTP_400_BAD_REQUEST,
         )
 
     # Deadlock retry (#115) wraps the whole placement so each attempt
