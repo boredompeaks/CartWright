@@ -536,10 +536,13 @@ class HeldAutoRefundTests(WebhookTestCase):
             with patch.object(
                 held_auto_refund, "_retrying_reserve_held_intent", side_effect=fake
             ):
-                with self.assertLogs(
-                    "orders.held_auto_refund", level="CRITICAL"
-                ) as logs:
-                    call_command("reconcile_held_capture_refunds", stdout=StringIO())
+                with self._capture_enqueue():
+                    with self.assertLogs(
+                        "orders.held_auto_refund", level="CRITICAL"
+                    ) as logs:
+                        call_command(
+                            "reconcile_held_capture_refunds", stdout=StringIO()
+                        )
 
         self.assertEqual(
             calls,
@@ -550,6 +553,7 @@ class HeldAutoRefundTests(WebhookTestCase):
             ],
         )
         self.assertTrue(Refund.objects.filter(order=heals).exists())
+        self.assertEqual(self.enqueued, [(heals.pk, "pay_NEW1")])
         self.assertEqual(
             logs.output,
             [
@@ -576,13 +580,17 @@ class HeldAutoRefundTests(WebhookTestCase):
             with patch.object(
                 held_auto_refund, "_retrying_reserve_held_intent", side_effect=fake
             ):
-                with self.assertLogs(
-                    "orders.held_auto_refund", level="CRITICAL"
-                ) as logs:
-                    call_command("reconcile_held_capture_refunds", stdout=StringIO())
+                with self._capture_enqueue():
+                    with self.assertLogs(
+                        "orders.held_auto_refund", level="CRITICAL"
+                    ) as logs:
+                        call_command(
+                            "reconcile_held_capture_refunds", stdout=StringIO()
+                        )
 
         self.assertIsNotNone(logs.records[0].exc_info)
         self.assertTrue(Refund.objects.filter(order=heals).exists())
+        self.assertEqual(self.enqueued, [(heals.pk, "pay_NEW2")])
 
     def test_heal_skips_a_stamped_order_with_no_payment_reference(self):
         # An empty gateway reference is not a held intent candidate; the
