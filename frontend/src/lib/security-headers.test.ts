@@ -205,6 +205,20 @@ describe("storefront CSP", () => {
     }
   });
 
+  it("allows eval only in development, where Fast Refresh needs it", async () => {
+    const { buildCsp } = await loadCsp();
+    expect(directive(buildCsp("n"), "script-src")).not.toContain("'unsafe-eval'");
+
+    const env = process.env as Record<string, string | undefined>;
+    const saved = env.NODE_ENV;
+    env.NODE_ENV = "development";
+    try {
+      expect(directive(buildCsp("n"), "script-src")).toContain("'unsafe-eval'");
+    } finally {
+      env.NODE_ENV = saved;
+    }
+  });
+
   it("renders every route per request so the nonce is never stale", () => {
     const layout = readFileSync(layoutPath, "utf8");
     expect(layout).toContain('export const dynamic = "force-dynamic"');
@@ -213,7 +227,7 @@ describe("storefront CSP", () => {
   it("nonces every inline script the app renders itself", () => {
     for (const file of filesUnder(appPath)) {
       const source = readFileSync(file, "utf8");
-      for (const match of source.matchAll(/<script\b[\s\S]*?>/g)) {
+      for (const match of source.matchAll(/<script\b[\s\S]*?>/gi)) {
         expect(match[0], `${file}: ${match[0]}`).toContain("nonce=");
       }
     }

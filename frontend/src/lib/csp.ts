@@ -45,11 +45,16 @@ function sentryOrigin(): string | null {
 export function buildCsp(nonce: string): string {
   const origins = apiOrigins();
   const sentry = sentryOrigin();
+  // Turbopack's Fast Refresh evaluates updated modules with eval in dev only;
+  // the Next CSP guide adds 'unsafe-eval' for development and never ships it.
+  const dev = process.env.NODE_ENV === "development";
   return [
     "default-src 'self'",
     // Razorpay Checkout loads its script from checkout.razorpay.com; without it
     // the SPA reports "Could not load the payment gateway" (CSP-blocked).
-    `script-src 'self' 'nonce-${nonce}' https://checkout.razorpay.com`,
+    `script-src 'self' 'nonce-${nonce}' https://checkout.razorpay.com${
+      dev ? " 'unsafe-eval'" : ""
+    }`,
     `style-src 'self' 'nonce-${nonce}'`,
     // React writes theme and carousel geometry as style attributes, which
     // cannot carry a nonce; scope the allowance to attributes, not elements.
