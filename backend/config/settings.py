@@ -527,6 +527,18 @@ CELERY_BEAT_DRAIN_OUTBOX_SECONDS = _env_positive_int(
 CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS = _env_positive_int(
     "CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS", 60
 )
+# Fresh-deploy grace for the drain heartbeat (#122 C4): before the first
+# completed drain pass stamps liveness, health stays ok for this long after
+# the heartbeat migration was applied, so a deploy judged before beat's
+# first tick never flaps. Deliberately a day, not ticks: it only governs the
+# never-stamped window (once a stamp exists the five-tick stale rule in
+# ops.services governs, and queued mail degrades on the stale-row rule
+# regardless), and deploy orderings that start web before beat get the
+# grace they need. An idle store whose beat was never started degrades
+# only when the grace lapses -- the documented tradeoff.
+NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS = _env_positive_int(
+    "NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS", 86400
+)
 CELERY_BEAT_PURGE_HOUR = _env_int("CELERY_BEAT_PURGE_HOUR", 3)
 # Layer-D money-path sweeps (#86/#115 residuals, alert-only) are anchored
 # to wall-clock crontabs (below), reusing the daily purge precedent: an
