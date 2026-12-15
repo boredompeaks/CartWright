@@ -194,8 +194,8 @@ def _seed_paid_orders(product, credentials):
     for _ in range(3):
         order = Order.objects.create(
             user=customer,
-            status="paid",
-            payment_status="paid",
+            status="confirmed",
+            payment_status="captured",
             fulfilment_status="unfulfilled",
             total_amount=Decimal("499.00"),
             full_name="Demo Customer",

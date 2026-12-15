@@ -65,8 +65,8 @@ def _create_paid_order(user, total_amount):
     # task: AUD-20261115-local-001
     return Order.objects.create(
         user=user,
-        status="paid",
-        payment_status="paid",
+        status="confirmed",
+        payment_status="captured",
         fulfilment_status="unfulfilled",
         total_amount=total_amount,
         full_name="Real Buyer",
@@ -124,8 +124,14 @@ class SeedDemoTests(TestCase):
 
         demo_orders = Order.objects.filter(user__username__startswith="demo-")
         self.assertEqual(demo_orders.count(), 3)
+        # Valid machine states only (#66 S1): confirmed/captured/unfulfilled
+        # is the LEGACY_STATUS_DIMENSIONS triple for a paid, unshipped order.
         self.assertTrue(
-            all(o.status == "paid" and o.payment_status == "paid" for o in demo_orders)
+            all(
+                (o.status, o.payment_status, o.fulfilment_status)
+                == ("confirmed", "captured", "unfulfilled")
+                for o in demo_orders
+            )
         )
         self.assertEqual(OrderItem.objects.count(), 3)
         plenty = products.objects.get(slug="demo-plenty-cartwright")
