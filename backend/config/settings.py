@@ -1287,7 +1287,9 @@ REST_FRAMEWORK = {
     # How many reverse proxies stand in front, deciding whose address an
     # anonymous throttle budget keys on. The default trusts nothing and uses
     # REMOTE_ADDR; set it only behind a proxy that appends the real address and
-    # overwrites any client-supplied X-Forwarded-For.
+    # overwrites any client-supplied X-Forwarded-For. The deployed chain is
+    # client -> Cloudflare edge -> nginx -> gunicorn, so compose sets 2 and
+    # nginx resolves the client (backend/deploy/nginx/perfume-api.conf).
     "NUM_PROXIES": max(0, _env_int("NUM_PROXIES", 0)),
 }
 

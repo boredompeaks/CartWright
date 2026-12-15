@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import os
 import re
@@ -1369,6 +1370,103 @@ class TlsHardeningDeployContractTests(SimpleTestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("PROBE 200", res.stdout)
         self.assertIn("NAIVE 301", res.stdout)
+
+
+class ClientIpProxyContractTests(SimpleTestCase):
+    """The throttle key is the real client: two hops, nginx resolves them.
+
+    Deployed chain is client -> Cloudflare edge -> nginx -> gunicorn. These
+    pins read the committed deploy artifacts, so a change to either half
+    (hop count or nginx trust) has to move them together.
+    """
+
+    NGINX = "backend/deploy/nginx/perfume-api.conf"
+
+    def setUp(self):
+        self.environment = compose_backend_environment()
+        self.nginx = read(self.NGINX)
+        self.directives = [
+            line.strip()
+            for line in self.nginx.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+
+    def compose_default(self, key):
+        value = self.environment[key].strip()
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1]
+        match = re.match(r"^\$\{" + key + r":-([^}]*)\}$", value)
+        assert match, f"{key} is not a defaulted pass-through: {value!r}"
+        return match.group(1)
+
+    def test_compose_declares_the_two_hop_chain(self):
+        # Cloudflare edge + nginx. One was the defect: DRF keys on the last
+        # XFF entry, which nginx then filled with the rotating edge address.
+        self.assertEqual(self.compose_default("NUM_PROXIES"), "2")
+
+    def test_the_compose_value_boots_settings_trusting_two_hops(self):
+        res = run_settings_import(
+            {
+                "DJANGO_DEBUG": "true",
+                "NUM_PROXIES": self.compose_default("NUM_PROXIES"),
+            },
+            snippet=(
+                "import config.settings as s; "
+                "print('NUMPROXIES', s.REST_FRAMEWORK['NUM_PROXIES'])"
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("NUMPROXIES 2", res.stdout)
+
+    def test_nginx_resolves_the_client_from_cloudflare_only(self):
+        self.assertIn("real_ip_header CF-Connecting-IP;", self.directives)
+        trusted = [
+            directive.split()[1].rstrip(";")
+            for directive in self.directives
+            if directive.startswith("set_real_ip_from ")
+        ]
+        self.assertTrue(trusted, "no set_real_ip_from in the nginx artifact")
+        networks = [ipaddress.ip_network(entry) for entry in trusted]
+        # Representative ranges from both families, not the whole list: the
+        # list is Cloudflare's to change, the trust property is ours.
+        for expected in ("104.16.0.0/13", "172.64.0.0/13", "2606:4700::/32"):
+            with self.subTest(expected=expected):
+                self.assertIn(ipaddress.ip_network(expected), networks)
+        self.assertTrue(any(n.version == 4 for n in networks))
+        self.assertTrue(any(n.version == 6 for n in networks))
+
+    def test_nginx_overwrites_forwarded_for_with_the_resolved_client(self):
+        # Appending ($proxy_add_x_forwarded_for) is the defect: it keeps the
+        # caller's entries and adds the edge hop the throttle then keys on.
+        self.assertIn("proxy_set_header X-Forwarded-For $remote_addr;", self.directives)
+        self.assertIn("proxy_set_header X-Real-IP $remote_addr;", self.directives)
+        self.assertEqual(
+            [d for d in self.directives if "$proxy_add_x_forwarded_for" in d], []
+        )
+
+    def test_the_backend_port_is_published_on_loopback_only(self):
+        # Trusting two XFF entries is only safe when nobody can reach gunicorn
+        # without passing nginx; nginx runs on this host.
+        compose = read(COMPOSE)
+        self.assertIn('"127.0.0.1:8000:8000"', compose)
+        self.assertNotIn('"8000:8000"', compose)
+
+    def test_the_runbook_proxy_example_never_appends_forwarded_for(self):
+        directives = [
+            line.strip()
+            for line in read(RUNBOOK).splitlines()
+            if line.strip().startswith("proxy_set_header X-Forwarded-For")
+        ]
+        self.assertTrue(directives, "the runbook lost its nginx proxy example")
+        self.assertEqual(
+            {d for d in directives if "$proxy_add_x_forwarded_for" in d}, set()
+        )
+
+    def test_the_runbook_documents_the_chain_and_the_hop_count(self):
+        runbook = read(RUNBOOK)
+        self.assertIn("Cloudflare edge -> nginx -> gunicorn", runbook)
+        self.assertIn(self.NGINX, runbook)
+        self.assertIn("NUM_PROXIES=2", runbook)
 
 
 class DatabaseConnectionContractTests(SimpleTestCase):

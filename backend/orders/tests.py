@@ -14,7 +14,7 @@ from django.contrib.auth.models import User
 from django.core import mail
 from django.core.cache import cache
 from django.core.management import call_command
-from django.db import IntegrityError, connection
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.test import SimpleTestCase, TransactionTestCase, override_settings, tag
 from django.utils import timezone
 from rest_framework.settings import api_settings
@@ -23,7 +23,7 @@ from rest_framework.throttling import ScopedRateThrottle
 
 from cart.models import Cart, CartItem
 from common import notifications
-from common.models import AuditEvent, NotificationOutbox
+from common.models import AuditEvent, NotificationIntent, NotificationOutbox
 from common.money import to_minor_units
 from common.roles import ROLE_FINANCE, ROLE_SUPPORT
 from common.testing import (
@@ -423,6 +423,45 @@ class ApplyCouponThrottleTests(OrderTestBase):
             self.assertEqual(self._preview("GHOST404").status_code, 400)
             throttled = self._preview("GHOST404")
         self.assertEqual(throttled.status_code, 429, throttled.data)
+
+    def test_one_client_bursts_429_while_another_client_keeps_its_budget(self):
+        # Deployed chain: client -> Cloudflare edge -> nginx. Rotating the
+        # edge address or prefixing a spoofed XFF entry must not mint a fresh
+        # budget for the same client; a different client is unaffected.
+        rates = dict(api_settings.DEFAULT_THROTTLE_RATES)
+        rates["coupon"] = "2/min"
+        client_a = self.fresh_client()
+        client_b = self.fresh_client()
+
+        def preview(client, forwarded_for):
+            return client.post(
+                "/api/orders/apply-coupon/",
+                {"code": "GHOST404"},
+                format="json",
+                REMOTE_ADDR="10.0.0.5",
+                HTTP_X_FORWARDED_FOR=forwarded_for,
+            )
+
+        with mock.patch.object(ScopedRateThrottle, "THROTTLE_RATES", rates):
+            with override_settings(
+                REST_FRAMEWORK={**settings.REST_FRAMEWORK, "NUM_PROXIES": 2}
+            ):
+                cache.clear()
+                for forwarded_for in (
+                    "203.0.113.7, 198.41.128.1",
+                    # Spoofed prefix + a different Cloudflare edge address.
+                    "1.2.3.4, 203.0.113.7, 198.41.128.99",
+                ):
+                    with self.subTest(forwarded_for=forwarded_for):
+                        self.assertNotEqual(
+                            preview(client_a, forwarded_for).status_code, 429
+                        )
+                throttled = preview(client_a, "203.0.113.7, 198.41.128.2")
+                self.assertEqual(throttled.status_code, 429, throttled.data)
+                self.assertIn("Retry-After", throttled.headers)
+                self.assertNotEqual(
+                    preview(client_b, "203.0.113.8, 198.41.128.1").status_code, 429
+                )
 
 
 @tag("orders")
@@ -1686,6 +1725,70 @@ class VerifyPaymentTests(OrderTestBase):
         )
         sync_dispatch.assert_not_called()
         post_commit_dispatch.assert_not_called()
+
+    def test_verify_payment_contains_a_real_database_error_from_the_outbox_check(self):
+        """PR271-delta2: a real DatabaseError in the outbox check aborts the capture.
+
+        The check SELECT is the only statement enqueue_durable runs outside a
+        savepoint, so on PostgreSQL its failure poisons the caller's money
+        transaction: the view still answers 200 while the capture rolls back.
+        The pin asserts the money row (not the status code) and that the
+        intent recorded the failure for replay.
+        """
+        client_mock, order, payload = self._prepare_paid_setup()
+        real_check = notifications._intent_enqueued
+
+        def aborting_check(intent):
+            # A real server error, not a mock exception: bigint overflow is a
+            # PG DataError / SQLite OperationalError, and PG refuses every
+            # later statement until the enclosing transaction is rolled back.
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT abs(-9223372036854775808)")
+            return real_check(intent)
+
+        try:
+            with transaction.atomic():
+                with mock.patch.object(
+                    notifications, "_intent_enqueued", aborting_check
+                ):
+                    res = self.client.post(
+                        "/api/orders/payment/verify/", payload, format="json"
+                    )
+        except DatabaseError:
+            res = None
+
+        # A 200 over a rolled-back capture is exactly the bug, so the order
+        # row is asserted first and the response only afterwards.
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, payload["razorpay_payment_id"])
+        self.assertIsNotNone(res)
+        self.assertEqual(res.status_code, 200, getattr(res, "data", None))
+        intent = NotificationIntent.objects.get(
+            event_type=AuditEvent.EventType.ORDER_PAID
+        )
+        self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
+        self.assertRegex(intent.last_error, r"^(DataError|OperationalError): ")
+        self.assertEqual(intent.attempts, 1)
+        # The failed attempt's outbox write rolled back with it; replay is
+        # what delivers the mail, exactly once.
+        self.assertFalse(
+            NotificationOutbox.objects.filter(
+                event_type=AuditEvent.EventType.ORDER_PAID
+            ).exists()
+        )
+        self.assertEqual(
+            notifications.replay_pending_notification_intents().delivered, 1
+        )
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.DONE)
+        self.assertEqual(
+            NotificationOutbox.objects.filter(
+                event_type=AuditEvent.EventType.ORDER_PAID
+            ).count(),
+            1,
+        )
 
     def test_no_mail_is_sent_on_the_request_thread_and_the_queue_delivers(self):
         client_mock, order, payload = self._prepare_paid_setup()
