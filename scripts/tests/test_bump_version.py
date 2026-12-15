@@ -16,12 +16,15 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
+from packaging.version import Version
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import bump_version  # noqa: E402
+import bump_version
 
 OLD = "0.1.0"
 NEW = "1.2.3"
@@ -373,6 +376,8 @@ class BumpVersionTests(unittest.TestCase):
 
     def test_invalid_versions_are_rejected(self):
         # PR284-delta1: rc.01-style numeric ids are invalid SemVer.
+        # PR284-delta4: and a version packaging rejects or reinterprets is not
+        # a release version either (Devin: 1.2.3-0a, 1.2.3-1).
         for bad in (
             "",
             "1.2",
@@ -384,10 +389,12 @@ class BumpVersionTests(unittest.TestCase):
             "1.2.3-rc.01",
             "1.2.3-01",
             "01.2.3",
+            "1.2.3-0a",
+            "1.2.3-1",
+            "1.2.3-0",
         ):
-            with self.subTest(version=bad):
-                with self.assertRaises(bump_version.BumpError):
-                    bump_version.validate_version(bad)
+            with self.subTest(version=bad), self.assertRaises(bump_version.BumpError):
+                bump_version.validate_version(bad)
         for good in (
             "0.1.0",
             "1.2.3",
@@ -395,10 +402,35 @@ class BumpVersionTests(unittest.TestCase):
             "1.2.3-rc.1",
             "1.2.3-beta.2",
             "1.2.3-rc.0",
-            "1.2.3-0a",
         ):
             with self.subTest(version=good):
                 self.assertEqual(bump_version.validate_version(good), good)
+
+    def test_every_accepted_version_is_a_prerelease_to_packaging(self):
+        # PR284-delta4: accepted means packaging parses it to the same release
+        # as a prerelease/final, never a post/dev/local reinterpretation.
+        for candidate in (
+            "0.1.0",
+            "1.2.3",
+            "1.2.3-rc.1",
+            "1.2.3-beta.2",
+            "1.2.3-rc.0",
+            "1.2.3-0a",
+            "1.2.3-1",
+        ):
+            with self.subTest(version=candidate):
+                try:
+                    accepted = bump_version.validate_version(candidate)
+                except bump_version.BumpError:
+                    continue
+                parsed = Version(accepted)
+                self.assertEqual(
+                    parsed.release,
+                    tuple(int(part) for part in accepted.split("-")[0].split(".")),
+                )
+                self.assertIsNone(parsed.post)
+                self.assertIsNone(parsed.dev)
+                self.assertIsNone(parsed.local)
 
     def test_apply_with_leading_zero_prerelease_writes_nothing(self):
         # PR284-delta1: rc.01 is rejected before any file is touched.
@@ -418,6 +450,85 @@ class BumpVersionTests(unittest.TestCase):
         (self.root / "VERSION").write_text("1.2.3\n4.5.6\n", encoding="utf-8")
         with self.assertRaises(bump_version.BumpError):
             bump_version.read_root_version(self.root)
+
+    def test_padded_root_version_is_rejected_not_silently_stripped(self):
+        # PR284-delta4: Devin #2 - "0.1.0   \n" passed check and no-oped apply
+        # while `git tag "v$(cat VERSION)"` failed.
+        (self.root / "VERSION").write_text(f"{OLD}   \n", encoding="utf-8")
+        with self.assertRaises(bump_version.BumpError):
+            bump_version.read_root_version(self.root)
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertNotEqual(
+                bump_version.main(["--root", str(self.root), "check"]), 0
+            )
+        with self.assertRaises(bump_version.BumpError):
+            bump_version.apply_version(self.root, skip_openapi=True)
+
+    def test_apply_with_version_normalizes_a_padded_root(self):
+        # PR284-delta4: apply used to no-op when the stripped root equaled the
+        # target, leaving padding behind; after apply the tag name is valid.
+        (self.root / "VERSION").write_text(f"{OLD}   \n", encoding="utf-8")
+        bump_version.apply_version(self.root, version=OLD, skip_openapi=True)
+        self.assertEqual(
+            (self.root / "VERSION").read_text(encoding="utf-8"), f"{OLD}\n"
+        )
+
+    def test_padded_mirror_version_is_named_by_check(self):
+        # PR284-delta4: the same padding in a mirror is a named problem.
+        target = self.root / "backend" / "VERSION"
+        target.write_text(f"{OLD}  \n", encoding="utf-8")
+        problems = bump_version.find_problems(self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("backend/VERSION", problems[0])
+        with self.assertRaises(bump_version.BumpError):
+            bump_version.apply_version(self.root, version=NEW, skip_openapi=True)
+        self.assertEqual(target.read_text(encoding="utf-8"), f"{OLD}  \n")
+
+    def test_triple_quoted_pyproject_version_is_rewritten_cleanly(self):
+        # PR284-delta4: Devin #3 - apply wrote version = "1.2.3""0.1.0"""
+        # and exited 0, leaving unparsable TOML.
+        target = self.root / "cli" / "pyproject.toml"
+        text = target.read_text(encoding="utf-8")
+        target.write_text(
+            text.replace(f'version = "{OLD}"', f'version = """{OLD}"""'),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            bump_version.read_copy_version(
+                self.root, "cli/pyproject.toml", "pyproject"
+            ),
+            OLD,
+        )
+        bump_version.apply_version(self.root, version=NEW, skip_openapi=True)
+        rewritten = target.read_text(encoding="utf-8")
+        self.assertEqual(tomllib.loads(rewritten)["project"]["version"], NEW)
+        self.assertIn("# keep in sync with VERSION", rewritten)
+
+    def test_multiline_pyproject_version_aborts_before_write(self):
+        # PR284-delta4: a token the line rewriter cannot locate is refused,
+        # never half-rewritten.
+        target = self.root / "cli" / "pyproject.toml"
+        text = target.read_text(encoding="utf-8")
+        target.write_text(
+            text.replace(f'version = "{OLD}"', f'version = """{OLD}\n"""'),
+            encoding="utf-8",
+        )
+        original = target.read_text(encoding="utf-8")
+        with self.assertRaises(bump_version.BumpError):
+            bump_version.apply_version(self.root, version=NEW, skip_openapi=True)
+        self.assertEqual(target.read_text(encoding="utf-8"), original)
+
+    def test_apply_rejects_a_packaging_invalid_version(self):
+        # PR284-delta4: nothing is written for a version pip would reject.
+        for bad in ("1.2.3-0a", "1.2.3-1"):
+            with self.subTest(version=bad), self.assertRaises(bump_version.BumpError):
+                bump_version.apply_version(self.root, version=bad, skip_openapi=True)
+        self.assertEqual(
+            (self.root / "VERSION").read_text(encoding="utf-8"), f"{OLD}\n"
+        )
 
     def test_main_check_exit_codes(self):
         # --root is a top-level option: it precedes the subcommand.

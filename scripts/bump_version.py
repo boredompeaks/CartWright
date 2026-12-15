@@ -39,7 +39,11 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+import tomllib
 from pathlib import Path
+
+from packaging.version import InvalidVersion, Version
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -68,7 +72,14 @@ VERSION_RE = re.compile(
     rf"(?:-{_PRE_ID}(?:\.{_PRE_ID})*)?$"
 )
 SECTION_RE = re.compile(r"^\s*\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?$")
-PYPROJECT_VERSION_RE = re.compile(r"^(\s*version\s*=\s*)(\"[^\n\"]*\"|'[^\n']*')")
+# PR284-delta4: anchored to the end of the line, and the token alternatives
+# are ordered longest-first: on `version = """0.1.0"""` the old regex matched
+# the empty basic string `""` and the rewrite corrupted the manifest.
+PYPROJECT_VERSION_RE = re.compile(
+    r"^(\s*version\s*=\s*)"
+    r"(\"\"\"[^\n]*?\"\"\"|'''[^\n]*?'''|\"(?:[^\"\\\n]|\\.)*\"|'[^'\n]*')"
+    r"(\s*(?:#.*)?)$"
+)
 PYTHON_VERSION_RE = re.compile(
     r"^(__version__\s*=\s*)(\"[^\n\"]*\"|'[^\n']*')", re.MULTILINE
 )
@@ -88,10 +99,22 @@ class BumpError(ValueError):
 
 
 def validate_version(version):
+    # PR284-delta4: the regex alone accepted 1.2.3-0a (packaging rejects it)
+    # and 1.2.3-1 (packaging reads it as 1.2.3.post1); validation must agree
+    # with the parser pip/setuptools use downstream.
     if not VERSION_RE.match(version or ""):
         raise BumpError(
             f"invalid version {version!r}: expected MAJOR.MINOR.PATCH with an "
             "optional -prerelease suffix"
+        )
+    try:
+        parsed = Version(version)
+    except InvalidVersion:
+        raise BumpError(f"invalid version {version!r}: not a PEP 440 version") from None
+    if parsed.post is not None or parsed.dev is not None or parsed.local is not None:
+        raise BumpError(
+            f"invalid version {version!r}: packaging reads it as {parsed}, "
+            "not a prerelease or final release"
         )
     return version
 
@@ -104,11 +127,16 @@ def read_root_version(root):
     return validate_version(_read_plain(path.read_text(encoding="utf-8")))
 
 
-def _read_plain(text):
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if len(lines) != 1:
-        raise BumpError(f"expected exactly one non-blank line, found {len(lines)}")
-    return lines[0]
+def _read_plain(text, relative=ROOT_RELATIVE):
+    # PR284-delta4: exactly one bare version line. Stripping hid padding that
+    # passed check and no-oped apply while `git tag "v$(cat VERSION)"` failed.
+    body = text.removesuffix("\n")
+    if not body or body.split() != [body]:
+        raise BumpError(
+            f"{relative}: expected exactly one version line with no "
+            f"surrounding whitespace, got {text!r}"
+        )
+    return body
 
 
 def _project_version_lines(text):
@@ -154,17 +182,25 @@ def _parse_json(text, relative):
         raise BumpError(f"{relative}: invalid JSON ({error})") from error
 
 
+def _toml_project_version(text, relative):
+    # PR284-delta4: the real TOML parser, not a quote-slicing regex, so a
+    # triple-quoted value reads as its value.
+    try:
+        document = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise BumpError(f"{relative}: invalid TOML ({error})") from error
+    project = document.get("project")
+    version = project.get("version") if isinstance(project, dict) else None
+    if not isinstance(version, str) or not version:
+        raise BumpError(f"{relative}: no [project] string version")
+    return version
+
+
 def read_mirror_text(text, kind, relative):
     if kind == "plain":
-        return _read_plain(text)
+        return _read_plain(text, relative)
     if kind == "pyproject":
-        found = _project_version_lines(text)
-        if len(found) != 1:
-            raise BumpError(
-                f"{relative}: expected exactly one [project] version, "
-                f"found {len(found)}"
-            )
-        return _unquote(found[0][1].group(2))
+        return _toml_project_version(text, relative)
     if kind == "python":
         found = list(PYTHON_VERSION_RE.finditer(text))
         if len(found) != 1:
@@ -240,9 +276,10 @@ def find_problems(root, expected=None):
 
 def _rewritten_text(text, kind, relative, version):
     if kind == "plain":
-        _read_plain(text)
+        _read_plain(text, relative)
         return f"{version}\n"
     if kind == "pyproject":
+        _toml_project_version(text, relative)
         found = _project_version_lines(text)
         if len(found) != 1:
             raise BumpError(
@@ -256,7 +293,12 @@ def _rewritten_text(text, kind, relative, version):
             + f'"{version}"'
             + lines[index][match.end(2) :]
         )
-        return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+        rewritten = "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+        # PR284-delta4: unlike the JSON paths this had no post-rewrite reparse,
+        # so a half-rewritten value was written and apply still exited 0.
+        if _toml_project_version(rewritten, relative) != version:
+            raise BumpError(f"{relative}: rewrite did not set the target version")
+        return rewritten
     if kind == "python":
         found = list(PYTHON_VERSION_RE.finditer(text))
         if len(found) != 1:
@@ -337,6 +379,30 @@ def regen_openapi(root, runner=None):
         raise BumpError(f"{OPENAPI_RELATIVE}: spectacular regen failed: {detail}")
 
 
+def _write_atomic(path, text):
+    # PR284-delta4: write-then-replace, so a crash never leaves a truncated
+    # manifest behind where the old one parsed.
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(text)
+        if path.exists():
+            os.chmod(temporary, path.stat().st_mode)
+        os.replace(temporary, path)
+    except BaseException:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        raise
+
+
 def apply_version(root, version=None, skip_openapi=False, runner=None):
     """Sync every copy to `version` (default: the root stamp). Returns changed.
 
@@ -374,10 +440,10 @@ def apply_version(root, version=None, skip_openapi=False, runner=None):
 
     changed = []
     if current != target:
-        (root / ROOT_RELATIVE).write_text(f"{target}\n", encoding="utf-8")
+        _write_atomic(root / ROOT_RELATIVE, f"{target}\n")
         changed.append(ROOT_RELATIVE)
     for relative, text in rewritten.items():
-        (root / relative).write_text(text, encoding="utf-8")
+        _write_atomic(root / relative, text)
         changed.append(relative)
 
     if not skip_openapi:
