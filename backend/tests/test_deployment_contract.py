@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 import yaml
@@ -344,6 +345,38 @@ class ReleaseScriptTests(SimpleTestCase):
             uat.index("run_manage migrate --noinput"),
         )
 
+    def test_totp_backfill_runs_after_migrate_fail_loud_in_both_release_scripts(self):
+        # #122 S1/C2: a deploy must never leave legacy plaintext TOTP secrets
+        # readable after migrate. The backfill is a plain management call
+        # between migrate and collectstatic in both release scripts (exact
+        # line, so no `|| true`/`if !` swallowing can hide on it), under
+        # `set -euo pipefail`, so a failure aborts before collectstatic.
+        uat = "\n".join(code_lines(read("scripts/release-uat.sh")))
+        self.assertIn("set -euo pipefail", uat)
+        for code, backfill, migrate, collectstatic in (
+            (
+                self.code,
+                "manage backfill_totp_encryption",
+                "manage migrate --noinput",
+                "manage collectstatic --noinput",
+            ),
+            (
+                uat,
+                "run_manage backfill_totp_encryption",
+                "run_manage migrate --noinput",
+                "run_manage collectstatic --noinput",
+            ),
+        ):
+            with self.subTest(backfill=backfill):
+                lines = [
+                    line.strip()
+                    for line in code.splitlines()
+                    if line.strip().startswith(backfill)
+                ]
+                self.assertEqual(lines, [backfill])
+                self.assertLess(code.index(migrate), code.index(backfill))
+                self.assertLess(code.index(backfill), code.index(collectstatic))
+
     def test_management_commands_run_on_the_released_image(self):
         self.assertIn('compose run --rm -T "$SERVICE" python manage.py', self.code)
 
@@ -617,6 +650,23 @@ class BackendTestsGateTests(SimpleTestCase):
                 )
 
 
+class RuffLintConfigTests(SimpleTestCase):
+    # #75: the select list in backend/pyproject.toml is the single source for
+    # the ruff gate (no CLI --select in CI), so pin it here: a silent narrowing
+    # back to E,F,W,I -- or a dropped carve-out -- must fail a test, not pass
+    # unnoticed. The ignore set is exactly the measured carve-outs documented
+    # beside it in pyproject.toml (E501, plus DJ001/DJ012/SIM117).
+    def test_ruff_select_is_the_widened_pinned_set(self):
+        config = tomllib.loads(
+            (BACKEND_DIR / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        lint = config["tool"]["ruff"]["lint"]
+        self.assertEqual(
+            lint["select"], ["E", "F", "W", "I", "B", "C4", "DJ", "UP", "SIM"]
+        )
+        self.assertEqual(set(lint["ignore"]), {"E501", "DJ001", "DJ012", "SIM117"})
+
+
 class DualBranchTriggerTests(SimpleTestCase):
     # S2 (#244): additive dual branch names. main/integration are listed
     # ALONGSIDE feat/add-frontend/spec-comp in every trigger below; the old
@@ -864,7 +914,7 @@ def dockerfile_contract_problems(text, expected_bases, expected_installs):
     bases = dockerfile_bases(text)
     if len(bases) != len(expected_bases):
         problems.append(f"base count mismatch: expected={expected_bases} got={bases}")
-    for image, expected in zip(bases, expected_bases):
+    for image, expected in zip(bases, expected_bases, strict=False):
         try:
             name, tag, _digest = parse_base_image(image)
         except AssertionError as error:

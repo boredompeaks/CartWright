@@ -4,13 +4,13 @@ import type { Product, ProductPage, ProductNotes } from "./types";
 export function fetchProductsPage(
   params: URLSearchParams,
 ): Promise<ProductPage> {
-  return apiFetch<ProductPage>(`/api/products/?${params.toString()}`, {
+  return apiFetch<ProductPage>(`/api/v1/store/products/?${params.toString()}`, {
     revalidate: 60,
   });
 }
 
 export function fetchProduct(slug: string): Promise<Product> {
-  return apiFetch<Product>(`/api/products/${slug}/`, { revalidate: 60 });
+  return apiFetch<Product>(`/api/v1/store/products/${slug}/`, { revalidate: 60 });
 }
 
 /** One display tier of the olfactory pyramid. */
@@ -74,7 +74,7 @@ export async function restockSubscribe(
 ): Promise<RestockOptIn> {
   let status = 0;
   const preference = await apiFetch<RestockPreference>(
-    `/api/products/${slug}/restock-notifications/`,
+    `/api/v1/store/products/${slug}/restock-notifications/`,
     {
       method: "POST",
       body: { email },
@@ -93,7 +93,7 @@ export async function restockSubscribe(
  */
 export function restockUnsubscribe(slug: string): Promise<{ active: boolean }> {
   return apiFetch<{ active: boolean }>(
-    `/api/products/${slug}/restock-notifications/`,
+    `/api/v1/store/products/${slug}/restock-notifications/`,
     { method: "DELETE", auth: true },
   );
 }

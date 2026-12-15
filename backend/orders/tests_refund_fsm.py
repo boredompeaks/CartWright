@@ -74,14 +74,14 @@ class RefundFSMBase(ApiTestCase):
         )
 
     def refund_row(self, order, *, amount="100.00", status=Refund.Status.PENDING, **kw):
-        defaults = dict(
-            order=order,
-            amount=Decimal(amount),
-            reason="fsm fixture",
-            kind=Refund.Kind.PARTIAL,
-            status=status,
-            actor=self.finance,
-        )
+        defaults = {
+            "order": order,
+            "amount": Decimal(amount),
+            "reason": "fsm fixture",
+            "kind": Refund.Kind.PARTIAL,
+            "status": status,
+            "actor": self.finance,
+        }
         defaults.update(kw)
         return Refund.objects.create(**defaults)
 

@@ -8,6 +8,8 @@ import logging
 import re
 import uuid
 from contextvars import ContextVar
+from datetime import datetime, timezone
+from email.utils import format_datetime
 
 from django.core.handlers.exception import response_for_exception
 
@@ -22,7 +24,7 @@ REQUEST_ID_MAX_LENGTH = 64
 
 # Anchored with an identifier charset, so CR/LF or header-splitting characters
 # are rejected rather than sanitized into something that looks safe.
-_VALID_REQUEST_ID = re.compile(r"\A[A-Za-z0-9._:-]{1,%d}\Z" % REQUEST_ID_MAX_LENGTH)
+_VALID_REQUEST_ID = re.compile(rf"\A[A-Za-z0-9._:-]{{1,{REQUEST_ID_MAX_LENGTH}}}\Z")
 
 # Stand-in for records emitted outside a request, so the format never fails.
 NO_REQUEST_ID = "-"
@@ -96,4 +98,114 @@ class RequestIDMiddleware:
             # Reset so the id cannot leak into the next request on this thread.
             _request_id.reset(token)
         response[REQUEST_ID_HEADER] = request_id
+        return response
+
+
+# --- Legacy /api/ deprecation signal (issue #79, cutover PR1) ---
+# PR274-delta1: one removal instant drives every header so they cannot drift.
+LEGACY_API_REMOVAL_INSTANT = datetime(2027, 6, 30, tzinfo=timezone.utc)
+LEGACY_API_REMOVE_BY = LEGACY_API_REMOVAL_INSTANT.date().isoformat()
+LEGACY_API_SUNSET = format_datetime(LEGACY_API_REMOVAL_INSTANT, usegmt=True)
+LEGACY_API_DEPRECATION = f"@{int(LEGACY_API_REMOVAL_INSTANT.timestamp())}"
+
+_LEGACY_API_PREFIX = "/api/"
+_V1_API_PREFIX = "/api/v1/"
+
+# Accepted residual (cutover plan §7): already-emailed restock-unsubscribe
+# links carry this legacy URL with a fragment credential and stay mounted
+# after the legacy removal, so this one path is exempt from the sunset.
+_KEPT_LEGACY_PATH = "/api/products/restock-unsubscribe"
+
+# Ordered longest/specific first; remainder after the prefix is carried over.
+_LEGACY_TO_V1_PREFIXES = (
+    ("/api/settings/", "/api/v1/store/config/"),
+    ("/api/accounts/", "/api/v1/account/"),
+    ("/api/admin/", "/api/v1/admin/"),
+    ("/api/products/", "/api/v1/store/products/"),
+    ("/api/cart/", "/api/v1/store/cart/"),
+    ("/api/orders/", "/api/v1/store/orders/"),
+    ("/api/shipping/", "/api/v1/store/shipping/"),
+)
+
+logger = logging.getLogger(__name__)
+
+
+def log_safe(value):
+    """Escape non-printable characters so attacker-supplied text cannot
+    forge or split a log record (CWE-117), mirroring ``sanitize_request_id``."""
+    return "".join(
+        char if char.isprintable() else "\\x%02x" % ord(char) for char in value
+    )
+
+
+def _is_link_safe(v1_path):
+    """True when ``v1_path`` can sit inside a ``Link`` header value: printable
+    ASCII, no spaces/controls/delimiters. Unsafe paths omit ``Link`` instead
+    of tripping Django's ``BadHeaderError`` and turning a 404 into a 500."""
+    return all(0x21 <= ord(char) <= 0x7E and char not in '<>"\\' for char in v1_path)
+
+
+def v1_path_for_legacy_path(path):
+    """Map a legacy ``/api/`` path to its v1 twin, or ``""`` if underivable."""
+    for legacy_prefix, v1_prefix in _LEGACY_TO_V1_PREFIXES:
+        if path == legacy_prefix.rstrip("/"):
+            return v1_prefix
+        if path.startswith(legacy_prefix):
+            return v1_prefix + path[len(legacy_prefix) :]
+    return ""
+
+
+def is_deprecated_legacy_api_path(path):
+    """True for legacy-mounted paths inside the deprecation window.
+
+    Everything under ``/api/`` except ``/api/v1/`` (and the bare ``/api/v1``)
+    and except the kept restock-unsubscribe alias.
+    """
+    if path.rstrip("/") == _KEPT_LEGACY_PATH:
+        return False
+    if path == "/api/v1" or path.startswith(_V1_API_PREFIX):
+        return False
+    return path.startswith(_LEGACY_API_PREFIX)
+
+
+class LegacyAPIDeprecationMiddleware:
+    """Add the deprecation signal to legacy-mounted responses only.
+
+    Behaviour, body and status are untouched: the same views serve both
+    mounts. Every legacy hit is logged (method, path, status, mapped v1
+    path) for the migration census -- never the query string, body or
+    headers, so no credentials or secrets reach the log. Registered second,
+    outside the error-envelope middleware, so enveloped errors carry the
+    headers too; v1 responses pass through unchanged.
+    """
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        response = self.get_response(request)
+        path = request.path
+        if not is_deprecated_legacy_api_path(path):
+            return response
+        v1_path = v1_path_for_legacy_path(path)
+        response["Deprecation"] = LEGACY_API_DEPRECATION
+        response["Sunset"] = LEGACY_API_SUNSET
+        if v1_path and _is_link_safe(v1_path):
+            response["Link"] = f'<{v1_path}>; rel="successor-version"'
+        safe_v1_path = log_safe(v1_path) if v1_path else "-"
+        logger.info(
+            "legacy_api_hit method=%s path=%s status=%s v1_path=%s",
+            log_safe(request.method),
+            log_safe(path),
+            response.status_code,
+            safe_v1_path,
+            extra={
+                "legacy_event": "legacy_api_hit",
+                "legacy_method": request.method,
+                "legacy_path": log_safe(path),
+                "legacy_status": response.status_code,
+                "legacy_v1_path": safe_v1_path,
+                "legacy_remove_by": LEGACY_API_REMOVE_BY,
+            },
+        )
         return response

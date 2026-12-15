@@ -32,13 +32,13 @@ class ProductVariantSchemaTests(ApiTestCase):
         self.other_product = self.make_product(name="Oud Royale")
 
     def make_variant(self, product=None, sku="RA-STD-001", **overrides):
-        fields = dict(
-            product=product or self.product,
-            name="Standard 50ml",
-            sku=sku,
-            price=Decimal("449.00"),
-            stock=7,
-        )
+        fields = {
+            "product": product or self.product,
+            "name": "Standard 50ml",
+            "sku": sku,
+            "price": Decimal("449.00"),
+            "stock": 7,
+        }
         fields.update(overrides)
         return ProductVariant.objects.create(**fields)
 
@@ -116,11 +116,11 @@ class ProductVariantSkuUniquenessTests(ApiTestCase):
         self.other_product = self.make_product(name="Oud Royale")
 
     def make_variant(self, product=None, sku="RA-STD-001", **overrides):
-        fields = dict(
-            product=product or self.product,
-            name="Standard 50ml",
-            sku=sku,
-        )
+        fields = {
+            "product": product or self.product,
+            "name": "Standard 50ml",
+            "sku": sku,
+        }
         fields.update(overrides)
         return ProductVariant.objects.create(**fields)
 

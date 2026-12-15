@@ -58,17 +58,28 @@ Evidence: #133 (`backend/tests/test_superuser_takeover.py`
 #61/#62 closed. Block: legacy plaintext is still readable raw —
 `backend/accounts/fields.py:34-37` returns it on read and
 `test_legacy_plaintext_row_readable_and_verifies`
-(`backend/accounts/tests_totp_encryption.py:131`) pins a raw plaintext row
+(`backend/accounts/tests_totp_encryption.py:141`) pins a raw plaintext row
 verifying; `test_raw_column_never_holds_plaintext` covers ORM-written rows
-only. `backfill_totp_encryption` (`test_backfill_command_encrypts_legacy_rows`)
-is manual (rotation/restore runbooks only,
-`backend/docs/runbook-incident-recovery.md:257,291`), not deploy, and the
-documented rotation itself decrypts to plaintext (`migrate accounts 0003`) —
-so a dump after migrate alone can still divulge TOTP secrets. Missing proof:
-raw-column/dump-level sweep after migrate+backfill on a production-shaped
-dump, with backfill in deploy (or equivalent).
+only. S1 evidence (#122 C2): `backfill_totp_encryption` is now deploy-wired —
+`manage backfill_totp_encryption` in `scripts/release.sh` and
+`run_manage backfill_totp_encryption` in `scripts/release-uat.sh`, each
+immediately after `migrate` and before `collectstatic`, as a plain call
+under `set -euo pipefail` (no swallowing), pinned by
+`test_totp_backfill_runs_after_migrate_fail_loud_in_both_release_scripts`
+(`backend/tests/test_deployment_contract.py`). Dump-sweep proof:
+`test_backfill_sweep_leaves_zero_plaintext_and_is_idempotent`
+(`backend/accounts/tests_totp_encryption.py`) seeds a mixed estate (one
+already-encrypted row, two legacy plaintext rows written raw), sweeps the
+whole raw `secret` column — the bytes a dump carries — and asserts 0
+plaintext-shaped rows after the backfill (every row Fernet-shaped and
+decrypting to its original secret), with a rerun leaving every raw value
+byte-identical. Still NOT-MET: the tolerant legacy read stays by design
+(strictening the field is out of scope) and the documented rotation itself
+decrypts to plaintext (`migrate accounts 0003`), so migrate alone can still
+divulge TOTP secrets outside this release path; the owner owns any MET
+call on staging/production-shaped evidence.
 
-Verify: `python backend/manage.py test tests.test_superuser_takeover.SuperuserTakeoverChainTests accounts.tests_totp_encryption accounts.tests_totp_key_rotation`
+Verify: `python backend/manage.py test tests.test_superuser_takeover.SuperuserTakeoverChainTests tests.test_deployment_contract.ReleaseScriptTests accounts.tests_totp_encryption accounts.tests_totp_key_rotation`
 
 ## 3. Checkout/payment determinism — NOT-MET
 

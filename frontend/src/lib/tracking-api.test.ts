@@ -36,7 +36,7 @@ afterEach(() => {
 });
 
 describe("trackShipments", () => {
-  it("GETs the legacy track URL with the guest token header when a token is supplied", async () => {
+  it("GETs the v1 track URL with the guest token header when a token is supplied", async () => {
     const fetchMock = vi.fn().mockResolvedValue(ok({ shipments: [shipment] }));
     vi.stubGlobal("fetch", fetchMock);
 
@@ -44,7 +44,7 @@ describe("trackShipments", () => {
 
     expect(result).toEqual([shipment]);
     const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toContain("/api/shipping/track/ORD-1001/");
+    expect(String(url)).toContain("/api/v1/store/shipping/track/ORD-1001/");
     expect(init.method).toBe("GET");
     expect(init.credentials).toBe("include");
     expect(init.headers[GUEST_ORDER_TOKEN_HEADER]).toBe("tok-abc");
@@ -71,7 +71,7 @@ describe("trackShipments", () => {
     await trackShipments("  ORD-1001  ");
 
     const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toContain("/api/shipping/track/ORD-1001/");
+    expect(String(url)).toContain("/api/v1/store/shipping/track/ORD-1001/");
     expect(init.headers.Authorization).toBe("Bearer jwt-xyz");
     expect(init.headers[GUEST_ORDER_TOKEN_HEADER]).toBeUndefined();
   });

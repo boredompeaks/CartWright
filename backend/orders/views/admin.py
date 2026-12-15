@@ -8,7 +8,8 @@ from django.contrib.admin.models import CHANGE
 from django.core.paginator import Paginator
 from django.db import transaction
 from django.utils import timezone
-from rest_framework import status
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
@@ -19,6 +20,7 @@ from common.permissions import (
     HasOrdersRead,
     user_has_capability,
 )
+from config.openapi import ERROR_ENVELOPE_REF
 
 # A cancelled checkout releases its holds in the same transaction.
 from products.models import StockReservation
@@ -45,7 +47,43 @@ from ..state import (
 # Same page-number envelope and page-size cap as the customer history.
 from .order import HISTORY_PAGE_SIZE_QUERY_PARAM, _history_page_size
 
+_ORDER_PAGE = inline_serializer(
+    name="AdminOrderPage",
+    fields={
+        "count": serializers.IntegerField(),
+        "total_pages": serializers.IntegerField(),
+        "current_page": serializers.IntegerField(),
+        "next_page": serializers.BooleanField(),
+        "previous_page": serializers.BooleanField(),
+        "results": OrderSerializer(many=True, read_only=True),
+    },
+)
+_ORDER_TRANSITION = inline_serializer(
+    name="AdminOrderTransition",
+    fields={
+        "message": serializers.CharField(),
+        "order_id": serializers.IntegerField(),
+        "status": serializers.CharField(),
+    },
+)
+_PAGE_PARAMS = [
+    OpenApiParameter(
+        name="page", type=int, location=OpenApiParameter.QUERY, required=False
+    ),
+    OpenApiParameter(
+        name=HISTORY_PAGE_SIZE_QUERY_PARAM,
+        type=int,
+        location=OpenApiParameter.QUERY,
+        required=False,
+        description="Page size, clamped to the configured maximum.",
+    ),
+]
 
+
+@extend_schema(
+    parameters=_PAGE_PARAMS,
+    responses={200: _ORDER_PAGE, 401: ERROR_ENVELOPE_REF, 403: ERROR_ENVELOPE_REF},
+)
 @api_view(["GET"])
 @permission_classes([HasOrdersRead])
 def admin_order_list(request):
@@ -72,6 +110,14 @@ def admin_order_list(request):
     )
 
 
+@extend_schema(
+    responses={
+        200: OrderSerializer,
+        401: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["GET"])
 @permission_classes([HasOrdersRead])
 def admin_order_detail(request, order_id):
@@ -97,6 +143,16 @@ def _may_fulfil(user, order):
     )
 
 
+@extend_schema(
+    request=None,
+    responses={
+        200: _ORDER_TRANSITION,
+        401: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 @permission_classes([HasOrdersFulfill])
 def admin_order_fulfill(request, order_id):
@@ -175,6 +231,16 @@ def admin_order_fulfill(request, order_id):
     )
 
 
+@extend_schema(
+    request=None,
+    responses={
+        200: _ORDER_TRANSITION,
+        401: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 @permission_classes([HasOrdersCancel])
 def admin_order_cancel(request, order_id):

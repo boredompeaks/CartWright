@@ -236,22 +236,22 @@ class GuestOrderRowTestBase(GuestCheckoutTestBase):
 
     def make_guest_order(self, quantity=2, email=GUEST_EMAIL, **overrides):
         self._row_seq += 1
-        fields = dict(
-            user=None,
-            guest_email=email,
-            guest_token=f"legacy-guest-token-{self._row_seq:04d}",
-            order_number=f"ORD-2026-8{self._row_seq:05d}",
-            full_name="Guest Buyer",
-            phone="9876543210",
-            address="12 Rose Lane",
-            city="Mumbai",
-            state="Maharashtra",
-            pincode="400001",
-            total_amount=Decimal("1000.00"),
-            discount_amount=Decimal("0.00"),
-            shipping_amount=Decimal("0.00"),
-            status="pending",
-        )
+        fields = {
+            "user": None,
+            "guest_email": email,
+            "guest_token": f"legacy-guest-token-{self._row_seq:04d}",
+            "order_number": f"ORD-2026-8{self._row_seq:05d}",
+            "full_name": "Guest Buyer",
+            "phone": "9876543210",
+            "address": "12 Rose Lane",
+            "city": "Mumbai",
+            "state": "Maharashtra",
+            "pincode": "400001",
+            "total_amount": Decimal("1000.00"),
+            "discount_amount": Decimal("0.00"),
+            "shipping_amount": Decimal("0.00"),
+            "status": "pending",
+        }
         fields.update(overrides)
         order = Order.objects.create(**fields)
         OrderItem.objects.create(

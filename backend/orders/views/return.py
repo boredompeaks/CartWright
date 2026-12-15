@@ -9,10 +9,18 @@ from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
 from django.db.models import Sum
 from django.utils import timezone
-from rest_framework import status
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    extend_schema,
+    extend_schema_view,
+    inline_serializer,
+)
+from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+
+from config.openapi import ERROR_ENVELOPE_REF
 
 # The merchant-configurable window lives in ops.SiteSettings (a leaf module, so
 # no cycle); CLOSED_RETURN_WINDOW_DAYS means returns are off (0).
@@ -252,6 +260,67 @@ def _returns_page_size(raw):
     return min(value, settings.RETURNS_HISTORY_MAX_PAGE_SIZE)
 
 
+_RETURN_PAGE = inline_serializer(
+    name="ReturnRequestPage",
+    fields={
+        "count": serializers.IntegerField(),
+        "total_pages": serializers.IntegerField(),
+        "current_page": serializers.IntegerField(),
+        "next_page": serializers.BooleanField(),
+        "previous_page": serializers.BooleanField(),
+        "results": ReturnRequestSerializer(many=True, read_only=True),
+    },
+)
+
+
+class _ReturnLineInput(serializers.Serializer):
+    order_item = serializers.IntegerField()
+    quantity_returned = serializers.IntegerField(min_value=1)
+
+
+_RETURN_CREATE_REQUEST = inline_serializer(
+    name="ReturnRequestCreate",
+    fields={
+        "order_number": serializers.CharField(),
+        "reason_code": serializers.ChoiceField(
+            choices=list(ReturnRequest.ReasonCode.values)
+        ),
+        "reason_note": serializers.CharField(required=False, allow_blank=True),
+        "lines": _ReturnLineInput(many=True, required=False),
+    },
+)
+
+
+@extend_schema_view(
+    get=extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name="page",
+                type=int,
+                location=OpenApiParameter.QUERY,
+                required=False,
+            ),
+            OpenApiParameter(
+                name=RETURNS_PAGE_SIZE_QUERY_PARAM,
+                type=int,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description="Page size, clamped to the configured maximum.",
+            ),
+        ],
+        responses={200: _RETURN_PAGE, 401: ERROR_ENVELOPE_REF},
+    ),
+    post=extend_schema(
+        request=_RETURN_CREATE_REQUEST,
+        responses={
+            201: ReturnRequestSerializer,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+            409: ERROR_ENVELOPE_REF,
+        },
+    ),
+)
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated])
 def return_requests(request):
@@ -292,6 +361,13 @@ def _list_return_requests(request):
     )
 
 
+@extend_schema(
+    responses={
+        200: ReturnRequestSerializer,
+        401: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def return_request_detail(request, return_request_id):

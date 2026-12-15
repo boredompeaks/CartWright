@@ -349,10 +349,10 @@ class RestockTriggerTests(ApiTestCase):
         with (
             mock.patch("common.notifications.send_email", return_value=None),
             mock.patch.object(
-                StockMovement.objects, "create", side_effect=Exception("db down")
+                StockMovement.objects, "create", side_effect=RuntimeError("db down")
             ),
         ):
-            with self.assertRaises(Exception):
+            with self.assertRaises(RuntimeError):
                 self.product.adjust_stock(None, 5, "restock")
         preference = RestockNotification.objects.get(user=self.buyer)
         self.assertIsNone(preference.notified_at)

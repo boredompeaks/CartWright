@@ -40,6 +40,12 @@ is called by the provider, so it is mounted only at
 mounts (one for the webhook); the mirror is noted once here rather than per
 row.
 
+**Deprecation window.** Legacy `/api/...` mounts keep serving until
+2027-06-30, carrying `Deprecation: @1814313600` with
+`Sunset: Wed, 30 Jun 2027 00:00:00 GMT` (and a successor `Link` where mappable);
+`/api/v1/...` responses carry none of these. Dual mounts therefore stay until
+then; migrate callers to the v1 paths before removal.
+
 Every JSON error response — row's "Possible errors" cells included — is the
 uniform envelope `{"error", "code", "details"}` (SPEC-9-03; the one shape is
 built in `common/errors.py`). Since ENVELOPE-WIRE it is the bytes on the wire,
