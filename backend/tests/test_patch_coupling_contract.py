@@ -40,7 +40,7 @@ _INTERNAL_ROOTS = frozenset(
     }
 )
 
-EXPECTED_INTERNAL_TOTAL = 93
+EXPECTED_INTERNAL_TOTAL = 87
 EXPECTED_EXTERNAL_TOTAL = 23
 
 INTERNAL_BASELINE = {
@@ -81,7 +81,6 @@ INTERNAL_BASELINE = {
     "tests/test_mfa.py::common.permissions.MFA_REQUIRED_CAPABILITIES": 2,
     "tests/test_notification_outbox.py::common.notifications.NotificationOutbox.objects.create": 1,
     "tests/test_notification_outbox.py::orders.events.notifications.enqueue": 1,
-    "tests/test_notification_refund_return_durable.py::ops.alerts.notify_background_job_failure": 6,
     "tests/test_notification_refund_return_durable.py::orders.models.Order.objects.filter": 1,
     "tests/test_notifications.py::common.notifications.send_email": 2,
     "tests/test_sentry_send_probe.py::common.sentry.init_sentry": 5,
@@ -262,7 +261,7 @@ class RatchetTests(SimpleTestCase):
 
     def test_no_new_internal_string_patches_beyond_the_baseline(self):
         _files, internal, _external = _scan_tree()
-        self.assertEqual(sum(internal.values()), 93)
+        self.assertEqual(sum(internal.values()), 87)
         self.assertEqual(
             dict(internal),
             dict(INTERNAL_BASELINE),
