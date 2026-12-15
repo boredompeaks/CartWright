@@ -252,6 +252,31 @@ class HealthEndpointTests(ApiTestCase):
             with self.assertRaises(OperationalError):
                 get_health()
 
+    def test_health_propagates_undefined_column_on_heartbeat_table(self):
+        # PR280-delta1 P3-1: SQLSTATE 42703 (missing stamped_at column on a
+        # present table) names the table + "does not exist", but a pgcode
+        # is trusted exclusively and only 42P01 qualifies -- so it
+        # propagates: a partially-migrated schema is a deploy defect that
+        # must stay loud, not the absent-table compatibility fallback.
+        from unittest.mock import patch
+
+        from django.db import ProgrammingError
+
+        from common.models import NotificationDrainHeartbeat
+
+        class _UndefinedColumn(Exception):
+            sqlstate = "42703"
+
+        err = ProgrammingError(
+            'column "common_notificationdrainheartbeat"."stamped_at" does not exist'
+        )
+        err.__cause__ = _UndefinedColumn()
+        with patch.object(
+            NotificationDrainHeartbeat, "last_stamped_at", side_effect=err
+        ):
+            with self.assertRaises(ProgrammingError):
+                get_health()
+
     def test_health_degraded_when_stamp_fresh_but_backlog_exceeds_one_batch(self):
         # A fresh stamp proves the drain runs; it must not mask a backlog
         # larger than one pass can claim (existing behavior kept).
@@ -381,12 +406,25 @@ class HealthEndpointPreHeartbeatSchemaTests(TransactionTestCase):
         # view: the pre-heartbeat empty-is-healthy fallback must answer
         # 200 ok, not 500 on the missing heartbeat table. Fails on main
         # (ProgrammingError: relation does not exist) by construction.
-        from common.models import NotificationOutbox
+        # PR280-delta1 P3-2: the short-circuit itself is pinned -- the
+        # heartbeat model must never be queried on this schema (patching
+        # it to raise makes removing the `applied_at is None` return
+        # fail, even though the narrow missing-table fallback would
+        # otherwise mask the query error).
+        from unittest.mock import patch
+
+        from common.models import NotificationDrainHeartbeat, NotificationOutbox
 
         try:
             self._migrate([("common", "0019_notificationintent_claimed_until")])
             self.assertEqual(NotificationOutbox.objects.count(), 0)
-            res = self.client.get("/health/")
+            with patch.object(
+                NotificationDrainHeartbeat,
+                "last_stamped_at",
+                side_effect=AssertionError("heartbeat queried on pre-0020 schema"),
+            ) as stamped:
+                res = self.client.get("/health/")
+            stamped.assert_not_called()
         finally:
             self._migrate(self._leaves())
         self.assertEqual(res.status_code, 200, res.content[:200])

@@ -228,16 +228,18 @@ def _drain_interval_seconds() -> int:
 def _is_missing_heartbeat_table(exc, db_table) -> bool:
     """True only for a confirmed missing heartbeat relation (PR280-devin).
 
-    PostgreSQL surfaces UndefinedTable (SQLSTATE 42P01) through
-    ``ProgrammingError``; SQLite reports the same fact as an
-    OperationalError naming the table. Anything else is a real database
-    error and must propagate, not degrade to the compatibility fallback.
+    When the driver reports a SQLSTATE/pgcode it is trusted exclusively:
+    only 42P01 (UndefinedTable) qualifies, so e.g. 42703 (missing column
+    on a present table) propagates instead of reading healthy -- a
+    partially-migrated schema is a deploy defect, not the pre-heartbeat
+    compatibility case. The message heuristic applies only when no code
+    exists (SQLite "no such table"). Anything else must propagate, not
+    degrade to the compatibility fallback.
     """
     cause = exc.__cause__
-    if getattr(cause, "sqlstate", None) == "42P01":
-        return True
-    if getattr(cause, "pgcode", None) == "42P01":
-        return True
+    code = getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)
+    if code is not None:
+        return code == "42P01"
     message = str(exc).lower()
     return db_table in message and (
         "does not exist" in message or "no such table" in message
