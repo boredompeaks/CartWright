@@ -5,7 +5,7 @@ from django.db import connection
 from django.test import override_settings, tag
 
 from common.testing import ApiTestCase
-from products.models import products
+from products.models import Product
 
 PG_ONLY = unittest.skipUnless(
     connection.vendor == "postgresql", "pg_trgm proof (PostgreSQL only)"
@@ -48,7 +48,7 @@ class CatalogueSearchTrgmTests(ApiTestCase):
         # Only Rose carries a sized variant (30), distinct from product size.
         self.p_rose.variants.update(size_value=Decimal("30.00"))
         # Variant-less legacy row: sells from its product-level columns.
-        self.p_legacy = products.objects.create(
+        self.p_legacy = Product.objects.create(
             name="Legacy Musk",
             description="Deep resinous musk.",
             price=Decimal("50.00"),
@@ -114,9 +114,7 @@ class CatalogueSearchTrgmTests(ApiTestCase):
         # GROUP BY (relevance, id) sort incidentally supplies pk-asc, so a
         # dropped or flipped (-id) tiebreaker would pass unnoticed. Here
         # only the explicit pk tiebreaker yields pk-asc pages.
-        base = (
-            products.objects.order_by("-id").values_list("id", flat=True).first() or 0
-        )
+        base = Product.objects.order_by("-id").values_list("id", flat=True).first() or 0
         for pk in range(base + 8, base, -1):
             twin = self.make_product(
                 id=pk,

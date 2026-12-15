@@ -33,7 +33,7 @@ from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
 
 from config.openapi import ERROR_ENVELOPE_REF
 
-from .models import RestockNotification, products
+from .models import Product, RestockNotification
 from .notifications import preference_id_for_token
 
 # validate_email checks format, not length, and SQLite does not enforce
@@ -183,8 +183,8 @@ _RESTOCK_OPT_OUT = inline_serializer(
 def restock_notification(request, slug):
     """Customer opt-in/opt-out for one product's back-in-stock email."""
     try:
-        product = products.objects.get(slug=slug)
-    except products.DoesNotExist:
+        product = Product.objects.get(slug=slug)
+    except Product.DoesNotExist:
         return _uniform_not_found()
 
     if request.method == "POST":

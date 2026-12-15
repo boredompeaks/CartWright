@@ -19,7 +19,7 @@ from rest_framework.response import Response
 
 from common.parsers import ObjectJSONParser
 from common.testing import ApiTestCase
-from products.models import products
+from products.models import Product
 
 RAW_BODIES = ("[]", "[1,2]", "42", '"hello"', "null", "true")
 
@@ -79,7 +79,7 @@ class CentralGuardSerializerShapeTests(ApiTestCase):
                 )
                 self.assertEqual(res.status_code, 400, res.data)
                 self.assertEqual(res.data["code"], "validation_error")
-        self.assertEqual(products.objects.count(), 1)
+        self.assertEqual(Product.objects.count(), 1)
 
     def test_patch_non_objects_are_400_and_write_no_audit(self):
         from django.contrib.admin.models import LogEntry

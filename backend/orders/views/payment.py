@@ -36,7 +36,7 @@ from config.openapi import ERROR_ENVELOPE_REF
 
 # verify_payment releases the holds create_order minted; the sale itself is
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
-from products.models import StockReservation, products
+from products.models import Product, StockReservation
 
 from ..access import (
     GUEST_TOKEN_HEADER,
@@ -1242,7 +1242,7 @@ def verify_payment(request):
         # StockUnavailable branch below records the same stock-conflict
         # audit and held-for-refund bind with the variant figure.
         list(
-            products.objects.select_for_update()
+            Product.objects.select_for_update()
             .filter(id__in=product_ids)
             .order_by("id")
             .values_list("id", flat=True)
@@ -1372,13 +1372,22 @@ def verify_payment(request):
         order.paid_at = order.paid_at or timezone.now()
         order.status = "confirmed"
         order.razorpay_payment_id = razorpay_payment_id
-        order.save(update_fields=["status", "razorpay_payment_id", "paid_at"])
-        # Payment dimension is captured by the same event, in a second
-        # persistence of the locked row so both UPDATEs commit or roll back.
+        # Payment dimension is captured by the same event in the SAME UPDATE,
+        # after the sale commit above: one atomic row, so the edge check sees
+        # the final tuple and status=confirmed with payment pending is never
+        # persisted.
         order.payment_status = payment_for_status(
             "confirmed", payment_method=order.payment_method
         )
-        order.save(update_fields=["payment_status"])
+        order.save(
+            update_fields=[
+                "status",
+                "razorpay_payment_id",
+                "paid_at",
+                "payment_status",
+                "updated_at",
+            ]
+        )
         # Transition audit row rides the same block; no admin acts here, so the
         # actor stays NULL.
         OrderStatusEvent.objects.create(

@@ -41,7 +41,7 @@ from orders.models import Coupon, Order, OrderItem, OrderStatusEvent, PaymentEve
 from orders.serializers import OrderItemSerializer, OrderSerializer
 from orders.views.checkout import _mint_order_reservations, apply_coupon
 from orders.views.payment import create_payment
-from products.models import StockMovement, StockReservation, products
+from products.models import Product, StockMovement, StockReservation
 from shipping.models import ShippingMethod, ShippingRate
 
 
@@ -524,7 +524,7 @@ class CheckoutTests(OrderTestBase):
     def test_f11_rounding_parity_between_preview_and_checkout(self):
         self.make_product(name="Grand Cru", price="1999.99", stock=5)
         self.seed_session_cart([])
-        product = products.objects.get(name="Grand Cru")
+        product = Product.objects.get(name="Grand Cru")
         CartItem.objects.create(
             cart=self.current_cart(),
             product=product,
@@ -692,7 +692,7 @@ class CheckoutStockGateTests(OrderTestBase):
 
     def test_safety_stock_narrows_available_to_sell_at_reservation(self):
         self.product.variants.update(stock=2)
-        products.objects.filter(pk=self.product.pk).update(safety_stock=1)
+        Product.objects.filter(pk=self.product.pk).update(safety_stock=1)
 
         res = self.checkout()
 
@@ -707,7 +707,7 @@ class CheckoutStockGateTests(OrderTestBase):
     def test_quantity_equal_to_available_with_safety_stock_succeeds(self):
         # stock 3 - safety 1 = ATS 2, exactly the seeded cart quantity.
         self.product.variants.update(stock=3)
-        products.objects.filter(pk=self.product.pk).update(safety_stock=1)
+        Product.objects.filter(pk=self.product.pk).update(safety_stock=1)
 
         res = self.checkout()
 
@@ -1491,7 +1491,7 @@ class VerifyPaymentTests(OrderTestBase):
         self.razorpay_mock(order_id="order_RACE")
         self.client.post("/api/orders/payment/", {"order_id": order.id}, format="json")
         order.refresh_from_db()
-        products.objects.filter(pk=self.product.pk).update(
+        Product.objects.filter(pk=self.product.pk).update(
             stock=1
         )  # sold out elsewhere meanwhile
         self.product.variants.update(stock=1)
@@ -4425,7 +4425,7 @@ class ReservationLifecycleTests(OrderTestBase):
     def test_late_capture_after_hold_expiry_cannot_take_another_orders_hold(self):
         """A late callback for a lapsed hold must not steal the unit another
         checkout has since reserved; the capture writer is the backstop."""
-        products.objects.filter(pk=self.product.pk).update(stock=2)
+        Product.objects.filter(pk=self.product.pk).update(stock=2)
         self.product.variants.update(stock=2)
         first = self.create_order()
         StockReservation.objects.filter(order=first).update(
@@ -4552,7 +4552,7 @@ class ReservationLifecycleTests(OrderTestBase):
         holds and binds the capture held (#86), so a retry after restock is
         already-processed (400), not a second sale of captured money."""
         _, order, payload = self._checkout_and_pay()
-        products.objects.filter(pk=self.product.pk).update(stock=1)
+        Product.objects.filter(pk=self.product.pk).update(stock=1)
         self.product.variants.update(stock=1)
 
         res = self.client.post("/api/orders/payment/verify/", payload, format="json")
@@ -4567,7 +4567,7 @@ class ReservationLifecycleTests(OrderTestBase):
             order.stock_reservations.get().status,
             StockReservation.Status.RELEASED,
         )
-        products.objects.filter(pk=self.product.pk).update(stock=10)
+        Product.objects.filter(pk=self.product.pk).update(stock=10)
         self.product.variants.update(stock=10)
 
         retry = self.client.post("/api/orders/payment/verify/", payload, format="json")
@@ -4589,7 +4589,7 @@ class ReservationLifecycleTests(OrderTestBase):
         """Reach payment.py's except StockUnavailable handler: the customer-facing backstop compares stock per EACH line while commit_order_sale compares the SUM per product, so a single-line order never raises."""
         _, order, payload = self._checkout_and_pay()
         _attach_order_item(order, self.product, 2)
-        products.objects.filter(pk=self.product.pk).update(stock=3)
+        Product.objects.filter(pk=self.product.pk).update(stock=3)
         self.product.variants.update(stock=3)
         return order, payload
 
@@ -4655,7 +4655,7 @@ class ReservationLifecycleTests(OrderTestBase):
         first = self.client.post("/api/orders/payment/verify/", payload, format="json")
         self.assertEqual(first.status_code, 409, first.data)
 
-        products.objects.filter(pk=self.product.pk).update(stock=10)
+        Product.objects.filter(pk=self.product.pk).update(stock=10)
         self.product.variants.update(stock=10)
 
         second = self.client.post("/api/orders/payment/verify/", payload, format="json")
@@ -5462,7 +5462,7 @@ class CouponUsageReservationRaceTests(TransactionTestCase):
 
     def test_a_usage_limit_of_one_never_oversells_under_concurrency(self):
         cache.clear()
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Race Rose",
             description="A fragrance raced by two buyers.",
             price=Decimal("500.00"),

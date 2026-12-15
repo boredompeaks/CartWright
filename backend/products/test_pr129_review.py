@@ -5,13 +5,13 @@ from django.test import tag
 
 from common.roles import ROLE_CATALOGUE, sync_role_groups
 from common.testing import ApiTestCase
-from products.models import StockMovement, products
+from products.models import Product, StockMovement
 from products.views import _catalogue_queryset
 
 
 def make_legacy_product(*, name="Legacy Musk", price="12.34", stock=7):
     """Create the pre-variant-authority shape: no ProductVariant rows."""
-    return products.objects.create(
+    return Product.objects.create(
         name=name,
         description="A legacy catalogue row with no variant children.",
         price=Decimal(price),
@@ -83,7 +83,7 @@ class VariantlessLegacyReadTests(ApiTestCase):
             price="1.00",
             is_active=False,
         )
-        products.objects.filter(pk=variant_product.pk).update(price=Decimal("77.00"))
+        Product.objects.filter(pk=variant_product.pk).update(price=Decimal("77.00"))
 
         prices = {row.slug: row.from_price for row in _catalogue_queryset()}
 
@@ -237,7 +237,7 @@ class VariantStockWritePermissionTests(ApiTestCase):
 
         self.assertEqual(created.status_code, 201, created.data)
         self.assertEqual(created.data["stock"], 5)
-        opening = products.objects.get(slug=created.data["slug"])
+        opening = Product.objects.get(slug=created.data["slug"])
         # Post-flip: opening variants carry 5; the legacy column keeps
         # the submitted opening value (9) and is never written through.
         self.assertEqual(opening.stock, 9)
