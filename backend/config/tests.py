@@ -18,8 +18,12 @@ routing assertion its own comment promised. The endpoint's own behaviour
 is mounted, and where.
 """
 
-from django.test import TestCase
-from django.urls import resolve, reverse
+import re
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
+from django.test import TestCase, override_settings
+from django.urls import path, resolve, reverse
 
 from accounts.views import register
 from cart.views import cart_detail
@@ -33,6 +37,17 @@ from orders.views.checkout import create_order
 from orders.webhooks import razorpay_webhook
 from products.restock_views import restock_unsubscribe
 from products.views import product_list
+
+
+def _boom_view(request):
+    raise RuntimeError("boom-pr274-delta1")
+
+
+# PR274-delta1: boom urlconf exists only for the 500-carries-headers pin.
+urlpatterns = [
+    path("api/boom274/", _boom_view),
+    path("api/v1/boom274/", _boom_view),
+]
 
 
 class V1NamespacePinTests(TestCase):
@@ -126,7 +141,7 @@ class LegacyAPIDeprecationTests(TestCase):
         legacy = self.client.get("/api/settings/")
         v1 = self.client.get("/api/v1/store/config/")
         self.assertEqual(legacy.status_code, 200)
-        self.assertEqual(legacy.get("Deprecation"), "true")
+        self.assertEqual(legacy.get("Deprecation"), "@1814313600")
         self.assertEqual(legacy.get("Sunset"), "Wed, 30 Jun 2027 00:00:00 GMT")
         self.assertEqual(
             legacy.get("Link"), '</api/v1/store/config/>; rel="successor-version"'
@@ -141,7 +156,7 @@ class LegacyAPIDeprecationTests(TestCase):
         legacy = self.client.get("/api/products/")
         v1 = self.client.get("/api/v1/store/products/")
         self.assertEqual(legacy.status_code, 200)
-        self.assertEqual(legacy.get("Deprecation"), "true")
+        self.assertEqual(legacy.get("Deprecation"), "@1814313600")
         self.assertEqual(legacy.get("Sunset"), "Wed, 30 Jun 2027 00:00:00 GMT")
         self.assertEqual(
             legacy.get("Link"),
@@ -189,7 +204,7 @@ class LegacyAPIDeprecationTests(TestCase):
         with self.assertLogs("common.middleware", level="INFO") as logs:
             response = self.client.get("/api/nope-xyz-71/")
         self.assertEqual(response.status_code, 404)
-        self.assertEqual(response.get("Deprecation"), "true")
+        self.assertEqual(response.get("Deprecation"), "@1814313600")
         self.assertEqual(response.get("Sunset"), "Wed, 30 Jun 2027 00:00:00 GMT")
         self.assertIsNone(response.get("Link"))
         self.assertIn("v1_path=-", "\n".join(logs.output))
@@ -241,7 +256,7 @@ class LegacyAPIDeprecationTests(TestCase):
         with self.assertLogs("common.middleware", level="INFO") as logs:
             response = self.client.get("/api/products/foo%0d%0aforged/")
         self.assertEqual(response.status_code, 404)
-        self.assertEqual(response.get("Deprecation"), "true")
+        self.assertEqual(response.get("Deprecation"), "@1814313600")
         self.assertEqual(response.get("Sunset"), "Wed, 30 Jun 2027 00:00:00 GMT")
         records = [
             record
@@ -265,6 +280,57 @@ class LegacyAPIDeprecationTests(TestCase):
             "/health/": False,
             "/admin/dashboard/": False,
         }
-        for path, expected in cases.items():
-            with self.subTest(path=path):
-                self.assertEqual(is_deprecated_legacy_api_path(path), expected)
+        for url_path, expected in cases.items():
+            with self.subTest(path=url_path):
+                self.assertEqual(is_deprecated_legacy_api_path(url_path), expected)
+
+    def test_deprecation_is_rfc9745_sf_date_for_removal_instant(self):
+        response = self.client.get("/api/settings/")
+        value = response.get("Deprecation")
+        self.assertEqual(value, "@1814313600")
+        self.assertIsNotNone(re.fullmatch(r"@\d{10}", value))
+        self.assertEqual(
+            datetime.fromtimestamp(int(value[1:]), tz=timezone.utc),
+            datetime(2027, 6, 30, tzinfo=timezone.utc),
+        )
+        self.assertEqual(
+            parsedate_to_datetime(response.get("Sunset")),
+            datetime(2027, 6, 30, tzinfo=timezone.utc),
+        )
+
+    def test_head_options_and_redirect_carry_deprecation_headers(self):
+        for method in ("head", "options"):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)("/api/settings/")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get("Deprecation"), "@1814313600")
+                self.assertEqual(
+                    response.get("Sunset"), "Wed, 30 Jun 2027 00:00:00 GMT"
+                )
+        redirect = self.client.get("/api/settings")
+        self.assertEqual(redirect.status_code, 301)
+        self.assertEqual(redirect.get("Location"), "/api/settings/")
+        self.assertEqual(redirect.get("Deprecation"), "@1814313600")
+        self.assertEqual(redirect.get("Sunset"), "Wed, 30 Jun 2027 00:00:00 GMT")
+
+    def test_unhandled_500_legacy_carries_headers_v1_clean(self):
+        self.client.raise_request_exception = False
+        with override_settings(ROOT_URLCONF="config.tests", DEBUG=False):
+            legacy = self.client.get("/api/boom274/")
+            v1 = self.client.get("/api/v1/boom274/")
+        self.assertEqual(legacy.status_code, 500)
+        self.assertEqual(legacy.get("Deprecation"), "@1814313600")
+        self.assertEqual(legacy.get("Sunset"), "Wed, 30 Jun 2027 00:00:00 GMT")
+        self.assertEqual(v1.status_code, 500)
+        self.assertIsNone(v1.get("Deprecation"))
+        self.assertIsNone(v1.get("Sunset"))
+        self.assertIsNone(v1.get("Link"))
+
+    def test_admin_and_health_carry_no_deprecation_headers(self):
+        for url, status in (("/admin/", 302), ("/health/", 200)):
+            with self.subTest(url=url):
+                response = self.client.get(url)
+                self.assertEqual(response.status_code, status)
+                self.assertIsNone(response.get("Deprecation"))
+                self.assertIsNone(response.get("Sunset"))
+                self.assertIsNone(response.get("Link"))

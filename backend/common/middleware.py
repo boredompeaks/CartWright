@@ -8,6 +8,8 @@ import logging
 import re
 import uuid
 from contextvars import ContextVar
+from datetime import datetime, timezone
+from email.utils import format_datetime
 
 from django.core.handlers.exception import response_for_exception
 
@@ -100,12 +102,11 @@ class RequestIDMiddleware:
 
 
 # --- Legacy /api/ deprecation signal (issue #79, cutover PR1) ---
-# REMOVE_BY 2027-06-30 in API release 0.2.0: the legacy /api/ mount is removed
-# then (config/urls.py); /api/v1/ is the stable surface. The window starts at
-# PR1 landing so frontend/external callers can migrate before removal.
-LEGACY_API_REMOVE_BY = "2027-06-30"
-LEGACY_API_REMOVAL_VERSION = "0.2.0"
-LEGACY_API_SUNSET = "Wed, 30 Jun 2027 00:00:00 GMT"
+# PR274-delta1: one removal instant drives every header so they cannot drift.
+LEGACY_API_REMOVAL_INSTANT = datetime(2027, 6, 30, tzinfo=timezone.utc)
+LEGACY_API_REMOVE_BY = LEGACY_API_REMOVAL_INSTANT.date().isoformat()
+LEGACY_API_SUNSET = format_datetime(LEGACY_API_REMOVAL_INSTANT, usegmt=True)
+LEGACY_API_DEPRECATION = f"@{int(LEGACY_API_REMOVAL_INSTANT.timestamp())}"
 
 _LEGACY_API_PREFIX = "/api/"
 _V1_API_PREFIX = "/api/v1/"
@@ -187,7 +188,7 @@ class LegacyAPIDeprecationMiddleware:
         if not is_deprecated_legacy_api_path(path):
             return response
         v1_path = v1_path_for_legacy_path(path)
-        response["Deprecation"] = "true"
+        response["Deprecation"] = LEGACY_API_DEPRECATION
         response["Sunset"] = LEGACY_API_SUNSET
         if v1_path and _is_link_safe(v1_path):
             response["Link"] = f'<{v1_path}>; rel="successor-version"'
