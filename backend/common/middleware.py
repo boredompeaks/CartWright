@@ -6,6 +6,7 @@ injection-free value is accepted; anything else is replaced with a fresh id.
 
 import logging
 import re
+import time
 import uuid
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -37,6 +38,53 @@ _request_id = ContextVar("request_id", default="")
 def current_request_id(default=""):
     """The correlation id of the request being served, or ``default``."""
     return _request_id.get() or default
+
+
+# Server-side registry of structured admin AuditEvents (log_mutation twins)
+# recorded earlier in this request, so the Django-admin mirror in
+# common.admin can skip the parts they already covered. key = (actor_id,
+# model label, object_id as str); value = (seen_at, frozenset of normalized
+# covered field names). Deliberately NOT keyed on the request id:
+# X-Request-ID is caller-supplied, so keying dedup on it would let a staff
+# user suppress their own later audit rows by reusing a header (#186/Strix).
+_admin_audit_twins: ContextVar[dict[tuple, tuple] | None] = ContextVar(
+    "admin_audit_twins", default=None
+)
+_ADMIN_TWIN_TTL_SECONDS = 120
+
+
+def normalize_audit_field_name(name):
+    """One comparison form for twin field names and change-message labels."""
+    return "".join(
+        char if char.isalnum() or char == "_" else "_" for char in str(name).lower()
+    ).strip("_")
+
+
+def register_admin_audit_twin(key, covered_fields=()):
+    """Note a structured twin for ``key`` and the fields it covered."""
+    twins = _admin_audit_twins.get()
+    if twins is None:
+        twins = {}
+        _admin_audit_twins.set(twins)
+    twins[key] = (
+        time.monotonic(),
+        frozenset(normalize_audit_field_name(name) for name in covered_fields),
+    )
+
+
+def admin_audit_twin_covered(key):
+    """Covered field names of a fresh twin for ``key``, or None if absent."""
+    twins = _admin_audit_twins.get()
+    if not twins:
+        return None
+    entry = twins.get(key)
+    if entry is None:
+        return None
+    seen_at, covered = entry
+    if time.monotonic() - seen_at > _ADMIN_TWIN_TTL_SECONDS:
+        del twins[key]
+        return None
+    return covered
 
 
 def sanitize_request_id(value):
@@ -86,6 +134,7 @@ class RequestIDMiddleware:
         # see the request.
         request.request_id = request_id
         token = _request_id.set(request_id)
+        twins_token = _admin_audit_twins.set({})
         try:
             try:
                 response = self.get_response(request)
@@ -96,6 +145,7 @@ class RequestIDMiddleware:
                 response = response_for_exception(request, exc)
         finally:
             # Reset so the id cannot leak into the next request on this thread.
+            _admin_audit_twins.reset(twins_token)
             _request_id.reset(token)
         response[REQUEST_ID_HEADER] = request_id
         return response

@@ -143,12 +143,28 @@ def log_mutation(request, obj, event_type, action, source, changes=()):
     structured = field_changes(changes)
     if structured:
         detail["changes"] = structured
-    return AuditEvent.record(
+    event = AuditEvent.record(
         event_type,
         actor=request.user,
         detail=detail,
         source=source,
     )
+    if source == AuditEvent.Source.ADMIN:
+        # #186: tell the admin mirror (common.admin) a structured twin for
+        # this object exists in this request, so Django's own log_change
+        # does not add a second page row. Server-side registry only —
+        # never dedup on the caller-supplied request id.
+        from common.middleware import register_admin_audit_twin
+
+        register_admin_audit_twin(
+            (event.actor_id, obj._meta.label_lower, str(obj.pk)),
+            covered_fields=[
+                entry["field"]
+                for entry in structured
+                if isinstance(entry, dict) and "field" in entry
+            ],
+        )
+    return event
 
 
 def log_api_action(request, obj, action_flag, change_message):

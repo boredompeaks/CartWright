@@ -33,7 +33,11 @@ from .lifecycle import (
     emit,
 )
 from .models import Coupon, Order
-from .state import CAPTURED_SALE_PAYMENT_STATUSES, PAYMENT_CAPTURED
+from .state import (
+    CAPTURED_SALE_PAYMENT_STATUSES,
+    COD_SETTLED_PAYMENT_STATUSES,
+    PAYMENT_CAPTURED,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +152,7 @@ def _pending_coupon_holds(coupon):
         Order.objects.filter(coupon_id=coupon.pk)
         .exclude(status="cancelled")
         .exclude(payment_status__in=CAPTURED_SALE_PAYMENT_STATUSES)
-        .exclude(payment_status__in=("cod_collected", "cod_refused"))
+        .exclude(payment_status__in=COD_SETTLED_PAYMENT_STATUSES)
     )
 
 

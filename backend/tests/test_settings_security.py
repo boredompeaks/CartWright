@@ -14,7 +14,8 @@ from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
 from django.core.mail import send_mail
-from django.test import SimpleTestCase, override_settings
+from django.db import connection
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import resolve
 from django.views.static import serve as serve_media
 from rest_framework.test import APIRequestFactory
@@ -686,6 +687,46 @@ class DatabaseUrlImportTests(SimpleTestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("ENGINE django.db.backends.sqlite3", res.stdout)
+
+
+class DatabaseSessionTimeoutSmokeTests(TestCase):
+    # #63 acceptance: the Postgres session timeouts in force on the live
+    # connection are the ones the deployment documents. The only deployed
+    # channel is DATABASE_URL ?options=-c name=value (forwarded into
+    # OPTIONS and applied by libpq at connect); with no -c pair the
+    # documented value is the stock server default 0 (no timeout), which
+    # is what SHOW reports. Skipped off Postgres: sqlite has no such GUCs.
+    TIMEOUT_GUCS = (
+        "lock_timeout",
+        "statement_timeout",
+        "idle_in_transaction_session_timeout",
+    )
+
+    def setUp(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("Postgres session GUCs do not exist on this engine")
+
+    @staticmethod
+    def _to_ms(raw):
+        match = re.fullmatch(r"(\d+)(ms|s|min|h)?", str(raw).strip())
+        assert match, f"unparsable Postgres timeout value: {raw!r}"
+        factor = {"": 1, "ms": 1, "s": 1000, "min": 60000, "h": 3600000}[
+            match.group(2) or ""
+        ]
+        return int(match.group(1)) * factor
+
+    def test_session_timeouts_on_the_connection_match_the_documented_values(self):
+        options = connection.settings_dict.get("OPTIONS") or {}
+        supplied = dict(
+            re.findall(r"-c\s+([A-Za-z_]+)=(\S+)", options.get("options", ""))
+        )
+        with connection.cursor() as cursor:
+            for name in self.TIMEOUT_GUCS:
+                with self.subTest(setting=name):
+                    cursor.execute(f"SHOW {name}")
+                    shown_ms = self._to_ms(cursor.fetchone()[0])
+                    expected_ms = self._to_ms(supplied[name]) if name in supplied else 0
+                    self.assertEqual(shown_ms, expected_ms)
 
 
 class NonDebugFailClosedTests(SimpleTestCase):
