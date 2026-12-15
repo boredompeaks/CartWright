@@ -932,13 +932,29 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
                 recorded.amount = payload_amount
             recorded.save(update_fields=["order", "outcome", "amount"])
             continue
+        raw_amount = entity.get("amount")
         amount = _store_money(
-            entity.get("amount"),
+            raw_amount,
             entity_currency
             if isinstance(entity_currency, str) and entity_currency
             else order.currency,
         )
         if amount is None:
+            if raw_amount is not None:
+                # The provider named an amount the (10, 2) column cannot hold
+                # exactly at this order's scale (KWD 1015 fils = 1.015).
+                # ``recorded.amount`` is only a provisional default-scale
+                # figure, never a substitute: booking it would move a
+                # different amount (a KWD order can read it as 100x the
+                # refund). Leave the delivery forensic and unbooked.
+                logger.warning(
+                    "Recorded refund %s amount %r cannot be stored exactly in "
+                    "%s; not reconciled into the ledger",
+                    recorded.event_id,
+                    raw_amount,
+                    order.currency,
+                )
+                continue
             amount = recorded.amount
         if not _bindable_refund(gateway_payment_id, provider_refund_id, amount):
             continue

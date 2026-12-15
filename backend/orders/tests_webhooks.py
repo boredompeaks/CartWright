@@ -2928,6 +2928,49 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(event.amount, Decimal("0.10"))
         self.assertEqual(Refund.objects.get().amount, Decimal("0.10"))
 
+    def test_reconciled_currency_omitted_inexact_refund_books_nothing(self):
+        # Devin BUG on #114 S3: a KWD refund of 1015 fils is exact in the
+        # currency but not in the 2-dp column. Reconciliation must not fall
+        # back to the provisional default-scale amount (10.15 KWD, 100x the
+        # refund), which would book a bogus refund and mark the order fully
+        # refunded.
+        from orders.webhooks import _reconcile_recorded_refunds
+
+        order = self.make_pending_order(
+            total="2.00", gateway_order="order_INEXACT", gateway_payment=None
+        )
+        order.currency = "KWD"
+        order.payment_status = "captured"
+        order.razorpay_payment_id = "pay_INEXACT"
+        order.save(update_fields=["currency", "payment_status", "razorpay_payment_id"])
+        event = PaymentEvent.objects.create(
+            event_id="evt_REFUND_INEXACT",
+            event_type="payment.refunded",
+            gateway_payment_id="pay_INEXACT",
+            amount=Decimal("10.15"),
+            payload={
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_INEXACT",
+                            "payment_id": "pay_INEXACT",
+                            "amount": 1015,
+                            "status": "processed",
+                        }
+                    }
+                }
+            },
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+
+        with self.assertLogs("orders.webhooks", level="WARNING") as logs:
+            _reconcile_recorded_refunds(order, "pay_INEXACT")
+
+        self.assertTrue(any("evt_REFUND_INEXACT" in line for line in logs.output))
+        event.refresh_from_db()
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.RECORDED)
+        self.assertFalse(Refund.objects.exists())
+
     def test_an_early_full_refund_is_never_credited_to_a_later_staff_request(self):
         # The provider refunded the payment in full out-of-band and its
         # webhook arrived before the store bound the payment. The checkout
