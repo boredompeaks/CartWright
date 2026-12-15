@@ -264,7 +264,7 @@ export default function CheckoutView() {
     if (isNewDestination) setSelectedMethod(null);
     setEstimateError(null);
     apiFetch<{ options: EstimateOption[] }>(
-      `/api/shipping/estimate/?state=${encodeURIComponent(state)}&pincode=${encodeURIComponent(pincode)}`,
+      `/api/v1/store/shipping/estimate/?state=${encodeURIComponent(state)}&pincode=${encodeURIComponent(pincode)}`,
     )
       .then((body) => {
         if (destinationKey.current !== key) return; // superseded meanwhile

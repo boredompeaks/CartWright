@@ -12,8 +12,8 @@ license = { text = "Business Source License 1.1 (see LICENSE at the repository r
 # docs/changes.md) but no longer decides anything. Both halves run in
 # .github/workflows/backend-tests.yml and both must exit 0.
 #
-# Every ruff figure below was measured with ruff 0.16.10, run from backend/ on
-# the tree as it stood BEFORE this file, so no config was in play; they were
+# The original ruff figures below were measured with ruff 0.16.10, run from
+# backend/ on the tree as it stood BEFORE this file, so no config was in play; they were
 # re-derived from that same tree in the GATE-1 fix cycle, and the formatter
 # figure is given both ways because this file's own exclude changes it:
 #   ruff check .           -> exit 1, 362 errors across 24 distinct rules
@@ -42,25 +42,29 @@ line-length = 88
 extend-exclude = ["*.md"]
 
 [tool.ruff.lint]
-# Explicit, and narrower than ruff 0.16.10's out-of-the-box default. The four
-# families taken are the ones a Black-compatible Python gate is built from:
-# pycodestyle (E, W), pyflakes (F), import sorting (I). Every family NOT taken
-# is named here with its measured count -- deliberately unselected, never
-# silently dropped:
-#   RUF  167 (RUF012 151, RUF059 16): RUF012 wants ClassVar annotations on
-#        mutable class defaults, and those sites are Django models,
-#        serializers and test class bodies -- per-site review, not a pass a
-#        formatter can stand behind.
-#   SIM  57, BLE 10, C4 9, FURB 14, PLW 5, DTZ 2, UP 3, RET 2, ISC 2, B 2,
-#        TRY 1, PIE 1 -- 275 of the 362 above, summed from the same
-#        `--statistics` output: opinionated rewrites (merge nested `with`,
-#        narrow a blind `except`, dict() -> {} literal, regex flag aliases,
-#        ...) where on this codebase "fix" and "behaviour change" are the same
-#        move.
-# Each is one config line plus its own fix commit whenever someone wants it;
-# enabling them today and ignoring them one at a time would be this same
-# exclusion written out in a longer file.
-select = ["E", "F", "W", "I"]
+# #75 widening, measured with ruff 0.17.7 (`--select <family> --statistics`
+# on this tree before enabling): the original E, F, W, I stay, joined by
+# B (46), C4 (24), DJ (36), UP (18) and SIM (270). Every violation in those
+# families is fixed in-tree except three measured carve-outs whose "fix" is
+# not lint-only, carved out in `ignore` below with their counts:
+#   DJ001 (11): dropping `null=True` from string fields is a schema change.
+#     The NULLs are deliberate and documented at the sites -- e.g. the
+#     orders/models.py mint/idempotency tokens must stay NULL-distinct.
+#   DJ012 (24): pure model-body ordering. Satisfying it moves whole methods
+#     (orders/models.py `save()` alone is ~110 lines) and detaches the
+#     rationale comments sitting beside them, for no bug signal.
+#   SIM117 (259): merging nested `with` statements (overwhelmingly tests
+#     pairing assertRaises/atomic/subTest) measured as a 1795-line churn
+#     diff -- the nesting documents which context owns the rollback.
+# Still deliberately unselected, with measured counts, never silently
+# dropped: S 271 (~250 in tests: credential-shaped test fixtures; the prod
+# sites are quoted-identifier SQL, list-argv subprocess and backoff jitter,
+# each a per-site security review rather than a lint pass), C90 35
+# (complexity refactors of the money paths are behaviour-risky work, not
+# lint), PLC0415 716 (imports inside functions are this tree's
+# test-isolation idiom), and BLE/TRY/RUF/FURB (churn- or behaviour-led).
+# Each is one config line plus its own fix pass whenever someone wants it.
+select = ["E", "F", "W", "I", "B", "C4", "DJ", "UP", "SIM"]
 
 # E501 only -- every other selected rule stays live. Line length belongs to
 # the FORMATTER: it took this tree from 330 lines over 88 down to 49
@@ -71,7 +75,8 @@ select = ["E", "F", "W", "I"]
 # accounts/views.py response payloads, ops/migrations/0002_*.py. Splitting
 # those changes user-visible strings or authored prose; that is an edit, not
 # a reformat, and it is out of this gate.
-ignore = ["E501"]
+# DJ001/DJ012/SIM117 are the #75 carve-outs measured and explained above.
+ignore = ["E501", "DJ001", "DJ012", "SIM117"]
 
 [tool.ruff.lint.per-file-ignores]
 # F841 fires exactly once here, on `candidate = int(normalized)` in

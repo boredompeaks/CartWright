@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./api";
+import { API_BASE } from "./config";
 import { restockSubscribe, restockUnsubscribe } from "./products-api";
 import { clearTokens, setTokens } from "./tokens";
 
@@ -48,7 +49,9 @@ describe("restockSubscribe", () => {
     expect(result.created).toBe(true);
     expect(result.preference).toEqual(preference);
     const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toContain(`/api/products/${SLUG}/restock-notifications/`);
+    expect(String(url)).toBe(
+      `${API_BASE}/api/v1/store/products/${SLUG}/restock-notifications/`,
+    );
     expect(init.method).toBe("POST");
     expect(init.credentials).toBe("include");
     expect(JSON.parse(init.body as string)).toEqual({
@@ -206,7 +209,9 @@ describe("restockUnsubscribe", () => {
 
     expect(result).toEqual({ active: false });
     const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toContain(`/api/products/${SLUG}/restock-notifications/`);
+    expect(String(url)).toBe(
+      `${API_BASE}/api/v1/store/products/${SLUG}/restock-notifications/`,
+    );
     expect(init.method).toBe("DELETE");
     expect(init.credentials).toBe("include");
     expect((init.headers as Record<string, string>).Authorization).toBe(

@@ -5,10 +5,13 @@ import logging
 
 from django.conf import settings
 from django.core.paginator import Paginator
-from rest_framework import status
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+
+from config.openapi import ERROR_ENVELOPE_REF
 
 from ..models import Order
 from ..serializers import OrderSerializer
@@ -32,6 +35,34 @@ def _history_page_size(raw):
     return min(value, settings.ORDER_HISTORY_MAX_PAGE_SIZE)
 
 
+_ORDER_HISTORY_PAGE = inline_serializer(
+    name="OrderHistoryPage",
+    fields={
+        "count": serializers.IntegerField(),
+        "total_pages": serializers.IntegerField(),
+        "current_page": serializers.IntegerField(),
+        "next_page": serializers.BooleanField(),
+        "previous_page": serializers.BooleanField(),
+        "results": OrderSerializer(many=True, read_only=True),
+    },
+)
+
+
+@extend_schema(
+    parameters=[
+        OpenApiParameter(
+            name="page", type=int, location=OpenApiParameter.QUERY, required=False
+        ),
+        OpenApiParameter(
+            name=HISTORY_PAGE_SIZE_QUERY_PARAM,
+            type=int,
+            location=OpenApiParameter.QUERY,
+            required=False,
+            description="Page size, clamped to the configured maximum.",
+        ),
+    ],
+    responses={200: _ORDER_HISTORY_PAGE, 401: ERROR_ENVELOPE_REF},
+)
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def order_list(request):
@@ -64,6 +95,13 @@ def order_list(request):
     )
 
 
+@extend_schema(
+    responses={
+        200: OrderSerializer,
+        401: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def order_detail(request, order_id):

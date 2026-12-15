@@ -66,7 +66,7 @@ async function doRefresh(): Promise<string | null> {
     };
     const csrfToken = csrfTokenFromCookie();
     if (csrfToken) headers["X-CSRFToken"] = csrfToken;
-    const res = await fetch(`${API_BASE}/api/accounts/token/refresh/`, {
+    const res = await fetch(`${API_BASE}/api/v1/account/token/refresh/`, {
       method: "POST",
       headers,
       credentials: "include",

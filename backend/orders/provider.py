@@ -244,13 +244,17 @@ def validate_payment(
     currency = record.currency
     if (
         not isinstance(currency, str)
-        or currency.upper() != str(expected_currency or "").upper()
+        or not currency
+        or not isinstance(expected_currency, str)
+        or not expected_currency
+        or currency.upper() != expected_currency.upper()
     ):
         raise ProviderMismatch("currency_mismatch")
     status = record.status
-    if status not in ACCEPTED_PAYMENT_STATUSES:
+    if not isinstance(status, str) or status not in ACCEPTED_PAYMENT_STATUSES:
         raise ProviderMismatch(
-            "status_not_captured", terminal=status in TERMINAL_PAYMENT_STATUSES
+            "status_not_captured",
+            terminal=isinstance(status, str) and status in TERMINAL_PAYMENT_STATUSES,
         )
     return record
 

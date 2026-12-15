@@ -17,8 +17,7 @@ import hmac
 import logging
 import math
 import urllib.parse
-from datetime import datetime
-from datetime import timezone as dt_timezone
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Protocol
 
@@ -225,7 +224,7 @@ def _parse_timestamp(value, fmt):
             except ValueError:
                 return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt_timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
     return parsed
 
 
@@ -683,10 +682,10 @@ class ShiprocketAdapter:
 def _order_date(order):
     created = getattr(order, "created_at", None)
     if created is None:
-        return datetime.now(dt_timezone.utc).strftime(SCAN_TIMESTAMP_FORMAT)
+        return datetime.now(UTC).strftime(SCAN_TIMESTAMP_FORMAT)
     if created.tzinfo is None:
-        created = created.replace(tzinfo=dt_timezone.utc)
-    return created.astimezone(dt_timezone.utc).strftime(SCAN_TIMESTAMP_FORMAT)
+        created = created.replace(tzinfo=UTC)
+    return created.astimezone(UTC).strftime(SCAN_TIMESTAMP_FORMAT)
 
 
 def _parse_courier_options(body):

@@ -463,7 +463,9 @@ class Order(models.Model):
         )
         if row is None:
             return
-        for field_name, committed in zip(ORDER_EVENT_TIMESTAMP_FIELDS, row):
+        for field_name, committed in zip(
+            ORDER_EVENT_TIMESTAMP_FIELDS, row, strict=True
+        ):
             if getattr(self, field_name) is not None:
                 continue
             if committed is not None:
@@ -1156,13 +1158,16 @@ class Refund(models.Model):
                 .values_list("status", flat=True)
                 .first()
             )
-            if stored is not None and self.status != stored:
-                if self.status not in REFUND_ALLOWED_TRANSITIONS.get(stored, set()):
-                    raise ValueError(
-                        f"Refund #{self.pk} cannot move from '{stored}' to "
-                        f"'{self.status}'. Allowed from '{stored}': "
-                        f"{', '.join(sorted(REFUND_ALLOWED_TRANSITIONS.get(stored, set()))) or 'nothing'}."
-                    )
+            if (
+                stored is not None
+                and self.status != stored
+                and self.status not in REFUND_ALLOWED_TRANSITIONS.get(stored, set())
+            ):
+                raise ValueError(
+                    f"Refund #{self.pk} cannot move from '{stored}' to "
+                    f"'{self.status}'. Allowed from '{stored}': "
+                    f"{', '.join(sorted(REFUND_ALLOWED_TRANSITIONS.get(stored, set()))) or 'nothing'}."
+                )
         return super().save(*args, **kwargs)
 
 
