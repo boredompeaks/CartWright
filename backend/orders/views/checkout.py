@@ -1578,9 +1578,10 @@ _APPLY_COUPON_REQUEST = inline_serializer(
             name=IDEMPOTENCY_KEY_HEADER,
             type=str,
             location=OpenApiParameter.HEADER,
-            required=False,
-            description="Optional submission key (max 128 chars); a retry "
-            "with the same key collapses onto the order it placed.",
+            required=True,
+            description="Required submission key (max 128 chars); a missing "
+            "or blank key is refused 400, and a retry with the same key "
+            "collapses onto the order it placed.",
         )
     ],
     responses={
@@ -1601,15 +1602,19 @@ _APPLY_COUPON_REQUEST = inline_serializer(
 def create_order(request):
 
     # Same key means the SAME submission; the atomic block dedupes on
-    # (owner, key). Blank means no key: an empty value carries no identity.
-    idempotency_key = (
-        request.headers.get(IDEMPOTENCY_KEY_HEADER) or ""
-    ).strip() or None
+    # (owner, key). The key is REQUIRED at this HTTP entry (#122 C3):
+    # a missing/blank header is a 400 before any order work, so a keyless
+    # request can never create a payable order. The internal dedup
+    # helpers below keep their None branches for direct callers.
+    idempotency_key = (request.headers.get(IDEMPOTENCY_KEY_HEADER) or "").strip()
 
-    if (
-        idempotency_key is not None
-        and len(idempotency_key) > IDEMPOTENCY_KEY_MAX_LENGTH
-    ):
+    if not idempotency_key:
+        return Response(
+            {"error": "Idempotency-Key header is required"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if len(idempotency_key) > IDEMPOTENCY_KEY_MAX_LENGTH:
         return Response(
             {"error": "Idempotency-Key is too long"}, status=status.HTTP_400_BAD_REQUEST
         )

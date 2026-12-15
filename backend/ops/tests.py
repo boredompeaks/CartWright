@@ -144,15 +144,112 @@ class HealthEndpointTests(ApiTestCase):
         )
         return row
 
+    def _stamp_drain(self, seconds_ago=0):
+        from common.models import NotificationDrainHeartbeat
+
+        NotificationDrainHeartbeat.stamp(
+            timezone.now() - timedelta(seconds=seconds_ago)
+        )
+
+    def _backdate_heartbeat_migration(self, seconds_ago):
+        from django.db.migrations.recorder import MigrationRecorder
+
+        updated = MigrationRecorder.Migration.objects.filter(
+            app="common", name="0020_notificationdrainheartbeat"
+        ).update(applied=timezone.now() - timedelta(seconds=seconds_ago))
+        self.assertEqual(updated, 1)
+
     def test_health_ok_when_outbox_empty_or_fresh(self):
-        # No rows yet is healthy, deliberately: an empty outbox owes no mail and
-        # carries no evidence the worker is dead, while reporting degraded
-        # would fail every fresh deploy's health gate until the first order.
+        # Semantics updated for #122 C4 Option A (heartbeat liveness): an
+        # empty outbox is healthy HERE because no drain stamp exists yet and
+        # the heartbeat migration was applied within the fresh-deploy grace
+        # (this test DB was created moments ago) -- the first drain simply
+        # has not run. Empty alone no longer proves liveness: a stale stamp
+        # degrades even with no rows (see
+        # test_health_degraded_when_drain_stamp_stale_and_outbox_empty).
         self.assertEqual(get_health()["status"], "ok")
         self._outbox_row(due_seconds_ago=299, tag="fresh")
         data = get_health()
         self.assertEqual(data["status"], "ok")
         self.assertTrue(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_ok_when_drain_stamp_fresh_and_outbox_empty(self):
+        # Five beat ticks at the 60s default is the stale window: 299s is
+        # inside it (the mirror of the stale pin's 301s).
+        self._stamp_drain(seconds_ago=299)
+        data = get_health()
+        self.assertEqual(data["status"], "ok")
+        self.assertTrue(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_degraded_when_drain_stamp_stale_and_outbox_empty(self):
+        # The #122 C4 hole: pipeline dead, outbox empty, used to read ok.
+        self._stamp_drain(seconds_ago=301)
+        res = self.client.get("/health/")
+        self.assertEqual(res.status_code, 503, res.json())
+        data = res.json()
+        self.assertEqual(data["status"], "degraded")
+        self.assertEqual(set(data), {"status", "checks"})
+        staff = get_health()
+        self.assertFalse(staff["checks"]["notification_outbox_healthy"])
+
+    def test_health_degraded_when_stamp_fresh_but_backlog_exceeds_one_batch(self):
+        # A fresh stamp proves the drain runs; it must not mask a backlog
+        # larger than one pass can claim (existing behavior kept).
+        self._stamp_drain(seconds_ago=0)
+        with override_settings(NOTIFICATION_OUTBOX_DRAIN_BATCH_SIZE=3):
+            for i in range(4):
+                self._outbox_row(tag=f"fresh-stamp-backlog-{i}")
+            data = get_health()
+        self.assertEqual(data["status"], "degraded")
+        self.assertFalse(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_degraded_when_stamp_fresh_but_row_stale(self):
+        self._stamp_drain(seconds_ago=0)
+        self._outbox_row(due_seconds_ago=301, tag="fresh-stamp-stale-row")
+        data = get_health()
+        self.assertEqual(data["status"], "degraded")
+        self.assertFalse(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_ok_when_no_stamp_within_grace(self):
+        # Fresh-deploy grace, hand literals: grace 300s, heartbeat migration
+        # applied 299s ago, no drain has stamped yet -> healthy (no flap
+        # before the first drain run).
+        from common.models import NotificationDrainHeartbeat
+
+        NotificationDrainHeartbeat.objects.all().delete()
+        self._backdate_heartbeat_migration(seconds_ago=299)
+        with override_settings(NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS=300):
+            data = get_health()
+        self.assertEqual(data["status"], "ok")
+        self.assertTrue(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_degraded_when_no_stamp_past_grace(self):
+        # Past grace with still no stamp, the pipeline never started:
+        # degraded even though the outbox is empty.
+        from common.models import NotificationDrainHeartbeat
+
+        NotificationDrainHeartbeat.objects.all().delete()
+        self._backdate_heartbeat_migration(seconds_ago=301)
+        with override_settings(NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS=300):
+            data = get_health()
+        self.assertEqual(data["status"], "degraded")
+        self.assertFalse(data["checks"]["notification_outbox_healthy"])
+
+    def test_drain_pass_stamps_heartbeat_and_status_only_does_not(self):
+        # The stamp is written by a completed drain pass (even an idle one);
+        # --status-only sends nothing and must stamp nothing.
+        from common import notifications
+        from common.models import NotificationDrainHeartbeat
+
+        NotificationDrainHeartbeat.objects.all().delete()
+        call_command("drain_notification_outbox", "--status-only", verbosity=0)
+        self.assertIsNone(NotificationDrainHeartbeat.last_stamped_at())
+        before = timezone.now()
+        notifications.drain_notifications()
+        stamped_at = NotificationDrainHeartbeat.last_stamped_at()
+        self.assertIsNotNone(stamped_at)
+        self.assertGreaterEqual(stamped_at, before - timedelta(seconds=1))
+        self.assertEqual(get_health()["status"], "ok")
 
     def test_health_degraded_when_outbox_row_stale(self):
         # Beat drains every 60s by default, so a claimable row still unclaimed

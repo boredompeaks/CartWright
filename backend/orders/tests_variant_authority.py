@@ -972,6 +972,7 @@ class VariantOversellRaceTests(TransactionTestCase):
                 "pincode": "400001",
             },
             format="json",
+            HTTP_IDEMPOTENCY_KEY="variant-oversell-checkout",
         )
 
     def test_last_unit_of_variant_b_produces_exactly_one_sale(self):

@@ -17,6 +17,7 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import mkdtemp
 from unittest.mock import patch
+from uuid import uuid4
 
 import razorpay
 from django.contrib.auth.models import User
@@ -335,10 +336,18 @@ class ApiTestCase(TestCase):
         payload.update(overrides)
         return payload
 
-    def checkout(self, client=None, **overrides):
+    def checkout(self, client=None, idempotency_key=None, **overrides):
+        # Checkout requires an Idempotency-Key (#122 C3): mint a fresh one
+        # per call (a new call is a new submission) unless the caller pins
+        # one to drive a same-key replay. Keyless requests are posted raw
+        # by the tests that pin the 400.
         client = client or self.client
+        key = idempotency_key or f"test-checkout-{uuid4().hex}"
         return client.post(
-            "/api/orders/checkout/", self.checkout_payload(**overrides), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(**overrides),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY=key,
         )
 
     # ------------------------------------------------------------------

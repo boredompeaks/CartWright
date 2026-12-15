@@ -42,6 +42,64 @@ the app, never to a 404. The app process must therefore have read access to
 `DJANGO_MEDIA_ROOT` (`/health/` already reports degraded when it is not
 writable).
 
+## Web capacity: gunicorn workers and threads (issue #64)
+
+Both web entrypoints (`backend/Dockerfile` CMD and the `Procfile` web line,
+whose gunicorn argv must stay identical - pinned by
+`backend/tests/test_gunicorn_threads_contract.py`)
+run gthread workers sized from the environment, so capacity is tunable
+without a code edit or an image rebuild:
+
+| Key | Committed default | Meaning |
+| --- | --- | --- |
+| `GUNICORN_WORKERS` | `3` | worker **processes** (`--workers`) |
+| `GUNICORN_THREADS` | `4` | threads per worker (`--threads`, gthread) |
+
+Set them in the repo-root `.env` for a compose deployment (the backend
+service's `env_file` passes them through) or in the platform environment
+for a Procfile deployment. Gunicorn reads them once at boot, so a change
+takes effect on the next container recreate - `scripts/release.sh`'s
+restart step is enough; unset or empty falls back to the defaults above.
+A non-integer value is not coerced: gunicorn refuses to boot and the
+healthcheck reports unhealthy, which is deliberately louder than silently
+serving at the wrong size.
+
+### Why 3 x 4, and the connection arithmetic
+
+Concurrency is `workers x threads`: the defaults give **3 x 4 = 12**
+concurrent requests, replacing the old 3 sync workers where three slow
+outbound calls (a stalled Razorpay or SMTP wait, bounded by the
+`RAZORPAY_TIMEOUT` / `EMAIL_TIMEOUT` defaults in `backend/.env.example`)
+pinned the whole site. Raise threads first for that failure mode - a
+waiting thread costs almost nothing - and raise workers only with the
+CPU/RAM to feed them: a worker is a process, Python CPU work is GIL-bound
+per process, and 3 workers suit a small 2-4 vCPU container. More workers
+than vCPUs mostly buys context-switching, not throughput.
+
+The same product bounds database demand. With `DB_CONN_MAX_AGE=60` (the
+`DB_CONN_MAX_AGE` default; issue #63) each serving thread can hold one
+pooled connection, so the web tier needs at most **`workers x threads`
+connections**. The budget on one default Postgres (`max_connections=100`,
+97 usable after the 3 superuser-reserved slots) is:
+
+```
+replicas x workers x threads   (web, this knob)
++ Celery worker concurrency    (defaults to the CPU count)
++ beat / migrate / admin       (a handful of one-off sessions)
+<= max_connections - 3 reserved
+```
+
+Defaults: `1 x 3 x 4 = 12` web connections, leaving 85 slots for Celery,
+one-off sessions and growth. Keep the web share under half the budget on
+a default Postgres (the contract pin asserts the committed defaults do);
+if a load test ever shows connection saturation, raise `max_connections`
+deliberately or put PgBouncer in front - do not just multiply workers,
+and remember every extra replica multiplies the web term again.
+
+Tuning the knobs does not replace the load test: #64's acceptance is that
+the storefront stays responsive while the gateway is slow, which is an
+observed property of a sized deployment, not of these defaults alone.
+
 ## Environments and the database (SPEC-22-03, closes R-22.3)
 
 `DJANGO_ENV` names the deployment: `local`, `ci`, `staging` or `production`.

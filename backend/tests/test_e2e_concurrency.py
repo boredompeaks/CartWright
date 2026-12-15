@@ -65,7 +65,10 @@ class OversellRaceTests(ApiTestCase):
         order_ids = {}
         for name, client in clients.items():
             res = client.post(
-                "/api/orders/checkout/", self.checkout_payload(), format="json"
+                "/api/orders/checkout/",
+                self.checkout_payload(),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=f"oversell-race-{name}",
             )
             self.assertEqual(res.status_code, 201, res.data)
             order_ids[name] = res.data["id"]
@@ -184,6 +187,7 @@ class ReservationRaceTests(TransactionTestCase):
                 "pincode": "400001",
             },
             format="json",
+            HTTP_IDEMPOTENCY_KEY="reservation-race-checkout",
         )
 
     def test_last_unit_contended_checkouts_have_exactly_one_winner(self):
@@ -477,7 +481,10 @@ class CaptureRaceTests(TransactionTestCase):
         cart = Cart.objects.create(user=user)
         CartItem.objects.create(cart=cart, product=product, quantity=1)
         res = client.post(
-            "/api/orders/checkout/", self._checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self._checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY=f"capture-race-{username}",
         )
         self.assertEqual(res.status_code, 201, res.data)
         return client, res.data["id"]
@@ -654,6 +661,7 @@ class CouponRaceTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="ONCE"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-race-alice",
         )
         self.assertEqual(first.status_code, 201, first.data)
         self.assertEqual(first.data["total_amount"], "100.00")
@@ -662,6 +670,7 @@ class CouponRaceTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="ONCE"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-race-bob",
         )
         self.assertEqual(second.status_code, 400, second.data)
         self.assertEqual(
