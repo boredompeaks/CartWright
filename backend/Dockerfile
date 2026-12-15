@@ -98,6 +98,9 @@ sys.exit(0 if urllib.request.urlopen(req, timeout=5).status == 200 else 1)"
 
 # Shell form so $PORT expands at container start; --bind 0.0.0.0 makes the
 # port reachable outside, and --access-logfile - keeps logs on stdout.
-# gthread x4 threads x3 workers = 12 concurrent requests, sane for one
-# container (issue #64; pinned by tests/test_gunicorn_threads_contract.py).
-CMD ["sh", "-c", "exec gunicorn config.wsgi:application --bind 0.0.0.0:${PORT:-8000} --workers 3 --worker-class gthread --threads 4 --access-logfile - --error-logfile -"]
+# Capacity (issue #64): workers/threads are env-tunable without a rebuild
+# (GUNICORN_WORKERS/GUNICORN_THREADS, defaults 3 x 4 = 12 concurrent requests
+# and at most 12 web DB connections, vs Postgres' default 100
+# max_connections; arithmetic in backend/docs/deploy-runbook.md, pinned by
+# tests/test_gunicorn_threads_contract.py).
+CMD ["sh", "-c", "exec gunicorn config.wsgi:application --bind 0.0.0.0:${PORT:-8000} --workers ${GUNICORN_WORKERS:-3} --worker-class gthread --threads ${GUNICORN_THREADS:-4} --access-logfile - --error-logfile -"]
