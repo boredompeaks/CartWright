@@ -159,7 +159,7 @@ class Command(BaseCommand):
         """Mint one row a fresh reference; None when it no longer needs one.
 
         The unique constraint on ``Order.order_number`` is the concurrency
-        authority (conventions.md:17): this loop only mints candidates and
+        authority (conventions.md:44): this loop only mints candidates and
         retries a lost race. The row lock makes a concurrent run's remint
         visible, so the second run skips a row instead of overwriting it.
         """
