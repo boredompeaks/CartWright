@@ -1059,13 +1059,12 @@ def _reconcile_bound_refunds_robust(gateway_payment_id):
     task: PR299-delta4 -- the residual is accepted, not hidden: the refund
     event row is already committed with its payload, so the next capture
     delivery for the payment reconciles it through
-    ``_reconcile_recorded_refunds``. Nothing scheduled replays refund events
-    (``orders.replay`` drains captures only), so an order that never sees
-    another capture keeps an overstated balance until a durable refund-event
-    reconciler lands; the PR risks record that later slice. The swallow is
-    what protects later callbacks, and ``_reconcile_after_commit`` also
-    registers ``robust=True`` so that guarantee survives an edit that lets
-    this callback raise.
+    ``_reconcile_recorded_refunds``. task: PR299-worker -- the scheduled
+    ``drain_recorded_refunds`` (config/settings.py:714) now also replays
+    recorded refund events, so a failed callback delays booking instead of
+    losing it. The swallow is what protects later callbacks, and
+    ``_reconcile_after_commit`` also registers ``robust=True`` so that
+    guarantee survives an edit that lets this callback raise.
     """
     try:
         with_deadlock_retries(_reconcile_bound_refunds, gateway_payment_id)

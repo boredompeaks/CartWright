@@ -1847,6 +1847,49 @@ class ClampPairingTests(WebhookTestCase):
             execute_reserved_refund(SimpleNamespace(user=None), refund_id=held.pk)
         self.assertEqual(CountingAdapter.create_calls()[0][2], 90050)
 
+    def test_worker_admission_deducts_echo_and_reservation_once(self):
+        # task: PR299-worker -- the held worker re-admits a reservation while
+        # an echo of ANOTHER reservation is present; counting the echo (in
+        # refunded_total) and that reservation again resizes the call below
+        # the true remaining balance and strands the difference.
+        order = self._captured_order()
+        now = timezone.now()
+        live = now + timedelta(hours=1)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="staff partial",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=live,
+            idempotency_key="staff-worker-echo",
+        )
+        held = Refund.objects.create(
+            order=order,
+            amount=Decimal("900.50"),
+            reason="Held capture auto-refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PENDING,
+            reserved_until=live,
+            idempotency_key=f"held-capture-{order.pk}-pay_TEST9",
+        )
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="provider echo of the staff refund",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_ECHO_WORKER",
+        )
+
+        CountingAdapter.reset()
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            execute_reserved_refund(SimpleNamespace(user=None), refund_id=held.pk)
+
+        held.refresh_from_db()
+        self.assertEqual(held.amount, Decimal("900.50"))
+        self.assertEqual(CountingAdapter.create_calls()[0][2], 90050)
+
 
 @tag("orders")
 @override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)

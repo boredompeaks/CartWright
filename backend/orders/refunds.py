@@ -61,7 +61,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.contrib.admin.models import ADDITION
 from django.db import transaction
-from django.db.models import Q, Sum
+from django.db.models import Q
 from django.utils import timezone
 
 from common import notifications
@@ -1353,16 +1353,19 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
         ).update(claim_token=token, reserved_until=lease_until, updated_at=now)
         if claimed != 1:
             return None  # another executor owns the row (live claim)
-        others = (
-            Refund.objects.filter(order=order, status=Refund.Status.PENDING)
-            .exclude(pk=row.pk)
-            .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
-            .aggregate(total=Sum("amount"))["total"]
-        )
+        # task: PR299-worker -- pair each PENDING reservation with the echo that
+        # represents it: an echo is already in refunded_total, so subtracting
+        # both the echo and its reservation would resize this call below the
+        # true remaining balance (the residual 300.00 then waits for an
+        # operator). An echo that commits after this admission is not seen:
+        # the gateway call runs outside the lock, so the settle recheck
+        # (_settle_refund) can still refuse an overdraw but cannot
+        # top this attempt back up. An intent reserved while a paired echo was
+        # live is still sized by Order.refundable_remaining (models.py:698),
+        # which does not pair; this path only clamps down, never grows.
+        others = _unrepresented_reserved_total(order, exclude_pks={row.pk}, now=now)
         available = (
-            quantize_money(order.total_amount)
-            - Refund.refunded_total(order)
-            - quantize_money(others or Decimal("0.00"))
+            quantize_money(order.total_amount) - Refund.refunded_total(order) - others
         )
         if available <= Decimal("0.00"):
             raise RefundRefused("Order has no refundable balance left")
