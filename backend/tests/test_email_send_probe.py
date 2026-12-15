@@ -6,6 +6,8 @@ from django.core import mail
 from django.core.management import CommandError, call_command
 from django.test import TestCase, override_settings
 
+from common import notifications
+
 PROBE_ENV = {
     "ALERT_RECIPIENTS": "ops@example.test, oncall@example.test",
     "EMAIL_BACKEND": "django.core.mail.backends.smtp.EmailBackend",
@@ -23,7 +25,7 @@ SMTP_BACKEND = override_settings(**PROBE_ENV)
 
 def run_probe(*args):
     out = io.StringIO()
-    with patch("smtplib.SMTP") as smtp:
+    with patch.object(smtplib, "SMTP") as smtp:
         call_command("email_send_probe", *args, stdout=out)
     return out.getvalue(), smtp
 
@@ -83,7 +85,7 @@ class EmailSendProbeSafetyTests(TestCase):
     @SMTP_BACKEND
     def test_refuses_a_recipient_outside_the_allowlist(self):
         out = io.StringIO()
-        with patch("smtplib.SMTP") as smtp:
+        with patch.object(smtplib, "SMTP") as smtp:
             with self.assertRaises(CommandError) as caught:
                 call_command(
                     "email_send_probe",
@@ -130,8 +132,9 @@ class EmailSendProbeSafetyTests(TestCase):
 
     @SMTP_BACKEND
     def test_a_refused_delivery_is_loud_and_echoes_no_credential(self):
-        with patch(
-            "common.notifications.send_email",
+        with patch.object(
+            notifications,
+            "send_email",
             side_effect=smtplib.SMTPAuthenticationError(
                 535, b"535 5.7.8 Authentication credentials invalid"
             ),

@@ -7,6 +7,12 @@ import { site } from "@/lib/site";
 import { DEFAULT_SEED, seedToCssVars } from "@/lib/theme";
 import { Providers } from "./providers";
 
+// The CSP nonce is minted per request (src/proxy.ts), so every route must
+// render per request: a static page would ship a build-time (or absent) nonce
+// and its bootstrap scripts would be blocked. Root-level config reaches every
+// segment below it; see src/lib/csp.ts.
+export const dynamic = "force-dynamic";
+
 // next/font resolves at build time and serves local woff2 (the CSP allows only
 // 'self'); metric-adjusted fallbacks keep CLS near 0 while swap is active.
 const playfair = Playfair_Display({

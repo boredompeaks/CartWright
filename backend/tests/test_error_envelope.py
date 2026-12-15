@@ -7,12 +7,14 @@ from django.test import override_settings
 from django.urls import path
 from rest_framework.exceptions import APIException
 
+from common import errors as common_errors
 from common.errors import (
     ErrorEnvelopeMiddleware,
     NonEnvelopeErrorResponse,
     error_envelope_exception_handler,
 )
 from common.testing import ApiTestCase
+from ops import views as ops_views
 
 
 def _broken_json_view(request):
@@ -84,15 +86,16 @@ class ErrorEnvelopeTests(ApiTestCase):
         self.assertEqual(res.data["details"]["minimum_order_amount"], "5000.00")
 
     def test_non_error_json_body_is_untouched(self):
-        with patch("ops.views.get_health", return_value={"status": "degraded"}):
+        with patch.object(ops_views, "get_health", return_value={"status": "degraded"}):
             res = self.client.get("/health/")
         self.assertEqual(res.status_code, 503, res.content)
         self.assertEqual(json.loads(res.content), {"status": "degraded"})
         self.assertNotIn(b"code", res.content)
 
     def test_error_json_body_on_plain_view_is_rewritten(self):
-        with patch(
-            "ops.views.get_health",
+        with patch.object(
+            ops_views,
+            "get_health",
             return_value={"status": "degraded", "error": "boom"},
         ):
             res = self.client.get("/health/")
@@ -313,7 +316,7 @@ class ErrorEnvelopeContract71Tests(ApiTestCase):
         # the knob, but a missing attribute must mean rewrite, never raise.
         middleware = ErrorEnvelopeMiddleware(lambda request: None)
         response = HttpResponse(b"{}", status=400, content_type="application/json")
-        with patch("common.errors.settings", SimpleNamespace()):
+        with patch.object(common_errors, "settings", SimpleNamespace()):
             result = middleware._apply(
                 response,
                 {"error": "x", "code": "validation_error", "details": {}},
@@ -330,8 +333,8 @@ class ErrorEnvelopeContract71Tests(ApiTestCase):
     def test_strict_no_request_message(self):
         middleware = ErrorEnvelopeMiddleware(lambda request: None)
         response = HttpResponse(b"{}", status=400, content_type="application/json")
-        with patch(
-            "common.errors.settings", SimpleNamespace(ERROR_ENVELOPE_STRICT=True)
+        with patch.object(
+            common_errors, "settings", SimpleNamespace(ERROR_ENVELOPE_STRICT=True)
         ):
             with self.assertRaisesRegex(
                 NonEnvelopeErrorResponse,
