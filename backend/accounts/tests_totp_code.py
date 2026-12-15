@@ -42,7 +42,7 @@ class TOTPCodeCommandTests(TestCase):
         user = self._user()
         self._device(user)
 
-        with mock.patch("common.totp.now", return_value=RFC_TIME):
+        with mock.patch.object(totp, "now", return_value=RFC_TIME):
             out = _run("alice")
 
         self.assertIn(f"code: {RFC_SIX_DIGIT_CODE}", out)
@@ -56,7 +56,7 @@ class TOTPCodeCommandTests(TestCase):
         user = self._user()
         device = self._device(user)
 
-        with mock.patch("common.totp.now", return_value=RFC_TIME):
+        with mock.patch.object(totp, "now", return_value=RFC_TIME):
             out = _run("alice")
 
         code = re.search(r"code: (\d{6})\b", out).group(1)
