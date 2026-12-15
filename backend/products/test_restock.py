@@ -238,8 +238,8 @@ class RestockTriggerTests(ApiTestCase):
             if recipient == "buyer@example.com":
                 raise Exception("smtp down")
 
-        with mock.patch(
-            "common.notifications.send_email", side_effect=fail_one_recipient
+        with mock.patch.object(
+            notifications, "send_email", side_effect=fail_one_recipient
         ) as send_mock:
             with self.assertLogs("common.notifications", level="ERROR") as logs:
                 result = notifications.drain_notifications()
@@ -262,8 +262,8 @@ class RestockTriggerTests(ApiTestCase):
         """A drain-time SMTP failure retries from the durable outbox row after its backoff, not on the next stock crossing."""
         self._opt_in(self.buyer)
         self.product.adjust_stock(None, 5, "restock")
-        with mock.patch(
-            "common.notifications.send_email", side_effect=Exception("smtp down")
+        with mock.patch.object(
+            notifications, "send_email", side_effect=Exception("smtp down")
         ):
             with self.assertLogs("common.notifications", level="ERROR"):
                 result = notifications.drain_notifications()
@@ -331,7 +331,7 @@ class RestockTriggerTests(ApiTestCase):
     def test_no_smtp_in_the_stock_write_path_mail_after_drain(self):
         """No socket opens while the product row is locked: adjust_stock only writes intent+outbox rows, and the drain sends."""
         self._opt_in(self.buyer)
-        with mock.patch("common.notifications.send_email") as send_mock:
+        with mock.patch.object(notifications, "send_email") as send_mock:
             self.product.adjust_stock(None, 5, "restock")
             self.assertEqual(send_mock.call_count, 0)
             self.assertEqual(len(mail.outbox), 0)
@@ -347,7 +347,7 @@ class RestockTriggerTests(ApiTestCase):
         from products.models import StockMovement
 
         with (
-            mock.patch("common.notifications.send_email", return_value=None),
+            mock.patch.object(notifications, "send_email", return_value=None),
             mock.patch.object(
                 StockMovement.objects, "create", side_effect=RuntimeError("db down")
             ),
@@ -366,7 +366,7 @@ class RestockTriggerTests(ApiTestCase):
     def test_rollback_of_the_stock_write_discards_the_durable_intent(self):
         """Rollback-together, measured as ZERO intents: claim, cycle bump and enqueue die with the stock transaction."""
         self._opt_in(self.buyer)
-        with mock.patch("common.notifications.send_email") as send_mock:
+        with mock.patch.object(notifications, "send_email") as send_mock:
             with self.assertRaises(RuntimeError):
                 with transaction.atomic():
                     self.product.adjust_stock(None, 5, "restock")
@@ -703,8 +703,8 @@ class RestockGuestOptInTests(ApiTestCase):
     def test_guest_send_failure_retries_from_the_outbox(self):
         self._guest_post({"email": "flaky@example.org"})
         self.product.adjust_stock(None, 5, "restock")
-        with mock.patch(
-            "common.notifications.send_email", side_effect=Exception("smtp down")
+        with mock.patch.object(
+            notifications, "send_email", side_effect=Exception("smtp down")
         ):
             with self.assertLogs("common.notifications", level="ERROR") as logs:
                 result = notifications.drain_notifications()
@@ -932,8 +932,8 @@ class RestockDurableTests(ApiTestCase):
         self.product.adjust_stock(None, 5, "restock")
         with (
             override_settings(NOTIFICATION_OUTBOX_MAX_ATTEMPTS=1),
-            mock.patch(
-                "common.notifications.send_email", side_effect=Exception("smtp down")
+            mock.patch.object(
+                notifications, "send_email", side_effect=Exception("smtp down")
             ),
             self.assertLogs("common.notifications", level="ERROR"),
         ):
@@ -969,8 +969,9 @@ class RestockDurableTests(ApiTestCase):
         """A failed intent write never rolls back stock truth (#250): stock+cycle commit, the claim is released, and the next crossing mails."""
         self._opt_in(self.buyer)
         with (
-            mock.patch(
-                "common.notifications._dedup_key",
+            mock.patch.object(
+                notifications,
+                "_dedup_key",
                 side_effect=Exception("intent insert down"),
             ),
             self.assertLogs("products.models", level="ERROR") as logs,
@@ -1037,8 +1038,9 @@ class RestockDurableTests(ApiTestCase):
         self.make_staff()
         self.api_login("staff")
         with (
-            mock.patch(
-                "common.notifications._dedup_key",
+            mock.patch.object(
+                notifications,
+                "_dedup_key",
                 side_effect=Exception("intent insert down"),
             ),
             self.assertLogs("products.models", level="ERROR"),
@@ -1304,8 +1306,8 @@ class RestockDurableTests(ApiTestCase):
     def test_enqueue_failure_replays_the_persisted_intent(self):
         """Outbox write fails inside the stock transaction: the intent row survives PENDING and replay delivers it later."""
         self._opt_in(self.buyer)
-        with mock.patch(
-            "common.notifications.enqueue", side_effect=Exception("outbox down")
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=Exception("outbox down")
         ):
             self.product.adjust_stock(None, 5, "restock")
         self.product.refresh_from_db()
