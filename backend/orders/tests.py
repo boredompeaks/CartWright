@@ -1588,6 +1588,33 @@ class VerifyPaymentTests(OrderTestBase):
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
 
+    def test_a_legacy_intent_in_a_non_two_decimal_currency_is_refused(self):
+        # A pre-marker intent was minted at the 2-dp x100 scale: for this JPY
+        # order that is 100000 minor units, not the exponent-correct 1000.
+        # Verify reconstructs the legacy scale (never converts it) and refuses.
+        order = self.create_order()
+        Order.objects.filter(pk=order.pk).update(
+            currency="JPY", razorpay_order_id="order_LEGACY"
+        )
+        order.refresh_from_db()
+
+        res = self.client.post(
+            "/api/orders/payment/verify/",
+            {
+                "order_id": order.id,
+                "razorpay_order_id": "order_LEGACY",
+                "razorpay_payment_id": "pay_LEGACY",
+                "razorpay_signature": "sig",
+            },
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(res.data["error"], "Payment amount does not match this order")
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertIsNone(order.razorpay_payment_id)
+
     def test_verify_requires_order_id_and_known_order(self):
         self.razorpay_mock()
         res = self.client.post(

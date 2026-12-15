@@ -167,15 +167,17 @@ def to_minor_units(amount, currency):
 def from_minor_units(amount_minor_units, currency):
     """Convert integer minor units for ``currency`` to 2-dp Decimal money.
 
-    Money columns are 2-dp, so the result is quantized with the shared rule;
-    a three-decimal provider amount is stored at the precision the schema
-    can hold rather than carrying hidden extra places into comparisons.
+    The provider amount is exact in the currency's own minor unit, but the
+    money columns are 2-dp: a value 2-dp quantization would change (KWD 1015
+    -> 1.015) raises :class:`StorageInexactError` rather than being stored as
+    a different amount. Storage-exact amounts are quantized with the shared
+    HALF_EVEN rule (KWD 1020 -> 1.02, JPY 1000 -> 1000.00).
     """
     exponent = currency_exponent(currency)
     if exponent is None:
         raise UnsupportedCurrencyError(f"{_currency_code(currency)} has no minor unit")
     value = Decimal(amount_minor_units).scaleb(-exponent)
-    return quantize_money(value)
+    return quantize_for_storage(value, currency)
 
 
 def is_exact_minor_units(amount, currency):

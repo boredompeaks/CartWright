@@ -58,6 +58,18 @@ class MinorUnitConversionTests(SimpleTestCase):
         # The schema is 2-dp, so a provider amount is stored at that precision.
         self.assertEqual(money.from_minor_units(1000, "KWD"), Decimal("1.00"))
 
+    def test_storage_inexact_minor_amounts_are_refused(self):
+        # 1015 fils is 1.015: a 2-dp column cannot hold it, so it must not be
+        # stored as the misleading rounded 1.02 (nor 1 fils as 0.00).
+        with self.assertRaises(money.StorageInexactError):
+            money.from_minor_units(1015, "KWD")
+        with self.assertRaises(money.StorageInexactError):
+            money.from_minor_units(1, "KWD")
+        # Storage-exact amounts still quantize with the shared HALF_EVEN rule.
+        self.assertEqual(money.from_minor_units(1020, "KWD"), Decimal("1.02"))
+        self.assertEqual(money.from_minor_units(1000, "JPY"), Decimal("1000.00"))
+        self.assertEqual(money.from_minor_units(1000, "INR"), Decimal("10.00"))
+
     def test_four_decimal_amount_scales_by_ten_thousand(self):
         self.assertEqual(money.to_minor_units(Decimal("1.2345"), "CLF"), 12345)
 
