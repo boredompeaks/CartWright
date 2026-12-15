@@ -1370,9 +1370,7 @@ class CacheAliasTests(SimpleTestCase):
         # alert_cache first; FileBasedCache would then unpickle their files.
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "elsewhere"))
-            os.symlink(
-                os.path.join(tmp, "elsewhere"), os.path.join(tmp, "alert_cache")
-            )
+            os.symlink(os.path.join(tmp, "elsewhere"), os.path.join(tmp, "alert_cache"))
             res = run_settings_import(
                 {**_DEV_ENV, "TMPDIR": tmp},
                 snippet="import config.settings; print('IMPORT_OK')",
