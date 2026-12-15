@@ -474,6 +474,29 @@ out of the committed compose file, boots the app with them, and asserts that
 defaults - so the deploy layer can be hardened without the settings defaults
 (and therefore local development and the test suite) moving.
 
+## Client IP behind Cloudflare (throttle keys)
+
+The deployed chain is **client -> Cloudflare edge -> nginx -> gunicorn**.
+Anonymous throttle budgets are keyed on the client address DRF derives from
+`X-Forwarded-For` and `NUM_PROXIES`; with the hop count wrong, one client's
+budget splits across rotating Cloudflare edge addresses and a burst never
+reaches 429.
+
+- **nginx** (`backend/deploy/nginx/perfume-api.conf`): `real_ip` trusts only
+  the Cloudflare ranges and reads `CF-Connecting-IP`, then nginx **overwrites**
+  `X-Forwarded-For` with the resolved `$remote_addr` - never
+  `$proxy_add_x_forwarded_for`. A peer outside those ranges keeps its own
+  address, so forged headers buy nothing.
+- **Django**: `NUM_PROXIES=2` - the two hops above. `docker-compose.yml`
+  defaults it; an explicit `NUM_PROXIES` in the deploy host's `.env`
+  outranks compose, so remove a stale `NUM_PROXIES=1` when rolling this out.
+  `2` also stays correct while an older nginx config is still appending.
+- Keep the backend port reachable only from nginx: a caller who reaches
+  gunicorn directly could otherwise supply both XFF entries.
+
+Verify after reload: one fixed client bursts the coupon preview and sees
+`10x400 -> 429` with `Retry-After`, while a second client still gets 400.
+
 ## Error tracking and uptime (SPEC-22-04, R-22.13 / R-22.12)
 
 ### Error tracking (SPEC-22-04, R-22.13)
