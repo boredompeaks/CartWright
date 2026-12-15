@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import stat
 import sys
 import tempfile
 from datetime import date, timedelta
@@ -918,6 +919,40 @@ def _test_redis_location(location):
     return parsed._replace(path=f"/{db}").geturl()
 
 
+def _default_alert_cache_location():
+    """The implicit alerts cache dir, created privately or refused.
+
+    A predictable path under the world-writable temp dir can be pre-claimed by
+    another local user, and FileBasedCache unpickles whatever it reads there -
+    code execution as this account. Create it 0700 and accept it only when it
+    is a real directory we own; otherwise fail closed and name the env knob.
+    """
+    location = os.path.join(tempfile.gettempdir(), "alert_cache")
+    try:
+        os.makedirs(location, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise ImproperlyConfigured(
+            f"cannot create the default alert cache at {location}: {exc}. "
+            "Set ALERT_CACHE_LOCATION to a writable directory."
+        ) from exc
+    info = os.lstat(location)
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    if not stat.S_ISDIR(info.st_mode) or (uid is not None and info.st_uid != uid):
+        raise ImproperlyConfigured(
+            f"refusing the default alert cache at {location}: it must be a "
+            "real directory owned by this user. "
+            "Set ALERT_CACHE_LOCATION to a safe directory."
+        )
+    os.chmod(location, 0o700)
+    if not os.access(location, os.R_OK | os.W_OK | os.X_OK):
+        raise ImproperlyConfigured(
+            f"refusing the default alert cache at {location}: it is not "
+            "readable, writable and searchable by this user. "
+            "Set ALERT_CACHE_LOCATION to a writable directory."
+        )
+    return location
+
+
 _default_cache_backend = _env_dotted_path(
     "CACHE_BACKEND",
     "django.core.cache.backends.redis.RedisCache"
@@ -943,9 +978,10 @@ CACHES = {
             "django.core.cache.backends.filebased.FileBasedCache",
         ),
         # BASE_DIR is root-owned in the image, so a non-root worker cannot
-        # create alert_cache under it; the temp dir is writable for every user.
+        # create alert_cache under it; the temp dir is writable for every user
+        # and _default_alert_cache_location refuses a pre-claimed directory.
         "LOCATION": (os.getenv("ALERT_CACHE_LOCATION") or "").strip()
-        or os.path.join(tempfile.gettempdir(), "alert_cache"),
+        or _default_alert_cache_location(),
     },
 }
 # Per-type dedupe window for the pollable /health/ and dashboard triggers.

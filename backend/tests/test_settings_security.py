@@ -1365,6 +1365,21 @@ class CacheAliasTests(SimpleTestCase):
             os.path.join(values["TMPDIR"].strip(), "alert_cache"),
         )
 
+    def test_a_pre_claimed_alert_cache_directory_refuses_to_boot(self):
+        # Pin: in a world-writable temp dir another local user can create
+        # alert_cache first; FileBasedCache would then unpickle their files.
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "elsewhere"))
+            os.symlink(
+                os.path.join(tmp, "elsewhere"), os.path.join(tmp, "alert_cache")
+            )
+            res = run_settings_import(
+                {**_DEV_ENV, "TMPDIR": tmp},
+                snippet="import config.settings; print('IMPORT_OK')",
+            )
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("ALERT_CACHE_LOCATION", res.stderr)
+
     def test_a_malformed_alert_cache_backend_refuses_to_boot(self):
         res = run_settings_import({**_DEV_ENV, "ALERT_CACHE_BACKEND": "/srv/cache"})
         self.assertNotEqual(res.returncode, 0, res.stdout)
