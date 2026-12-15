@@ -29,6 +29,17 @@ from common.models import (
     NotificationOutbox,
 )
 
+# Re-exported: existing callers import these from common.notifications.
+from common.notification_registry import (  # noqa: F401
+    _NOTIFICATION_HANDLERS,
+    NotificationHandlerRegistration,
+    _derived_category,
+    category_for_event,
+    get_handler_registration,
+    registered_notification_handlers,
+    template_name_for_event,
+)
+
 # Dedicated channel so deployments can route notification output in log tooling.
 logger = logging.getLogger("common.notifications")
 
@@ -90,30 +101,8 @@ class EmailChannel:
         )
 
 
-def template_name_for_event(event_type):
-    """Template by convention: ``emails/<event with dots as underscores>.txt``."""
-    return str(event_type).replace(".", "_")
-
-
-@dataclass(frozen=True)
-class NotificationHandlerRegistration:
-    """One registered handler: callable, its channels, and audit category."""
-
-    event: str
-    handler: Callable
-    channels: tuple = ("email",)
-    category: str | None = None
-    template: str | None = None
-    terminal_scrub_keys: tuple = ()
-
-    @property
-    def template_name(self):
-        return self.template or template_name_for_event(self.event)
-
-
-# String-keyed registry: a new module registers from its AppConfig.ready()
-# with zero edits to core handlers or enqueue sites.
-_NOTIFICATION_HANDLERS: dict[str, NotificationHandlerRegistration] = {}
+# Channels stay here (they are delivery adapters, not registry state); the
+# handler registry itself lives in common.notification_registry.
 _CHANNELS: dict[str, Channel] = {"email": EmailChannel()}
 CHANNELS = _CHANNELS
 
@@ -148,13 +137,6 @@ def _legacy_handler(entry):
         _send_requests(entry.handler(context or {}))
 
     return handler
-
-
-def _derived_category(event_name):
-    try:
-        return str(AuditEvent.Category(event_name.split(".", 1)[0]))
-    except (ValueError, AttributeError):
-        return None
 
 
 def register_notification_handler(
@@ -235,10 +217,6 @@ def _patched_legacy_handler(event_name):
     return shim
 
 
-def get_handler_registration(event):
-    return _NOTIFICATION_HANDLERS.get(str(event))
-
-
 def handler_for(event):
     """The registered callable for ``event``, or None."""
     entry = get_handler_registration(event)
@@ -265,22 +243,6 @@ def unregister_notification_channel(name):
 
 def get_notification_channel(name):
     return _CHANNELS.get(str(name))
-
-
-def registered_notification_handlers():
-    """All registrations, in registration order."""
-    return tuple(_NOTIFICATION_HANDLERS.values())
-
-
-def category_for_event(event):
-    """Registry category for ``event``, else its prefix category, else None."""
-    entry = get_handler_registration(event)
-    if entry is not None and entry.category:
-        return entry.category
-    derived = _derived_category(str(event))
-    if derived is not None:
-        return derived
-    return entry.category if entry is not None else None
 
 
 def _notify_order_paid(context):
@@ -1138,18 +1100,36 @@ def _record_success(pk):
     return DrainOutcome.SENT
 
 
+# The operator alert for dead-lettered rows is registered from the ops boot
+# seam (OpsConfig.ready imports ops.checks): ops imports common (the correct
+# layer direction), so common must not import ops back. The slot keeps the
+# alert one call away without a lazy import.
+_DEAD_LETTER_HOOK = None
+
+
+def register_dead_letter_hook(hook):
+    """Register ``hook(pk, event_type, attempts, reason_text)`` for dead letters."""
+    global _DEAD_LETTER_HOOK
+    _DEAD_LETTER_HOOK = hook
+    return hook
+
+
 def _alert_dead_letter(pk, event_type, attempts, reason):
-    """Raise the admin alert for one row that has just been dead-lettered.
+    """Dispatch the admin alert for one row that has just been dead-lettered.
 
-    The import is function-local because ``ops.alerts`` imports this module, and
-    this never raises into the caller.
+    Never raises into the caller: the dead-letter transition is already
+    committed, and a failing alert must not abort the drain pass.
     """
-    from ops import alerts
-
-    alerts.notify_background_job_failure(
-        f"notification outbox row {pk} (event {event_type!r}) was "
-        f"dead-lettered after {attempts} attempt(s): {_error_text(reason)}"
-    )
+    hook = _DEAD_LETTER_HOOK
+    if hook is None:
+        logger.warning(
+            "notification outbox row dead-lettered with no alert hook pk=%s", pk
+        )
+        return
+    try:
+        hook(pk, event_type, attempts, _error_text(reason))
+    except Exception:
+        logger.exception("notification outbox row dead-letter alert failed pk=%s", pk)
 
 
 def _record_failure(pk, event_type, attempts, error):
