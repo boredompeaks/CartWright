@@ -48,6 +48,7 @@ from ..access import (
     GUEST_TOKEN_MAX_LENGTH,
     guest_email_fingerprint,
     guest_token,
+    is_lookup_safe,
     order_not_found,
     owns_order,
     resolve_owned_order,
@@ -1962,6 +1963,11 @@ def guest_order_detail(request, order_number=None):
     """GET /api/v1/store/orders/guest/[<order_number>/] — a guest's own order."""
     token = guest_token(request)
     if not token or len(token) > GUEST_TOKEN_MAX_LENGTH:
+        return _guest_lookup_miss()
+    # A NUL/control byte can never match a stored order number and PostgreSQL
+    # refuses NUL in text: treat it as absent so the one 404 stands instead of
+    # a DataError 500 (#82).
+    if order_number is not None and not is_lookup_safe(order_number):
         return _guest_lookup_miss()
     lookup = Order.objects.filter(guest_token=token)
     if order_number is not None:

@@ -9,6 +9,8 @@ from django.db.models.functions import Lower
 from django.utils import timezone
 from django.utils.text import slugify
 
+from common import notifications
+
 logger = logging.getLogger("products.models")
 
 
@@ -356,10 +358,6 @@ class Product(models.Model):
         here — the drain loop delivers, retries, or dead-letters. An
         inactive product claims nothing so the relist can deliver later.
         """
-        from common import notifications
-
-        from .notifications import BACK_IN_STOCK_EVENT
-
         if not Product.objects.filter(pk=product.pk, is_active=True).exists():
             return
         cycle = (
@@ -711,6 +709,9 @@ class StockMovement(models.Model):
 
     def __str__(self):
         return f"{self.product.name}: {self.delta:+d} ({self.reason})"
+
+
+BACK_IN_STOCK_EVENT = "product.back_in_stock"
 
 
 class RestockNotification(models.Model):

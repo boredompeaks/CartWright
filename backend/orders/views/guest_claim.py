@@ -37,7 +37,12 @@ from common import notifications
 from common.models import AuditEvent
 from config.openapi import ERROR_ENVELOPE_REF
 
-from ..access import GUEST_TOKEN_HEADER, guest_email_fingerprint, guest_token
+from ..access import (
+    GUEST_TOKEN_HEADER,
+    guest_email_fingerprint,
+    guest_token,
+    is_lookup_safe,
+)
 from ..models import GuestClaimCode, Order
 from ..serializers import OrderSerializer
 
@@ -57,6 +62,18 @@ def _text(body, field):
     """The field as stripped text, or ``""`` when absent or not a string."""
     value = body.get(field)
     return value.strip() if isinstance(value, str) else ""
+
+
+def _order_number(body):
+    """The submitted order number when it can be a stored one, else ``""``.
+
+    PostgreSQL refuses NUL in text and a control byte can never match a
+    stored order number, so an unsafe value is treated as absent: recovery
+    keeps its uniform 200 and claim its uniform 400 instead of a DataError
+    500 that would tell the two apart. (task: #82)
+    """
+    order_number = _text(body, "order_number")
+    return order_number if is_lookup_safe(order_number) else ""
 
 
 def _fold_email(value):
@@ -154,7 +171,7 @@ def guest_claim_recovery(request):
     guest inbox when the pair matches a guest order; answer 200 either way."""
     body = _object_body(request.data)
     email = _canonical_email(body)
-    order_number = _text(body, "order_number")
+    order_number = _order_number(body)
 
     order = None
     if email and order_number:
@@ -234,7 +251,7 @@ def guest_claim(request):
     disclosure site beside the minting checkout 201); a replay of the spent
     code fails without disclosing or rotating anything."""
     body = _object_body(request.data)
-    order_number = _text(body, "order_number")
+    order_number = _order_number(body)
     code = _text(body, "code")
 
     if not order_number or not code:

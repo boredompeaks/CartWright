@@ -12,9 +12,8 @@ from django.core.signing import BadSignature, Signer
 from common import notifications
 from common.notifications import SendRequest, UnresolvableNotification
 
-from .models import RestockNotification
+from .models import BACK_IN_STOCK_EVENT, RestockNotification
 
-BACK_IN_STOCK_EVENT = "product.back_in_stock"
 UNSUBSCRIBE_SALT = "products.restock-unsubscribe.v1"
 
 
