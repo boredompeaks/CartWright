@@ -506,7 +506,7 @@ class ProductVariant(models.Model):
     def _sku_candidates(self):
         """Yield SKU candidates for a row that arrived without one.
 
-        Mirrors ``products.save``: the DB unique constraint is the concurrency
+        Mirrors ``Product.save``: the DB unique constraint is the concurrency
         authority, so the save retries on IntegrityError instead of probing
         first. Candidates stay inside the column bound so PostgreSQL accepts
         what SQLite already did.
@@ -542,7 +542,7 @@ class ProductVariant(models.Model):
             # Creation flips the product to variant authority, so it takes
             # the product row lock first (adjust_stock's order, as retire
             # and delete already do) inside one transaction: a concurrent
-            # products.save() freeze guard either runs before this lock
+            # Product.save() freeze guard either runs before this lock
             # (no variant existed at its write) or after this commit (and
             # sees the variant) — never in between (#187 F5).
             with transaction.atomic():
@@ -577,7 +577,7 @@ class ProductVariant(models.Model):
         for candidate in self._sku_candidates():
             self.sku = candidate
             try:
-                # Same savepoint pattern as products.save: a rejected insert
+                # Same savepoint pattern as Product.save: a rejected insert
                 # must leave the outer transaction usable for the retry.
                 with transaction.atomic():
                     super().save(*args, **kwargs)
@@ -621,7 +621,7 @@ class ProductVariant(models.Model):
         """Per-variant ATS: this variant's stock minus its live holds.
 
         ``safety_stock`` is deliberately not subtracted here — it stays a
-        product-level aggregate (see ``products.available_to_sell``).
+        product-level aggregate (see ``Product.available_to_sell``).
         Pre-flip legacy holds (``variant`` NULL) are attributed to the sole
         ACTIVE variant, since they reserved its units before holds were
         variant-keyed; with no or several active variants a legacy hold

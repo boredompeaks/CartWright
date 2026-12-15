@@ -3,7 +3,7 @@
 Promotes the former ``scripts/demo_seed.py`` into the tree — the data set
 the red-team (T1) and load (T2) programs both start from. Homes in
 ``orders`` because that app owns most of the seeded model classes
-(Coupon, Order, OrderItem; ``products`` contributes one).
+(Coupon, Order, OrderItem; ``Product`` contributes one).
 
 Marker scheme (unchanged from the script, which is the source of truth):
 every seeded row carries the ``demo-`` prefix on its identity column, so

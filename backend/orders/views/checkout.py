@@ -522,7 +522,7 @@ def _public_unit_price(product, variant=None):
     task: T-20261206-002; #108/#130 slice E
     A line naming a variant is charged that variant's own price — what
     the catalogue shows for the bought variant — never the legacy
-    ``products.price`` column and never another variant's minimum. A
+    ``Product.price`` column and never another variant's minimum. A
     legacy line reads the same active-variant minimum as
     ``ProductSerializer.get_price``. A product with no variant row at all
     is the pre-variant legacy shape and keeps its column price; a variant

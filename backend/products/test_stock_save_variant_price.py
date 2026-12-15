@@ -1,7 +1,7 @@
 """#108/#130 slice E freeze pins (supersedes the #131 sync regression).
 
 Post-flip the legacy price/stock columns are frozen on a product with
-variants: a direct ``products.save()`` mutation is refused, the variant
+variants: a direct ``Product.save()`` mutation is refused, the variant
 row is untouched (an unset NULL price stays unset), and variant writes
 are the live path.
 """

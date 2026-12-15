@@ -113,7 +113,7 @@ def _order_by_relevance(queryset, search):
 
 
 def _apply_in_stock(queryset):
-    """``products.sellable_stock()`` as a query: active-variant stock sum,
+    """``Product.sellable_stock()`` as a query: active-variant stock sum,
     or the legacy column for a variant-less product. No safety/hold
     subtraction — that is ``available_to_sell``, a different truth."""
     return queryset.annotate(
@@ -124,12 +124,12 @@ def _apply_in_stock(queryset):
     ).filter(_sellable__gt=0)
 
 
-# ``products.size`` is a PositiveBigIntegerField, so its bound is the size bound.
+# ``Product.size`` is a PositiveBigIntegerField, so its bound is the size bound.
 _MAX_SIZE = 9223372036854775807
 
 
 def _parse_size(raw):
-    """Whole-number sizes only: ``size`` matches ``products.size`` or an
+    """Whole-number sizes only: ``size`` matches ``Product.size`` or an
     active variant's integral ``size_value``; fractional values are a 400."""
     # task: PR210-delta1 — list detail: common.errors only envelops
     # list-valued field errors, so a bare string bypassed the envelope.

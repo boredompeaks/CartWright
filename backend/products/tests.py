@@ -1305,7 +1305,7 @@ SERIALIZER_EXCLUDED_FIELDS = {
     # Back-in-stock episode counter (#241): internal notification state.
     "restock_cycle",
 }
-# task: T-20261120-009 — fields derived from ProductVariant, not columns on products.
+# task: T-20261120-009 — fields derived from ProductVariant, not columns on Product.
 SERIALIZER_DERIVED_FIELDS = {"price", "stock", "in_stock", "variant_count", "variants"}
 
 
@@ -1714,7 +1714,7 @@ class ProductCatalogIndexSchemaTests(ApiTestCase):
             for info in self._table_constraints(Product).values()
             if info["index"] and info["columns"] == ["category"]
         ]
-        self.assertTrue(covering, "no index on products.category")
+        self.assertTrue(covering, "no index on Product.category")
 
     def test_slug_stays_satisfied_by_its_unique_constraint(self):
         """unique=True on slug already implies the lookup index the spec asks for; the one non-unique covering index a correct schema may carry is the engine's varchar_pattern_ops LIKE index."""
@@ -1733,7 +1733,7 @@ class ProductCatalogIndexSchemaTests(ApiTestCase):
 
 @tag("products")
 class StockReservationModelTests(ApiTestCase):
-    """Schema core only: the lifecycle writers arrive later; on-hand inventory stays products.stock, while reservations track the checkout-time claims."""
+    """Schema core only: the lifecycle writers arrive later; on-hand inventory stays Product.stock, while reservations track the checkout-time claims."""
 
     def setUp(self):
         self.owner = self.make_user(username="reserver")
