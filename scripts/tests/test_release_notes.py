@@ -1,0 +1,525 @@
+"""Hand-literal tests for scripts/release_notes.py.
+
+Every expected note below is written out, not recomputed with the same
+helpers the script uses: a test that re-derives its expectation would agree
+with a wrong renderer. The git walk is pinned against a throwaway repository
+so the ``since..to`` range and the ``merge^2 --not merge^1`` PR annotation are
+executed, not mocked.
+
+Run from the repo root::
+
+    python -m unittest discover -s scripts -p "test_*.py"
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import release_notes as rn
+
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+SHA_C = "c" * 40
+MERGE_SHA = "d" * 40
+
+
+def entry(
+    title: str,
+    level: str,
+    category: str | None,
+    number: int | None = 1,
+    *,
+    sha: str | None = None,
+    breaking: bool = False,
+    declared: bool = True,
+) -> rn.Entry:
+    return rn.Entry(
+        title=title,
+        level=level,
+        category=category,
+        number=number,
+        sha=sha,
+        breaking=breaking,
+        declared=declared,
+    )
+
+
+def commit(sha: str, subject: str, body: str = "", pr: int | None = None) -> rn.Commit:
+    return rn.Commit(sha=sha, subject=subject, body=body, pr=pr)
+
+
+def pull_request(
+    number: int, title: str, body: str = "", merge_commit: str | None = None
+) -> rn.PullRequest:
+    return rn.PullRequest(
+        number=number, title=title, body=body, merge_commit=merge_commit
+    )
+
+
+class ConventionalParseTests(unittest.TestCase):
+    def test_type_scope_and_description(self):
+        parsed = rn.parse_conventional("feat(api): add widget")
+        self.assertEqual(parsed, rn.Conventional("feat", "api", "add widget", False))
+
+    def test_bang_marks_breaking(self):
+        parsed = rn.parse_conventional("fix!: drop the v0 endpoint")
+        self.assertTrue(parsed.breaking)
+
+    def test_breaking_change_in_body(self):
+        parsed = rn.parse_conventional("feat: new thing", "BREAKING CHANGE: gone")
+        self.assertTrue(parsed.breaking)
+
+    def test_non_conventional_subject_is_none(self):
+        self.assertIsNone(rn.parse_conventional("Serve gunicorn with workers (#64)"))
+
+
+class ReleaseLevelTests(unittest.TestCase):
+    def test_declared_level(self):
+        self.assertEqual(rn.parse_release_level("Release-Level: patch"), "patch")
+
+    def test_crlf_body_is_accepted(self):
+        body = "Summary\r\n\r\nRelease-Level: minor\r\n\r\nMore text\r\n"
+        self.assertEqual(rn.parse_release_level(body), "minor")
+
+    def test_lone_cr_is_accepted(self):
+        self.assertEqual(rn.parse_release_level("Release-Level: patch\r"), "patch")
+
+    def test_crlf_commented_example_is_ignored(self):
+        body = "<!--\r\nRelease-Level: major\r\n-->\r\nRelease-Level: patch\r\n"
+        self.assertEqual(rn.parse_release_level(body), "patch")
+
+    def test_conflicting_lines_are_rejected(self):
+        body = "Release-Level: patch\nRelease-Level: minor\n"
+        self.assertIsNone(rn.parse_release_level(body))
+
+    def test_invalid_value_is_rejected(self):
+        self.assertIsNone(rn.parse_release_level("Release-Level: huge"))
+
+    def test_empty_value_is_rejected(self):
+        self.assertIsNone(rn.parse_release_level("Release-Level:\n"))
+
+    def test_missing_line_is_none(self):
+        self.assertIsNone(rn.parse_release_level("No footer here"))
+
+
+class LevelInferenceTests(unittest.TestCase):
+    def test_feat_is_minor(self):
+        self.assertEqual(rn.infer_level(rn.parse_conventional("feat: x")), "minor")
+
+    def test_fix_is_patch(self):
+        self.assertEqual(rn.infer_level(rn.parse_conventional("fix: x")), "patch")
+
+    def test_docs_is_none(self):
+        self.assertEqual(rn.infer_level(rn.parse_conventional("docs: x")), "none")
+
+    def test_breaking_is_major(self):
+        self.assertEqual(rn.infer_level(None, breaking=True), "major")
+
+    def test_non_conventional_is_none(self):
+        self.assertEqual(rn.infer_level(None), "none")
+
+
+class CollectEntriesTests(unittest.TestCase):
+    def test_dedupe_by_pr_keeps_highest_level(self):
+        entries = rn.collect_entries(
+            [
+                commit(SHA_A, "fix: one", pr=5),
+                commit(SHA_B, "feat: two", pr=5),
+            ]
+        )
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].number, 5)
+        self.assertEqual(entries[0].level, "minor")
+        self.assertEqual(entries[0].category, "Added")
+
+    def test_pr_metadata_wins_title_and_declared_level(self):
+        entries = rn.collect_entries(
+            [commit(SHA_A, "fix: one", pr=5)],
+            [pull_request(5, "feat(api): big", "Release-Level: minor")],
+        )
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].title, "feat(api): big")
+        self.assertEqual(entries[0].level, "minor")
+        self.assertTrue(entries[0].declared)
+
+    def test_metadata_only_pr_inside_range_is_added(self):
+        entries = rn.collect_entries(
+            [],
+            [pull_request(7, "feat: x", "Release-Level: minor", MERGE_SHA)],
+            (MERGE_SHA,),
+        )
+        self.assertEqual([e.number for e in entries], [7])
+
+    def test_metadata_only_pr_outside_range_is_skipped(self):
+        entries = rn.collect_entries(
+            [],
+            [pull_request(7, "feat: x", "Release-Level: minor", MERGE_SHA)],
+            (SHA_C,),
+        )
+        self.assertEqual(entries, [])
+
+    def test_unassociated_commit_is_keyed_by_sha(self):
+        entries = rn.collect_entries([commit(SHA_A, "fix: direct")])
+        self.assertEqual(entries[0].number, None)
+        self.assertEqual(entries[0].sha, SHA_A)
+
+    def test_pr_suffix_is_read_when_not_annotated(self):
+        entries = rn.collect_entries([commit(SHA_A, "fix: x (#9)")])
+        self.assertEqual(entries[0].number, 9)
+
+    def test_crlf_pr_body_declares_level(self):
+        entries = rn.collect_entries(
+            [commit(SHA_A, "fix: one", pr=5)],
+            [pull_request(5, "fix: one", "Summary\r\n\r\nRelease-Level: patch\r\n")],
+        )
+        self.assertEqual(entries[0].level, "patch")
+        self.assertTrue(entries[0].declared)
+
+    def test_breaking_commit_goes_to_changed(self):
+        entries = rn.collect_entries([commit(SHA_A, "feat!: drop it")])
+        self.assertEqual(entries[0].level, "major")
+        self.assertEqual(entries[0].category, "Changed")
+        self.assertTrue(entries[0].breaking)
+
+    def test_order_is_deterministic(self):
+        entries = rn.collect_entries(
+            [commit(SHA_B, "fix: b (#2)"), commit(SHA_A, "fix: a (#1)")]
+        )
+        self.assertEqual([e.number for e in entries], [1, 2])
+
+
+class ChangelogRenderTests(unittest.TestCase):
+    def test_grouping(self):
+        rendered = rn.render_changelog(
+            "1.2.0",
+            "2026-12-15",
+            [
+                entry("feat(api): add widget", "minor", "Added", 12),
+                entry("fix(api): repair widget", "patch", "Fixed", 7),
+                entry("refactor(core): split widget", "patch", "Changed", 20),
+            ],
+        )
+        self.assertEqual(
+            rendered,
+            "## [1.2.0] - 2026-12-15\n"
+            "\n"
+            "<!-- Write the release summary here. -->\n"
+            "\n"
+            "### Added\n"
+            "\n"
+            "- feat(api): add widget (#12)\n"
+            "\n"
+            "### Changed\n"
+            "\n"
+            "- refactor(core): split widget (#20)\n"
+            "\n"
+            "### Fixed\n"
+            "\n"
+            "- fix(api): repair widget (#7)\n",
+        )
+
+    def test_ordering_by_pr_number_inside_a_group(self):
+        rendered = rn.render_changelog(
+            "1.0.0",
+            "2026-01-01",
+            [
+                entry("feat: nine", "minor", "Added", 9),
+                entry("feat: three", "minor", "Added", 3),
+            ],
+            summary="Short.",
+        )
+        self.assertLess(rendered.index("(#3)"), rendered.index("(#9)"))
+
+    def test_major_orders_before_patch(self):
+        rendered = rn.render_changelog(
+            "1.0.0",
+            "2026-01-01",
+            [
+                entry("refactor: small", "patch", "Changed", 20),
+                entry("feat!: big", "major", "Changed", 30, breaking=True),
+            ],
+            summary="Short.",
+        )
+        self.assertLess(rendered.index("feat!:"), rendered.index("refactor:"))
+
+    def test_markdown_is_escaped(self):
+        rendered = rn.render_changelog(
+            "1.0.0",
+            "2026-01-01",
+            [entry("fix: handle *star* [brackets] `code` <tag>", "patch", "Fixed", 1)],
+            summary="Short.",
+        )
+        self.assertIn(
+            "- fix: handle \\*star\\* \\[brackets\\] \\`code\\` \\<tag\\> (#1)",
+            rendered,
+        )
+
+    def test_empty_section(self):
+        self.assertEqual(
+            rn.render_changelog("1.0.0", "2026-01-01", []),
+            "## [1.0.0] - 2026-01-01\n"
+            "\n"
+            "<!-- Write the release summary here. -->\n"
+            "\n"
+            "_No notable changes._\n",
+        )
+
+    def test_breaking_is_prefixed(self):
+        rendered = rn.render_changelog(
+            "1.0.0",
+            "2026-01-01",
+            [entry("feat!: drop v0", "major", "Changed", 4, breaking=True)],
+            summary="Short.",
+        )
+        self.assertIn("- **BREAKING:** feat!: drop v0 (#4)", rendered)
+
+    def test_summary_is_used(self):
+        rendered = rn.render_changelog(
+            "1.0.0",
+            "2026-01-01",
+            [entry("feat: x", "minor", "Added", 1)],
+            summary="First line.\nSecond line.",
+        )
+        self.assertIn("\nFirst line.\nSecond line.\n", rendered)
+
+    def test_existing_human_summary_is_preserved(self):
+        existing = (
+            "# Changelog\n"
+            "\n"
+            "## [1.2.0] - 2026-12-01\n"
+            "\n"
+            "Human prose here\n"
+            "spanning two lines.\n"
+            "\n"
+            "### Added\n"
+            "\n"
+            "- old bullet\n"
+        )
+        summary = rn.summary_from_changelog(existing, "1.2.0")
+        self.assertEqual(summary, "Human prose here\nspanning two lines.")
+        rendered = rn.render_changelog(
+            "1.2.0",
+            "2026-12-15",
+            [entry("feat: x", "minor", "Added", 1)],
+            summary=summary,
+        )
+        self.assertIn("Human prose here\nspanning two lines.", rendered)
+
+    def test_placeholder_comment_is_not_a_summary(self):
+        existing = (
+            "## [1.2.0] - 2026-12-01\n"
+            "\n"
+            "<!-- Write the release summary here. -->\n"
+            "\n"
+            "### Added\n"
+        )
+        self.assertIsNone(rn.summary_from_changelog(existing, "1.2.0"))
+
+    def test_unknown_version_has_no_summary(self):
+        self.assertIsNone(rn.summary_from_changelog("## [9.9.9]\n\nHi\n", "1.2.0"))
+
+
+class ReleaseBodyTests(unittest.TestCase):
+    def test_level_groups_in_major_minor_patch_order(self):
+        rendered = rn.render_release_body(
+            "2.0.0",
+            [
+                entry("fix: p", "patch", "Fixed", 3),
+                entry("feat: m", "minor", "Added", 1),
+                entry("feat!: M", "major", "Changed", 2, breaking=True),
+            ],
+        )
+        self.assertEqual(
+            rendered,
+            "Cartwright v2.0.0\n"
+            "\n"
+            "<!-- Write the release summary here. -->\n"
+            "\n"
+            "## Major\n"
+            "- **BREAKING:** feat!: M (#2)\n"
+            "\n"
+            "## Minor\n"
+            "- feat: m (#1)\n"
+            "\n"
+            "## Patch\n"
+            "- fix: p (#3)\n",
+        )
+
+    def test_none_never_gets_a_group(self):
+        rendered = rn.render_release_body(
+            "1.0.0", [entry("docs: x", "none", "Changed", 5)]
+        )
+        self.assertIn("_No notable changes._", rendered)
+        self.assertNotIn("## None", rendered)
+
+    def test_empty_body(self):
+        self.assertEqual(
+            rn.render_release_body("1.0.0", []),
+            "Cartwright v1.0.0\n"
+            "\n"
+            "<!-- Write the release summary here. -->\n"
+            "\n"
+            "_No notable changes._\n",
+        )
+
+    def test_image_tags_and_digest(self):
+        rendered = rn.render_release_body(
+            "1.2.3",
+            [],
+            image="ghcr.io/o/r-backend",
+            digest="sha256:abc",
+        )
+        self.assertIn(
+            "**Image:** `ghcr.io/o/r-backend:v1.2.3` (also `v1.2`, `latest`)",
+            rendered,
+        )
+        self.assertIn("**Digest:** `sha256:abc`", rendered)
+
+    def test_digest_slot_when_unknown(self):
+        rendered = rn.render_release_body("1.2.3", [], image="ghcr.io/o/r-backend")
+        self.assertIn("**Digest:** _filled at publish_", rendered)
+
+    def test_tag_message_has_no_image_lines(self):
+        rendered = rn.render_release_body(
+            "1.2.3", [entry("feat: x", "minor", "Added", 1)]
+        )
+        self.assertNotIn("**Image:**", rendered)
+        self.assertNotIn("**Digest:**", rendered)
+
+    def test_pr_title_with_markdown_is_escaped(self):
+        rendered = rn.render_release_body(
+            "1.0.0",
+            [entry("feat: add *bold* and [link](x)", "minor", "Added", 3)],
+            summary="Short.",
+        )
+        self.assertIn("- feat: add \\*bold\\* and \\[link\\](x) (#3)", rendered)
+
+    def test_pr_number_is_appended(self):
+        rendered = rn.render_release_body(
+            "1.0.0", [entry("fix: x", "patch", "Fixed", 42)], summary="Short."
+        )
+        self.assertIn("- fix: x (#42)", rendered)
+
+
+class LoadPrsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "prs.json"
+
+    def test_reads_gh_shape_with_merge_commit_object(self):
+        self.path.write_text(
+            json.dumps(
+                [
+                    {
+                        "number": 3,
+                        "title": "feat: x",
+                        "body": "Release-Level: minor",
+                        "mergeCommit": {"oid": MERGE_SHA},
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        prs = rn.load_prs(self.path)
+        self.assertEqual(prs[0].merge_commit, MERGE_SHA)
+        self.assertEqual(prs[0].number, 3)
+
+    def test_non_array_is_an_error(self):
+        self.path.write_text("{}", encoding="utf-8")
+        with self.assertRaises(rn.NotesError):
+            rn.load_prs(self.path)
+
+    def test_invalid_json_is_an_error(self):
+        self.path.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(rn.NotesError):
+            rn.load_prs(self.path)
+
+
+class GitIntegrationTests(unittest.TestCase):
+    """A throwaway repository pins the range and the merge annotation."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.git("init", "--initial-branch=main")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.com")
+
+    def git(self, *args: str) -> str:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=self.root,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout
+
+    def commit(self, message: str, filename: str) -> None:
+        (self.root / filename).write_text(message, encoding="utf-8")
+        self.git("add", filename)
+        self.git("commit", "-m", message)
+
+    def test_range_starts_at_the_last_tag(self):
+        self.commit("feat: one", "one.txt")
+        self.git("tag", "-a", "v1.0.0", "-m", "v1.0.0")
+        self.commit("fix: two", "two.txt")
+        self.assertEqual(rn.last_tag("HEAD", self.root), "v1.0.0")
+        commits, _merges = rn.collect_commits("v1.0.0", "HEAD", self.root)
+        self.assertEqual([c.subject for c in commits], ["fix: two"])
+
+    def test_merge_commit_annotates_pr_commits(self):
+        self.commit("feat: base", "base.txt")
+        self.git("tag", "-a", "v1.0.0", "-m", "v1.0.0")
+        self.git("checkout", "-b", "agent/topic")
+        self.commit("fix: branch work", "branch.txt")
+        self.git("checkout", "main")
+        self.git(
+            "merge",
+            "--no-ff",
+            "agent/topic",
+            "-m",
+            "Merge pull request #42 from boredompeaks/agent/topic",
+        )
+        commits, merge_shas = rn.collect_commits("v1.0.0", "HEAD", self.root)
+        self.assertEqual([c.pr for c in commits], [42])
+        self.assertEqual(len(merge_shas), 1)
+
+    def test_cli_renders_and_strict_refuses_missing_level(self):
+        self.commit("feat: one", "one.txt")
+        self.git("tag", "-a", "v1.0.0", "-m", "v1.0.0")
+        self.commit("fix: two", "two.txt")
+        args = [
+            "changelog",
+            "--version",
+            "1.1.0",
+            "--date",
+            "2026-01-01",
+            "--repo-root",
+            str(self.root),
+        ]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(rn.main(args), 0)
+        self.assertIn("- fix: two", out.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rn.main([*args, "--strict"]), 1)
+
+    def test_invalid_version_is_usage_error(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rn.main(["release-body", "--version", "1.2"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
