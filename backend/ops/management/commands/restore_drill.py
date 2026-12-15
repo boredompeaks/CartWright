@@ -13,7 +13,9 @@ fails when an archive is truncated, and it is the one the issue asks for.
 """
 
 import os
+import secrets
 import tempfile
+import time
 from pathlib import Path
 
 from django.apps import apps
@@ -506,9 +508,6 @@ class Command(BaseCommand):
     @staticmethod
     def _drill_stamp(dump):
         """A filesystem-safe, collision-free stamp for this run's target name."""
-        import secrets
-        import time
-
         return (
             f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{secrets.token_hex(3)}"
         )

@@ -19,7 +19,7 @@ DEFAULT_SITE_LOCALE = "en-us"
 
 
 class SiteSettings(models.Model):
-    """Singleton store configuration, edited in the admin and served to the frontend via GET /api/settings/."""
+    """Singleton store configuration, edited in the admin and served to the frontend via GET /api/v1/store/config/."""
 
     # Blank is a real state ("no override"): the storefront keeps its env
     # fallback.

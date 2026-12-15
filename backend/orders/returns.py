@@ -31,7 +31,14 @@ from django.utils import timezone
 
 from common import notifications
 from common.models import AuditEvent
-from common.money import quantize_money
+from common.money import (
+    DEFAULT_CURRENCY_EXPONENT,
+    StorageInexactError,
+    currency_exponent,
+    is_exact_minor_units,
+    quantize_for_storage,
+    quantize_money,
+)
 from common.permissions import user_has_capability
 
 from .models import (
@@ -344,15 +351,57 @@ def refund_due_for_return(return_request):
             )
         return True
 
+    # Eligibility and settled balance decide "no money due" BEFORE the
+    # computed gross is exactness-checked: an uncaptured (COD) order or a
+    # balance already fully refunded elsewhere approves without a refund
+    # even when the gross would be inexact in the order currency (the
+    # seam is never asked, so no exactness question arises). Only money
+    # actually due can be refused for inexactness.
+    if order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES:
+        return False
+    if settled <= 0:
+        return False
+
     # Zero-priced lines owe no money; the seam refuses a zero amount, so
     # approval takes the no-refund path instead of dead-ending requested.
     lines_amount = refund_amount_for_return(return_request)
-    if lines_amount is not None and lines_amount == 0:
-        return False
+    return not (lines_amount is not None and lines_amount == 0)
 
-    if order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES:
-        return False
-    return settled > 0
+
+def _exact_return_amount(gross, currency):
+    """Quantize a computed return gross for ``currency``, or refuse it.
+
+    Mirrors the refund seam's parse rule: exact in the currency's minor
+    units and in (10, 2) storage, or refused before any money moves. A
+    2-dp currency keeps the existing HALF_EVEN allocation rounding (the
+    discount pro-rata above can land between paise); non-2-dp currencies
+    get no rounding. Zero gross stays zero: callers treat it as no money
+    due, and the seam is never asked for it.
+    """
+    if currency is None:
+        return quantize_money(gross)
+    code = str(currency).strip().upper()
+    exponent = currency_exponent(currency)
+    if exponent is None:
+        raise RefundRefused(
+            f"Return refund currency {code} has no minor unit", code="invalid"
+        )
+    if exponent != DEFAULT_CURRENCY_EXPONENT and not is_exact_minor_units(
+        gross, currency
+    ):
+        raise RefundRefused(
+            f"Return refund of {gross} {code} is not an exact number "
+            f"of {code} minor units",
+            code="invalid",
+        )
+    try:
+        return quantize_for_storage(gross, currency)
+    except StorageInexactError:
+        raise RefundRefused(
+            f"Return refund of {gross} {code} is not exactly representable "
+            "in the store's 2-decimal money columns",
+            code="invalid",
+        ) from None
 
 
 def refund_amount_for_return(return_request):
@@ -375,7 +424,10 @@ def refund_amount_for_return(return_request):
     still validates the amount against the refundable balance; nothing
     here copies its money rules. A partial return of zero-priced lines
     asks for ``0.00``, which callers treat as no money due (the seam
-    refuses zero amounts outright).
+    refuses zero amounts outright). A computed gross that is not exact
+    in both the order currency's minor units and (10, 2) storage raises
+    :class:`RefundRefused` instead of returning an amount: the approval
+    hook surfaces it and no money moves.
     """
     lines = list(return_request.lines.select_related("order_item"))
     if not lines:
@@ -416,7 +468,7 @@ def refund_amount_for_return(return_request):
     discount = order.discount_amount if order is not None else Decimal("0.00")
     if merchandise > 0:
         gross = gross * (merchandise - discount) / merchandise
-    amount = quantize_money(gross)
+    amount = _exact_return_amount(gross, order.currency if order is not None else None)
     if order is None:
         return amount
     # PR182-delta2/delta3: cap at settled balance; pending holds block at the seam.
