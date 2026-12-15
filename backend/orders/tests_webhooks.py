@@ -4598,11 +4598,14 @@ class BareRefundHealingTests(WebhookTestCase):
             "drain_recorded_refunds: examined 5 recorded refund(s); "
             "booked 1; unbound 2; failed 2.",
         )
-        for event_id in ("evt_DRAIN_FAIL", "evt_DRAIN_FAIL2"):
-            self.assertIn(
-                f"recorded refund reconcile failed for event {event_id}; continuing",
-                "\n".join(logs.output),
-            )
+        self.assertEqual(
+            [record.getMessage() for record in logs.records],
+            [
+                "recorded refund reconcile failed for event evt_DRAIN_FAIL; continuing",
+                "recorded refund reconcile failed for event evt_DRAIN_FAIL2; "
+                "continuing",
+            ],
+        )
         self._assert_healed(order)
 
     def test_a_replayed_refund_keeps_one_ledger_row(self):
