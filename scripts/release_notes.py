@@ -103,6 +103,10 @@ class Commit:
     subject: str
     body: str = ""
     pr: int | None = None
+    # PR303-devin-delta3: a merge marker proves a PR merged (and whether the
+    # merge added content of its own); it never renders a bullet by itself.
+    merge: bool = False
+    own_change: bool = False
 
 
 @dataclass(frozen=True)
@@ -277,7 +281,14 @@ def collect_entries(
     # change, and `attributed` is the SHA map both passes dedupe through.
     attributed: dict[str, int] = {}
     owned: dict[int, set[str]] = {}
+    merge_prs: set[int] = set()
+    merge_only: set[int] = set()
     for commit in commits:
+        if commit.merge:
+            merge_prs.add(commit.pr)
+            if commit.own_change:
+                merge_only.add(commit.pr)
+            continue
         if commit.pr is not None:
             owned.setdefault(commit.pr, set()).add(commit.sha)
         original = by_merge_sha.get(commit.sha)
@@ -311,10 +322,15 @@ def collect_entries(
             # PR303-devin: the merge commit is already rendered under the PR
             # that really owns it; a stale duplicate record adds nothing.
             continue
-        claimed = owned.get(pr.number)
-        if claimed and all(attributed.get(sha) != pr.number for sha in claimed):
-            # PR303-devin: every commit this merge brought is rendered as
-            # another PR - it promoted them, it is not a change of its own.
+        claimed = owned.get(pr.number, set())
+        if (
+            pr.number not in merge_only
+            and not any(attributed.get(sha) == pr.number for sha in claimed)
+            and (claimed or pr.number in merge_prs)
+        ):
+            # PR303-devin: nothing this PR brought renders as this PR. For a
+            # merge (even one with no in-range commits left) that means it is
+            # a pure promotion - unless its resolution content is in range.
             continue
         entries[key] = _entry_from(
             title=pr.title,
@@ -505,7 +521,7 @@ def last_tag(to: str, repo_root: Path) -> str | None:
     return output or None
 
 
-def _merge_carries_own_change(sha: str, repo_root: Path) -> bool:
+def _merge_carries_own_change(sha: str, since: str | None, repo_root: Path) -> bool:
     """Whether ``sha`` or a merge it promoted added content no parent has.
 
     A conflict resolution lives only in the merge commit: it is in neither
@@ -517,10 +533,14 @@ def _merge_carries_own_change(sha: str, repo_root: Path) -> bool:
     A resolution can also be superseded later in the same branch: the merge
     tree then equals its first parent's and the promotion contributes
     nothing net, no matter what a nested merge resolved on the way.
+
+    ``since`` bounds the nested walk to the requested range: a resolution
+    older than the baseline is already part of it, not this release's change.
     """
     if not _git(["diff", "--name-only", f"{sha}^1", sha], repo_root).strip():
         return False
-    history = _git(["rev-list", "--merges", f"{sha}^2", "--not", f"{sha}^1"], repo_root)
+    excluded = [f"{sha}^1", *([since] if since else [])]
+    history = _git(["rev-list", "--merges", f"{sha}^2", "--not", *excluded], repo_root)
     for merge_sha in [sha, *history.split()]:
         if _git(
             ["show", "--cc", "--format=", merge_sha], repo_root, check=False
@@ -558,7 +578,7 @@ def collect_commits(
         sha, subject, body = record.split("\x1f", 2)
         commits.append(Commit(sha=sha, subject=subject, body=body.strip()))
     merge_shas: list[str] = []
-    merge_only: list[Commit] = []
+    merge_markers: list[Commit] = []
     pr_by_sha: dict[str, int] = {}
     merges = _git(["log", "--merges", "--format=%H%x1f%P%x1f%s", range_spec], repo_root)
     for line in merges.splitlines():
@@ -575,12 +595,20 @@ def collect_commits(
         )
         for owned_sha in owned.split():
             pr_by_sha[owned_sha] = number
-        if _merge_carries_own_change(sha, repo_root):
-            # PR303-devin-delta1: the resolution is this PR's change even
-            # though no non-merge commit carries it.
-            merge_only.append(Commit(sha=sha, subject=subject, pr=number))
+        # PR303-devin-delta3: the marker lets collect_entries tell a merge PR
+        # from a metadata-only squash PR with no in-range commit left, and
+        # own_change keeps a resolution that is still in range.
+        merge_markers.append(
+            Commit(
+                sha=sha,
+                subject=subject,
+                pr=number,
+                merge=True,
+                own_change=_merge_carries_own_change(sha, since, repo_root),
+            )
+        )
     annotated = [replace(commit, pr=pr_by_sha.get(commit.sha)) for commit in commits]
-    annotated.extend(merge_only)
+    annotated.extend(merge_markers)
     range_shas = tuple(commit.sha for commit in commits) + tuple(merge_shas)
     return annotated, range_shas
 

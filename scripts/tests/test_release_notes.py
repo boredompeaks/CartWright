@@ -607,7 +607,9 @@ class GitIntegrationTests(unittest.TestCase):
             "Merge pull request #42 from boredompeaks/agent/topic",
         )
         commits, range_shas = rn.collect_commits("v1.0.0", "HEAD", self.root)
-        self.assertEqual([c.pr for c in commits], [42])
+        # PR303-devin-delta3: merge markers carry the PR too; the change is
+        # the non-marker commit.
+        self.assertEqual([c.pr for c in commits if not c.merge], [42])
         merge = self.git("rev-parse", "HEAD").strip()
         self.assertIn(merge, range_shas)
         self.assertIn(commits[0].sha, range_shas)
@@ -807,6 +809,105 @@ class GitIntegrationTests(unittest.TestCase):
         for number in (42, 50, 51):
             self.assertEqual(rendered.count(f"(#{number})"), 1)
         self.assertEqual(rendered.count("\n- "), 3)
+
+    def test_pre_baseline_resolution_is_not_rendered(self):
+        # PR303-devin-delta3: the release baseline tag sits on a resolution
+        # merge. A later promotion walks that merge in M^2 --not M^1, but it
+        # is outside --since, so it is not this release's change: no #100.
+        (self.root / "f.txt").write_text("l0\n", encoding="utf-8")
+        self.git("add", "f.txt")
+        self.git("commit", "-m", "chore: base")
+        self.git("tag", "-a", "v1.0.0", "-m", "v1.0.0")
+
+        (self.root / "f.txt").write_text("main1\n", encoding="utf-8")
+        self.git("commit", "-am", "fix: main one (#50)")
+        main_one = self.git("rev-parse", "HEAD").strip()
+
+        self.git("checkout", "-b", "integration", "v1.0.0")
+        (self.root / "f.txt").write_text("int\n", encoding="utf-8")
+        self.git("commit", "-am", "fix: int (#42)")
+        int_change = self.git("rev-parse", "HEAD").strip()
+
+        # The resolution merge is the release baseline: everything before it
+        # is already released.
+        subprocess.run(
+            ["git", "merge", "main"], cwd=self.root, capture_output=True, check=False
+        )
+        (self.root / "f.txt").write_text("res\n", encoding="utf-8")
+        self.git("add", "f.txt")
+        self.git("commit", "--no-edit")
+        self.git("tag", "-a", "v1.1.0-rc.1", "-m", "v1.1.0-rc.1")
+
+        self.git("checkout", "main")
+        (self.root / "g.txt").write_text("squash\n", encoding="utf-8")
+        self.git("add", "g.txt")
+        self.git("commit", "-m", "feat: squash work (#60)")
+        squash = self.git("rev-parse", "HEAD").strip()
+
+        self.git("checkout", "integration")
+        self.git(
+            "merge",
+            "main",
+            "-m",
+            "Merge branch 'main' into integration",
+        )
+        self.git("checkout", "main")
+        self.git(
+            "merge",
+            "--no-ff",
+            "integration",
+            "-m",
+            "Merge pull request #100 from boredompeaks/integration",
+        )
+        promotion = self.git("rev-parse", "HEAD").strip()
+        prs = self.root / "prs.json"
+        prs.write_text(
+            json.dumps(
+                [
+                    {
+                        "number": number,
+                        "title": title,
+                        "body": "Release-Level: patch",
+                        "mergeCommit": {"oid": sha},
+                    }
+                    for number, title, sha in (
+                        (42, "fix: int", int_change),
+                        (50, "fix: main one", main_one),
+                        (60, "feat: squash work", squash),
+                        (100, "Promotion: baseline", promotion),
+                    )
+                ]
+            ),
+            encoding="utf-8",
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(
+                rn.main(
+                    [
+                        "changelog",
+                        "--version",
+                        "1.1.0",
+                        "--date",
+                        "2026-01-01",
+                        "--since",
+                        "v1.1.0-rc.1",
+                        "--to",
+                        "HEAD",
+                        "--repo-root",
+                        str(self.root),
+                        "--prs",
+                        str(prs),
+                    ]
+                ),
+                0,
+            )
+        rendered = out.getvalue()
+        self.assertNotIn("(#100)", rendered)
+        self.assertNotIn("(#42)", rendered)
+        self.assertNotIn("(#50)", rendered)
+        self.assertEqual(rendered.count("(#60)"), 1)
+        self.assertEqual(rendered.count("\n- "), 1)
 
     def test_version_file_is_never_touched(self):
         version_file = self.root / "VERSION"
