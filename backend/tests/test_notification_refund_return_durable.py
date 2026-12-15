@@ -25,6 +25,7 @@ from django.utils import timezone
 from common import notifications
 from common.models import AuditEvent, NotificationIntent, NotificationOutbox
 from common.testing import ApiTestCase
+from ops import alerts
 from orders.events import notify_transition
 from orders.models import Order, Refund, ReturnRequest
 from orders.refunds import _Reservation, _settle_refund
@@ -294,7 +295,7 @@ class DurableIntentReplayTests(ApiTestCase):
             self.assertEqual(row.attempts, 1)
             self.assertTrue(row.last_error.startswith("NotificationPayloadError:"))
         self.assertEqual(NotificationOutbox.objects.count(), 0)
-        with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+        with mock.patch.object(alerts, "notify_background_job_failure") as alert:
             results = [
                 notifications.replay_pending_notification_intents() for _ in range(3)
             ]
@@ -342,7 +343,7 @@ class DurableIntentReplayTests(ApiTestCase):
                 AuditEvent.EventType.ORDER_PAID,
                 {"order": order, "note": "z" * 201},
             )
-            with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+            with mock.patch.object(alerts, "notify_background_job_failure") as alert:
                 with self.captureOnCommitCallbacks(execute=True):
                     result = notifications.replay_pending_notification_intents()
             self.assertEqual(result.dead, 1)
@@ -405,7 +406,7 @@ class DurableIntentReplayTests(ApiTestCase):
         with mock.patch.object(
             notifications, "enqueue", side_effect=RuntimeError("still down")
         ) as enqueue:
-            with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+            with mock.patch.object(alerts, "notify_background_job_failure") as alert:
                 with self.captureOnCommitCallbacks(execute=True):
                     with self.assertLogs("common.notifications", level="ERROR") as logs:
                         result = notifications.replay_pending_notification_intents()
@@ -458,7 +459,7 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertEqual(intent.attempts, 5)
         self.assertEqual(NotificationOutbox.objects.count(), 1)
         with mock.patch.object(notifications, "enqueue") as enqueue:
-            with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+            with mock.patch.object(alerts, "notify_background_job_failure") as alert:
                 result = notifications.replay_pending_notification_intents()
         self.assertEqual((result.examined, result.delivered, result.dead), (1, 1, 0))
         self.assertEqual(enqueue.call_count, 0)
@@ -489,7 +490,7 @@ class DurableIntentReplayTests(ApiTestCase):
         notifications.enqueue(str(AuditEvent.EventType.ORDER_SHIPPED), {"order": order})
         self.assertEqual(NotificationOutbox.objects.count(), 1)
         with mock.patch.object(notifications, "enqueue") as enqueue:
-            with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+            with mock.patch.object(alerts, "notify_background_job_failure") as alert:
                 result = notifications.replay_pending_notification_intents()
         self.assertEqual((result.examined, result.delivered, result.dead), (1, 1, 0))
         self.assertEqual(enqueue.call_count, 0)
@@ -523,7 +524,7 @@ class DurableIntentReplayTests(ApiTestCase):
         with mock.patch.object(
             notifications, "enqueue", side_effect=RuntimeError("must not run")
         ) as enqueue:
-            with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+            with mock.patch.object(alerts, "notify_background_job_failure") as alert:
                 with self.captureOnCommitCallbacks(execute=True):
                     result = notifications.replay_pending_notification_intents()
         self.assertEqual((result.examined, result.dead), (1, 1))
@@ -567,7 +568,7 @@ class DurableIntentReplayTests(ApiTestCase):
             row_status=NotificationOutbox.Status.DEAD,
             intent_attempts=5,
         )
-        with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+        with mock.patch.object(alerts, "notify_background_job_failure") as alert:
             with self.captureOnCommitCallbacks(execute=True):
                 result = notifications.replay_pending_notification_intents()
         self.assertEqual((result.examined, result.delivered, result.dead), (1, 0, 1))
@@ -587,7 +588,7 @@ class DurableIntentReplayTests(ApiTestCase):
             row_expires_at=timezone.now() - timedelta(minutes=5),
             intent_attempts=5,
         )
-        with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+        with mock.patch.object(alerts, "notify_background_job_failure") as alert:
             with self.captureOnCommitCallbacks(execute=True):
                 result = notifications.replay_pending_notification_intents()
         self.assertEqual((result.examined, result.delivered, result.dead), (1, 0, 1))
@@ -606,7 +607,7 @@ class DurableIntentReplayTests(ApiTestCase):
             row_status=NotificationOutbox.Status.SENT,
             intent_attempts=5,
         )
-        with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+        with mock.patch.object(alerts, "notify_background_job_failure") as alert:
             result = notifications.replay_pending_notification_intents()
         self.assertEqual((result.examined, result.delivered, result.dead), (1, 1, 0))
         intent.refresh_from_db()
@@ -621,7 +622,7 @@ class DurableIntentReplayTests(ApiTestCase):
         _order_obj, row, intent = self._intent_and_row(
             buyer, "DEADDUP", row_status=NotificationOutbox.Status.DEAD
         )
-        with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+        with mock.patch.object(alerts, "notify_background_job_failure") as alert:
             with self.captureOnCommitCallbacks(execute=True):
                 first = notifications.replay_pending_notification_intents()
                 self.assertEqual(

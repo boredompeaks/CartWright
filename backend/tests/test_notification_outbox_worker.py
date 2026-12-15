@@ -27,6 +27,7 @@ from common import notifications
 from common.models import AuditEvent, NotificationOutbox
 from common.notifications import UnresolvableNotification
 from common.testing import ApiTestCase
+from ops import alerts
 from orders.models import Order
 
 ALERT_RECIPIENT = "outbox-oncall@example.com"
@@ -490,7 +491,7 @@ class DrainTruthfulnessTests(OutboxDrainTestCase):
         first = notifications.drain_notifications()
         self.assertEqual((first.sent, first.failed, first.dead), (0, 1, 0))
         NotificationOutbox.objects.filter(pk=row.pk).update(next_attempt_at=past())
-        with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+        with mock.patch.object(alerts, "notify_background_job_failure") as alert:
             second = notifications.drain_notifications()
         self.assertEqual((second.sent, second.failed, second.dead), (0, 0, 1))
         row.refresh_from_db()
