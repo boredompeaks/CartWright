@@ -102,7 +102,15 @@ def validate_version(version):
     # PR284-delta4: the regex alone accepted 1.2.3-0a (packaging rejects it)
     # and 1.2.3-1 (packaging reads it as 1.2.3.post1); validation must agree
     # with the parser pip/setuptools use downstream.
-    if not VERSION_RE.match(version or ""):
+    # `$` also matches before a trailing newline, and packaging strips
+    # surrounding whitespace, so "1.2.3\n" used to pass here and then abort at
+    # the pyproject reparse; whitespace is never part of a version.
+    if not isinstance(version, str) or version != version.strip():
+        raise BumpError(
+            f"invalid version {version!r}: leading/trailing whitespace is "
+            "not part of a version"
+        )
+    if not VERSION_RE.match(version):
         raise BumpError(
             f"invalid version {version!r}: expected MAJOR.MINOR.PATCH with an "
             "optional -prerelease suffix"
@@ -124,17 +132,50 @@ def read_root_version(root):
     path = Path(root) / ROOT_RELATIVE
     if not path.is_file():
         raise BumpError(f"{ROOT_RELATIVE} is missing under {root}")
-    return validate_version(_read_plain(path.read_text(encoding="utf-8")))
+    return validate_version(_read_plain(_read_exact(path, ROOT_RELATIVE)))
+
+
+def _read_exact(path, relative):
+    """Read text without universal-newline translation.
+
+    PR284-delta4: Path.read_text turns a CRLF checkout into "0.1.0\\n", so
+    _read_plain saw canonical text, check passed and apply no-oped while
+    `git tag "v$(cat VERSION)"` failed. Decoding the bytes ourselves keeps a
+    stray CR visible to the validator.
+    """
+    try:
+        return path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise BumpError(f"{relative}: not UTF-8 text ({error})") from error
+
+
+def _read_mirror_source(path, kind, relative):
+    # PR284-delta4: plain VERSION files are judged byte-canonical; structured
+    # mirrors keep universal newlines (their parsers already accept CRLF).
+    if kind == "plain":
+        return _read_exact(path, relative)
+    return path.read_text(encoding="utf-8")
+
+
+# PR284-delta4: the only characters a version line may carry. Anything else
+# (CR, tab, space, NUL, non-ASCII) is non-canonical, not merely "padded".
+_VERSION_LINE_RE = re.compile(r"[0-9A-Za-z.+-]+")
 
 
 def _read_plain(text, relative=ROOT_RELATIVE):
-    # PR284-delta4: exactly one bare version line. Stripping hid padding that
-    # passed check and no-oped apply while `git tag "v$(cat VERSION)"` failed.
-    body = text.removesuffix("\n")
-    if not body or body.split() != [body]:
+    # PR284-delta4: exactly one bare version line, terminated by one LF.
+    # Stripping hid padding that passed check and no-oped apply while
+    # `git tag "v$(cat VERSION)"` failed; a CRLF checkout must fail here too.
+    if not text.endswith("\n") or text.count("\n") != 1:
         raise BumpError(
-            f"{relative}: expected exactly one version line with no "
-            f"surrounding whitespace, got {text!r}"
+            f"{relative}: expected exactly one version line ending in a "
+            f"single LF, got {text!r}"
+        )
+    body = text[:-1]
+    if not _VERSION_LINE_RE.fullmatch(body):
+        raise BumpError(
+            f"{relative}: non-canonical version line (whitespace or control "
+            f"characters), got {text!r}"
         )
     return body
 
@@ -254,7 +295,7 @@ def read_copy_version(root, relative, kind):
     path = Path(root) / relative
     if not path.is_file():
         raise BumpError(f"{relative}: missing file")
-    return read_mirror_text(path.read_text(encoding="utf-8"), kind, relative)
+    return read_mirror_text(_read_mirror_source(path, kind, relative), kind, relative)
 
 
 def find_problems(root, expected=None):
@@ -425,7 +466,7 @@ def apply_version(root, version=None, skip_openapi=False, runner=None):
         path = root / relative
         if not path.is_file():
             raise BumpError(f"{relative}: missing file")
-        original = path.read_text(encoding="utf-8")
+        original = _read_mirror_source(path, kind, relative)
         rewritten[relative] = _rewritten_text(original, kind, relative, target)
         if rewritten[relative] == original:
             del rewritten[relative]

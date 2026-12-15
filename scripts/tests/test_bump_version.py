@@ -406,6 +406,34 @@ class BumpVersionTests(unittest.TestCase):
             with self.subTest(version=good):
                 self.assertEqual(bump_version.validate_version(good), good)
 
+    def test_versions_with_surrounding_whitespace_are_rejected(self):
+        # PR284-delta4: `$` matches before a trailing newline and packaging
+        # strips surrounding whitespace, so "1.2.3\n" passed here and then
+        # aborted at the pyproject reparse; whitespace is not part of a version.
+        for bad in (
+            "1.2.3\n",
+            "1.2.3\r\n",
+            "\n1.2.3",
+            " 1.2.3",
+            "1.2.3 ",
+            "1.2.3\t",
+        ):
+            with self.subTest(version=bad), self.assertRaises(bump_version.BumpError):
+                bump_version.validate_version(bad)
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(
+                bump_version.main(
+                    ["--root", str(self.root), "apply", "--version", "1.2.3\n"]
+                ),
+                2,
+            )
+        self.assertEqual(
+            (self.root / "VERSION").read_text(encoding="utf-8"), f"{OLD}\n"
+        )
+
     def test_every_accepted_version_is_a_prerelease_to_packaging(self):
         # PR284-delta4: accepted means packaging parses it to the same release
         # as a prerelease/final, never a post/dev/local reinterpretation.
@@ -476,6 +504,53 @@ class BumpVersionTests(unittest.TestCase):
             (self.root / "VERSION").read_text(encoding="utf-8"), f"{OLD}\n"
         )
 
+    def test_crlf_root_version_fails_check_and_apply_loudly(self):
+        # PR284-delta4: Path.read_text's universal newlines hid a CRLF
+        # checkout (no .gitattributes), so check exited 0 and apply no-oped
+        # while `git tag "v$(cat VERSION)"` exited 128.
+        (self.root / "VERSION").write_bytes(f"{OLD}\r\n".encode())
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(bump_version.main(["--root", str(self.root), "check"]), 2)
+        self.assertIn("VERSION", stderr.getvalue())
+        with self.assertRaises(bump_version.BumpError):
+            bump_version.apply_version(self.root, skip_openapi=True)
+        self.assertEqual((self.root / "VERSION").read_bytes(), f"{OLD}\r\n".encode())
+
+    def test_noncanonical_root_version_bytes_are_rejected(self):
+        # PR284-delta4: the whole whitespace class, not just the reported
+        # "0.1.0   \n": CRLF (Windows checkout), a lone CR, tab, trailing
+        # space, a missing terminator and a doubled one are all named errors.
+        for label, content in (
+            ("crlf", f"{OLD}\r\n".encode()),
+            ("cr", f"{OLD}\r".encode()),
+            ("tab", f"{OLD}\t\n".encode()),
+            ("trailing-space", f"{OLD} \n".encode()),
+            ("missing-newline", OLD.encode()),
+            ("double-newline", f"{OLD}\n\n".encode()),
+        ):
+            with self.subTest(case=label):
+                root = self.fresh_tree(f"root-bytes-{label}")
+                (root / "VERSION").write_bytes(content)
+                with self.assertRaises(bump_version.BumpError):
+                    bump_version.read_root_version(root)
+
+    def test_crlf_mirror_is_named_and_apply_fails_before_writing(self):
+        # PR284-delta4: the mirror path reads through the same no-translation
+        # helper; a CRLF backend/VERSION is a named problem, never a no-op.
+        target = self.root / "backend" / "VERSION"
+        target.write_bytes(f"{OLD}\r\n".encode())
+        problems = bump_version.find_problems(self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("backend/VERSION", problems[0])
+        with self.assertRaises(bump_version.BumpError):
+            bump_version.apply_version(self.root, version=NEW, skip_openapi=True)
+        self.assertEqual(target.read_bytes(), f"{OLD}\r\n".encode())
+        self.assertEqual((self.root / "VERSION").read_bytes(), f"{OLD}\n".encode())
+
     def test_padded_mirror_version_is_named_by_check(self):
         # PR284-delta4: the same padding in a mirror is a named problem.
         target = self.root / "backend" / "VERSION"
@@ -519,6 +594,27 @@ class BumpVersionTests(unittest.TestCase):
         original = target.read_text(encoding="utf-8")
         with self.assertRaises(bump_version.BumpError):
             bump_version.apply_version(self.root, version=NEW, skip_openapi=True)
+        self.assertEqual(target.read_text(encoding="utf-8"), original)
+
+    def test_pyproject_reparse_guard_rejects_a_rewrite_of_the_wrong_version(self):
+        # PR284-delta4: the line rewriter trusts textual section headers, so a
+        # `[project]` line inside a multiline string redirects it to an
+        # unrelated `version =` line while [project].version stays stale. The
+        # post-rewrite reparse is the only thing that catches that.
+        target = self.root / "cli" / "pyproject.toml"
+        target.write_text(
+            'project.version = "0.1.0"\n'
+            "[tool.x]\n"
+            'description = """\n'
+            "[project]\n"
+            '"""\n'
+            'version = "9.9.9"\n',
+            encoding="utf-8",
+        )
+        original = target.read_text(encoding="utf-8")
+        with self.assertRaises(bump_version.BumpError) as caught:
+            bump_version.apply_version(self.root, version=NEW, skip_openapi=True)
+        self.assertIn("rewrite did not set the target version", str(caught.exception))
         self.assertEqual(target.read_text(encoding="utf-8"), original)
 
     def test_apply_rejects_a_packaging_invalid_version(self):
