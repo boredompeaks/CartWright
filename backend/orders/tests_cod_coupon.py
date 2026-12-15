@@ -104,6 +104,7 @@ class CodCouponDurableHoldTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="CODBLOCK"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="cod-block-prepaid-checkout",
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["error"], LIMIT_ERROR)
@@ -161,6 +162,7 @@ class CodCouponDurableHoldTests(ApiTestCase):
                 "/api/orders/checkout/",
                 self.checkout_payload(coupon_code="CODTWO2", payment_method="cod"),
                 format="json",
+                HTTP_IDEMPOTENCY_KEY=f"cod-two-{username}-checkout",
             )
             self.assertEqual(res.status_code, 201, res.data)
             order_ids.append(res.data["id"])
@@ -173,6 +175,7 @@ class CodCouponDurableHoldTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="CODTWO2", payment_method="cod"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="cod-two-third-checkout",
         )
         self.assertEqual(refused.status_code, 400, refused.data)
 
@@ -197,6 +200,7 @@ class CodCouponDurableHoldTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="CODTWO2", payment_method="cod"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="cod-two-third-checkout",
         )
         self.assertEqual(refused.status_code, 400, refused.data)
 
@@ -242,6 +246,7 @@ class CodCouponDurableHoldTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="PRELAPSE"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="prepaid-after-ttl-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
 
@@ -421,6 +426,7 @@ class CodCouponCollectionCapTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="LEGRAISE", payment_method="cod"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="cod-raise-checkout",
         )
         self.assertEqual(refused.status_code, 400, refused.data)
         self.assertEqual(refused.data["error"], LIMIT_ERROR)
@@ -432,6 +438,7 @@ class CodCouponCollectionCapTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="LEGRAISE", payment_method="cod"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="cod-raise-checkout",
         )
         self.assertEqual(admitted.status_code, 201, admitted.data)
         third = Order.objects.get(id=admitted.data["id"])
@@ -545,7 +552,12 @@ class CodCouponRaceTests(TransactionTestCase):
         def attempt(client):
             try:
                 barrier.wait(timeout=10)
-                response = client.post("/api/orders/checkout/", payload, format="json")
+                response = client.post(
+                    "/api/orders/checkout/",
+                    payload,
+                    format="json",
+                    HTTP_IDEMPOTENCY_KEY="cod-race-checkout",
+                )
                 entry = (response.status_code, dict(response.data))
             except Exception as exc:  # noqa: BLE001 - asserted below
                 entry = ("error", repr(exc))

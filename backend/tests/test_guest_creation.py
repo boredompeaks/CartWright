@@ -56,9 +56,9 @@ class GuestCheckoutCreationTestBase(ApiTestCase):
         path="/api/orders/checkout/",
         **overrides,
     ):
-        headers = {}
-        if key is not None:
-            headers["HTTP_IDEMPOTENCY_KEY"] = key
+        # Checkout requires a key (#122 C3); the default pins one stable
+        # key per test so resubmits collapse like the storefront retry.
+        headers = {"HTTP_IDEMPOTENCY_KEY": key or "guest-creation-checkout"}
         return (client or self.guest).post(
             path,
             self.guest_payload(guest_email=guest_email, **overrides),
@@ -335,6 +335,7 @@ class GuestCheckoutCsrfTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(guest_email=GUEST_EMAIL),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="guest-csrf-checkout",
         )
         self.assertEqual(blocked.status_code, 403, blocked.data)
         self.assertEqual(Order.objects.count(), 0)
@@ -344,6 +345,7 @@ class GuestCheckoutCsrfTests(ApiTestCase):
             self.checkout_payload(guest_email=GUEST_EMAIL),
             format="json",
             HTTP_X_CSRFTOKEN=csrf_token,
+            HTTP_IDEMPOTENCY_KEY="guest-csrf-checkout",
         )
         self.assertEqual(allowed.status_code, 201, allowed.data)
         self.assertIsNone(Order.objects.get().user_id)
