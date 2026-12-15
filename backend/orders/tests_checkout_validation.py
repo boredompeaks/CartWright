@@ -143,8 +143,10 @@ class CheckoutInputValidationTests(ApiTestCase):
         self.assertEqual(response.data["payment_method"], "prepaid")
 
     def test_a_valid_phone_with_separators_is_still_accepted(self):
-        response = self.post_checkout(phone="98765 43210")
-        self.assertEqual(response.status_code, 201, response.data)
+        for phone in ("98765 43210", "98765-43210"):
+            with self.subTest(phone=phone):
+                response = self.post_checkout(phone=phone)
+                self.assertEqual(response.status_code, 201, response.data)
 
     def test_a_valid_punctuated_idempotency_key_is_still_accepted(self):
         response = self.post_checkout(idempotency_key="retry_1.2:checkout-abc")
