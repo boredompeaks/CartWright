@@ -261,13 +261,20 @@ class VersionSyncGateWiringTests(SimpleTestCase):
         self.assertEqual(workflow.count(self.DETECTION), 2)
         self.assertEqual(workflow.count("Detect backend-relevant changes"), 2)
 
-    def test_push_and_pr_paths_include_the_version_files(self):
+    def test_push_paths_keep_the_version_files_but_not_the_storefront_copies(self):
+        # VERSION and cli/** can change alone in a push, so the backend suite
+        # (and the deploy it gates) must still run. The frontend copies are
+        # PR-detected only: deploy.yml releases on a backend-tests push
+        # completion, so triggering there on a lockfile refresh deployed the
+        # backend for a storefront change (PR #284 finding). The detection
+        # above still treats a frontend-only PR as real-gate.
         workflow = read_repo_text(".github/workflows/backend-tests.yml")
-        for trigger in (
-            "VERSION",
-            "cli/**",
-            "frontend/package.json",
-            "frontend/package-lock.json",
-        ):
+        push, pull_request = workflow.split("  push:", 1)[1].split("  pull_request:", 1)
+        for trigger in ("VERSION", "cli/**"):
             with self.subTest(path=trigger):
-                self.assertEqual(workflow.count(f'"{trigger}"'), 2)
+                self.assertEqual(push.count(f'"{trigger}"'), 1)
+                self.assertEqual(pull_request.count(f'"{trigger}"'), 1)
+        for trigger in ("frontend/package.json", "frontend/package-lock.json"):
+            with self.subTest(path=trigger):
+                self.assertNotIn(f'"{trigger}"', push)
+                self.assertEqual(pull_request.count(f'"{trigger}"'), 1)
