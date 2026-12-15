@@ -1663,15 +1663,15 @@ def create_order(request):
     # a missing/blank header is a 400 before any order work, so a keyless
     # request can never create a payable order. The internal dedup
     # helpers below keep their None branches for direct callers.
-    idempotency_key = (request.headers.get(IDEMPOTENCY_KEY_HEADER) or "").strip()
+    raw_key = request.headers.get(IDEMPOTENCY_KEY_HEADER) or ""
 
-    if not idempotency_key:
+    if not raw_key.strip():
         return Response(
             {"error": "Idempotency-Key header is required"},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    if len(idempotency_key) > IDEMPOTENCY_KEY_MAX_LENGTH:
+    if len(raw_key) > IDEMPOTENCY_KEY_MAX_LENGTH:
         return Response(
             {"error": "Idempotency-Key is too long"}, status=status.HTTP_400_BAD_REQUEST
         )
@@ -1679,8 +1679,11 @@ def create_order(request):
     # The key is stored and later replayed by an equality query, so a value
     # carrying controls (NUL crashes PostgreSQL), whitespace or non-ASCII
     # confusables is refused here -- before any DB write -- rather than at
-    # the INSERT/ORM query. See IDEMPOTENCY_KEY_PATTERN.
-    if not IDEMPOTENCY_KEY_PATTERN.fullmatch(idempotency_key):
+    # the INSERT/ORM query. See IDEMPOTENCY_KEY_PATTERN. The allowlist runs
+    # on the header EXACTLY as received: ``str.strip()`` would hide
+    # non-ASCII edge whitespace (e.g. NBSP) that the documented token
+    # forbids, so stripping is used only for the blank check above.
+    if not IDEMPOTENCY_KEY_PATTERN.fullmatch(raw_key):
         return Response(
             {
                 "error": (
@@ -1690,6 +1693,7 @@ def create_order(request):
             },
             status=status.HTTP_400_BAD_REQUEST,
         )
+    idempotency_key = raw_key
 
     # Deadlock retry (#115) wraps the whole placement so each attempt
     # re-resolves and revalidates the cart: a concurrent payment capture
@@ -1701,6 +1705,14 @@ def _place_order(request, idempotency_key):
     """Read and validate the submission, then hand it to the atomic writer."""
 
     body = _object_body(request.data)
+
+    # The storefront validates the TRIMMED pincode but submits the field as
+    # typed (AddressForm), and shipping pricing always normalized it: trim it
+    # once here so the format check, the shipping quote and the persisted
+    # Order.pincode all agree on the same value. A non-string (JSON list,
+    # number) is left untouched for _validate_checkout_payload to refuse.
+    if isinstance(body.get("pincode"), str):
+        body = {**body, "pincode": body["pincode"].strip()}
 
     # [R-1.13] Who this submission belongs to, settled once and reused by
     # every writer below (dedup probe, key binding, the row, the status

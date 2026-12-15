@@ -99,6 +99,16 @@ class CheckoutInputValidationTests(ApiTestCase):
             with self.subTest(value=value):
                 self.assert_refused(self.post_checkout(pincode=value))
 
+    def test_padded_pincode_is_normalized_not_refused(self):
+        # The storefront validates the trimmed value but submits the field as
+        # typed; pricing always normalized it. The trimmed pincode is what is
+        # checked, priced and persisted.
+        for value in (" 400001", "400001 ", " 400001 "):
+            with self.subTest(value=value):
+                response = self.post_checkout(pincode=value)
+                self.assertEqual(response.status_code, 201, response.data)
+                self.assertEqual(response.data["pincode"], "400001")
+
     def test_explicit_null_payment_method_is_refused(self):
         self.assert_refused(self.post_checkout(payment_method=None))
 
@@ -127,6 +137,13 @@ class CheckoutInputValidationTests(ApiTestCase):
 
     def test_idempotency_key_newline_is_refused(self):
         self.assert_refused(self.post_checkout(idempotency_key="dup-a\ndup-b"))
+
+    def test_idempotency_key_edge_whitespace_is_refused(self):
+        # The allowlist runs on the raw header: stripping first would let
+        # non-ASCII edge whitespace (NBSP) through as a clean token.
+        for value in ("checkout-abc\u00a0", " checkout-abc", "checkout-abc "):
+            with self.subTest(value=value):
+                self.assert_refused(self.post_checkout(idempotency_key=value))
 
     def test_idempotency_key_length_is_bounded(self):
         self.assert_refused(self.post_checkout(idempotency_key="x" * 129))
