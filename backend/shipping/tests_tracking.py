@@ -1,4 +1,5 @@
 import json
+import urllib.request
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
@@ -32,6 +33,7 @@ from orders.views.checkout import (
 from orders.views.checkout import (
     GUEST_TOKEN_MAX_LENGTH as ORDERS_TOKEN_MAX_LENGTH,
 )
+from shipping import admin as shipping_admin
 from shipping.models import Shipment, ShipmentEvent, ShippingMethod, ShippingProvider
 from shipping.serializers import ShipmentTrackingSerializer
 from shipping.views import (
@@ -1605,8 +1607,8 @@ class OrderLifecycleSyncTests(ShipmentTestCase):
         order = self._order_in("confirmed")
         shipment = self._parcel(order)
 
-        with patch(
-            "shipping.admin.sync_order_status", side_effect=RuntimeError("boom")
+        with patch.object(
+            shipping_admin, "sync_order_status", side_effect=RuntimeError("boom")
         ):
             with self.assertRaises(RuntimeError):
                 self._advance(shipment, Shipment.Status.DISPATCHED)
@@ -1813,7 +1815,7 @@ class ProviderTrackingUrlTests(ShipmentTestCase):
 
     def test_rendering_the_link_makes_no_network_call(self):
         self.linked()
-        with patch("urllib.request.urlopen") as urlopen:
+        with patch.object(urllib.request, "urlopen") as urlopen:
             self.assertEqual(
                 self.shipment.tracking_url,
                 "https://track.delhivery.com/TRK-401",

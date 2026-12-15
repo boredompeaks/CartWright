@@ -1,4 +1,5 @@
 from django.contrib import admin
+from django.shortcuts import redirect
 
 from common.admin import RoleAwareModelAdmin
 from common.audit import log_mutation, model_field_changes
@@ -44,7 +45,7 @@ class SiteSettingsAdmin(RoleAwareModelAdmin):
                     "<p>The name and mark the storefront shows. A blank name is "
                     "published as blank, and the frontend falls back to its "
                     "configured name; a logo is published to "
-                    "<code>/api/settings/</code> as an absolute URL.</p>"
+                    "<code>/api/v1/store/config/</code> as an absolute URL.</p>"
                 ),
             },
         ),
@@ -91,7 +92,7 @@ class SiteSettingsAdmin(RoleAwareModelAdmin):
                 "fields": ("maintenance_mode",),
                 "description": (
                     "<p><strong>Maintenance mode</strong> publishes "
-                    "<code>maintenance_mode</code> on <code>/api/settings/</code>. "
+                    "<code>maintenance_mode</code> on <code>/api/v1/store/config/</code>. "
                     "The storefront's maintenance page and the gating that sends "
                     "customers to it are SPEC-3-06; this switch only publishes "
                     "the flag.</p>"
@@ -146,8 +147,6 @@ class SiteSettingsAdmin(RoleAwareModelAdmin):
 
     def changelist_view(self, request, extra_context=None):
         # Singleton: send editors straight to the change form.
-        from django.shortcuts import redirect
-
         obj = self.get_queryset(request).first()
         if obj:
             return redirect("admin:ops_sitesettings_change", object_id=str(obj.pk))

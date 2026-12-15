@@ -1388,12 +1388,15 @@ class RestockUnsubscribeTests(ApiTestCase):
         return f"/api/products/{self.product.slug}/restock-notifications/"
 
     def _mailed_credentials(self):
+        # #79 PR4: the mailed link names the v1 store endpoint (the legacy
+        # path stays mounted only for links already in the wild).
         match = re.search(
-            r"/api/products/restock-unsubscribe/"
+            r"/api/v1/store/products/restock-unsubscribe/"
             r"#unsubscribe/(\d+)/([^/\s]+)",
             mail.outbox[-1].body,
         )
         self.assertIsNotNone(match, mail.outbox[-1].body)
+        self.assertNotIn("/api/products/", mail.outbox[-1].body)
         return int(match.group(1)), match.group(2)
 
     def _post(self, preference_id, token, client=None):

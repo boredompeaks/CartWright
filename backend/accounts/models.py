@@ -7,7 +7,7 @@ from accounts.fields import LegacyTolerantEncryptedCharField
 # both enforcement surfaces speak with one voice.
 MFA_ENROLLMENT_REQUIRED = (
     "Multi-factor authentication is mandatory for this account. "
-    "Enroll a device at /api/accounts/mfa/setup/ before signing in."
+    "Enroll a device at /api/v1/account/mfa/setup/ before signing in."
 )
 MFA_CODE_REQUIRED = "Enter your authentication code."
 MFA_CODE_INVALID = "Invalid or expired authentication code."

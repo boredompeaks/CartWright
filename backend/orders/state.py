@@ -103,6 +103,25 @@ FULFILMENT_STATUS_CHOICES = [
     ("fulfilled", "Fulfilled"),
 ]
 
+# The fulfilment dimension moves only along a declared edge, mirroring
+# transition_allowed/payment_transition_allowed (self-transitions stay legal
+# for idempotent replays). unfulfilled -> fulfilled is a declared one-step
+# jump, not two steps: every current writer (bulk/manual fulfil, shipment
+# sync, webhook capture) makes it in one save, and partially_fulfilled is
+# the landing value parcel aggregates will use later (#66 slice 2).
+FULFILMENT_ALLOWED_TRANSITIONS = {
+    "unfulfilled": {"partially_fulfilled", "fulfilled"},
+    "partially_fulfilled": {"fulfilled"},
+    "fulfilled": set(),
+}
+
+
+def fulfilment_transition_allowed(old_fulfilment: str, new_fulfilment: str) -> bool:
+    return new_fulfilment == old_fulfilment or new_fulfilment in (
+        FULFILMENT_ALLOWED_TRANSITIONS.get(old_fulfilment, set())
+    )
+
+
 # COD needs a marker on the order so the machine can branch its preconditions;
 # prepaid is the store's default behavior.
 PAYMENT_METHOD_PREPAID = "prepaid"

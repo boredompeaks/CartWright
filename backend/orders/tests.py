@@ -2553,6 +2553,9 @@ class AdminOrdersApiTests(ApiTestCase):
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(res.data["code"], "conflict")
         self.assertIn("refund", res.data["error"])
+        # #79 PR4: the hint names the canonical v1 admin refund endpoint.
+        self.assertIn("POST /api/v1/admin/orders/<id>/refund/", res.data["error"])
+        self.assertNotIn("/api/admin/orders/", res.data["error"])
         paid.refresh_from_db()
         self.assertEqual(paid.status, "confirmed")
         self.assertIsNone(paid.cancelled_at)
@@ -2574,6 +2577,9 @@ class AdminOrdersApiTests(ApiTestCase):
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(res.data["code"], "conflict")
         self.assertIn("refund", res.data["error"])
+        # #79 PR4: exact v1 hint, never the legacy alias.
+        self.assertIn("POST /api/v1/admin/orders/<id>/refund/", res.data["error"])
+        self.assertNotIn("/api/admin/orders/", res.data["error"])
         held.refresh_from_db()
         self.assertEqual(held.status, "pending")
         self.assertIsNone(held.cancelled_at)
