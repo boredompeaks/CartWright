@@ -62,6 +62,7 @@ from accounts.admin import ADMIN_LOGIN_THROTTLE_MESSAGE, AdminLoginThrottle
 from accounts.models import TOTPDevice
 from accounts.serializers import StorefrontTokenObtainPairSerializer
 from accounts.views import _consume_code
+from common import permissions as common_permissions
 from common import qr, totp
 from common.models import AuditEvent
 from common.permissions import IsPrivilegedRole, is_privileged, requires_mfa
@@ -354,7 +355,9 @@ class MfaRequiredPopulationTests(ApiTestCase):
         users = self.role_users()
         before = self.classification(users)
         narrowed = frozenset(MFA_REQUIRED_CAPABILITIES - {"inventory.adjust"})
-        with mock.patch("common.permissions.MFA_REQUIRED_CAPABILITIES", narrowed):
+        with mock.patch.object(
+            common_permissions, "MFA_REQUIRED_CAPABILITIES", narrowed
+        ):
             after = self.classification(users)
         flipped = {role for role in STAFF_ROLES if before[role] != after[role]}
         self.assertEqual(flipped, {ROLE_INVENTORY})
@@ -367,7 +370,9 @@ class MfaRequiredPopulationTests(ApiTestCase):
         users = self.role_users()
         before = self.classification(users)
         widened = frozenset(MFA_REQUIRED_CAPABILITIES | {"products.publish"})
-        with mock.patch("common.permissions.MFA_REQUIRED_CAPABILITIES", widened):
+        with mock.patch.object(
+            common_permissions, "MFA_REQUIRED_CAPABILITIES", widened
+        ):
             after = self.classification(users)
         flipped = {role for role in STAFF_ROLES if before[role] != after[role]}
         self.assertEqual(flipped, {ROLE_CATALOGUE})
@@ -383,7 +388,7 @@ class MfaRequiredPopulationTests(ApiTestCase):
         widened["refunds.create"] = CAPABILITY_ROLES["refunds.create"] | {
             ROLE_CATALOGUE
         }
-        with mock.patch("common.permissions.CAPABILITY_ROLES", widened):
+        with mock.patch.object(common_permissions, "CAPABILITY_ROLES", widened):
             self.assertTrue(requires_mfa(users[ROLE_CATALOGUE]))
         self.assertFalse(requires_mfa(users[ROLE_CATALOGUE]))
 
@@ -1408,13 +1413,13 @@ class MfaTrustDeviceTests(ApiTestCase):
     def test_a_marker_signed_before_the_ttl_is_refused(self):
         self.grant()
         stale = totp.now() - (settings.MFA_TRUST_DAYS + 1) * mfa_trust.SECONDS_PER_DAY
-        with mock.patch("django.core.signing.time.time", return_value=stale):
+        with mock.patch.object(signing.time, "time", return_value=stale):
             cookie = signing.dumps(
                 {"user": self.boss.pk, "device": self.device.pk},
                 salt=mfa_trust.TRUST_SALT,
             )
         self.client.cookies[settings.MFA_TRUST_COOKIE_NAME] = cookie
-        with mock.patch("django.core.signing.time.time", return_value=totp.now()):
+        with mock.patch.object(signing.time, "time", return_value=totp.now()):
             self.challenge(self.login())
 
     def test_the_marker_cookie_is_locked_down(self):

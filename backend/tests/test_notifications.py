@@ -179,8 +179,8 @@ class DispatchTests(ApiTestCase):
 
     def test_send_failure_is_logged_and_swallowed(self):
         order = _make_order(self.make_user("notifyfail"))
-        with mock.patch(
-            "common.notifications.send_email", side_effect=Exception("smtp down")
+        with mock.patch.object(
+            notifications, "send_email", side_effect=Exception("smtp down")
         ):
             with self.assertLogs("common.notifications", level="ERROR") as logs:
                 notifications.dispatch(
@@ -292,8 +292,8 @@ class PostCommitDispatchTests(ApiTestCase):
 
     def test_post_commit_send_failure_is_logged_and_swallowed(self):
         order = _make_order(self.make_user("postcommitfail"))
-        with mock.patch(
-            "common.notifications.send_email", side_effect=Exception("smtp down")
+        with mock.patch.object(
+            notifications, "send_email", side_effect=Exception("smtp down")
         ):
             with self.assertLogs("common.notifications", level="ERROR") as logs:
                 with self.captureOnCommitCallbacks(execute=True):

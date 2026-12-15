@@ -1,5 +1,6 @@
 import os
 import re
+import smtplib
 import subprocess
 import sys
 import tempfile
@@ -415,7 +416,7 @@ _SMTP_PROBE_ENV = {
 
 class SmtpTimeoutReachesTheSocketTests(SimpleTestCase):
     def _send_once(self):
-        with mock.patch("smtplib.SMTP") as smtp:
+        with mock.patch.object(smtplib, "SMTP") as smtp:
             smtp.return_value.ehlo.return_value = (250, b"ok")
             smtp.return_value.sendmail.return_value = {}
             send_mail(

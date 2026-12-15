@@ -8,9 +8,11 @@ from django.core.cache import cache, caches
 from django.test import override_settings, tag
 from django.utils import timezone
 
+from common import notifications
 from common.models import AuditEvent
 from common.testing import ApiTestCase, extract_link_params
 from ops import alerts
+from ops import views as ops_views
 from ops.services import check_stock_alerts
 
 
@@ -28,8 +30,9 @@ def _seed_failures(count, minutes_ago=1):
         marker = f"seed-{now.timestamp()}-{i}"
         # The trail is append-only, so backdate at insert time through the
         # auto_now_add clock rather than rewriting the row afterwards.
-        with mock.patch(
-            "django.db.models.fields.timezone.now",
+        with mock.patch.object(
+            timezone,
+            "now",
             return_value=now - timedelta(minutes=minutes_ago),
         ):
             AuditEvent.record("payment.signature_rejected", detail={"seeded": marker})
@@ -188,7 +191,7 @@ class PaymentFailureSpikeTests(ApiTestCase):
 
     def test_no_recipients_skips_the_spike_query_entirely(self):
         _clear_cooldowns()
-        with mock.patch("common.models.AuditEvent.objects.filter") as filter_mock:
+        with mock.patch.object(AuditEvent.objects, "filter") as filter_mock:
             self.assertFalse(alerts.check_payment_failure_spike())
         filter_mock.assert_not_called()
         self.assertEqual(len(mail.outbox), 0)
@@ -220,7 +223,7 @@ class SpikeDashboardWiringTests(ApiTestCase):
 
     def test_dashboard_with_no_recipients_skips_the_spike_query(self):
         _clear_cooldowns()
-        with mock.patch("common.models.AuditEvent.objects.filter") as filter_mock:
+        with mock.patch.object(AuditEvent.objects, "filter") as filter_mock:
             res = self.client.get("/admin/dashboard/")
         self.assertEqual(res.status_code, 200)
         filter_mock.assert_not_called()
@@ -278,7 +281,7 @@ class IntegrationOutageAlertTests(ApiTestCase):
         }
         with alert_recipients("staff@x.com"):
             _clear_cooldowns()
-            with mock.patch("ops.views.get_health", return_value=degraded):
+            with mock.patch.object(ops_views, "get_health", return_value=degraded):
                 res = self.client.get("/health/")
         self.assertEqual(res.status_code, 503)
         self.assertEqual(len(mail.outbox), 1)
@@ -298,8 +301,9 @@ class SendFailureContractTests(ApiTestCase):
     def test_send_failure_is_logged_and_swallowed(self):
         with alert_recipients("staff@x.com"):
             _clear_cooldowns()
-            with mock.patch(
-                "common.notifications.send_email",
+            with mock.patch.object(
+                notifications,
+                "send_email",
                 side_effect=Exception("smtp down"),
             ):
                 with self.assertLogs("ops.alerts", level="ERROR") as logs:
@@ -354,7 +358,7 @@ class SendFailureContractTests(ApiTestCase):
 
         with alert_recipients("down@x.com, up@x.com"):
             _clear_cooldowns()
-            with mock.patch("common.notifications.send_email", side_effect=send_email):
+            with mock.patch.object(notifications, "send_email", side_effect=send_email):
                 with self.assertLogs("ops.alerts", level="ERROR") as logs:
                     sent = alerts.notify_low_stock(
                         [{"id": 1, "name": "Rose Aurum", "stock": 2}]
@@ -366,8 +370,9 @@ class SendFailureContractTests(ApiTestCase):
     def test_all_recipients_failing_reports_false(self):
         with alert_recipients("a@x.com, b@x.com"):
             _clear_cooldowns()
-            with mock.patch(
-                "common.notifications.send_email",
+            with mock.patch.object(
+                notifications,
+                "send_email",
                 side_effect=Exception("smtp down"),
             ):
                 with self.assertLogs("ops.alerts", level="ERROR"):
