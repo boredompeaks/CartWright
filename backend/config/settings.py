@@ -562,6 +562,15 @@ CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS = _env_positive_int(
 NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS = _env_positive_int(
     "NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS", 86400
 )
+# Actual drain cadence (seconds) behind the heartbeat/stale-row expiry in
+# ops.services (PR280-devin): unset or non-positive follows
+# CELERY_BEAT_DRAIN_OUTBOX_SECONDS, which is correct for Celery beat (the
+# five-tick default). Cron deployments running the drain from
+# `* * * * *` MUST set this to their cron period (60) when the Celery
+# interval is shorter, or /health/ 503s between successful drains.
+NOTIFICATION_DRAIN_INTERVAL_SECONDS = _env_int("NOTIFICATION_DRAIN_INTERVAL_SECONDS", 0)
+if NOTIFICATION_DRAIN_INTERVAL_SECONDS < 1:
+    NOTIFICATION_DRAIN_INTERVAL_SECONDS = None
 CELERY_BEAT_PURGE_HOUR = _env_int("CELERY_BEAT_PURGE_HOUR", 3)
 # Layer-D money-path sweeps (#86/#115 residuals, alert-only) are anchored
 # to wall-clock crontabs (below), reusing the daily purge precedent: an
