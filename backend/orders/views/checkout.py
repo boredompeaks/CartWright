@@ -1578,9 +1578,10 @@ _APPLY_COUPON_REQUEST = inline_serializer(
             name=IDEMPOTENCY_KEY_HEADER,
             type=str,
             location=OpenApiParameter.HEADER,
-            required=False,
-            description="Optional submission key (max 128 chars); a retry "
-            "with the same key collapses onto the order it placed.",
+            required=True,
+            description="Required submission key (max 128 chars); a missing "
+            "or blank key is refused 400, and a retry with the same key "
+            "collapses onto the order it placed.",
         )
     ],
     responses={
