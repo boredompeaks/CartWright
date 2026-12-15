@@ -923,7 +923,13 @@ def enqueue_durable(event_type, context=None, occurrence=None):
         return intents[0]
     for intent in intents:
         try:
-            _attempt_intent(intent, context)
+            # PR271-delta2: the attempt runs in its own savepoint. A
+            # DatabaseError in its outbox SELECT (timeout/cancel/serialization)
+            # aborts the CALLER's transaction, and a money caller would then
+            # roll back a capture the gateway already took; the savepoint
+            # contains it so the failure is recorded and replayed instead.
+            with transaction.atomic():
+                _attempt_intent(intent, context)
         except Exception as exc:
             logger.exception(
                 "notification enqueue failed; intent persisted for replay event=%s",
