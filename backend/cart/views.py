@@ -1,7 +1,12 @@
 from django.db import IntegrityError, transaction
 from django.db.models import F
 from django.views.decorators.csrf import ensure_csrf_cookie
-from rest_framework import status
+from drf_spectacular.utils import (
+    extend_schema,
+    extend_schema_view,
+    inline_serializer,
+)
+from rest_framework import serializers, status
 from rest_framework.decorators import (
     api_view,
     permission_classes,
@@ -12,6 +17,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 
+from config.openapi import ERROR_ENVELOPE_REF
 from orders.views.checkout import validate_redeemable_coupon
 from products.models import ProductVariant, products
 
@@ -100,6 +106,40 @@ def _object_body(data):
 # This GET is the SPA's boot call (the header cart badge runs it on page load),
 # so it issues the csrftoken cookie before the first gated mutation; enforcement
 # itself lives in common.authentication.SessionCartCSRFAuthentication.
+_CART_ADD_REQUEST = inline_serializer(
+    name="CartAddRequest",
+    fields={
+        "product_id": serializers.IntegerField(),
+        "quantity": serializers.IntegerField(required=False, min_value=1),
+        "variant_id": serializers.IntegerField(required=False, allow_null=True),
+    },
+)
+_CART_ITEM_PATCH_REQUEST = inline_serializer(
+    name="CartItemPatchRequest",
+    fields={
+        "quantity": serializers.IntegerField(min_value=1),
+        "variant_id": serializers.IntegerField(required=False, allow_null=True),
+    },
+)
+_CART_COUPON_REQUEST = inline_serializer(
+    name="CartCouponRequest",
+    fields={
+        "code": serializers.CharField(),
+    },
+)
+
+
+@extend_schema_view(
+    get=extend_schema(responses={200: CartSerializer}),
+    post=extend_schema(
+        request=_CART_ADD_REQUEST,
+        responses={
+            201: CartSerializer,
+            400: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+)
 @api_view(["GET", "POST"])
 # Public: the guest cart is session-scoped, not account-scoped.
 @permission_classes([AllowAny])
@@ -322,6 +362,17 @@ def cart_detail(request):
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
+@extend_schema_view(
+    patch=extend_schema(
+        request=_CART_ITEM_PATCH_REQUEST,
+        responses={
+            200: CartSerializer,
+            400: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+    delete=extend_schema(responses={200: CartSerializer, 404: ERROR_ENVELOPE_REF}),
+)
 @api_view(["PATCH", "DELETE"])
 # Public: the guest cart is session-scoped, not account-scoped.
 @permission_classes([AllowAny])
@@ -430,6 +481,17 @@ def cart_item_detail(request, item_id):
         return Response(serializer.data, status=status.HTTP_200_OK)
 
 
+@extend_schema_view(
+    post=extend_schema(
+        request=_CART_COUPON_REQUEST,
+        responses={
+            200: CartSerializer,
+            400: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+    delete=extend_schema(responses={200: CartSerializer, 404: ERROR_ENVELOPE_REF}),
+)
 @api_view(["POST", "DELETE"])
 # Public: the coupon rides the session cart a guest owns.
 @permission_classes([AllowAny])

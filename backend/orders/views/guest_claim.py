@@ -20,7 +20,8 @@ import unicodedata
 
 from django.db import connection, transaction
 from django.utils import timezone
-from rest_framework import status
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers, status
 from rest_framework.decorators import (
     api_view,
     permission_classes,
@@ -34,8 +35,9 @@ from rest_framework.throttling import SimpleRateThrottle
 
 from common import notifications
 from common.models import AuditEvent
+from config.openapi import ERROR_ENVELOPE_REF
 
-from ..access import guest_email_fingerprint, guest_token
+from ..access import GUEST_TOKEN_HEADER, guest_email_fingerprint, guest_token
 from ..models import GuestClaimCode, Order
 from ..serializers import OrderSerializer
 
@@ -114,6 +116,33 @@ def _invalid_claim():
     return Response(dict(_INVALID_CLAIM), status=status.HTTP_400_BAD_REQUEST)
 
 
+_RECOVERY_REQUEST = inline_serializer(
+    name="GuestClaimRecoveryRequest",
+    fields={
+        "email": serializers.EmailField(),
+        "order_number": serializers.CharField(),
+    },
+)
+_RECOVERY_RESPONSE = inline_serializer(
+    name="GuestClaimRecoveryResponse",
+    fields={
+        "message": serializers.CharField(),
+    },
+)
+_CLAIM_REQUEST = inline_serializer(
+    name="GuestClaimRequest",
+    fields={
+        "order_number": serializers.CharField(),
+        "code": serializers.CharField(),
+    },
+)
+
+
+@extend_schema(
+    request=_RECOVERY_REQUEST,
+    auth=[],
+    responses={200: _RECOVERY_RESPONSE},
+)
 @api_view(["POST"])
 # Public: the caller has lost the token, so the inbox is the only credential
 # being proven - and only the order's own guest_email ever receives a code.
@@ -188,6 +217,11 @@ def guest_claim_recovery(request):
     return _uniform_recovery()
 
 
+@extend_schema(
+    request=_CLAIM_REQUEST,
+    auth=[],
+    responses={200: OrderSerializer, 400: ERROR_ENVELOPE_REF},
+)
 @api_view(["POST"])
 # Public: the emailed one-time code is the credential this endpoint presents.
 @permission_classes([AllowAny])
@@ -245,6 +279,24 @@ def guest_claim(request):
     return Response(OrderSerializer(order, context={"include_guest_token": True}).data)
 
 
+@extend_schema(
+    request=None,
+    parameters=[
+        OpenApiParameter(
+            name=GUEST_TOKEN_HEADER,
+            type=str,
+            location=OpenApiParameter.HEADER,
+            required=True,
+            description="The guest token being spent to claim the order into "
+            "the caller's account.",
+        )
+    ],
+    responses={
+        200: OrderSerializer,
+        401: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 # Authenticated: the account session is the credential after conversion, and
 # the presented guest token is spent proving ownership of this one order.

@@ -44,7 +44,7 @@ export const GUEST_TOKEN_HEADER = "X-Guest-Order-Token";
  * one exists so a signed-in customer prices their account cart.
  */
 export function applyCoupon(code: string): Promise<CouponPreview> {
-  return apiFetch<CouponPreview>("/api/orders/apply-coupon/", {
+  return apiFetch<CouponPreview>("/api/v1/store/orders/apply-coupon/", {
     method: "POST",
     body: { code },
     auth: true,
@@ -80,7 +80,7 @@ export async function checkout(
   payload: CheckoutPayload,
   idempotencyKey?: string,
 ): Promise<Order> {
-  const order = await apiFetch<CheckoutResponse>("/api/orders/checkout/", {
+  const order = await apiFetch<CheckoutResponse>("/api/v1/store/orders/checkout/", {
     method: "POST",
     body: payload,
     auth: true,
@@ -94,7 +94,7 @@ export async function checkout(
 
 /** Idempotent per order — safe to call again for a retry of an unpaid order. */
 export function createPayment(orderId: number): Promise<PaymentSession> {
-  return apiFetch<PaymentSession>("/api/orders/payment/", {
+  return apiFetch<PaymentSession>("/api/v1/store/orders/payment/", {
     method: "POST",
     body: { order_id: orderId },
     auth: true,
@@ -114,7 +114,7 @@ export function verifyPayment(payload: {
   razorpay_signature: string;
   order_id: number;
 }): Promise<VerifyResult> {
-  return apiFetch<VerifyResult>("/api/orders/payment/verify/", {
+  return apiFetch<VerifyResult>("/api/v1/store/orders/payment/verify/", {
     method: "POST",
     body: payload,
     auth: true,
@@ -137,7 +137,7 @@ export function fetchOrderHistoryPage(
 ): Promise<OrderHistoryPage> {
   const params = new URLSearchParams({ page: String(page) });
   if (pageSize !== undefined) params.set("page_size", String(pageSize));
-  return apiFetch<OrderHistoryPage>(`/api/orders/?${params}`, { auth: true });
+  return apiFetch<OrderHistoryPage>(`/api/v1/store/orders/?${params}`, { auth: true });
 }
 
 export function fetchOrders(): Promise<OrderRecord[]> {
@@ -149,7 +149,7 @@ export function fetchOrders(): Promise<OrderRecord[]> {
  * distinguish them), 401 when signed out.
  */
 export function fetchOrder(orderId: number): Promise<OrderRecord> {
-  return apiFetch<OrderRecord>(`/api/orders/${orderId}/`, { auth: true });
+  return apiFetch<OrderRecord>(`/api/v1/store/orders/${orderId}/`, { auth: true });
 }
 
 /**
@@ -165,8 +165,8 @@ export async function fetchGuestOrder(orderNumber?: string): Promise<Order> {
   if (!token) throw new ApiError(404, "Order not found");
 
   const path = orderNumber
-    ? `/api/orders/guest/${encodeURIComponent(orderNumber)}/`
-    : "/api/orders/guest/";
+    ? `/api/v1/store/orders/guest/${encodeURIComponent(orderNumber)}/`
+    : "/api/v1/store/orders/guest/";
   const res = await fetch(`${API_BASE}${path}`, {
     method: "GET",
     headers: { [GUEST_TOKEN_HEADER]: token },

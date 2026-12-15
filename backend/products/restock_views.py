@@ -11,7 +11,13 @@ from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import transaction
 from django.http import HttpResponse
-from rest_framework import status
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import (
+    extend_schema,
+    extend_schema_view,
+    inline_serializer,
+)
+from rest_framework import serializers, status
 from rest_framework.decorators import (
     api_view,
     authentication_classes,
@@ -23,6 +29,8 @@ from rest_framework.exceptions import ParseError
 from rest_framework.permissions import AllowAny, BasePermission
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
+
+from config.openapi import ERROR_ENVELOPE_REF
 
 from .models import RestockNotification, products
 from .notifications import preference_id_for_token
@@ -118,10 +126,55 @@ class GuestPairThrottle(ScopedRateThrottle):
         email = _normalize_guest_email(raw)
         ident = self.get_ident(request)
         # Hashed so the cache key never carries the raw address.
-        digest = hashlib.sha256(f"{ident}:{email}".encode("utf-8")).hexdigest()[:32]
+        digest = hashlib.sha256(f"{ident}:{email}".encode()).hexdigest()[:32]
         return self.cache_format % {"scope": self.scope, "ident": digest}
 
 
+_RESTOCK_OPT_IN = inline_serializer(
+    name="RestockOptInResponse",
+    fields={
+        "product_id": serializers.IntegerField(),
+        "slug": serializers.CharField(),
+        "active": serializers.BooleanField(),
+    },
+)
+_RESTOCK_OPT_OUT = inline_serializer(
+    name="RestockOptOutResponse",
+    fields={
+        "active": serializers.BooleanField(),
+    },
+)
+
+
+@extend_schema_view(
+    post=extend_schema(
+        request=inline_serializer(
+            name="RestockNotificationRequest",
+            fields={
+                "email": serializers.EmailField(
+                    required=False,
+                    help_text="Required for a guest opt-in; ignored for "
+                    "an authenticated caller.",
+                ),
+            },
+        ),
+        responses={
+            200: _RESTOCK_OPT_IN,
+            201: _RESTOCK_OPT_IN,
+            202: _RESTOCK_OPT_IN,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+    delete=extend_schema(
+        responses={
+            200: _RESTOCK_OPT_OUT,
+            401: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        }
+    ),
+)
 @api_view(["POST", "DELETE"])
 @permission_classes([IsAuthenticatedOrSubmittedEmail])
 @throttle_classes([ScopedRateThrottle, GuestPairThrottle])
@@ -215,6 +268,29 @@ def _unsubscribe_page():
     )
 
 
+@extend_schema_view(
+    get=extend_schema(
+        auth=[],
+        responses={
+            (200, "text/html"): OpenApiTypes.STR,
+        },
+        description="Serves the HTML confirmation page; mutates nothing.",
+    ),
+    post=extend_schema(
+        auth=[],
+        request=inline_serializer(
+            name="RestockUnsubscribeRequest",
+            fields={
+                "preference_id": serializers.IntegerField(),
+                "token": serializers.CharField(),
+            },
+        ),
+        responses={
+            200: _RESTOCK_OPT_OUT,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+)
 @api_view(["GET", "POST"])
 @authentication_classes([])
 @permission_classes([AllowAny])

@@ -35,7 +35,7 @@ def validate_image_size(image):
         handle.seek(position)
     if size > _max_upload_bytes():
         raise ValidationError(
-            "Image exceeds the maximum upload size of %d MB." % settings.MAX_UPLOAD_MB
+            f"Image exceeds the maximum upload size of {settings.MAX_UPLOAD_MB} MB."
         )
 
 

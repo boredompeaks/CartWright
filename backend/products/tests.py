@@ -1752,13 +1752,13 @@ class StockReservationModelTests(ApiTestCase):
         )
 
     def make_reservation(self, order=None, product=None, **overrides):
-        fields = dict(
-            product=product or self.product,
-            order=order or self.make_order(),
-            owner=self.owner,
-            quantity=1,
-            expires_at=timezone.now() + timedelta(seconds=900),
-        )
+        fields = {
+            "product": product or self.product,
+            "order": order or self.make_order(),
+            "owner": self.owner,
+            "quantity": 1,
+            "expires_at": timezone.now() + timedelta(seconds=900),
+        }
         fields.update(overrides)
         return StockReservation.objects.create(**fields)
 

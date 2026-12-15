@@ -113,14 +113,14 @@ class ApiTestCase(TestCase):
     ):
         from products.models import products
 
-        fields = dict(
-            name=name,
-            description="A fragrance with rose and musk notes.",
-            price=Decimal(price),
-            size=50,
-            stock=stock,
-            category=category,
-        )
+        fields = {
+            "name": name,
+            "description": "A fragrance with rose and musk notes.",
+            "price": Decimal(price),
+            "size": 50,
+            "stock": stock,
+            "category": category,
+        }
         fields.update(overrides)
         product = products.objects.create(**fields)
         # task: T-20261120-003 — test-only bridge: production stays additive
@@ -160,13 +160,13 @@ class ApiTestCase(TestCase):
                 stock=0,
                 category="Floral",
             )
-        fields = dict(
-            product=product,
-            name=name,
-            sku=sku,
-            price=Decimal(price) if price is not None else None,
-            stock=stock,
-        )
+        fields = {
+            "product": product,
+            "name": name,
+            "sku": sku,
+            "price": Decimal(price) if price is not None else None,
+            "stock": stock,
+        }
         fields.update(overrides)
         return ProductVariant.objects.create(**fields)
 
@@ -184,20 +184,20 @@ class ApiTestCase(TestCase):
     ):
         from orders.models import Coupon
 
-        fields = dict(
-            code=code,
-            discount_type=discount_type,
-            discount_value=Decimal(discount_value),
-            minimum_order_amount=Decimal(minimum_order_amount),
-            maximum_discount=Decimal(maximum_discount)
+        fields = {
+            "code": code,
+            "discount_type": discount_type,
+            "discount_value": Decimal(discount_value),
+            "minimum_order_amount": Decimal(minimum_order_amount),
+            "maximum_discount": Decimal(maximum_discount)
             if maximum_discount is not None
             else None,
-            active=active,
-            valid_from=timezone.now() - timedelta(days=1),
-            valid_until=timezone.now() + timedelta(days=1),
-            usage_limit=usage_limit,
-            used_count=used_count,
-        )
+            "active": active,
+            "valid_from": timezone.now() - timedelta(days=1),
+            "valid_until": timezone.now() + timedelta(days=1),
+            "usage_limit": usage_limit,
+            "used_count": used_count,
+        }
         fields.update(overrides)
         return Coupon.objects.create(**fields)
 

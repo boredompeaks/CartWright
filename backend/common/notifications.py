@@ -1301,7 +1301,7 @@ def drain_notifications(batch_size=None, now=None):
 def outbox_status_counts():
     """How many rows sit in each status, grouped in one query; every status is
     present with a zero so "none" cannot look like "not counted"."""
-    counts = {status: 0 for status in NotificationOutbox.Status.values}
+    counts = dict.fromkeys(NotificationOutbox.Status.values, 0)
     for row in NotificationOutbox.objects.values("status").annotate(total=Count("pk")):
         counts[row["status"]] = row["total"]
     return counts
