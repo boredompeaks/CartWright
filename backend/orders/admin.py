@@ -512,9 +512,15 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 obj.refresh_from_db(fields=["payment_status"])
                 if self._status_change_blocked(request, obj, old):
                     return  # abort the save; status unchanged
-        # The fulfilment dimension rides every legal status change; admin never
-        # touches payment_status, which moves only with payment events.
-        obj.fulfilment_status = fulfilment_for_status(obj.status)
+        # The fulfilment dimension rides a STATUS change. A same-status edit
+        # (customer details, notes) must not re-derive it from the legacy map:
+        # since #66 slice 4 a parcel aggregate can leave the row partially
+        # fulfilled, and an unrelated save would promote it to fulfilled.
+        # Manual transitions keep the parcel-less fallback mapping.
+        if not change or old != obj.status:
+            obj.fulfilment_status = fulfilment_for_status(obj.status)
+        else:
+            obj.fulfilment_status = locked.fulfilment_status
         # The transition and its audit row commit together; the explicit block
         # keeps rollback-together local even if a future caller invokes
         # save_model outside the admin's own atomic. Self-transitions are
