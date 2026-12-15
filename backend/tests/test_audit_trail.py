@@ -9,7 +9,7 @@ from rest_framework.throttling import ScopedRateThrottle
 from common.models import AuditEvent
 from common.testing import ApiTestCase, extract_link_params
 from orders.models import Order
-from products.models import StockMovement, products
+from products.models import Product, StockMovement
 
 
 class AuditEventModelTests(ApiTestCase):
@@ -325,7 +325,7 @@ class OrderPaymentTrailTests(ApiTestCase):
         self.razorpay_mock()
         self._start_payment(order_id)
         self.product.refresh_from_db()
-        products.objects.filter(pk=self.product.pk).update(stock=0)
+        Product.objects.filter(pk=self.product.pk).update(stock=0)
         self.product.variants.update(stock=0)
 
         res = self._verify(order_id)

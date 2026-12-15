@@ -22,7 +22,7 @@ core sources must agree at a release; `VERSION` is canonical.
 
 ## SemVer policy
 
-Pre-1.0, so the 0.x rules apply:
+Releases are `MAJOR.MINOR.PATCH`. Until `v1.0.0` ships the 0.x rules apply:
 
 - **PATCH (`0.y.Z`)** - bug fixes, security fixes, docs, internal changes that do
   not change the public API or the meaning of the data model.
@@ -32,8 +32,41 @@ Pre-1.0, so the 0.x rules apply:
 - **MAJOR (`X.0.0`)** - reserved. `1.0.0` means the `/api/v1` contract and the
   order/payment model are stable and the first commercial release ships on it.
 
+From `v1.0.0` on, a level means:
+
+| Level | Meaning |
+|---|---|
+| **major** | breaking `/api/v1` contract; order/payment data-model or money-semantics change; removed env/config/CLI surface; auth-posture break |
+| **minor** | backward-compatible feature (additive endpoint, field or capability) |
+| **patch** | fix, security fix, performance, or behavior-preserving refactor that ships a fix |
+| **none** | non-substantial: docs-only, test-only, CI/tooling or chore with no shipped-behavior change - merged, but no version bump, tag or release page |
+
 Pre-releases: `vX.Y.Z-rc.N` or `-beta.N`. Build metadata is informational and
 never used for ordering; the git SHA goes in the image tag and label.
+
+## Release levels: every PR states one
+
+Every pull request body carries exactly one footer line:
+
+    Release-Level: none | patch | minor | major
+
+The author **proposes** the level, the auditor **verifies** it against the
+diff, and the merger **ratifies** it by merging. `.github/workflows/release-level.yml`
+runs `scripts/pr_release_level.py` on every PR and fails when:
+
+- the line is missing, empty, not one of the four values, or two lines
+  disagree (a commented-out template example does not count);
+- the level is below the **path floor**: a change under `backend/`
+  (excluding tests and docs), `cli/`, `frontend/src/` or `scripts/release*`
+  may not be `none`; docs-, test- and CI-only changes have a floor of `none`;
+- `major` is declared without the owner-applied `semver:major-approved`
+  label.
+
+Automation enforces presence and the floor only - it never guesses a level.
+A level above the floor is allowed (a docs PR may still be judged a patch),
+and the auditor can always ask for a higher one. The floor is what catches
+`none` used to smuggle shipped changes; the level itself remains a human
+decision.
 
 ## Image tags and `:latest`
 
@@ -64,7 +97,8 @@ CARTWRIGHT_IMAGE=ghcr.io/<owner>/<repo>-backend:v0.1.0 docker compose up -d
 ## Release checklist
 
 1. Green `backend-tests` and `secret-scan` on the exact commit.
-2. Decide the bump from the changelog entries since the last tag.
+2. Decide the bump from the merged PRs' `Release-Level:` footers and the
+   changelog entries since the last tag.
 3. Set the version in `VERSION`, `backend/pyproject.toml` and `cli/pyproject.toml`.
 4. Move `[Unreleased]` entries in `CHANGELOG.md` under the new version + date.
 5. Commit `chore(release): vX.Y.Z`, promote through the branch model, merge only

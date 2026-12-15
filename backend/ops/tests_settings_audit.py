@@ -1,5 +1,6 @@
 import base64
 
+from django.contrib.admin.sites import AdminSite
 from django.contrib.auth.models import Group, User
 from django.test import TestCase, tag
 from django.test.client import RequestFactory
@@ -53,6 +54,15 @@ class SiteSettingsAuditTests(TestCase):
             for event in AuditEvent.objects.all()
             if event.detail.get("action") == ACTION
         ]
+
+    def test_admin_fieldset_help_names_the_v1_config_endpoint(self):
+        # #79 PR4: staff-facing admin hints point at the canonical v1 path.
+        admin = SiteSettingsAdmin(SiteSettings, AdminSite())
+        descriptions = " ".join(
+            str(fieldset[1].get("description", "")) for fieldset in admin.fieldsets
+        )
+        self.assertIn("/api/v1/store/config/", descriptions)
+        self.assertNotIn("/api/settings/", descriptions)
 
     def test_change_writes_actor_and_only_changed_fields_diff(self):
         res = self.client.post(

@@ -5,7 +5,7 @@ from django.test import tag
 from cart.models import CartItem
 from common.testing import ApiTestCase
 from orders.models import Order
-from products.models import products as Product
+from products.models import Product
 
 
 @tag("e2e")

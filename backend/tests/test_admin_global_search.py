@@ -82,11 +82,11 @@ class GlobalSearchResultTests(ApiTestCase):
             self.make_product(name=f"Marigold {index}")
         body = search(self.client, "Marigold")
         self.assertEqual(
-            body.count('<li><a href="/admin/products/products/'), RESULTS_PER_MODEL
+            body.count('<li><a href="/admin/products/product/'), RESULTS_PER_MODEL
         )
         self.assertIn(f"Showing the first {RESULTS_PER_MODEL}", body)
         self.assertIn(f"all {RESULTS_PER_MODEL + 3} in Products", body)
-        self.assertIn('href="/admin/products/products/?q=Marigold"', body)
+        self.assertIn('href="/admin/products/product/?q=Marigold"', body)
 
     def test_a_search_with_no_matches_is_a_clean_empty_state(self):
         body = search(self.client, "no-such-thing-anywhere")
@@ -137,7 +137,7 @@ class GlobalSearchCapabilityTests(ApiTestCase):
         self.assertIn(str(self.order), body)
         self.assertIn(self.buyer.username, body)
         self.assertNotIn("<h2>Products (", body)
-        self.assertNotIn("/admin/products/products/", body)
+        self.assertNotIn("/admin/products/product/", body)
 
     def test_a_role_that_may_view_none_of_them_is_refused(self):
         roless = User.objects.create_user(

@@ -66,6 +66,7 @@ backend\venv\Scripts\python.exe scripts\changelog_figures.py check --base <base-
 | Check | What it runs |
 |---|---|
 | `backend-tests` | Django system check, migration-drift check, PostgreSQL suite behind the coverage gate, the certified failure-set gate, the doc-claims and changelog-figure gates, the scripts' own tests — then lint: ruff check, ruff format, pre-commit, mypy |
+| `release-level` | the PR body's `Release-Level:` footer: present, one of `none`/`patch`/`minor`/`major`, at or above the path floor, and `major` only with the owner's `semver:major-approved` label |
 | `secret-scan` | gitleaks on pushes and pull requests |
 | `ghcr-publish` | runs on pushes **and** pull requests to `spec-comp`/`integration`/`feat/add-frontend`/`main` when they touch `backend/**` (which includes `backend/docs/**`, so a backend docs-only change triggers it too), `docker-compose.yml`, `Procfile`, `scripts/**`, or the workflow file itself; every trigger builds the backend image, but the image is published only from push events (`push: ${{ github.event_name != 'pull_request' }}` — a pull request builds without publishing), and a change matching none of those paths (e.g. a frontend-only change or an edit to a root-level doc like this one) skips the run |
 | `frontend-tests` | vitest and the production build; the playwright e2e job self-skips unless explicitly armed |
@@ -80,6 +81,16 @@ Append exactly one row per task to the agent-run table in
 Figures in that row are **printed, not typed**: run
 `python scripts/changelog_figures.py floor --task <id>` (it executes the
 suite with coverage and saves the artifact the changelog gate requires).
+
+## Release level
+
+Every PR body states one `Release-Level:` line (`none`, `patch`, `minor` or
+`major`) - the PR template has the field. The author proposes, the auditor
+verifies, the merger ratifies. `scripts/pr_release_level.py` (run by the
+`release-level` workflow) enforces presence and the path floor: docs-,
+test- and CI-only changes may be `none`, while `backend/` code, `cli/`,
+`frontend/src/` and `scripts/release*` may not; `major` also needs the owner's
+`semver:major-approved` label. See `RELEASING.md`.
 
 ## Commits
 

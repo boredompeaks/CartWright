@@ -16,9 +16,9 @@ from orders.models import Order
 
 TEST_PASSWORD = "S3cure-Passphrase!"
 ORDER_CHANGELIST = "/admin/orders/order/"
-PRODUCT_CHANGELIST = "/admin/products/products/"
+PRODUCT_CHANGELIST = "/admin/products/product/"
 ORDER_SAVE = "/admin/saved-filters/orders/order/save/"
-PRODUCT_SAVE = "/admin/saved-filters/products/products/save/"
+PRODUCT_SAVE = "/admin/saved-filters/products/product/save/"
 
 
 def make_role_user(role, username):
@@ -64,7 +64,7 @@ class SavedFilterBarTests(ApiTestCase):
         orders = self.client.get(ORDER_CHANGELIST)
         self.assertContains(orders, "/admin/saved-filters/orders/order/save/")
         products = self.client.get(PRODUCT_CHANGELIST)
-        self.assertContains(products, "/admin/saved-filters/products/products/save/")
+        self.assertContains(products, "/admin/saved-filters/products/product/save/")
 
     def test_the_delivered_grid_is_untouched_by_the_bar(self):
         product = self.make_product(name="Bar Rose", stock=4)
