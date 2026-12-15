@@ -56,7 +56,11 @@ from .lifecycle import (
 from .maintenance import maintenance_active
 from .models import Order, OrderStatusEvent, PaymentEvent, Refund
 from .provider import get_provider_adapter
-from .refunds import _transition_refund, apply_refund_to_payment
+from .refunds import (
+    _transition_refund,
+    apply_refund_to_payment,
+    run_refund_booked_hooks,
+)
 from .state import (
     CAPTURED_SALE_PAYMENT_STATUSES,
     PAYMENT_CAPTURED,
@@ -1012,6 +1016,11 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
         payment_fields = apply_refund_to_payment(order, now=timezone.now())
         if payment_fields:
             order.save(update_fields=payment_fields)
+        # task: PR299-overreserve -- booking a refund can invalidate a held
+        # intent reserved before it committed; subscribers reconcile it
+        # before this lock is released so no commit point holds
+        # refunded_total + reservations above the captured total.
+        run_refund_booked_hooks(order)
 
 
 def _reconcile_bound_refunds(gateway_payment_id):
@@ -1190,6 +1199,10 @@ def _apply_refunded(event, body):
         payment_fields = apply_refund_to_payment(order, now=timezone.now())
         if payment_fields:
             order.save(update_fields=payment_fields)
+        # task: PR299-overreserve -- the booked refund may have consumed money
+        # an active held intent already promised; subscribers clamp it under
+        # this order lock.
+        run_refund_booked_hooks(order)
         # Issue #110 (Devin #194): webhook-recorded refunds mail too; the
         # gateway id occurrence dedups against the seam's own settlement.
         notifications.enqueue_durable(

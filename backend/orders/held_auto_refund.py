@@ -11,11 +11,15 @@ drives lapsed claimless intents to the sweep/verify path.
 """
 
 import logging
+from decimal import Decimal
 from types import SimpleNamespace
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
+
+from common.money import quantize_money
 
 from .lifecycle import PAYMENT_CAPTURE_HELD, register_lifecycle_hook
 from .models import Order, Refund
@@ -23,8 +27,10 @@ from .refunds import (
     RefundGatewayError,
     RefundRefused,
     _transition_refund,
+    _unrepresented_reserved_total,
     execute_reserved_refund,
     issue_refund,
+    register_refund_booked_hook,
     reserve_refund,
 )
 from .state import CAPTURED_MONEY_PAYMENT_STATUSES
@@ -63,48 +69,109 @@ def _enqueue_safely(order_pk, gateway_payment_id):
 
 
 def _reserve_held_intent(order_pk, gateway_payment_id):
-    """Reserve the held intent only once the refund ledger is proven current.
+    """Reserve the held intent from durable committed state under one lock.
 
-    Devin #299 (oversized held refunds): one transaction under the order
-    lock books every committed recorded refund for this payment
-    (``_reconcile_recorded_refunds``) and only then reserves the remaining
-    balance. A partial refund committed while the capture bind was in
-    flight is therefore already net when the amount is fixed, and any
-    failure (lock timeout, deadlock, reconcile error) rolls the whole thing
-    back -- the caller defers and the 60s heal tick retries this same path,
-    so an unprovable balance never becomes a reservation.
+    task: PR299-overreserve -- a partial refund delivery can commit its bare
+    event after the bind's in-transaction scan but before this reservation.
+    ``reserve_refund`` only counts committed ``Refund`` rows, so the intent
+    would be oversized; the provider then refuses it and the row-derived key
+    makes every retry reuse that amount, stranding the remainder. Booking the
+    recorded refund events under the SAME order lock before reserving makes
+    the amount derive from committed state, and the reconcile commits
+    atomically with the reservation. A deadlocked attempt retries whole; an
+    exhausted one raises before any dispatch, leaving the held stamp for
+    ``reconcile_held_capture_refunds`` (which comes back through here).
     """
-    # Local import: this module is imported by webhooks' dependency chain.
+    from .inventory import with_deadlock_retries
     from .webhooks import _reconcile_recorded_refunds
 
-    key = _key(order_pk, gateway_payment_id)
-    reservation = None
-    failure = None
-    with transaction.atomic():
-        order = Order.objects.select_for_update().get(pk=order_pk)
-        _reconcile_recorded_refunds(order, gateway_payment_id)
-        try:
-            reservation = reserve_refund(
+    def _once():
+        with transaction.atomic():
+            order = Order.objects.select_for_update().filter(pk=order_pk).first()
+            if order is None:
+                raise RefundRefused("Order not found", code="not_found")
+            _reconcile_recorded_refunds(order, gateway_payment_id)
+            # Nested: joins this transaction, and the order row is already
+            # ours, so the balance read sees the reconcile's committed work.
+            return reserve_refund(
                 SimpleNamespace(user=None),
                 order_id=order_pk,
                 reason=REASON,
-                idempotency_key=key,
+                idempotency_key=_key(order_pk, gateway_payment_id),
             )
-        except Exception as exc:
-            # The bookings above are an improvement even when the reserve is
-            # refused or swept: keep them committed, then re-raise so the
-            # caller still defers dispatch.
-            failure = exc
-    if failure is not None:
-        raise failure
-    return reservation
+
+    try:
+        return with_deadlock_retries(_once, attempts=3)
+    except (RefundRefused, ValueError):
+        # The reconcile rode the refused reservation's transaction and rolled
+        # back with it; commit it alone so a booked refund (and the clamp it
+        # drives) is not invisible to the next balance read.
+        from .webhooks import _reconcile_bound_refunds
+
+        try:
+            with_deadlock_retries(_reconcile_bound_refunds, gateway_payment_id)
+        except Exception:
+            logger.critical(
+                "Held-capture reconcile after a refused reservation failed "
+                "for order %s (payment %s).",
+                order_pk,
+                gateway_payment_id,
+                exc_info=True,
+            )
+        raise
 
 
-def _retrying_reserve_held_intent(order_pk, gateway_payment_id):
-    """``_reserve_held_intent`` under the money-path deadlock retry."""
-    from .inventory import with_deadlock_retries
+def reconcile_held_intent(order):
+    """Clamp an untouched held intent to what the order can still refund.
 
-    return with_deadlock_retries(_reserve_held_intent, order_pk, gateway_payment_id)
+    task: PR299-overreserve -- a partial refund can book after the held
+    intent was reserved (its delivery committed after the bind's scan). The
+    intent then promises money the order no longer has, and its row-derived
+    provider key pins every retry to the oversized amount. Called under the
+    order lock from every transaction that books a refund, so no commit
+    point holds ``refunded_total + active reservations > captured total``.
+    A reservation an attempt may own (claim token or gateway evidence) is
+    never rewritten; at zero it is settled ``superseded``, a terminal code
+    no sweep re-enqueues.
+    """
+    now = timezone.now()
+    intents = (
+        Refund.objects.filter(
+            order=order,
+            idempotency_key__startswith=KEY_PREFIX,
+            status=Refund.Status.PENDING,
+            claim_token__isnull=True,
+            gateway_attempted_at__isnull=True,
+        )
+        .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
+        .order_by("pk")
+    )
+    changed = 0
+    for intent in intents:
+        # Pair echo PROCESSED rows with the reservations they represent: an
+        # echo and its still-PENDING reservation are one provider money, and
+        # deducting both would shrink this intent for money already counted
+        # (task: PR299-overreserve2).
+        others = _unrepresented_reserved_total(order, exclude_pks={intent.pk}, now=now)
+        available = (
+            quantize_money(order.total_amount) - Refund.refunded_total(order) - others
+        )
+        if quantize_money(intent.amount) <= available:
+            continue
+        if available <= Decimal("0.00"):
+            _transition_refund(
+                intent,
+                Refund.Status.FAILED,
+                expected_from=Refund.Status.PENDING,
+                failure_code=Refund.FailureCode.SUPERSEDED,
+                reserved_until=None,
+            )
+        else:
+            intent.amount = available
+            intent.kind = Refund.Kind.FULL
+            intent.save(update_fields=["amount", "kind", "updated_at"])
+        changed += 1
+    return changed
 
 
 def auto_refund_held_capture(event):
@@ -140,12 +207,10 @@ def auto_refund_held_capture(event):
         _enqueue_safely(event.order_pk, event.gateway_payment_id)
         return
     try:
-        # DB-only durable intent: the helper books committed recorded refunds
-        # and reserves the keyed PENDING row in one locked transaction.
-        # Amount omitted: remaining balance.
-        reservation = _retrying_reserve_held_intent(
-            event.order_pk, event.gateway_payment_id
-        )
+        # DB-only durable intent: reserve_refund commits the keyed PENDING
+        # row under the order lock. Amount omitted: remaining balance, read
+        # after the recorded refunds are booked under that same lock.
+        reservation = _reserve_held_intent(event.order_pk, event.gateway_payment_id)
     except ValueError:
         # Row was swept to reservation_expired between pre-check and reserve;
         # the worker's verify-then-reopen branch owns that shape (#179/#189).
@@ -220,6 +285,10 @@ def execute_held_capture_refund(order_pk, gateway_payment_id):
         elif refund.status == Refund.Status.PROCESSED:
             return  # replayed task execution: money already moved once
         elif refund.status == Refund.Status.FAILED:
+            if refund.failure_code == Refund.FailureCode.SUPERSEDED:
+                # task: PR299-overreserve -- a later refund took this intent's
+                # money; the provider was never called for it.
+                return
             if refund.failure_code in (
                 Refund.FailureCode.RESERVATION_EXPIRED,
                 Refund.FailureCode.SETTLE_OVERDRAWN,  # PR193-delta3 self-heal
@@ -369,12 +438,10 @@ def _heal_missing_held_intents():
         if order.refundable_remaining <= 0:
             continue
         try:
-            # Missing-intent recovery reconciles before it reserves: the
-            # same locked helper the hook uses, so a partial refund is
-            # net before the amount is fixed (Devin #299).
-            reservation = _retrying_reserve_held_intent(
-                order.pk, order.razorpay_payment_id
-            )
+            # Same committed-state reserve as the live hook: a bare recorded
+            # refund must be booked before the healed intent is sized
+            # (task: PR299-overreserve).
+            reservation = _reserve_held_intent(order.pk, order.razorpay_payment_id)
         except ValueError:
             continue  # swept between the balance read and the reserve
         except RefundRefused as exc:
@@ -489,3 +556,7 @@ def reconcile_held_capture_refunds():
 
 def register():
     register_lifecycle_hook(PAYMENT_CAPTURE_HELD, auto_refund_held_capture)
+    # The ledger runs this inside every transaction that books a refund,
+    # under the order lock; registered here so webhooks never imports this
+    # subscriber (task: PR299-overreserve2, import-graph pin).
+    register_refund_booked_hook(reconcile_held_intent)

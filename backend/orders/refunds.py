@@ -370,6 +370,25 @@ def _has_legacy_capture_scale(order):
     )
 
 
+# Post-book reconciliation seam: the ledger cannot import the subscribers
+# that reserve money against it (held capture, ...), so they register a hook
+# that runs inside the booking transaction, under the order lock, once a
+# refund is booked. Idempotent per hook, in registration order.
+_REFUND_BOOKED_HOOKS: list = []
+
+
+def register_refund_booked_hook(hook):
+    """Register ``hook(order)`` to run after a refund is booked."""
+    if hook not in _REFUND_BOOKED_HOOKS:
+        _REFUND_BOOKED_HOOKS.append(hook)
+
+
+def run_refund_booked_hooks(order):
+    """Run the post-book hooks; the caller holds the order lock."""
+    for hook in tuple(_REFUND_BOOKED_HOOKS):
+        hook(order)
+
+
 def reserve_refund(
     request,
     *,
@@ -1397,6 +1416,71 @@ def apply_refund_to_payment(order, *, now=None):
     return ["payment_status", "refunded_at"]
 
 
+def _unrepresented_reserved_total(order, *, exclude_pks=(), now=None):
+    """Active PENDING reservations whose money is not already in refunded_total.
+
+    A webhook echo and the local reservation it echoes are the SAME provider
+    money: the echo is a PROCESSED row counted by ``refunded_total`` while the
+    reservation still sits in ``reserved_total``. Pair each reservation with a
+    PROCESSED row carrying its gateway id, else a keyless echo of equal amount
+    created while it was live (the ``_echo_candidate`` lineage window), and
+    count only the unpaired ones - never the same money twice.
+    """
+    now = now or timezone.now()
+    pending = list(
+        Refund.objects.filter(order=order, status=Refund.Status.PENDING)
+        .exclude(pk__in=exclude_pks)
+        .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
+        .order_by("pk")
+    )
+    echoes = list(
+        Refund.objects.filter(
+            order=order,
+            status=Refund.Status.PROCESSED,
+            idempotency_key__isnull=True,
+            gateway_refund_id__isnull=False,
+        ).order_by("pk")
+    )
+    processed_gw = set(
+        Refund.objects.filter(
+            order=order,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id__isnull=False,
+        ).values_list("gateway_refund_id", flat=True)
+    )
+    # task: PR193-delta4 -- one-to-one pairing: a gateway-id match, else a
+    # keyless echo of equal amount created while the reservation was live.
+    used_echo_pks: set[int] = set()
+    represented_pks = set()
+    for reservation in pending:
+        gateway_id = reservation.gateway_refund_id or None
+        if gateway_id is not None and gateway_id in processed_gw:
+            represented_pks.add(reservation.pk)
+            processed_gw.discard(gateway_id)
+            used_echo_pks.update(
+                echo.pk for echo in echoes if echo.gateway_refund_id == gateway_id
+            )
+            continue
+        for echo in echoes:
+            if echo.pk in used_echo_pks:
+                continue
+            if (
+                quantize_money(echo.amount) == quantize_money(reservation.amount)
+                and echo.created_at >= reservation.created_at
+            ):
+                used_echo_pks.add(echo.pk)
+                represented_pks.add(reservation.pk)
+                break
+    return sum(
+        (
+            quantize_money(reservation.amount)
+            for reservation in pending
+            if reservation.pk not in represented_pks
+        ),
+        Decimal("0.00"),
+    )
+
+
 def _settle_refund(
     *,
     reservation,
@@ -1482,59 +1566,12 @@ def _settle_refund(
         ).exists()
         available = None
         if is_pending:
-            pending_others = list(
-                Refund.objects.filter(order=order, status=Refund.Status.PENDING)
-                .exclude(pk=refund.pk)
-                .exclude(pk=echoed.pk if echoed is not None else refund.pk)
-                .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
-                .order_by("pk")
-            )
-            echoes = list(
-                Refund.objects.filter(
-                    order=order,
-                    status=Refund.Status.PROCESSED,
-                    idempotency_key__isnull=True,
-                    gateway_refund_id__isnull=False,
-                ).order_by("pk")
-            )
-            processed_gw = set(
-                Refund.objects.filter(
-                    order=order,
-                    status=Refund.Status.PROCESSED,
-                    gateway_refund_id__isnull=False,
-                ).values_list("gateway_refund_id", flat=True)
-            )
-            # task: PR193-delta4 -- one-to-one pairing: a gateway-id match,
-            # else a keyless echo of equal amount created while the
-            # reservation was live (the _echo_candidate lineage window).
-            used_echo_pks: set[int] = set()
-            represented_pks = set()
-            for pending in pending_others:
-                gw = pending.gateway_refund_id or None
-                if gw is not None and gw in processed_gw:
-                    represented_pks.add(pending.pk)
-                    processed_gw.discard(gw)
-                    used_echo_pks.update(
-                        e.pk for e in echoes if e.gateway_refund_id == gw
-                    )
-                    continue
-                for echo in echoes:
-                    if echo.pk in used_echo_pks:
-                        continue
-                    if (
-                        quantize_money(echo.amount) == quantize_money(pending.amount)
-                        and echo.created_at >= pending.created_at
-                    ):
-                        used_echo_pks.add(echo.pk)
-                        represented_pks.add(pending.pk)
-                        break
-            reserved_others = sum(
-                (
-                    quantize_money(p.amount)
-                    for p in pending_others
-                    if p.pk not in represented_pks
+            reserved_others = _unrepresented_reserved_total(
+                order,
+                exclude_pks=(
+                    {refund.pk, echoed.pk} if echoed is not None else {refund.pk}
                 ),
-                Decimal("0.00"),
+                now=now,
             )
             available = (
                 quantize_money(order.total_amount)
