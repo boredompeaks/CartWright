@@ -342,10 +342,12 @@ class HeldAutoRefundTests(WebhookTestCase):
 
     def test_duplicate_emit_and_replayed_task_never_double_refund(self):
         order, client_mock = self._stock_held_via_verify(flag=True)
-        # Duplicate emit while PENDING: no second intent, no second task.
+        # Duplicate emit while PENDING: no second intent, no second task,
+        # and no CRITICAL log (an in-progress refusal is benign).
         with self._capture_enqueue():
             with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
-                auto_refund_held_capture(_event(order.pk))
+                with self.assertNoLogs("orders.held_auto_refund", level="CRITICAL"):
+                    auto_refund_held_capture(_event(order.pk))
         self.assertEqual(self.enqueued, [(order.pk, "pay_TEST9")])
         self.assertEqual(Refund.objects.count(), 1)
         self._drain(order.pk)
@@ -480,7 +482,9 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(refund.status, Refund.Status.PENDING)
         self.assertEqual(refund.amount, Decimal("1200.50"))
 
-    def _stamped_held_order(self, gateway, username, total="500.00"):
+    def _stamped_held_order(
+        self, gateway, username, total="500.00", payment_status="captured"
+    ):
         user = get_user_model().objects.create_user(
             username, f"{username}@example.com", "S3cure-Passphrase!"
         )
@@ -493,7 +497,7 @@ class HeldAutoRefundTests(WebhookTestCase):
             state="Maharashtra",
             pincode="400001",
             total_amount=Decimal(total),
-            payment_status="captured",
+            payment_status=payment_status,
             razorpay_payment_id=gateway,
             razorpay_order_id=f"order_{gateway}",
             paid_at=timezone.now(),
@@ -512,6 +516,7 @@ class HeldAutoRefundTests(WebhookTestCase):
         refused = self._stamped_held_order("pay_REF1", "held-refused")
         replayed = self._stamped_held_order("pay_REP1", "held-replayed")
         heals = self._stamped_held_order("pay_NEW1", "held-heals")
+        heals2 = self._stamped_held_order("pay_NEW3", "held-heals3")
         Refund.objects.create(
             order=existing,
             amount=Decimal("500.00"),
@@ -540,9 +545,8 @@ class HeldAutoRefundTests(WebhookTestCase):
                     with self.assertLogs(
                         "orders.held_auto_refund", level="CRITICAL"
                     ) as logs:
-                        call_command(
-                            "reconcile_held_capture_refunds", stdout=StringIO()
-                        )
+                        out = StringIO()
+                        call_command("reconcile_held_capture_refunds", stdout=out)
 
         self.assertEqual(
             calls,
@@ -550,10 +554,15 @@ class HeldAutoRefundTests(WebhookTestCase):
                 (refused.pk, "pay_REF1"),
                 (replayed.pk, "pay_REP1"),
                 (heals.pk, "pay_NEW1"),
+                (heals2.pk, "pay_NEW3"),
             ],
         )
+        # Two healing rows count two, so the tally accumulates.
+        self.assertIn("reconciled 2 held-capture auto-refund intent(s)", out.getvalue())
         self.assertTrue(Refund.objects.filter(order=heals).exists())
-        self.assertEqual(self.enqueued, [(heals.pk, "pay_NEW1")])
+        self.assertEqual(
+            self.enqueued, [(heals.pk, "pay_NEW1"), (heals2.pk, "pay_NEW3")]
+        )
         self.assertEqual(
             logs.output,
             [
@@ -623,12 +632,40 @@ class HeldAutoRefundTests(WebhookTestCase):
 
         order = self._stamped_held_order("pay_TMP", "held-empty")
         Order.objects.filter(pk=order.pk).update(razorpay_payment_id="")
+        # A stamped row whose payment dimension is not captured money is
+        # equally not a held candidate: no reserve attempt, no critical log.
+        self._stamped_held_order("pay_TMP2", "held-failed", payment_status="failed")
 
         with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
             with self.assertNoLogs("orders.held_auto_refund", level="CRITICAL"):
                 call_command("reconcile_held_capture_refunds", stdout=StringIO())
 
         self.assertEqual(Refund.objects.count(), 0)
+
+    def test_heal_reserves_a_held_intent_beside_an_unrelated_refund(self):
+        # The existence probe is keyed: a refund under another key (an
+        # early partial) must not suppress the held intent.
+        from io import StringIO
+
+        order = self._stamped_held_order("pay_OTHERKEY", "held-other-key")
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="Early partial",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_OTHERKEY",
+        )
+
+        with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
+            with self._capture_enqueue():
+                call_command("reconcile_held_capture_refunds", stdout=StringIO())
+
+        intent = Refund.objects.get(
+            order=order, idempotency_key=f"held-capture-{order.pk}-pay_OTHERKEY"
+        )
+        self.assertEqual(intent.amount, Decimal("400.00"))
+        self.assertEqual(self.enqueued, [(order.pk, "pay_OTHERKEY")])
 
     def test_refused_reserve_still_commits_the_reconciled_refund(self):
         # Devin #299: an existing PENDING intent refuses the reserve, but the
@@ -735,11 +772,106 @@ class HeldAutoRefundTests(WebhookTestCase):
         audit = AuditEvent.objects.get(event_type="payment.held_refund_narrowed")
         self.assertEqual(audit.order, order)
         self.assertEqual(audit.detail["refund_id"], intent.pk)
+        self.assertEqual(audit.detail["gateway_payment_id"], "pay_TEST9")
         self.assertEqual(audit.detail["previous_amount"], "1200.50")
         self.assertEqual(audit.detail["narrowed_amount"], "1000.50")
         self.assertEqual(audit.detail["reason"], "provider_refused_oversized")
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
+
+    def test_narrowing_also_books_a_recorded_refund_before_resizing(self):
+        # The narrowing path reconciles the committed bare refund too: the
+        # row it reads must be the order's, not a placeholder.
+        from common.models import AuditEvent
+        from orders.models import PaymentEvent
+        from orders.webhooks import _minimised_payload
+
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("200.00"),
+            reason="Early partial",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_EARLYPART",
+        )
+        refund_body = {
+            "event": "payment.refunded",
+            "payload": {
+                "refund": {
+                    "entity": {
+                        "id": "rfnd_BARE2",
+                        "payment_id": "pay_TEST9",
+                        "amount": 10000,
+                        "currency": "INR",
+                        "status": "processed",
+                    }
+                }
+            },
+        }
+        PaymentEvent.objects.create(
+            event_id="evt_BARE2",
+            dedup_key="bare2-probe",
+            event_type="payment.refunded",
+            gateway_payment_id="pay_TEST9",
+            amount=Decimal("100.00"),
+            payload=_minimised_payload(refund_body),
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+        intent = Refund.objects.create(
+            order=order,
+            amount=Decimal("1200.50"),
+            reason="Held capture auto-refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.PROVIDER_REFUSED,
+            idempotency_key=f"held-capture-{order.pk}-pay_TEST9",
+        )
+
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            self._drain(order.pk)
+
+        intent.refresh_from_db()
+        # 1200.50 - 200.00 - 100.00
+        self.assertEqual(intent.amount, Decimal("900.50"))
+        self.assertEqual(intent.status, Refund.Status.PROCESSED)
+        self.assertEqual(CountingAdapter.create_calls()[0][2], 90050)
+        self.assertTrue(Refund.objects.filter(gateway_refund_id="rfnd_BARE2").exists())
+        audit = AuditEvent.objects.get(event_type="payment.held_refund_narrowed")
+        self.assertEqual(audit.detail["narrowed_amount"], "900.50")
+
+    def test_narrowing_is_skipped_when_nothing_is_left(self):
+        # Zero remaining is a skip, never a zero-amount narrowing.
+        from common.models import AuditEvent
+
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("1200.50"),
+            reason="Early full",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_EARLYFULL",
+        )
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("1200.50"),
+            reason="Held capture auto-refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.PROVIDER_REFUSED,
+            idempotency_key=f"held-capture-{order.pk}-pay_TEST9",
+        )
+
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            self._drain(order.pk)
+
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type="payment.held_refund_narrowed"
+            ).exists()
+        )
+        self.assertEqual(CountingAdapter.create_calls(), [])
 
     def test_missing_order_pk_loud_no_enqueue_no_provider_call(self):
         order, client_mock = self._stock_held_via_verify(flag=False)

@@ -4547,6 +4547,26 @@ class BareRefundHealingTests(WebhookTestCase):
             outcome=PaymentEvent.Outcome.RECORDED,
             payload={},
         )
+        # A refund whose payment is not bound yet counts as unbound via the
+        # reconcile answer, not only via a missing payment reference.
+        PaymentEvent.objects.create(
+            event_id="evt_DRAIN_UNBOUND_GW",
+            dedup_key="drain-unbound-gw",
+            event_type="payment.refunded",
+            gateway_payment_id="pay_NOORDER",
+            outcome=PaymentEvent.Outcome.RECORDED,
+            payload={},
+        )
+        # A recorded capture is not a refund delivery: the queue filter
+        # must leave it alone (it is the maintenance drain's row).
+        PaymentEvent.objects.create(
+            event_id="evt_DRAIN_CAPTURE",
+            dedup_key="drain-capture",
+            event_type="payment.captured",
+            gateway_payment_id="pay_CAPT",
+            outcome=PaymentEvent.Outcome.RECORDED,
+            payload={},
+        )
         # Two poison rows: the counter accumulates, it is not pinned to one.
         for suffix in ("FAIL", "FAIL2"):
             PaymentEvent.objects.create(
@@ -4575,8 +4595,8 @@ class BareRefundHealingTests(WebhookTestCase):
 
         self.assertEqual(
             out.getvalue().strip(),
-            "drain_recorded_refunds: examined 4 recorded refund(s); "
-            "booked 1; unbound 1; failed 2.",
+            "drain_recorded_refunds: examined 5 recorded refund(s); "
+            "booked 1; unbound 2; failed 2.",
         )
         for event_id in ("evt_DRAIN_FAIL", "evt_DRAIN_FAIL2"):
             self.assertIn(
