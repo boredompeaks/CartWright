@@ -164,16 +164,23 @@ class DispatchTests(ApiTestCase):
         self.assertIn("499.99", message.body)
         self.assertIn(f"{settings.FRONTEND_URL}/orders/", message.body)
 
-    def test_missing_order_context_warns_and_skips(self):
-        with self.assertLogs("common.notifications", level="WARNING") as logs:
-            notifications.dispatch(AuditEvent.EventType.ORDER_PAID, {})
+    def test_missing_order_context_logs_exception_and_skips(self):
+        # S1/R1: the handler raises UnresolvableNotification; dispatch keeps
+        # its never-raises contract but logs the failure at ERROR.
+        with self.assertLogs("common.notifications", level="ERROR") as logs:
+            result = notifications.dispatch(AuditEvent.EventType.ORDER_PAID, {})
+        self.assertIsNone(result)
         self.assertEqual(len(mail.outbox), 0)
-        self.assertIn("missing order", "\n".join(logs.output))
+        output = "\n".join(logs.output)
+        self.assertIn(
+            "UnresolvableNotification: dispatch order.paid: missing order in context",
+            output,
+        )
 
     def test_send_failure_is_logged_and_swallowed(self):
         order = _make_order(self.make_user("notifyfail"))
-        with mock.patch(
-            "common.notifications.send_email", side_effect=Exception("smtp down")
+        with mock.patch.object(
+            notifications, "send_email", side_effect=Exception("smtp down")
         ):
             with self.assertLogs("common.notifications", level="ERROR") as logs:
                 notifications.dispatch(
@@ -285,8 +292,8 @@ class PostCommitDispatchTests(ApiTestCase):
 
     def test_post_commit_send_failure_is_logged_and_swallowed(self):
         order = _make_order(self.make_user("postcommitfail"))
-        with mock.patch(
-            "common.notifications.send_email", side_effect=Exception("smtp down")
+        with mock.patch.object(
+            notifications, "send_email", side_effect=Exception("smtp down")
         ):
             with self.assertLogs("common.notifications", level="ERROR") as logs:
                 with self.captureOnCommitCallbacks(execute=True):

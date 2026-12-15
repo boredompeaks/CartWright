@@ -26,6 +26,7 @@ from common.roles import (
     ROLE_SUPPORT,
 )
 from common.testing import ApiTestCase
+from orders import state as order_state
 from orders.models import Order, OrderItem, OrderStatusEvent
 from orders.views.checkout import (
     GUEST_TOKEN_HEADER,
@@ -1471,6 +1472,125 @@ class OrderLifecycleSyncTests(ShipmentTestCase):
         order.refresh_from_db()
         self.assertEqual(order.status, "shipped")
         self.assertEqual(self._order_events(order), [("confirmed", "shipped")])
+
+    # --- #66 slice 4: fulfilment is the ALL-parcel aggregate ---
+
+    def test_the_first_dispatch_of_a_split_order_is_only_partial(self):
+        order = self._order_in("confirmed")
+        first = self._parcel(order, "TRK-451")
+        self._parcel(order, "TRK-452")
+
+        self._advance(first, Shipment.Status.DISPATCHED)
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(order.fulfilment_status, "partially_fulfilled")
+        self.assertEqual(self._order_events(order), [("confirmed", "shipped")])
+
+    def test_the_last_dispatch_completes_a_split_orders_fulfilment(self):
+        order = self._order_in("confirmed")
+        first = self._parcel(order, "TRK-453")
+        second = self._parcel(order, "TRK-454")
+        self._advance(first, Shipment.Status.DISPATCHED)
+
+        self._advance(second, Shipment.Status.DISPATCHED)
+
+        order.refresh_from_db()
+        self.assertEqual(order.fulfilment_status, "fulfilled")
+        self.assertEqual(self._order_events(order), [("confirmed", "shipped")])
+
+    def test_a_label_created_sibling_keeps_the_order_partial(self):
+        order = self._order_in("confirmed")
+        first = self._parcel(order, "TRK-455")
+        self._parcel(order, "TRK-456")
+
+        self._advance(first, Shipment.Status.DISPATCHED)
+
+        order.refresh_from_db()
+        self.assertEqual(order.fulfilment_status, "partially_fulfilled")
+
+    def test_an_exception_sibling_is_not_counted_toward_fulfilment(self):
+        order = self._order_in("confirmed")
+        arrived = self._parcel(order, "TRK-457")
+        failed = self._parcel(order, "TRK-458")
+        self._advance(failed, Shipment.Status.EXCEPTION)
+
+        self._advance(arrived, Shipment.Status.DISPATCHED)
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(order.fulfilment_status, "partially_fulfilled")
+
+    def test_an_exception_after_full_dispatch_keeps_the_order_fulfilled(self):
+        # The aggregate would drop to partial (one parcel no longer counts),
+        # but the save() edge guard refuses a backwards move: the merge by
+        # rank is what keeps a returned parcel from crashing the scan.
+        order = self._order_in("confirmed")
+        first = self._parcel(order, "TRK-459")
+        second = self._parcel(order, "TRK-460")
+        self._advance(first, Shipment.Status.DISPATCHED)
+        self._advance(second, Shipment.Status.DISPATCHED)
+        order.refresh_from_db()
+        self.assertEqual(order.fulfilment_status, "fulfilled")
+
+        self._advance(second, Shipment.Status.EXCEPTION)
+
+        order.refresh_from_db()
+        self.assertEqual(order.fulfilment_status, "fulfilled")
+
+    def test_a_refused_delivery_never_regresses_the_aggregate(self):
+        order = self._order_in("confirmed")
+        first = self._parcel(order, "TRK-461")
+        second = self._parcel(order, "TRK-462")
+        self._advance(first, Shipment.Status.DISPATCHED)
+        self._advance(second, Shipment.Status.DISPATCHED)
+
+        self._advance(first, Shipment.Status.DELIVERED)
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(order.fulfilment_status, "fulfilled")
+        self.assertEqual(self._order_events(order), [("confirmed", "shipped")])
+
+    def test_a_delivered_parcel_advances_the_aggregate_even_when_refused(self):
+        # The delivery gate is about the ORDER status; the aggregate is about
+        # the parcels. A delivered parcel can complete the aggregate while a
+        # sibling has not arrived, and the refusal must not discard it.
+        order = self._order_in("confirmed")
+        waiting = self._parcel(order, "TRK-463")
+        jumping = self._parcel(order, "TRK-464")
+        self._advance(waiting, Shipment.Status.DISPATCHED)
+        order.refresh_from_db()
+        self.assertEqual(order.fulfilment_status, "partially_fulfilled")
+
+        self._advance(jumping, Shipment.Status.DELIVERED)
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(order.fulfilment_status, "fulfilled")
+        self.assertEqual(self._order_events(order), [("confirmed", "shipped")])
+
+    def test_the_aggregate_covers_exactly_the_post_dispatch_shipment_statuses(self):
+        # The aggregate's vocabulary lives in orders.state (Django-free); this
+        # pin makes a rename, a new parcel status, or a reclassification a
+        # deliberate decision. Both directions: the constant is exactly the
+        # dispatched-or-beyond statuses, AND every other Shipment.Status is
+        # exactly the two deliberately non-counting ones - so a status added
+        # to the model alone fails here instead of silently dropping out.
+        self.assertEqual(
+            order_state.PARCEL_DISPATCHED_OR_BEYOND,
+            frozenset(
+                {
+                    Shipment.Status.DISPATCHED,
+                    Shipment.Status.IN_TRANSIT,
+                    Shipment.Status.DELIVERED,
+                }
+            ),
+        )
+        self.assertEqual(
+            set(Shipment.Status.values) - set(order_state.PARCEL_DISPATCHED_OR_BEYOND),
+            {"label_created", "exception"},
+        )
 
     def test_a_parcel_driven_move_refreshes_the_order_updated_at(self):
         # A transition is a write to the row, so its freshness marker must move with it: a shipment-driven
