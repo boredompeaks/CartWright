@@ -946,13 +946,29 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
                 # ``recorded.amount`` is only a provisional default-scale
                 # figure, never a substitute: booking it would move a
                 # different amount (a KWD order can read it as 100x the
-                # refund). Leave the delivery forensic and unbooked.
+                # refund). Terminal and bound, too: an unbound RECORDED row
+                # whose provisional amount still looks bindable would be
+                # exempted from the payment-event purge forever.
                 logger.warning(
                     "Recorded refund %s amount %r cannot be stored exactly in "
                     "%s; not reconciled into the ledger",
                     recorded.event_id,
                     raw_amount,
                     order.currency,
+                )
+                recorded.order = order
+                recorded.outcome = PaymentEvent.Outcome.REFUSED
+                recorded.amount = None
+                recorded.save(update_fields=["order", "outcome", "amount"])
+                AuditEvent.record(
+                    AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                    order=order,
+                    detail={
+                        "event_id": recorded.event_id,
+                        "reason": "storage_inexact_refund",
+                        "refund_amount_minor_units": raw_amount,
+                        "order_currency": order.currency,
+                    },
                 )
                 continue
             amount = recorded.amount

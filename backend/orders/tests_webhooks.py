@@ -2974,7 +2974,23 @@ class RefundEventTests(WebhookTestCase):
             output,
         )
         event.refresh_from_db()
-        self.assertEqual(event.outcome, PaymentEvent.Outcome.RECORDED)
+        self.assertEqual(event.order, order)
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
+        self.assertIsNone(event.amount)
+        self.assertFalse(Refund.objects.exists())
+        audit = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+            order=order,
+        )
+        self.assertEqual(audit.detail["reason"], "storage_inexact_refund")
+
+        # Terminal and bound means the aged delivery is ordinary history the
+        # purge may expire - it can never be reconciled into a refund row.
+        PaymentEvent.objects.filter(pk=event.pk).update(
+            created_at=timezone.now() - timedelta(days=31)
+        )
+        call_command("purge_payment_events", days=30, stdout=StringIO())
+        self.assertFalse(PaymentEvent.objects.filter(pk=event.pk).exists())
         self.assertFalse(Refund.objects.exists())
 
     def test_an_early_full_refund_is_never_credited_to_a_later_staff_request(self):
