@@ -11,6 +11,9 @@ from django.core.cache import caches
 from django.utils import timezone
 
 from common import notifications
+from common.models import AuditEvent
+from orders.models import PaymentEvent
+from orders.state import WEBHOOK_EVENT_CAPTURED
 
 # Dedicated channel so deployments can route alert output independently.
 logger = logging.getLogger("ops.alerts")
@@ -228,8 +231,6 @@ def check_payment_failure_spike(now=None):
 
     Reads the AuditEvent trail and never raises; returns True when an alert mail left.
     """
-    from common.models import AuditEvent
-
     if not _recipients():
         return False
     now = now or timezone.now()
@@ -291,9 +292,6 @@ def check_recorded_capture_backlog(now=None):
     The comparison is strict: a capture exactly at the threshold has not
     yet been undrained "older than" it, so it does not fire.
     """
-    from orders.models import PaymentEvent
-    from orders.state import WEBHOOK_EVENT_CAPTURED
-
     if not _recipients():
         return False
     now = now or timezone.now()
@@ -319,4 +317,18 @@ def notify_background_job_failure(detail_text):
         BACKGROUND_JOB_FAILURE,
         {"detail": detail_text},
         "Background job failure alert",
+    )
+
+
+def dead_letter_alert(pk, event_type, attempts, reason):
+    """Admin alert for one dead-lettered notification row.
+
+    Registered into ``common.notifications`` from the ops boot seam
+    (``OpsConfig.ready`` imports ``ops.checks``); ``reason`` is the
+    already-bounded error text. The pk/event/attempts prefix is the
+    ops-triaged contract an operator needs to find the row.
+    """
+    notify_background_job_failure(
+        f"notification outbox row {pk} (event {event_type!r}) was "
+        f"dead-lettered after {attempts} attempt(s): {reason}"
     )
