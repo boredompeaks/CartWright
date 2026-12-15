@@ -4,26 +4,38 @@
 # task: PR285-devin - 0 workers binds without ever serving and 0 threads
 # fail worker boot, so non-positive GUNICORN_WORKERS/GUNICORN_THREADS are
 # refused here. Unset or empty keeps the documented defaults (3 x 4).
+# PR285-devin-delta1: parse with Python int() semantics (the parser
+# gunicorn itself uses) so previously accepted forms - surrounding
+# whitespace, an optional sign, underscores between digits - keep working
+# and are normalized to canonical decimal; only unparseable or <= 0
+# values are refused, by setting name.
 set -eu
 
 workers=${GUNICORN_WORKERS:-3}
 threads=${GUNICORN_THREADS:-4}
 
-positive_int() {
-    case $2 in
-        ''|*[!0-9]*)
-            echo "ERROR: $1 must be a positive integer, got '$2'" >&2
-            exit 1
-            ;;
-    esac
-    if [ "$2" -eq 0 ]; then
-        echo "ERROR: $1 must be a positive integer, got '$2'" >&2
-        exit 1
-    fi
+command -v python3 >/dev/null 2>&1 || {
+    echo "ERROR: python3 is required to validate GUNICORN_WORKERS/GUNICORN_THREADS" >&2
+    exit 1
 }
 
-positive_int GUNICORN_WORKERS "$workers"
-positive_int GUNICORN_THREADS "$threads"
+positive_int() {
+    normalized=$(python3 -c '
+import sys
+try:
+    value = int(sys.argv[2])
+    if value <= 0:
+        raise ValueError
+except ValueError:
+    print(f"ERROR: {sys.argv[1]} must be a positive integer, got {sys.argv[2]!r}", file=sys.stderr)
+    sys.exit(1)
+print(value)
+' "$1" "$2") || exit 1
+    printf %s "$normalized"
+}
+
+workers=$(positive_int GUNICORN_WORKERS "$workers")
+threads=$(positive_int GUNICORN_THREADS "$threads")
 
 exec gunicorn config.wsgi:application --bind "0.0.0.0:${PORT:-8000}" \
     --workers "$workers" --worker-class gthread --threads "$threads" \

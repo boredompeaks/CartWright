@@ -22,6 +22,8 @@ SCRIPT_REF = "scripts/gunicorn-web.sh"
 # PR285-devin: both entrypoints now delegate to the one shared startup
 # script, which refuses zero/non-positive counts before gunicorn binds
 # (0 workers would listen without serving; 0 threads fail worker boot).
+# PR285-devin-delta1: the script parses counts with Python int() semantics
+# and normalizes them, so accepted forms (+2, " 2", 1_0) keep working.
 WORKERS = "${GUNICORN_WORKERS:-3}"
 THREADS = "${GUNICORN_THREADS:-4}"
 WORKER_CLASS = "gthread"
@@ -118,6 +120,9 @@ class GunicornThreadsContractTests(SimpleTestCase):
         self.assertIn(WORKERS_FRAGMENT, script)
         self.assertIn(THREADS_FRAGMENT, script)
         self.assertIn("--worker-class gthread", script)
+        # PR285-devin-delta1: validation parses with Python int() semantics.
+        self.assertIn("python3 -c", script)
+        self.assertIn("int(sys.argv[2])", script)
 
     def test_committed_defaults_fit_the_db_connection_budget(self):
         # The literals above carry the defaults; parse them out of the pin
@@ -163,6 +168,13 @@ class GunicornThreadsContractTests(SimpleTestCase):
             ({"GUNICORN_THREADS": "-2"}, "GUNICORN_THREADS"),
             ({"GUNICORN_WORKERS": "abc"}, "GUNICORN_WORKERS"),
             ({"GUNICORN_THREADS": "1.5"}, "GUNICORN_THREADS"),
+            ({"GUNICORN_WORKERS": "-0"}, "GUNICORN_WORKERS"),
+            ({"GUNICORN_WORKERS": "0_0"}, "GUNICORN_WORKERS"),
+            ({"GUNICORN_WORKERS": "1__0"}, "GUNICORN_WORKERS"),
+            ({"GUNICORN_WORKERS": "_1"}, "GUNICORN_WORKERS"),
+            ({"GUNICORN_WORKERS": "1_"}, "GUNICORN_WORKERS"),
+            ({"GUNICORN_THREADS": "-0"}, "GUNICORN_THREADS"),
+            ({"GUNICORN_THREADS": "1__0"}, "GUNICORN_THREADS"),
         )
         for overrides, setting in cases:
             for label, argv, cwd in self.entrypoint_commands():
@@ -182,6 +194,76 @@ class GunicornThreadsContractTests(SimpleTestCase):
                 self.assertIn("--workers 2", result.stdout)
                 self.assertIn("--threads 5", result.stdout)
                 self.assertIn("--bind 0.0.0.0:18099", result.stdout)
+
+    def test_python_int_accepted_forms_are_normalized(self):
+        # PR285-devin-delta1: forms Python int() (and previously gunicorn)
+        # accepted must keep working, normalized to canonical decimal.
+        cases = (
+            ("GUNICORN_WORKERS", "--workers", "+2", 2),
+            ("GUNICORN_WORKERS", "--workers", " 2", 2),
+            ("GUNICORN_WORKERS", "--workers", "2 ", 2),
+            ("GUNICORN_WORKERS", "--workers", "1_0", 10),
+            ("GUNICORN_WORKERS", "--workers", "007", 7),
+            ("GUNICORN_THREADS", "--threads", "1_0", 10),
+            ("GUNICORN_THREADS", "--threads", " +3 ", 3),
+        )
+        for setting, flag, raw, expected in cases:
+            for label, argv, cwd in self.entrypoint_commands():
+                with self.subTest(entrypoint=label, setting=setting, raw=raw):
+                    result = self.run_entrypoint(argv, cwd, {setting: raw})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"{flag} {expected}", result.stdout)
+
+    def test_validation_matches_python_int_over_matrix(self):
+        # The startup parser must accept exactly what int() parses to > 0
+        # (empty is the documented default, handled before validation),
+        # so this matrix derives its oracle from int() itself.
+        _label, argv, cwd = self.entrypoint_commands()[0]
+        inputs = (
+            "+2",
+            " 2",
+            "2 ",
+            " +3 ",
+            "\t4",
+            "1_0",
+            "1_000",
+            "007",
+            "２",
+            "9" * 40,
+            "",
+            "+0",
+            "0",
+            "-0",
+            "-1",
+            "  -2  ",
+            "0_0",
+            "abc",
+            "1.5",
+            "1__0",
+            "_1",
+            "1_",
+            "1e3",
+            "0x10",
+            "--2",
+            "+-2",
+        )
+        for raw in inputs:
+            with self.subTest(raw=raw):
+                result = self.run_entrypoint(argv, cwd, {"GUNICORN_WORKERS": raw})
+                if raw == "":
+                    expected = DEFAULT_WORKERS
+                else:
+                    try:
+                        expected = int(raw)
+                    except ValueError:
+                        expected = None
+                if expected is not None and expected > 0:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"--workers {expected}", result.stdout)
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("GUNICORN_WORKERS", result.stderr)
+                    self.assertNotIn("GUNICORN-STUB", result.stdout + result.stderr)
 
     def test_unset_or_empty_counts_keep_documented_defaults(self):
         cases = (
