@@ -407,8 +407,9 @@ class SlugGenerationTests(ApiTestCase):
             stock=1,
             category="Floral",
         )
-        with patch(
-            "django.db.models.Model.save",
+        with patch.object(
+            models.Model,
+            "save",
             side_effect=IntegrityError("some other constraint"),
         ):
             with self.assertRaises(IntegrityError):
