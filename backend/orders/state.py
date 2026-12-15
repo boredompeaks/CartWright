@@ -306,6 +306,48 @@ STATUS_EVENT_TRIGGERS = [
     (TRIGGER_PAYMENT_WEBHOOK, "Payment webhook"),
 ]
 
+# Joint dimension guard: the (status, dimension value) pairs NO writer
+# produces, refused at save() even when each dimension's own edge is legal on
+# its own. Deliberately NOT LEGACY_STATUS_DIMENSIONS: that mapping is the 0012
+# migration's reading, and several real states disagree with it by design - a
+# held capture is pending+captured, a refunded shipment is delivered+refunded,
+# COD runs confirmed+cod_pending, and an RTO lands delivered+cod_refused. Only
+# combos every existing writer already refuses are listed, so the guard can
+# never invent a refusal the writers do not already make.
+JOINT_GUARD_RULES = {
+    "cancelled": (
+        (
+            "payment_status",
+            CAPTURED_MONEY_PAYMENT_STATUSES,
+            "captured money is still held; refund it before cancelling",
+        ),
+        (
+            "fulfilment_status",
+            frozenset({"partially_fulfilled", "fulfilled"}),
+            "a cancelled order cannot be fulfilled",
+        ),
+    ),
+}
+
+
+def joint_guard_failures(status, payment_status, fulfilment_status):
+    """Every joint-combination reason for proposing this tuple.
+
+    Each dimension's edge table says a move is legal on its own; this says the
+    resulting tuple is not a state any writer produces. Empty list = clear.
+    """
+    proposed = {
+        "payment_status": payment_status,
+        "fulfilment_status": fulfilment_status,
+    }
+    failures = []
+    for dimension, forbidden, reason in JOINT_GUARD_RULES.get(status, ()):
+        value = proposed[dimension]
+        if value in forbidden:
+            failures.append(f"{dimension} is '{value}' ({reason})")
+    return failures
+
+
 # The names the payment gateway sends in its event header. An event outside
 # this vocabulary is still RECORDED (the trail must never discard a delivery the
 # provider says happened) - it simply moves nothing.

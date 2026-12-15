@@ -450,8 +450,14 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             )
             return True
         # #166: a queued capture is charged money not yet applied; cancelling
-        # would strand it with no refund path until the event settles.
-        if old == "pending" and obj.status == "cancelled" and obj.has_queued_capture():
+        # would strand it with no refund path until the event settles. Every
+        # cancel door (not just pending) answers with an envelope: Order.save
+        # refuses the same combo, and a ValueError here would be a 500.
+        if (
+            old != "cancelled"
+            and obj.status == "cancelled"
+            and obj.has_queued_capture()
+        ):
             self.message_user(
                 request,
                 f"Order #{obj.pk}: cannot cancel — a captured payment is "

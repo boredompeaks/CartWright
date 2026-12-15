@@ -19,7 +19,14 @@ from django.utils import timezone
 from common.roles import ROLE_FINANCE
 from common.testing import ApiTestCase
 from orders import state as order_state
-from orders.models import Order, OrderItem, Refund, ReturnRequest, ReturnRequestLine
+from orders.models import (
+    Order,
+    OrderItem,
+    PaymentEvent,
+    Refund,
+    ReturnRequest,
+    ReturnRequestLine,
+)
 from orders.provider import ProviderRefundNotFound, RefundRecord
 from orders.refunds import (
     REFUND_ALLOWED_TRANSITIONS,
@@ -560,6 +567,232 @@ class OrderHardeningTests(RefundFSMBase):
         order.save(update_fields=["status"])  # status self-move passes
         order.refresh_from_db()
         self.assertEqual(order.fulfilment_status, "fulfilled")
+
+    # --- #66 slice 5: preconditions + joint guard inside save() ---
+    # Hand-written literals again: the expected joint data/messages below are
+    # the contract, never recomputed from the implementation.
+
+    def _lifecycle_order(
+        self,
+        *,
+        status="pending",
+        payment="pending",
+        fulfilment="unfulfilled",
+        method="prepaid",
+        held=False,
+    ):
+        return Order.objects.create(
+            user=self.buyer,
+            full_name="B",
+            phone="1",
+            address="a",
+            city="c",
+            state="s",
+            pincode="400001",
+            status=status,
+            payment_status=payment,
+            fulfilment_status=fulfilment,
+            payment_method=method,
+            held_for_refund_at=timezone.now() if held else None,
+            total_amount=Decimal("10.00"),
+        )
+
+    def _add_item(self, order):
+        return OrderItem.objects.create(
+            order=order,
+            product_name="Thing",
+            price=Decimal("10.00"),
+            quantity=1,
+            subtotal=Decimal("10.00"),
+        )
+
+    def test_joint_guard_rules_are_the_literals(self):
+        self.assertEqual(
+            {
+                status: [(dim, set(values)) for dim, values, _ in rules]
+                for status, rules in order_state.JOINT_GUARD_RULES.items()
+            },
+            {
+                "cancelled": [
+                    ("payment_status", {"captured", "partially_refunded"}),
+                    ("fulfilment_status", {"partially_fulfilled", "fulfilled"}),
+                ]
+            },
+        )
+        expected_legal = {
+            # (status, payment, fulfilment) -> legal?
+            ("cancelled", "captured", "unfulfilled"): False,
+            ("cancelled", "partially_refunded", "unfulfilled"): False,
+            ("cancelled", "captured", "fulfilled"): False,
+            ("cancelled", "refunded", "unfulfilled"): True,
+            ("cancelled", "cod_pending", "unfulfilled"): True,
+            ("cancelled", "pending", "partially_fulfilled"): False,
+            # Enumerated exceptions stay legal: held capture, COD, RTO.
+            ("pending", "captured", "unfulfilled"): True,
+            ("confirmed", "cod_pending", "unfulfilled"): True,
+            ("delivered", "cod_refused", "fulfilled"): True,
+            ("delivered", "refunded", "fulfilled"): True,
+        }
+        for (status, payment, fulfilment), legal in expected_legal.items():
+            with self.subTest(status=status, payment=payment, fulfilment=fulfilment):
+                self.assertEqual(
+                    order_state.joint_guard_failures(status, payment, fulfilment) == [],
+                    legal,
+                )
+
+    def test_joint_guard_refuses_cancel_of_captured_money(self):
+        for payment in ("captured", "partially_refunded"):
+            with self.subTest(payment=payment):
+                order = self._lifecycle_order(payment=payment, held=True)
+                order.status = "cancelled"
+                with self.assertRaises(ValueError) as caught:
+                    order.save(update_fields=["status"])
+                self.assertEqual(
+                    str(caught.exception),
+                    f"Order #{order.pk} cannot be 'cancelled': payment_status "
+                    f"is '{payment}' (captured money is still held; refund it "
+                    "before cancelling).",
+                )
+                order.refresh_from_db()
+                self.assertEqual(order.status, "pending")
+
+    def test_joint_guard_refuses_cancel_of_fulfilled_order(self):
+        # The COD allowance lets confirmed+cod_pending cancel; fulfilment is
+        # not written by this save, so only the joint guard can see it.
+        order = self._lifecycle_order(
+            status="confirmed",
+            payment="cod_pending",
+            fulfilment="fulfilled",
+            method="cod",
+        )
+        order.status = "cancelled"
+        with self.assertRaises(ValueError) as caught:
+            order.save(update_fields=["status"])
+        self.assertEqual(
+            str(caught.exception),
+            f"Order #{order.pk} cannot be 'cancelled': fulfilment_status is "
+            "'fulfilled' (a cancelled order cannot be fulfilled).",
+        )
+
+    def test_joint_guard_allows_the_writer_shapes(self):
+        # A fully refunded hold cancels (money already back).
+        refunded = self._lifecycle_order(payment="refunded", held=True)
+        refunded.status = "cancelled"
+        refunded.save(update_fields=["status"])
+        refunded.refresh_from_db()
+        self.assertEqual(refunded.status, "cancelled")
+        # Unpaid COD confirmed cancels (F3).
+        cod = self._lifecycle_order(
+            status="confirmed", payment="cod_pending", method="cod"
+        )
+        cod.status = "cancelled"
+        cod.save(update_fields=["status"])
+        cod.refresh_from_db()
+        self.assertEqual(cod.status, "cancelled")
+        # A held pending+captured row stays a legal STATE: self-saves and
+        # non-lifecycle writes pass untouched.
+        held = self._lifecycle_order(payment="captured", held=True)
+        held.save(update_fields=["payment_status"])
+        held.full_name = "B2"
+        held.save(update_fields=["full_name"])
+        held.refresh_from_db()
+        self.assertEqual((held.status, held.payment_status), ("pending", "captured"))
+        # RTO marker combo (D2s) is not a joint refusal.
+        rto = self._lifecycle_order(
+            status="delivered",
+            payment="cod_pending",
+            fulfilment="fulfilled",
+            method="cod",
+        )
+        rto.payment_status = "cod_refused"
+        rto.save(update_fields=["payment_status"])
+        rto.refresh_from_db()
+        self.assertEqual(rto.payment_status, "cod_refused")
+
+    def test_joint_guard_only_fires_when_the_tuple_changes(self):
+        # Legacy row already in a forbidden combo: an unchanged-tuple save
+        # must not be refused (no new false rejections), and a move that
+        # leaves the combo (refund) passes.
+        order = self._lifecycle_order(status="cancelled", payment="captured")
+        order.save(update_fields=["status"])
+        order.payment_status = "refunded"
+        order.save(update_fields=["payment_status"])
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+
+    def test_shipped_without_items_refused_in_save(self):
+        order = self._lifecycle_order(status="confirmed", payment="captured")
+        order.status = "shipped"
+        with self.assertRaises(ValueError) as caught:
+            order.save(update_fields=["status"])
+        self.assertEqual(
+            str(caught.exception),
+            f"Order #{order.pk} cannot move status to 'shipped': "
+            "order has no items to ship.",
+        )
+
+    def test_shipped_without_capture_refused_in_save(self):
+        order = self._lifecycle_order(status="confirmed", payment="pending")
+        self._add_item(order)
+        order.status = "shipped"
+        with self.assertRaises(ValueError) as caught:
+            order.save(update_fields=["status"])
+        self.assertEqual(
+            str(caught.exception),
+            f"Order #{order.pk} cannot move status to 'shipped': "
+            "payment must be captured (is 'pending').",
+        )
+
+    def test_confirm_of_held_capture_refused_in_save(self):
+        order = self._lifecycle_order(payment="captured", held=True)
+        order.status = "confirmed"
+        with self.assertRaises(ValueError) as caught:
+            order.save(update_fields=["status"])
+        self.assertEqual(
+            str(caught.exception),
+            f"Order #{order.pk} cannot move status to 'confirmed': "
+            "payment is held for refund and cannot be fulfilled.",
+        )
+
+    def test_queued_capture_cancel_refused_in_save(self):
+        order = self._lifecycle_order()
+        PaymentEvent.objects.create(
+            event_id="evt_queued_cancel",
+            event_type=order_state.WEBHOOK_EVENT_CAPTURED,
+            order=order,
+            payload={"id": "evt_queued_cancel"},
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+        order.status = "cancelled"
+        with self.assertRaises(ValueError) as caught:
+            order.save(update_fields=["status"])
+        self.assertEqual(
+            str(caught.exception),
+            f"Order #{order.pk} cannot move status to 'cancelled': a captured "
+            "payment is queued against this order and has not been applied yet.",
+        )
+
+    def test_writer_shapes_pass_the_save_guards(self):
+        # The precondition half accepts what the writers produce: a captured
+        # legacy order with items ships, and a COD order ships on cod_pending.
+        prepaid = self._lifecycle_order(status="confirmed", payment="captured")
+        self._add_item(prepaid)
+        prepaid.status = "shipped"
+        prepaid.save(update_fields=["status"])
+        cod = self._lifecycle_order(
+            status="confirmed", payment="cod_pending", method="cod"
+        )
+        self._add_item(cod)
+        cod.status = "shipped"
+        cod.save(update_fields=["status"])
+        # Self-saves never re-run preconditions.
+        no_items = self._lifecycle_order(status="confirmed", payment="captured")
+        no_items.save(update_fields=["status"])
+        for order in (prepaid, cod, no_items):
+            order.refresh_from_db()
+        self.assertEqual(prepaid.status, "shipped")
+        self.assertEqual(cod.status, "shipped")
+        self.assertEqual(no_items.status, "confirmed")
 
 
 class _FetchStubAdapter:
