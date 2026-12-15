@@ -1,12 +1,15 @@
 """#111: verify commits a sale only on provider-confirmed amount/currency/status.
 
 The signature is the first gate; after it passes, the provider's own payment
-record must bind to the locked order (exact minor units, order currency,
-``captured``) before any stock, coupon or status write. The fetch runs inside
-the verify transaction, after the order row lock, against the locked row --
-a replay of an already-processed order never reaches the provider, and a
-money-column change cannot land between the fetch and the sale. Every
-refusal is audited and leaves the order pending with no sale movement.
+record must bind to the order (exact minor units, order currency,
+``captured``) before any stock, coupon or status write. Two-phase (#178
+precedent): the fetch runs OUTSIDE any lock against an unlocked snapshot,
+then a short locked transaction re-runs the processed/reference gates and
+revalidates the fetched record purely against the locked row — no network
+under the row lock, and no stale-total sale if a money column changed
+during the fetch. A replay of an already-processed order never
+refetches. Every refusal is audited and leaves the order pending with no
+sale movement.
 """
 
 import hashlib
@@ -438,7 +441,7 @@ class ConcurrentPaymentVerifyTrustTests(TransactionTestCase):
         finally:
             connection.close()
 
-    def test_concurrent_double_verify_commits_once_and_fetches_once(self):
+    def test_concurrent_double_verify_commits_exactly_one_sale(self):
         if connection.vendor != "postgresql":
             self.skipTest("row-lock race is only real on PostgreSQL")
         from django.core.cache import cache
@@ -482,12 +485,11 @@ class ConcurrentPaymentVerifyTrustTests(TransactionTestCase):
             ).count(),
             1,
         )
-        self.assertEqual(
-            [c for c in TrustFakeAdapter.calls if c[0] == "fetch_payment_record"],
-            [("fetch_payment_record", "pay_TRUSTC1")],
-        )
+        # Fetch-once is NOT the invariant: both verifies may fetch in
+        # phase A (outside any lock); the locked already-processed gate is
+        # what commits exactly one sale above.
 
-    def test_repricing_cannot_land_between_fetch_and_sale(self):
+    def test_repricing_during_fetch_never_sells_at_the_stale_total(self):
         if connection.vendor != "postgresql":
             self.skipTest("row-lock race is only real on PostgreSQL")
         from django.core.cache import cache
@@ -521,30 +523,39 @@ class ConcurrentPaymentVerifyTrustTests(TransactionTestCase):
                 "verify never reached the provider fetch",
             )
             repricer.start()
-            # While the provider fetch is in flight, the locked order row
-            # must refuse the repricing update: it lands only after the
-            # verify transaction commits at the fetched 1000.00 total.
-            repriced_before_release = repriced.wait(timeout=1.0)
+            # Give the repricing its chance to land while the provider
+            # fetch is in flight (no lock is held then, so it can). The
+            # assertion below is the invariant, not this timing: whatever
+            # lands before the locked phase, no sale may commit at the
+            # stale snapshot total.
+            repriced.wait(timeout=2.0)
             TrustFakeAdapter.fetch_release.set()
             verifier.join(timeout=15)
             repricer.join(timeout=15)
         self.assertFalse(verifier.is_alive(), "verify thread hung")
         self.assertFalse(repricer.is_alive(), "reprice thread hung")
         self.assertEqual(errors, {})
-        self.assertFalse(
-            repriced_before_release,
-            "order total changed while the provider fetch was in flight",
-        )
-        self.assertEqual(results, {"verify": 200})
+        self.assertEqual(results, {"verify": 400})
         order.refresh_from_db()
-        self.assertEqual(
-            (order.status, order.payment_status), ("confirmed", "captured")
-        )
-        self.assertEqual(
+        self.assertEqual(order.total_amount, Decimal("2000.00"))
+        self.assertEqual((order.status, order.payment_status), ("pending", "pending"))
+        self.assertIsNone(order.razorpay_payment_id)
+        self.assertIsNone(order.paid_at)
+        product.refresh_from_db()
+        self.assertEqual(product.stock, 10)
+        self.assertFalse(
             StockMovement.objects.filter(
                 reason=StockMovement.Reason.SALE, product=product
-            ).count(),
-            1,
+            ).exists()
         )
-        product.refresh_from_db()
-        self.assertEqual(product.stock, 8)
+        audit = (
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                order=order,
+            )
+            .order_by("-id")
+            .first()
+        )
+        self.assertIsNotNone(audit)
+        self.assertEqual(audit.detail.get("reason"), "amount_mismatch")
+        self.assertEqual(order.stock_reservations.get().status, "released")

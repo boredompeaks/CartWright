@@ -57,9 +57,9 @@ from ..provider import (
     ProviderPaymentNotFound,
     ProviderSignatureRejected,
     ProviderUnavailable,
-    confirm_payment,
     fetch_order_intent_by_receipt,
     get_provider_adapter,
+    validate_payment,
 )
 
 # Failed-verify audit trigger and payment-dimension transition gate.
@@ -801,75 +801,125 @@ def _amount_scale_gate(view):
     return guarded
 
 
-def _provider_rejection(request, adapter, order, razorpay_payment_id):
-    """The refusal when the provider's own record does not bind to ``order``.
-
-    #111: post-signature, pre-commit, and fail-closed — a mismatch answers
-    400, a provider that cannot be read answers retryable 503, and every
-    refusal leaves an audit row while writing no stock, coupon or status.
-    The caller holds the order row lock inside its transaction and passes
-    that locked row: the fetch therefore binds against the total, currency
-    and gateway id as locked, so no concurrent writer can reprice the order
-    between the provider answer and the sale. The claimed-id reference
-    check has already run on the same locked row.
+def _mismatch_descriptor(mismatch):
+    """The refusal descriptor for a provider mismatch. No DB writes.
 
     Holds follow the refusal kind (#86 N4): a definitive refusal releases
     the order's ACTIVE holds, so a claim the provider definitively disowns
     cannot keep gating availability; a transient refusal preserves them, so
-    a retryable read failure does not strand a legitimate checkout. Two
-    transient shapes preserve: the 503 read failure, and a fetched payment
-    whose identity/amount/currency all bind but whose status is not yet
-    captured (``status_not_captured``) — that payment may still capture via
-    the webhook, and releasing its hold would hand the units to a rival
-    before capture. A terminal fetched status instead releases (PR162-delta1).
+    a retryable read failure does not strand a legitimate checkout. A
+    fetched payment whose identity/amount/currency all bind but whose
+    status is not yet captured (``status_not_captured``) is transient — it
+    may still capture via the webhook, and releasing its hold would hand
+    the units to a rival before capture. A terminal fetched status instead
+    releases (PR162-delta1).
     """
-    detail = {
-        "razorpay_order_id": order.razorpay_order_id,
-        "razorpay_payment_id": razorpay_payment_id,
+    return {
+        "reason": mismatch.reason,
+        "status_code": status.HTTP_400_BAD_REQUEST,
+        "message": "Payment does not match this order",
+        "release_holds": (
+            mismatch.reason != "status_not_captured" or mismatch.terminal
+        ),
     }
+
+
+def _unavailable_descriptor():
+    """The retryable refusal descriptor when no provider record was read."""
+    return {
+        "reason": "provider_unavailable",
+        "status_code": status.HTTP_503_SERVICE_UNAVAILABLE,
+        "message": "Payment confirmation is unavailable; please retry",
+        "release_holds": False,
+    }
+
+
+def _fetch_provider_record(adapter, order, razorpay_payment_id):
+    """Phase A of #111 two-phase confirm: fetch OUTSIDE any lock, write nothing.
+
+    The provider call never runs under the order row lock (the #178
+    precedent): the SDK timeout is per socket op, not a total bound, so a
+    trickling provider could park the lock and its connection. Returns
+    ``(record, refusal_descriptor_or_None)``; the record is retained even
+    on a snapshot mismatch so the locked phase can re-decide purely, and a
+    snapshot mismatch stays fail-closed there. The snapshot validate is
+    pure binding against the unlocked row the caller already read.
+    """
     try:
-        confirm_payment(
-            adapter,
-            razorpay_payment_id,
-            claimed_payment_id=razorpay_payment_id,
-            expected_order_id=order.razorpay_order_id,
-            expected_minor_units=_expected_minor_units(order),
-            expected_currency=order.currency,
-        )
+        record = adapter.fetch_payment_record(razorpay_payment_id)
     except ProviderUnavailable as unavailable:
-        reason = "provider_unavailable"
         logger.warning(
             "Payment verify failed: provider read failed for order %s (%s)",
             order.id,
             unavailable,
         )
-        status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-        message = "Payment confirmation is unavailable; please retry"
-        release_holds = False
+        return None, _unavailable_descriptor()
     except ProviderPaymentNotFound:
-        reason = "provider_payment_not_found"
-        status_code = status.HTTP_400_BAD_REQUEST
-        message = "Payment does not match this order"
-        release_holds = True
+        return None, {
+            "reason": "provider_payment_not_found",
+            "status_code": status.HTTP_400_BAD_REQUEST,
+            "message": "Payment does not match this order",
+            "release_holds": True,
+        }
+    try:
+        validate_payment(
+            record,
+            claimed_payment_id=razorpay_payment_id,
+            expected_order_id=order.razorpay_order_id,
+            expected_minor_units=_expected_minor_units(order),
+            expected_currency=order.currency,
+        )
     except ProviderMismatch as mismatch:
-        reason = mismatch.reason
-        status_code = status.HTTP_400_BAD_REQUEST
-        message = "Payment does not match this order"
-        # PR162-delta1: terminal statuses can never capture again, so they
-        # release like other definitive mismatches; retryable ones preserve.
-        release_holds = mismatch.reason != "status_not_captured" or mismatch.terminal
-    else:
-        return None
+        return record, _mismatch_descriptor(mismatch)
+    return record, None
 
+
+def _locked_provider_refusal(record, refusal, order, razorpay_payment_id):
+    """Phase B decision: the refusal for the locked row, or ``None`` to sell.
+
+    Pure and fetch-free: a phase-A refusal stands, a missing record (the
+    snapshot read raced the locked row) fails closed as retryable, and a
+    present record is revalidated against the LOCKED total, currency and
+    gateway binding — a repricing or rebinding since phase A therefore
+    refuses here instead of selling at the stale snapshot. No writes.
+    """
+    if refusal is not None:
+        return refusal
+    if record is None:
+        return _unavailable_descriptor()
+    try:
+        validate_payment(
+            record,
+            claimed_payment_id=razorpay_payment_id,
+            expected_order_id=order.razorpay_order_id,
+            expected_minor_units=_expected_minor_units(order),
+            expected_currency=order.currency,
+        )
+    except ProviderMismatch as mismatch:
+        return _mismatch_descriptor(mismatch)
+    return None
+
+
+def _provider_refusal_response(request, order, razorpay_payment_id, refusal):
+    """Write the phase-B refusal on the locked row; return its response.
+
+    #111: post-signature, pre-commit, and fail-closed — a mismatch answers
+    400, a provider that cannot be read answers retryable 503, and every
+    refusal leaves an audit row while writing no stock, coupon or status.
+    The caller holds the order row lock inside its transaction and its
+    pending/unbound gate has passed on that locked row, so a definitive
+    refusal releases holds here -- never on a stale unlocked snapshot.
+    """
     logger.warning(
         "Payment verify failed: order %s provider confirmation refused (%s)",
         order.id,
-        reason,
+        refusal["reason"],
     )
-    # The caller's transaction already holds this row locked, and its
-    # pending/unbound gate has passed on that locked row, so a definitive
-    # refusal releases holds here -- never on a stale unlocked snapshot.
-    if release_holds and order.status == "pending" and not order.razorpay_payment_id:
+    if (
+        refusal["release_holds"]
+        and order.status == "pending"
+        and not order.razorpay_payment_id
+    ):
         order.stock_reservations.filter(status=StockReservation.Status.ACTIVE).update(
             status=StockReservation.Status.RELEASED
         )
@@ -877,7 +927,11 @@ def _provider_rejection(request, adapter, order, razorpay_payment_id):
         AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
         actor=request.user,
         order=order,
-        detail={**detail, "reason": reason},
+        detail={
+            "razorpay_order_id": order.razorpay_order_id,
+            "razorpay_payment_id": razorpay_payment_id,
+            "reason": refusal["reason"],
+        },
     )
     emit(
         PAYMENT_CAPTURE_REFUSED,
@@ -886,10 +940,10 @@ def _provider_rejection(request, adapter, order, razorpay_payment_id):
             order.pk,
             razorpay_payment_id,
             _expected_minor_units(order),
-            reason,
+            refusal["reason"],
         ),
     )
-    return Response({"error": message}, status=status_code)
+    return Response({"error": refusal["message"]}, status=refusal["status_code"])
 
 
 @_maintenance_gated_before_auth
@@ -1008,6 +1062,27 @@ def verify_payment(request):
             {"error": "order_id is required"}, status=status.HTTP_400_BAD_REQUEST
         )
 
+    # Phase A (#111, #178 two-phase precedent): fetch the provider record
+    # and validate it against the unlocked snapshot OUTSIDE any lock, so a
+    # slow provider parks only this request. No DB writes happen here. A
+    # snapshot already processed (or unowned/unknown) skips the fetch: the
+    # locked phase below re-decides ownership/processed state, so a replay
+    # answers from the locked row without a refetch and an unowned claim
+    # takes the uniform 404 writing nothing.
+    try:
+        snapshot = resolve_owned_order(request, order_id)
+    except Order.DoesNotExist:
+        snapshot = None
+    fetched_record, fetched_refusal = None, None
+    if (
+        snapshot is not None
+        and snapshot.status == "pending"
+        and not snapshot.razorpay_payment_id
+    ):
+        fetched_record, fetched_refusal = _fetch_provider_record(
+            adapter, snapshot, razorpay_payment_id
+        )
+
     with transaction.atomic():
         try:
             resolved = resolve_owned_order(request, order_id)
@@ -1061,14 +1136,22 @@ def verify_payment(request):
                 request, order, razorpay_order_id, razorpay_payment_id
             )
 
-        # The provider's own record must bind to this locked order before
-        # any sale can commit (#111): the fetch runs here, inside the
-        # transaction and after the row lock, against the locked total,
-        # currency and gateway id. An already-processed order never reaches
-        # it, so a replay answers from the locked row without a refetch.
-        rejection = _provider_rejection(request, adapter, order, razorpay_payment_id)
-        if rejection is not None:
-            return rejection
+        # Phase B (#111): the locked gates above (already-processed —
+        # including a capture that landed during phase A — and the claimed
+        # gateway reference) run first, then the phase-A record is
+        # revalidated PURELY against this locked row: no second fetch and
+        # no network under the lock, held only for these writes. A total,
+        # currency or gateway change since phase A fails closed here
+        # instead of selling at the stale snapshot; fetch-once is not
+        # guaranteed (concurrent verifies may both fetch in phase A), but
+        # the locked already-processed gate still commits exactly one sale.
+        refusal = _locked_provider_refusal(
+            fetched_record, fetched_refusal, order, razorpay_payment_id
+        )
+        if refusal is not None:
+            return _provider_refusal_response(
+                request, order, razorpay_payment_id, refusal
+            )
 
         order_items = list(order.items.all())
         product_ids = [item.product_id for item in order_items]
