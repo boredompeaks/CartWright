@@ -1,4 +1,5 @@
 import pathlib
+import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from io import StringIO
@@ -373,7 +374,7 @@ class CommandAndTaskDoNotDivergeTests(ApiTestCase):
         )
 
         out = StringIO()
-        with mock.patch("sys.stdout", out):
+        with mock.patch.object(sys, "stdout", out):
             tasks.expire_reservations()
 
         hold = order.stock_reservations.get()
