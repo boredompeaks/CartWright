@@ -43,7 +43,7 @@ TRUST_SECRET = "trust-fake-adapter-secret"
 
 def _sign(gateway_order_id, payment_id):
     """The signature triple binding the gateway order id to the payment id."""
-    message = f"{gateway_order_id}|{payment_id}".encode("utf-8")
+    message = f"{gateway_order_id}|{payment_id}".encode()
     return hmac.new(TRUST_SECRET.encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
