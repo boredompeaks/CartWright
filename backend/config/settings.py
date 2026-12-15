@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -941,8 +942,10 @@ CACHES = {
             "ALERT_CACHE_BACKEND",
             "django.core.cache.backends.filebased.FileBasedCache",
         ),
+        # BASE_DIR is root-owned in the image, so a non-root worker cannot
+        # create alert_cache under it; the temp dir is writable for every user.
         "LOCATION": (os.getenv("ALERT_CACHE_LOCATION") or "").strip()
-        or str(BASE_DIR / "alert_cache"),
+        or os.path.join(tempfile.gettempdir(), "alert_cache"),
     },
 }
 # Per-type dedupe window for the pollable /health/ and dashboard triggers.

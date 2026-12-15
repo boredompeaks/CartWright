@@ -1342,6 +1342,29 @@ class CacheAliasTests(SimpleTestCase):
         self.assertNotEqual(location.strip(), tempfile.gettempdir())
         self.assertEqual(os.path.basename(location.strip()), "alert_cache")
 
+    def test_default_alert_cache_location_is_not_under_base_dir(self):
+        # Pin: the image runs the worker as non-root and BASE_DIR is
+        # root-owned, so the implicit location must live in the writable temp
+        # dir, not backend/alert_cache.
+        res = run_settings_import(
+            _DEV_ENV,
+            snippet=(
+                "import config.settings as s, tempfile; "
+                "print('LOCATION', s.CACHES['alerts']['LOCATION']); "
+                "print('TMPDIR', tempfile.gettempdir())"
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        values = dict(
+            line.split(" ", 1)
+            for line in res.stdout.splitlines()
+            if line.startswith(("LOCATION ", "TMPDIR "))
+        )
+        self.assertEqual(
+            values["LOCATION"].strip(),
+            os.path.join(values["TMPDIR"].strip(), "alert_cache"),
+        )
+
     def test_a_malformed_alert_cache_backend_refuses_to_boot(self):
         res = run_settings_import({**_DEV_ENV, "ALERT_CACHE_BACKEND": "/srv/cache"})
         self.assertNotEqual(res.returncode, 0, res.stdout)
