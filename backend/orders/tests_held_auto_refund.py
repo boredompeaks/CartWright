@@ -514,6 +514,7 @@ class HeldAutoRefundTests(WebhookTestCase):
 
         existing = self._stamped_held_order("pay_HAS1", "held-has")
         refused = self._stamped_held_order("pay_REF1", "held-refused")
+        inprogress = self._stamped_held_order("pay_INP1", "held-in-progress")
         replayed = self._stamped_held_order("pay_REP1", "held-replayed")
         heals = self._stamped_held_order("pay_NEW1", "held-heals")
         heals2 = self._stamped_held_order("pay_NEW3", "held-heals3")
@@ -533,6 +534,11 @@ class HeldAutoRefundTests(WebhookTestCase):
             calls.append((order_pk, gateway))
             if order_pk == refused.pk:
                 raise RefundRefused("boom", code="conflict")
+            if order_pk == inprogress.pk:
+                raise RefundRefused(
+                    "A refund with this idempotency key is already in progress",
+                    code="conflict",
+                )
             if order_pk == replayed.pk:
                 return SimpleNamespace(replayed=True)
             return real(order_pk, gateway)
@@ -552,6 +558,7 @@ class HeldAutoRefundTests(WebhookTestCase):
             calls,
             [
                 (refused.pk, "pay_REF1"),
+                (inprogress.pk, "pay_INP1"),
                 (replayed.pk, "pay_REP1"),
                 (heals.pk, "pay_NEW1"),
                 (heals2.pk, "pay_NEW3"),
@@ -597,7 +604,7 @@ class HeldAutoRefundTests(WebhookTestCase):
                             "reconcile_held_capture_refunds", stdout=StringIO()
                         )
 
-        self.assertIsNotNone(logs.records[0].exc_info)
+        self.assertTrue(logs.records[0].exc_info)
         self.assertEqual(
             logs.records[0].getMessage(),
             f"Held-capture self-heal failed for order {broken.pk}.",
