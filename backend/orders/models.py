@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.db.models import Expression, F, Q, Sum
 from django.utils import timezone
@@ -1704,8 +1705,6 @@ class ReturnRequestLine(models.Model):
         ]
 
     def clean(self):
-        from django.core.exceptions import ValidationError
-
         super().clean()
         try:
             _validate_return_line(self)

@@ -6,6 +6,7 @@ when a required value is missing.
 
 import base64
 import hashlib
+import json
 import logging
 import os
 import re
@@ -27,6 +28,11 @@ from dotenv import load_dotenv
 # The repo's one money-rounding rule; common.money is pure decimal, so importing
 # it here cannot touch a model before the apps are ready.
 from common.money import currency_exponent, is_supported_currency, quantize_money
+
+# common.sentry's module scope is stdlib-only, so importing it here cannot touch
+# a model either; the SDK import stays inside init_sentry, so an unconfigured
+# process still never loads it.
+from common.sentry import init_sentry
 
 load_dotenv()
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID")
@@ -1073,8 +1079,6 @@ SHIPPING_DEFAULT_DIMENSIONS_CM = _env_dimensions_cm(
 
 def _env_json_dict(name):
     """Resolve a JSON-object env value, falling back to {} with a warning."""
-    import json
-
     raw = (os.getenv(name) or "").strip()
     if not raw:
         return {}
@@ -1567,12 +1571,12 @@ def _init_error_tracking(
 ):
     """Initialise the denylist-guarded tracker; inert without a DSN.
 
-    The implementation lives in common.sentry, imported here so an unconfigured
-    process never loads the SDK; its logger is passed through so a refused DSN or
-    missing package warns from config.settings.
+    The implementation lives in common.sentry, imported at module scope above:
+    its module scope is stdlib-only and the SDK import stays inside
+    init_sentry, so an unconfigured process never loads the SDK. Its logger is
+    passed through so a refused DSN or missing package warns from
+    config.settings.
     """
-    from common.sentry import init_sentry
-
     return init_sentry(
         dsn=dsn,
         environment=environment,

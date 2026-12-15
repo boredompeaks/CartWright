@@ -6,8 +6,10 @@ raising transport exit non-zero with a CommandError. Dry run by default.
 
 import sys
 
+import sentry_sdk
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
+from sentry_sdk.utils import event_from_exception
 
 from common import sentry as sentry_support
 
@@ -22,9 +24,6 @@ def _capture_probe_event() -> bool:
     transport must fail this command instead of disappearing into a log
     (T-20261118-010).
     """
-    import sentry_sdk
-    from sentry_sdk.utils import event_from_exception
-
     try:
         raise RuntimeError(PROBE_MESSAGE)
     except RuntimeError:
@@ -84,8 +83,6 @@ class Command(BaseCommand):
                 "DSN value and that the sentry-sdk package is installed. The "
                 "value was not printed."
             )
-
-        import sentry_sdk
 
         try:
             accepted = _capture_probe_event()
