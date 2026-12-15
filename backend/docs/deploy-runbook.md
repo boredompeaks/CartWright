@@ -435,7 +435,10 @@ location / {
     proxy_pass http://127.0.0.1:8000;
     proxy_set_header Host              $host;
     proxy_set_header X-Forwarded-Proto $scheme;   # required: the SSL redirect
-    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    # Never $proxy_add_x_forwarded_for: it keeps the caller's entries and
+    # appends the proxy hop. Client identity is resolved in
+    # backend/deploy/nginx/perfume-api.conf (include it in this location).
+    proxy_set_header X-Forwarded-For   $remote_addr;
 }
 ```
 
@@ -486,13 +489,16 @@ reaches 429.
   the Cloudflare ranges and reads `CF-Connecting-IP`, then nginx **overwrites**
   `X-Forwarded-For` with the resolved `$remote_addr` - never
   `$proxy_add_x_forwarded_for`. A peer outside those ranges keeps its own
-  address, so forged headers buy nothing.
+  address, so forged headers buy nothing. Include it in the backend
+  `location`: `proxy_set_header` is not inherited into a location that
+  declares its own.
 - **Django**: `NUM_PROXIES=2` - the two hops above. `docker-compose.yml`
   defaults it; an explicit `NUM_PROXIES` in the deploy host's `.env`
   outranks compose, so remove a stale `NUM_PROXIES=1` when rolling this out.
   `2` also stays correct while an older nginx config is still appending.
-- Keep the backend port reachable only from nginx: a caller who reaches
-  gunicorn directly could otherwise supply both XFF entries.
+- The backend port is published on loopback only (`127.0.0.1:8000`): a
+  caller who reaches gunicorn directly could otherwise supply both XFF
+  entries and rotate them.
 
 Verify after reload: one fixed client bursts the coupon preview and sees
 `10x400 -> 429` with `Retry-After`, while a second client still gets 400.

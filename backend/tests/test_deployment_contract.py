@@ -1444,6 +1444,24 @@ class ClientIpProxyContractTests(SimpleTestCase):
             [d for d in self.directives if "$proxy_add_x_forwarded_for" in d], []
         )
 
+    def test_the_backend_port_is_published_on_loopback_only(self):
+        # Trusting two XFF entries is only safe when nobody can reach gunicorn
+        # without passing nginx; nginx runs on this host.
+        compose = read(COMPOSE)
+        self.assertIn('"127.0.0.1:8000:8000"', compose)
+        self.assertNotIn('"8000:8000"', compose)
+
+    def test_the_runbook_proxy_example_never_appends_forwarded_for(self):
+        directives = [
+            line.strip()
+            for line in read(RUNBOOK).splitlines()
+            if line.strip().startswith("proxy_set_header X-Forwarded-For")
+        ]
+        self.assertTrue(directives, "the runbook lost its nginx proxy example")
+        self.assertEqual(
+            {d for d in directives if "$proxy_add_x_forwarded_for" in d}, set()
+        )
+
     def test_the_runbook_documents_the_chain_and_the_hop_count(self):
         runbook = read(RUNBOOK)
         self.assertIn("Cloudflare edge -> nginx -> gunicorn", runbook)

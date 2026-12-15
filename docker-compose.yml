@@ -136,7 +136,9 @@ services:
       # no proxy sets NUM_PROXIES=0 in .env to keep the settings default.
       NUM_PROXIES: "${NUM_PROXIES:-2}"
     ports:
-      - "8000:8000"
+      # Loopback only: nginx runs on this host, and NUM_PROXIES=2 means a
+      # caller who reached gunicorn directly could forge both XFF entries.
+      - "127.0.0.1:8000:8000"
     volumes:
       # Named volume seeded from the image so /app/media stays writable by the
       # non-root appuser; /health/ reports degraded otherwise.
