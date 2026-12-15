@@ -1245,6 +1245,41 @@ class TransportHardeningTests(SimpleTestCase):
                             probe(throttle, second_xff), (second_key, second_ok)
                         )
 
+    def test_cloudflare_then_nginx_chain_keys_on_the_client_not_the_edge(self):
+        # Two appending hops: Cloudflare appends the client, nginx appends the
+        # Cloudflare edge. NUM_PROXIES=2 walks two entries from the right, so a
+        # spoofed prefix and a rotating edge address cannot move the bucket.
+        throttle = ScopedRateThrottle()
+        factory = APIRequestFactory()
+
+        def ident(forwarded_for):
+            request = factory.post("/api/orders/apply-coupon/")
+            request.META["REMOTE_ADDR"] = "10.0.0.5"
+            request.META["HTTP_X_FORWARDED_FOR"] = forwarded_for
+            request.user = AnonymousUser()
+            return throttle.get_ident(request)
+
+        cases = (
+            # Cloudflare -> nginx append: client, edge.
+            ("203.0.113.7, 198.41.128.1", "203.0.113.7"),
+            # Same client, a different Cloudflare edge address.
+            ("203.0.113.7, 198.41.128.99", "203.0.113.7"),
+            # Caller-supplied prefix before the client is ignored.
+            ("1.2.3.4, 203.0.113.7, 198.41.128.1", "203.0.113.7"),
+            # A distinct real client keeps a distinct bucket.
+            ("1.2.3.4, 203.0.113.8, 198.41.128.1", "203.0.113.8"),
+            # nginx real_ip + append duplicates the resolved client.
+            ("203.0.113.7, 203.0.113.7", "203.0.113.7"),
+            # nginx real_ip + overwrite leaves one entry; min() clamps.
+            ("203.0.113.7", "203.0.113.7"),
+        )
+        with override_settings(
+            REST_FRAMEWORK={**settings.REST_FRAMEWORK, "NUM_PROXIES": 2}
+        ):
+            for forwarded_for, expected in cases:
+                with self.subTest(forwarded_for=forwarded_for):
+                    self.assertEqual(ident(forwarded_for), expected)
+
     def test_cookie_secure_flags_follow_debug_for_local_dev(self):
         res = run_settings_import(
             {"DJANGO_DEBUG": "true"},

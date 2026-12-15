@@ -424,6 +424,45 @@ class ApplyCouponThrottleTests(OrderTestBase):
             throttled = self._preview("GHOST404")
         self.assertEqual(throttled.status_code, 429, throttled.data)
 
+    def test_one_client_bursts_429_while_another_client_keeps_its_budget(self):
+        # Deployed chain: client -> Cloudflare edge -> nginx. Rotating the
+        # edge address or prefixing a spoofed XFF entry must not mint a fresh
+        # budget for the same client; a different client is unaffected.
+        rates = dict(api_settings.DEFAULT_THROTTLE_RATES)
+        rates["coupon"] = "2/min"
+        client_a = self.fresh_client()
+        client_b = self.fresh_client()
+
+        def preview(client, forwarded_for):
+            return client.post(
+                "/api/orders/apply-coupon/",
+                {"code": "GHOST404"},
+                format="json",
+                REMOTE_ADDR="10.0.0.5",
+                HTTP_X_FORWARDED_FOR=forwarded_for,
+            )
+
+        with mock.patch.object(ScopedRateThrottle, "THROTTLE_RATES", rates):
+            with override_settings(
+                REST_FRAMEWORK={**settings.REST_FRAMEWORK, "NUM_PROXIES": 2}
+            ):
+                cache.clear()
+                for forwarded_for in (
+                    "203.0.113.7, 198.41.128.1",
+                    # Spoofed prefix + a different Cloudflare edge address.
+                    "1.2.3.4, 203.0.113.7, 198.41.128.99",
+                ):
+                    with self.subTest(forwarded_for=forwarded_for):
+                        self.assertNotEqual(
+                            preview(client_a, forwarded_for).status_code, 429
+                        )
+                throttled = preview(client_a, "203.0.113.7, 198.41.128.2")
+                self.assertEqual(throttled.status_code, 429, throttled.data)
+                self.assertIn("Retry-After", throttled.headers)
+                self.assertNotEqual(
+                    preview(client_b, "203.0.113.8, 198.41.128.1").status_code, 429
+                )
+
 
 @tag("orders")
 class MoneyWireFormatTests(OrderTestBase):
