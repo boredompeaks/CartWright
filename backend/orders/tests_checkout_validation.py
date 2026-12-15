@@ -9,6 +9,7 @@ Each pin below is one literal repro; on the unhardened base they fail with
 the quoted 500/201, never with the 400 they assert.
 """
 
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from django.test import tag
@@ -116,6 +117,42 @@ class CheckoutInputValidationTests(ApiTestCase):
                 response = self.post_checkout(pincode=value)
                 self.assertEqual(response.status_code, 201, response.data)
                 self.assertEqual(response.data["pincode"], "400001")
+
+    def _post_encoded(self, encoding, client=None, **overrides):
+        payload = self.checkout_payload(**overrides)
+        key = f"checkout-validation-{uuid4().hex}"
+        if encoding == "urlencoded":
+            return (client or self.client).post(
+                CHECKOUT_URL,
+                urlencode(payload),
+                content_type="application/x-www-form-urlencoded",
+                HTTP_IDEMPOTENCY_KEY=key,
+            )
+        return (client or self.client).post(
+            CHECKOUT_URL,
+            payload,
+            format="multipart",
+            HTTP_IDEMPOTENCY_KEY=key,
+        )
+
+    def test_urlencoded_checkout_is_still_accepted(self):
+        # request.data is a QueryDict here; normalizing the pincode must not
+        # rebuild it as a plain dict (which would expose every stored list).
+        response = self._post_encoded("urlencoded", pincode=" 400001 ")
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(Order.objects.count(), 1)
+
+    def test_multipart_guest_checkout_is_still_accepted(self):
+        guest = self.fresh_client()
+        self.seed_session_cart([(self.product, 1)], client=guest)
+        response = self._post_encoded(
+            "multipart",
+            client=guest,
+            guest_email="guest@example.com",
+            pincode="400001",
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(Order.objects.count(), 1)
 
     def test_explicit_null_payment_method_is_refused(self):
         self.assert_refused(self.post_checkout(payment_method=None))

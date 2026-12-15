@@ -1711,8 +1711,12 @@ def _place_order(request, idempotency_key):
     # once here so the format check, the shipping quote and the persisted
     # Order.pincode all agree on the same value. A non-string (JSON list,
     # number) is left untouched for _validate_checkout_payload to refuse.
+    # copy() keeps the mapping TYPE: a form-encoded body is a QueryDict whose
+    # scalar lookups return the last value, and rebuilding it as a plain dict
+    # (``{**body}``) would expose the stored lists instead.
     if isinstance(body.get("pincode"), str):
-        body = {**body, "pincode": body["pincode"].strip()}
+        body = body.copy()
+        body["pincode"] = body["pincode"].strip()
 
     # [R-1.13] Who this submission belongs to, settled once and reused by
     # every writer below (dedup probe, key binding, the row, the status
