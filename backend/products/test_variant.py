@@ -395,8 +395,9 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         # Finite side effects: the mutant that flips the retry guard would
         # otherwise loop forever on a always-raising mock and time out
         # instead of failing the assertion.
-        with patch(
-            "django.db.models.Model.save",
+        with patch.object(
+            models.Model,
+            "save",
             side_effect=[IntegrityError("some other constraint"), None],
         ) as save_mock:
             with self.assertRaises(IntegrityError):
@@ -410,8 +411,9 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         # advances to the next candidate. Finite side effects keep the mutant
         # that flips this branch from looping forever on the mock.
         self.assertTrue(ProductVariant._meta.get_field("sku").blank)
-        with patch(
-            "django.db.models.Model.save",
+        with patch.object(
+            models.Model,
+            "save",
             side_effect=[
                 IntegrityError("UNIQUE constraint failed: products_productvariant.sku"),
                 None,

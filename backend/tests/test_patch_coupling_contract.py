@@ -9,8 +9,8 @@ patch site, and neither are ``patch.object``/``patch.dict`` nor DRF test
 client ``.patch(`` HTTP calls.
 
 The baselines below enumerate every remaining string-patch site as
-``"<test file>::<target>": count`` after the shipping slice
-of #74 (slice 2; the slice 1 ops pilot merged as #287). They are
+``"<test file>::<target>": count`` after the products slice
+of #74 (slice 3; the ops pilot and shipping slices merged as #287/#296). They are
 closed in both directions: a new site, or a silently removed baseline site,
 fails here. Each follow-up slice converts sites and shrinks its baseline;
 the final slice deletes both. Internal roots are the backend apps; the
@@ -39,8 +39,8 @@ _INTERNAL_ROOTS = frozenset(
     }
 )
 
-EXPECTED_INTERNAL_TOTAL = 114
-EXPECTED_EXTERNAL_TOTAL = 28
+EXPECTED_INTERNAL_TOTAL = 104
+EXPECTED_EXTERNAL_TOTAL = 25
 
 INTERNAL_BASELINE = {
     "accounts/tests.py::accounts.views.Address.objects.select_for_update": 1,
@@ -75,9 +75,6 @@ INTERNAL_BASELINE = {
     "orders/tests_variant_authority.py::orders.inventory.Cart": 1,
     "orders/tests_webhooks.py::orders.views.payment._reconcile_recorded_refunds": 1,
     "orders/tests_webhooks.py::orders.webhooks.notifications.enqueue": 1,
-    "products/test_restock.py::common.notifications._dedup_key": 2,
-    "products/test_restock.py::common.notifications.enqueue": 1,
-    "products/test_restock.py::common.notifications.send_email": 7,
     "tests/test_alerts.py::common.models.AuditEvent.objects.filter": 2,
     "tests/test_alerts.py::common.notifications.send_email": 3,
     "tests/test_alerts.py::ops.views.get_health": 1,
@@ -106,8 +103,6 @@ EXTERNAL_BASELINE = {
     "orders/tests_refunds.py::razorpay.client.requests.Session": 1,
     "orders/tests_variant_authority.py::razorpay.Client": 1,
     "orders/tests_webhooks.py::celery.beat.Scheduler.tick": 1,
-    "products/test_variant.py::django.db.models.Model.save": 2,
-    "products/tests.py::django.db.models.Model.save": 1,
     "tests/test_alerts.py::django.db.models.fields.timezone.now": 1,
     "tests/test_audit_log.py::django.utils.timezone.now": 1,
     "tests/test_backup_db.py::django.db.connections": 1,
@@ -274,7 +269,7 @@ class RatchetTests(SimpleTestCase):
 
     def test_no_new_internal_string_patches_beyond_the_baseline(self):
         _files, internal, _external = _scan_tree()
-        self.assertEqual(sum(internal.values()), 114)
+        self.assertEqual(sum(internal.values()), 104)
         self.assertEqual(
             dict(internal),
             dict(INTERNAL_BASELINE),
@@ -283,7 +278,7 @@ class RatchetTests(SimpleTestCase):
 
     def test_no_new_external_string_patches_beyond_the_baseline(self):
         _files, _internal, external = _scan_tree()
-        self.assertEqual(sum(external.values()), 28)
+        self.assertEqual(sum(external.values()), 25)
         self.assertEqual(
             dict(external),
             dict(EXTERNAL_BASELINE),
