@@ -47,7 +47,16 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$PR_BODY" > "${RUNNER_TEMP}/pr-body.md"
-          python scripts/pr_release_level.py check \
+          # Judge the PR with the checker as merged into its BASE branch, not
+          # the copy the PR itself ships: a PR must not be able to weaken the
+          # gate that judges it. The first PR to introduce the checker has no
+          # base copy and bootstraps from its own head.
+          checker="scripts/pr_release_level.py"
+          if git cat-file -e "${BASE_SHA}:${checker}" 2>/dev/null; then
+            git show "${BASE_SHA}:${checker}" > "${RUNNER_TEMP}/pr_release_level.py"
+            checker="${RUNNER_TEMP}/pr_release_level.py"
+          fi
+          python "$checker" check \
             --base "$BASE_SHA" \
             --body-file "${RUNNER_TEMP}/pr-body.md" \
             --labels "$PR_LABELS"

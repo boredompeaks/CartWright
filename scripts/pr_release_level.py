@@ -31,6 +31,7 @@ failure (bad arguments, unreadable body file, git error).
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -97,14 +98,19 @@ def parse_level(body: str) -> tuple[str | None, str | None]:
 def _is_test_path(path: str) -> bool:
     """A backend test path: a tests directory, or a test-shaped filename.
 
-    Covers ``backend/tests/...``, ``app/tests/...`` and the in-app
-    ``tests_*.py`` convention this repository actually uses.
+    Covers ``backend/tests/...``, ``app/tests/...``, the in-app
+    ``tests_*.py`` convention this repository actually uses, and Django's
+    plain ``test.py``/``tests.py`` modules.
     """
     parts = path.split("/")
     if any(part in {"test", "tests"} for part in parts[:-1]):
         return True
     name = parts[-1]
-    return name.startswith(("test_", "tests_")) or name.endswith("_test.py")
+    return (
+        name in {"test.py", "tests.py"}
+        or name.startswith(("test_", "tests_"))
+        or name.endswith("_test.py")
+    )
 
 
 def _is_docs_path(path: str) -> bool:
@@ -165,17 +171,22 @@ def changed_paths(base: str, repo_root: Path | None = None) -> list[str]:
 
     ``repo_root`` defaults to the current directory, matching git's own
     repository discovery; the CLI is run from the checkout root.
+
+    ``-z`` is not cosmetic: without it git C-quotes a path containing
+    non-ASCII or control characters, and the opening quote hides the
+    ``backend/``/``frontend/src/`` prefix from the floor. NUL-separated output
+    is never quoted; ``os.fsdecode`` keeps a non-UTF-8 name usable.
     """
     result = subprocess.run(
-        ["git", "diff", "--no-renames", "--name-only", base, "HEAD"],
+        ["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD"],
         cwd=repo_root or Path.cwd(),
         check=False,
-        text=True,
         capture_output=True,
     )
     if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or f"git diff against {base!r} failed")
-    return [line for line in result.stdout.splitlines() if line]
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(stderr or f"git diff against {base!r} failed")
+    return [os.fsdecode(raw) for raw in result.stdout.split(b"\0") if raw]
 
 
 def main(argv: list[str] | None = None) -> int:

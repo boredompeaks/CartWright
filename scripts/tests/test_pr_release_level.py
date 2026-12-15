@@ -102,6 +102,8 @@ class PathFloorTests(unittest.TestCase):
             # backend tests and docs do not
             "backend/tests/test_version_sync.py": "none",
             "backend/tests_payment_verify_trust.py": "none",
+            "backend/orders/tests.py": "none",
+            "backend/orders/test.py": "none",
             "backend/orders/tests_shiprocket.py": "none",
             "backend/docs/changes.md": "none",
             "backend/docs/openapi.yaml": "none",
@@ -218,6 +220,9 @@ class CommandTests(unittest.TestCase):
         self.git("init", "-q")
         self.git("config", "user.email", "test@example.invalid")
         self.git("config", "user.name", "Test")
+        # Pin the quoting default: a machine with core.quotePath=false would
+        # otherwise hide the C-quoting the -z regression test exists to catch.
+        self.git("config", "core.quotePath", "true")
         (self.repo / "README.md").write_text("base\n", encoding="utf-8")
         self.git("add", ".")
         self.git("commit", "-qm", "base")
@@ -296,6 +301,15 @@ class CommandTests(unittest.TestCase):
         result = self.run_check("Release-Level: none", base=added)
         self.assertEqual(result.returncode, 1)
         self.assertIn("backend/orders/views.py", result.stderr)
+
+    def test_non_ascii_path_under_shipped_prefix_still_counts(self):
+        # Without `-z`, git C-quotes this path and the leading quote hides
+        # `frontend/src/` from the floor.
+        self.commit("frontend/src/app/caf\u00e9/page.tsx")
+        result = self.run_check("Release-Level: none")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("below the path floor `patch`", result.stderr)
+        self.assertIn("caf\u00e9", result.stderr)
 
     def test_body_file_is_read(self):
         self.commit("backend/orders/views.py")
