@@ -1,191 +1,86 @@
 # Conventions
 
-Rules for all future changes to this repo. Existing code predates some of these; align files when touching them (see fix plan Phase 0).
+Rules every change is held to. Much of the tree predates them: when you touch a file, bring it to the rule - targeted, never a mass rewrite. `CONTRIBUTING.md` owns how to set up, test and submit; `RELEASING.md` owns releases. This file owns what the code must look like.
+
+## Moving code
+
+- A move changes location, never API. When code moves to untangle imports, re-export it from the old module so every importer keeps working; delete the shim only in a separate, explicitly breaking change.
+- A move is behaviour-preserving: same callables, same side effects, same URLs. The unchanged suite plus a pin that the old import path resolves to the same object is the proof.
+
+## Imports and cycles
+
+- No function-level imports to dodge an import cycle. Break the cycle by moving the leaf or the shared piece where it belongs; a deferred import hides the edge, it does not remove it.
+- A function-level import is allowed only for a stated non-cycle reason (optional dependency, test isolation) - say which in a comment.
+- The import-graph ratchet is the proof: `backend/tests/test_import_graph.py` requires an acyclic module-level graph and pins the remaining function-level SCC count. A slice that breaks a cycle lowers the literal in the same PR.
+- `PLC0415` (import outside top level) comes last: enable it once the ratchet shows the cycles are gone, never as a substitute for breaking them.
+
+## Monkey patching
+
+- Patch the exact object the SUT resolves through, with `patch.object`: the SUT module for a from-imported binding, the defining module for a module attribute or global, the underlying module for a chain, `Model.objects` for a manager chain, the owning module for a constant. Reuse the test file's existing import alias.
+- Never add an internal string-path patch (`patch("orders.refunds.get_provider_adapter")`). `backend/tests/test_patch_coupling_contract.py` is the AST ratchet: its enumerated baseline only shrinks, and a silently removed baseline site fails too.
+- Do not patch a private name at a new site without a named seam - a public, stable attribute or function that is the SUT's resolution point. Patching `_helper` asserts that `_helper` is the seam; record that where the seam is defined.
+- The goal is fewer patch sites, not prettier ones. Convert a site, then shrink the baseline; `patch.object` on a private name with no seam removes no coupling and is not progress.
 
 ## Naming
 
-- Models: singular, `CapWords` (`Product`, not `products`).
-- Views: verb-first (`product_list_create`, not `product_list` handling 5 methods).
-- Private helpers prefixed `_` (existing pattern: `_send_email`).
+- Models: singular `CapWords` (`Product`, not `products`).
+- One view per endpoint, named for what it does (`product_list`, `order_detail`, `admin_order_fulfill`); do not grow a dispatcher that handles unrelated methods.
+- Private helpers are prefixed `_` (`_same_purchase`, `_maintenance_gated`).
+- A view module is never named after a Python keyword. `orders/views/return.py` is the open rename (#73); the name to use is `returns`, and it must not be confused with the `orders/returns.py` lifecycle seam.
 
 ## Django / DRF
 
-- Prefer DRF class-based views (`generics.ListCreateAPIView`, `ModelViewSet`) over multi-method function views.
-- Authorization via `permission_classes` (`IsAuthenticated`, `IsAdminUser`, custom object perms) — never inline `request.user.is_staff` checks.
-- Money: `DecimalField(max_digits=10, decimal_places=2)` only; always `quantize` before comparing/serializing; never `float`.
-- Side-effectful request flows (payments, stock, coupons) must run inside `transaction.atomic()` with `select_for_update()` on rows that gate concurrency.
-- New unique/slug generation must handle `IntegrityError` retry, not check-then-act.
-- Serializers: explicit `fields`, never `'__all__'`.
-- Registration and password reset must run `validate_password` — the same policy everywhere.
+- Keep the view's contract visible: `@api_view`, `@permission_classes`, and its throttle scope or class at the view. Function views and DRF classes both exist; one endpoint per view either way.
+- Authorization via `permission_classes` (`IsAuthenticated`, `IsAdminUser`, custom object permissions) - never an inline `request.user.is_staff` check in a view.
+- The default permission is `IsAuthenticated` (`config/settings.py`); opening an endpoint is a deliberate act.
+- Serializers declare explicit `fields`, never `"__all__"`.
+- New unique or slug generation handles `IntegrityError` with a retry, never check-then-act.
+- Registration and password reset both run `validate_password` - the same policy everywhere.
+
+## Money
+
+- Money columns are `DecimalField(max_digits=10, decimal_places=2)`. Use `common/money.py` (`quantize_money`, `quantize_for_storage`, `to_minor_units`/`from_minor_units`); never `float`, and never compare or serialize an unquantized value.
+- Exactness is not best-effort: a value a (10, 2) column cannot hold exactly is refused (`StorageInexactError`), never silently stored as a different amount. The configured currency must be exactly representable; `config.settings` refuses the others at boot.
+- Side-effectful payment, stock and coupon flows run inside `transaction.atomic()` with `select_for_update()` on the rows that gate concurrency.
+- A money-path change is mutation-proven with mutmut before merge. The weekly job (`.github/workflows/mutation-weekly.yml`) is not a PR gate yet (#76), so the evidence belongs in the PR body.
+- Money tests are literal oracles: expected amounts are hand-written literals, never recomputed from the constant or helper under test - a recomputed oracle agrees with a wrong constant from both sides.
 
 ## Security
 
-- No secrets in code or docs. `.env` is git-ignored; `.env.example` documents keys.
-- Every public mutating endpoint gets a throttle scope (see fix plan Phase 2).
-- Uniform responses on anonymous flows (no existence leaks).
-- New endpoints default to `IsAuthenticated`; open them deliberately.
+- No secrets in code or docs. `.env` is git-ignored; `.env.example` documents the keys.
+- Every public mutating endpoint sets a throttle scope. `ScopedRateThrottle` is the default class and an unscoped view is unthrottled.
+- Anonymous flows answer uniformly - a caller must not learn "exists but not yours" from "does not exist".
+- Tests never hit the network; the payment client is faked at the SDK boundary.
 
 ## Testing
 
-- Every view gets at least one unit test + one permission test before being modified.
-- New features ship with tests in the same commit.
-- Tests must not hit the network: Razorpay client gets faked/mocked in tests.
-- Never patch by string path (`patch("orders.refunds.get_provider_adapter")`): use `patch.object` on the exact object the SUT resolves through (the SUT module for a from-imported binding, the defining module for a module-attribute/global lookup, the underlying module for a chain, `Model.objects` for a manager chain, the owning module for a constant), reusing the test file's existing import alias.
+- New behaviour ships with its tests in the same commit.
+- Every view gets at least one behaviour test and one permission test before it is modified.
+- Drive every value a table admits, not just the happy line: full line coverage is not evidence that a state was reasoned about.
+- Count failures from the `FAILED (failures=N)` line, never from a run summary - on a green run the summary reports nothing, and nothing is not zero.
+- PostgreSQL is the CI engine (`backend-tests.yml`). SQLite is a nightly reference (`sqlite-nightly.yml`), never evidence for locking, constraints or concurrency.
 
-## Git
+## Evidence and claims
 
-- Branch naming: `fix/<topic>`, `feat/<topic>`, `docs/<topic>`.
-- Conventional commits: `feat:`, `fix:`, `docs:`, `chore:`, `test:`, `refactor:`.
-- `master` stays deployable; feature work on branches.
-- Never commit: `.env`, `db.sqlite3`, `media/`, `venv/` (all git-ignored).
+Prose is held to the same standard as code: a number is a claim until a command produced it.
 
-## Evidence claims
+- Never write a figure you did not measure in this session, and never transcribe one a review handed you - reproduce it or contradict it.
+- Changelog figures are printed, not typed: `scripts/changelog_figures.py floor --task <id>` and `mutation --task <id>`; `check --base <sha>` fails a row with no artifact behind it. `scripts/mutation_evidence.py` replays recorded mutations.
+- `scripts/doc_claims.py` enforces the mechanically decidable half (quoted test names, module paths, file:line references, changelog byte integrity). It judges no prose, but a checkable claim must not pass unlisted.
+- Measure the instrument, not just the reading: cross-check exit codes (`black --quiet` prints nothing while exiting 1) and take counts from the line that reports them.
+- A document cannot count its own occurrences - describe, never tally, your own contents.
+- Edit docs with the editor, never through a shell write. With no `.gitattributes`, a Windows checkout (`core.autocrlf=true`) is CRLF while the committed blob is LF-only, so measure bytes on the blob (`git cat-file blob`), never on the worktree.
 
-This repo has an oracle for code (the suite) and, until recently, none at all
-for prose. Every drift finding in the SPEC-1 run was a claim that no machine
-could check: an unmeasured mutation count, a quoted test name that does not
-exist, a byte count that moved because a shell write ate characters. Prose is
-therefore held to the same standard as code.
+## Comments and documentation
 
-- **A number is a claim until a command produced it.** If you write a figure
-  into a report or into `docs/changes.md`, that figure came from a command you
-  ran in this session. If you did not run it, do not write it. "Measured 11"
-  with no command behind it is a fabrication, not a measurement.
-- **In the changelog, the figure is printed, not typed.**
-  `scripts/changelog_figures.py floor --task <id>` runs the suite with coverage
-  on every engine it can resolve, saves what it measured to a per-task JSON
-  artifact under `scripts/figures/`, and prints the bullet to paste;
-  `mutation --task <id>` prints the same for one replayed mutation's verdict,
-  failure count and test count. `check --base <sha>` then exits 1 on any
-  changelog row whose floor figure or `failures=N` mutation figure has no
-  artifact behind it, naming the row. It holds itself to the rules above: a
-  green run's failure count is absent rather than zero, a floor measured on one
-  engine is labelled `SINGLE-ENGINE`, and a figure it cannot measure is an
-  error rather than a number. Two decisions about what it judges are worth
-  stating here, because both were arrived at by making it red on correct prose:
-  it reads an **agent-run row** as a table line whose first cell is a date, so
-  the floors tables and before/after engine comparisons embedded in a section's
-  prose are reported and counted rather than failed — failing them demanded
-  artifacts named after table cells, which nothing can produce; and a figure that
-  **no artifact can ever back** is exempted only by the committed inventory at
-  `scripts/changelog_figures_baseline.json`, one entry per task carrying a
-  written reason. The inventory is written only by an explicit
-  `check --update-baseline`, never by the gate, and an entry whose reason does
-  not clear a length floor is a hard error — so regenerating the file cannot
-  turn a red gate green, and a **new** hand-typed figure is still red.
-- **Never transcribe a number you were given.** When a review hands you the
-  correct value, that value is a *hypothesis*, not the answer. Reproduce it or
-  contradict it; either outcome is a fine report. This is not a formality — in
-  SPEC-1-B07d cycle 2 a builder was handed a table of correct mutation counts
-  and restated four of six without re-deriving them, and two of the five the
-  brief supplied were themselves wrong.
-- **A recomputed oracle is not an oracle.** A pin whose expected value is
-  derived from the constant under test agrees with a wrong constant from both
-  sides. Use hand-written literals.
-- **Coverage measures lines executed, not states reasoned about.** A gate at
-  100% can still be wrong about a value nothing drives it with. Enumerate every
-  value a table admits and drive each one.
-- **Count failures from the `FAILED (failures=N)` line**, never from a run
-  summary: on a green run the summary reports nothing, and nothing is not zero.
-- **Measure the instrument, not just the reading.** `black --quiet` prints no
-  summary while still exiting 1, which is how "0 dirty everywhere" gets
-  believed. Cross-check the exit code. Black's changed lines must be
-  intersected with the diff's *added* lines — hunk granularity over-counts.
-- **A file cannot count its own occurrences.** Any claim a document makes about
-  its own contents is false the moment it writes the citation. Describe rather
-  than count.
-- **Docs are edited with the editor, never through a shell.** PowerShell
-  `ReadAllText`/`WriteAllText`/`Set-Content`/`Out-File` and shell redirects
-  have corrupted `docs/changes.md` by eating bytes invisibly. Measure bytes on
-  the committed blob (`git cat-file blob`), never the worktree: `core.autocrlf`
-  is on with no `.gitattributes`, so the checkout is CRLF and the commit is
-  LF-only.
+Volume is measured, not asserted: `scripts/doc_metrics.py` pins the definition, `scripts/doc_metrics_baseline.json` is the baseline, and the `doc-metrics-trend` job in `doc-claims-nightly.yml` reports the default branch.
 
-`scripts/doc_claims.py` enforces the mechanically decidable half of this in CI
-(missing test names, missing paths, out-of-range line refs, byte integrity).
-`scripts/mutation_evidence.py` replays recorded mutations so an inflated
-figure cannot be published. Neither judges prose; both refuse to let a checkable
-claim pass unlisted.
-
-## Comments and documentation volume
-
-Comment and docstring volume is measured, not asserted. `scripts/doc_metrics.py`
-pins the definition and `scripts/doc_metrics_baseline.json` is the committed
-baseline: physical lines in tracked app Python (`backend/**/*.py`, excluding
-migrations and test modules) are classified once as blank, docstring, comment or
-logic; docs are tracked `backend/docs/**/*.md` bytes, excluding the append-only
-`backend/docs/changes.md` ledger (reported separately: one row per change is
-mandatory, so its growth cannot be cut). The measurement reads the git index
-(what the next commit contains), never the working tree, so a CRLF checkout and
-an LF checkout produce the same numbers. Run
-`python scripts/doc_metrics.py measure` to print the numbers and
-`python scripts/doc_metrics.py check` to fail when a ratio rose above the
-baseline.
-
-**Baseline (2026-11-12, after the repo-wide comment prune).** App Python:
-12,719 logic, 1,697 comment, 2,023 docstring lines — 0.293 comment/docstring
-lines per logic line and 22.6% of non-blank lines. The docs:app-Python byte
-ratio is recorded in the baseline artifact (≈1.14 bytes of cuttable docs per
-byte of app code; the append-only ledger is ≈1.07 MB on top and is reported, not
-ratcheted). Comment pruning shrank the app-code denominator, so the byte ratio
-rose even though no doc was added; that increase is recorded with
-`--accept-increase`, and it is not a licence to grow docs. These figures are a
-snapshot; the artifact is the source of truth. The figures #80 filed (12,870 /
-4,435 / 6,063) are reproduced exactly by this definition at the audit commit, so
-the "unmeasured" half of the finding was the absence of a tool, not an
-irreproducible number. The owner-directed prune that produced this baseline hit
-backend code and tests, scripts, frontend, templates and configuration; it is a
-one-off pass, not a standing invitation to mass-rewrite files.
-
-The policy:
-
-- **A comment earns its place only by being non-obvious.** The test: would a
-  competent reader know this from the code, the types, or git? If yes, delete
-  it. Say *why*, an invariant, a concurrency authority, a deliberate omission,
-  a cross-module coupling — never restate the next line (`# Check stock`),
-  narrate the diff, or preserve history (`SPEC-`/`TIER-` ids, "used to",
-  "previously"). History belongs to git and `docs/changes.md`; a decision that
-  outlives its commit belongs in an ADR, starting from
-  `docs/adr/0000-template.md`.
-- **Docs are cut, not grown.** A change that raises the docs:code byte ratio
-  must remove at least as many doc bytes, or carry an ADR that says why the
-  growth earns its place. Prefer editing an existing doc to adding a new one;
-  the ledger does not need a summary of every file it already names. The
-  append-only ledger is exempt from the ratio for the same reason it is
-  excluded from the measurement: its row is the record, not documentation
-  that can be cut. A pure comment prune can raise this ratio mechanically by
-  shrinking the denominator, which is why such an increase is recorded
-  explicitly rather than paid for by deleting docs.
-- **The baseline only ratchets down.** `doc_metrics.py baseline` refuses to
-  record a higher ratio unless `--accept-increase` is passed, and an accepted
-  increase needs its reason in the changelog row. Align existing comments when
-  a file is next touched; the 2026-11-12 repo-wide prune is the one-off
-  exception, and future cleanup stays targeted.
-- **The nightly job reports the trend.** The `doc-metrics-trend` job in
-  `.github/workflows/doc-claims-nightly.yml` checks the default branch; a red
-  run is a finding to report, not a reason to raise the baseline.
+- A comment earns its place only by being non-obvious: say why, an invariant, a concurrency authority, a deliberate omission, a cross-module coupling. Never restate the next line, narrate the diff, or preserve history (`SPEC-` ids, "used to", "previously") - history belongs to git and `changes.md`, and a durable decision belongs in an ADR (`backend/docs/adr/0000-template.md`).
+- Docs are cut, not grown. A change that raises the docs:code ratio removes at least as many doc bytes or carries an ADR saying why the growth earns its place. Prefer editing an existing doc to adding one; the append-only `changes.md` ledger is exempt because its row is the record.
+- The baseline only ratchets down: `python scripts/doc_metrics.py baseline` refuses a higher ratio unless `--accept-increase` is passed with the reason recorded. Locally, `python scripts/doc_metrics.py measure` prints the numbers and `check` fails on a rise.
+- A red nightly trend is a finding to report, not a reason to raise the baseline.
 
 ## Style
 
-- Black-compatible formatting (88 cols), no tabs.
+- `ruff check` and `ruff format` are the gate: 88 columns, no tabs. The formatter of record is ruff, not Black; config is `backend/pyproject.toml` and the version comes from `backend/requirements.lock`.
 - No commented-out code blocks; remove dead code.
-- Comments explain *why*; the code explains *how*. Comment the WHY and the
-  invariant, never the WHAT: a comment that restates the next line (`#
-  Check stock` above a stock check, a banner naming the function beneath
-  it) rots the moment the line changes and tells a reader nothing the code
-  did not. The comment-worthy invariant is the one the code cannot show on
-  its own — a concurrency authority, a deliberate omission, a cross-module
-  coupling. Change history does not belong in a comment; it belongs in git and
-  `docs/changes.md`, and a durable decision belongs in an ADR (see above).
-
-  Before (what + history):
-
-      # Check stock
-      if quantity > product.stock:  # added after the oversell bug
-
-  After (why + invariant):
-
-      # Advisory only: stock can drop between here and capture, so the
-      # authority for "enough stock" is commit_order_sale's summed
-      # re-check at payment time, not this unlocked read.
-      if quantity > product.stock:
