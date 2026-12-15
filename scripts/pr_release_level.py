@@ -70,8 +70,12 @@ def parse_level(body: str) -> tuple[str | None, str | None]:
 
     Returns ``(level, None)`` on success or ``(None, error)``. Comments are
     removed before scanning, so the template's placeholder does not count.
+    A CRLF body is normalized first: ``$`` sits after the ``\\r``, so without
+    it a valid ``Release-Level: patch`` line parses as ``patch\\r`` and is
+    rejected as invalid.
     """
-    text = RE_HTML_COMMENT.sub("", body or "")
+    normalized = (body or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = RE_HTML_COMMENT.sub("", normalized)
     values = [match.group("value").lower() for match in RELEASE_LEVEL_RE.finditer(text)]
     expected = ", ".join(LEVELS)
     if not values:

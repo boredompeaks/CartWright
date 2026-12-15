@@ -73,6 +73,22 @@ class ParseLevelTests(unittest.TestCase):
         got, error = parse_level("release-level: PATCH\n")
         self.assertEqual((got, error), ("patch", None))
 
+    def test_crlf_body_is_accepted(self):
+        # A PR body authored on Windows ends every line with CRLF. Without
+        # normalization the value parses as "patch\r" and is rejected.
+        for body, expected in (
+            ("Summary\r\n\r\nRelease-Level: patch\r\n", "patch"),
+            ("Release-Level: minor\r", "minor"),
+        ):
+            with self.subTest(body=body):
+                got, error = parse_level(body)
+                self.assertEqual((got, error), (expected, None))
+
+    def test_crlf_commented_example_is_ignored(self):
+        body = "<!--\r\nRelease-Level: major\r\n-->\r\nRelease-Level: none\r\n"
+        got, error = parse_level(body)
+        self.assertEqual((got, error), ("none", None))
+
     def test_commented_template_example_is_ignored(self):
         body = "<!-- Release-Level: major -->\nRelease-Level: none\n"
         got, error = parse_level(body)
