@@ -149,7 +149,10 @@ class VerifyLocksWhatItMutatesTests(ApiTestCase):
         self.seed_session_cart([(product, quantity)])
         overrides = {"coupon_code": coupon_code} if coupon_code else {}
         res = self.client.post(
-            "/api/orders/checkout/", self.checkout_payload(**overrides), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(**overrides),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="row-locking-buy",
         )
         self.assertEqual(res.status_code, 201, res.data)
         return Order.objects.get(id=res.data["id"]), product

@@ -44,7 +44,10 @@ class OrderNumberTestBase(ApiTestCase):
         self.api_login("other", client=other_client)
         self.seed_session_cart([(self.product, 2)], client=other_client)
         res = other_client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="order-number-second-buyer",
         )
         self.assertEqual(res.status_code, 201, res.data)
         return res
@@ -83,7 +86,10 @@ class OrderNumberFormatTests(OrderNumberTestBase):
         self.seed_session_cart([(self.product, 2)], client=other_client)
         with mock.patch.object(checkout_views, "_current_year", return_value=next_year):
             res = other_client.post(
-                "/api/orders/checkout/", self.checkout_payload(), format="json"
+                "/api/orders/checkout/",
+                self.checkout_payload(),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY="order-number-year-bucket",
             )
 
         self.assertEqual(res.status_code, 201, res.data)
@@ -151,19 +157,29 @@ class OrderNumberRaceTests(OrderNumberTestBase):
         first_res = self.checkout()
         first = Order.objects.get(id=first_res.data["id"])
 
-        self.make_user("other")
+        other = self.make_user("other")
         other_client = self.fresh_client()
         self.api_login("other", client=other_client)
         self.seed_session_cart([(self.product, 2)], client=other_client)
+        # Drive the internal entry directly with a None key: the HTTP entry
+        # now requires a key (#122 C3), and a keyed exhaustion is answered
+        # by the key-race handler instead of raising. The direct-caller
+        # contract pinned here is rollback-and-raise.
+        from types import SimpleNamespace
+
+        request = SimpleNamespace(
+            user=other,
+            data=self.checkout_payload(),
+            headers={},
+            session={},
+        )
         with mock.patch.object(
             checkout_views,
             "_generate_order_number",
             side_effect=[first.order_number] * checkout_views.ORDER_NUMBER_ATTEMPTS,
         ):
             with self.assertRaises(IntegrityError):
-                other_client.post(
-                    "/api/orders/checkout/", self.checkout_payload(), format="json"
-                )
+                checkout_views._place_order(request, None)
 
         self.assertEqual(Order.objects.count(), 1)
         self.assertEqual(Order.objects.get().order_number, first.order_number)
@@ -172,10 +188,10 @@ class OrderNumberRaceTests(OrderNumberTestBase):
 @tag("orders")
 class OrderNumberExposureTests(OrderNumberTestBase):
     def test_replayed_checkout_returns_same_order_number(self):
-        first = self.checkout()
+        first = self.checkout(idempotency_key="order-number-replay")
         self.assertEqual(first.status_code, 201, first.data)
 
-        replay = self.checkout()
+        replay = self.checkout(idempotency_key="order-number-replay")
 
         self.assertEqual(replay.status_code, 200, replay.data)
         self.assertEqual(replay.data["id"], first.data["id"])

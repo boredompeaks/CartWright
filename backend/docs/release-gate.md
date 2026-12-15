@@ -114,14 +114,24 @@ Evidence: beat scheduling #163 (`backend/tests/test_scheduled_money_sweeps.py`,
 health #156/#194 (`backend/ops/tests.py` `test_health_degraded_when_outbox_row_stale`),
 real backup artifact #128 (`scripts/backup.sh`), restore drill
 (`backend/tests/test_restore_drill.py`
-`test_drill_round_trips_the_test_database_and_cleans_up`). Block: health stays
-`ok` when the pipeline is dead but the outbox is empty
-(`test_health_ok_when_outbox_empty_or_fresh`, `backend/ops/services.py`
-`_notification_pipeline_healthy`) — a dead worker owing no mail is invisible.
-`reconcile_payments` writes nothing (read-only detector).
+`test_drill_round_trips_the_test_database_and_cleans_up`).
+Code (S4, #122 Option A heartbeat liveness): each completed drain pass stamps
+`NotificationDrainHeartbeat` (`backend/common/models.py`,
+`backend/common/notifications.py` `drain_notifications`), and
+`_notification_pipeline_healthy` (`backend/ops/services.py`) degrades on a
+stamp older than five beat ticks even with an empty outbox, with a
+fresh-deploy grace (`NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS`) before the
+first stamp; pins in `backend/ops/tests.py` (`HealthEndpointTests` heartbeat
+cases). `reconcile_payments` writes nothing (read-only detector).
+Block: still NOT-MET — the staging proof below is evidence-needed and not yet
+recorded; in-tree pins are not a substitute for it. Gate wording unchanged
+(owner-owned).
 
 Verify: `python backend/manage.py test tests.test_scheduled_money_sweeps.ExtraScheduleShapeTests tests.test_celery_scheduling.BeatScheduleShapeTests ops.tests tests.test_restore_drill.RestoreDrillSafetyTests`
-plus kill worker+beat on staging with an empty outbox: `/health/` must degrade.
+plus, on staging: kill worker+beat with an empty outbox and record that
+`/health/` degrades (503, `notification_outbox_healthy` false on the staff
+endpoint) once the stamp ages past five beat ticks, then recovers within one
+drain interval after worker+beat restart.
 
 ## 5. Rollout safety — NOT-MET
 

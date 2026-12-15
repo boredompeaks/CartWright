@@ -7,6 +7,10 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- fix(api): legacy `/api/...` `Deprecation` header now uses the RFC 9745 sf-date form (`@1814313600`, removal 2027-06-30) (#79).
+
 ## [0.1.0] - 2026-12-13
 
 First tagged, source-available baseline. Licensed under the Business Source

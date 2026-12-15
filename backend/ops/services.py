@@ -7,6 +7,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.db import OperationalError
+from django.db.migrations.recorder import MigrationRecorder
 from django.db.models import (
     Case,
     Count,
@@ -23,7 +24,11 @@ from django.db.models.functions import Coalesce, Greatest, TruncDate
 from django.utils import timezone
 
 from cart.models import Cart
-from common.models import NotificationIntent, NotificationOutbox
+from common.models import (
+    NotificationDrainHeartbeat,
+    NotificationIntent,
+    NotificationOutbox,
+)
 from common.money import quantize_money
 from orders.models import Order, Refund
 from products.models import products
@@ -193,13 +198,53 @@ def _channel_status_checks() -> dict:
     }
 
 
+# The migration that created the heartbeat store; its applied time is the
+# fresh-deploy grace anchor (see _heartbeat_fresh).
+HEARTBEAT_MIGRATION = ("common", "0020_notificationdrainheartbeat")
+
+
+def _heartbeat_fresh(now) -> bool:
+    """Drain liveness from the heartbeat stamp (#122 C4, owner Option A).
+
+    A completed drain pass stamps ``NotificationDrainHeartbeat``; a stamp
+    older than five beat ticks (the same window as the stale-row rule) is a
+    dead pipeline, even with an empty outbox. Before the first stamp ever
+    lands, the grace clock runs from when the heartbeat migration was
+    applied -- the deploy moment -- for
+    ``NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS``: within it, no stamp is
+    healthy (the first drain simply has not run yet, so a fresh deploy's
+    health gate cannot flap); past it, no stamp is a pipeline that never
+    started. No migration record means the deploy cannot be dated, so the
+    pre-heartbeat empty-is-healthy reading is preserved.
+    """
+    stamped_at = NotificationDrainHeartbeat.last_stamped_at()
+    stale_before = now - timedelta(
+        seconds=5 * settings.CELERY_BEAT_DRAIN_OUTBOX_SECONDS
+    )
+    if stamped_at is not None:
+        return stamped_at >= stale_before
+    applied_at = (
+        MigrationRecorder.Migration.objects.filter(
+            app=HEARTBEAT_MIGRATION[0], name=HEARTBEAT_MIGRATION[1]
+        )
+        .values_list("applied", flat=True)
+        .first()
+    )
+    if applied_at is None:
+        return True
+    grace = timedelta(
+        seconds=getattr(settings, "NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS", 86400)
+    )
+    return now - applied_at <= grace
+
+
 def _notification_pipeline_healthy() -> bool:
-    """Beat/worker liveness from the outbox itself, no new heartbeat store: a
+    """Beat/worker liveness, two independent proofs, either can fail it: a
     claimable row (the drain's own predicate) still unclaimed five beat ticks
     after it came due, or more claimable rows than one drain pass claims, is
-    stale. An empty outbox is healthy -- it owes no mail and holds no evidence
-    of a dead worker, and degraded would fail every fresh deploy's health gate
-    until the first order arrives."""
+    stale/backlogged; and the drain heartbeat stamp must be fresh (see
+    ``_heartbeat_fresh`` -- this is what catches a dead pipeline whose
+    outbox happens to be empty, #122 C4 Option A)."""
     now = timezone.now()
     claimable = NotificationOutbox.objects.filter(
         status__in=(
@@ -215,7 +260,9 @@ def _notification_pipeline_healthy() -> bool:
     if claimable.filter(next_attempt_at__lt=stale_before).exists():
         return False
     limit = getattr(settings, "NOTIFICATION_OUTBOX_DRAIN_BATCH_SIZE", 100)
-    return claimable.count() <= limit
+    if claimable.count() > limit:
+        return False
+    return _heartbeat_fresh(now)
 
 
 def notifications_dead_letter_count() -> int:

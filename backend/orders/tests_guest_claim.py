@@ -147,7 +147,10 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
         self.api_login("buyer")
         self.seed_session_cart([(self.product, 1)])
         res = self.client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="recovery-account-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
         account_order = Order.objects.get(id=res.data["id"])
@@ -688,13 +691,14 @@ class GuestCheckoutRaceTests(TransactionTestCase):
         self.assertFalse([t for t in threads if t.is_alive()], "a race thread hung")
         return [results[index] for index in range(2)]
 
-    def test_concurrent_keyless_guest_checkouts_commit_exactly_one_order(self):
-        # F6a cell 1 (#82 residual): no Idempotency-Key, same payload, two
-        # sessions. Pre-fix this minted two orders (each dedup probe missed
-        # before either committed); the keyless advisory guard serializes
-        # same-email placements so the loser re-probes after the winner
-        # commits and gets the sequential cross-session answer: the one
-        # uniform 404 miss, with no token re-disclosed.
+    def test_concurrent_keyless_guest_checkouts_are_refused_and_commit_nothing(
+        self,
+    ):
+        # F6a cell 1 (#82 residual), superseded at the HTTP entry by the
+        # owner ruling in #122 C3: a keyless checkout is refused 400 before
+        # any order work, so racing keyless submissions can mint nothing --
+        # no winner, no token, no holds. (The internal advisory guard for
+        # direct None callers stays in _create_order_atomically.)
         if connection.vendor != "postgresql":
             self.skipTest("requires PostgreSQL for two-connection contention")
 
@@ -710,25 +714,24 @@ class GuestCheckoutRaceTests(TransactionTestCase):
         outcomes = self._run_pair([make(client) for client in self.clients])
 
         statuses = sorted(str(status) for status, _body in outcomes)
-        self.assertEqual(statuses, ["201", "404"], outcomes)
-        winner_body = next(body for status, body in outcomes if status == 201)
-        loser_body = next(body for status, body in outcomes if status == 404)
-        self.assertEqual(
-            loser_body,
-            {"error": "Order not found", "code": "not_found", "details": {}},
-        )
-        self.assertNotIn("guest_token", loser_body)
+        self.assertEqual(statuses, ["400", "400"], outcomes)
+        for _status, body in outcomes:
+            self.assertEqual(
+                body,
+                {
+                    "error": "Idempotency-Key header is required",
+                    "code": "validation_error",
+                    "details": {},
+                },
+            )
+            self.assertNotIn("guest_token", body)
 
-        orders = Order.objects.filter(guest_email="race-guest@example.com")
-        self.assertEqual(orders.count(), 1)
-        order = orders.get()
-        self.assertIsNone(order.idempotency_key)
-        self.assertEqual(winner_body["guest_token"], order.guest_token)
-        self.assertEqual(winner_body["id"], order.id)
-        holds = StockReservation.objects.filter(product=self.product)
-        self.assertEqual(holds.count(), 1)
-        self.assertEqual(holds.get().order_id, order.id)
-        self.assertEqual(holds.get().quantity, 2)
+        self.assertEqual(
+            Order.objects.filter(guest_email="race-guest@example.com").count(), 0
+        )
+        self.assertEqual(
+            StockReservation.objects.filter(product=self.product).count(), 0
+        )
 
     def test_concurrent_keyed_differing_payloads_conflict_exactly_once(self):
         # F6a cell 2 (#82 residual): same Idempotency-Key, different shipping
