@@ -7,6 +7,9 @@ retries, and stranded intents collapse onto the same keyed row.
 Literals: fixture order totals 1200.50 INR (120050 minor), pay_TEST9.
 """
 
+import hashlib
+import hmac
+import json
 import threading
 from datetime import timedelta
 from decimal import Decimal
@@ -17,7 +20,7 @@ from unittest.mock import patch
 from django.conf import settings as dj_settings
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
-from django.db import transaction
+from django.db import connection, transaction
 from django.test import SimpleTestCase, TransactionTestCase, override_settings, tag
 from django.utils import timezone
 
@@ -25,11 +28,12 @@ from orders import lifecycle
 from orders import tasks as held_tasks
 from orders.held_auto_refund import (
     auto_refund_held_capture,
+    execute_held_capture_refund,
     reconcile_held_capture_refunds,
     register,
 )
 from orders.lifecycle import LifecycleEvent
-from orders.models import Order, Refund
+from orders.models import Order, PaymentEvent, Refund
 from orders.provider import (
     ProviderRefundNotFound,
     ProviderRefundRefused,
@@ -38,7 +42,8 @@ from orders.provider import (
 )
 from orders.refunds import issue_refund, reserve_refund
 from orders.state import precondition_failures
-from orders.tests_webhooks import WebhookTestCase
+from orders.tests_webhooks import WEBHOOK_SECRET, WEBHOOK_URL, WebhookTestCase
+from orders.webhooks import _reconcile_bound_refunds
 from products.models import Product
 
 HELD = "payment.capture_held"
@@ -801,6 +806,23 @@ class HeldAutoRefundTests(WebhookTestCase):
                 self.assertEqual(reconcile_held_capture_refunds(), 0)
             self.assertEqual(self.enqueued, [(order.pk, "pay_LOSTINTENT")])
 
+    def test_reconcile_heal_books_a_committed_refund_before_reserving(self):
+        # task: PR299-overreserve -- the healed intent derives from committed
+        # state too: a bare recorded refund is booked before the reserve.
+        order = self._held_without_intent("pay_HEALBOOK")
+        self._recorded_refund("pay_HEALBOOK", "rfnd_HEALBOOK", 20000)
+        with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
+            with self._capture_enqueue():
+                self.assertEqual(reconcile_held_capture_refunds(), 1)
+        intent = Refund.objects.get(
+            order=order, idempotency_key=f"held-capture-{order.pk}-pay_HEALBOOK"
+        )
+        self.assertEqual(intent.amount, Decimal("1000.50"))
+        self.assertEqual(
+            Refund.objects.get(gateway_refund_id="rfnd_HEALBOOK").status,
+            Refund.Status.PROCESSED,
+        )
+
     def test_reconcile_does_not_recreate_intent_when_flag_is_off(self):
         order = self._held_without_intent("pay_LOSTOFF")
         with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=False):
@@ -1103,6 +1125,227 @@ class HeldAutoRefundTests(WebhookTestCase):
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
         self.assertEqual(order.status, "pending")
+
+    def _recorded_refund(self, gateway, refund_id, amount_minor):
+        body = {
+            "event": "payment.refunded",
+            "payload": {
+                "refund": {
+                    "entity": {
+                        "id": refund_id,
+                        "payment_id": gateway,
+                        "amount": amount_minor,
+                        "currency": "INR",
+                        "status": "processed",
+                    }
+                }
+            },
+        }
+        return PaymentEvent.objects.create(
+            event_id=f"evt_{refund_id}",
+            event_type="payment.refunded",
+            gateway_payment_id=gateway,
+            amount=Decimal(amount_minor) / 100,
+            payload=body,
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+
+    def test_a_later_refund_clamps_then_supersedes_the_held_intent(self):
+        # task: PR299-overreserve -- the held intent is reserved before a
+        # partial refund books; booking it must resize the promise under the
+        # order lock, and the last refund must void it, not leave it
+        # oversized for the provider to refuse forever.
+        order, _client_mock = self._stock_held_via_verify(flag=True)
+        intent = Refund.objects.get(order=order)
+        self.assertEqual(intent.amount, Decimal("1200.50"))
+
+        self._recorded_refund("pay_TEST9", "rfnd_CLAMP1", 20000)
+        _reconcile_bound_refunds("pay_TEST9")
+        intent.refresh_from_db()
+        self.assertEqual(intent.amount, Decimal("1000.50"))
+        self.assertEqual(intent.status, Refund.Status.PENDING)
+        self.assertLessEqual(
+            Refund.refunded_total(order) + Refund.reserved_total(order),
+            order.total_amount,
+        )
+
+        self._recorded_refund("pay_TEST9", "rfnd_CLAMP2", 100050)
+        _reconcile_bound_refunds("pay_TEST9")
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, Refund.Status.FAILED)
+        self.assertEqual(intent.failure_code, "superseded")
+        self.assertIsNone(intent.reserved_until)
+
+        # Idempotent: a repeated reconcile changes nothing, and neither the
+        # sweep nor the heal re-issues a superseded intent.
+        self.enqueued.clear()
+        _reconcile_bound_refunds("pay_TEST9")
+        with self._capture_enqueue():
+            self.assertEqual(reconcile_held_capture_refunds(), 0)
+        self.assertEqual(self.enqueued, [])
+        intent.refresh_from_db()
+        self.assertEqual(intent.failure_code, "superseded")
+        self.assertEqual(Refund.objects.filter(order=order).count(), 3)
+
+
+@tag("orders")
+@override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
+class HeldOverReserveRaceTests(TransactionTestCase):
+    """Devin #299 inventory.py:628: a partial refund committing between the
+    bind's balance read and the held reservation must not oversize the held
+    intent. Two connections and a commit ordering, so PostgreSQL only."""
+
+    reset_sequences = True
+
+    def _deliver(self, body, event_id):
+        raw = json.dumps(body).encode("utf-8")
+        signature = hmac.new(
+            WEBHOOK_SECRET.encode("utf-8"), raw, hashlib.sha256
+        ).hexdigest()
+        return self.client.post(
+            WEBHOOK_URL,
+            data=raw,
+            content_type="application/json",
+            HTTP_X_RAZORPAY_EVENT_ID=event_id,
+            HTTP_X_RAZORPAY_SIGNATURE=signature,
+        )
+
+    def test_refund_committing_before_the_held_reserve_keeps_intent_true(self):
+        if connection.vendor != "postgresql":
+            self.skipTest(
+                "over-reserve race is a two-connection commit-ordering proof; "
+                "only PostgreSQL makes it real"
+            )
+        CountingAdapter.reset()
+        user = get_user_model().objects.create_user(
+            "held-over-buyer", "ho@example.com", "S3cure-Passphrase!"
+        )
+        order = Order.objects.create(
+            user=user,
+            full_name="Over Buyer",
+            phone="9876543210",
+            address="12 Race Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("1200.50"),
+            status="cancelled",
+            razorpay_order_id="order_HELDOVER",
+        )
+        order.order_number = f"ORD-2026-{order.pk:08d}"
+        order.save(update_fields=["order_number"])
+        payment = "pay_HELDOVER"
+        refund_body = {
+            "event": "payment.refunded",
+            "payload": {
+                "refund": {
+                    "entity": {
+                        "id": "rfnd_HELDOVER",
+                        "payment_id": payment,
+                        "amount": 20000,
+                        "currency": "INR",
+                        "status": "processed",
+                    }
+                }
+            },
+        }
+        capture_body = {
+            "event": "payment.captured",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": payment,
+                        "order_id": "order_HELDOVER",
+                        "amount": 120050,
+                        "currency": "INR",
+                        "captured": True,
+                        "status": "captured",
+                    }
+                }
+            },
+        }
+
+        looked_up = threading.Event()
+        release = threading.Event()
+        errors = {}
+
+        def run_refund():
+            # The racing delivery's committed aftermath: it looked the order
+            # up while the bind was uncommitted (found none) and holds its
+            # commit until the held hook is about to read the balance.
+            try:
+                with transaction.atomic():
+                    PaymentEvent.objects.create(
+                        event_id="evt_HELDOVER_REFUND",
+                        event_type="payment.refunded",
+                        gateway_payment_id=payment,
+                        amount=Decimal("200.00"),
+                        payload=refund_body,
+                        outcome=PaymentEvent.Outcome.RECORDED,
+                    )
+                    looked_up.set()
+                    if not release.wait(30):
+                        raise AssertionError("held reservation never started")
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                errors["refund"] = exc
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=run_refund)
+        thread.start()
+        self.assertTrue(looked_up.wait(30), "refund delivery never looked up")
+
+        # Release the refund exactly in the window: after the bind committed
+        # its scan, before the held hook reserves.
+        register()  # a sibling suite may have cleared the registry
+        hooks = lifecycle._HOOKS[HELD]
+        index = hooks.index(auto_refund_held_capture)
+        original = hooks[index]
+
+        def release_then_run(event):
+            release.set()
+            thread.join(30)
+            self.assertFalse(thread.is_alive(), "refund delivery hung")
+            return original(event)
+
+        hooks[index] = release_then_run
+        self.addCleanup(hooks.__setitem__, index, original)
+
+        enqueued = []
+
+        def eager_enqueue(*args):
+            enqueued.append(args)
+            execute_held_capture_refund(*args)
+
+        with override_settings(
+            PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
+            PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER,
+        ):
+            with patch.object(
+                held_tasks.issue_held_capture_refund,
+                "delay",
+                side_effect=eager_enqueue,
+            ):
+                response = self._deliver(capture_body, "evt_HELDOVER_CAPTURE")
+        self.assertEqual(response.status_code, 200)
+        thread.join(30)
+        self.assertEqual(errors, {})
+
+        intent = Refund.objects.get(
+            order=order, idempotency_key=f"held-capture-{order.pk}-{payment}"
+        )
+        # The true remaining after the 200 partial: 1000.50, not 1200.50.
+        self.assertEqual(intent.amount, Decimal("1000.50"))
+        self.assertEqual(intent.status, Refund.Status.PROCESSED)
+        self.assertEqual(len(CountingAdapter.create_calls()), 1)
+        self.assertEqual(CountingAdapter.create_calls()[0][2], 100050)
+        self.assertEqual(enqueued, [(order.pk, payment)])
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertLessEqual(
+            Refund.refunded_total(order) + Refund.reserved_total(order),
+            order.total_amount,
+        )
 
 
 @tag("orders")
