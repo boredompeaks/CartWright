@@ -101,10 +101,51 @@ def is_supported_currency(currency):
     )
 
 
-def quantize_money(value):
-    """Quantize to the 2-dp money precision with HALF_EVEN (the database
-    adapter's own rounding), so in-memory and stored values agree."""
-    return value.quantize(TWO_PLACES, rounding=ROUND_HALF_EVEN)
+class StorageInexactError(ValueError):
+    """An amount is exact in its currency but not representable in (10, 2)."""
+
+
+def quantize_money(value, currency=None):
+    """Quantize ``value`` with HALF_EVEN (the database adapter's rounding).
+
+    With no ``currency`` (or a currency with no minor unit) this keeps the
+    historical 2-dp behaviour every existing caller relies on. When a
+    currency is known, quantize to that currency's minor-unit exponent, so
+    JPY uses whole units and KWD uses thousandths; INR/USD (2-dp) are
+    unchanged.
+    """
+    exponent = (
+        DEFAULT_CURRENCY_EXPONENT if currency is None else currency_exponent(currency)
+    )
+    if exponent is None:
+        exponent = DEFAULT_CURRENCY_EXPONENT
+    quantum = (
+        TWO_PLACES
+        if exponent == DEFAULT_CURRENCY_EXPONENT
+        else Decimal(1).scaleb(-exponent)
+    )
+    return value.quantize(quantum, rounding=ROUND_HALF_EVEN)
+
+
+def is_storage_exact(amount):
+    """True when ``amount`` is numerically unchanged by 2-dp quantization."""
+    return amount == amount.quantize(TWO_PLACES, rounding=ROUND_HALF_EVEN)
+
+
+def quantize_for_storage(value, currency=None):
+    """Quantize for a (10, 2) money column, refusing inexact values.
+
+    The value is first quantized to its currency's exponent (the one shared
+    HALF_EVEN rounding); if that result cannot be represented exactly at
+    2 dp (e.g. KWD ``1.005``), raise :class:`StorageInexactError` instead of
+    silently storing a different amount. Returns the 2-dp storage form.
+    """
+    quantized = quantize_money(value, currency)
+    if not is_storage_exact(quantized):
+        raise StorageInexactError(
+            f"{quantized} is not exactly representable in a (10, 2) money column"
+        )
+    return quantize_money(quantized)
 
 
 def to_minor_units(amount, currency):
