@@ -14,6 +14,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
 from common.audit import log_api_action
+from common.models import AuditEvent
 from common.permissions import (
     HasOrdersCancel,
     HasOrdersFulfill,
@@ -221,6 +222,22 @@ def admin_order_fulfill(request, order_id):
             CHANGE,
             f"Fulfilled via API: status moved to {target}.",
         )
+        # #186: mirror to the AuditEvent ledger the audit page reads (same
+        # transaction, so a rolled-back fulfil leaves no phantom event).
+        AuditEvent.record(
+            {
+                "confirmed": "order.fulfilled",
+                "shipped": AuditEvent.EventType.ORDER_SHIPPED,
+                "delivered": AuditEvent.EventType.ORDER_DELIVERED,
+            }.get(target, "order.fulfilled"),
+            actor=request.user,
+            order=order,
+            detail={
+                "from_status": previous_status,
+                "to_status": target,
+                "trigger": TRIGGER_ADMIN_API_FULFIL,
+            },
+        )
 
     return Response(
         {
@@ -348,6 +365,19 @@ def admin_order_cancel(request, order_id):
         # twice.
         notify_transition(order, previous_status, "cancelled")
         log_api_action(request, order, CHANGE, "Cancelled via API.")
+        # #186: mirror to the AuditEvent ledger the audit page reads. The
+        # replay return above precedes this site, so a re-cancel appends
+        # no second event (exactly once per cancellation).
+        AuditEvent.record(
+            AuditEvent.EventType.ORDER_CANCELLED,
+            actor=request.user,
+            order=order,
+            detail={
+                "from_status": previous_status,
+                "to_status": "cancelled",
+                "trigger": TRIGGER_ADMIN_API_CANCEL,
+            },
+        )
 
     if cod_unpaid_confirmed:
         # Best-effort carrier cancellation after commit (the helper logs

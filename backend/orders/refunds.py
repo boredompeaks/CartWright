@@ -638,6 +638,26 @@ def _audit_expired_reopen_blocked(request, refund, order, detail):
             "Failed to record audit trail for blocked refund reopen %s.",
             refund.pk,
         )
+    # #186: the audit page reads AuditEvent only, so the LogEntry above is
+    # mirrored here (own savepoint: an audit failure must not disturb the
+    # blocked-reopen outcome the caller is about to raise).
+    try:
+        with transaction.atomic():
+            AuditEvent.record(
+                "payment.refund_reopen_blocked",
+                actor=getattr(request, "user", None),
+                order=order,
+                detail={
+                    "refund_id": refund.pk,
+                    "amount": str(refund.amount),
+                    "detail": detail,
+                },
+            )
+    except Exception:
+        logger.exception(
+            "Failed to record AuditEvent for blocked refund reopen %s.",
+            refund.pk,
+        )
 
 
 class _ExpiredRowChanged(Exception):
@@ -997,6 +1017,26 @@ def _execute_reservation(reservation, request, *, source, on_settled):
                     "Failed to record the audit trail for refused refund %s.",
                     refund.pk,
                 )
+            # #186: mirror to the AuditEvent ledger the audit page reads
+            # (own savepoint, same reasoning as the LogEntry above).
+            try:
+                with transaction.atomic():
+                    AuditEvent.record(
+                        "payment.refund_refused",
+                        actor=getattr(request, "user", None),
+                        order=order,
+                        detail={
+                            "refund_id": refund.pk,
+                            "amount": str(amount),
+                            "currency": order.currency,
+                            "failure_code": "provider_refused",
+                        },
+                    )
+            except Exception:
+                logger.exception(
+                    "Failed to record AuditEvent for refused refund %s.",
+                    refund.pk,
+                )
         # The provider's own text goes to the log; the caller gets the fact
         # and nothing about the provider's internals. The attempt's PENDING
         # row is deliberately left alone: it is what reconciliation reads.
@@ -1040,6 +1080,28 @@ def _execute_reservation(reservation, request, *, source, on_settled):
         except Exception:
             logger.exception(
                 "Failed to record the audit trail for the unknown-outcome refund %s.",
+                refund.pk,
+            )
+        # #186: mirror to the AuditEvent ledger the audit page reads (own
+        # savepoint: an audit failure must not disturb the held reservation).
+        try:
+            with transaction.atomic():
+                AuditEvent.record(
+                    "payment.refund_unknown",
+                    actor=getattr(request, "user", None),
+                    order=order,
+                    detail={
+                        "refund_id": refund.pk,
+                        "amount": str(amount),
+                        "currency": order.currency,
+                        "held_until": (
+                            str(held_until) if held_until is not None else None
+                        ),
+                    },
+                )
+        except Exception:
+            logger.exception(
+                "Failed to record AuditEvent for the unknown-outcome refund %s.",
                 refund.pk,
             )
         # task: PR193-delta2 -- release only our claim; reserved_until is NOT
@@ -1600,6 +1662,31 @@ def _settle_refund(
             except Exception:
                 logger.exception(
                     "Refund %s settled (gateway %s) but its audit record could "
+                    "not be written.",
+                    refund.pk,
+                    gateway_refund_id,
+                )
+            # #186: mirror to the AuditEvent ledger the audit page reads, so
+            # a settled refund is visible there exactly once (the system
+            # caller above keeps its own reconcile AuditEvent instead).
+            try:
+                with transaction.atomic():
+                    AuditEvent.record(
+                        AuditEvent.EventType.REFUND_SETTLED,
+                        actor=request.user,
+                        order=order,
+                        detail={
+                            "refund_id": refund.pk,
+                            "gateway_refund_id": gateway_refund_id,
+                            "amount": str(amount),
+                            "currency": order.currency,
+                            "kind": refund.kind,
+                            "source_surface": source,
+                        },
+                    )
+            except Exception:
+                logger.exception(
+                    "Refund %s settled (gateway %s) but its AuditEvent could "
                     "not be written.",
                     refund.pk,
                     gateway_refund_id,

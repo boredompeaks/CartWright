@@ -1,0 +1,327 @@
+"""Issue #186 audit-log residuals: every money/order writer is visible
+exactly once on the AuditEvent-backed audit page.
+
+Hand-written literal oracles. On the pre-fix tree the refund writers, the
+admin fulfil/cancel API and Django-admin auto-log wrote LogEntry rows only,
+so the AuditEvent page showed nothing for them (base-fail); after the fix
+each writer records its AuditEvent beside the LogEntry (head-pass).
+"""
+
+import itertools
+import re
+from decimal import Decimal
+from unittest import mock
+
+from django.contrib.auth.models import Group, User
+from django.test import RequestFactory, tag
+from django.utils import timezone
+
+from common.models import AuditEvent
+from common.roles import ROLE_ADMIN, ROLE_FINANCE
+from common.testing import ApiTestCase
+from orders.models import Order, Refund
+from orders.provider import ProviderUnavailable
+from orders.refunds import (
+    RefundGatewayError,
+    RefundGatewayRefused,
+    issue_refund,
+)
+
+TEST_PASSWORD = "S3cure-Passphrase!"
+
+
+def make_role_user(role, username):
+    user = User.objects.create_user(
+        username=username,
+        email=f"{username}@example.com",
+        password=TEST_PASSWORD,
+        is_staff=True,
+    )
+    user.groups.add(Group.objects.get_or_create(name=role)[0])
+    return user
+
+
+@tag("e2e")
+class Audit186RefundVisibilityTests(ApiTestCase):
+    def setUp(self):
+        self.buyer = self.make_user("a186-buyer")
+        self.finance = make_role_user(ROLE_FINANCE, "a186-fin")
+        self.chief = make_role_user(ROLE_ADMIN, "a186-chief")
+        self._seq = itertools.count(1)
+
+    def request_by(self, user=None):
+        request = RequestFactory().post("/")
+        request.user = user or self.finance
+        return request
+
+    def captured_order(self, total="900.00"):
+        n = next(self._seq)
+        return Order.objects.create(
+            user=self.buyer,
+            full_name="Buyer Person",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            status="confirmed",
+            payment_status="captured",
+            total_amount=Decimal(total),
+            paid_at=timezone.now(),
+            razorpay_order_id=f"order_A186-{n}",
+            razorpay_payment_id=f"pay_A186-{n}",
+        )
+
+    def _page_types(self, query=""):
+        self.client.force_login(self.chief)
+        page = self.client.get(f"/admin/audit-log/{query}")
+        self.assertEqual(page.status_code, 200)
+        return page
+
+    def test_refund_settled_is_visible_on_the_page_exactly_once(self):
+        order = self.captured_order()
+        with mock.patch(
+            "orders.refunds.refund_payment", return_value="rfnd_A186SETTLED"
+        ):
+            receipt = issue_refund(
+                self.request_by(),
+                order_id=order.pk,
+                amount=Decimal("100.00"),
+                reason="a186 settled",
+                idempotency_key="a186-settled-001",
+                source="test",
+            )
+        self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
+        events = AuditEvent.objects.filter(event_type="refund.settled", order=order)
+        self.assertEqual(events.count(), 1)
+        event = events.get()
+        self.assertEqual(event.actor, self.finance)
+        self.assertEqual(event.detail["gateway_refund_id"], "rfnd_A186SETTLED")
+        self.assertEqual(event.detail["refund_id"], receipt.refund.pk)
+        self.assertEqual(event.detail["amount"], "100.00")
+        page = self._page_types("?type=refund.settled")
+        self.assertEqual(page.context["entries"].paginator.count, 1)
+        self.assertContains(page, "rfnd_A186SETTLED")
+
+    def test_refund_gateway_refused_is_visible_on_the_page(self):
+        order = self.captured_order()
+        with mock.patch(
+            "orders.refunds.refund_payment",
+            side_effect=RefundGatewayRefused("provider refused"),
+        ):
+            with self.assertRaises(RefundGatewayError):
+                issue_refund(
+                    self.request_by(),
+                    order_id=order.pk,
+                    amount=Decimal("100.00"),
+                    reason="a186 refused",
+                    idempotency_key="a186-refused-001",
+                    source="test",
+                )
+        row = Refund.objects.get(order=order)
+        self.assertEqual(row.status, Refund.Status.FAILED)
+        self.assertEqual(row.failure_code, Refund.FailureCode.PROVIDER_REFUSED)
+        events = AuditEvent.objects.filter(
+            event_type="payment.refund_refused", order=order
+        )
+        self.assertEqual(events.count(), 1)
+        event = events.get()
+        self.assertEqual(event.actor, self.finance)
+        self.assertEqual(event.detail["refund_id"], row.pk)
+        self.assertEqual(event.detail["amount"], "100.00")
+        page = self._page_types("?type=payment.refund_refused")
+        self.assertEqual(page.context["entries"].paginator.count, 1)
+
+    def test_refund_gateway_unknown_is_visible_on_the_page(self):
+        order = self.captured_order()
+        with mock.patch(
+            "orders.refunds.refund_payment",
+            side_effect=RefundGatewayError("provider timed out"),
+        ):
+            with self.assertRaises(RefundGatewayError):
+                issue_refund(
+                    self.request_by(),
+                    order_id=order.pk,
+                    amount=Decimal("100.00"),
+                    reason="a186 unknown",
+                    idempotency_key="a186-unknown-001",
+                    source="test",
+                )
+        row = Refund.objects.get(order=order)
+        self.assertEqual(row.status, Refund.Status.PENDING)
+        events = AuditEvent.objects.filter(
+            event_type="payment.refund_unknown", order=order
+        )
+        self.assertEqual(events.count(), 1)
+        self.assertEqual(events.get().detail["refund_id"], row.pk)
+        page = self._page_types("?type=payment.refund_unknown")
+        self.assertEqual(page.context["entries"].paginator.count, 1)
+
+    def test_expired_reopen_blocked_is_visible_on_the_page(self):
+        order = self.captured_order()
+        row = Refund.objects.create(
+            order=order,
+            amount=Decimal("900.00"),
+            reason="a186 expired",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
+            gateway_refund_id="rfnd_A186EXPIRED",
+            actor=self.finance,
+            idempotency_key="a186-expired-001",
+        )
+
+        class _StubAdapter:
+            def fetch_refund(self, payment_id, refund_id):
+                raise ProviderUnavailable("lookup down")
+
+            def create_refund(self, *args, **kwargs):  # pragma: no cover
+                raise AssertionError("blocked reopen must not create")
+
+        with mock.patch(
+            "orders.refunds.get_provider_adapter", return_value=_StubAdapter()
+        ):
+            with self.assertRaises(RefundGatewayError):
+                issue_refund(
+                    self.request_by(),
+                    order_id=order.pk,
+                    reason="a186 retry",
+                    idempotency_key="a186-expired-001",
+                    source="test",
+                )
+        row.refresh_from_db()
+        self.assertEqual(row.status, Refund.Status.FAILED)
+        events = AuditEvent.objects.filter(
+            event_type="payment.refund_reopen_blocked", order=order
+        )
+        self.assertEqual(events.count(), 1)
+        self.assertEqual(events.get().detail["refund_id"], row.pk)
+        page = self._page_types("?type=payment.refund_reopen_blocked")
+        self.assertEqual(page.context["entries"].paginator.count, 1)
+
+
+@tag("e2e")
+class Audit186AdminApiVisibilityTests(ApiTestCase):
+    LIST_URL = "/api/admin/orders/"
+
+    def setUp(self):
+        self.buyer = self.make_user("a186-seam-buyer")
+        self.order = Order.objects.create(
+            user=self.buyer,
+            full_name="Seam Buyer",
+            phone="9999999999",
+            address="1 Test Lane",
+            city="Indore",
+            state="MP",
+            pincode="452001",
+            total_amount=Decimal("750.00"),
+            status="pending",
+        )
+
+    def test_fulfil_via_api_is_visible_on_the_audit_page(self):
+        staff = self.make_staff("a186-fulfil")
+        self.client.force_authenticate(staff)
+        res = self.client.post(f"{self.LIST_URL}{self.order.id}/fulfill/")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["status"], "confirmed")
+        events = AuditEvent.objects.filter(
+            event_type="order.fulfilled", order=self.order
+        )
+        self.assertEqual(events.count(), 1)
+        event = events.get()
+        self.assertEqual(event.actor, staff)
+        self.assertEqual(event.detail["from_status"], "pending")
+        self.assertEqual(event.detail["to_status"], "confirmed")
+        chief = make_role_user(ROLE_ADMIN, "a186-chief2")
+        self.client.force_login(chief)
+        page = self.client.get("/admin/audit-log/?type=order.fulfilled")
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(page.context["entries"].paginator.count, 1)
+
+    def test_cancel_via_api_is_visible_on_the_audit_page(self):
+        staff = self.make_staff("a186-cancel")
+        self.client.force_authenticate(staff)
+        res = self.client.post(f"{self.LIST_URL}{self.order.id}/cancel/")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["status"], "cancelled")
+        events = AuditEvent.objects.filter(
+            event_type="order.cancelled", order=self.order
+        )
+        self.assertEqual(events.count(), 1)
+        event = events.get()
+        self.assertEqual(event.actor, staff)
+        self.assertEqual(event.detail["from_status"], "pending")
+        self.assertEqual(event.detail["to_status"], "cancelled")
+        # A replay cancel is a no-op and must not append a second event.
+        res = self.client.post(f"{self.LIST_URL}{self.order.id}/cancel/")
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                event_type="order.cancelled", order=self.order
+            ).count(),
+            1,
+        )
+
+
+@tag("e2e")
+class Audit186DjangoAdminAutoLogTests(ApiTestCase):
+    def test_admin_add_via_change_form_mirrors_to_audit_event(self):
+        # Django's admin auto-log (LogEntry) is the only trail for this
+        # writer on the pre-fix tree; the page must show it exactly once.
+        finance = make_role_user(ROLE_FINANCE, "a186-adminfin")
+        self.client.force_login(finance)
+        res = self.client.post(
+            "/admin/shipping/shippingprovider/add/",
+            {
+                "name": "A186 Carrier",
+                "code": "a186-carrier",
+                "tracking_url_template": "https://track.example.com/{tracking_number}",
+                "is_active": "on",
+                "_save": "Save",
+            },
+        )
+        self.assertEqual(res.status_code, 302, getattr(res, "context", None))
+        from shipping.models import ShippingProvider
+
+        provider = ShippingProvider.objects.get(code="a186-carrier")
+        events = AuditEvent.objects.filter(event_type="staff.admin_addition")
+        self.assertEqual(events.count(), 1)
+        event = events.get()
+        self.assertEqual(event.actor, finance)
+        self.assertEqual(event.source, AuditEvent.Source.ADMIN)
+        self.assertEqual(event.detail["model"], "shipping.shippingprovider")
+        self.assertEqual(event.detail["object_id"], str(provider.pk))
+        self.assertIn("added", event.detail["change_message"])
+        chief = make_role_user(ROLE_ADMIN, "a186-chief3")
+        self.client.force_login(chief)
+        page = self.client.get("/admin/audit-log/?type=staff.admin_addition")
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(page.context["entries"].paginator.count, 1)
+
+    def test_coupon_toggle_with_structured_twin_is_not_doubled(self):
+        # CouponAdmin.save_model already writes a structured AuditEvent;
+        # the generic admin mirror must not add a second page row.
+        chief = make_role_user(ROLE_ADMIN, "a186-chief4")
+        self.client.force_login(chief)
+        coupon = self.make_coupon(code="A186SAVE")
+        grid = dict(
+            re.findall(
+                r'name="(form-[A-Z_]+)" value="([^"]*)"',
+                self.client.get("/admin/orders/coupon/").content.decode(),
+            )
+        )
+        payload = {**grid, "_save": "Save", "form-0-id": str(coupon.pk)}
+        res = self.client.post("/admin/orders/coupon/", payload, follow=True)
+        self.assertEqual(res.status_code, 200)
+        coupon.refresh_from_db()
+        self.assertFalse(coupon.active)
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.CATALOGUE_UPDATED
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            AuditEvent.objects.filter(event_type="staff.admin_change").count(),
+            0,
+        )

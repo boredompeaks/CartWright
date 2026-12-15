@@ -4,6 +4,8 @@ Model permissions and bulk actions flow from ``CAPABILITY_ROLES``, and destructi
 actions pass through one shared confirmation interstitial.
 """
 
+import json
+import logging
 from dataclasses import replace
 from functools import wraps
 from typing import Any
@@ -11,10 +13,14 @@ from typing import Any
 from django import forms
 from django.contrib import admin
 from django.contrib.admin.options import ActionLocation
+from django.db import transaction
 from django.shortcuts import render
 from django.urls import reverse
 
+from common.middleware import current_request_id
 from common.permissions import user_has_capability
+
+logger = logging.getLogger(__name__)
 
 # The interstitial's POST contract, shared by its render, commit and note paths.
 CONFIRM_FIELD = "confirm"
@@ -178,6 +184,94 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
         # paths audited.
         for obj in queryset:
             self.log_change(request, obj, message)
+
+    # --- AuditEvent mirror for Django-admin auto-log (#186) -----------------
+    # The ops audit page reads the AuditEvent ledger only. Django admin
+    # writes a LogEntry for every add/change/delete through the three
+    # log_* hooks below; mirroring each into AuditEvent at write time makes
+    # the page the complete reader without a LogEntry union at read time.
+    # Writers that already record a structured AuditEvent via log_mutation
+    # in save_model (coupon toggle, site settings, staff roles) are the
+    # twin: the mirror skips when that event already exists for this
+    # request/actor/object, so the action is visible exactly once.
+
+    def log_addition(self, request, obj, message=""):
+        result = super().log_addition(request, obj, message)
+        self._mirror_admin_audit(
+            request, obj, "staff.admin_addition", "addition", message
+        )
+        return result
+
+    def log_change(self, request, obj, message=""):
+        result = super().log_change(request, obj, message)
+        self._mirror_admin_audit(request, obj, "staff.admin_change", "change", message)
+        return result
+
+    def log_deletions(self, request, queryset):
+        # Django calls this before the deletion, so pks are still present.
+        result = super().log_deletions(request, queryset)
+        for obj in queryset:
+            self._mirror_admin_audit(
+                request, obj, "staff.admin_deletion", "deletion", ""
+            )
+        return result
+
+    def _mirror_admin_audit(self, request, obj, event_type, action, message):
+        # Lazy: common.models imports the audit sanitizer; keep the same
+        # discipline log_mutation uses to avoid a cycle at import time.
+        from common.models import AuditEvent
+
+        if obj.pk is None:
+            return
+        request_id = current_request_id()
+        if (
+            request_id
+            and AuditEvent.objects.filter(
+                actor_id=getattr(request.user, "pk", None),
+                request_id=request_id,
+                detail__model=obj._meta.label_lower,
+                detail__object_id=str(obj.pk),
+            ).exists()
+        ):
+            return
+        # Django's changeform passes a structured list message; the admin
+        # LogEntry JSON-encodes it, so the mirror stores the same text.
+        if not isinstance(message, str):
+            message = json.dumps(message, default=str)
+        detail = {
+            "model": obj._meta.label_lower,
+            "object_id": str(obj.pk),
+            "action": action,
+            "change_message": message,
+        }
+        order = None
+        if obj._meta.label_lower == "orders.order":
+            # The template renders Order #id from the FK and never the live
+            # order label (which carries the guest name); mirror that rule
+            # by omitting object_repr for orders.
+            order = obj
+        else:
+            # Safe label only: str(obj) of some models carries a customer
+            # name, which must never reach the audit trail or its log line.
+            detail["object_repr"] = f"{obj._meta.verbose_name} #{obj.pk}"
+        try:
+            # Own savepoint: the LogEntry is already written and the admin
+            # save must not fail solely because its mirror did.
+            with transaction.atomic():
+                AuditEvent.record(
+                    event_type,
+                    actor=request.user,
+                    order=order,
+                    detail=detail,
+                    source=AuditEvent.Source.ADMIN,
+                )
+        except Exception:
+            logger.exception(
+                "Failed to mirror admin %s of %s #%s into AuditEvent",
+                action,
+                obj._meta.label_lower,
+                obj.pk,
+            )
 
     def get_actions(self, request, action_location=ActionLocation.CHANGE_LIST):
         # Filtering here also makes a directly POSTed action name invalid, so the
