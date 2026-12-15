@@ -161,8 +161,9 @@ evidence files), `changes.md` (append-only changelog, one row per task) and
   cutover; `main` is the future name): PRs from the integration branch land
   here.
 - `master` — frozen legacy: `deploy.yml` never treats it as a release branch
-  (the default release branches are `spec-comp` and `feat/add-frontend`,
-  future names `integration` and `main`) and promotions do not target it.
+  (the default release branches are `spec-comp`, `feat/add-frontend` and
+  `main`, with `integration` the future name for `spec-comp`) and promotions
+  do not target it.
 
 ## Versioning & releases
 
