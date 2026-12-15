@@ -62,6 +62,51 @@ def _enqueue_safely(order_pk, gateway_payment_id):
         )
 
 
+def _reserve_held_intent(order_pk, gateway_payment_id):
+    """Reserve the held intent only once the refund ledger is proven current.
+
+    Devin #299 (oversized held refunds): one transaction under the order
+    lock books every committed recorded refund for this payment
+    (``_reconcile_recorded_refunds``) and only then reserves the remaining
+    balance. A partial refund committed while the capture bind was in
+    flight is therefore already net when the amount is fixed, and any
+    failure (lock timeout, deadlock, reconcile error) rolls the whole thing
+    back -- the caller defers and the 60s heal tick retries this same path,
+    so an unprovable balance never becomes a reservation.
+    """
+    # Local import: this module is imported by webhooks' dependency chain.
+    from .webhooks import _reconcile_recorded_refunds
+
+    key = _key(order_pk, gateway_payment_id)
+    reservation = None
+    failure = None
+    with transaction.atomic():
+        order = Order.objects.select_for_update().get(pk=order_pk)
+        _reconcile_recorded_refunds(order, gateway_payment_id)
+        try:
+            reservation = reserve_refund(
+                SimpleNamespace(user=None),
+                order_id=order_pk,
+                reason=REASON,
+                idempotency_key=key,
+            )
+        except Exception as exc:
+            # The bookings above are an improvement even when the reserve is
+            # refused or swept: keep them committed, then re-raise so the
+            # caller still defers dispatch.
+            failure = exc
+    if failure is not None:
+        raise failure
+    return reservation
+
+
+def _retrying_reserve_held_intent(order_pk, gateway_payment_id):
+    """``_reserve_held_intent`` under the money-path deadlock retry."""
+    from .inventory import with_deadlock_retries
+
+    return with_deadlock_retries(_reserve_held_intent, order_pk, gateway_payment_id)
+
+
 def auto_refund_held_capture(event):
     if not settings.PAYMENT_HELD_CAPTURE_AUTO_REFUND:
         return
@@ -95,13 +140,11 @@ def auto_refund_held_capture(event):
         _enqueue_safely(event.order_pk, event.gateway_payment_id)
         return
     try:
-        # DB-only durable intent: reserve_refund commits the keyed PENDING
-        # row under the order lock. Amount omitted: remaining balance.
-        reservation = reserve_refund(
-            SimpleNamespace(user=None),
-            order_id=event.order_pk,
-            reason=REASON,
-            idempotency_key=key,
+        # DB-only durable intent: the helper books committed recorded refunds
+        # and reserves the keyed PENDING row in one locked transaction.
+        # Amount omitted: remaining balance.
+        reservation = _retrying_reserve_held_intent(
+            event.order_pk, event.gateway_payment_id
         )
     except ValueError:
         # Row was swept to reservation_expired between pre-check and reserve;
@@ -124,6 +167,19 @@ def auto_refund_held_capture(event):
             event.gateway_payment_id,
             exc.message,
             exc.code,
+        )
+        return
+    except Exception:
+        # Dispatch deferral (Devin #299): the balance could not be proven
+        # current (lock timeout, reconcile failure, exhausted retries), so
+        # nothing is reserved and nothing is sent. The held stamp stays and
+        # the 60s heal tick retries this same reconcile-then-reserve path.
+        logger.critical(
+            "Held-capture auto-refund deferred for order %s (payment %s): "
+            "the refund ledger could not be reconciled; the heal tick retries.",
+            event.order_pk,
+            event.gateway_payment_id,
+            exc_info=True,
         )
         return
     if reservation.replayed:
@@ -170,6 +226,19 @@ def execute_held_capture_refund(order_pk, gateway_payment_id):
                 Refund.FailureCode.PROVIDER_REFUSED,  # task: PR193-delta4
                 Refund.FailureCode.RECONCILE_REQUIRED,  # possibly moved
             ):
+                if refund.failure_code == Refund.FailureCode.PROVIDER_REFUSED:
+                    # Devin #299: a partial refund booked after this intent
+                    # was reserved can leave it oversized. The provider
+                    # refused definitively (no money moved), so reconcile
+                    # and narrow the row to the proven balance first.
+                    from .inventory import with_deadlock_retries
+
+                    with_deadlock_retries(
+                        _narrow_refused_intent,
+                        refund.pk,
+                        order_pk,
+                        gateway_payment_id,
+                    )
                 # #179/#189: verify at the provider, then reopen/settle the
                 # same row — never a blind second attempt.
                 issue_refund(
@@ -221,6 +290,53 @@ def _held_gateway_id(refund):
     return gateway
 
 
+def _narrow_refused_intent(refund_pk, order_pk, gateway_payment_id):
+    """Narrow a definitively refused held intent to the proven balance.
+
+    Devin #299 (oversized held refunds): the worker can claim before a
+    partial refund delivery is booked, send the stale amount, and be
+    refused; retries then reuse the oversized amount and strand the
+    remainder. A definitive provider refusal moved no money under this
+    row's key, so under the order lock we first book every committed
+    recorded refund and then re-point the row at what is actually owed.
+    The row-derived provider key is unchanged: it never settled a refund,
+    and if the provider did remember the attempt it returns that refund
+    instead of paying twice.
+    """
+    # Local import: this module is imported by webhooks' dependency chain.
+    from common.models import AuditEvent
+    from common.money import quantize_money
+
+    from .webhooks import _reconcile_recorded_refunds
+
+    with transaction.atomic():
+        order = Order.objects.select_for_update().get(pk=order_pk)
+        _reconcile_recorded_refunds(order, gateway_payment_id)
+        refund = Refund.objects.select_for_update().get(pk=refund_pk)
+        if (
+            refund.status != Refund.Status.FAILED
+            or refund.failure_code != Refund.FailureCode.PROVIDER_REFUSED
+        ):
+            return
+        remaining = order.refundable_remaining
+        if remaining <= 0 or quantize_money(refund.amount) <= remaining:
+            return
+        previous = refund.amount
+        refund.amount = remaining
+        refund.save(update_fields=["amount"])
+        AuditEvent.record(
+            "payment.held_refund_narrowed",
+            order=order,
+            detail={
+                "refund_id": refund.pk,
+                "previous_amount": str(previous),
+                "narrowed_amount": str(remaining),
+                "gateway_payment_id": gateway_payment_id,
+                "reason": "provider_refused_oversized",
+            },
+        )
+
+
 def _heal_missing_held_intents():
     """Reserve the held intent for stamped orders whose emit was lost.
 
@@ -253,11 +369,11 @@ def _heal_missing_held_intents():
         if order.refundable_remaining <= 0:
             continue
         try:
-            reservation = reserve_refund(
-                SimpleNamespace(user=None),
-                order_id=order.pk,
-                reason=REASON,
-                idempotency_key=key,
+            # Missing-intent recovery reconciles before it reserves: the
+            # same locked helper the hook uses, so a partial refund is
+            # net before the amount is fixed (Devin #299).
+            reservation = _retrying_reserve_held_intent(
+                order.pk, order.razorpay_payment_id
             )
         except ValueError:
             continue  # swept between the balance read and the reserve

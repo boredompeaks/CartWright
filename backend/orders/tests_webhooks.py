@@ -4514,6 +4514,28 @@ class BareRefundHealingTests(WebhookTestCase):
         self.assertEqual(bare.order, order)
         self.assertEqual(bare.outcome, PaymentEvent.Outcome.APPLIED)
 
+    def test_the_refund_drain_heals_a_bare_refund_without_any_redelivery(self):
+        # Devin #299 thread 2: the post-commit reconcile is best-effort, so
+        # the committed refund event row is the durable retry -- the
+        # scheduled drain books it with no provider redelivery at all.
+        order, _capture_body, bare = self._captured_order_with_bare_refund()
+        out = StringIO()
+
+        call_command("drain_recorded_refunds", stdout=out)
+
+        self._assert_healed(order)
+        bare.refresh_from_db()
+        self.assertEqual(bare.order, order)
+        self.assertEqual(bare.outcome, PaymentEvent.Outcome.APPLIED)
+        self.assertIn("booked 1", out.getvalue())
+        # Idempotent second pass: the queue is empty, the ledger unchanged.
+        out = StringIO()
+        call_command("drain_recorded_refunds", stdout=out)
+        self.assertIn("examined 0 recorded refund(s)", out.getvalue())
+        self.assertEqual(
+            Refund.objects.filter(gateway_refund_id="rfnd_HEAL").count(), 1
+        )
+
     def test_a_replayed_refund_keeps_one_ledger_row(self):
         order, capture_body, _bare = self._captured_order_with_bare_refund()
         # The capture redelivery is the only durable trigger left: the

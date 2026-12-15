@@ -601,6 +601,12 @@ RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS = _env_positive_int(
 CELERY_BEAT_HELD_CAPTURE_RECONCILE_SECONDS = _env_positive_int(
     "CELERY_BEAT_HELD_CAPTURE_RECONCILE_SECONDS", 60
 )
+# Refund deliveries recorded before their payment was bound wait for this
+# durable retry when the post-commit reconcile could not book them; a minute
+# matches the capture drain so both queues age alike.
+CELERY_BEAT_DRAIN_RECORDED_REFUNDS_SECONDS = _env_positive_int(
+    "CELERY_BEAT_DRAIN_RECORDED_REFUNDS_SECONDS", 60
+)
 
 # Shiprocket (F2, mock-first): default OFF. Credentials are env-only API-user
 # credentials (never the panel login); enabling without them fails the
@@ -702,6 +708,12 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
     "drain_recorded_captures": {
         "task": "orders.tasks.drain_recorded_captures",
         "schedule": _interval_schedule(CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS),
+    },
+    # Durable retry for refund deliveries whose post-commit reconcile could
+    # not book them (lock timeout, crash): the event row is the queue.
+    "drain_recorded_refunds": {
+        "task": "orders.tasks.drain_recorded_refunds",
+        "schedule": _interval_schedule(CELERY_BEAT_DRAIN_RECORDED_REFUNDS_SECONDS),
     },
     # Heal tick for held-capture auto-refund intents reserved but never
     # enqueued (crash window); re-enqueue is idempotent at the seam.
