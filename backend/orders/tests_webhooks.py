@@ -2676,6 +2676,33 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.payment_status, "partially_refunded")
         self.assertEqual(order.refundable_remaining, Decimal("800.00"))
 
+    def test_a_reconcile_failure_on_verify_success_rolls_back_the_capture(self):
+        # Gate-audit P3 pin: the reconcile call lives INSIDE the capture
+        # transaction, so a failure there rolls the whole capture back.
+        # Moved outside the transaction it would raise after `confirmed`
+        # committed, leaving paid money with no refund row.
+        order = self._early_refund_pending_order()
+        self.api_login()
+        self.razorpay_mock(order_id=order.razorpay_order_id)
+        self.client.raise_request_exception = False
+        self.addCleanup(setattr, self.client, "raise_request_exception", True)
+
+        with patch(
+            "orders.views.payment._reconcile_recorded_refunds",
+            side_effect=RuntimeError("reconcile down"),
+        ):
+            res = self._verify(order)
+
+        self.assertEqual(res.status_code, 500)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertIsNone(order.razorpay_payment_id)
+        self.assertEqual(order.payment_status, "pending")
+        self.assertEqual(Refund.objects.count(), 0)
+        self.assertFalse(
+            NotificationOutbox.objects.filter(event_type="refund.settled").exists()
+        )
+
     def test_an_early_wrong_currency_refund_is_never_reconciled_into_the_ledger(
         self,
     ):
