@@ -260,26 +260,29 @@ class ProcfileTests(SimpleTestCase):
     def setUp(self):
         self.lines = code_lines(read(PROCFILE))
 
-    def gunicorn_argv(self, command):
-        tokens = command.split()
-        return tokens[tokens.index("gunicorn") :]
-
     def test_web_line_runs_gunicorn_against_the_wsgi_app(self):
         web = [ln for ln in self.lines if ln.startswith("web:")]
         self.assertEqual(len(web), 1, "expected exactly one web: line")
-        self.assertIn("config.wsgi:application", web[0])
+        # PR285-devin: both entrypoints delegate to the one shared startup
+        # script, which holds the gunicorn argv and binds config.wsgi.
+        self.assertIn("scripts/gunicorn-web.sh", web[0])
         self.assertIn("cd backend", web[0])
+        self.assertIn(
+            "gunicorn config.wsgi:application",
+            read("backend/scripts/gunicorn-web.sh"),
+        )
 
     def test_web_line_matches_the_container_command(self):
         dockerfile = code_lines(read("backend/Dockerfile"))
         cmd = next(ln for ln in dockerfile if ln.startswith("CMD "))
-        argv = self.gunicorn_argv(cmd)
-        argv[-1] = argv[-1].strip('"]')
+        docker_command = json.loads(cmd[len("CMD ") :].strip())[-1]
         web = next(ln for ln in self.lines if ln.startswith("web:"))
+        web_command = web.split(":", 1)[1].strip()
+        self.assertEqual(docker_command, "exec sh scripts/gunicorn-web.sh")
         self.assertEqual(
-            self.gunicorn_argv(web),
-            argv,
-            "the Procfile and the image CMD must stay the same gunicorn command",
+            web_command,
+            "cd backend && " + docker_command,
+            "the Procfile and the image CMD must run the shared startup script",
         )
 
     def test_no_release_line_so_there_is_no_second_migrate_path(self):
