@@ -516,6 +516,24 @@ class GitIntegrationTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(rn.main([*args, "--strict"]), 1)
 
+    def test_version_file_is_never_touched(self):
+        version_file = self.root / "VERSION"
+        version_file.write_text("0.1.0\n", encoding="utf-8")
+        self.commit("feat: one", "one.txt")
+        self.git("tag", "-a", "v1.0.0", "-m", "v1.0.0")
+        self.commit("fix: two", "two.txt")
+        with contextlib.redirect_stdout(io.StringIO()):
+            rn.main(
+                [
+                    "release-body",
+                    "--version",
+                    "1.1.0",
+                    "--repo-root",
+                    str(self.root),
+                ]
+            )
+        self.assertEqual(version_file.read_text(encoding="utf-8"), "0.1.0\n")
+
     def test_invalid_version_is_usage_error(self):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(rn.main(["release-body", "--version", "1.2"]), 2)
