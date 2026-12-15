@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 import yaml
@@ -442,6 +443,19 @@ class DeployWorkflowTests(SimpleTestCase):
         self.assertNotIn("master", default.group(1))
         self.assertTrue(default.group(1).strip())
 
+    def test_release_branch_default_is_the_literal_set_including_main(self):
+        # #122 S5-base (C5): main joins the existing release branches so a
+        # push to main runs the release gate exactly as feat/add-frontend
+        # did; the hand-written literal below is the oracle, never derived
+        # from the workflow under test.
+        default = re.search(r"vars\.DEPLOY_BRANCHES \|\| '([^']*)'", self.code)
+        self.assertIsNotNone(default, "the release branch list must be explicit")
+        self.assertEqual(default.group(1), "spec-comp,feat/add-frontend,main")
+        self.assertEqual(
+            {name.strip() for name in default.group(1).split(",") if name.strip()},
+            {"spec-comp", "feat/add-frontend", "main"},
+        )
+
     def test_depends_on_the_existing_gates_and_invents_no_new_one(self):
         self.assertIn("workflow_run:", self.code)
         self.assertIn("workflows: [backend-tests]", self.code)
@@ -602,6 +616,23 @@ class BackendTestsGateTests(SimpleTestCase):
                     "backend-tests.yml paths must include the deployment wiring, "
                     "or a commit that only changes it can never be released",
                 )
+
+
+class RuffLintConfigTests(SimpleTestCase):
+    # #75: the select list in backend/pyproject.toml is the single source for
+    # the ruff gate (no CLI --select in CI), so pin it here: a silent narrowing
+    # back to E,F,W,I -- or a dropped carve-out -- must fail a test, not pass
+    # unnoticed. The ignore set is exactly the measured carve-outs documented
+    # beside it in pyproject.toml (E501, plus DJ001/DJ012/SIM117).
+    def test_ruff_select_is_the_widened_pinned_set(self):
+        config = tomllib.loads(
+            (BACKEND_DIR / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        lint = config["tool"]["ruff"]["lint"]
+        self.assertEqual(
+            lint["select"], ["E", "F", "W", "I", "B", "C4", "DJ", "UP", "SIM"]
+        )
+        self.assertEqual(set(lint["ignore"]), {"E501", "DJ001", "DJ012", "SIM117"})
 
 
 class DualBranchTriggerTests(SimpleTestCase):
@@ -851,7 +882,7 @@ def dockerfile_contract_problems(text, expected_bases, expected_installs):
     bases = dockerfile_bases(text)
     if len(bases) != len(expected_bases):
         problems.append(f"base count mismatch: expected={expected_bases} got={bases}")
-    for image, expected in zip(bases, expected_bases):
+    for image, expected in zip(bases, expected_bases, strict=False):
         try:
             name, tag, _digest = parse_base_image(image)
         except AssertionError as error:

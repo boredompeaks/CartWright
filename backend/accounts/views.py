@@ -946,7 +946,7 @@ def _enforce_access_challenge(request):
             token, max_age=max_age if max_age > 0 else None
         )
     except BadSignature:
-        raise PermissionDenied(CHALLENGE_REFUSAL)
+        raise PermissionDenied(CHALLENGE_REFUSAL) from None
     if payload != CHALLENGE_VALUE:
         raise PermissionDenied(CHALLENGE_REFUSAL)
 
@@ -1533,11 +1533,14 @@ class MFASetupView(APIView):
         if error is not None:
             return error
         current = TOTPDevice.objects.filter(user=user).first()
-        if current is not None and current.enabled:
-            if _consume_code(current, _body_value(request, "code")) is None:
-                return Response(
-                    {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
-                )
+        if (
+            current is not None
+            and current.enabled
+            and _consume_code(current, _body_value(request, "code")) is None
+        ):
+            return Response(
+                {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
+            )
         with transaction.atomic():
             # get_or_create retries the IntegrityError; setup always mints a fresh
             # secret, never reuses a stale one.

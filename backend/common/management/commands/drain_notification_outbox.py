@@ -25,7 +25,7 @@ def positive_int(value):
         raise argparse.ArgumentTypeError(
             f"{value!r} is not an integer; --batch-size is how many rows one "
             "pass claims at most"
-        )
+        ) from None
     if number < 1:
         raise argparse.ArgumentTypeError(
             f"--batch-size must be a positive integer, got {number}; a pass "

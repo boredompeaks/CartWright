@@ -126,7 +126,7 @@ class GuestPairThrottle(ScopedRateThrottle):
         email = _normalize_guest_email(raw)
         ident = self.get_ident(request)
         # Hashed so the cache key never carries the raw address.
-        digest = hashlib.sha256(f"{ident}:{email}".encode("utf-8")).hexdigest()[:32]
+        digest = hashlib.sha256(f"{ident}:{email}".encode()).hexdigest()[:32]
         return self.cache_format % {"scope": self.scope, "ident": digest}
 
 

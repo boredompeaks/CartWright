@@ -106,7 +106,7 @@ class Command(BaseCommand):
                 # non-zero: a rejected probe IS a delivery failure.
                 raise CommandError(
                     f"probe delivery to {address} failed: {type(exc).__name__}: {exc}"
-                )
+                ) from exc
         self.stdout.write(
             f"probe accepted by the server for {len(recipients)} recipient(s). "
             "Accepted is not delivered: check each recipient's inbox AND spam "
