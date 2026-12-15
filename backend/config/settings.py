@@ -6,6 +6,7 @@ when a required value is missing.
 
 import base64
 import hashlib
+import json
 import logging
 import os
 import re
@@ -27,6 +28,11 @@ from dotenv import load_dotenv
 # The repo's one money-rounding rule; common.money is pure decimal, so importing
 # it here cannot touch a model before the apps are ready.
 from common.money import currency_exponent, is_supported_currency, quantize_money
+
+# common.sentry's module scope is stdlib-only, so importing it here cannot touch
+# a model either; the SDK import stays inside init_sentry, so an unconfigured
+# process still never loads it.
+from common.sentry import init_sentry
 
 load_dotenv()
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID")
@@ -160,6 +166,9 @@ MIDDLEWARE = [
     # First so X-Request-ID is on every response, including ones produced above
     # the view and the unhandled-exception 500.
     "common.middleware.RequestIDMiddleware",
+    # Outside the error-envelope middleware so legacy /api/ error responses
+    # also carry the #79 deprecation headers + census log; v1 untouched.
+    "common.middleware.LegacyAPIDeprecationMiddleware",
     "django.middleware.security.SecurityMiddleware",
     # Above WhiteNoise, or static short-circuits would escape the policy. The
     # nonce reaches admin templates through the csp context processor below.
@@ -314,7 +323,14 @@ def _databases_from_url(url, debug):
             f"DATABASE_URL (see backend/.env.example), or run with "
             f"DJANGO_DEBUG=true for local development."
         )
-    try:  # Persistent connections; a malformed int falls back to 60.
+    # #63: persistent connections, bounded and health-checked. 60s recycles
+    # a connection often enough that a failover, a restarted Postgres or a
+    # pooler-side close cannot strand workers on a dead socket for long,
+    # without paying a fresh connect per request; health checks then catch
+    # a connection that died inside that window before it is handed out.
+    # 0 (DB_CONN_MAX_AGE=0) is honoured as Django's close-per-request, and a
+    # malformed int falls back to 60 rather than refusing the boot.
+    try:
         config["CONN_MAX_AGE"] = int(os.getenv("DB_CONN_MAX_AGE", "60"))
     except ValueError:
         config["CONN_MAX_AGE"] = 60
@@ -323,6 +339,19 @@ def _databases_from_url(url, debug):
 
 
 DATABASES = _databases_from_url(os.getenv("DATABASE_URL"), DEBUG)
+
+# Postgres session timeouts (#63): settings.py and docker-compose.yml set
+# none of lock_timeout, statement_timeout or
+# idle_in_transaction_session_timeout in any environment, so the value in
+# force is the server's own (0 -- no timeout -- on a stock Postgres).
+# The only channel is DATABASE_URL's ?options=-c name=value pair, which
+# _query_options forwards into OPTIONS and libpq applies at connect; a
+# bare ?lock_timeout= pair is forwarded too but psycopg rejects it as an
+# invalid connection option (probed), so never document or set that form.
+# Per-environment values, and how to verify them with SHOW, live in
+# backend/docs/deploy-runbook.md ("Database connections and session
+# timeouts"); DatabaseSessionTimeoutSmokeTests asserts them on the live
+# connection.
 
 # One suite per test database: the runner takes an exclusive file lock keyed on
 # the resolved test DB and refuses while another run owns it
@@ -527,6 +556,27 @@ CELERY_BEAT_DRAIN_OUTBOX_SECONDS = _env_positive_int(
 CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS = _env_positive_int(
     "CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS", 60
 )
+# Fresh-deploy grace for the drain heartbeat (#122 C4): before the first
+# completed drain pass stamps liveness, health stays ok for this long after
+# the heartbeat migration was applied, so a deploy judged before beat's
+# first tick never flaps. Deliberately a day, not ticks: it only governs the
+# never-stamped window (once a stamp exists the five-tick stale rule in
+# ops.services governs, and queued mail degrades on the stale-row rule
+# regardless), and deploy orderings that start web before beat get the
+# grace they need. An idle store whose beat was never started degrades
+# only when the grace lapses -- the documented tradeoff.
+NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS = _env_positive_int(
+    "NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS", 86400
+)
+# Actual drain cadence (seconds) behind the heartbeat/stale-row expiry in
+# ops.services (PR280-devin): unset or non-positive follows
+# CELERY_BEAT_DRAIN_OUTBOX_SECONDS, which is correct for Celery beat (the
+# five-tick default). Cron deployments running the drain from
+# `* * * * *` MUST set this to their cron period (60) when the Celery
+# interval is shorter, or /health/ 503s between successful drains.
+NOTIFICATION_DRAIN_INTERVAL_SECONDS = _env_int("NOTIFICATION_DRAIN_INTERVAL_SECONDS", 0)
+if NOTIFICATION_DRAIN_INTERVAL_SECONDS < 1:
+    NOTIFICATION_DRAIN_INTERVAL_SECONDS = None
 CELERY_BEAT_PURGE_HOUR = _env_int("CELERY_BEAT_PURGE_HOUR", 3)
 # Layer-D money-path sweeps (#86/#115 residuals, alert-only) are anchored
 # to wall-clock crontabs (below), reusing the daily purge precedent: an
@@ -1058,8 +1108,6 @@ SHIPPING_DEFAULT_DIMENSIONS_CM = _env_dimensions_cm(
 
 def _env_json_dict(name):
     """Resolve a JSON-object env value, falling back to {} with a warning."""
-    import json
-
     raw = (os.getenv(name) or "").strip()
     if not raw:
         return {}
@@ -1237,7 +1285,7 @@ def _repo_version():
 # config.openapi.only_v1_endpoints drops the legacy /api/ aliases from
 # every generation (live endpoint and the `spectacular` CLI alike). The
 # ErrorEnvelope component documents the one wire shape every error takes
-# (common/errors.py); operations referencing it are the S12 annotation pass.
+# (common/errors.py); annotated operations reference it directly (S12).
 SPECTACULAR_SETTINGS = {
     "TITLE": "Cartwright API",
     "DESCRIPTION": (
@@ -1334,6 +1382,15 @@ JWT_REFRESH_BODY_ACCEPT_DAYS = _env_int("JWT_REFRESH_BODY_ACCEPT_DAYS", 90)
 # The session cookie carries cart identity; Lax blocks cross-site POST
 # attachment, with server-side CSRF enforcement as the actual gate.
 SESSION_COOKIE_SAMESITE = os.getenv("SESSION_COOKIE_SAMESITE", "Lax")
+
+# Session/cookie ages (#63) are deliberately NOT set here, so the values in
+# force are Django's own defaults on the pinned Django -- SESSION_COOKIE_AGE
+# 1209600 (two weeks, with SESSION_EXPIRE_AT_BROWSER_CLOSE False) and
+# CSRF_COOKIE_AGE 31449600 (52 weeks) -- in every environment. Setting a
+# SESSION_COOKIE_AGE/CSRF_COOKIE_AGE env var has no effect until a line
+# here reads it; the JWT pair above (access 900s by default, refresh
+# 604800s, env-overridable) is the sign-in lifetime that does read env.
+# DatabaseConnectionContractTests pins these literals.
 
 # Both loopback spellings of the dev storefront, so a 127.0.0.1 page talks to
 # the API on the same host; refused outside development for CSRF.
@@ -1552,12 +1609,12 @@ def _init_error_tracking(
 ):
     """Initialise the denylist-guarded tracker; inert without a DSN.
 
-    The implementation lives in common.sentry, imported here so an unconfigured
-    process never loads the SDK; its logger is passed through so a refused DSN or
-    missing package warns from config.settings.
+    The implementation lives in common.sentry, imported at module scope above:
+    its module scope is stdlib-only and the SDK import stays inside
+    init_sentry, so an unconfigured process never loads the SDK. Its logger is
+    passed through so a refused DSN or missing package warns from
+    config.settings.
     """
-    from common.sentry import init_sentry
-
     return init_sentry(
         dsn=dsn,
         environment=environment,

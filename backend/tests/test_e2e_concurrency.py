@@ -16,8 +16,7 @@ from cart.models import Cart, CartItem
 from common.money import to_minor_units
 from common.testing import ApiTestCase
 from orders.models import Order, OrderItem
-from products.models import StockMovement, StockReservation
-from products.models import products as Product
+from products.models import Product, StockMovement, StockReservation
 
 
 def _captured_payment_fetch(payment_id, timeout=None):
@@ -65,7 +64,10 @@ class OversellRaceTests(ApiTestCase):
         order_ids = {}
         for name, client in clients.items():
             res = client.post(
-                "/api/orders/checkout/", self.checkout_payload(), format="json"
+                "/api/orders/checkout/",
+                self.checkout_payload(),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=f"oversell-race-{name}",
             )
             self.assertEqual(res.status_code, 201, res.data)
             order_ids[name] = res.data["id"]
@@ -184,6 +186,7 @@ class ReservationRaceTests(TransactionTestCase):
                 "pincode": "400001",
             },
             format="json",
+            HTTP_IDEMPOTENCY_KEY="reservation-race-checkout",
         )
 
     def test_last_unit_contended_checkouts_have_exactly_one_winner(self):
@@ -477,7 +480,10 @@ class CaptureRaceTests(TransactionTestCase):
         cart = Cart.objects.create(user=user)
         CartItem.objects.create(cart=cart, product=product, quantity=1)
         res = client.post(
-            "/api/orders/checkout/", self._checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self._checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY=f"capture-race-{username}",
         )
         self.assertEqual(res.status_code, 201, res.data)
         return client, res.data["id"]
@@ -499,7 +505,7 @@ class CaptureRaceTests(TransactionTestCase):
         """Issue every verify at once; return (status_code, body) per buyer."""
         attempts = [
             (client, order_id, gateway_id)
-            for (client, order_id), gateway_id in zip(buyers, gateway_ids)
+            for (client, order_id), gateway_id in zip(buyers, gateway_ids, strict=True)
         ]
         if connection.vendor != "postgresql":
             return [
@@ -570,7 +576,7 @@ class CaptureRaceTests(TransactionTestCase):
             gateway.utility.verify_payment_signature.return_value = None
             gateway.payment.fetch.side_effect = _captured_payment_fetch
 
-            for (client, order_id), gateway_id in zip(buyers, gateway_ids):
+            for (client, order_id), gateway_id in zip(buyers, gateway_ids, strict=True):
                 intent = client.post(
                     "/api/orders/payment/", {"order_id": order_id}, format="json"
                 )
@@ -654,6 +660,7 @@ class CouponRaceTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="ONCE"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-race-alice",
         )
         self.assertEqual(first.status_code, 201, first.data)
         self.assertEqual(first.data["total_amount"], "100.00")
@@ -662,6 +669,7 @@ class CouponRaceTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="ONCE"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-race-bob",
         )
         self.assertEqual(second.status_code, 400, second.data)
         self.assertEqual(

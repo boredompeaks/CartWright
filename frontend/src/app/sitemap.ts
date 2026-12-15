@@ -35,7 +35,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     let page = 1;
     let totalPages = 1;
     do {
-      const res = await fetch(`${API_BASE}/api/products/?page=${page}`, {
+      const res = await fetch(`${API_BASE}/api/v1/store/products/?page=${page}`, {
         headers: { Accept: "application/json" },
       });
       if (!res.ok) break;

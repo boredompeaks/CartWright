@@ -103,6 +103,9 @@ def build_holder_model():
         class Holder(models.Model):
             secret = EncryptedCharField(max_length=255, null=True, blank=True)
 
+            def __str__(self):
+                return "EncryptedField Holder"
+
             class Meta:
                 app_label = "common"
                 db_table = "tests_encrypted_field_holder"
@@ -193,7 +196,7 @@ class SettingsBootTests(SimpleTestCase):
             {**_NON_DEBUG_ENV, "TOTP_ENCRYPTION_KEY": KEY},
             snippet=(
                 "import config.settings as s; "
-                "print('KEY', s.TOTP_ENCRYPTION_KEY == %r)" % KEY
+                f"print('KEY', s.TOTP_ENCRYPTION_KEY == {KEY!r})"
             ),
         )
         self.assertEqual(res.returncode, 0, res.stderr)

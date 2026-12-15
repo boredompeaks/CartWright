@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 import yaml
@@ -259,26 +260,29 @@ class ProcfileTests(SimpleTestCase):
     def setUp(self):
         self.lines = code_lines(read(PROCFILE))
 
-    def gunicorn_argv(self, command):
-        tokens = command.split()
-        return tokens[tokens.index("gunicorn") :]
-
     def test_web_line_runs_gunicorn_against_the_wsgi_app(self):
         web = [ln for ln in self.lines if ln.startswith("web:")]
         self.assertEqual(len(web), 1, "expected exactly one web: line")
-        self.assertIn("config.wsgi:application", web[0])
+        # PR285-devin: both entrypoints delegate to the one shared startup
+        # script, which holds the gunicorn argv and binds config.wsgi.
+        self.assertIn("scripts/gunicorn-web.sh", web[0])
         self.assertIn("cd backend", web[0])
+        self.assertIn(
+            "gunicorn config.wsgi:application",
+            read("backend/scripts/gunicorn-web.sh"),
+        )
 
     def test_web_line_matches_the_container_command(self):
         dockerfile = code_lines(read("backend/Dockerfile"))
         cmd = next(ln for ln in dockerfile if ln.startswith("CMD "))
-        argv = self.gunicorn_argv(cmd)
-        argv[-1] = argv[-1].strip('"]')
+        docker_command = json.loads(cmd[len("CMD ") :].strip())[-1]
         web = next(ln for ln in self.lines if ln.startswith("web:"))
+        web_command = web.split(":", 1)[1].strip()
+        self.assertEqual(docker_command, "exec sh scripts/gunicorn-web.sh")
         self.assertEqual(
-            self.gunicorn_argv(web),
-            argv,
-            "the Procfile and the image CMD must stay the same gunicorn command",
+            web_command,
+            "cd backend && " + docker_command,
+            "the Procfile and the image CMD must run the shared startup script",
         )
 
     def test_no_release_line_so_there_is_no_second_migrate_path(self):
@@ -343,6 +347,38 @@ class ReleaseScriptTests(SimpleTestCase):
             uat.index(f'echo "WARNING (#121): {warning}'),
             uat.index("run_manage migrate --noinput"),
         )
+
+    def test_totp_backfill_runs_after_migrate_fail_loud_in_both_release_scripts(self):
+        # #122 S1/C2: a deploy must never leave legacy plaintext TOTP secrets
+        # readable after migrate. The backfill is a plain management call
+        # between migrate and collectstatic in both release scripts (exact
+        # line, so no `|| true`/`if !` swallowing can hide on it), under
+        # `set -euo pipefail`, so a failure aborts before collectstatic.
+        uat = "\n".join(code_lines(read("scripts/release-uat.sh")))
+        self.assertIn("set -euo pipefail", uat)
+        for code, backfill, migrate, collectstatic in (
+            (
+                self.code,
+                "manage backfill_totp_encryption",
+                "manage migrate --noinput",
+                "manage collectstatic --noinput",
+            ),
+            (
+                uat,
+                "run_manage backfill_totp_encryption",
+                "run_manage migrate --noinput",
+                "run_manage collectstatic --noinput",
+            ),
+        ):
+            with self.subTest(backfill=backfill):
+                lines = [
+                    line.strip()
+                    for line in code.splitlines()
+                    if line.strip().startswith(backfill)
+                ]
+                self.assertEqual(lines, [backfill])
+                self.assertLess(code.index(migrate), code.index(backfill))
+                self.assertLess(code.index(backfill), code.index(collectstatic))
 
     def test_management_commands_run_on_the_released_image(self):
         self.assertIn('compose run --rm -T "$SERVICE" python manage.py', self.code)
@@ -441,6 +477,19 @@ class DeployWorkflowTests(SimpleTestCase):
         self.assertIsNotNone(default, "the release branch list must be explicit")
         self.assertNotIn("master", default.group(1))
         self.assertTrue(default.group(1).strip())
+
+    def test_release_branch_default_is_the_literal_set_including_main(self):
+        # #122 S5-base (C5): main joins the existing release branches so a
+        # push to main runs the release gate exactly as feat/add-frontend
+        # did; the hand-written literal below is the oracle, never derived
+        # from the workflow under test.
+        default = re.search(r"vars\.DEPLOY_BRANCHES \|\| '([^']*)'", self.code)
+        self.assertIsNotNone(default, "the release branch list must be explicit")
+        self.assertEqual(default.group(1), "spec-comp,feat/add-frontend,main")
+        self.assertEqual(
+            {name.strip() for name in default.group(1).split(",") if name.strip()},
+            {"spec-comp", "feat/add-frontend", "main"},
+        )
 
     def test_depends_on_the_existing_gates_and_invents_no_new_one(self):
         self.assertIn("workflow_run:", self.code)
@@ -602,6 +651,23 @@ class BackendTestsGateTests(SimpleTestCase):
                     "backend-tests.yml paths must include the deployment wiring, "
                     "or a commit that only changes it can never be released",
                 )
+
+
+class RuffLintConfigTests(SimpleTestCase):
+    # #75: the select list in backend/pyproject.toml is the single source for
+    # the ruff gate (no CLI --select in CI), so pin it here: a silent narrowing
+    # back to E,F,W,I -- or a dropped carve-out -- must fail a test, not pass
+    # unnoticed. The ignore set is exactly the measured carve-outs documented
+    # beside it in pyproject.toml (E501, plus DJ001/DJ012/SIM117).
+    def test_ruff_select_is_the_widened_pinned_set(self):
+        config = tomllib.loads(
+            (BACKEND_DIR / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        lint = config["tool"]["ruff"]["lint"]
+        self.assertEqual(
+            lint["select"], ["E", "F", "W", "I", "B", "C4", "DJ", "UP", "SIM"]
+        )
+        self.assertEqual(set(lint["ignore"]), {"E501", "DJ001", "DJ012", "SIM117"})
 
 
 class DualBranchTriggerTests(SimpleTestCase):
@@ -851,7 +917,7 @@ def dockerfile_contract_problems(text, expected_bases, expected_installs):
     bases = dockerfile_bases(text)
     if len(bases) != len(expected_bases):
         problems.append(f"base count mismatch: expected={expected_bases} got={bases}")
-    for image, expected in zip(bases, expected_bases):
+    for image, expected in zip(bases, expected_bases, strict=False):
         try:
             name, tag, _digest = parse_base_image(image)
         except AssertionError as error:
@@ -1303,6 +1369,104 @@ class TlsHardeningDeployContractTests(SimpleTestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("PROBE 200", res.stdout)
         self.assertIn("NAIVE 301", res.stdout)
+
+
+class DatabaseConnectionContractTests(SimpleTestCase):
+    # #63: connections are bounded and health-checked in every deployed
+    # environment, and the session/cookie timeouts in force are documented
+    # with their real (probed) values. Every expected value below is a
+    # hand-written literal -- never derived from config.settings at import --
+    # so the pin fails if settings, compose or the docs drift from it.
+    CONNECTION_KEYS = ("DB_CONN_MAX_AGE", "DB_CONN_HEALTH_CHECKS")
+
+    def setUp(self):
+        self.environment = compose_backend_environment()
+        self.text = read(COMPOSE)
+
+    def compose_default(self, key):
+        value = self.environment[key].strip()
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1]
+        match = re.match(r"^\$\{" + key + r"-([^}]*)\}$", value)
+        assert match, f"{key} is not a defaulted pass-through: {value!r}"
+        return match.group(1)
+
+    def test_every_app_service_pins_connection_age_and_health_checks(self):
+        # backend, worker and beat all open database connections; the
+        # literal defaults are the oracle, on all three services. The
+        # colon-less `-` form defaults only when UNSET, so a blank .env
+        # value still passes through to settings.py's own reading
+        # (blank DB_CONN_HEALTH_CHECKS resolves False) -- `:-` would
+        # silently flip that blank case to the default (Devin, #288).
+        self.assertEqual(self.text.count('DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE-60}"'), 3)
+        self.assertEqual(
+            self.text.count('DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS-true}"'),
+            3,
+        )
+        self.assertNotIn("DB_CONN_HEALTH_CHECKS:-", self.text)
+        self.assertEqual(self.compose_default("DB_CONN_MAX_AGE"), "60")
+        self.assertEqual(self.compose_default("DB_CONN_HEALTH_CHECKS"), "true")
+
+    def test_compose_connection_defaults_boot_to_the_documented_values(self):
+        defaults = {key: self.compose_default(key) for key in self.CONNECTION_KEYS}
+        snippet = (
+            "import config.settings as s;"
+            "from django.conf import settings as ds;"
+            "d = s.DATABASES['default'];"
+            "print('CONN', repr(d['CONN_MAX_AGE']), repr(d['CONN_HEALTH_CHECKS']));"
+            # Unset in config.settings: only the LazySettings global
+            # fallback carries these, which is exactly the point.
+            "print('SESSION_AGE', ds.SESSION_COOKIE_AGE);"
+            "print('CSRF_AGE', ds.CSRF_COOKIE_AGE);"
+            "print('EXPIRE_AT_CLOSE', ds.SESSION_EXPIRE_AT_BROWSER_CLOSE)"
+        )
+        res = run_settings_import(
+            {
+                "DJANGO_SECRET_KEY": "x" * 50,
+                "DJANGO_ENV": "production",
+                "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
+                "DJANGO_ALLOWED_HOSTS": "shop.example.test",
+                "CSRF_TRUSTED_ORIGINS": "https://shop.example.test",
+                **defaults,
+                **TOTP_ENV,
+            },
+            snippet=snippet,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("CONN 60 True", res.stdout)
+        # Unset in settings.py: Django's own defaults, probed on the pinned
+        # Django (1209600 = 2 weeks; 31449600 = 52 weeks).
+        self.assertIn("SESSION_AGE 1209600", res.stdout)
+        self.assertIn("CSRF_AGE 31449600", res.stdout)
+        self.assertIn("EXPIRE_AT_CLOSE False", res.stdout)
+
+    def test_runbook_documents_the_timeout_values_in_force_per_environment(self):
+        runbook = read(RUNBOOK)
+        for token in (
+            "`CONN_MAX_AGE`: 60",
+            "`CONN_HEALTH_CHECKS`: `True`",
+            "lock_timeout",
+            "statement_timeout",
+            "idle_in_transaction_session_timeout",
+            "`SESSION_COOKIE_AGE` 1209600",
+            "`CSRF_COOKIE_AGE` 31449600",
+            "604800",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, runbook)
+
+    def test_env_example_documents_the_timeout_values(self):
+        example = read("backend/.env.example")
+        for token in (
+            "DB_CONN_MAX_AGE=60",
+            "lock_timeout",
+            "statement_timeout",
+            "idle_in_transaction_session_timeout",
+            "1209600",
+            "31449600",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, example)
 
 
 class ComposeRuntimeEnvContractTests(SimpleTestCase):

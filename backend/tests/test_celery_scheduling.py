@@ -19,16 +19,16 @@ from products.models import StockMovement, StockReservation
 
 def make_order(user=None, total="499.99", **overrides):
     """A real order: a queue row whose order cannot be resolved is dead-lettered by the claim predicate."""
-    fields = dict(
-        user=user,
-        full_name="Scheduled Buyer",
-        phone="9876543210",
-        address="12 Rose Lane",
-        city="Mumbai",
-        state="Maharashtra",
-        pincode="400001",
-        total_amount=Decimal(total),
-    )
+    fields = {
+        "user": user,
+        "full_name": "Scheduled Buyer",
+        "phone": "9876543210",
+        "address": "12 Rose Lane",
+        "city": "Mumbai",
+        "state": "Maharashtra",
+        "pincode": "400001",
+        "total_amount": Decimal(total),
+    }
     fields.update(overrides)
     return Order.objects.create(**fields)
 
@@ -245,7 +245,10 @@ class ScheduledSweepEffectTests(ApiTestCase):
         self.api_login("buyer", client=client)
         self.seed_session_cart([(product, 2)], client=client)
         res = client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="celery-sweep-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
         order = Order.objects.get(pk=res.data["id"])
@@ -271,7 +274,10 @@ class ScheduledSweepEffectTests(ApiTestCase):
         self.api_login("buyer", client=client)
         self.seed_session_cart([(product, 1)], client=client)
         res = client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="celery-sweep-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
 
@@ -355,7 +361,10 @@ class CommandAndTaskDoNotDivergeTests(ApiTestCase):
         self.api_login("buyer", client=client)
         self.seed_session_cart([(product, 2)], client=client)
         res = client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="celery-sweep-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
         order = Order.objects.get(pk=res.data["id"])

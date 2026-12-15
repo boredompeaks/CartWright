@@ -10,7 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from django.conf import settings
@@ -89,7 +89,7 @@ def scrub(text, secrets):
 
 def utc_stamp(moment=None):
     """A fixed-width UTC timestamp for the dump filename; fixed width keeps retention's name sort correct."""
-    return (moment or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    return (moment or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
 
 
 def backup_name(stamp, suffix):
@@ -649,7 +649,7 @@ class Command(BaseCommand):
         ]
         return {
             table: handle.execute(
-                'SELECT count(*) FROM "%s"' % table.replace('"', '""')
+                'SELECT count(*) FROM "' + table.replace('"', '""') + '"'
             ).fetchone()[0]
             for table in tables
         }

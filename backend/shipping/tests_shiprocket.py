@@ -8,13 +8,16 @@ Default-off pins prove the pre-F2 checkout/booking world is untouched.
 from decimal import Decimal
 from types import SimpleNamespace
 
+import requests
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.test import TestCase, TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 
 from orders.models import Order, OrderItem
-from products.models import products
+from products.models import Product
+from shipping import lifecycle
+from shipping import views as shipping_views
 from shipping.checks import _shipping_adapter_check
 from shipping.lifecycle import (
     book_shipment,
@@ -68,14 +71,14 @@ UNSERVICEABLE = (200, {"data": {"available_courier_companies": []}})
 LABEL_OK = (200, {"label_url": "https://labels.example/SR-AWB-1.pdf"})
 PICKUP_OK = (200, {"status": "success"})
 
-SR_SETTINGS = dict(
-    SHIPPING_PROVIDER_ADAPTERS=["shipping.shiprocket.ShiprocketAdapter"],
-    SHIPROCKET_EMAIL="api@example.com",
-    SHIPROCKET_PASSWORD="secret",
-    SHIPROCKET_WEBHOOK_TOKEN="whsec",
-    SHIPPING_PICKUP_ADDRESS={"pincode": "400001"},
-    SHIPPING_PICKUP_NAME="Warehouse",
-)
+SR_SETTINGS = {
+    "SHIPPING_PROVIDER_ADAPTERS": ["shipping.shiprocket.ShiprocketAdapter"],
+    "SHIPROCKET_EMAIL": "api@example.com",
+    "SHIPROCKET_PASSWORD": "secret",
+    "SHIPROCKET_WEBHOOK_TOKEN": "whsec",
+    "SHIPPING_PICKUP_ADDRESS": {"pincode": "400001"},
+    "SHIPPING_PICKUP_NAME": "Warehouse",
+}
 
 
 class FakeTransport:
@@ -130,28 +133,28 @@ def make_order(**overrides):
         username=f"sr-{number.lower()}",
         defaults={"email": f"{number.lower()}@example.com"},
     )
-    fields = dict(
-        user=buyer,
-        order_number=number,
-        full_name="Ship Buyer",
-        phone="9876500011",
-        address="1 Rose Lane",
-        city="Pune",
-        state="Maharashtra",
-        pincode="411001",
-        total_amount=Decimal("1048.99"),
-        status="confirmed",
+    fields = {
+        "user": buyer,
+        "order_number": number,
+        "full_name": "Ship Buyer",
+        "phone": "9876500011",
+        "address": "1 Rose Lane",
+        "city": "Pune",
+        "state": "Maharashtra",
+        "pincode": "411001",
+        "total_amount": Decimal("1048.99"),
+        "status": "confirmed",
         # F3: the default row is a COD order, so its honest money state is
         # cod_pending - the only COD state the ship precondition admits.
-        payment_status="cod_pending",
-        payment_method="cod",
-    )
+        "payment_status": "cod_pending",
+        "payment_method": "cod",
+    }
     fields.update(overrides)
     return Order.objects.create(**fields)
 
 
 def add_item(order, quantity=1, price="1048.99", name="Attar"):
-    product = products.objects.create(
+    product = Product.objects.create(
         name=name, description="desc", price=Decimal(price), size=50, category="attar"
     )
     return OrderItem.objects.create(
@@ -178,9 +181,7 @@ class RequestsTransportTests(TestCase):
 
         response = mock.Mock(status_code=200)
         response.json.return_value = {"ok": True}
-        with mock.patch(
-            "shipping.shiprocket.requests.request", return_value=response
-        ) as req:
+        with mock.patch.object(requests, "request", return_value=response) as req:
             status, body = RequestsTransport().request(
                 "POST",
                 "https://x.example/y",
@@ -204,7 +205,7 @@ class RequestsTransportTests(TestCase):
         response = mock.Mock(status_code=502)
         response.json.side_effect = ValueError("no json")
         response.text = "bad gateway"
-        with mock.patch("shipping.shiprocket.requests.request", return_value=response):
+        with mock.patch.object(requests, "request", return_value=response):
             status, body = RequestsTransport().request("GET", "https://x.example/y")
         self.assertEqual((status, body), (502, "bad gateway"))
 
@@ -215,8 +216,9 @@ class RequestsTransportTests(TestCase):
 
         from shipping.shiprocket import RequestsTransport
 
-        with mock.patch(
-            "shipping.shiprocket.requests.request",
+        with mock.patch.object(
+            requests,
+            "request",
             side_effect=requests.ConnectionError("down"),
         ):
             with self.assertRaises(ShippingProviderUnavailable):
@@ -934,8 +936,8 @@ class WebhookEndpointTests(CacheCleanTestCase):
             parse_webhook=real_adapter.parse_webhook,
         )
         with override_settings(**SR_SETTINGS):
-            with mock.patch(
-                "shipping.views.get_adapter_for_code", return_value=spy_adapter
+            with mock.patch.object(
+                shipping_views, "get_adapter_for_code", return_value=spy_adapter
             ):
                 response = self._post(
                     {"awb": "SR-AWB-9", "current_status": "IN TRANSIT"}
@@ -2326,7 +2328,7 @@ class CheckoutNoLockAcrossNetworkTests(TransactionTestCase):
 
         from cart.models import Cart, CartItem
         from orders.views.checkout import _place_order
-        from products.models import products
+        from products.models import Product
 
         if connection.vendor != "postgresql":
             self.skipTest("row-lock probe needs PostgreSQL")
@@ -2342,7 +2344,7 @@ class CheckoutNoLockAcrossNetworkTests(TransactionTestCase):
             method=method, amount=Decimal("99.00"), postal_code_prefix="41"
         )
         buyer = User.objects.create_user(username="lockprobe")
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Lock Probe Attar",
             description="desc",
             price=Decimal("500.00"),
@@ -2373,11 +2375,11 @@ class CheckoutNoLockAcrossNetworkTests(TransactionTestCase):
             finally:
                 connections.close_all()
 
-        settings_kwargs = dict(
-            SHIPPING_PROVIDER_ADAPTERS=[
+        settings_kwargs = {
+            "SHIPPING_PROVIDER_ADAPTERS": [
                 "shipping.tests_shiprocket.BlockingQuoteAdapter"
             ]
-        )
+        }
         with override_settings(**settings_kwargs):
             worker = threading.Thread(target=run_checkout)
             worker.start()
@@ -2454,6 +2456,6 @@ class AdminCancelRefireTests(CacheCleanTestCase):
             instance=obj,
         )
         self.assertTrue(form.is_valid(), form.errors)
-        with mock.patch("shipping.lifecycle.cancel_shipment_booking") as cancel_mock:
+        with mock.patch.object(lifecycle, "cancel_shipment_booking") as cancel_mock:
             order_admin.save_model(request, form.instance, form, change=True)
         cancel_mock.assert_not_called()

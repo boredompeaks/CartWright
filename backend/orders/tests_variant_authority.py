@@ -41,8 +41,7 @@ from orders.inventory import (
     required_quantities,
 )
 from orders.models import Order, OrderItem
-from products.models import ProductVariant, StockMovement, StockReservation
-from products.models import products as Product
+from products.models import Product, ProductVariant, StockMovement, StockReservation
 
 
 def _line(product_id, variant_id, quantity):
@@ -972,6 +971,7 @@ class VariantOversellRaceTests(TransactionTestCase):
                 "pincode": "400001",
             },
             format="json",
+            HTTP_IDEMPOTENCY_KEY="variant-oversell-checkout",
         )
 
     def test_last_unit_of_variant_b_produces_exactly_one_sale(self):

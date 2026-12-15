@@ -12,9 +12,8 @@ from django.core.signing import BadSignature, Signer
 from common import notifications
 from common.notifications import SendRequest, UnresolvableNotification
 
-from .models import RestockNotification
+from .models import BACK_IN_STOCK_EVENT, RestockNotification
 
-BACK_IN_STOCK_EVENT = "product.back_in_stock"
 UNSUBSCRIBE_SALT = "products.restock-unsubscribe.v1"
 
 
@@ -76,7 +75,7 @@ def _notify_back_in_stock(context):
     # landing page reads it and POSTs it back in the body (#241 Devin).
     # Path-style fragment (no '&', which template autoescaping would break).
     unsubscribe_url = (
-        f"{base}/api/products/restock-unsubscribe/"
+        f"{base}/api/v1/store/products/restock-unsubscribe/"
         f"#unsubscribe/{preference.pk}/{unsubscribe_token(preference.pk)}"
     )
     return [

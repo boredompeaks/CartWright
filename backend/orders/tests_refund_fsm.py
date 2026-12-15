@@ -18,6 +18,7 @@ from django.utils import timezone
 
 from common.roles import ROLE_FINANCE
 from common.testing import ApiTestCase
+from orders import state as order_state
 from orders.models import Order, OrderItem, Refund, ReturnRequest, ReturnRequestLine
 from orders.provider import ProviderRefundNotFound, RefundRecord
 from orders.refunds import (
@@ -74,14 +75,14 @@ class RefundFSMBase(ApiTestCase):
         )
 
     def refund_row(self, order, *, amount="100.00", status=Refund.Status.PENDING, **kw):
-        defaults = dict(
-            order=order,
-            amount=Decimal(amount),
-            reason="fsm fixture",
-            kind=Refund.Kind.PARTIAL,
-            status=status,
-            actor=self.finance,
-        )
+        defaults = {
+            "order": order,
+            "amount": Decimal(amount),
+            "reason": "fsm fixture",
+            "kind": Refund.Kind.PARTIAL,
+            "status": status,
+            "actor": self.finance,
+        }
         defaults.update(kw)
         return Refund.objects.create(**defaults)
 
@@ -441,6 +442,124 @@ class OrderHardeningTests(RefundFSMBase):
         order.refresh_from_db()
         self.assertEqual(order.status, "confirmed")
         self.assertEqual(order.payment_status, "partially_refunded")
+
+    # --- #66 slice 2: fulfilment FSM (edge table + save() guard) ---
+    # Hand-written literals throughout: the expected matrix below is the
+    # contract, never recomputed from the implementation. Create is
+    # unchecked (initial value, like status/payment), which is how the
+    # illegal-start fixtures below are built.
+
+    def _order_with_fulfilment(self, fulfilment):
+        return Order.objects.create(
+            user=self.buyer,
+            full_name="B",
+            phone="1",
+            address="a",
+            city="c",
+            state="s",
+            pincode="400001",
+            status="pending",
+            payment_status="pending",
+            fulfilment_status=fulfilment,
+            total_amount=Decimal("10.00"),
+        )
+
+    def test_fulfilment_edge_table_and_helper_are_the_literals(self):
+        self.assertEqual(
+            {k: set(v) for k, v in order_state.FULFILMENT_ALLOWED_TRANSITIONS.items()},
+            {
+                "unfulfilled": {"partially_fulfilled", "fulfilled"},
+                "partially_fulfilled": {"fulfilled"},
+                "fulfilled": set(),
+            },
+        )
+        expected = {
+            ("unfulfilled", "unfulfilled"): True,
+            ("unfulfilled", "partially_fulfilled"): True,
+            ("unfulfilled", "fulfilled"): True,
+            ("partially_fulfilled", "unfulfilled"): False,
+            ("partially_fulfilled", "partially_fulfilled"): True,
+            ("partially_fulfilled", "fulfilled"): True,
+            ("fulfilled", "unfulfilled"): False,
+            ("fulfilled", "partially_fulfilled"): False,
+            ("fulfilled", "fulfilled"): True,
+        }
+        for (old, new), allowed in expected.items():
+            with self.subTest(old=old, new=new):
+                self.assertEqual(
+                    order_state.fulfilment_transition_allowed(old, new), allowed
+                )
+        # Unknown source value: only the self-move passes, mirroring the
+        # status/payment helpers.
+        self.assertFalse(
+            order_state.fulfilment_transition_allowed("bogus", "fulfilled")
+        )
+        self.assertTrue(order_state.fulfilment_transition_allowed("bogus", "bogus"))
+
+    def test_illegal_fulfilment_edges_refused_on_instance_save(self):
+        for old, new in (
+            ("partially_fulfilled", "unfulfilled"),
+            ("fulfilled", "unfulfilled"),
+            ("fulfilled", "partially_fulfilled"),
+        ):
+            with self.subTest(old=old, new=new):
+                order = self._order_with_fulfilment(old)
+                order.fulfilment_status = new
+                with self.assertRaises(ValueError) as caught:
+                    order.save(update_fields=["fulfilment_status"])
+                self.assertEqual(
+                    str(caught.exception),
+                    f"Order #{order.pk} cannot move fulfilment_status from "
+                    f"'{old}' to '{new}'.",
+                )
+                order.refresh_from_db()
+                self.assertEqual(order.fulfilment_status, old)
+
+    def test_legal_fulfilment_edges_pass_on_instance_save(self):
+        # Includes the one-step unfulfilled -> fulfilled jump every current
+        # writer relies on, plus every self-move.
+        for old, new in (
+            ("unfulfilled", "partially_fulfilled"),
+            ("unfulfilled", "fulfilled"),
+            ("partially_fulfilled", "fulfilled"),
+            ("unfulfilled", "unfulfilled"),
+            ("partially_fulfilled", "partially_fulfilled"),
+            ("fulfilled", "fulfilled"),
+        ):
+            with self.subTest(old=old, new=new):
+                order = self._order_with_fulfilment(old)
+                order.fulfilment_status = new
+                order.save(update_fields=["fulfilment_status"])
+                order.refresh_from_db()
+                self.assertEqual(order.fulfilment_status, new)
+
+    def test_fulfilment_edge_checked_on_full_save_too(self):
+        # A full save writes fulfilment_status (it is not an excluded
+        # field), so the guard runs there exactly as for status.
+        order = self._order_with_fulfilment("fulfilled")
+        order.fulfilment_status = "unfulfilled"
+        with self.assertRaises(ValueError) as caught:
+            order.save()
+        self.assertEqual(
+            str(caught.exception),
+            f"Order #{order.pk} cannot move fulfilment_status from "
+            "'fulfilled' to 'unfulfilled'.",
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.fulfilment_status, "fulfilled")
+        # The legal jump passes on a full save too.
+        jumper = self._order_with_fulfilment("unfulfilled")
+        jumper.fulfilment_status = "fulfilled"
+        jumper.save()
+        jumper.refresh_from_db()
+        self.assertEqual(jumper.fulfilment_status, "fulfilled")
+
+    def test_only_the_written_fulfilment_column_is_checked(self):
+        order = self._order_with_fulfilment("fulfilled")
+        order.fulfilment_status = "unfulfilled"  # illegal, but not written here
+        order.save(update_fields=["status"])  # status self-move passes
+        order.refresh_from_db()
+        self.assertEqual(order.fulfilment_status, "fulfilled")
 
 
 class _FetchStubAdapter:

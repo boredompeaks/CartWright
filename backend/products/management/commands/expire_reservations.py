@@ -11,10 +11,10 @@ from django.db import transaction
 from django.utils import timezone
 
 from products.models import (
+    Product,
     ProductVariant,
     StockMovement,
     StockReservation,
-    products,
 )
 
 
@@ -66,7 +66,7 @@ class Command(BaseCommand):
                 by_sale_unit, key=lambda key: (key[0], key[1] or 0)
             ):
                 rows = by_sale_unit[(product_id, variant_id)]
-                product = products.objects.select_for_update().get(pk=product_id)
+                product = Product.objects.select_for_update().get(pk=product_id)
                 variant = None
                 if variant_id is not None:
                     variant = (

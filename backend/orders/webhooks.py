@@ -18,7 +18,8 @@ from typing import Any, cast
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
-from rest_framework import status
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers, status
 from rest_framework.decorators import (
     api_view,
     authentication_classes,
@@ -32,12 +33,14 @@ from common import notifications
 from common.audit import is_excluded_field
 from common.models import AuditEvent
 from common.money import (
+    StorageInexactError,
     UnsupportedCurrencyError,
     from_minor_units,
     is_exact_minor_units,
     quantize_money,
     to_minor_units,
 )
+from config.openapi import ERROR_ENVELOPE_REF
 
 from .inventory import (
     CouponUsageExceeded,
@@ -94,8 +97,9 @@ def _store_money(amount_minor_units, currency=None):
     Decimal out of a malformed provider value is how float money starts; a
     refused value still leaves the delivery recorded, just without an amount.
     The provider's own currency decides the scale; a missing currency falls
-    back to the store default, and a currency with no minor unit is refused
-    rather than scaled.
+    back to the store default, a currency with no minor unit is refused rather
+    than scaled, and an amount the 2-dp column cannot hold exactly (KWD 1015
+    -> 1.015) is refused rather than stored as a different number.
     """
     if isinstance(amount_minor_units, bool) or not isinstance(amount_minor_units, int):
         return None
@@ -105,7 +109,7 @@ def _store_money(amount_minor_units, currency=None):
         currency = settings.DEFAULT_CURRENCY
     try:
         return from_minor_units(amount_minor_units, currency)
-    except UnsupportedCurrencyError:
+    except (StorageInexactError, UnsupportedCurrencyError):
         return None
 
 
@@ -234,9 +238,11 @@ def _minimised_payload(body):
                 continue
             if isinstance(value, str):
                 kept[field] = value[:100]
-            elif isinstance(value, bool) or isinstance(value, (dict, list)):
-                continue
-            elif isinstance(value, int) and not -(10**18) < value < 10**18:
+            elif (
+                type(value) is bool
+                or isinstance(value, (dict, list))
+                or (isinstance(value, int) and not -(10**18) < value < 10**18)
+            ):
                 continue
             elif isinstance(value, (int, float)):
                 kept[field] = value
@@ -516,7 +522,7 @@ def _apply_captured(event, body):
         # entity itself must say "captured" (authorized/failed/etc. move no
         # sale and commit no stock).
         entity_status = payment.get("status")
-        if entity_status != "captured":
+        if entity_status != PAYMENT_CAPTURED:
             logger.warning(
                 "Payment webhook %s: payment entity status %r is not "
                 "'captured' for order %s; nothing applied",
@@ -530,7 +536,7 @@ def _apply_captured(event, body):
                 detail={
                     "event_id": event.event_id,
                     "entity_status": entity_status,
-                    "expected_status": "captured",
+                    "expected_status": PAYMENT_CAPTURED,
                 },
             )
             return PaymentEvent.Outcome.REFUSED
@@ -906,14 +912,65 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
                 order.id,
                 order.currency,
             )
+            # #186 A2: audit like the direct path (_apply_refunded) and
+            # mark the recorded event terminal REFUSED bound to this order,
+            # so a later bind does not re-process and re-log it. The amount
+            # is re-stored at the payload currency, as the direct path does.
+            AuditEvent.record(
+                AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                order=order,
+                detail={
+                    "event_id": recorded.event_id,
+                    "refund_currency": entity_currency,
+                    "order_currency": order.currency,
+                },
+            )
+            recorded.order = order
+            recorded.outcome = PaymentEvent.Outcome.REFUSED
+            payload_amount = _store_money(entity.get("amount"), entity_currency)
+            if payload_amount is not None:
+                recorded.amount = payload_amount
+            recorded.save(update_fields=["order", "outcome", "amount"])
             continue
+        raw_amount = entity.get("amount")
         amount = _store_money(
-            entity.get("amount"),
+            raw_amount,
             entity_currency
             if isinstance(entity_currency, str) and entity_currency
             else order.currency,
         )
         if amount is None:
+            if raw_amount is not None:
+                # The provider named an amount the (10, 2) column cannot hold
+                # exactly at this order's scale (KWD 1015 fils = 1.015).
+                # ``recorded.amount`` is only a provisional default-scale
+                # figure, never a substitute: booking it would move a
+                # different amount (a KWD order can read it as 100x the
+                # refund). Terminal and bound, too: an unbound RECORDED row
+                # whose provisional amount still looks bindable would be
+                # exempted from the payment-event purge forever.
+                logger.warning(
+                    "Recorded refund %s amount %r cannot be stored exactly in "
+                    "%s; not reconciled into the ledger",
+                    recorded.event_id,
+                    raw_amount,
+                    order.currency,
+                )
+                recorded.order = order
+                recorded.outcome = PaymentEvent.Outcome.REFUSED
+                recorded.amount = None
+                recorded.save(update_fields=["order", "outcome", "amount"])
+                AuditEvent.record(
+                    AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                    order=order,
+                    detail={
+                        "event_id": recorded.event_id,
+                        "reason": "storage_inexact_refund",
+                        "refund_amount_minor_units": raw_amount,
+                        "order_currency": order.currency,
+                    },
+                )
+                continue
             amount = recorded.amount
         if not _bindable_refund(gateway_payment_id, provider_refund_id, amount):
             continue
@@ -937,9 +994,14 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
             occurrence=provider_refund_id,
         )
         reconciled = True
-        if recorded.order_id != order.id:
-            recorded.order = order
-            recorded.save(update_fields=["order"])
+        # #186 A2: a reconciled early refund is applied, not still-recorded,
+        # so later binds do not re-upsert and re-enqueue it. The amount is
+        # the order-scale recalculation above (the stored amount may be at
+        # the default scale when the entity omitted currency).
+        recorded.order = order
+        recorded.outcome = PaymentEvent.Outcome.APPLIED
+        recorded.amount = amount
+        recorded.save(update_fields=["order", "outcome", "amount"])
     if reconciled:
         payment_fields = apply_refund_to_payment(order, now=timezone.now())
         if payment_fields:
@@ -1138,6 +1200,59 @@ def replay_recorded_event(event):
         return locked.outcome
 
 
+_RAZORPAY_WEBHOOK_REQUEST = inline_serializer(
+    name="RazorpayWebhookRequest",
+    fields={
+        "event": serializers.CharField(
+            required=False,
+            help_text="Provider event type, e.g. a payment-captured or refund event.",
+        ),
+        "entity": serializers.CharField(required=False),
+        "payload": serializers.DictField(
+            required=False,
+            help_text="Provider entities keyed by name; each entity with "
+            "id, amount (minor units) and currency is reconciled under "
+            "the signature.",
+        ),
+    },
+)
+_RAZORPAY_WEBHOOK_RESPONSE = inline_serializer(
+    name="RazorpayWebhookResponse",
+    fields={
+        "status": serializers.CharField(),
+        "event_id": serializers.CharField(),
+        "event_type": serializers.CharField(required=False),
+        "outcome": serializers.CharField(required=False),
+    },
+)
+
+
+@extend_schema(
+    request=_RAZORPAY_WEBHOOK_REQUEST,
+    auth=[],
+    parameters=[
+        OpenApiParameter(
+            name=WEBHOOK_SIGNATURE_HEADER,
+            type=str,
+            location=OpenApiParameter.HEADER,
+            required=True,
+            description="HMAC-SHA256 signature over the raw body; the "
+            "webhook's only credential.",
+        ),
+        OpenApiParameter(
+            name=WEBHOOK_EVENT_ID_HEADER,
+            type=str,
+            location=OpenApiParameter.HEADER,
+            required=True,
+            description="Provider delivery id, recorded as the delivery label.",
+        ),
+    ],
+    responses={
+        200: _RAZORPAY_WEBHOOK_RESPONSE,
+        400: ERROR_ENVELOPE_REF,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 @permission_classes([AllowAny])
 # Server-to-server: the gateway sends no session cookie or bearer token, so this

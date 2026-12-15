@@ -15,7 +15,8 @@ from functools import wraps
 from django.conf import settings
 from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
-from rest_framework import status
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers, status
 from rest_framework.decorators import (
     api_view,
     permission_classes,
@@ -31,12 +32,19 @@ from cart.models import Cart
 from common import notifications
 from common.models import AuditEvent
 from common.money import is_exact_minor_units, quantize_money, to_minor_units
+from config.openapi import ERROR_ENVELOPE_REF
 
 # verify_payment releases the holds create_order minted; the sale itself is
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
-from products.models import StockReservation, products
+from products.models import Product, StockReservation
 
-from ..access import guest_token, order_not_found, owns_order, resolve_owned_order
+from ..access import (
+    GUEST_TOKEN_HEADER,
+    guest_token,
+    order_not_found,
+    owns_order,
+    resolve_owned_order,
+)
 from ..inventory import (
     CouponUsageExceeded,
     StockUnavailable,
@@ -57,9 +65,9 @@ from ..provider import (
     ProviderPaymentNotFound,
     ProviderSignatureRejected,
     ProviderUnavailable,
-    confirm_payment,
     fetch_order_intent_by_receipt,
     get_provider_adapter,
+    validate_payment,
 )
 
 # Failed-verify audit trigger and payment-dimension transition gate.
@@ -70,6 +78,7 @@ from ..state import (
     payment_for_status,
     payment_transition_allowed,
 )
+from ..webhooks import _reconcile_recorded_refunds
 
 # Checkout owns the HTTP adapter for the shared maintenance policy.
 from .checkout import _maintenance_gated, _maintenance_refusal
@@ -242,14 +251,17 @@ def _record_verify_audit(request, owned_order, event_type, detail):
     AuditEvent.record(event_type, actor=request.user, detail=detail)
 
 
-def _stored_intent_minor_units(order):
-    """The provider amount the order's current intent represents.
+def _legacy_intent_minor_units(order):
+    """The provider amount ``order``'s current intent represents.
 
     task: T-20261206-002
     ``razorpay_order_minor_units`` records intents created after the marker
-    existed. A NULL marker is the legacy x100 intent, which is still correct
-    for two-decimal currencies and exactly the mis-scaled case the capture
-    webhook refuses for any other exponent.
+    existed and is returned as-is. A NULL marker is a legacy *reconstruction*,
+    not a conversion: the intent really was minted at the 2-dp x100 scale, so
+    replaying that arithmetic is what identifies it. It stays correct for
+    two-decimal currencies and is exactly the mis-scaled case the capture
+    webhook refuses for any other exponent; switching it to ``to_minor_units``
+    would make a mis-scaled legacy JPY intent look reusable.
     """
     if order.razorpay_order_minor_units is not None:
         return order.razorpay_order_minor_units
@@ -305,7 +317,7 @@ def _amount_scale_rejection(request, order, payment_id):
     same scale to the amount the order's intent represents.
     """
     expected_minor_units = _expected_minor_units(order)
-    intent_minor_units = _stored_intent_minor_units(order)
+    intent_minor_units = _legacy_intent_minor_units(order)
     if expected_minor_units is not None and intent_minor_units == expected_minor_units:
         return None
 
@@ -334,13 +346,6 @@ def _amount_scale_rejection(request, order, payment_id):
         {"error": "Payment amount does not match this order"},
         status=status.HTTP_400_BAD_REQUEST,
     )
-
-
-def _intent_minor_units(locked):
-    """Minor units ``locked``'s current intent represents (legacy: 2-dp x100)."""
-    if locked.razorpay_order_minor_units is not None:
-        return locked.razorpay_order_minor_units
-    return int(quantize_money(locked.total_amount) * 100)
 
 
 def _claim_mint_sentinel(locked, token, receipt):
@@ -374,7 +379,7 @@ def _mint_phase_a(*, order_pk, amount, receipt, token):
         locked = Order.objects.select_for_update().get(pk=order_pk)
         if locked.status != "pending":
             return ("unpayable", None)
-        if locked.razorpay_order_id and _intent_minor_units(locked) == amount:
+        if locked.razorpay_order_id and _legacy_intent_minor_units(locked) == amount:
             return ("reuse", locked.razorpay_order_id)
         if locked.payment_mint_token:
             if not _sentinel_is_stale(locked):
@@ -406,7 +411,7 @@ def _finalize_mint(
                 ):
                     if (
                         locked.razorpay_order_id
-                        and _intent_minor_units(locked) == amount
+                        and _legacy_intent_minor_units(locked) == amount
                         and locked.status == "pending"
                     ):
                         return locked.razorpay_order_id
@@ -446,7 +451,10 @@ def _finalize_mint(
                     .filter(status="pending")
                     .first()
                 )
-                if existing is not None and _intent_minor_units(existing) == amount:
+                if (
+                    existing is not None
+                    and _legacy_intent_minor_units(existing) == amount
+                ):
                     return gateway_id
                 raise
     if voided:
@@ -617,6 +625,64 @@ def _mint_recovery_unavailable(request, *, order, stale_token, receipt, unavaila
     )
 
 
+_GUEST_TOKEN_PARAM = OpenApiParameter(
+    name=GUEST_TOKEN_HEADER,
+    type=str,
+    location=OpenApiParameter.HEADER,
+    required=False,
+    description="Guest order credential; required for an anonymous caller "
+    "instead of a JWT.",
+)
+_CREATE_PAYMENT_REQUEST = inline_serializer(
+    name="CreatePaymentRequest",
+    fields={
+        "order_id": serializers.IntegerField(),
+    },
+)
+_CREATE_PAYMENT_RESPONSE = inline_serializer(
+    name="CreatePaymentResponse",
+    fields={
+        "order_id": serializers.IntegerField(),
+        "razorpay_order_id": serializers.CharField(),
+        "amount": serializers.IntegerField(
+            help_text="Provider amount in the currency's minor units."
+        ),
+        "amount_in_rupees": serializers.DecimalField(max_digits=10, decimal_places=2),
+        "currency": serializers.CharField(),
+        "key_id": serializers.CharField(allow_null=True),
+    },
+)
+_VERIFY_PAYMENT_REQUEST = inline_serializer(
+    name="VerifyPaymentRequest",
+    fields={
+        "order_id": serializers.IntegerField(),
+        "razorpay_order_id": serializers.CharField(),
+        "razorpay_payment_id": serializers.CharField(),
+        "razorpay_signature": serializers.CharField(),
+    },
+)
+_VERIFY_PAYMENT_RESPONSE = inline_serializer(
+    name="VerifyPaymentResponse",
+    fields={
+        "message": serializers.CharField(),
+        "order_id": serializers.IntegerField(),
+        "status": serializers.CharField(),
+        "razorpay_payment_id": serializers.CharField(),
+    },
+)
+
+
+@extend_schema(
+    request=_CREATE_PAYMENT_REQUEST,
+    parameters=[_GUEST_TOKEN_PARAM],
+    responses={
+        200: _CREATE_PAYMENT_RESPONSE,
+        400: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @_maintenance_gated_before_auth
 @api_view(["POST"])
 @permission_classes([AllowAny])
@@ -801,93 +867,162 @@ def _amount_scale_gate(view):
     return guarded
 
 
-def _provider_rejection(request, adapter, order, razorpay_payment_id):
-    """The refusal when the provider's own record does not bind to ``order``.
-
-    #111: post-signature, pre-commit, and fail-closed — a mismatch answers
-    400, a provider that cannot be read answers retryable 503, and every
-    refusal leaves an audit row while writing no stock, coupon or status.
-    The confirm is bound to the order's stored gateway id; the claimed id's
-    reference check still runs inside the sale transaction below.
+def _mismatch_descriptor(mismatch):
+    """The refusal descriptor for a provider mismatch. No DB writes.
 
     Holds follow the refusal kind (#86 N4): a definitive refusal releases
     the order's ACTIVE holds, so a claim the provider definitively disowns
     cannot keep gating availability; a transient refusal preserves them, so
-    a retryable read failure does not strand a legitimate checkout. Two
-    transient shapes preserve: the 503 read failure, and a fetched payment
-    whose identity/amount/currency all bind but whose status is not yet
-    captured (``status_not_captured``) — that payment may still capture via
-    the webhook, and releasing its hold would hand the units to a rival
-    before capture. A terminal fetched status instead releases (PR162-delta1).
+    a retryable read failure does not strand a legitimate checkout. A
+    fetched payment whose identity/amount/currency all bind but whose
+    status is not yet captured (``status_not_captured``) is transient — it
+    may still capture via the webhook, and releasing its hold would hand
+    the units to a rival before capture. A terminal fetched status instead
+    releases (PR162-delta1).
     """
-    detail = {
-        "razorpay_order_id": order.razorpay_order_id,
-        "razorpay_payment_id": razorpay_payment_id,
+    return {
+        "reason": mismatch.reason,
+        "status_code": status.HTTP_400_BAD_REQUEST,
+        "message": "Payment does not match this order",
+        "release_holds": (
+            mismatch.reason != "status_not_captured" or mismatch.terminal
+        ),
     }
+
+
+def _unavailable_descriptor():
+    """The retryable refusal descriptor when no provider record was read."""
+    return {
+        "reason": "provider_unavailable",
+        "status_code": status.HTTP_503_SERVICE_UNAVAILABLE,
+        "message": "Payment confirmation is unavailable; please retry",
+        "release_holds": False,
+    }
+
+
+def _fetch_provider_record(adapter, order, razorpay_payment_id):
+    """Phase A of #111 two-phase confirm: fetch OUTSIDE any lock, write nothing.
+
+    The provider call never runs under the order row lock (the #178
+    precedent): the SDK timeout is per socket op, not a total bound, so a
+    trickling provider could park the lock and its connection. Returns
+    ``(record, refusal_descriptor_or_None)``; the record is retained even
+    on a snapshot mismatch so the locked phase can re-decide purely, and a
+    snapshot mismatch stays fail-closed there. The snapshot validate is
+    pure binding against the unlocked row the caller already read.
+    """
     try:
-        confirm_payment(
-            adapter,
-            razorpay_payment_id,
-            claimed_payment_id=razorpay_payment_id,
-            expected_order_id=order.razorpay_order_id,
-            expected_minor_units=_expected_minor_units(order),
-            expected_currency=order.currency,
-        )
+        record = adapter.fetch_payment_record(razorpay_payment_id)
     except ProviderUnavailable as unavailable:
-        reason = "provider_unavailable"
         logger.warning(
             "Payment verify failed: provider read failed for order %s (%s)",
             order.id,
             unavailable,
         )
-        status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-        message = "Payment confirmation is unavailable; please retry"
-        release_holds = False
+        return None, _unavailable_descriptor()
     except ProviderPaymentNotFound:
-        reason = "provider_payment_not_found"
-        status_code = status.HTTP_400_BAD_REQUEST
-        message = "Payment does not match this order"
-        release_holds = True
+        return None, {
+            "reason": "provider_payment_not_found",
+            "status_code": status.HTTP_400_BAD_REQUEST,
+            "message": "Payment does not match this order",
+            "release_holds": True,
+        }
+    try:
+        validate_payment(
+            record,
+            claimed_payment_id=razorpay_payment_id,
+            expected_order_id=order.razorpay_order_id,
+            expected_minor_units=_expected_minor_units(order),
+            expected_currency=order.currency,
+        )
     except ProviderMismatch as mismatch:
-        reason = mismatch.reason
-        status_code = status.HTTP_400_BAD_REQUEST
-        message = "Payment does not match this order"
-        # PR162-delta1: terminal statuses can never capture again, so they
-        # release like other definitive mismatches; retryable ones preserve.
-        release_holds = mismatch.reason != "status_not_captured" or mismatch.terminal
-    else:
-        return None
+        return record, _mismatch_descriptor(mismatch)
+    return record, None
 
+
+def _locked_provider_refusal(record, refusal, order, razorpay_payment_id):
+    """Phase B decision: the refusal for the locked row, or ``None`` to sell.
+
+    Pure and fetch-free: a phase-A refusal stands, a missing record (the
+    snapshot read raced the locked row) fails closed as retryable, and a
+    present record is revalidated against the LOCKED total, currency and
+    gateway binding — a repricing or rebinding since phase A therefore
+    refuses here instead of selling at the stale snapshot. No writes.
+    """
+    if refusal is not None:
+        return refusal
+    if record is None:
+        return _unavailable_descriptor()
+    try:
+        validate_payment(
+            record,
+            claimed_payment_id=razorpay_payment_id,
+            expected_order_id=order.razorpay_order_id,
+            expected_minor_units=_expected_minor_units(order),
+            expected_currency=order.currency,
+        )
+    except ProviderMismatch as mismatch:
+        return _mismatch_descriptor(mismatch)
+    return None
+
+
+def _provider_refusal_response(request, order, razorpay_payment_id, refusal):
+    """Write the phase-B refusal on the locked row; return its response.
+
+    #111: post-signature, pre-commit, and fail-closed — a mismatch answers
+    400, a provider that cannot be read answers retryable 503, and every
+    refusal leaves an audit row while writing no stock, coupon or status.
+    The caller holds the order row lock inside its transaction and its
+    pending/unbound gate has passed on that locked row, so a definitive
+    refusal releases holds here -- never on a stale unlocked snapshot.
+    """
     logger.warning(
         "Payment verify failed: order %s provider confirmation refused (%s)",
         order.id,
-        reason,
+        refusal["reason"],
     )
-    with transaction.atomic():
-        locked = Order.objects.select_for_update().get(pk=order.pk)
-        if release_holds:
-            locked.stock_reservations.filter(
-                status=StockReservation.Status.ACTIVE
-            ).update(status=StockReservation.Status.RELEASED)
-        AuditEvent.record(
-            AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
-            actor=request.user,
-            order=locked,
-            detail={**detail, "reason": reason},
+    if (
+        refusal["release_holds"]
+        and order.status == "pending"
+        and not order.razorpay_payment_id
+    ):
+        order.stock_reservations.filter(status=StockReservation.Status.ACTIVE).update(
+            status=StockReservation.Status.RELEASED
         )
-        emit(
+    AuditEvent.record(
+        AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+        actor=request.user,
+        order=order,
+        detail={
+            "razorpay_order_id": order.razorpay_order_id,
+            "razorpay_payment_id": razorpay_payment_id,
+            "reason": refusal["reason"],
+        },
+    )
+    emit(
+        PAYMENT_CAPTURE_REFUSED,
+        LifecycleEvent(
             PAYMENT_CAPTURE_REFUSED,
-            LifecycleEvent(
-                PAYMENT_CAPTURE_REFUSED,
-                locked.pk,
-                razorpay_payment_id,
-                _expected_minor_units(locked),
-                reason,
-            ),
-        )
-    return Response({"error": message}, status=status_code)
+            order.pk,
+            razorpay_payment_id,
+            _expected_minor_units(order),
+            refusal["reason"],
+        ),
+    )
+    return Response({"error": refusal["message"]}, status=refusal["status_code"])
 
 
+@extend_schema(
+    request=_VERIFY_PAYMENT_REQUEST,
+    parameters=[_GUEST_TOKEN_PARAM],
+    responses={
+        200: _VERIFY_PAYMENT_RESPONSE,
+        400: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @_maintenance_gated_before_auth
 @api_view(["POST"])
 @permission_classes([AllowAny])
@@ -1004,19 +1139,26 @@ def verify_payment(request):
             {"error": "order_id is required"}, status=status.HTTP_400_BAD_REQUEST
         )
 
-    # The provider's own record must bind to this order before any sale can
-    # commit (#111); an unowned/unknown claim skips the fetch and takes the
-    # uniform 404 inside the transaction below, writing nothing.
+    # Phase A (#111, #178 two-phase precedent): fetch the provider record
+    # and validate it against the unlocked snapshot OUTSIDE any lock, so a
+    # slow provider parks only this request. No DB writes happen here. A
+    # snapshot already processed (or unowned/unknown) skips the fetch: the
+    # locked phase below re-decides ownership/processed state, so a replay
+    # answers from the locked row without a refetch and an unowned claim
+    # takes the uniform 404 writing nothing.
     try:
-        claimed_order = resolve_owned_order(request, order_id)
+        snapshot = resolve_owned_order(request, order_id)
     except Order.DoesNotExist:
-        claimed_order = None
-    if claimed_order is not None:
-        rejection = _provider_rejection(
-            request, adapter, claimed_order, razorpay_payment_id
+        snapshot = None
+    fetched_record, fetched_refusal = None, None
+    if (
+        snapshot is not None
+        and snapshot.status == "pending"
+        and not snapshot.razorpay_payment_id
+    ):
+        fetched_record, fetched_refusal = _fetch_provider_record(
+            adapter, snapshot, razorpay_payment_id
         )
-        if rejection is not None:
-            return rejection
 
     with transaction.atomic():
         try:
@@ -1071,6 +1213,23 @@ def verify_payment(request):
                 request, order, razorpay_order_id, razorpay_payment_id
             )
 
+        # Phase B (#111): the locked gates above (already-processed —
+        # including a capture that landed during phase A — and the claimed
+        # gateway reference) run first, then the phase-A record is
+        # revalidated PURELY against this locked row: no second fetch and
+        # no network under the lock, held only for these writes. A total,
+        # currency or gateway change since phase A fails closed here
+        # instead of selling at the stale snapshot; fetch-once is not
+        # guaranteed (concurrent verifies may both fetch in phase A), but
+        # the locked already-processed gate still commits exactly one sale.
+        refusal = _locked_provider_refusal(
+            fetched_record, fetched_refusal, order, razorpay_payment_id
+        )
+        if refusal is not None:
+            return _provider_refusal_response(
+                request, order, razorpay_payment_id, refusal
+            )
+
         order_items = list(order.items.all())
         product_ids = [item.product_id for item in order_items]
         # Ascending id is a total lock order: an unordered ``id__in`` let the
@@ -1082,7 +1241,7 @@ def verify_payment(request):
         # StockUnavailable branch below records the same stock-conflict
         # audit and held-for-refund bind with the variant figure.
         list(
-            products.objects.select_for_update()
+            Product.objects.select_for_update()
             .filter(id__in=product_ids)
             .order_by("id")
             .values_list("id", flat=True)
@@ -1212,13 +1371,22 @@ def verify_payment(request):
         order.paid_at = order.paid_at or timezone.now()
         order.status = "confirmed"
         order.razorpay_payment_id = razorpay_payment_id
-        order.save(update_fields=["status", "razorpay_payment_id", "paid_at"])
-        # Payment dimension is captured by the same event, in a second
-        # persistence of the locked row so both UPDATEs commit or roll back.
+        # Payment dimension is captured by the same event in the SAME UPDATE,
+        # after the sale commit above: one atomic row, so the edge check sees
+        # the final tuple and status=confirmed with payment pending is never
+        # persisted.
         order.payment_status = payment_for_status(
             "confirmed", payment_method=order.payment_method
         )
-        order.save(update_fields=["payment_status"])
+        order.save(
+            update_fields=[
+                "status",
+                "razorpay_payment_id",
+                "paid_at",
+                "payment_status",
+                "updated_at",
+            ]
+        )
         # Transition audit row rides the same block; no admin acts here, so the
         # actor stays NULL.
         OrderStatusEvent.objects.create(
@@ -1270,6 +1438,11 @@ def verify_payment(request):
             AuditEvent.EventType.ORDER_PAID,
             {"order": order},
         )
+        # Binding this payment id is what stranded early refund deliveries
+        # were waiting for: reconcile them into the ledger now, inside the
+        # capture transaction, exactly as the webhook success path does, so
+        # no recorded refund stays invisible to the refundable balance.
+        _reconcile_recorded_refunds(order, razorpay_payment_id)
 
     return Response(
         {

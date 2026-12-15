@@ -26,7 +26,7 @@ from django.utils import timezone
 import config.settings as config_settings
 from orders.lifecycle import LifecycleEvent
 from orders.models import Order, OrderItem
-from products.models import ProductVariant, products
+from products.models import Product, ProductVariant
 from shipping.checks import _shipping_adapter_check
 from shipping.fake import FakeShippingAdapter
 from shipping.lifecycle import (
@@ -55,7 +55,7 @@ def scan(status, days=0):
 
 
 def make_product(name="Attar", weight_grams=None, price="499.00"):
-    return products.objects.create(
+    return Product.objects.create(
         name=name,
         description="desc",
         price=Decimal(price),
@@ -79,20 +79,20 @@ def make_order(**overrides):
         username=f"seam-{number.lower()}",
         defaults={"email": f"{number.lower()}@example.com"},
     )
-    fields = dict(
-        user=buyer,
-        order_number="ORD-2026-009901",
-        full_name="Seam Buyer",
-        phone="9876500011",
-        address="1 Rose Lane",
-        city="Mumbai",
-        state="Maharashtra",
-        pincode="400001",
-        total_amount=Decimal("1048.99"),
-        status="confirmed",
-        payment_status="captured",
-        payment_method="prepaid",
-    )
+    fields = {
+        "user": buyer,
+        "order_number": "ORD-2026-009901",
+        "full_name": "Seam Buyer",
+        "phone": "9876500011",
+        "address": "1 Rose Lane",
+        "city": "Mumbai",
+        "state": "Maharashtra",
+        "pincode": "400001",
+        "total_amount": Decimal("1048.99"),
+        "status": "confirmed",
+        "payment_status": "captured",
+        "payment_method": "prepaid",
+    }
     fields.update(overrides)
     return Order.objects.create(**fields)
 

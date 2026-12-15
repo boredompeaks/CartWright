@@ -4,7 +4,7 @@ Rules for all future changes to this repo. Existing code predates some of these;
 
 ## Naming
 
-- Models: singular, `CapWords` (`Product`, not `products`). `products.models.products` is legacy and will be renamed in a later phase with a migration.
+- Models: singular, `CapWords` (`Product`, not `products`).
 - Views: verb-first (`product_list_create`, not `product_list` handling 5 methods).
 - Private helpers prefixed `_` (existing pattern: `_send_email`).
 
@@ -30,6 +30,7 @@ Rules for all future changes to this repo. Existing code predates some of these;
 - Every view gets at least one unit test + one permission test before being modified.
 - New features ship with tests in the same commit.
 - Tests must not hit the network: Razorpay client gets faked/mocked in tests.
+- Never patch by string path (`patch("orders.refunds.get_provider_adapter")`): use `patch.object` on the exact object the SUT resolves through (the SUT module for a from-imported binding, the defining module for a module-attribute/global lookup, the underlying module for a chain, `Model.objects` for a manager chain, the owning module for a constant), reusing the test file's existing import alias.
 
 ## Git
 

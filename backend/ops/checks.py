@@ -14,7 +14,14 @@ host may deliberately bypass them with ``SILENCED_SYSTEM_CHECKS`` or
 from django.conf import settings
 from django.core.checks import Error, register
 
-from .alerts import _recipients
+from common import notifications
+
+from .alerts import _recipients, dead_letter_alert
+
+# The dead-letter alert lives in ops (ops -> common is the layer direction);
+# common.notifications dispatches through this slot. Registered on import, the
+# same boot seam as the checks below.
+notifications.register_dead_letter_hook(dead_letter_alert)
 
 # The app's two non-deployed environment names (the same allowlist seed_demo
 # refuses outside of). Kept local: importing a management command from an app

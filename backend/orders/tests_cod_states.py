@@ -296,9 +296,13 @@ class CodCheckoutTests(ApiTestCase):
         self.assertIsNone(res.data["user"])
 
     def test_identical_cod_replay_collapses_onto_the_first_order(self):
-        first = self.checkout(payment_method="cod")
+        first = self.checkout(
+            idempotency_key="cod-identical-replay", payment_method="cod"
+        )
         self.assertEqual(first.status_code, 201, first.data)
-        replay = self.checkout(payment_method="cod")
+        replay = self.checkout(
+            idempotency_key="cod-identical-replay", payment_method="cod"
+        )
         self.assertEqual(replay.status_code, 200, replay.data)
         self.assertEqual(replay.data["id"], first.data["id"])
         self.assertEqual(Order.objects.count(), 1)
@@ -488,7 +492,7 @@ class CodScanOutcomeTests(CodOrderFactory):
         )
 
     def test_collection_stock_failure_is_per_group_and_retries_on_replay(self):
-        from products.models import products as products_model
+        from products.models import Product as products_model
         from shipping.lifecycle import _decrement_cod_sale_stock
 
         order = self._order(
@@ -603,7 +607,7 @@ class CodScanOutcomeTests(CodOrderFactory):
         )
 
     def test_delivered_scan_with_deleted_product_line_still_collects(self):
-        from products.models import products as products_model
+        from products.models import Product as products_model
 
         bare = products_model.objects.create(
             name="Gone Attar",
@@ -1199,7 +1203,7 @@ class CodScanOutcomeTests(CodOrderFactory):
         self.assertEqual(moved.get().note, "cod-rto:COD-RTO-14")
 
     def test_rto_restock_on_variant_less_product_uses_legacy_column(self):
-        from products.models import products as product_model
+        from products.models import Product as product_model
 
         legacy = product_model.objects.create(
             name="Legacy Attar",

@@ -9,8 +9,7 @@ direction. The alert channel is ``ops.alerts`` (the existing admin alert
 path); a run with divergences exits non-zero and a clean run exits zero.
 """
 
-from datetime import datetime, timedelta
-from datetime import timezone as dt_timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from io import StringIO
 from unittest import mock
@@ -29,6 +28,7 @@ from django.utils import timezone
 from common.testing import ApiTestCase
 from ops.management.commands import reconcile_payments as command_module
 from orders.models import Order, Refund
+from orders.state import CAPTURED_SALE_PAYMENT_STATUSES
 from orders.webhooks import CAPTURED_PAYMENT_STATES
 
 
@@ -138,9 +138,25 @@ class CapturedVocabularyTests(ReconcilePaymentsBase):
         # knows which payment states mean "the money is in", and this command
         # must not hold a narrower answer -- a narrower one reports every
         # refunded gateway payment as a capture the provider never made.
+        # Hand-written literal AND value-equality, never identity: the gateway
+        # set stays provider-side (#66 S1 pins it, does not alias it to the
+        # local captured-sale constant), so a machine edit on either side
+        # fails here rather than silently moving both.
+        self.assertEqual(
+            command_module.GATEWAY_CAPTURED_STATUSES,
+            frozenset({"captured", "partially_refunded", "refunded"}),
+        )
         self.assertEqual(
             command_module.GATEWAY_CAPTURED_STATUSES,
             frozenset(CAPTURED_PAYMENT_STATES),
+        )
+        self.assertEqual(
+            set(command_module.GATEWAY_CAPTURED_STATUSES),
+            set(CAPTURED_SALE_PAYMENT_STATUSES),
+        )
+        self.assertIsNot(
+            command_module.GATEWAY_CAPTURED_STATUSES,
+            CAPTURED_SALE_PAYMENT_STATUSES,
         )
 
 
@@ -896,6 +912,19 @@ class AmountCurrencyTests(ReconcilePaymentsBase):
         message = self.assert_divergence("amount or currency mismatch")
         self.assertIn("not integer minor units", message.body)
 
+    def test_a_fractional_local_amount_is_reported_not_rounded(self):
+        client = self.gateway()
+        order = self.order(total="1000.60")
+        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        # 1001 is exactly what a silent HALF_EVEN conversion of 1000.60 JPY
+        # would compare against; the guard must report the amount instead.
+        client.payment.fetch.return_value = self.gateway_payment(
+            amount=1001, currency="JPY"
+        )
+        message = self.assert_divergence("amount or currency mismatch")
+        self.assertIn(f"order #{order.id}", message.body)
+        self.assertIn("not a whole number of minor units", message.body)
+
 
 @tag("ops")
 class RefundDivergenceTests(ReconcilePaymentsBase):
@@ -1073,7 +1102,7 @@ class ArgumentTests(ReconcilePaymentsBase):
 
     @override_settings(RAZORPAY_KEY_ID=None, RAZORPAY_KEY_SECRET=None)
     def test_missing_credentials_are_refused_before_the_client_is_built(self):
-        with mock.patch("razorpay.Client") as client_class:
+        with mock.patch.object(razorpay, "Client") as client_class:
             with self.assertRaises(CommandError) as caught:
                 self.run_command()
         client_class.assert_not_called()
@@ -1099,12 +1128,12 @@ class ArgumentTests(ReconcilePaymentsBase):
         inside = self.order(
             payment_id="pay_INSIDE",
             gateway_order_id="order_INSIDE",
-            paid_at=datetime(2026, 10, 31, 19, 0, tzinfo=dt_timezone.utc),
+            paid_at=datetime(2026, 10, 31, 19, 0, tzinfo=UTC),
         )
         outside = self.order(
             payment_id="pay_OUTSIDE",
             gateway_order_id="order_OUTSIDE",
-            paid_at=datetime(2026, 10, 31, 17, 0, tzinfo=dt_timezone.utc),
+            paid_at=datetime(2026, 10, 31, 17, 0, tzinfo=UTC),
         )
         client.payment.fetch.side_effect = razorpay.errors.BadRequestError("gone")
         naive_since = datetime(2026, 11, 1, 0, 0)

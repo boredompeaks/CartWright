@@ -11,7 +11,7 @@ export default function ForgotUsernamePage() {
   return (
     <AuthShell title="Forgot username">
       <EmailOnlyForm
-        path="/api/accounts/forgot-username/"
+        path="/api/v1/account/forgot-username/"
         submitLabel="Email me my username"
         pendingLabel="Sending…"
       />

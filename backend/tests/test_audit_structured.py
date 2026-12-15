@@ -17,7 +17,7 @@ from common.audit import (
 from common.models import AuditEvent
 from common.roles import ROLE_ADMIN, ROLE_MARKETING, ROLE_SUPPORT
 from common.testing import ApiTestCase
-from products.models import products
+from products.models import Product
 
 from .test_staff_roles_admin import user_change_post
 
@@ -231,9 +231,9 @@ class ProductApiMutationTests(ApiTestCase):
         )
         self.assertEqual(event.source, AuditEvent.Source.API)
         self.assertEqual(event.actor, self.writer)
-        self.assertEqual(event.detail["model"], "products.products")
+        self.assertEqual(event.detail["model"], "products.product")
         self.assertEqual(
-            event.detail["object_id"], str(products.objects.get(name="Audit Rose").pk)
+            event.detail["object_id"], str(Product.objects.get(name="Audit Rose").pk)
         )
         self.assertEqual(event.detail["object_repr"], "Audit Rose")
         changes = {change["field"]: change for change in event.detail["changes"]}
@@ -295,7 +295,7 @@ class ProductApiMutationTests(ApiTestCase):
         self.assertEqual(event.detail["object_id"], str(product.pk))
         self.assertEqual(event.detail["object_repr"], "Doomed Rose")
         self.assertNotIn("changes", event.detail)
-        self.assertFalse(products.objects.filter(pk=product.pk).exists())
+        self.assertFalse(Product.objects.filter(pk=product.pk).exists())
 
     def test_a_secret_named_field_cannot_enter_the_audit_trail(self):
         product = self.make_product(name="Guarded Rose")
@@ -452,9 +452,14 @@ class SourceDiscriminatorTests(AdminRoleChangeMixin, ApiTestCase):
 
         admin_rows = AuditEvent.objects.filter(source=AuditEvent.Source.ADMIN)
         api_rows = AuditEvent.objects.filter(source=AuditEvent.Source.API)
-        self.assertEqual(admin_rows.count(), 1)
+        # #186 field-aware mirror: the roles twin covers staff_roles only;
+        # the payload's second-precision date_joined differs in
+        # microseconds, so the generic mirror also records that field.
+        # Exactly one roles row, and it is the admin one.
+        self.assertEqual(admin_rows.count(), 2)
         self.assertEqual(api_rows.count(), 1)
-        self.assertEqual(admin_rows.get().event_type, "staff.roles_updated")
+        self.assertEqual(admin_rows.filter(event_type="staff.roles_updated").count(), 1)
+        self.assertEqual(admin_rows.filter(event_type="staff.admin_change").count(), 1)
         self.assertEqual(api_rows.get().event_type, "catalogue.created")
         self.assertFalse(
             AuditEvent.objects.filter(source=AuditEvent.Source.SYSTEM)

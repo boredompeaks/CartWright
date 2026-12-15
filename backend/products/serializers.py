@@ -1,11 +1,13 @@
 from django.db.models import F
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
 from common.money import quantize_money
 from common.permissions import user_has_capability
 
-from .models import ProductVariant, StockMovement, products
+from .models import Product, ProductVariant, StockMovement
 
 
 # task: T-20261120-009 — products may not import orders.serializers.MoneyField
@@ -55,7 +57,7 @@ class ProductSerializer(serializers.ModelSerializer):
     variants = serializers.SerializerMethodField()
 
     class Meta:
-        model = products
+        model = Product
         fields = [
             "id",
             "name",
@@ -86,6 +88,7 @@ class ProductSerializer(serializers.ModelSerializer):
             return variants
         return [variant for variant in variants if variant.is_active]
 
+    @extend_schema_field({"type": "string", "nullable": True})
     def get_price(self, obj):
         if not self._has_variant_rows(obj):
             return _money_string(obj.price)
@@ -93,17 +96,21 @@ class ProductSerializer(serializers.ModelSerializer):
         prices = [price for price in prices if price is not None]
         return _money_string(min(prices)) if prices else None
 
+    @extend_schema_field(OpenApiTypes.INT)
     def get_stock(self, obj):
         if not self._has_variant_rows(obj):
             return obj.stock
         return sum(variant.stock for variant in self._active_variants(obj))
 
+    @extend_schema_field(OpenApiTypes.BOOL)
     def get_in_stock(self, obj):
         return self.get_stock(obj) > 0
 
+    @extend_schema_field(OpenApiTypes.INT)
     def get_variant_count(self, obj):
         return len(self._visible_variants(obj))
 
+    @extend_schema_field(_ProductVariantSerializer(many=True))
     def get_variants(self, obj):
         return _ProductVariantSerializer(self._visible_variants(obj), many=True).data
 
@@ -120,7 +127,7 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
     variants = _ProductVariantSerializer(many=True, required=False, allow_empty=False)
 
     class Meta:
-        model = products
+        model = Product
         fields = [
             "id",
             "name",
@@ -381,7 +388,7 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         # below, which no variant lock covers (#241 gate).
         locked_product = None
         if not opening:
-            locked_product = products.objects.select_for_update().get(pk=product.pk)
+            locked_product = Product.objects.select_for_update().get(pk=product.pk)
         existing = (
             list(product.variants.select_for_update().order_by("id"))
             if not opening
@@ -409,13 +416,13 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
                     # New back-in-stock episode (#241): bump the cycle the
                     # durable enqueue keys on, atomically (a variant-less
                     # product holds no variant locks to serialize this).
-                    products.objects.filter(pk=product.pk).update(
+                    Product.objects.filter(pk=product.pk).update(
                         restock_cycle=F("restock_cycle") + 1
                     )
                     product.refresh_from_db(fields=["restock_cycle"])
-                    products.register_back_in_stock_release(product)
+                    Product.register_back_in_stock_release(product)
                 elif target_stock == 0 and current_stock > 0:
-                    products._rearm_restock_notifications(product)
+                    Product._rearm_restock_notifications(product)
             elif existing:
                 # Constant total: no product-level row (its delta would be
                 # zero), but every variant whose active contribution moved

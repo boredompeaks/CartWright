@@ -71,7 +71,7 @@ export async function trackShipments(
   let res: Response;
   try {
     res = await fetch(
-      `${API_BASE}/api/shipping/track/${encodeURIComponent(
+      `${API_BASE}/api/v1/store/shipping/track/${encodeURIComponent(
         orderNumber.trim(),
       )}/`,
       { method: "GET", headers, credentials: "include" },

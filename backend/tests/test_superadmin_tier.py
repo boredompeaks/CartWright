@@ -414,16 +414,16 @@ class InventoryFulfilmentAuthorityTests(ApiTestCase):
         self.buyer = self.make_user("buyer")
 
     def _order(self, username="buyer", **overrides):
-        fields = dict(
-            user=self.buyer,
-            full_name="Seam Buyer",
-            phone="9999999999",
-            address="1 Test Lane",
-            city="Indore",
-            state="MP",
-            pincode="452001",
-            total_amount=Decimal("750.00"),
-        )
+        fields = {
+            "user": self.buyer,
+            "full_name": "Seam Buyer",
+            "phone": "9999999999",
+            "address": "1 Test Lane",
+            "city": "Indore",
+            "state": "MP",
+            "pincode": "452001",
+            "total_amount": Decimal("750.00"),
+        }
         fields.update(overrides)
         return Order.objects.create(**fields)
 

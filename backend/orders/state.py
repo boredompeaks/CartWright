@@ -10,7 +10,7 @@ and views alike."""
 # ``Callable`` is a runtime import, not typing-only: it appears in the
 # module-level annotation below, evaluated at import. ``TYPE_CHECKING`` gates
 # the model reference so this module stays dependency-free.
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -102,6 +102,70 @@ FULFILMENT_STATUS_CHOICES = [
     ("partially_fulfilled", "Partially fulfilled"),
     ("fulfilled", "Fulfilled"),
 ]
+
+# The fulfilment dimension moves only along a declared edge, mirroring
+# transition_allowed/payment_transition_allowed (self-transitions stay legal
+# for idempotent replays). unfulfilled -> fulfilled is a declared one-step
+# jump, not two steps: every current writer (bulk/manual fulfil, shipment
+# sync, webhook capture) makes it in one save, and partially_fulfilled is
+# the landing value parcel aggregates will use later (#66 slice 2).
+FULFILMENT_ALLOWED_TRANSITIONS = {
+    "unfulfilled": {"partially_fulfilled", "fulfilled"},
+    "partially_fulfilled": {"fulfilled"},
+    "fulfilled": set(),
+}
+
+
+def fulfilment_transition_allowed(old_fulfilment: str, new_fulfilment: str) -> bool:
+    return new_fulfilment == old_fulfilment or new_fulfilment in (
+        FULFILMENT_ALLOWED_TRANSITIONS.get(old_fulfilment, set())
+    )
+
+
+# The parcel states that mean a parcel has left the store, as the fulfilment
+# aggregate reads them. The shipment vocabulary itself is owned by
+# shipping.models; this is the fulfilment READING of it, and a shipping test
+# pins the two together so a new parcel state cannot silently drop out.
+# ``exception`` is deliberately absent: it can precede dispatch (a label that
+# never left) and is not proof the parcel shipped, so it never counts toward
+# fulfilled on its own.
+PARCEL_DISPATCHED_OR_BEYOND = frozenset({"dispatched", "in_transit", "delivered"})
+
+
+def fulfilment_for_parcels(statuses: Iterable[str]) -> str:
+    """The fulfilment dimension an order's parcels imply, by dispatch count.
+
+    No parcel dispatched-or-beyond -> ``unfulfilled``; some but not all ->
+    ``partially_fulfilled``; every parcel -> ``fulfilled``. A split order is
+    therefore never reported fulfilled on its first dispatched parcel. Pure
+    over the given statuses: callers own the read, this owns the aggregate.
+    """
+    statuses = list(statuses)
+    dispatched = sum(1 for status in statuses if status in PARCEL_DISPATCHED_OR_BEYOND)
+    if not dispatched:
+        return "unfulfilled"
+    if dispatched == len(statuses):
+        return "fulfilled"
+    return "partially_fulfilled"
+
+
+# Rank of the fulfilment dimension, derived from the declared choices so the
+# never-regress merge and the edge table cannot disagree about the order.
+FULFILMENT_RANK = {
+    value: rank for rank, (value, _label) in enumerate(FULFILMENT_STATUS_CHOICES)
+}
+
+
+def max_fulfilment(current: str, proposed: str) -> str:
+    """The further-along of two fulfilment values: the dimension never regresses.
+
+    Parcel events arrive out of order (a returned parcel after a dispatched
+    sibling, a replay, a late label), and the save() edge guard refuses a
+    backwards move, so the aggregate is merged with the stored value by rank
+    rather than written raw.
+    """
+    return max((current, proposed), key=lambda value: FULFILMENT_RANK.get(value, -1))
+
 
 # COD needs a marker on the order so the machine can branch its preconditions;
 # prepaid is the store's default behavior.
@@ -217,6 +281,28 @@ CAPTURED_MONEY_PAYMENT_STATUSES = frozenset(
 # unwound. Dropping it would let the inventory guard treat a refunded order as
 # never sold and decrement its stock a second time.
 CAPTURED_SALE_PAYMENT_STATUSES = frozenset(_reachable_payment_values(PAYMENT_CAPTURED))
+
+# The COD values reachable from cod_pending that can still move no further:
+# the cash collected at the door, or refused when the parcel came back.
+# Terminal = no declared outgoing edge, so a future COD edge out of a settled
+# value widens this set instead of stranding it (the coupon-hold exclusion in
+# inventory asks this set, never a restated pair).
+COD_SETTLED_PAYMENT_STATUSES = frozenset(
+    value
+    for value in _reachable_payment_values("cod_pending")
+    if not PAYMENT_ALLOWED_TRANSITIONS.get(value)
+)
+
+# The payment values a refund can land a captured payment on: every target of
+# a declared edge out of the captured closure. DERIVED, NEVER LISTED - the
+# refund seam asks the machine which moves exist (via
+# payment_transition_allowed over this set) rather than restating the pair a
+# new post-capture edge would silently outgrow.
+REFUND_TARGET_PAYMENT_STATUSES = frozenset(
+    target
+    for source in _reachable_payment_values(PAYMENT_CAPTURED)
+    for target in PAYMENT_ALLOWED_TRANSITIONS.get(source, set())
+)
 
 # status_for_payment needs a progression, not a set: one payment value spans
 # several statuses, and the answer is the EARLIEST one it implies.

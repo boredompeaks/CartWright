@@ -9,15 +9,19 @@ ENDPOINTS table so the UAT pass edits one place.
 """
 
 import json
+from datetime import UTC
 from decimal import Decimal
 from types import SimpleNamespace
 
+import requests
 from django.core.cache import cache
 from django.test import TestCase, override_settings
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from orders.models import Order, OrderItem
-from products.models import products
+from products.models import Product
+from shipping import views as shipping_views
 from shipping.checks import _shipping_adapter_check
 from shipping.delhivery import (
     DelhiveryAdapter,
@@ -106,15 +110,15 @@ LABEL_OK = (
 )
 PICKUP_OK = (201, {"pickup_id": 77, "message": "Pickup scheduled"})
 
-DLH_SETTINGS = dict(
-    SHIPPING_PROVIDER_ADAPTERS=["shipping.delhivery.DelhiveryAdapter"],
-    DELHIVERY_TOKEN="token-1",
-    DELHIVERY_CLIENT_NAME="TestClient",
-    DELHIVERY_WEBHOOK_TOKEN="whsec-dlh",
-    DELHIVERY_PICKUP_LOCATION="Warehouse",
-    SHIPPING_PICKUP_ADDRESS={"pincode": "400001"},
-    SHIPPING_PICKUP_NAME="Warehouse",
-)
+DLH_SETTINGS = {
+    "SHIPPING_PROVIDER_ADAPTERS": ["shipping.delhivery.DelhiveryAdapter"],
+    "DELHIVERY_TOKEN": "token-1",
+    "DELHIVERY_CLIENT_NAME": "TestClient",
+    "DELHIVERY_WEBHOOK_TOKEN": "whsec-dlh",
+    "DELHIVERY_PICKUP_LOCATION": "Warehouse",
+    "SHIPPING_PICKUP_ADDRESS": {"pincode": "400001"},
+    "SHIPPING_PICKUP_NAME": "Warehouse",
+}
 
 
 class FakeTransport:
@@ -173,26 +177,26 @@ def make_order(**overrides):
         username=f"dlh-{number.lower()}",
         defaults={"email": f"{number.lower()}@example.com"},
     )
-    fields = dict(
-        user=buyer,
-        order_number=number,
-        full_name="Delh Buyer",
-        phone="9876500011",
-        address="1 Rose Lane",
-        city="Pune",
-        state="Maharashtra",
-        pincode="411001",
-        total_amount=Decimal("1048.99"),
-        status="confirmed",
-        payment_status="cod_pending",
-        payment_method="cod",
-    )
+    fields = {
+        "user": buyer,
+        "order_number": number,
+        "full_name": "Delh Buyer",
+        "phone": "9876500011",
+        "address": "1 Rose Lane",
+        "city": "Pune",
+        "state": "Maharashtra",
+        "pincode": "411001",
+        "total_amount": Decimal("1048.99"),
+        "status": "confirmed",
+        "payment_status": "cod_pending",
+        "payment_method": "cod",
+    }
     fields.update(overrides)
     return Order.objects.create(**fields)
 
 
 def add_item(order, quantity=1, price="1048.99", name="Attar"):
-    product = products.objects.create(
+    product = Product.objects.create(
         name=name, description="desc", price=Decimal(price), size=50, category="attar"
     )
     return OrderItem.objects.create(
@@ -232,9 +236,7 @@ class RequestsTransportTests(TestCase):
 
         response = mock.Mock(status_code=200)
         response.json.return_value = {"ok": True}
-        with mock.patch(
-            "shipping.delhivery.requests.request", return_value=response
-        ) as req:
+        with mock.patch.object(requests, "request", return_value=response) as req:
             status, body = RequestsTransport().request(
                 "POST",
                 "https://x.example/y",
@@ -258,9 +260,7 @@ class RequestsTransportTests(TestCase):
 
         response = mock.Mock(status_code=201)
         response.json.return_value = {"pickup_id": 1}
-        with mock.patch(
-            "shipping.delhivery.requests.request", return_value=response
-        ) as req:
+        with mock.patch.object(requests, "request", return_value=response) as req:
             status, body = RequestsTransport().request(
                 "POST", "https://x.example/y", payload={"a": 1}, timeout=3
             )
@@ -278,7 +278,7 @@ class RequestsTransportTests(TestCase):
         response = mock.Mock(status_code=502)
         response.json.side_effect = ValueError("no json")
         response.text = "bad gateway"
-        with mock.patch("shipping.delhivery.requests.request", return_value=response):
+        with mock.patch.object(requests, "request", return_value=response):
             status, body = RequestsTransport().request("GET", "https://x.example/y")
         self.assertEqual((status, body), (502, "bad gateway"))
 
@@ -289,8 +289,9 @@ class RequestsTransportTests(TestCase):
 
         from shipping.delhivery import RequestsTransport
 
-        with mock.patch(
-            "shipping.delhivery.requests.request",
+        with mock.patch.object(
+            requests,
+            "request",
             side_effect=requests.ConnectionError("down"),
         ):
             with self.assertRaises(ShippingProviderUnavailable) as caught:
@@ -553,20 +554,19 @@ class BookingTests(CacheCleanTestCase):
 
     def test_pickup_slot_resolved_in_warehouse_timezone(self):
         from datetime import datetime
-        from datetime import timezone as dt_tz
         from unittest import mock
 
         # 2026-01-02 06:30 UTC == 12:00 IST at the warehouse (14:30 in
         # Singapore): the 14:00 slot is still today at the warehouse even
         # though the app TIME_ZONE clock already passed it.
-        fixed = datetime(2026, 1, 2, 6, 30, tzinfo=dt_tz.utc)
+        fixed = datetime(2026, 1, 2, 6, 30, tzinfo=UTC)
         transport = FakeTransport([PICKUP_OK, PICKUP_OK])
         adapter = make_adapter(transport)
         with (
             override_settings(
                 DELHIVERY_PICKUP_TIME="14:00:00", TIME_ZONE="Asia/Singapore"
             ),
-            mock.patch("shipping.delhivery.timezone.now", return_value=fixed),
+            mock.patch.object(timezone, "now", return_value=fixed),
         ):
             adapter.generate_pickup()
             ahead = transport.last("/fm/request/new/")["payload"]
@@ -575,7 +575,7 @@ class BookingTests(CacheCleanTestCase):
             override_settings(
                 DELHIVERY_PICKUP_TIME="11:00:00", TIME_ZONE="Asia/Singapore"
             ),
-            mock.patch("shipping.delhivery.timezone.now", return_value=fixed),
+            mock.patch.object(timezone, "now", return_value=fixed),
         ):
             adapter.generate_pickup()
             elapsed = transport.last("/fm/request/new/")["payload"]
@@ -1033,8 +1033,8 @@ class WebhookEndpointTests(CacheCleanTestCase):
             parse_webhook=real_adapter.parse_webhook,
         )
         with override_settings(**DLH_SETTINGS):
-            with mock.patch(
-                "shipping.views.get_adapter_for_code", return_value=spy_adapter
+            with mock.patch.object(
+                shipping_views, "get_adapter_for_code", return_value=spy_adapter
             ):
                 response = self._post(self._payload())
         self.assertEqual(response.status_code, 200)

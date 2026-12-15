@@ -11,12 +11,13 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
-from common.audit import clean_audit_payload
+from common.audit_sanitize import clean_audit_payload
 from common.middleware import (
     NO_REQUEST_ID,
     REQUEST_ID_MAX_LENGTH,
     current_request_id,
 )
+from common.notification_registry import AuditCategory, category_for_event
 from common.querysets import AppendOnlyQuerySet
 
 # Dedicated channel (not __name__) so log tooling can route the trail; pinned
@@ -49,12 +50,9 @@ class AuditEvent(models.Model):
     trigger for direct SQL (see migration ``0013``).
     """
 
-    class Category(models.TextChoices):
-        ORDER = "order", "Order"
-        PAYMENT = "payment", "Payment"
-        AUTH = "auth", "Authentication"
-        CATALOGUE = "catalogue", "Catalogue"
-        STAFF = "staff", "Staff"
+    # The vocabulary lives in the notification-registry leaf so the registry
+    # can derive categories without importing this module; same enum object.
+    Category = AuditCategory
 
     # The surface the mutation arrived through, as a filterable field. ``SYSTEM``
     # means "not attributable", never "admin".
@@ -191,10 +189,8 @@ class AuditEvent(models.Model):
         ``ValueError`` loudly. The detail is sanitized here so no caller can
         bypass the scrubber.
         """
-        # Lazy: notifications imports this module, so the registry lookup
-        # cannot run at import time.
-        from common.notifications import category_for_event
-
+        # The registry leaf derives from the event's prefix without importing
+        # this module, so the lookup is safe at call time.
         category = category_for_event(event_type)
         if category is None:
             raise ValueError(
@@ -344,6 +340,45 @@ class NotificationIntent(models.Model):
 
     def __str__(self):
         return f"{self.created_at:%Y-%m-%d %H:%M:%S} {self.event_type} ({self.status})"
+
+
+class NotificationDrainHeartbeat(models.Model):
+    """Singleton liveness stamp for the notification drain (issue #122 C4).
+
+    Every completed drain pass rewrites this one row; the health probe
+    (``ops.services._notification_pipeline_healthy``) degrades when the stamp
+    is older than five beat ticks, even when the outbox is empty -- a dead
+    worker owing no mail was previously invisible. A database row, not a
+    cache key: with no shared cache configured the default cache is
+    per-process, so a worker's stamp would never reach the web process
+    serving /health/. No row at all means no drain has completed since the
+    heartbeat migration was applied (the fresh-deploy grace case).
+    """
+
+    stamped_at = models.DateTimeField()
+
+    class Meta:
+        verbose_name = "Notification drain heartbeat"
+        verbose_name_plural = "Notification drain heartbeats"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1  # singleton, like ops.SiteSettings
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def stamp(cls, when=None):
+        """Record one completed drain pass at ``when`` (default: now)."""
+        cls.objects.update_or_create(
+            pk=1, defaults={"stamped_at": when or timezone.now()}
+        )
+
+    @classmethod
+    def last_stamped_at(cls):
+        """The last completed drain pass, or None if none has completed."""
+        return cls.objects.values_list("stamped_at", flat=True).first()
+
+    def __str__(self):
+        return f"Notification drain heartbeat {self.stamped_at:%Y-%m-%d %H:%M:%S}"
 
 
 class SavedFilter(models.Model):

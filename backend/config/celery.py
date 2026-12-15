@@ -8,6 +8,7 @@ import os
 
 from celery import Celery
 from celery.signals import beat_init
+from django.conf import settings
 
 # setdefault, not assignment, so an explicit DJANGO_SETTINGS_MODULE override survives.
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
@@ -29,8 +30,6 @@ def install_money_path_beat_schedule(sender, **kwargs):
     adds the money-path entries to that already-constructed scheduler.
     task: T-20261206-005
     """
-    from django.conf import settings
-
     sender.scheduler.update_from_dict(settings.CELERY_BEAT_EXTRA_SCHEDULE)
 
 

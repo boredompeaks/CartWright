@@ -17,7 +17,8 @@ from django.core.validators import validate_email
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Q
 from django.utils import timezone
-from rest_framework import status
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes, throttle_scope
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -26,6 +27,7 @@ from cart.models import Cart
 from cart.services import resolve_cart
 from common.models import AuditEvent
 from common.money import quantize_money
+from config.openapi import ERROR_ENVELOPE_REF
 
 # Checkout mints the lifecycle's stock holds.
 from products.models import ProductVariant, StockReservation
@@ -520,7 +522,7 @@ def _public_unit_price(product, variant=None):
     task: T-20261206-002; #108/#130 slice E
     A line naming a variant is charged that variant's own price — what
     the catalogue shows for the bought variant — never the legacy
-    ``products.price`` column and never another variant's minimum. A
+    ``Product.price`` column and never another variant's minimum. A
     legacy line reads the same active-variant minimum as
     ``ProductSerializer.get_price``. A product with no variant row at all
     is the pre-variant legacy shape and keeps its column price; a variant
@@ -1534,6 +1536,63 @@ def _record_order_trail(user, order, cart_items, coupon, shipping):
     )
 
 
+_CHECKOUT_REQUEST = inline_serializer(
+    name="CheckoutRequest",
+    fields={
+        "full_name": serializers.CharField(),
+        "phone": serializers.CharField(),
+        "address": serializers.CharField(),
+        "city": serializers.CharField(),
+        "state": serializers.CharField(),
+        "pincode": serializers.CharField(),
+        "guest_email": serializers.EmailField(
+            required=False,
+            help_text="Required for an anonymous guest checkout; ignored "
+            "for an authenticated caller.",
+        ),
+        "coupon_code": serializers.CharField(required=False, allow_blank=True),
+        "shipping_method": serializers.CharField(
+            required=False,
+            allow_blank=True,
+            help_text="Delivery option code only, never an amount.",
+        ),
+        "payment_method": serializers.ChoiceField(
+            choices=[PAYMENT_METHOD_PREPAID, PAYMENT_METHOD_COD],
+            required=False,
+            help_text="Absent means prepaid.",
+        ),
+    },
+)
+_APPLY_COUPON_REQUEST = inline_serializer(
+    name="ApplyCouponRequest",
+    fields={
+        "code": serializers.CharField(),
+    },
+)
+
+
+@extend_schema(
+    request=_CHECKOUT_REQUEST,
+    parameters=[
+        OpenApiParameter(
+            name=IDEMPOTENCY_KEY_HEADER,
+            type=str,
+            location=OpenApiParameter.HEADER,
+            required=True,
+            description="Required submission key (max 128 chars); a missing "
+            "or blank key is refused 400, and a retry with the same key "
+            "collapses onto the order it placed.",
+        )
+    ],
+    responses={
+        200: OrderSerializer,
+        201: OrderSerializer,
+        400: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 # AllowAny is deliberate: an anonymous caller is a guest checkout, not DRF's
 # generic 401. An authenticated caller is still scoped to their own orders.
@@ -1543,15 +1602,19 @@ def _record_order_trail(user, order, cart_items, coupon, shipping):
 def create_order(request):
 
     # Same key means the SAME submission; the atomic block dedupes on
-    # (owner, key). Blank means no key: an empty value carries no identity.
-    idempotency_key = (
-        request.headers.get(IDEMPOTENCY_KEY_HEADER) or ""
-    ).strip() or None
+    # (owner, key). The key is REQUIRED at this HTTP entry (#122 C3):
+    # a missing/blank header is a 400 before any order work, so a keyless
+    # request can never create a payable order. The internal dedup
+    # helpers below keep their None branches for direct callers.
+    idempotency_key = (request.headers.get(IDEMPOTENCY_KEY_HEADER) or "").strip()
 
-    if (
-        idempotency_key is not None
-        and len(idempotency_key) > IDEMPOTENCY_KEY_MAX_LENGTH
-    ):
+    if not idempotency_key:
+        return Response(
+            {"error": "Idempotency-Key header is required"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if len(idempotency_key) > IDEMPOTENCY_KEY_MAX_LENGTH:
         return Response(
             {"error": "Idempotency-Key is too long"}, status=status.HTTP_400_BAD_REQUEST
         )
@@ -1877,12 +1940,26 @@ def _create_order_atomically(
     )
 
 
+@extend_schema(
+    auth=[],
+    parameters=[
+        OpenApiParameter(
+            name=GUEST_TOKEN_HEADER,
+            type=str,
+            location=OpenApiParameter.HEADER,
+            required=True,
+            description="The guest token minted at checkout; it is the "
+            "credential, not the order number.",
+        )
+    ],
+    responses={200: OrderSerializer, 404: ERROR_ENVELOPE_REF},
+)
 @api_view(["GET"])
 # Opened deliberately: a guest has no session, so the 256-bit token is the
 # credential and the lookup below only finds the candidate row.
 @permission_classes([AllowAny])
 def guest_order_detail(request, order_number=None):
-    """GET /api/orders/guest/[<order_number>/] — a guest's own order."""
+    """GET /api/v1/store/orders/guest/[<order_number>/] — a guest's own order."""
     token = guest_token(request)
     if not token or len(token) > GUEST_TOKEN_MAX_LENGTH:
         return _guest_lookup_miss()
@@ -1972,6 +2049,14 @@ def coupon_merchandise_discount(coupon, subtotal):
     return min(discount, subtotal)
 
 
+@extend_schema(
+    request=_APPLY_COUPON_REQUEST,
+    responses={
+        200: CouponPreviewSerializer,
+        400: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 # Public: the coupon is validated against the guest's session cart.
 @permission_classes([AllowAny])

@@ -15,7 +15,8 @@ from django.db.models import Prefetch, Q
 from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
-from rest_framework import status, viewsets
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers, status, viewsets
 from rest_framework.decorators import (
     api_view,
     permission_classes,
@@ -46,9 +47,9 @@ from cart.services import merge_session_cart_into_user_cart
 from common import notifications, qr, totp
 from common.models import AuditEvent
 from common.permissions import requires_mfa
+from config.openapi import ERROR_ENVELOPE_REF
 from ops import alerts
-from products.models import ProductVariant
-from products.models import products as Product
+from products.models import Product, ProductVariant
 
 from . import mfa_trust
 from .login_backoff import AccountLoginBackoff, submitted_username
@@ -78,6 +79,32 @@ from .tokens import (
 )
 
 logger = logging.getLogger(__name__)
+
+_MESSAGE_RESPONSE = inline_serializer(
+    name="MessageResponse",
+    fields={"message": serializers.CharField()},
+)
+_ENABLED_RESPONSE = inline_serializer(
+    name="MfaEnabledResponse",
+    fields={"enabled": serializers.BooleanField()},
+)
+_EMAIL_REQUEST = inline_serializer(
+    name="AccountEmailRequest",
+    fields={
+        "email": serializers.EmailField(
+            required=False,
+            help_text="Looked up case-insensitively; the uniform response "
+            "does not reveal whether an account exists.",
+        )
+    },
+)
+_UID_TOKEN_REQUEST = inline_serializer(
+    name="UidTokenRequest",
+    fields={
+        "uid": serializers.CharField(),
+        "token": serializers.CharField(),
+    },
+)
 
 
 def _lock_user_addresses(user):
@@ -263,7 +290,7 @@ class _SelfServiceAccountView(APIView):
 
 
 class AccountEraseView(_SelfServiceAccountView):
-    """POST /api/accounts/account/erase/ — tombstone the CALLER in place.
+    """POST /api/v1/account/account/erase/ — tombstone the CALLER in place.
 
     ``IsAuthenticated`` plus ``request.user`` is the whole authorization
     boundary: ``user``/``id`` fields in the body are ignored, and no query
@@ -280,6 +307,25 @@ class AccountEraseView(_SelfServiceAccountView):
     request surface owns this extra deletion.
     """
 
+    @extend_schema(
+        request=inline_serializer(
+            name="AccountEraseRequest",
+            fields={
+                "reason": serializers.CharField(
+                    required=False,
+                    allow_blank=True,
+                    help_text="Optional reason; identity-bearing reasons are "
+                    "refused (400). Body user/id fields are ignored.",
+                )
+            },
+        ),
+        responses={
+            200: _MESSAGE_RESPONSE,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            409: ERROR_ENVELOPE_REF,
+        },
+    )
     def post(self, request):
         try:
             with transaction.atomic():
@@ -353,7 +399,7 @@ def _export_order(order):
 
 
 class AccountExportView(_SelfServiceAccountView):
-    """GET /api/accounts/account/export/ — the CALLER's own data only.
+    """GET /api/v1/account/account/export/ — the CALLER's own data only.
 
     ``request.user`` scopes every query (profile, addresses, orders); no path
     or query value can select another account's rows. The projection carries
@@ -363,6 +409,103 @@ class AccountExportView(_SelfServiceAccountView):
     gains no accounts-to-orders import edge.
     """
 
+    @extend_schema(
+        responses={
+            200: {
+                "type": "object",
+                "properties": {
+                    "profile": {
+                        "type": "object",
+                        "properties": {
+                            "username": {"type": "string"},
+                            "email": {"type": "string"},
+                            "first_name": {"type": "string"},
+                            "last_name": {"type": "string"},
+                            "date_joined": {
+                                "type": "string",
+                                "format": "date-time",
+                            },
+                        },
+                    },
+                    "addresses": {
+                        "type": "array",
+                        "items": {"$ref": "#/components/schemas/Address"},
+                    },
+                    "orders": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "order_number": {"type": "string"},
+                                "status": {"type": "string"},
+                                "payment_status": {"type": "string"},
+                                "fulfilment_status": {"type": "string"},
+                                "full_name": {"type": "string"},
+                                "phone": {"type": "string"},
+                                "address": {"type": "string"},
+                                "city": {"type": "string"},
+                                "state": {"type": "string"},
+                                "pincode": {"type": "string"},
+                                "currency": {"type": "string"},
+                                "discount_amount": {"type": "string"},
+                                "shipping_amount": {"type": "string"},
+                                "total_amount": {"type": "string"},
+                                "created_at": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                },
+                                "items": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "product_name": {"type": "string"},
+                                            "sku": {"type": "string"},
+                                            "variant_name": {"type": "string"},
+                                            "price": {"type": "string"},
+                                            "quantity": {"type": "integer"},
+                                            "subtotal": {"type": "string"},
+                                            "currency": {"type": "string"},
+                                        },
+                                    },
+                                },
+                                "refunds": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "amount": {"type": "string"},
+                                            "kind": {"type": "string"},
+                                            "status": {"type": "string"},
+                                            "created_at": {
+                                                "type": "string",
+                                                "format": "date-time",
+                                            },
+                                        },
+                                    },
+                                },
+                                "returns": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "status": {"type": "string"},
+                                            "reason_code": {"type": "string"},
+                                            "created_at": {
+                                                "type": "string",
+                                                "format": "date-time",
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+            401: ERROR_ENVELOPE_REF,
+        },
+    )
     def get(self, request):
         user = request.user
         orders = user.orders.prefetch_related(
@@ -456,7 +599,7 @@ class LoginView(TokenObtainPairView):
 
 
 class StorefrontLoginView(LoginView):
-    """POST /api/accounts/storefront/login/ — the CUSTOMER door.
+    """POST /api/v1/account/storefront/login/ — the CUSTOMER door.
 
     Inherited wholesale from LoginView, so the throttle, audit trail and HttpOnly
     refresh cookie are the same code; only the serializer differs — no ``totp``
@@ -665,7 +808,7 @@ class RefreshView(TokenRefreshView):
 class LogoutView(APIView):
     """Secure logout: blacklist the presented refresh token.
 
-    POST /api/accounts/logout/ with a valid access token blacklists the refresh
+    POST /api/v1/account/logout/ with a valid access token blacklists the refresh
     token and clears its HttpOnly cookie, so a stolen token can no longer mint
     access tokens. The cookie is the browser source; an explicit body token works
     for non-browser clients. Authentication is required and 'auth'-throttled.
@@ -674,6 +817,32 @@ class LogoutView(APIView):
     permission_classes = [IsAuthenticated]
     throttle_scope = "auth"
 
+    @extend_schema(
+        request=inline_serializer(
+            name="LogoutRequest",
+            fields={
+                "refresh": serializers.CharField(
+                    required=False,
+                    help_text="Refresh token for non-browser clients; the "
+                    "HttpOnly cookie is the browser source.",
+                )
+            },
+        ),
+        parameters=[
+            OpenApiParameter(
+                name=settings.JWT_REFRESH_COOKIE_NAME,
+                type=str,
+                location=OpenApiParameter.COOKIE,
+                required=False,
+                description="HttpOnly refresh-token cookie (browser source).",
+            )
+        ],
+        responses={
+            200: _MESSAGE_RESPONSE,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+        },
+    )
     def post(self, request):
         raw = request.COOKIES.get(settings.JWT_REFRESH_COOKIE_NAME)
         if not raw and isinstance(request.data, dict):
@@ -776,7 +945,7 @@ def _enforce_access_challenge(request):
             token, max_age=max_age if max_age > 0 else None
         )
     except BadSignature:
-        raise PermissionDenied(CHALLENGE_REFUSAL)
+        raise PermissionDenied(CHALLENGE_REFUSAL) from None
     if payload != CHALLENGE_VALUE:
         raise PermissionDenied(CHALLENGE_REFUSAL)
 
@@ -830,12 +999,37 @@ class _UsernameProbeHardThrottle(SimpleRateThrottle):
         }
 
 
+@extend_schema(
+    request=RegisterSerializer,
+    responses={
+        201: inline_serializer(
+            name="RegisterResponse",
+            fields={
+                "message": serializers.CharField(),
+                "user": inline_serializer(
+                    name="RegisterResponseUser",
+                    fields={
+                        "username": serializers.CharField(),
+                        "email": serializers.EmailField(),
+                    },
+                ),
+                "cart_id": serializers.IntegerField(
+                    required=False,
+                    help_text="Present only when a guest basket merged.",
+                ),
+            },
+        ),
+        400: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 # Public: the account does not exist yet, so there is no credential to present.
 @permission_classes([AllowAny])
 @throttle_scope("register")
 def register(request):
-    """POST /api/accounts/register/ — the access gate.
+    """POST /api/v1/account/register/ — the access gate.
 
     Throttled on its own ``register`` scope and gated by the signed-challenge
     hook when configured. The response carries no numeric ``user.id``: an
@@ -884,6 +1078,34 @@ def register(request):
     return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+@extend_schema(
+    parameters=[
+        OpenApiParameter(
+            name="username",
+            type=str,
+            location=OpenApiParameter.QUERY,
+            required=False,
+        ),
+        OpenApiParameter(
+            name="challenge",
+            type=str,
+            location=OpenApiParameter.QUERY,
+            required=False,
+            description="Fresh single-use signed challenge token; the probe "
+            "fails closed without ACCOUNT_CHALLENGE_SECRET configured.",
+        ),
+    ],
+    responses={
+        200: inline_serializer(
+            name="UsernameAvailableResponse",
+            fields={
+                "available": serializers.BooleanField(),
+                "message": serializers.CharField(),
+            },
+        ),
+        403: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["GET"])
 # Public: availability is asked before the account exists.
 @permission_classes([AllowAny])
@@ -914,6 +1136,10 @@ def username_available(request):
 
 # Token-carrying account mutations (no mail): the 'auth' budget and the entropy
 # of their one-time tokens bound them.
+@extend_schema(
+    request=_UID_TOKEN_REQUEST,
+    responses={200: _MESSAGE_RESPONSE, 400: ERROR_ENVELOPE_REF},
+)
 @api_view(["POST"])
 # Public: the emailed code is the credential this endpoint presents.
 @permission_classes([AllowAny])
@@ -946,6 +1172,13 @@ def verify_email(request):
 
 # The three email-sending recovery endpoints get their own tighter 'recovery'
 # scope: every accepted request sends mail, so the budget is the mail-bomb bound.
+@extend_schema(
+    request=_EMAIL_REQUEST,
+    responses={
+        200: _MESSAGE_RESPONSE,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 # Public: recovery for a caller who cannot sign in yet.
 @permission_classes([AllowAny])
@@ -969,6 +1202,13 @@ def resend_verification(request):
     )
 
 
+@extend_schema(
+    request=_EMAIL_REQUEST,
+    responses={
+        200: _MESSAGE_RESPONSE,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 # Public: recovery starts from a caller with no usable credential.
 @permission_classes([AllowAny])
@@ -995,6 +1235,13 @@ def forgot_username(request):
     )
 
 
+@extend_schema(
+    request=_EMAIL_REQUEST,
+    responses={
+        200: _MESSAGE_RESPONSE,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 # Public: the reset flow starts from a caller who cannot sign in.
 @permission_classes([AllowAny])
@@ -1031,6 +1278,17 @@ def request_password_reset(request):
     )
 
 
+@extend_schema(
+    request=inline_serializer(
+        name="ResetPasswordRequest",
+        fields={
+            "uid": serializers.CharField(),
+            "token": serializers.CharField(),
+            "password": serializers.CharField(),
+        },
+    ),
+    responses={200: _MESSAGE_RESPONSE, 400: ERROR_ENVELOPE_REF},
+)
 @api_view(["POST"])
 # Public: the single-use reset token is the credential being presented.
 @permission_classes([AllowAny])
@@ -1191,7 +1449,7 @@ def _consume_code(device, code):
 
 
 class MFAStatusView(APIView):
-    """GET /api/accounts/mfa/status/ — {enabled} only, never the secret."""
+    """GET /api/v1/account/mfa/status/ — {enabled} only, never the secret."""
 
     permission_classes = [IsMfaRequired]
     # The accounts URLConf wiring guard requires a scope on every route;
@@ -1199,6 +1457,7 @@ class MFAStatusView(APIView):
     # the budget also bounds enabled-state probing).
     throttle_scope = "auth"
 
+    @extend_schema(responses={200: _ENABLED_RESPONSE, 403: ERROR_ENVELOPE_REF})
     def get(self, request):
         return Response({"enabled": TOTPDevice.active_for(request.user) is not None})
 
@@ -1237,16 +1496,50 @@ class MFASetupView(APIView):
     permission_classes = [AllowAny]
     throttle_scope = "auth"
 
+    @extend_schema(
+        request=inline_serializer(
+            name="MfaSetupRequest",
+            fields={
+                "username": serializers.CharField(
+                    required=False,
+                    help_text="Credential-bootstrap path only (anonymous, no "
+                    "active device).",
+                ),
+                "password": serializers.CharField(required=False),
+                "code": serializers.CharField(
+                    required=False,
+                    help_text="TOTP code, required only to re-enroll while a "
+                    "device is already enabled.",
+                ),
+            },
+        ),
+        responses={
+            200: inline_serializer(
+                name="MfaSetupResponse",
+                fields={
+                    "secret": serializers.CharField(),
+                    "otpauth_uri": serializers.CharField(),
+                    "qr_data_uri": serializers.CharField(),
+                },
+            ),
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+        },
+    )
     def post(self, request):
         user, error = _authorize_enrollment(request)
         if error is not None:
             return error
         current = TOTPDevice.objects.filter(user=user).first()
-        if current is not None and current.enabled:
-            if _consume_code(current, _body_value(request, "code")) is None:
-                return Response(
-                    {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
-                )
+        if (
+            current is not None
+            and current.enabled
+            and _consume_code(current, _body_value(request, "code")) is None
+        ):
+            return Response(
+                {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
+            )
         with transaction.atomic():
             # get_or_create retries the IntegrityError; setup always mints a fresh
             # secret, never reuses a stale one.
@@ -1278,7 +1571,7 @@ class MFASetupView(APIView):
 
 
 class MFAConfirmView(APIView):
-    """POST /api/accounts/mfa/confirm/ {code} — verify and enable the device.
+    """POST /api/v1/account/mfa/confirm/ {code} — verify and enable the device.
 
     Shares the setup view's dual trust path: a bootstrapped user still holds no
     JWT, so confirm accepts the same credential proof while no device is active.
@@ -1291,6 +1584,26 @@ class MFAConfirmView(APIView):
     permission_classes = [AllowAny]
     throttle_scope = "auth"
 
+    @extend_schema(
+        request=inline_serializer(
+            name="MfaConfirmRequest",
+            fields={
+                "username": serializers.CharField(
+                    required=False,
+                    help_text="Credential-bootstrap path only (anonymous, no "
+                    "active device).",
+                ),
+                "password": serializers.CharField(required=False),
+                "code": serializers.CharField(),
+            },
+        ),
+        responses={
+            200: _ENABLED_RESPONSE,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+        },
+    )
     def post(self, request):
         user, error = _authorize_enrollment(request)
         if error is not None:
@@ -1325,7 +1638,7 @@ class MFAConfirmView(APIView):
 
 
 class MFADisableView(APIView):
-    """POST /api/accounts/mfa/disable/ {code} — turn MFA off.
+    """POST /api/v1/account/mfa/disable/ {code} — turn MFA off.
 
     Disabling requires a valid code from the enabled device, so a stolen session
     or password alone cannot strip the factor. The row survives (enrollment
@@ -1335,6 +1648,17 @@ class MFADisableView(APIView):
     permission_classes = [IsMfaRequired]
     throttle_scope = "auth"
 
+    @extend_schema(
+        request=inline_serializer(
+            name="MfaCodeRequest",
+            fields={"code": serializers.CharField()},
+        ),
+        responses={
+            200: _ENABLED_RESPONSE,
+            400: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+        },
+    )
     def post(self, request):
         device = TOTPDevice.objects.filter(
             user=request.user, enabled=True, confirmed_at__isnull=False
@@ -1358,7 +1682,7 @@ class MFADisableView(APIView):
 
 
 class MFATrustDeviceView(APIView):
-    """POST /api/accounts/mfa/trust/ {code} — trust THIS device for N days.
+    """POST /api/v1/account/mfa/trust/ {code} — trust THIS device for N days.
 
     SPEC-20-8: the opt-in half of "trust this device for 30 days". It is
     never reached implicitly — the MFA-required user asks for it, from a
@@ -1376,6 +1700,24 @@ class MFATrustDeviceView(APIView):
     permission_classes = [IsMfaRequired]
     throttle_scope = "auth"
 
+    @extend_schema(
+        request=inline_serializer(
+            name="MfaTrustRequest",
+            fields={"code": serializers.CharField()},
+        ),
+        responses={
+            200: inline_serializer(
+                name="MfaTrustResponse",
+                fields={
+                    "trusted": serializers.BooleanField(),
+                    "trusted_until": serializers.DateTimeField(),
+                    "trust_days": serializers.IntegerField(),
+                },
+            ),
+            400: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+        },
+    )
     def post(self, request):
         device = TOTPDevice.active_for(request.user)
         if device is None:

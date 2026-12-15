@@ -12,11 +12,11 @@ from common.admin import RoleAwareModelAdmin
 from common.testing import ApiTestCase
 from orders.models import OrderItem
 from products.models import (
+    Product,
     ProductVariant,
     RestockNotification,
     StockMovement,
     StockReservation,
-    products,
 )
 
 
@@ -32,13 +32,13 @@ class ProductVariantSchemaTests(ApiTestCase):
         self.other_product = self.make_product(name="Oud Royale")
 
     def make_variant(self, product=None, sku="RA-STD-001", **overrides):
-        fields = dict(
-            product=product or self.product,
-            name="Standard 50ml",
-            sku=sku,
-            price=Decimal("449.00"),
-            stock=7,
-        )
+        fields = {
+            "product": product or self.product,
+            "name": "Standard 50ml",
+            "sku": sku,
+            "price": Decimal("449.00"),
+            "stock": 7,
+        }
         fields.update(overrides)
         return ProductVariant.objects.create(**fields)
 
@@ -65,7 +65,7 @@ class ProductVariantSchemaTests(ApiTestCase):
 
     def test_fk_targets_product_with_cascade_and_reverse_accessor(self):
         field = ProductVariant._meta.get_field("product")
-        self.assertIs(field.related_model, products)
+        self.assertIs(field.related_model, Product)
         self.assertIs(field.remote_field.on_delete, models.CASCADE)
 
         variant = self.make_variant()
@@ -116,11 +116,11 @@ class ProductVariantSkuUniquenessTests(ApiTestCase):
         self.other_product = self.make_product(name="Oud Royale")
 
     def make_variant(self, product=None, sku="RA-STD-001", **overrides):
-        fields = dict(
-            product=product or self.product,
-            name="Standard 50ml",
-            sku=sku,
-        )
+        fields = {
+            "product": product or self.product,
+            "name": "Standard 50ml",
+            "sku": sku,
+        }
         fields.update(overrides)
         return ProductVariant.objects.create(**fields)
 
@@ -395,8 +395,9 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         # Finite side effects: the mutant that flips the retry guard would
         # otherwise loop forever on a always-raising mock and time out
         # instead of failing the assertion.
-        with patch(
-            "django.db.models.Model.save",
+        with patch.object(
+            models.Model,
+            "save",
             side_effect=[IntegrityError("some other constraint"), None],
         ) as save_mock:
             with self.assertRaises(IntegrityError):
@@ -410,8 +411,9 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         # advances to the next candidate. Finite side effects keep the mutant
         # that flips this branch from looping forever on the mock.
         self.assertTrue(ProductVariant._meta.get_field("sku").blank)
-        with patch(
-            "django.db.models.Model.save",
+        with patch.object(
+            models.Model,
+            "save",
             side_effect=[
                 IntegrityError("UNIQUE constraint failed: products_productvariant.sku"),
                 None,
@@ -433,7 +435,7 @@ class ProductVariantSkuGenerationRaceTests(TransactionTestCase):
 
         from django.db import OperationalError, close_old_connections
 
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Contended Variant Product",
             description="d",
             price=Decimal("10.00"),

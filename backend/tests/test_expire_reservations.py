@@ -8,7 +8,7 @@ from django.utils import timezone
 import products.management.commands.expire_reservations as sweep_module
 from common.testing import ApiTestCase
 from orders.models import Order
-from products.models import StockMovement, StockReservation, products
+from products.models import Product, StockMovement, StockReservation
 
 
 class SweepHarness(ApiTestCase):
@@ -20,7 +20,10 @@ class SweepHarness(ApiTestCase):
         self.api_login(username, client=client)
         self.seed_session_cart([(product, quantity)], client=client)
         res = client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY=f"expire-hold-{username}",
         )
         self.assertEqual(res.status_code, 201, res.data)
         order = Order.objects.get(pk=res.data["id"])
@@ -145,7 +148,7 @@ class ExpireReservationsCommandTests(SweepHarness):
         raced_order = self.make_hold("alice", raced, quantity=2)
         clean_order = self.make_hold("bob", clean, quantity=1)
 
-        real_manager = products.objects
+        real_manager = Product.objects
         rearmed = False
 
         class RacingManager:
@@ -162,7 +165,7 @@ class ExpireReservationsCommandTests(SweepHarness):
                     )
                 return real_manager.select_for_update().get(**kwargs)
 
-        with patch.object(sweep_module, "products") as shimmed:
+        with patch.object(sweep_module, "Product") as shimmed:
             shimmed.objects = RacingManager()
             call_command("expire_reservations", verbosity=0)
 

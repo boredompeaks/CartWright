@@ -72,7 +72,7 @@ describe("token store", () => {
     expect(refreshed).toBe("access-2");
     expect(tokens.getAccessToken()).toBe("access-2");
     const { init } = calls[0];
-    expect(calls[0].input).toContain("/api/accounts/token/refresh/");
+    expect(calls[0].input).toContain("/api/v1/account/token/refresh/");
     expect(init.method).toBe("POST");
     expect(init.credentials).toBe("include");
     expect(JSON.parse(init.body as string)).toEqual({});

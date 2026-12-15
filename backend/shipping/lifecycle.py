@@ -14,18 +14,20 @@ from django.db.models import F, Q
 from django.utils import timezone
 
 from cart.models import Cart
+from common.models import AuditEvent
 from orders.events import notify_transition
 from orders.inventory import coupon_committed_uses
 from orders.models import Coupon, Order, OrderStatusEvent
 from orders.state import (
     PAYMENT_METHOD_COD,
     TRIGGER_ADMIN_CHANGE_FORM,
-    fulfilment_for_status,
+    fulfilment_for_parcels,
+    max_fulfilment,
     payment_transition_allowed,
     precondition_failures,
     transition_allowed,
 )
-from products.models import ProductVariant, StockMovement, products
+from products.models import Product, ProductVariant, StockMovement
 
 from .models import Shipment, ShipmentEvent, ShippingProvider
 from .parcel import build_parcel
@@ -65,19 +67,37 @@ class OrderSyncResult:
     refusal: str | None = None
 
 
-def _every_parcel_delivered(order_id):
-    """Whether ``order_id`` has parcels and every one of them has arrived.
+def _parcel_statuses(order_id):
+    """Every parcel status for ``order_id``, in one read.
 
-    The order's parcels are the authority, not the row being saved; the
-    caller's ``select_for_update`` on the Order serialises siblings reaching
-    "delivered".
+    The order's parcels are the authority for both gates that need them
+    (delivery completeness and the fulfilment aggregate), so they share one
+    query; the caller's ``select_for_update`` on the Order serialises
+    siblings.
     """
-    statuses = list(
+    return list(
         Shipment.objects.filter(order_id=order_id).values_list("status", flat=True)
     )
+
+
+def _every_parcel_delivered(statuses):
+    """Whether there are parcels and every one of them has arrived."""
     return bool(statuses) and all(
         status == Shipment.Status.DELIVERED for status in statuses
     )
+
+
+def _write_fulfilment(order, fulfilment):
+    """Persist a fulfilment-only move: a parcel aggregate crossed a line.
+
+    No status change happened, so no ``OrderStatusEvent`` is written; the
+    timestamp columns stay status-driven (``fulfilled_at`` is stamped by the
+    status save, not here - flagged as a follow-up on #66).
+    """
+    if fulfilment == order.fulfilment_status:
+        return
+    order.fulfilment_status = fulfilment
+    order.save(update_fields=["fulfilment_status", "updated_at"])
 
 
 def sync_order_status(shipment, *, actor=None):
@@ -86,6 +106,11 @@ def sync_order_status(shipment, *, actor=None):
     Refusals are non-fatal and name the rule that held; "delivered" is gated on
     every parcel having arrived, and the order is locked and compared to the
     live status so replays write no second ``OrderStatusEvent``.
+
+    The fulfilment dimension is the PARCEL aggregate (#66 slice 4), never the
+    legacy status mapping: a split order is partially fulfilled while only
+    some parcels have left and fulfilled once every parcel has, merged with
+    the stored value so no parcel event can regress it.
     """
     target = ORDER_STATUS_FOR_SHIPMENT.get(shipment.status)
     if target is None:
@@ -93,7 +118,15 @@ def sync_order_status(shipment, *, actor=None):
 
     with transaction.atomic():
         order = Order.objects.select_for_update().get(pk=shipment.order_id)
+        parcel_statuses = _parcel_statuses(order.pk)
+        fulfilment = max_fulfilment(
+            order.fulfilment_status, fulfilment_for_parcels(parcel_statuses)
+        )
         if order.status == target:
+            # The status is already there, but a SIBLING parcel may have just
+            # crossed the dispatch line: the aggregate still moves, and - no
+            # status change - no second OrderStatusEvent is written.
+            _write_fulfilment(order, fulfilment)
             return OrderSyncResult()
         if not transition_allowed(order.status, target):
             return OrderSyncResult(
@@ -102,14 +135,16 @@ def sync_order_status(shipment, *, actor=None):
         failures = precondition_failures(order, target)
         if failures:
             return OrderSyncResult(refusal="; ".join(failures))
-        if target == ORDER_DELIVERED and not _every_parcel_delivered(order.pk):
+        if target == ORDER_DELIVERED and not _every_parcel_delivered(parcel_statuses):
+            # The parcel move is a fact even though the order cannot follow
+            # (a sibling has not arrived): record the aggregate it completed,
+            # without a status change or event.
+            _write_fulfilment(order, fulfilment)
             return OrderSyncResult(refusal="not every parcel has been delivered")
 
         previous = order.status
         order.status = target
-        # The fulfilment dimension rides every legal status change; moving
-        # status alone would leave the two out of step.
-        order.fulfilment_status = fulfilment_for_status(target)
+        order.fulfilment_status = fulfilment
         # ``updated_at`` must be listed explicitly: ``auto_now`` is skipped on
         # ``update_fields``, and a transition is a write.
         order.save(update_fields=["status", "fulfilment_status", "updated_at"])
@@ -119,6 +154,36 @@ def sync_order_status(shipment, *, actor=None):
             to_status=target,
             actor=actor,
             trigger=TRIGGER_ADMIN_CHANGE_FORM,
+        )
+        # #186: the ops audit page reads AuditEvent only, so a shipment-
+        # driven order transition (including an unchanged-parcel resave
+        # retrying a previously refused sync) records its event here,
+        # inside the transition transaction, exactly once per move.
+        AuditEvent.record(
+            {
+                "shipped": AuditEvent.EventType.ORDER_SHIPPED,
+                "delivered": AuditEvent.EventType.ORDER_DELIVERED,
+            }[target],
+            actor=actor,
+            order=order,
+            detail={
+                "from_status": previous,
+                "to_status": target,
+                # Only the staff admin save passes an actor; carrier
+                # poll/webhook scans arrive actorless and must not be
+                # attributed to an admin form nobody submitted.
+                "trigger": (
+                    TRIGGER_ADMIN_CHANGE_FORM
+                    if getattr(actor, "is_authenticated", False)
+                    else "carrier_scan"
+                ),
+                "shipment_id": shipment.pk,
+            },
+            source=(
+                AuditEvent.Source.ADMIN
+                if getattr(actor, "is_authenticated", False)
+                else AuditEvent.Source.SYSTEM
+            ),
         )
         notify_transition(order, previous, target)
     return OrderSyncResult(moved_to=target)
@@ -278,7 +343,7 @@ def _restock_cod_rto_intact(shipment, order):
             if variant_id is not None
             else None
         )
-        products.objects.get(pk=product_id).adjust_stock(
+        Product.objects.get(pk=product_id).adjust_stock(
             None,
             quantity,
             StockMovement.Reason.RETURNED,
@@ -386,7 +451,7 @@ def _decrement_cod_sale_stock(order, shipment):
             else None
         )
         try:
-            products.objects.get(pk=product_id).adjust_stock(
+            Product.objects.get(pk=product_id).adjust_stock(
                 None,
                 -quantity,
                 StockMovement.Reason.SALE,

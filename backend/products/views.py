@@ -2,6 +2,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.contrib.admin.models import ADDITION, CHANGE, DELETION
+from django.contrib.postgres.search import TrigramSimilarity
 from django.core.paginator import Paginator
 from django.db import connection, transaction
 from django.db.models import (
@@ -18,7 +19,13 @@ from django.db.models import (
     Sum,
     When,
 )
-from rest_framework import status
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    extend_schema,
+    extend_schema_view,
+    inline_serializer,
+)
+from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
@@ -35,8 +42,9 @@ from common.permissions import (
     HasProductsWriteOrReadOnly,
     user_has_capability,
 )
+from config.openapi import ERROR_ENVELOPE_REF
 
-from .models import ProductVariant, StockMovement, products
+from .models import Product, ProductVariant, StockMovement
 from .serializers import ProductSerializer, _ProductWriteSerializer
 
 
@@ -48,7 +56,7 @@ def _catalogue_queryset():
     variant_rows = ProductVariant.objects.filter(product=OuterRef("pk"))
     active_variant = variant_rows.filter(is_active=True)
     return (
-        products.objects.filter(is_active=True)
+        Product.objects.filter(is_active=True)
         .annotate(_has_variants=Exists(variant_rows))
         .filter(Q(_has_variants=False) | Q(Exists(active_variant)))
         .annotate(
@@ -92,8 +100,6 @@ def _apply_search(queryset, search):
 
 
 def _order_by_relevance(queryset, search):
-    from django.contrib.postgres.search import TrigramSimilarity
-
     # Relevance weights: name 3, category 1, description 1 (SKU excluded:
     # its variant join would fan rows out, so SKU-only hits rank last).
     return queryset.annotate(
@@ -106,7 +112,7 @@ def _order_by_relevance(queryset, search):
 
 
 def _apply_in_stock(queryset):
-    """``products.sellable_stock()`` as a query: active-variant stock sum,
+    """``Product.sellable_stock()`` as a query: active-variant stock sum,
     or the legacy column for a variant-less product. No safety/hold
     subtraction — that is ``available_to_sell``, a different truth."""
     return queryset.annotate(
@@ -117,12 +123,12 @@ def _apply_in_stock(queryset):
     ).filter(_sellable__gt=0)
 
 
-# ``products.size`` is a PositiveBigIntegerField, so its bound is the size bound.
+# ``Product.size`` is a PositiveBigIntegerField, so its bound is the size bound.
 _MAX_SIZE = 9223372036854775807
 
 
 def _parse_size(raw):
-    """Whole-number sizes only: ``size`` matches ``products.size`` or an
+    """Whole-number sizes only: ``size`` matches ``Product.size`` or an
     active variant's integral ``size_value``; fractional values are a 400."""
     # task: PR210-delta1 — list detail: common.errors only envelops
     # list-valued field errors, so a bare string bypassed the envelope.
@@ -206,6 +212,60 @@ def _variants_visible_to(product, staff):
 
 # Writes are staff/capability-gated via permission_classes (never inline
 # is_staff); catalogue reads stay public.
+def _qparam(name, type_=str, required=False, **kwargs):
+    return OpenApiParameter(
+        name=name,
+        type=type_,
+        location=OpenApiParameter.QUERY,
+        required=required,
+        **kwargs,
+    )
+
+
+_PRODUCT_PAGE = inline_serializer(
+    name="ProductPage",
+    fields={
+        "count": serializers.IntegerField(),
+        "total_pages": serializers.IntegerField(),
+        "current_page": serializers.IntegerField(),
+        "next_page": serializers.BooleanField(),
+        "previous_page": serializers.BooleanField(),
+        "results": ProductSerializer(many=True, read_only=True),
+        "facets": serializers.DictField(required=False),
+    },
+)
+
+
+@extend_schema_view(
+    get=extend_schema(
+        parameters=[
+            _qparam("search"),
+            _qparam("category"),
+            _qparam("min_price", description="Decimal lower bound on the from-price."),
+            _qparam("max_price", description="Decimal upper bound on the from-price."),
+            _qparam(
+                "ordering",
+                description="One of price, -price, name, -name, created_at, -created_at.",
+            ),
+            _qparam(
+                "in_stock", description="Only 'true'/'1' filters to sellable rows."
+            ),
+            _qparam("size", description="Whole-number size filter."),
+            _qparam("facets", description="Only '1' adds category/price/size facets."),
+            _qparam("page", type_=int),
+        ],
+        responses={200: _PRODUCT_PAGE, 400: ERROR_ENVELOPE_REF},
+    ),
+    post=extend_schema(
+        request=_ProductWriteSerializer,
+        responses={
+            201: ProductSerializer,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+        },
+    ),
+)
 @api_view(["GET", "POST"])
 @permission_classes([HasProductsWriteOrReadOnly])
 def product_list(request):
@@ -399,19 +459,56 @@ def _save_product_update(request, serializer):
     return product
 
 
+@extend_schema_view(
+    get=extend_schema(
+        responses={
+            200: ProductSerializer,
+            404: ERROR_ENVELOPE_REF,
+        }
+    ),
+    put=extend_schema(
+        request=_ProductWriteSerializer,
+        responses={
+            200: ProductSerializer,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+    patch=extend_schema(
+        request=_ProductWriteSerializer,
+        responses={
+            200: ProductSerializer,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+    delete=extend_schema(
+        responses={
+            204: None,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+            409: ERROR_ENVELOPE_REF,
+        }
+    ),
+)
 @api_view(["GET", "PUT", "PATCH", "DELETE"])
 @permission_classes([HasProductsWriteOrReadOnly])
 def product_detail(request, slug):
 
     try:
-        product = products.objects.prefetch_related(
+        product = Product.objects.prefetch_related(
             Prefetch(
                 "variants",
                 queryset=ProductVariant.objects.order_by("position", "id"),
             )
         ).get(slug=slug)
 
-    except products.DoesNotExist:
+    except Product.DoesNotExist:
         return Response(
             {"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND
         )
@@ -513,6 +610,39 @@ def _object_body(data):
     return data if isinstance(data, dict) else {}
 
 
+_INVENTORY_ADJUST_REQUEST = inline_serializer(
+    name="InventoryAdjustRequest",
+    fields={
+        "product_id": serializers.IntegerField(),
+        "variant_id": serializers.IntegerField(required=False, allow_null=True),
+        "delta": serializers.IntegerField(),
+        "reason": serializers.ChoiceField(choices=list(StockMovement.Reason.values)),
+        "note": serializers.CharField(required=False, allow_blank=True),
+    },
+)
+_INVENTORY_ADJUST_RESPONSE = inline_serializer(
+    name="InventoryAdjustResponse",
+    fields={
+        "movement_id": serializers.IntegerField(),
+        "product_id": serializers.IntegerField(),
+        "delta": serializers.IntegerField(),
+        "stock_after": serializers.IntegerField(),
+        "reason": serializers.CharField(),
+        "note": serializers.CharField(),
+    },
+)
+
+
+@extend_schema(
+    request=_INVENTORY_ADJUST_REQUEST,
+    responses={
+        201: _INVENTORY_ADJUST_RESPONSE,
+        400: ERROR_ENVELOPE_REF,
+        401: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 @permission_classes([HasInventoryAdjust])
 def inventory_adjust(request):
@@ -561,8 +691,8 @@ def inventory_adjust(request):
         )
 
     try:
-        product = products.objects.get(id=product_id)
-    except products.DoesNotExist:
+        product = Product.objects.get(id=product_id)
+    except Product.DoesNotExist:
         return Response(
             {"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND
         )
@@ -573,8 +703,6 @@ def inventory_adjust(request):
     variant = None
     variant_id = body.get("variant_id")
     if variant_id is not None:
-        from .models import ProductVariant
-
         try:
             variant = ProductVariant.objects.get(id=variant_id)
         except (ProductVariant.DoesNotExist, ValueError, TypeError):

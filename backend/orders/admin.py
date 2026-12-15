@@ -34,6 +34,9 @@ from . import refunds as refunds_core
 # The per-transition side-effect contract, shared with the JSON seam.
 from .events import notify_transition
 
+# The committed-uses count the coupon changelist displays (#236).
+from .inventory import coupon_committed_uses
+
 # The order machine lives in orders.state; the return row and its own machine
 # stay here, out of orders.state on purpose (that module is audited and holds
 # the order dimensions only).
@@ -442,7 +445,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 request,
                 f"Order #{obj.pk}: cannot cancel — a captured payment is "
                 f"held against this order. Issue a refund via "
-                f"POST /api/admin/orders/<id>/refund/.",
+                f"POST /api/v1/admin/orders/<id>/refund/.",
                 messages.ERROR,
             )
             return True
@@ -454,7 +457,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 f"Order #{obj.pk}: cannot cancel — a captured payment is "
                 f"queued against this order and has not been applied yet. "
                 f"Wait for the queued capture to settle, then refund via "
-                f"POST /api/admin/orders/<id>/refund/ if needed.",
+                f"POST /api/v1/admin/orders/<id>/refund/ if needed.",
                 messages.ERROR,
             )
             return True
@@ -466,7 +469,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 f"Allowed from '{old}': {allowed}. "
                 + (
                     "Cancelling a paid order needs a refund — issue "
-                    "one via POST /api/admin/orders/<id>/refund/."
+                    "one via POST /api/v1/admin/orders/<id>/refund/."
                     if old in ("confirmed", "shipped", "delivered")
                     else ""
                 ),
@@ -509,9 +512,15 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 obj.refresh_from_db(fields=["payment_status"])
                 if self._status_change_blocked(request, obj, old):
                     return  # abort the save; status unchanged
-        # The fulfilment dimension rides every legal status change; admin never
-        # touches payment_status, which moves only with payment events.
-        obj.fulfilment_status = fulfilment_for_status(obj.status)
+        # The fulfilment dimension rides a STATUS change. A same-status edit
+        # (customer details, notes) must not re-derive it from the legacy map:
+        # since #66 slice 4 a parcel aggregate can leave the row partially
+        # fulfilled, and an unrelated save would promote it to fulfilled.
+        # Manual transitions keep the parcel-less fallback mapping.
+        if not change or old != obj.status:
+            obj.fulfilment_status = fulfilment_for_status(obj.status)
+        else:
+            obj.fulfilment_status = locked.fulfilment_status
         # The transition and its audit row commit together; the explicit block
         # keeps rollback-together local even if a future caller invokes
         # save_model outside the admin's own atomic. Self-transitions are
@@ -832,7 +841,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 request,
                 f"{skipped - queued_skipped} order(s) skipped — paid orders cannot be "
                 f"cancelled (refund them via "
-                f"POST /api/admin/orders/<id>/refund/).",
+                f"POST /api/v1/admin/orders/<id>/refund/).",
                 messages.WARNING,
             )
 
@@ -1045,7 +1054,7 @@ class CouponAdmin(RoleAwareModelAdmin):
         stored = (
             type(obj).objects.filter(pk=obj.pk).values_list(*self.list_editable).first()
         )
-        before = dict(zip(self.list_editable, stored or ()))
+        before = dict(zip(self.list_editable, stored or (), strict=False))
         super().save_model(request, obj, form, change)
         changes = model_field_changes(obj, self.list_editable, before=before)
         if changes:
@@ -1062,8 +1071,6 @@ class CouponAdmin(RoleAwareModelAdmin):
     def usage_display(self, obj):
         # wt38-delta1 (#236): show effective uses (counter + capped COD
         # redemptions) so a limit raise is judged against the truth.
-        from .inventory import coupon_committed_uses
-
         committed = coupon_committed_uses(obj)
         if obj.usage_limit is None:
             return f"{committed} / ∞"
@@ -1071,8 +1078,6 @@ class CouponAdmin(RoleAwareModelAdmin):
 
     @admin.display(description="Validity", ordering="valid_until")
     def validity_state(self, obj):
-        from django.utils import timezone
-
         now = timezone.now()
         if not obj.active:
             return "inactive"
@@ -1607,11 +1612,19 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
             # changes rather than inventing a transition.
             return super().save_model(request, obj, form, change)
 
-        if (
-            old != ReturnRequest.Status.APPROVED
-            and obj.status == ReturnRequest.Status.APPROVED
-            and refund_due_for_return(obj)
-        ):
+        # The due check computes the return gross, which since #114 slice 2
+        # refuses inexact amounts with RefundRefused; surface that through
+        # the same ReturnTransitionRefused channel changeform_view already
+        # turns into an operator message, instead of a 500.
+        try:
+            refund_due = (
+                old != ReturnRequest.Status.APPROVED
+                and obj.status == ReturnRequest.Status.APPROVED
+                and refund_due_for_return(obj)
+            )
+        except refunds_core.RefundRefused as exc:
+            raise ReturnTransitionRefused(exc.message) from exc
+        if refund_due:
             # Approval is the money move now, so it carries the same
             # capability as direct refund issuance; returns.write alone
             # must not become a refund backdoor. The hook checks again at

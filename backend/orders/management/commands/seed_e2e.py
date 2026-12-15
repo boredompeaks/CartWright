@@ -63,7 +63,7 @@ from orders.views.checkout import (
     ORDER_NUMBER_ATTEMPTS,
     _generate_order_number,
 )
-from products.models import products
+from products.models import Product
 from shipping.models import (
     Shipment,
     ShippingMethod,
@@ -471,7 +471,7 @@ def _seed_totp_device(user):
 def _seed_products():
     seeded = []
     for row in TEST_PRODUCTS:
-        product, _ = products.objects.update_or_create(
+        product, _ = Product.objects.update_or_create(
             slug=row["slug"],
             defaults={
                 "name": row["name"],
@@ -682,9 +682,7 @@ def clean():
             user__username=SUPERADMIN_USERNAME,
             idempotency_key__in=[row["idempotency_key"] for row in order_rows],
         ).delete()
-        products.objects.filter(
-            slug__in=[row["slug"] for row in TEST_PRODUCTS]
-        ).delete()
+        Product.objects.filter(slug__in=[row["slug"] for row in TEST_PRODUCTS]).delete()
         Coupon.objects.filter(code__in=[row["code"] for row in TEST_COUPONS]).delete()
         ShippingRate.objects.filter(
             method__code__in=[row["code"] for row in TEST_METHODS]
@@ -860,7 +858,7 @@ class Command(BaseCommand):
             ("dashboard", "admin:index"),
             ("orders", "admin:orders_order_changelist"),
             ("coupons", "admin:orders_coupon_changelist"),
-            ("products", "admin:products_products_changelist"),
+            ("products", "admin:products_product_changelist"),
             ("providers", "admin:shipping_shippingprovider_changelist"),
             ("methods", "admin:shipping_shippingmethod_changelist"),
             ("rates", "admin:shipping_shippingrate_changelist"),

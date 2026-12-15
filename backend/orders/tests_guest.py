@@ -68,6 +68,7 @@ class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code=coupon.code),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="account-e2e-checkout",
         )
 
         self.assertEqual(res.status_code, 201, res.data)
@@ -111,7 +112,9 @@ class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
 
     def test_the_same_client_can_log_in_and_check_out(self):
         # task: T-20261120-007
-        guest = self.guest_post(guest_email=GUEST_EMAIL)
+        guest = self.guest_post(
+            idempotency_key="same-client-guest-checkout", guest_email=GUEST_EMAIL
+        )
         self.assertEqual(guest.status_code, 201, guest.data)
 
         self.make_user("buyer")
@@ -120,7 +123,10 @@ class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
         self.guest.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
 
         ok = self.guest.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="same-client-account-checkout",
         )
 
         self.assertEqual(ok.status_code, 201, ok.data)
@@ -130,13 +136,19 @@ class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
 
     def test_a_refused_guest_submission_does_not_burn_an_order_number(self):
         for _ in range(3):
-            self.assertEqual(self.guest_post().status_code, 400)
+            self.assertEqual(
+                self.guest_post(idempotency_key="refused-guest-checkout").status_code,
+                400,
+            )
 
         self.make_user("buyer")
         self.api_login("buyer")
         self.seed_session_cart([(self.product, 1)])
         res = self.client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="after-refusals-checkout",
         )
 
         self.assertEqual(res.status_code, 201, res.data)
@@ -154,6 +166,7 @@ class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(guest_email="impostor@example.com"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="account-ignores-guest-email",
         )
 
         self.assertEqual(res.status_code, 201, res.data)
@@ -236,22 +249,22 @@ class GuestOrderRowTestBase(GuestCheckoutTestBase):
 
     def make_guest_order(self, quantity=2, email=GUEST_EMAIL, **overrides):
         self._row_seq += 1
-        fields = dict(
-            user=None,
-            guest_email=email,
-            guest_token=f"legacy-guest-token-{self._row_seq:04d}",
-            order_number=f"ORD-2026-8{self._row_seq:05d}",
-            full_name="Guest Buyer",
-            phone="9876543210",
-            address="12 Rose Lane",
-            city="Mumbai",
-            state="Maharashtra",
-            pincode="400001",
-            total_amount=Decimal("1000.00"),
-            discount_amount=Decimal("0.00"),
-            shipping_amount=Decimal("0.00"),
-            status="pending",
-        )
+        fields = {
+            "user": None,
+            "guest_email": email,
+            "guest_token": f"legacy-guest-token-{self._row_seq:04d}",
+            "order_number": f"ORD-2026-8{self._row_seq:05d}",
+            "full_name": "Guest Buyer",
+            "phone": "9876543210",
+            "address": "12 Rose Lane",
+            "city": "Mumbai",
+            "state": "Maharashtra",
+            "pincode": "400001",
+            "total_amount": Decimal("1000.00"),
+            "discount_amount": Decimal("0.00"),
+            "shipping_amount": Decimal("0.00"),
+            "status": "pending",
+        }
         fields.update(overrides)
         order = Order.objects.create(**fields)
         OrderItem.objects.create(
@@ -387,7 +400,10 @@ class GuestOrderLookupTests(GuestOrderRowTestBase):
         self.api_login("buyer")
         self.seed_session_cart([(self.product, 1)])
         res = self.client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="account-order-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
         account_order = Order.objects.get(id=res.data["id"])
@@ -504,7 +520,10 @@ class GuestOrderStaffSurfaceTests(GuestOrderRowTestBase):
         self.api_login("buyer")
         self.seed_session_cart([(self.product, 1)])
         res = self.client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="account-order-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
         order = Order.objects.get(id=res.data["id"])

@@ -58,6 +58,18 @@ class MinorUnitConversionTests(SimpleTestCase):
         # The schema is 2-dp, so a provider amount is stored at that precision.
         self.assertEqual(money.from_minor_units(1000, "KWD"), Decimal("1.00"))
 
+    def test_storage_inexact_minor_amounts_are_refused(self):
+        # 1015 fils is 1.015: a 2-dp column cannot hold it, so it must not be
+        # stored as the misleading rounded 1.02 (nor 1 fils as 0.00).
+        with self.assertRaises(money.StorageInexactError):
+            money.from_minor_units(1015, "KWD")
+        with self.assertRaises(money.StorageInexactError):
+            money.from_minor_units(1, "KWD")
+        # Storage-exact amounts still quantize with the shared HALF_EVEN rule.
+        self.assertEqual(money.from_minor_units(1020, "KWD"), Decimal("1.02"))
+        self.assertEqual(money.from_minor_units(1000, "JPY"), Decimal("1000.00"))
+        self.assertEqual(money.from_minor_units(1000, "INR"), Decimal("10.00"))
+
     def test_four_decimal_amount_scales_by_ten_thousand(self):
         self.assertEqual(money.to_minor_units(Decimal("1.2345"), "CLF"), 12345)
 
@@ -73,6 +85,107 @@ class MinorUnitConversionTests(SimpleTestCase):
             money.to_minor_units(Decimal("1.00"), "XAU")
         with self.assertRaises(money.UnsupportedCurrencyError):
             money.from_minor_units(100, "XAU")
+
+
+class QuantizeMoneyTests(SimpleTestCase):
+    def test_default_and_none_keep_todays_2dp_half_even(self):
+        self.assertEqual(money.quantize_money(Decimal("10.00")), Decimal("10.00"))
+        self.assertEqual(str(money.quantize_money(Decimal("10.00"))), "10.00")
+        self.assertEqual(money.quantize_money(Decimal("0.015")), Decimal("0.02"))
+        self.assertEqual(money.quantize_money(Decimal("0.025"), None), Decimal("0.02"))
+        self.assertEqual(money.quantize_money(Decimal("2.345")), Decimal("2.34"))
+
+    def test_inr_and_other_2dp_currencies_are_unchanged(self):
+        self.assertEqual(
+            money.quantize_money(Decimal("10.00"), "INR"), Decimal("10.00")
+        )
+        self.assertEqual(str(money.quantize_money(Decimal("10.00"), "INR")), "10.00")
+        self.assertEqual(
+            money.quantize_money(Decimal("10.005"), "INR"), Decimal("10.00")
+        )
+        self.assertEqual(
+            money.quantize_money(Decimal("10.00"), "usd"), Decimal("10.00")
+        )
+        self.assertEqual(money.quantize_money(Decimal("0.015"), "INR"), Decimal("0.02"))
+
+    def test_jpy_quantizes_to_zero_decimal_places(self):
+        self.assertEqual(
+            money.quantize_money(Decimal("1000.00"), "JPY"), Decimal("1000")
+        )
+        self.assertEqual(str(money.quantize_money(Decimal("1000.00"), "JPY")), "1000")
+        self.assertEqual(
+            money.quantize_money(Decimal("1000.60"), "JPY"), Decimal("1001")
+        )
+        self.assertEqual(
+            money.quantize_money(Decimal("1000.50"), "JPY"), Decimal("1000")
+        )
+        self.assertEqual(
+            money.quantize_money(Decimal("1001.50"), "JPY"), Decimal("1002")
+        )
+
+    def test_kwd_quantizes_to_three_decimal_places(self):
+        self.assertEqual(
+            money.quantize_money(Decimal("1.005"), "KWD"), Decimal("1.005")
+        )
+        self.assertEqual(str(money.quantize_money(Decimal("1.005"), "KWD")), "1.005")
+        self.assertEqual(
+            money.quantize_money(Decimal("1.000"), "KWD"), Decimal("1.000")
+        )
+        self.assertEqual(str(money.quantize_money(Decimal("1.000"), "KWD")), "1.000")
+        self.assertEqual(
+            money.quantize_money(Decimal("1.0005"), "KWD"), Decimal("1.000")
+        )
+        self.assertEqual(
+            money.quantize_money(Decimal("1.0015"), "KWD"), Decimal("1.002")
+        )
+
+    def test_clf_quantizes_to_four_decimal_places(self):
+        self.assertEqual(
+            money.quantize_money(Decimal("1.23456"), "CLF"), Decimal("1.2346")
+        )
+
+    def test_no_minor_unit_and_unknown_codes_fall_back_to_2dp(self):
+        self.assertEqual(money.quantize_money(Decimal("1.005"), "XAU"), Decimal("1.00"))
+        self.assertEqual(money.quantize_money(Decimal("1.00"), "XAU"), Decimal("1.00"))
+        self.assertEqual(money.quantize_money(Decimal("1.005"), "ZZZ"), Decimal("1.00"))
+        self.assertEqual(money.quantize_money(Decimal("1.005"), ""), Decimal("1.00"))
+
+
+class StorageExactTests(SimpleTestCase):
+    def test_is_storage_exact_is_numeric_2dp_equality(self):
+        self.assertTrue(money.is_storage_exact(Decimal("1.02")))
+        self.assertTrue(money.is_storage_exact(Decimal("1.020")))
+        self.assertTrue(money.is_storage_exact(Decimal("1000.00")))
+        self.assertTrue(money.is_storage_exact(Decimal("1000")))
+        self.assertFalse(money.is_storage_exact(Decimal("1.005")))
+        self.assertFalse(money.is_storage_exact(Decimal("1.001")))
+
+    def test_quantize_for_storage_returns_2dp_storage_form(self):
+        self.assertEqual(money.quantize_for_storage(Decimal("10.00")), Decimal("10.00"))
+        self.assertEqual(
+            str(money.quantize_for_storage(Decimal("10.00"), "INR")), "10.00"
+        )
+        self.assertEqual(
+            money.quantize_for_storage(Decimal("0.015"), "INR"), Decimal("0.02")
+        )
+        self.assertEqual(
+            money.quantize_for_storage(Decimal("1000.00"), "JPY"), Decimal("1000.00")
+        )
+        self.assertEqual(
+            money.quantize_for_storage(Decimal("1.02"), "KWD"), Decimal("1.02")
+        )
+        self.assertEqual(
+            money.quantize_for_storage(Decimal("1.000"), "KWD"), Decimal("1.00")
+        )
+
+    def test_quantize_for_storage_refuses_storage_inexact_amounts(self):
+        with self.assertRaises(money.StorageInexactError):
+            money.quantize_for_storage(Decimal("1.005"), "KWD")
+        with self.assertRaises(money.StorageInexactError):
+            money.quantize_for_storage(Decimal("1.2345"), "CLF")
+        # StorageInexactError is a ValueError so generic handlers catch it.
+        with self.assertRaises(ValueError):
+            money.quantize_for_storage(Decimal("1.005"), "KWD")
 
 
 class CurrencySettingTests(SimpleTestCase):

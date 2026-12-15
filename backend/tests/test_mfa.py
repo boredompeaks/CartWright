@@ -439,9 +439,15 @@ class MfaEnforcementPopulationTests(ApiTestCase):
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("Multi-factor", res.data["details"]["totp"][0])
         self.assertNotIn("access", res.data)
+        # #79 PR4: the enrollment notice names the v1 setup endpoint.
+        notice = res.data["details"]["totp"][0]
+        self.assertIn("/api/v1/account/mfa/setup/", notice)
+        self.assertNotIn("/api/accounts/", notice)
         res = self.admin_login(username)
         self.assertFalse(self.is_logged_in())
         self.assertContains(res, "Multi-factor authentication is mandatory")
+        self.assertContains(res, "/api/v1/account/mfa/setup/")
+        self.assertNotContains(res, "/api/accounts/mfa/setup/")
 
     def test_unenrolled_roles_from_the_widening_are_blocked_at_both_doors(self):
         for role in self.REQUIRED_ROLES:
@@ -2234,8 +2240,11 @@ class TOTPConsumeRaceTests(TransactionTestCase):
             for stale in stale_pair:
 
                 class FakeQS:
+                    def __init__(self, stale=stale):
+                        self._stale = stale
+
                     def first(self):
-                        return stale
+                        return self._stale
 
                 def fake_filter(*args, stale=stale, **kwargs):
                     if kwargs.get("enabled") is False:

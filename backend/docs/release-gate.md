@@ -58,17 +58,28 @@ Evidence: #133 (`backend/tests/test_superuser_takeover.py`
 #61/#62 closed. Block: legacy plaintext is still readable raw —
 `backend/accounts/fields.py:34-37` returns it on read and
 `test_legacy_plaintext_row_readable_and_verifies`
-(`backend/accounts/tests_totp_encryption.py:131`) pins a raw plaintext row
+(`backend/accounts/tests_totp_encryption.py:141`) pins a raw plaintext row
 verifying; `test_raw_column_never_holds_plaintext` covers ORM-written rows
-only. `backfill_totp_encryption` (`test_backfill_command_encrypts_legacy_rows`)
-is manual (rotation/restore runbooks only,
-`backend/docs/runbook-incident-recovery.md:257,291`), not deploy, and the
-documented rotation itself decrypts to plaintext (`migrate accounts 0003`) —
-so a dump after migrate alone can still divulge TOTP secrets. Missing proof:
-raw-column/dump-level sweep after migrate+backfill on a production-shaped
-dump, with backfill in deploy (or equivalent).
+only. S1 evidence (#122 C2): `backfill_totp_encryption` is now deploy-wired —
+`manage backfill_totp_encryption` in `scripts/release.sh` and
+`run_manage backfill_totp_encryption` in `scripts/release-uat.sh`, each
+immediately after `migrate` and before `collectstatic`, as a plain call
+under `set -euo pipefail` (no swallowing), pinned by
+`test_totp_backfill_runs_after_migrate_fail_loud_in_both_release_scripts`
+(`backend/tests/test_deployment_contract.py`). Dump-sweep proof:
+`test_backfill_sweep_leaves_zero_plaintext_and_is_idempotent`
+(`backend/accounts/tests_totp_encryption.py`) seeds a mixed estate (one
+already-encrypted row, two legacy plaintext rows written raw), sweeps the
+whole raw `secret` column — the bytes a dump carries — and asserts 0
+plaintext-shaped rows after the backfill (every row Fernet-shaped and
+decrypting to its original secret), with a rerun leaving every raw value
+byte-identical. Still NOT-MET: the tolerant legacy read stays by design
+(strictening the field is out of scope) and the documented rotation itself
+decrypts to plaintext (`migrate accounts 0003`), so migrate alone can still
+divulge TOTP secrets outside this release path; the owner owns any MET
+call on staging/production-shaped evidence.
 
-Verify: `python backend/manage.py test tests.test_superuser_takeover.SuperuserTakeoverChainTests accounts.tests_totp_encryption accounts.tests_totp_key_rotation`
+Verify: `python backend/manage.py test tests.test_superuser_takeover.SuperuserTakeoverChainTests tests.test_deployment_contract.ReleaseScriptTests accounts.tests_totp_encryption accounts.tests_totp_key_rotation`
 
 ## 3. Checkout/payment determinism — NOT-MET
 
@@ -103,14 +114,24 @@ Evidence: beat scheduling #163 (`backend/tests/test_scheduled_money_sweeps.py`,
 health #156/#194 (`backend/ops/tests.py` `test_health_degraded_when_outbox_row_stale`),
 real backup artifact #128 (`scripts/backup.sh`), restore drill
 (`backend/tests/test_restore_drill.py`
-`test_drill_round_trips_the_test_database_and_cleans_up`). Block: health stays
-`ok` when the pipeline is dead but the outbox is empty
-(`test_health_ok_when_outbox_empty_or_fresh`, `backend/ops/services.py`
-`_notification_pipeline_healthy`) — a dead worker owing no mail is invisible.
-`reconcile_payments` writes nothing (read-only detector).
+`test_drill_round_trips_the_test_database_and_cleans_up`).
+Code (S4, #122 Option A heartbeat liveness): each completed drain pass stamps
+`NotificationDrainHeartbeat` (`backend/common/models.py`,
+`backend/common/notifications.py` `drain_notifications`), and
+`_notification_pipeline_healthy` (`backend/ops/services.py`) degrades on a
+stamp older than five beat ticks even with an empty outbox, with a
+fresh-deploy grace (`NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS`) before the
+first stamp; pins in `backend/ops/tests.py` (`HealthEndpointTests` heartbeat
+cases). `reconcile_payments` writes nothing (read-only detector).
+Block: still NOT-MET — the staging proof below is evidence-needed and not yet
+recorded; in-tree pins are not a substitute for it. Gate wording unchanged
+(owner-owned).
 
 Verify: `python backend/manage.py test tests.test_scheduled_money_sweeps.ExtraScheduleShapeTests tests.test_celery_scheduling.BeatScheduleShapeTests ops.tests tests.test_restore_drill.RestoreDrillSafetyTests`
-plus kill worker+beat on staging with an empty outbox: `/health/` must degrade.
+plus, on staging: kill worker+beat with an empty outbox and record that
+`/health/` degrades (503, `notification_outbox_healthy` false on the staff
+endpoint) once the stamp ages past five beat ticks, then recovers within one
+drain interval after worker+beat restart.
 
 ## 5. Rollout safety — NOT-MET
 

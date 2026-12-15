@@ -14,7 +14,7 @@ from django.db.models import ProtectedError
 from django.test import tag
 
 from common.testing import ApiTestCase
-from products.models import ProductVariant, StockMovement, products
+from products.models import Product, ProductVariant, StockMovement
 
 
 def _staff_with_role(username, role, django_perms=False):
@@ -177,15 +177,15 @@ class StockMovementProtectTests(ApiTestCase):
     def test_product_delete_is_blocked_and_ledger_survives(self):
         with self.assertRaises(ProtectedError):
             self.product.delete()
-        self.assertTrue(products.objects.filter(pk=self.product.pk).exists())
+        self.assertTrue(Product.objects.filter(pk=self.product.pk).exists())
         self.assertEqual(
             StockMovement.objects.filter(product_id=self.product.pk).count(), 1
         )
 
     def test_product_queryset_delete_is_blocked_and_ledger_survives(self):
         with self.assertRaises(ProtectedError):
-            products.objects.filter(pk=self.product.pk).delete()
-        self.assertTrue(products.objects.filter(pk=self.product.pk).exists())
+            Product.objects.filter(pk=self.product.pk).delete()
+        self.assertTrue(Product.objects.filter(pk=self.product.pk).exists())
         self.assertEqual(
             StockMovement.objects.filter(product_id=self.product.pk).count(), 1
         )
@@ -205,7 +205,7 @@ class StockMovementProtectTests(ApiTestCase):
                 "details": {},
             },
         )
-        self.assertTrue(products.objects.filter(pk=self.product.pk).exists())
+        self.assertTrue(Product.objects.filter(pk=self.product.pk).exists())
         self.assertEqual(
             StockMovement.objects.filter(product_id=self.product.pk).count(), 1
         )
@@ -225,7 +225,7 @@ class StockMovementProtectTests(ApiTestCase):
         self.api_login("staff")
         res = self.client.delete(f"/api/products/{bare.slug}/")
         self.assertEqual(res.status_code, 204, getattr(res, "data", res.content))
-        self.assertFalse(products.objects.filter(pk=bare.pk).exists())
+        self.assertFalse(Product.objects.filter(pk=bare.pk).exists())
 
     def test_blind_probe_superuser_variant_admin_still_works(self):
         self.client.force_login(
@@ -289,7 +289,7 @@ class StockMovementProtectTests(ApiTestCase):
         self.assertEqual(res.status_code, 200, res.data)
         self.client.force_login(self.staff)
         res = self.client.post(
-            "/admin/products/products/",
+            "/admin/products/product/",
             {
                 "action": "delist_products",
                 "_selected_action": [str(self.product.pk)],
@@ -306,7 +306,7 @@ class StockMovementProtectTests(ApiTestCase):
     def test_blind_probe_bulk_admin_delete_cannot_erase_ledger(self):
         self.client.force_login(self.staff)
         res = self.client.post(
-            "/admin/products/products/",
+            "/admin/products/product/",
             {
                 "action": "delete_selected",
                 "_selected_action": [str(self.product.pk)],
@@ -314,7 +314,7 @@ class StockMovementProtectTests(ApiTestCase):
             },
         )
         self.assertIn(res.status_code, (200, 302), res.content[:1000])
-        self.assertTrue(products.objects.filter(pk=self.product.pk).exists())
+        self.assertTrue(Product.objects.filter(pk=self.product.pk).exists())
         self.assertEqual(
             StockMovement.objects.filter(product_id=self.product.pk).count(), 1
         )
@@ -330,13 +330,13 @@ class StockMovementProtectTests(ApiTestCase):
     def test_admin_delete_of_product_with_movements_does_not_delete(self):
         self.client.force_login(self.staff)
         res = self.client.post(
-            f"/admin/products/products/{self.product.pk}/delete/",
+            f"/admin/products/product/{self.product.pk}/delete/",
             {"post": "yes"},
         )
         # Django admin renders the protected/cannot-delete page (200) rather
         # than a 500 or a deletion; the row and its ledger must survive.
         self.assertEqual(res.status_code, 200, res.content[:2000])
-        self.assertTrue(products.objects.filter(pk=self.product.pk).exists())
+        self.assertTrue(Product.objects.filter(pk=self.product.pk).exists())
         self.assertEqual(
             StockMovement.objects.filter(product_id=self.product.pk).count(), 1
         )

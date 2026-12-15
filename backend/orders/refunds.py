@@ -68,8 +68,11 @@ from common import notifications
 from common.audit import log_api_action
 from common.models import AuditEvent
 from common.money import (
+    DEFAULT_CURRENCY_EXPONENT,
+    StorageInexactError,
     currency_exponent,
     is_exact_minor_units,
+    quantize_for_storage,
     quantize_money,
     to_minor_units,
 )
@@ -86,6 +89,7 @@ from .provider import (
 from .state import (
     COD_PAYMENT_STATUSES,
     PAYMENT_METHOD_COD,
+    REFUND_TARGET_PAYMENT_STATUSES,
     payment_transition_allowed,
 )
 
@@ -297,24 +301,54 @@ def _transition_refund(
     return updated
 
 
-def _parse_amount(value):
-    """Parse one caller-supplied amount into quantized 2-dp money.
+def _parse_amount(value, currency):
+    """Parse one caller-supplied amount for ``currency`` into storage money.
 
-    A value that is not money, or not a positive finite amount, is a domain
-    refusal (never an arithmetic crash out of the writer).
+    The amount is quantized to the currency's exponent and then to the
+    (10, 2) storage form, and refused unless exact in both: a KWD ``1.005``
+    is a whole number of fils but cannot be stored at 2 dp, and a fractional
+    JPY ``0.60`` is not a whole yen, so either would silently move different
+    money than was asked for. For a 2-dp currency, exponent quantization
+    and storage quantization are the same HALF_EVEN step, so the pinned
+    store rounding (INR ``0.015`` -> ``0.02``) is kept; non-2-dp currencies
+    get no rounding at all. A value that is not money, or not a positive
+    finite amount, is a domain refusal (never an arithmetic crash).
     """
+    code = str(currency or "").strip().upper()
     try:
         # The value is stringified before it is parsed, so a JSON number never
-        # becomes binary-float money, and the quantization happens inside the
-        # guard because a value too large for 2-dp money (or not a number at
-        # all) must be refused, never raise out of the arithmetic.
-        amount = quantize_money(Decimal(str(value)))
+        # becomes binary-float money.
+        parsed = Decimal(str(value))
     except (ArithmeticError, TypeError, ValueError):
-        raise RefundRefused("amount must be a decimal amount", code="invalid")
+        raise RefundRefused("amount must be a decimal amount", code="invalid") from None
     # NaN/Infinity parse as Decimals but are not money, and comparing one
     # raises - so they are refused before any comparison (the is_finite()
     # short-circuit is what makes that safe).
-    if not amount.is_finite() or amount <= Decimal("0.00"):
+    if not parsed.is_finite() or parsed <= Decimal("0"):
+        raise RefundRefused("amount must be a positive decimal amount", code="invalid")
+    exponent = currency_exponent(currency)
+    if exponent is None:
+        raise RefundRefused(f"amount currency {code} has no minor unit", code="invalid")
+    if exponent != DEFAULT_CURRENCY_EXPONENT and not is_exact_minor_units(
+        parsed, currency
+    ):
+        raise RefundRefused(
+            f"Refund of {parsed} {code} is not an exact number of {code} minor units",
+            code="invalid",
+        )
+    try:
+        amount = quantize_for_storage(parsed, currency)
+    except StorageInexactError:
+        raise RefundRefused(
+            f"Refund of {parsed} {code} is not exactly representable in the "
+            "store's 2-decimal money columns",
+            code="invalid",
+        ) from None
+    except (ArithmeticError, TypeError, ValueError):
+        # A value too large for 2-dp money must be refused, never raise out
+        # of the arithmetic.
+        raise RefundRefused("amount must be a decimal amount", code="invalid") from None
+    if amount <= Decimal("0.00"):
         raise RefundRefused("amount must be a positive decimal amount", code="invalid")
     return amount
 
@@ -372,8 +406,8 @@ def reserve_refund(
     with transaction.atomic():
         try:
             order = Order.objects.select_for_update().get(id=order_id)
-        except Order.DoesNotExist:
-            raise RefundRefused("Order not found", code="not_found")
+        except Order.DoesNotExist as error:
+            raise RefundRefused("Order not found", code="not_found") from error
 
         # F3: COD money never touched the gateway - cod_pending captured
         # nothing and cod_collected was cash at the door - so the gateway
@@ -430,7 +464,7 @@ def reserve_refund(
                         "A refund with this idempotency key is already in progress",
                         code="conflict",
                     )
-                if reservation.status == Refund.Status.FAILED:
+                if reservation.status == Refund.Status.FAILED and amount is not None:
                     # Retry in place: the unique index owns this key, so a
                     # second row is not an option. An explicit amount that
                     # disagrees with the stored one is a different request
@@ -440,13 +474,12 @@ def reserve_refund(
                     # issue_refund BEFORE this lock is taken) fetched the
                     # refund from the provider outside the lock and found it
                     # absent; this writer is never called directly in prod.
-                    if amount is not None:
-                        explicit_amount = _parse_amount(amount)
-                        if explicit_amount != quantize_money(reservation.amount):
-                            raise RefundRefused(
-                                "Idempotency-Key was used with a different amount",
-                                code="conflict",
-                            )
+                    explicit_amount = _parse_amount(amount, order.currency)
+                    if explicit_amount != quantize_money(reservation.amount):
+                        raise RefundRefused(
+                            "Idempotency-Key was used with a different amount",
+                            code="conflict",
+                        )
 
         now = timezone.now()
         blocking = Refund.unresolved_attempts(
@@ -485,7 +518,7 @@ def reserve_refund(
         # they are refused before anything is written.
         if not any(
             payment_transition_allowed(order.payment_status, target)
-            for target in ("refunded", "partially_refunded")
+            for target in REFUND_TARGET_PAYMENT_STATUSES
         ):
             raise RefundRefused(
                 f"Order payment is '{order.payment_status}'; "
@@ -520,7 +553,7 @@ def reserve_refund(
             # No amount asked for: the rest of the order's money.
             amount = remaining
         else:
-            amount = _parse_amount(amount)
+            amount = _parse_amount(amount, order.currency)
 
         # The provider moves whole minor units, so an amount that would be
         # rounded (0.60 JPY -> 1 JPY) must be refused: the row would record
@@ -623,7 +656,24 @@ def _run_on_settled(on_settled, receipt):
         )
 
 
-def _audit_expired_reopen_blocked(request, refund, order, detail):
+def _audit_source(surface, request):
+    """AuditEvent source for a refund outcome event (#186/Devin).
+
+    Staff callers map their surface ("API" from the DRF seam, "admin" from
+    admin actions/returns) onto the indexed source; actorless jobs
+    (held-capture auto-refund, reconcile command) and unknown surfaces
+    stay SYSTEM — a staff actor must not be filed as a system event.
+    """
+    actor = getattr(request, "user", None)
+    if actor is None or not getattr(actor, "is_authenticated", False):
+        return AuditEvent.Source.SYSTEM
+    return {
+        "api": AuditEvent.Source.API,
+        "admin": AuditEvent.Source.ADMIN,
+    }.get(str(surface).lower(), AuditEvent.Source.SYSTEM)
+
+
+def _audit_expired_reopen_blocked(request, refund, order, detail, source="system"):
     """Savepoint-guarded audit for a blocked expired-row reopen."""
     try:
         with transaction.atomic():
@@ -637,6 +687,27 @@ def _audit_expired_reopen_blocked(request, refund, order, detail):
     except Exception:
         logger.exception(
             "Failed to record audit trail for blocked refund reopen %s.",
+            refund.pk,
+        )
+    # #186: the audit page reads AuditEvent only, so the LogEntry above is
+    # mirrored here (own savepoint: an audit failure must not disturb the
+    # blocked-reopen outcome the caller is about to raise).
+    try:
+        with transaction.atomic():
+            AuditEvent.record(
+                "payment.refund_reopen_blocked",
+                actor=getattr(request, "user", None),
+                order=order,
+                detail={
+                    "refund_id": refund.pk,
+                    "amount": str(refund.amount),
+                    "detail": detail,
+                },
+                source=_audit_source(source, request),
+            )
+    except Exception:
+        logger.exception(
+            "Failed to record AuditEvent for blocked refund reopen %s.",
             refund.pk,
         )
 
@@ -790,17 +861,19 @@ def _verify_expired_reopen(
     )
     if expired is None:
         return None, False
-    if expired.failure_code == Refund.FailureCode.SETTLE_OVERDRAWN:
+    if (
+        expired.failure_code == Refund.FailureCode.SETTLE_OVERDRAWN
+        and quantize_money(expired.amount) > order.refundable_remaining
+    ):
         # PR193-delta3: still overdrawn stays FAILED quietly (INFO, no fetch).
-        if quantize_money(expired.amount) > order.refundable_remaining:
-            logger.info(
-                "Refund %s settle_overdrawn still exceeds available %s "
-                "for order %s; stays FAILED for a later reconcile.",
-                expired.pk,
-                order.refundable_remaining,
-                order.pk,
-            )
-            return RefundReceipt(refund=expired, order=order, replayed=True), True
+        logger.info(
+            "Refund %s settle_overdrawn still exceeds available %s "
+            "for order %s; stays FAILED for a later reconcile.",
+            expired.pk,
+            order.refundable_remaining,
+            order.pk,
+        )
+        return RefundReceipt(refund=expired, order=order, replayed=True), True
     # Lost-response recovery (#189 Devin): with #168 the webhook echo lands
     # as its own PROCESSED row while this reservation never learned the
     # provider id. A keyless same-amount echo is a candidate only — the
@@ -825,11 +898,11 @@ def _verify_expired_reopen(
         return None, True
     except ProviderUnavailable as exc:
         detail = f"provider refund lookup unavailable ({exc})"
-        _audit_expired_reopen_blocked(request, expired, order, detail)
+        _audit_expired_reopen_blocked(request, expired, order, detail, source)
         raise RefundGatewayError(str(exc)) from exc
     except Exception as exc:
         detail = f"provider refund lookup failed ({type(exc).__name__}: {exc})"
-        _audit_expired_reopen_blocked(request, expired, order, detail)
+        _audit_expired_reopen_blocked(request, expired, order, detail, source)
         raise RefundGatewayError(f"{type(exc).__name__}: {exc}") from exc
 
     gateway_refund_id = record.id or expired.gateway_refund_id or echo_gateway_id
@@ -852,7 +925,7 @@ def _verify_expired_reopen(
         # #183: a caller explicit amount binds the clean settle too, exactly
         # as the locked retry's equality check binds it (reserve_refund).
         if amount is not None:
-            explicit_amount = _parse_amount(amount)
+            explicit_amount = _parse_amount(amount, order.currency)
             if explicit_amount != quantize_money(expired.amount):
                 raise RefundRefused(
                     "Idempotency-Key was used with a different amount",
@@ -871,7 +944,7 @@ def _verify_expired_reopen(
             )
         except _ExpiredRowChanged:
             detail = "the expired row changed concurrently during verification"
-            _audit_expired_reopen_blocked(request, expired, order, detail)
+            _audit_expired_reopen_blocked(request, expired, order, detail, source)
             raise RefundGatewayError(detail) from None
         return receipt, True
 
@@ -895,7 +968,7 @@ def _verify_expired_reopen(
         f"(status {record.status!r}) but does not cleanly bind to the "
         f"expired row"
     )
-    _audit_expired_reopen_blocked(request, expired, order, detail)
+    _audit_expired_reopen_blocked(request, expired, order, detail, source)
     raise RefundGatewayError(detail)
 
 
@@ -996,6 +1069,27 @@ def _execute_reservation(reservation, request, *, source, on_settled):
                     "Failed to record the audit trail for refused refund %s.",
                     refund.pk,
                 )
+            # #186: mirror to the AuditEvent ledger the audit page reads
+            # (own savepoint, same reasoning as the LogEntry above).
+            try:
+                with transaction.atomic():
+                    AuditEvent.record(
+                        "payment.refund_refused",
+                        actor=getattr(request, "user", None),
+                        order=order,
+                        detail={
+                            "refund_id": refund.pk,
+                            "amount": str(amount),
+                            "currency": order.currency,
+                            "failure_code": "provider_refused",
+                        },
+                        source=_audit_source(source, request),
+                    )
+            except Exception:
+                logger.exception(
+                    "Failed to record AuditEvent for refused refund %s.",
+                    refund.pk,
+                )
         # The provider's own text goes to the log; the caller gets the fact
         # and nothing about the provider's internals. The attempt's PENDING
         # row is deliberately left alone: it is what reconciliation reads.
@@ -1039,6 +1133,29 @@ def _execute_reservation(reservation, request, *, source, on_settled):
         except Exception:
             logger.exception(
                 "Failed to record the audit trail for the unknown-outcome refund %s.",
+                refund.pk,
+            )
+        # #186: mirror to the AuditEvent ledger the audit page reads (own
+        # savepoint: an audit failure must not disturb the held reservation).
+        try:
+            with transaction.atomic():
+                AuditEvent.record(
+                    "payment.refund_unknown",
+                    actor=getattr(request, "user", None),
+                    order=order,
+                    detail={
+                        "refund_id": refund.pk,
+                        "amount": str(amount),
+                        "currency": order.currency,
+                        "held_until": (
+                            str(held_until) if held_until is not None else None
+                        ),
+                    },
+                    source=_audit_source(source, request),
+                )
+        except Exception:
+            logger.exception(
+                "Failed to record AuditEvent for the unknown-outcome refund %s.",
                 refund.pk,
             )
         # task: PR193-delta2 -- release only our claim; reserved_until is NOT
@@ -1477,6 +1594,7 @@ def _settle_refund(
                                 "available": str(available),
                                 "failure_code": "settle_overdrawn",
                             },
+                            source=_audit_source(source, request),
                         )
                 except Exception:
                     logger.exception(
@@ -1582,8 +1700,12 @@ def _settle_refund(
         # row. It rides this same transaction. A failed audit INSERT is logged
         # loudly but must not roll back a settlement the provider already
         # made - the money invariant outranks the trail row. A system caller
-        # (the reconciliation command) has no staff actor, so it records its
-        # own AuditEvent instead of a fake LogEntry.
+        # (the reconciliation command, the held-capture auto-refund) has no
+        # staff actor, so it gets no fake LogEntry — but its money move is
+        # still recorded below as an actor-less AuditEvent (#186/Strix LOW:
+        # system-settled refunds must reach the audit page too; the
+        # reconciliation command's separate adopted event stays as the
+        # record of how that settle was found).
         if getattr(request, "user", None) is not None:
             try:
                 # savepoint: audit failure must not roll back the money move
@@ -1603,6 +1725,32 @@ def _settle_refund(
                     refund.pk,
                     gateway_refund_id,
                 )
+        # #186: record on the AuditEvent ledger the audit page reads, for
+        # every caller (actor None when system-driven), exactly once per
+        # settlement (own savepoint, same reasoning as above).
+        try:
+            with transaction.atomic():
+                AuditEvent.record(
+                    AuditEvent.EventType.REFUND_SETTLED,
+                    actor=getattr(request, "user", None),
+                    order=order,
+                    detail={
+                        "refund_id": refund.pk,
+                        "gateway_refund_id": gateway_refund_id,
+                        "amount": str(amount),
+                        "currency": order.currency,
+                        "kind": refund.kind,
+                        "source_surface": source,
+                    },
+                    source=_audit_source(source, request),
+                )
+        except Exception:
+            logger.exception(
+                "Refund %s settled (gateway %s) but its AuditEvent could "
+                "not be written.",
+                refund.pk,
+                gateway_refund_id,
+            )
         # Issue #110 R1/R2: durable refund.settled notification in this same
         # transaction (direct site, not the on-commit lifecycle hook, whose
         # crash window would lose the mail). Intent-first; cannot roll back.

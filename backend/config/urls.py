@@ -29,6 +29,16 @@ from products.views import inventory_adjust
 
 # The v1 mounts reuse the legacy urlconf objects (no view duplication); legacy
 # /api/ paths stay as aliases until the frontend base-URL cutover.
+#
+# REMOVE_BY 2027-06-30 (API 0.2.0; issue #79 cutover PR1): legacy /api/
+# responses carry Deprecation/Sunset headers and every legacy hit is logged
+# for the migration census (common.middleware.LegacyAPIDeprecationMiddleware).
+# The removal PR deletes the legacy mounts below (staff seam + settings/
+# store/account includes) and inverts the dual-mount pins to legacy-404 pins.
+# Sole accepted residual kept mounted after removal: the already-emailed
+# /api/products/restock-unsubscribe/ alias (exempt from the headers).
+# Carrier-webhook legacy spellings stay deprecated-but-serving during the
+# window so the census reveals any externally configured legacy URL.
 
 v1_store_patterns = [
     path("products/", include("products.urls")),

@@ -1,17 +1,24 @@
 from decimal import Decimal
 
+from django.contrib.auth.models import User
 from django.core.paginator import Paginator
 from django.http import JsonResponse
 from django.shortcuts import render
 from django.utils.dateparse import parse_date
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
 from common.models import AuditEvent
 from common.permissions import HasReportsRead, capability_required
+from config.openapi import ERROR_ENVELOPE_REF
+from orders.models import Order
+from products.models import StockMovement
 
 from . import alerts
 from .alerts import check_payment_failure_spike
+from .models import SiteSettings
 from .services import (
     check_stock_alerts,
     get_health,
@@ -74,6 +81,16 @@ def health(request):
     )
 
 
+@extend_schema(
+    description="The full probe payload behind ``reports.read``: a ``status`` "
+    "of ok/degraded, a ``checks`` object, and staff counters (pending "
+    "orders, carts, low/out-of-stock counts and threshold).",
+    responses={
+        200: OpenApiTypes.OBJECT,
+        401: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["GET"])
 @permission_classes([HasReportsRead])
 def health_detail(request):
@@ -90,8 +107,6 @@ def _absolute_media_url(request, file_field):
 
 def api_settings(request):
     """Public store settings consumed by the frontend (contact channels)."""
-    from .models import SiteSettings
-
     row = SiteSettings.load()
     return JsonResponse(
         {
@@ -135,11 +150,6 @@ def dashboard(request):
         f"Sales over time for the last {len(sales_series)} days: "
         f"{sales_total_orders} paid orders, total revenue ₹{sales_total_revenue}"
     )
-
-    from django.contrib.auth.models import User
-
-    from orders.models import Order
-    from products.models import StockMovement
 
     # One batched pk -> username fetch (no N+1); a user that vanishes between
     # get_stats() and here degrades to a dash, never a 500.
@@ -190,10 +200,15 @@ def audit_log(request):
     Filters: ``actor`` (exact username), ``type`` (exact ``event_type`` value),
     ``date`` (``YYYY-MM-DD`` on ``created_at``; malformed/impossible dates are ignored).
 
-    Decision (#186): ``AuditEvent`` is the sole source for this page. Privileged
-    staff actions recorded in Django's ``LogEntry`` trail (admin UI
-    auto-logging and API staff writes) are a separate ledger, intentionally
-    not shown or unioned here.
+    Decision (#186): ``AuditEvent`` is the sole source for this page, and
+    every money/order-state writer feeds it at write time — the refund
+    seam, the admin fulfil/cancel API and Django-admin auto-logging all
+    record their ``AuditEvent`` beside the ``LogEntry`` (the admin mirror
+    in ``common.admin.RoleAwareModelAdmin`` skips writers that already
+    recorded a structured twin, so each action appears exactly once).
+    No read-time union is needed, which keeps the page on the single
+    indexed ledger. ``LogEntry`` rows remain the Django-admin object
+    history, not a second page source.
     The ``-created_at, -id`` ordering is backed by the ``AuditEvent`` Meta
     index ``auditevent_created_id_idx``.
     """
