@@ -28,7 +28,7 @@ jobs:
   release-level:
     runs-on: ubuntu-latest
     steps:
-      # Full history: the checker diffs the PR head against its base SHA.
+      # Full history: the checker diffs the PR head against the base branch.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -42,6 +42,7 @@ jobs:
       - name: Check Release-Level
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
@@ -56,7 +57,10 @@ jobs:
             git show "${BASE_SHA}:${checker}" > "${RUNNER_TEMP}/pr_release_level.py"
             checker="${RUNNER_TEMP}/pr_release_level.py"
           fi
+          # Diff against the base BRANCH, not the event's base SHA: a stale
+          # SHA makes the three-dot diff include commits main gained after
+          # the PR branched, and a docs-only PR then reads as backend work.
           python "$checker" check \
-            --base "$BASE_SHA" \
+            --base "origin/${BASE_REF}" \
             --body-file "${RUNNER_TEMP}/pr-body.md" \
             --labels "$PR_LABELS"
