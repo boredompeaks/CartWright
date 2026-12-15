@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q, Sum
+from django.db.models import Q
 from django.utils import timezone
 
 from common.money import quantize_money
@@ -27,8 +27,10 @@ from .refunds import (
     RefundGatewayError,
     RefundRefused,
     _transition_refund,
+    _unrepresented_reserved_total,
     execute_reserved_refund,
     issue_refund,
+    register_refund_booked_hook,
     reserve_refund,
 )
 from .state import CAPTURED_MONEY_PAYMENT_STATUSES
@@ -133,7 +135,6 @@ def reconcile_held_intent(order):
     no sweep re-enqueues.
     """
     now = timezone.now()
-    active = Q(reserved_until__isnull=True) | Q(reserved_until__gt=now)
     intents = (
         Refund.objects.filter(
             order=order,
@@ -142,18 +143,16 @@ def reconcile_held_intent(order):
             claim_token__isnull=True,
             gateway_attempted_at__isnull=True,
         )
-        .filter(active)
+        .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
         .order_by("pk")
     )
     changed = 0
     for intent in intents:
-        others = quantize_money(
-            Refund.objects.filter(order=order, status=Refund.Status.PENDING)
-            .exclude(pk=intent.pk)
-            .filter(active)
-            .aggregate(total=Sum("amount"))["total"]
-            or Decimal("0.00")
-        )
+        # Pair echo PROCESSED rows with the reservations they represent: an
+        # echo and its still-PENDING reservation are one provider money, and
+        # deducting both would shrink this intent for money already counted
+        # (task: PR299-overreserve2).
+        others = _unrepresented_reserved_total(order, exclude_pks={intent.pk}, now=now)
         available = (
             quantize_money(order.total_amount) - Refund.refunded_total(order) - others
         )
@@ -484,3 +483,7 @@ def reconcile_held_capture_refunds():
 
 def register():
     register_lifecycle_hook(PAYMENT_CAPTURE_HELD, auto_refund_held_capture)
+    # The ledger runs this inside every transaction that books a refund,
+    # under the order lock; registered here so webhooks never imports this
+    # subscriber (task: PR299-overreserve2, import-graph pin).
+    register_refund_booked_hook(reconcile_held_intent)

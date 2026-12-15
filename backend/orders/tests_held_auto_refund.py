@@ -30,6 +30,7 @@ from orders.held_auto_refund import (
     auto_refund_held_capture,
     execute_held_capture_refund,
     reconcile_held_capture_refunds,
+    reconcile_held_intent,
     register,
 )
 from orders.lifecycle import LifecycleEvent
@@ -40,7 +41,7 @@ from orders.provider import (
     ProviderUnavailable,
     RefundRecord,
 )
-from orders.refunds import issue_refund, reserve_refund
+from orders.refunds import execute_reserved_refund, issue_refund, reserve_refund
 from orders.state import precondition_failures
 from orders.tests_webhooks import WEBHOOK_SECRET, WEBHOOK_URL, WebhookTestCase
 from orders.webhooks import _reconcile_bound_refunds
@@ -1186,6 +1187,71 @@ class HeldAutoRefundTests(WebhookTestCase):
         intent.refresh_from_db()
         self.assertEqual(intent.failure_code, "superseded")
         self.assertEqual(Refund.objects.filter(order=order).count(), 3)
+
+
+@tag("orders")
+class ClampPairingTests(WebhookTestCase):
+    """task: PR299-overreserve2 -- an echo and its reservation are one money."""
+
+    def _captured_order(self):
+        order = self.make_pending_order()
+        with transaction.atomic():
+            locked = Order.objects.select_for_update().get(pk=order.pk)
+            locked.payment_status = "captured"
+            locked.razorpay_payment_id = "pay_TEST9"
+            locked.paid_at = timezone.now()
+            locked.save(
+                update_fields=["payment_status", "razorpay_payment_id", "paid_at"]
+            )
+        order.refresh_from_db()
+        return order
+
+    def test_echo_and_its_pending_reservation_are_deducted_once(self):
+        order = self._captured_order()
+        now = timezone.now()
+        live = now + timedelta(hours=1)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="staff partial",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=live,
+            idempotency_key="staff-echo-1",
+        )
+        held = Refund.objects.create(
+            order=order,
+            amount=Decimal("900.50"),
+            reason="Held capture auto-refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PENDING,
+            reserved_until=live,
+            idempotency_key=f"held-capture-{order.pk}-pay_TEST9",
+        )
+        echo = Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="provider echo of the staff refund",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_ECHO1",
+        )
+
+        reconcile_held_intent(order)
+        held.refresh_from_db()
+        self.assertEqual(held.amount, Decimal("900.50"))
+
+        # The pairing leaves no state behind: deleting the echo cannot change
+        # the (never shrunk) intent.
+        echo.delete()
+        reconcile_held_intent(order)
+        held.refresh_from_db()
+        self.assertEqual(held.amount, Decimal("900.50"))
+
+        # And the worker asks for the true remaining, not the double-deducted one.
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            execute_reserved_refund(SimpleNamespace(user=None), refund_id=held.pk)
+        self.assertEqual(CountingAdapter.create_calls()[0][2], 90050)
 
 
 @tag("orders")
