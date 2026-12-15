@@ -4536,6 +4536,52 @@ class BareRefundHealingTests(WebhookTestCase):
             Refund.objects.filter(gateway_refund_id="rfnd_HEAL").count(), 1
         )
 
+    def test_the_refund_drain_counts_and_isolates_failures(self):
+        # Hand-written counts: one booked, one unbound, one poison row; the
+        # poison row must not stop the pass and is named in the log.
+        order, _capture_body, _bare = self._captured_order_with_bare_refund()
+        PaymentEvent.objects.create(
+            event_id="evt_DRAIN_UNBOUND",
+            dedup_key="drain-unbound",
+            event_type="payment.refunded",
+            outcome=PaymentEvent.Outcome.RECORDED,
+            payload={},
+        )
+        PaymentEvent.objects.create(
+            event_id="evt_DRAIN_FAIL",
+            dedup_key="drain-fail",
+            event_type="payment.refunded",
+            gateway_payment_id="pay_FAIL",
+            outcome=PaymentEvent.Outcome.RECORDED,
+            payload={},
+        )
+        from orders import webhooks as webhook_module
+
+        real = webhook_module._reconcile_bound_refunds
+
+        def flaky(payment_id):
+            if payment_id == "pay_FAIL":
+                raise RuntimeError("lock timeout")
+            return real(payment_id)
+
+        out = StringIO()
+        with patch.object(
+            webhook_module, "_reconcile_bound_refunds", side_effect=flaky
+        ):
+            with self.assertLogs("orders.replay", level="ERROR") as logs:
+                call_command("drain_recorded_refunds", stdout=out)
+
+        self.assertEqual(
+            out.getvalue().strip(),
+            "drain_recorded_refunds: examined 3 recorded refund(s); "
+            "booked 1; unbound 1; failed 1.",
+        )
+        self.assertIn(
+            "recorded refund reconcile failed for event evt_DRAIN_FAIL; continuing",
+            "\n".join(logs.output),
+        )
+        self._assert_healed(order)
+
     def test_a_replayed_refund_keeps_one_ledger_row(self):
         order, capture_body, _bare = self._captured_order_with_bare_refund()
         # The capture redelivery is the only durable trigger left: the

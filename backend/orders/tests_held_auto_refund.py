@@ -450,6 +450,124 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(refund.status, Refund.Status.PENDING)
         self.assertEqual(refund.amount, Decimal("1200.50"))
 
+    def _stamped_held_order(self, gateway, username, total="500.00"):
+        user = get_user_model().objects.create_user(
+            username, f"{username}@example.com", "S3cure-Passphrase!"
+        )
+        return Order.objects.create(
+            user=user,
+            full_name="Held Buyer",
+            phone="9876543210",
+            address="12 Heal Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal(total),
+            payment_status="captured",
+            razorpay_payment_id=gateway,
+            razorpay_order_id=f"order_{gateway}",
+            paid_at=timezone.now(),
+            held_for_refund_at=timezone.now(),
+        )
+
+    def test_heal_sweep_continues_past_existing_refused_and_replayed_rows(self):
+        # One pass must reach every stamped order: an existing intent, a
+        # refusal and a replay each continue, never break, the sweep.
+        from io import StringIO
+
+        from orders import held_auto_refund
+        from orders.refunds import RefundRefused
+
+        existing = self._stamped_held_order("pay_HAS1", "held-has")
+        refused = self._stamped_held_order("pay_REF1", "held-refused")
+        replayed = self._stamped_held_order("pay_REP1", "held-replayed")
+        heals = self._stamped_held_order("pay_NEW1", "held-heals")
+        Refund.objects.create(
+            order=existing,
+            amount=Decimal("500.00"),
+            reason="Held capture auto-refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PENDING,
+            idempotency_key=f"held-capture-{existing.pk}-pay_HAS1",
+            reserved_until=timezone.now() + timedelta(hours=1),
+        )
+        real = held_auto_refund._retrying_reserve_held_intent
+        calls = []
+
+        def fake(order_pk, gateway):
+            calls.append((order_pk, gateway))
+            if order_pk == refused.pk:
+                raise RefundRefused("boom", code="conflict")
+            if order_pk == replayed.pk:
+                return SimpleNamespace(replayed=True)
+            return real(order_pk, gateway)
+
+        with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
+            with patch.object(
+                held_auto_refund, "_retrying_reserve_held_intent", side_effect=fake
+            ):
+                with self.assertLogs(
+                    "orders.held_auto_refund", level="CRITICAL"
+                ) as logs:
+                    call_command("reconcile_held_capture_refunds", stdout=StringIO())
+
+        self.assertEqual(
+            calls,
+            [
+                (refused.pk, "pay_REF1"),
+                (replayed.pk, "pay_REP1"),
+                (heals.pk, "pay_NEW1"),
+            ],
+        )
+        self.assertTrue(Refund.objects.filter(order=heals).exists())
+        self.assertEqual(
+            logs.output,
+            [
+                "CRITICAL:orders.held_auto_refund:Held-capture self-heal "
+                f"refused for order {refused.pk}: boom [conflict]"
+            ],
+        )
+
+    def test_heal_generic_failure_logs_traceback_and_continues(self):
+        from io import StringIO
+
+        from orders import held_auto_refund
+
+        broken = self._stamped_held_order("pay_BRK1", "held-broken")
+        heals = self._stamped_held_order("pay_NEW2", "held-heals2")
+        real = held_auto_refund._retrying_reserve_held_intent
+
+        def fake(order_pk, gateway):
+            if order_pk == broken.pk:
+                raise RuntimeError("lock timeout")
+            return real(order_pk, gateway)
+
+        with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
+            with patch.object(
+                held_auto_refund, "_retrying_reserve_held_intent", side_effect=fake
+            ):
+                with self.assertLogs(
+                    "orders.held_auto_refund", level="CRITICAL"
+                ) as logs:
+                    call_command("reconcile_held_capture_refunds", stdout=StringIO())
+
+        self.assertIsNotNone(logs.records[0].exc_info)
+        self.assertTrue(Refund.objects.filter(order=heals).exists())
+
+    def test_heal_skips_a_stamped_order_with_no_payment_reference(self):
+        # An empty gateway reference is not a held intent candidate; the
+        # sweep must not even attempt a reserve (which would log critical).
+        from io import StringIO
+
+        order = self._stamped_held_order("pay_TMP", "held-empty")
+        Order.objects.filter(pk=order.pk).update(razorpay_payment_id="")
+
+        with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
+            with self.assertNoLogs("orders.held_auto_refund", level="CRITICAL"):
+                call_command("reconcile_held_capture_refunds", stdout=StringIO())
+
+        self.assertEqual(Refund.objects.count(), 0)
+
     def test_refused_reserve_still_commits_the_reconciled_refund(self):
         # Devin #299: an existing PENDING intent refuses the reserve, but the
         # reconcile that ran before it must not roll back -- the worker's
@@ -556,6 +674,7 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(audit.order, order)
         self.assertEqual(audit.detail["previous_amount"], "1200.50")
         self.assertEqual(audit.detail["narrowed_amount"], "1000.50")
+        self.assertEqual(audit.detail["reason"], "provider_refused_oversized")
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "refunded")
 
