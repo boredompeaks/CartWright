@@ -304,6 +304,10 @@ old-label rows.
    repo-root `.env` variable, `docker-compose.yml`). Record the row count:
    `TOTPDevice.objects.count()` in `manage.py shell`.
 
+**Warning:** `migrate accounts 0003` unapplies all later accounts migrations (plan shows `Undo Create model WishlistItem`
+for `accounts.0005_wishlistitem`, dropping the wishlist table). Check `migrate --plan accounts 0003` first, take/confirm a dump,
+and after rotation re-apply plain `migrate accounts`, verifying wishlist data is restored from the dump if dropped.
+
 **Procedure**
 
 1. Writes stopped. Snapshot re-verified (§0). No backup from this point until
@@ -342,9 +346,9 @@ After step 4 but before reopening, run the reverse pair in this order,
 switching env between the commands: with `TOTP_ENCRYPTION_KEY` set to the
 NEW key, `manage.py migrate accounts 0003` (decrypts under the new key);
 then set it to the OLD key and run `manage.py migrate accounts 0004`
-(re-encrypts under the old key). Do not set the old key before both
-commands. Restoring the precondition backup (§3a) is
-the fallback; after reopening it would discard writes made under the new
+(re-encrypts under the old key). Do not set the old key until after the
+first command (`migrate accounts 0003`). Restoring the precondition backup
+(§3a) is the fallback; after reopening it would discard writes made under the new
 key, so prefer the reverse pair. **Never** roll back by swapping env alone —
 new-key tokens under the old key raise on every read.
 
