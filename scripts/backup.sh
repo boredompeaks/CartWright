@@ -9,9 +9,10 @@
 # a backup that dies with the container. BACKUP_RETENTION defaults to 7 so
 # `set -u` cannot abort the cadence before the first dump.
 #
-# PREREQUISITE: manage.py backup_db shells out to pg_dump, which the backend
-# image does not ship; backend/docs/deploy-runbook.md ("Backups") has the
-# workaround.
+# PREREQUISITE: manage.py backup_db shells out to pg_dump. The backend image
+# ships the PostgreSQL 18 client tools (backend/Dockerfile); a command run
+# outside the image needs the same client on PATH. Version matching and the
+# no-image fallback are in backend/docs/deploy-runbook.md ("Backups").
 
 set -euo pipefail
 
