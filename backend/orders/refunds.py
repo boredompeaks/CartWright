@@ -1645,8 +1645,12 @@ def _settle_refund(
         # row. It rides this same transaction. A failed audit INSERT is logged
         # loudly but must not roll back a settlement the provider already
         # made - the money invariant outranks the trail row. A system caller
-        # (the reconciliation command) has no staff actor, so it records its
-        # own AuditEvent instead of a fake LogEntry.
+        # (the reconciliation command, the held-capture auto-refund) has no
+        # staff actor, so it gets no fake LogEntry — but its money move is
+        # still recorded below as an actor-less AuditEvent (#186/Strix LOW:
+        # system-settled refunds must reach the audit page too; the
+        # reconciliation command's separate adopted event stays as the
+        # record of how that settle was found).
         if getattr(request, "user", None) is not None:
             try:
                 # savepoint: audit failure must not roll back the money move
@@ -1666,31 +1670,31 @@ def _settle_refund(
                     refund.pk,
                     gateway_refund_id,
                 )
-            # #186: mirror to the AuditEvent ledger the audit page reads, so
-            # a settled refund is visible there exactly once (the system
-            # caller above keeps its own reconcile AuditEvent instead).
-            try:
-                with transaction.atomic():
-                    AuditEvent.record(
-                        AuditEvent.EventType.REFUND_SETTLED,
-                        actor=request.user,
-                        order=order,
-                        detail={
-                            "refund_id": refund.pk,
-                            "gateway_refund_id": gateway_refund_id,
-                            "amount": str(amount),
-                            "currency": order.currency,
-                            "kind": refund.kind,
-                            "source_surface": source,
-                        },
-                    )
-            except Exception:
-                logger.exception(
-                    "Refund %s settled (gateway %s) but its AuditEvent could "
-                    "not be written.",
-                    refund.pk,
-                    gateway_refund_id,
+        # #186: record on the AuditEvent ledger the audit page reads, for
+        # every caller (actor None when system-driven), exactly once per
+        # settlement (own savepoint, same reasoning as above).
+        try:
+            with transaction.atomic():
+                AuditEvent.record(
+                    AuditEvent.EventType.REFUND_SETTLED,
+                    actor=getattr(request, "user", None),
+                    order=order,
+                    detail={
+                        "refund_id": refund.pk,
+                        "gateway_refund_id": gateway_refund_id,
+                        "amount": str(amount),
+                        "currency": order.currency,
+                        "kind": refund.kind,
+                        "source_surface": source,
+                    },
                 )
+        except Exception:
+            logger.exception(
+                "Refund %s settled (gateway %s) but its AuditEvent could "
+                "not be written.",
+                refund.pk,
+                gateway_refund_id,
+            )
         # Issue #110 R1/R2: durable refund.settled notification in this same
         # transaction (direct site, not the on-commit lifecycle hook, whose
         # crash window would lose the mail). Intent-first; cannot roll back.

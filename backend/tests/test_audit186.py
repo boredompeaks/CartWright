@@ -24,6 +24,8 @@ from orders.provider import ProviderUnavailable
 from orders.refunds import (
     RefundGatewayError,
     RefundGatewayRefused,
+    _Reservation,
+    _settle_refund,
     issue_refund,
 )
 
@@ -102,6 +104,40 @@ class Audit186RefundVisibilityTests(ApiTestCase):
         page = self._page_types("?type=refund.settled")
         self.assertEqual(page.context["entries"].paginator.count, 1)
         self.assertContains(page, "rfnd_A186SETTLED")
+
+    def test_system_settled_refund_is_visible_with_no_actor(self):
+        # Strix LOW: the held-capture auto-refund settles with
+        # SimpleNamespace(user=None); its money move must still land a
+        # refund.settled AuditEvent (actor-less), exactly once.
+        from types import SimpleNamespace
+
+        order = self.captured_order()
+        row = Refund.objects.create(
+            order=order,
+            amount=Decimal("100.00"),
+            reason="a186 system",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            actor=self.finance,
+        )
+        receipt = _settle_refund(
+            reservation=_Reservation(
+                refund=row,
+                order=order,
+                remaining=order.refundable_remaining,
+                replayed=False,
+            ),
+            gateway_refund_id="rfnd_A186SYSTEM",
+            request=SimpleNamespace(user=None),
+            source="held_auto_refund",
+            on_settled=None,
+        )
+        self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
+        events = AuditEvent.objects.filter(event_type="refund.settled", order=order)
+        self.assertEqual(events.count(), 1)
+        event = events.get()
+        self.assertIsNone(event.actor)
+        self.assertEqual(event.detail["gateway_refund_id"], "rfnd_A186SYSTEM")
 
     def test_refund_gateway_refused_is_visible_on_the_page(self):
         order = self.captured_order()
