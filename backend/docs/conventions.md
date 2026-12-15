@@ -42,7 +42,7 @@ Rules every change is held to. Much of the tree predates them: when you touch a 
 - Money columns are `DecimalField(max_digits=10, decimal_places=2)`. Use `common/money.py` (`quantize_money`, `quantize_for_storage`, `to_minor_units`/`from_minor_units`); never `float`, and never compare or serialize an unquantized value.
 - Exactness is not best-effort: a value a (10, 2) column cannot hold exactly is refused (`StorageInexactError`), never silently stored as a different amount. The configured currency must be exactly representable; `config.settings` refuses the others at boot.
 - Side-effectful payment, stock and coupon flows run inside `transaction.atomic()` with `select_for_update()` on the rows that gate concurrency.
-- A money-path change is mutation-proven with mutmut before merge. The weekly job (`.github/workflows/mutation-weekly.yml`) is not a PR gate yet (#76), so the evidence belongs in the PR body.
+- A money-path change is mutation-proven with mutmut (pinned in `backend/requirements.lock`) before merge. The weekly job (`.github/workflows/mutation-weekly.yml`) is not a PR gate yet (#76), so the evidence belongs in the PR body.
 - Money tests are literal oracles: expected amounts are hand-written literals, never recomputed from the constant or helper under test - a recomputed oracle agrees with a wrong constant from both sides.
 
 ## Security
@@ -67,7 +67,7 @@ Prose is held to the same standard as code: a number is a claim until a command 
 - Never write a figure you did not measure in this session, and never transcribe one a review handed you - reproduce it or contradict it.
 - Changelog figures are printed, not typed: `scripts/changelog_figures.py floor --task <id>` and `mutation --task <id>`; `check --base <sha>` fails a row with no artifact behind it. `scripts/mutation_evidence.py` replays recorded mutations.
 - `scripts/doc_claims.py` enforces the mechanically decidable half (quoted test names, module paths, file:line references, changelog byte integrity). It judges no prose, but a checkable claim must not pass unlisted.
-- Measure the instrument, not just the reading: cross-check exit codes (`black --quiet` prints nothing while exiting 1) and take counts from the line that reports them.
+- Measure the instrument, not just the reading: cross-check exit codes (a quiet formatter can print nothing while exiting 1) and take counts from the line that reports them.
 - A document cannot count its own occurrences - describe, never tally, your own contents.
 - Edit docs with the editor, never through a shell write. With no `.gitattributes`, a Windows checkout (`core.autocrlf=true`) is CRLF while the committed blob is LF-only, so measure bytes on the blob (`git cat-file blob`), never on the worktree.
 
