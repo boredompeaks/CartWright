@@ -724,6 +724,50 @@ class Audit186DjangoAdminAutoLogTests(ApiTestCase):
         self.assertEqual(event.detail["from_status"], "confirmed")
         self.assertEqual(event.detail["to_status"], "shipped")
         self.assertEqual(event.detail["shipment_id"], shipment.pk)
+        self.assertEqual(event.detail["trigger"], "admin_change_form")
+
+    def test_carrier_scan_sync_is_not_attributed_to_an_admin_form(self):
+        # Devin round 3: actorless syncs (carrier poll/webhook) record
+        # trigger=carrier_scan with SYSTEM source, never admin_change_form.
+        from orders.models import OrderItem
+        from shipping.lifecycle import sync_order_status
+        from shipping.models import Shipment
+
+        buyer = self.make_user("a186-carrier-buyer")
+        order = Order.objects.create(
+            user=buyer,
+            full_name="Seam Buyer",
+            phone="9999999999",
+            address="1 Test Lane",
+            city="Indore",
+            state="MP",
+            pincode="452001",
+            total_amount=Decimal("750.00"),
+            status="confirmed",
+            payment_status="captured",
+        )
+        product = self.make_product(name="Carrier Rose", stock=5)
+        OrderItem.objects.create(
+            order=order,
+            product=product,
+            product_name=product.name,
+            price=product.price,
+            quantity=1,
+            subtotal=product.price,
+        )
+        shipment = Shipment.objects.create(
+            order=order, tracking_number="A186TRK2", status="dispatched"
+        )
+
+        result = sync_order_status(shipment)
+
+        self.assertEqual(result.moved_to, "shipped")
+        events = AuditEvent.objects.filter(event_type="order.shipped", order=order)
+        self.assertEqual(events.count(), 1)
+        event = events.get()
+        self.assertIsNone(event.actor)
+        self.assertEqual(event.source, AuditEvent.Source.SYSTEM)
+        self.assertEqual(event.detail["trigger"], "carrier_scan")
 
     def test_coupon_toggle_with_structured_twin_is_not_doubled(self):
         # CouponAdmin.save_model already writes a structured AuditEvent;

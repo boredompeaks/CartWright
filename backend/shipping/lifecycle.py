@@ -135,7 +135,14 @@ def sync_order_status(shipment, *, actor=None):
             detail={
                 "from_status": previous,
                 "to_status": target,
-                "trigger": TRIGGER_ADMIN_CHANGE_FORM,
+                # Only the staff admin save passes an actor; carrier
+                # poll/webhook scans arrive actorless and must not be
+                # attributed to an admin form nobody submitted.
+                "trigger": (
+                    TRIGGER_ADMIN_CHANGE_FORM
+                    if getattr(actor, "is_authenticated", False)
+                    else "carrier_scan"
+                ),
                 "shipment_id": shipment.pk,
             },
             source=(
