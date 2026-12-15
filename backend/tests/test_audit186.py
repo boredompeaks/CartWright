@@ -91,13 +91,15 @@ class Audit186RefundVisibilityTests(ApiTestCase):
                 amount=Decimal("100.00"),
                 reason="a186 settled",
                 idempotency_key="a186-settled-001",
-                source="test",
+                source="api",
             )
         self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
         events = AuditEvent.objects.filter(event_type="refund.settled", order=order)
         self.assertEqual(events.count(), 1)
         event = events.get()
         self.assertEqual(event.actor, self.finance)
+        # Devin: staff API settles are API-sourced, not SYSTEM.
+        self.assertEqual(event.source, AuditEvent.Source.API)
         self.assertEqual(event.detail["gateway_refund_id"], "rfnd_A186SETTLED")
         self.assertEqual(event.detail["refund_id"], receipt.refund.pk)
         self.assertEqual(event.detail["amount"], "100.00")
@@ -137,6 +139,7 @@ class Audit186RefundVisibilityTests(ApiTestCase):
         self.assertEqual(events.count(), 1)
         event = events.get()
         self.assertIsNone(event.actor)
+        self.assertEqual(event.source, AuditEvent.Source.SYSTEM)
         self.assertEqual(event.detail["gateway_refund_id"], "rfnd_A186SYSTEM")
 
     def test_refund_gateway_refused_is_visible_on_the_page(self):
@@ -266,6 +269,7 @@ class Audit186AdminApiVisibilityTests(ApiTestCase):
         self.assertEqual(events.count(), 1)
         event = events.get()
         self.assertEqual(event.actor, staff)
+        self.assertEqual(event.source, AuditEvent.Source.API)
         self.assertEqual(event.detail["from_status"], "pending")
         self.assertEqual(event.detail["to_status"], "confirmed")
         chief = make_role_user(ROLE_ADMIN, "a186-chief2")
@@ -286,6 +290,7 @@ class Audit186AdminApiVisibilityTests(ApiTestCase):
         self.assertEqual(events.count(), 1)
         event = events.get()
         self.assertEqual(event.actor, staff)
+        self.assertEqual(event.source, AuditEvent.Source.API)
         self.assertEqual(event.detail["from_status"], "pending")
         self.assertEqual(event.detail["to_status"], "cancelled")
         # A replay cancel is a no-op and must not append a second event.
@@ -531,6 +536,95 @@ class Audit186DjangoAdminAutoLogTests(ApiTestCase):
             ).count(),
             1,
         )
+
+    def test_rejected_last_variant_deletion_publishes_no_mirror(self):
+        # Devin BUG: delete mirrors must run only after a successful
+        # delete. The last-variant guard refuses before any deletion, so
+        # no staff.admin_deletion row may appear; a permitted delete of
+        # one of two variants mirrors exactly once.
+        from django.contrib import admin as django_admin
+        from django.core.exceptions import ValidationError
+
+        from products.models import ProductVariant
+
+        chief = make_role_user(ROLE_ADMIN, "a186-delboss")
+        request = RequestFactory().post("/admin/")
+        request.user = chief
+        variant_admin = django_admin.site._registry[ProductVariant]
+        product = self.make_product(name="Del Rose", stock=3)
+        only = product.variants.get()
+        with self.assertRaises(ValidationError):
+            variant_admin.delete_queryset(
+                request, ProductVariant.objects.filter(pk=only.pk)
+            )
+        self.assertTrue(ProductVariant.objects.filter(pk=only.pk).exists())
+        self.assertEqual(
+            AuditEvent.objects.filter(event_type="staff.admin_deletion").count(),
+            0,
+        )
+
+        sibling = self.make_variant(product=product, name="Second", stock=1)
+        variant_admin.delete_queryset(
+            request, ProductVariant.objects.filter(pk=sibling.pk)
+        )
+        self.assertFalse(ProductVariant.objects.filter(pk=sibling.pk).exists())
+        deletions = AuditEvent.objects.filter(event_type="staff.admin_deletion")
+        self.assertEqual(deletions.count(), 1)
+        self.assertEqual(deletions.get().detail["object_id"], str(sibling.pk))
+        self.assertEqual(deletions.get().detail["model"], "products.productvariant")
+
+    def test_unchanged_save_empty_message_publishes_no_mirror(self):
+        # Devin BUG: Django logs an empty change message for an unchanged
+        # save (e.g. SiteSettings untouched). Object history keeps its
+        # entry; the audit page must not invent a change.
+        from django.contrib import admin as django_admin
+        from django.contrib.admin.models import LogEntry
+
+        from ops.models import SiteSettings
+
+        chief = make_role_user(ROLE_ADMIN, "a186-quietboss")
+        request = RequestFactory().post("/admin/")
+        request.user = chief
+        settings_obj = SiteSettings.load()
+        settings_admin = django_admin.site._registry[SiteSettings]
+        settings_admin.log_change(request, settings_obj, [])
+        self.assertTrue(
+            LogEntry.objects.filter(object_id=str(settings_obj.pk), user=chief).exists()
+        )
+        self.assertEqual(
+            AuditEvent.objects.filter(event_type="staff.admin_change").count(),
+            0,
+        )
+
+    def test_confirmation_note_is_redacted_from_mirror_and_log(self):
+        # Devin SEC: free-text staff notes can carry customer contact
+        # details; the mirror (and the INFO log AuditEvent.record writes)
+        # must carry only the action, never the note text.
+        from django.contrib import admin as django_admin
+
+        from shipping.models import ShippingProvider
+
+        finance = make_role_user(ROLE_FINANCE, "a186-noteboss")
+        request = RequestFactory().post("/admin/")
+        request.user = finance
+        provider = ShippingProvider.objects.create(
+            name="Note Carrier", code="note-carrier"
+        )
+        provider_admin = django_admin.site._registry[ShippingProvider]
+        with self.assertLogs("common.audit", level="INFO") as logs:
+            provider_admin.log_change(
+                request,
+                provider,
+                "Bulk action: order cancelled. "
+                "Reason: customer phone 9999999999 unreachable",
+            )
+        mirrors = AuditEvent.objects.filter(event_type="staff.admin_change")
+        self.assertEqual(mirrors.count(), 1)
+        self.assertEqual(
+            mirrors.get().detail["change_message"],
+            "Bulk action: order cancelled. Reason: <redacted>",
+        )
+        self.assertNotIn("9999999999", "\n".join(logs.output))
 
     def test_coupon_toggle_with_structured_twin_is_not_doubled(self):
         # CouponAdmin.save_model already writes a structured AuditEvent;

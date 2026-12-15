@@ -2876,6 +2876,47 @@ class RefundEventTests(WebhookTestCase):
         )
         self.assertEqual(Refund.objects.count(), 1)
 
+    def test_reconciled_currency_omitted_refund_stores_order_scale_amount(self):
+        # Devin BUG: an early refund with no currency is recorded at the
+        # default (INR) scale; reconciling into a KWD (3dp) order must
+        # store the recalculated order-scale amount on the applied event,
+        # not leave the default-scale figure behind.
+        from orders.webhooks import _reconcile_recorded_refunds
+
+        order = self.make_pending_order(
+            total="1000.00", gateway_order="order_A186KWD", gateway_payment=None
+        )
+        order.currency = "KWD"
+        order.payment_status = "captured"
+        order.razorpay_payment_id = "pay_A186KWD"
+        order.save(update_fields=["currency", "payment_status", "razorpay_payment_id"])
+        event = PaymentEvent.objects.create(
+            event_id="evt_REFUND_A186KWD",
+            event_type="payment.refunded",
+            gateway_payment_id="pay_A186KWD",
+            amount=Decimal("1.00"),
+            payload={
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_A186KWD",
+                            "payment_id": "pay_A186KWD",
+                            "amount": 100,
+                            "status": "processed",
+                        }
+                    }
+                }
+            },
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+
+        _reconcile_recorded_refunds(order, "pay_A186KWD")
+
+        event.refresh_from_db()
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.APPLIED)
+        self.assertEqual(event.amount, Decimal("0.10"))
+        self.assertEqual(Refund.objects.get().amount, Decimal("0.10"))
+
     def test_an_early_full_refund_is_never_credited_to_a_later_staff_request(self):
         # The provider refunded the payment in full out-of-band and its
         # webhook arrived before the store bound the payment. The checkout

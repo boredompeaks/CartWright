@@ -211,20 +211,65 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
         return result
 
     def log_deletions(self, request, queryset):
-        # Django calls this before the deletion, so pks are still present.
-        result = super().log_deletions(request, queryset)
-        for obj in queryset:
-            self._mirror_admin_audit(
-                request, obj, "staff.admin_deletion", "deletion", ""
-            )
+        # LogEntry only here: Django calls this BEFORE the deletion, and a
+        # subclass guard (e.g. last-variant) can still refuse the batch in
+        # delete_queryset/delete_model afterwards. Mirroring here would
+        # publish deletion rows for objects that still exist, in an
+        # append-only ledger that cannot correct them (#186/Devin). The
+        # AuditEvent mirrors run after a successful delete instead.
+        return super().log_deletions(request, queryset)
+
+    def delete_model(self, request, obj):
+        snapshot = self._deletion_snapshot(obj)
+        result = super().delete_model(request, obj)
+        self._mirror_admin_deletion(request, snapshot)
         return result
+
+    def delete_queryset(self, request, queryset):
+        snapshots = [self._deletion_snapshot(obj) for obj in queryset]
+        result = super().delete_queryset(request, queryset)
+        for snapshot in snapshots:
+            self._mirror_admin_deletion(request, snapshot)
+        return result
+
+    @staticmethod
+    def _deletion_snapshot(obj):
+        return (obj._meta.label_lower, obj._meta.verbose_name, str(obj.pk))
+
+    def _mirror_admin_deletion(self, request, snapshot):
+        from common.models import AuditEvent
+
+        label, verbose_name, object_id = snapshot
+        try:
+            with transaction.atomic():
+                AuditEvent.record(
+                    "staff.admin_deletion",
+                    actor=request.user,
+                    detail={
+                        "model": label,
+                        "object_id": object_id,
+                        "action": "deletion",
+                        "change_message": "",
+                        "object_repr": f"{verbose_name} #{object_id}",
+                    },
+                    source=AuditEvent.Source.ADMIN,
+                )
+        except Exception:
+            logger.exception(
+                "Failed to mirror admin deletion of %s #%s into AuditEvent",
+                label,
+                object_id,
+            )
 
     def _mirror_admin_audit(self, request, obj, event_type, action, message):
         # Lazy: common.models imports the audit sanitizer; keep the same
         # discipline log_mutation uses to avoid a cycle at import time.
         from common.models import AuditEvent
 
-        if obj.pk is None:
+        if obj.pk is None or not message:
+            # An empty message is Django logging an unchanged save (e.g.
+            # SiteSettings saved untouched): object history keeps its
+            # entry, but the audit page must not invent a change (#186/Devin).
             return
         if obj._meta.label_lower == "orders.order" and action in (
             "addition",
@@ -275,6 +320,17 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
         # LogEntry JSON-encodes it, so the mirror stores the same text.
         if not isinstance(message, str):
             message = json.dumps(message, default=str)
+        else:
+            # Free-text staff messages can carry confirmation notes with
+            # customer contact details; AuditEvent.record mirrors detail
+            # into INFO logs, outside admin-history access checks. Keep
+            # the action, redact the note (#186/Devin SEC).
+            for marker in (" Note:", " Reason:"):
+                if marker in message:
+                    message = (
+                        message.split(marker, 1)[0].rstrip() + marker + " <redacted>"
+                    )
+                    break
         detail = {
             "model": obj._meta.label_lower,
             "object_id": str(obj.pk),

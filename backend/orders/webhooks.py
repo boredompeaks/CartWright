@@ -961,10 +961,13 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
         )
         reconciled = True
         # #186 A2: a reconciled early refund is applied, not still-recorded,
-        # so later binds do not re-upsert and re-enqueue it.
+        # so later binds do not re-upsert and re-enqueue it. The amount is
+        # the order-scale recalculation above (the stored amount may be at
+        # the default scale when the entity omitted currency).
         recorded.order = order
         recorded.outcome = PaymentEvent.Outcome.APPLIED
-        recorded.save(update_fields=["order", "outcome"])
+        recorded.amount = amount
+        recorded.save(update_fields=["order", "outcome", "amount"])
     if reconciled:
         payment_fields = apply_refund_to_payment(order, now=timezone.now())
         if payment_fields:

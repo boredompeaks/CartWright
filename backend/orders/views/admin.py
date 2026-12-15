@@ -237,6 +237,7 @@ def admin_order_fulfill(request, order_id):
                 "to_status": target,
                 "trigger": TRIGGER_ADMIN_API_FULFIL,
             },
+            source=AuditEvent.Source.API,
         )
 
     return Response(
@@ -377,6 +378,7 @@ def admin_order_cancel(request, order_id):
                 "to_status": "cancelled",
                 "trigger": TRIGGER_ADMIN_API_CANCEL,
             },
+            source=AuditEvent.Source.API,
         )
 
     if cod_unpaid_confirmed:

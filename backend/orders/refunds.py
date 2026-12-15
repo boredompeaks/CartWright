@@ -622,7 +622,24 @@ def _run_on_settled(on_settled, receipt):
         )
 
 
-def _audit_expired_reopen_blocked(request, refund, order, detail):
+def _audit_source(surface, request):
+    """AuditEvent source for a refund outcome event (#186/Devin).
+
+    Staff callers map their surface ("API" from the DRF seam, "admin" from
+    admin actions/returns) onto the indexed source; actorless jobs
+    (held-capture auto-refund, reconcile command) and unknown surfaces
+    stay SYSTEM — a staff actor must not be filed as a system event.
+    """
+    actor = getattr(request, "user", None)
+    if actor is None or not getattr(actor, "is_authenticated", False):
+        return AuditEvent.Source.SYSTEM
+    return {
+        "api": AuditEvent.Source.API,
+        "admin": AuditEvent.Source.ADMIN,
+    }.get(str(surface).lower(), AuditEvent.Source.SYSTEM)
+
+
+def _audit_expired_reopen_blocked(request, refund, order, detail, source="system"):
     """Savepoint-guarded audit for a blocked expired-row reopen."""
     try:
         with transaction.atomic():
@@ -652,6 +669,7 @@ def _audit_expired_reopen_blocked(request, refund, order, detail):
                     "amount": str(refund.amount),
                     "detail": detail,
                 },
+                source=_audit_source(source, request),
             )
     except Exception:
         logger.exception(
@@ -846,11 +864,11 @@ def _verify_expired_reopen(
         return None, True
     except ProviderUnavailable as exc:
         detail = f"provider refund lookup unavailable ({exc})"
-        _audit_expired_reopen_blocked(request, expired, order, detail)
+        _audit_expired_reopen_blocked(request, expired, order, detail, source)
         raise RefundGatewayError(str(exc)) from exc
     except Exception as exc:
         detail = f"provider refund lookup failed ({type(exc).__name__}: {exc})"
-        _audit_expired_reopen_blocked(request, expired, order, detail)
+        _audit_expired_reopen_blocked(request, expired, order, detail, source)
         raise RefundGatewayError(f"{type(exc).__name__}: {exc}") from exc
 
     gateway_refund_id = record.id or expired.gateway_refund_id or echo_gateway_id
@@ -892,7 +910,7 @@ def _verify_expired_reopen(
             )
         except _ExpiredRowChanged:
             detail = "the expired row changed concurrently during verification"
-            _audit_expired_reopen_blocked(request, expired, order, detail)
+            _audit_expired_reopen_blocked(request, expired, order, detail, source)
             raise RefundGatewayError(detail) from None
         return receipt, True
 
@@ -916,7 +934,7 @@ def _verify_expired_reopen(
         f"(status {record.status!r}) but does not cleanly bind to the "
         f"expired row"
     )
-    _audit_expired_reopen_blocked(request, expired, order, detail)
+    _audit_expired_reopen_blocked(request, expired, order, detail, source)
     raise RefundGatewayError(detail)
 
 
@@ -1031,6 +1049,7 @@ def _execute_reservation(reservation, request, *, source, on_settled):
                             "currency": order.currency,
                             "failure_code": "provider_refused",
                         },
+                        source=_audit_source(source, request),
                     )
             except Exception:
                 logger.exception(
@@ -1098,6 +1117,7 @@ def _execute_reservation(reservation, request, *, source, on_settled):
                             str(held_until) if held_until is not None else None
                         ),
                     },
+                    source=_audit_source(source, request),
                 )
         except Exception:
             logger.exception(
@@ -1540,6 +1560,7 @@ def _settle_refund(
                                 "available": str(available),
                                 "failure_code": "settle_overdrawn",
                             },
+                            source=_audit_source(source, request),
                         )
                 except Exception:
                     logger.exception(
@@ -1687,6 +1708,7 @@ def _settle_refund(
                         "kind": refund.kind,
                         "source_surface": source,
                     },
+                    source=_audit_source(source, request),
                 )
         except Exception:
             logger.exception(
