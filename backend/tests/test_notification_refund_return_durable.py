@@ -25,6 +25,7 @@ from django.utils import timezone
 from common import notifications
 from common.models import AuditEvent, NotificationIntent, NotificationOutbox
 from common.testing import ApiTestCase
+from ops import alerts
 from orders.events import notify_transition
 from orders.models import Order, Refund, ReturnRequest
 from orders.refunds import _Reservation, _settle_refund
@@ -294,7 +295,7 @@ class DurableIntentReplayTests(ApiTestCase):
             self.assertEqual(row.attempts, 1)
             self.assertTrue(row.last_error.startswith("NotificationPayloadError:"))
         self.assertEqual(NotificationOutbox.objects.count(), 0)
-        with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+        with mock.patch.object(alerts, "notify_background_job_failure") as alert:
             results = [
                 notifications.replay_pending_notification_intents() for _ in range(3)
             ]
@@ -342,7 +343,7 @@ class DurableIntentReplayTests(ApiTestCase):
                 AuditEvent.EventType.ORDER_PAID,
                 {"order": order, "note": "z" * 201},
             )
-            with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+            with mock.patch.object(alerts, "notify_background_job_failure") as alert:
                 with self.captureOnCommitCallbacks(execute=True):
                     result = notifications.replay_pending_notification_intents()
             self.assertEqual(result.dead, 1)
@@ -405,7 +406,7 @@ class DurableIntentReplayTests(ApiTestCase):
         with mock.patch.object(
             notifications, "enqueue", side_effect=RuntimeError("still down")
         ) as enqueue:
-            with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+            with mock.patch.object(alerts, "notify_background_job_failure") as alert:
                 with self.captureOnCommitCallbacks(execute=True):
                     with self.assertLogs("common.notifications", level="ERROR") as logs:
                         result = notifications.replay_pending_notification_intents()
@@ -458,7 +459,7 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertEqual(intent.attempts, 5)
         self.assertEqual(NotificationOutbox.objects.count(), 1)
         with mock.patch.object(notifications, "enqueue") as enqueue:
-            with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+            with mock.patch.object(alerts, "notify_background_job_failure") as alert:
                 result = notifications.replay_pending_notification_intents()
         self.assertEqual((result.examined, result.delivered, result.dead), (1, 1, 0))
         self.assertEqual(enqueue.call_count, 0)
@@ -489,7 +490,7 @@ class DurableIntentReplayTests(ApiTestCase):
         notifications.enqueue(str(AuditEvent.EventType.ORDER_SHIPPED), {"order": order})
         self.assertEqual(NotificationOutbox.objects.count(), 1)
         with mock.patch.object(notifications, "enqueue") as enqueue:
-            with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+            with mock.patch.object(alerts, "notify_background_job_failure") as alert:
                 result = notifications.replay_pending_notification_intents()
         self.assertEqual((result.examined, result.delivered, result.dead), (1, 1, 0))
         self.assertEqual(enqueue.call_count, 0)
@@ -523,7 +524,7 @@ class DurableIntentReplayTests(ApiTestCase):
         with mock.patch.object(
             notifications, "enqueue", side_effect=RuntimeError("must not run")
         ) as enqueue:
-            with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+            with mock.patch.object(alerts, "notify_background_job_failure") as alert:
                 with self.captureOnCommitCallbacks(execute=True):
                     result = notifications.replay_pending_notification_intents()
         self.assertEqual((result.examined, result.dead), (1, 1))
@@ -534,6 +535,211 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertEqual(intent.last_error, "RuntimeError: still down")
         self.assertEqual(alert.call_count, 1)
         self.assertEqual(NotificationOutbox.objects.count(), 0)
+
+    def _intent_and_row(
+        self, buyer, suffix, row_status=None, row_expires_at=None, intent_attempts=0
+    ):
+        order = _order(buyer, number=f"ORD-110-S1{suffix}")
+        payload = notifications.serialize_context({"order": order})
+        event_type = AuditEvent.EventType.ORDER_SHIPPED
+        row = notifications.enqueue(str(event_type), {"order": order})
+        updates = {}
+        if row_status is not None:
+            updates["status"] = row_status
+        if row_expires_at is not None:
+            updates["expires_at"] = row_expires_at
+        if updates:
+            NotificationOutbox.objects.filter(pk=row.pk).update(**updates)
+            row.refresh_from_db()
+        intent = NotificationIntent.objects.create(
+            event_type=event_type,
+            dedup_key=notifications._dedup_key(event_type, payload, None),
+            payload=payload,
+            attempts=intent_attempts,
+        )
+        return order, row, intent
+
+    def test_exhausted_intent_with_dead_outbox_row_dead_letters_not_done(self):
+        # S1/R2: a DEAD dedup row must not stamp the exhausted intent DONE.
+        buyer = self.make_user("s1-dead-cap")
+        _order_obj, row, intent = self._intent_and_row(
+            buyer,
+            "DEADCAP",
+            row_status=NotificationOutbox.Status.DEAD,
+            intent_attempts=5,
+        )
+        with mock.patch.object(alerts, "notify_background_job_failure") as alert:
+            with self.captureOnCommitCallbacks(execute=True):
+                result = notifications.replay_pending_notification_intents()
+        self.assertEqual((result.examined, result.delivered, result.dead), (1, 0, 1))
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, "dead")
+        self.assertEqual(intent.attempts, 5)
+        self.assertEqual(alert.call_count, 1)
+        row.refresh_from_db()
+        self.assertEqual(row.status, "dead")
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_exhausted_intent_with_expired_outbox_row_dead_letters_not_done(self):
+        buyer = self.make_user("s1-expired-cap")
+        _order_obj, row, intent = self._intent_and_row(
+            buyer,
+            "EXPCAP",
+            row_expires_at=timezone.now() - timedelta(minutes=5),
+            intent_attempts=5,
+        )
+        with mock.patch.object(alerts, "notify_background_job_failure") as alert:
+            with self.captureOnCommitCallbacks(execute=True):
+                result = notifications.replay_pending_notification_intents()
+        self.assertEqual((result.examined, result.delivered, result.dead), (1, 0, 1))
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, "dead")
+        self.assertEqual(intent.attempts, 5)
+        self.assertEqual(alert.call_count, 1)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_exhausted_intent_with_sent_live_outbox_row_stamps_done(self):
+        # PR194-delta3 preserved, live-row form: SENT + unexpired is delivery.
+        buyer = self.make_user("s1-sent-cap")
+        _order_obj, row, intent = self._intent_and_row(
+            buyer,
+            "SENTCAP",
+            row_status=NotificationOutbox.Status.SENT,
+            intent_attempts=5,
+        )
+        with mock.patch.object(alerts, "notify_background_job_failure") as alert:
+            result = notifications.replay_pending_notification_intents()
+        self.assertEqual((result.examined, result.delivered, result.dead), (1, 1, 0))
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, "done")
+        self.assertEqual(intent.attempts, 5)
+        self.assertEqual(alert.call_count, 0)
+
+    def test_replay_dedup_onto_dead_row_fails_then_dead_letters(self):
+        # S1/R2 dedup path: enqueue() returns None over the DEAD row; the
+        # attempt must fail (retryable) and dead-letter at the intent bound.
+        buyer = self.make_user("s1-dead-dedup")
+        _order_obj, row, intent = self._intent_and_row(
+            buyer, "DEADDUP", row_status=NotificationOutbox.Status.DEAD
+        )
+        with mock.patch.object(alerts, "notify_background_job_failure") as alert:
+            with self.captureOnCommitCallbacks(execute=True):
+                first = notifications.replay_pending_notification_intents()
+                self.assertEqual(
+                    (first.examined, first.delivered, first.failed, first.dead),
+                    (1, 0, 1, 0),
+                )
+                intent.refresh_from_db()
+                self.assertEqual(intent.status, "pending")
+                self.assertEqual(intent.attempts, 1)
+                self.assertIn(
+                    "LookupError: no live notification outbox row",
+                    intent.last_error,
+                )
+                last = first
+                for _ in range(4):
+                    last = notifications.replay_pending_notification_intents()
+        self.assertEqual((last.failed, last.dead), (0, 1))
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, "dead")
+        self.assertEqual(intent.attempts, 5)
+        self.assertEqual(alert.call_count, 1)
+        row.refresh_from_db()
+        self.assertEqual(row.status, "dead")
+        self.assertEqual(NotificationOutbox.objects.count(), 1)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_replay_dedup_onto_expired_row_fails_not_done(self):
+        buyer = self.make_user("s1-expired-dedup")
+        _order_obj, row, intent = self._intent_and_row(
+            buyer,
+            "EXPDUP",
+            row_expires_at=timezone.now() - timedelta(minutes=5),
+        )
+        result = notifications.replay_pending_notification_intents()
+        self.assertEqual(
+            (result.examined, result.delivered, result.failed, result.dead),
+            (1, 0, 1, 0),
+        )
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, "pending")
+        self.assertEqual(intent.attempts, 1)
+        self.assertIn("LookupError: no live notification outbox row", intent.last_error)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_enqueue_durable_dedup_onto_dead_row_stays_pending(self):
+        buyer = self.make_user("s1-dead-durable")
+        order = _order(buyer, number="ORD-110-S1DEADDUR")
+        row = notifications.enqueue(
+            str(AuditEvent.EventType.ORDER_SHIPPED), {"order": order}
+        )
+        NotificationOutbox.objects.filter(pk=row.pk).update(
+            status=NotificationOutbox.Status.DEAD
+        )
+        with self.assertLogs("common.notifications", level="ERROR") as logs:
+            intent = notifications.enqueue_durable(
+                AuditEvent.EventType.ORDER_SHIPPED, {"order": order}
+            )
+        self.assertIn("no live notification outbox row", "\n".join(logs.output))
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, "pending")
+        self.assertEqual(intent.attempts, 1)
+        self.assertIn("LookupError: no live notification outbox row", intent.last_error)
+        self.assertEqual(NotificationOutbox.objects.count(), 1)
+        self.assertEqual(len(mail.outbox), 0)
+
+    def test_dead_row_operator_retry_then_replay_succeeds_idempotently(self):
+        buyer = self.make_user("s1-retry-ok")
+        _order_obj, row, intent = self._intent_and_row(
+            buyer, "RETRYOK", row_status=NotificationOutbox.Status.DEAD
+        )
+        first = notifications.replay_pending_notification_intents()
+        self.assertEqual((first.delivered, first.failed), (0, 1))
+        retried = notifications.retry_dead_notifications(
+            event_type=str(AuditEvent.EventType.ORDER_SHIPPED)
+        )
+        self.assertEqual((retried.requeued, retried.expired), (1, 0))
+        second = notifications.replay_pending_notification_intents()
+        self.assertEqual((second.delivered, second.failed, second.dead), (1, 0, 0))
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, "done")
+        self.assertEqual(intent.attempts, 2)
+        # Idempotent replay: DONE intents are never re-examined or resent.
+        self.assertEqual(
+            notifications.replay_pending_notification_intents().examined, 0
+        )
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(
+            notifications.replay_pending_notification_intents().examined, 0
+        )
+        self.assertEqual(notifications.drain_notifications().sent, 0)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(NotificationOutbox.objects.count(), 1)
+
+    def test_enqueue_durable_twice_one_intent_one_row_one_mail(self):
+        buyer = self.make_user("s1-idem")
+        order = _order(buyer, number="ORD-110-S1IDEM")
+        first = notifications.enqueue_durable(
+            AuditEvent.EventType.ORDER_PAID, {"order": order}
+        )
+        first.refresh_from_db()
+        self.assertEqual(first.status, "done")
+        second = notifications.enqueue_durable(
+            AuditEvent.EventType.ORDER_PAID, {"order": order}
+        )
+        self.assertEqual(second.pk, first.pk)
+        second.refresh_from_db()
+        self.assertEqual(second.status, "done")
+        self.assertEqual(NotificationIntent.objects.count(), 1)
+        self.assertEqual(NotificationOutbox.objects.count(), 1)
+        self.assertEqual(
+            notifications.replay_pending_notification_intents().examined, 0
+        )
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(notifications.drain_notifications().sent, 0)
+        self.assertEqual(len(mail.outbox), 1)
 
     def test_replay_counters_and_batch_bounds(self):
         from django.test import override_settings
@@ -731,11 +937,18 @@ class DurableIntentReplayTests(ApiTestCase):
         ]
         for event_type, extra in cases:
             with self.subTest(event_type=event_type):
-                with self.assertLogs("common.notifications", level="WARNING") as logs:
+                # S1/R1: missing order raises UnresolvableNotification; the
+                # legacy dispatch path logs it at ERROR and still never raises.
+                with self.assertLogs("common.notifications", level="ERROR") as logs:
                     notifications.dispatch(event_type, {})
+                output = "\n".join(logs.output)
                 self.assertIn(
-                    f"dispatch {event_type}: missing order in context",
-                    "\n".join(logs.output),
+                    f"Notification dispatch failed for event {event_type}", output
+                )
+                self.assertIn(
+                    f"UnresolvableNotification: dispatch {event_type}: "
+                    "missing order in context",
+                    output,
                 )
                 captured = {}
 
