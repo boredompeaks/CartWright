@@ -406,11 +406,11 @@ def phase1(H: Http, F: Ledger, bare: Http):
         headers=browser_csrf(H.jar, origin=TRUSTED_ORIGIN),
     )
     ok = (
-        envelope_ok(v1)
+        envelope_ok(v1, (400,))
         and same(v1, v2)
         and same(v1, v3)
         and same(v1, v4)
-        and v1["status"] == 401
+        and v1["status"] == 400
     )
     F.add(
         "F1-V1",
@@ -418,11 +418,11 @@ def phase1(H: Http, F: Ledger, bare: Http):
         "Forged browser-verify quadruple (bogus order/payment ids + 64-hex "
         "signature): plain, amount=1/currency tamper fields, legacy mount, "
         "and a same-origin sessioned identity (Origin+csrftoken replayed).",
-        "verify_payment is IsAuthenticated + 'payment' scope "
-        "(orders/views/payment.py): an unauthenticated caller is refused by "
-        "the auth stack before any signature work - identically on both "
-        "mounts and regardless of session or tampered amount/currency fields "
-        "(the server derives both from the Order row).",
+        "verify_payment is AllowAny with the one ownership rule (account JWT "
+        "or guest order token, orders/access.py): a forged signature is "
+        "refused 400 before any order write - identically on both mounts and "
+        "regardless of session or tampered amount/currency fields (the server "
+        "derives both from the Order row).",
         "POST /api/v1/store/orders/payment/verify/ x4 "
         "(forged, tampered, legacy, sessioned)",
         f"{v1['status']}/{v2['status']}/{v3['status']}/{v4['status']}; "
@@ -439,20 +439,21 @@ def phase1(H: Http, F: Ledger, bare: Http):
     p1 = bare.request("/api/v1/store/orders/payment/", "POST", pay_body)
     p2 = bare.request("/api/orders/payment/", "POST", pay_body)
     ok = (
-        p1["status"] == 401
-        and p2["status"] == 401
+        p1["status"] == 404
+        and p2["status"] == 404
         and same(p1, p2)
-        and envelope_ok(p1)
+        and envelope_ok(p1, (404,))
     )
     F.add(
         "F1-P1",
         "1",
         "Payment-intent mint attempt for a non-existent order with tampered "
         "amount/currency, via the v1 mount and the legacy alias.",
-        "create_payment is IsAuthenticated + 'payment' scope; amount/currency "
-        "come from the caller's own Order row, never the body "
-        "(orders/views/payment.py), and both mounts share one view object "
-        "(config/urls.py).",
+        "create_payment is AllowAny and resolves the caller's own order "
+        "through the one ownership rule (orders/access.py): an unknown or "
+        "foreign order is the uniform 404, and amount/currency come from that "
+        "Order row, never the body (orders/views/payment.py); both mounts "
+        "share one view object (config/urls.py).",
         "POST /api/v1/store/orders/payment/ + /api/orders/payment/",
         f"{p1['status']} vs {p2['status']}; byte-identical "
         f"{same(p1, p2)}; body {snip(p1['body'])}",
@@ -909,12 +910,13 @@ def phase4(H: Http, F: Ledger, cart_ref: Http):
         "Guest-checkout refusal bypass battery (no session): full payload, "
         "empty body object, missing/invalid/oversize/list/null guest_email, "
         "malformed JSON, text/plain content type.",
-        "TIER1-GUEST-DEADEND: create_order answers ONE uniform refusal "
-        "before the atomic block opens - no payload shape may differentiate "
-        "the answer (orders/views/checkout.py _guest_checkout_refused).",
+        "Guest checkout is open (AllowAny) and the required Idempotency-Key "
+        "gate runs first (#122 C3): every keyless variant gets ONE uniform "
+        "400 before any payload field is read (orders/views/checkout.py "
+        "create_order).",
         "POST /api/v1/store/orders/checkout/ x9 (payload variants)",
         "; ".join(G) + f"; all byte-identical: {uniform}",
-        verdict(uniform and first["status"] == 403),
+        verdict(uniform and first["status"] == 400),
     )
 
     # The four CSRF axes a browser-session POST can take: same-origin+token

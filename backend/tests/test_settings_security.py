@@ -1375,7 +1375,47 @@ class CacheAliasTests(SimpleTestCase):
         )
         self.assertNotEqual(location.strip(), "")
         self.assertNotEqual(location.strip(), tempfile.gettempdir())
-        self.assertEqual(os.path.basename(location.strip()), "alert_cache")
+        self.assertTrue(os.path.basename(location.strip()).startswith("alert_cache"))
+
+    def test_default_alert_cache_location_is_not_under_base_dir(self):
+        # Pin: the image runs the worker as non-root and BASE_DIR is
+        # root-owned, so the implicit location must live in the writable temp
+        # dir, not backend/alert_cache.
+        res = run_settings_import(
+            _DEV_ENV,
+            snippet=(
+                "import config.settings as s, tempfile; "
+                "print('LOCATION', s.CACHES['alerts']['LOCATION']); "
+                "print('TMPDIR', tempfile.gettempdir())"
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        values = dict(
+            line.split(" ", 1)
+            for line in res.stdout.splitlines()
+            if line.startswith(("LOCATION ", "TMPDIR "))
+        )
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        name = "alert_cache" if uid is None else f"alert_cache-{uid}"
+        self.assertEqual(
+            values["LOCATION"].strip(),
+            os.path.join(values["TMPDIR"].strip(), name),
+        )
+
+    def test_a_pre_claimed_alert_cache_directory_refuses_to_boot(self):
+        # Pin: in a world-writable temp dir another local user can create
+        # alert_cache first; FileBasedCache would then unpickle their files.
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        name = "alert_cache" if uid is None else f"alert_cache-{uid}"
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "elsewhere"))
+            os.symlink(os.path.join(tmp, "elsewhere"), os.path.join(tmp, name))
+            res = run_settings_import(
+                {**_DEV_ENV, "TMPDIR": tmp},
+                snippet="import config.settings; print('IMPORT_OK')",
+            )
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("ALERT_CACHE_LOCATION", res.stderr)
 
     def test_a_malformed_alert_cache_backend_refuses_to_boot(self):
         res = run_settings_import({**_DEV_ENV, "ALERT_CACHE_BACKEND": "/srv/cache"})
