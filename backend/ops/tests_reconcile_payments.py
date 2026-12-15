@@ -9,8 +9,7 @@ direction. The alert channel is ``ops.alerts`` (the existing admin alert
 path); a run with divergences exits non-zero and a clean run exits zero.
 """
 
-from datetime import datetime, timedelta
-from datetime import timezone as dt_timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from io import StringIO
 from unittest import mock
@@ -1099,12 +1098,12 @@ class ArgumentTests(ReconcilePaymentsBase):
         inside = self.order(
             payment_id="pay_INSIDE",
             gateway_order_id="order_INSIDE",
-            paid_at=datetime(2026, 10, 31, 19, 0, tzinfo=dt_timezone.utc),
+            paid_at=datetime(2026, 10, 31, 19, 0, tzinfo=UTC),
         )
         outside = self.order(
             payment_id="pay_OUTSIDE",
             gateway_order_id="order_OUTSIDE",
-            paid_at=datetime(2026, 10, 31, 17, 0, tzinfo=dt_timezone.utc),
+            paid_at=datetime(2026, 10, 31, 17, 0, tzinfo=UTC),
         )
         client.payment.fetch.side_effect = razorpay.errors.BadRequestError("gone")
         naive_since = datetime(2026, 11, 1, 0, 0)

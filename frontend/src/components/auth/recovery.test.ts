@@ -161,13 +161,13 @@ describe("recovery family parity (U-W13-T11 screens)", () => {
 describe("recovery page wiring (§5.10, §8.1)", () => {
   it("posts the three email flows to the verified backend paths", () => {
     expect(pageSource("forgot-password")).toContain(
-      'path="/api/accounts/password-reset/"',
+      'path="/api/v1/account/password-reset/"',
     );
     expect(pageSource("forgot-username")).toContain(
-      'path="/api/accounts/forgot-username/"',
+      'path="/api/v1/account/forgot-username/"',
     );
     expect(pageSource("resend-verification")).toContain(
-      'path="/api/accounts/resend-verification/"',
+      'path="/api/v1/account/resend-verification/"',
     );
   });
 

@@ -44,8 +44,8 @@ async function trackPaymentCalls(page: Page): Promise<PaymentCall[]> {
     const req = res.request();
     if (
       req.method() === "POST" &&
-      (req.url().endsWith("/api/orders/payment/") ||
-        req.url().endsWith("/api/orders/payment/verify/"))
+      (req.url().endsWith("/api/v1/store/orders/payment/") ||
+        req.url().endsWith("/api/v1/store/orders/payment/verify/"))
     ) {
       let body: { razorpay_order_id?: string; key_id?: string } = {};
       res
@@ -93,7 +93,7 @@ async function fillAddress(page: Page) {
 async function createOrderViaUi(page: Page): Promise<ApiOrder> {
   const checkoutRes = page.waitForResponse(
     (res) =>
-      res.url().endsWith("/api/orders/checkout/") &&
+      res.url().endsWith("/api/v1/store/orders/checkout/") &&
       res.request().method() === "POST",
     { timeout: 30_000 },
   );
@@ -395,7 +395,7 @@ test.describe.serial("checkout → payment (payment legs gated on RAZORPAY_TEST=
       // Stock decremented exactly once; cart cleaned.
       const prodAfter = await fetchProduct(page, "marj");
       expect(prodAfter.stock).toBe(stockBefore - 1);
-      const cart = await (await page.request.get(`${API}/api/cart/`)).json();
+      const cart = await (await page.request.get(`${API}/api/v1/store/cart/`)).json();
       expect(cart.items).toHaveLength(0);
 
       // Payment gateway used the TEST key (no real money involved).
@@ -438,7 +438,7 @@ test.describe.serial("checkout → payment (payment legs gated on RAZORPAY_TEST=
 
       // Two payment/ calls for the SAME order — same razorpay_order_id.
       const paymentCalls = calls.filter((c) =>
-        c.url.endsWith("/api/orders/payment/"),
+        c.url.endsWith("/api/v1/store/orders/payment/"),
       );
       expect(paymentCalls.length).toBe(2);
       expect(paymentCalls[1].razorpayOrderId).toBe(paymentCalls[0].razorpayOrderId);
@@ -490,8 +490,8 @@ test.describe.serial("checkout → payment (payment legs gated on RAZORPAY_TEST=
       // Structural dead end: no retry affordance, and no further gateway calls.
       await expect(page.getByTestId("retry-payment")).toHaveCount(0);
       // Exactly one payment/ and one verify/ (the 409 one) — zero retries.
-      const paymentCalls = calls.filter((c) => c.url.endsWith("/api/orders/payment/"));
-      const verifyCalls = calls.filter((c) => c.url.endsWith("/api/orders/payment/verify/"));
+      const paymentCalls = calls.filter((c) => c.url.endsWith("/api/v1/store/orders/payment/"));
+      const verifyCalls = calls.filter((c) => c.url.endsWith("/api/v1/store/orders/payment/verify/"));
       expect(paymentCalls.length).toBe(1);
       expect(verifyCalls.length).toBe(1);
       await page.waitForTimeout(3_000);

@@ -19,16 +19,16 @@ from products.models import StockMovement, StockReservation
 
 def make_order(user=None, total="499.99", **overrides):
     """A real order: a queue row whose order cannot be resolved is dead-lettered by the claim predicate."""
-    fields = dict(
-        user=user,
-        full_name="Scheduled Buyer",
-        phone="9876543210",
-        address="12 Rose Lane",
-        city="Mumbai",
-        state="Maharashtra",
-        pincode="400001",
-        total_amount=Decimal(total),
-    )
+    fields = {
+        "user": user,
+        "full_name": "Scheduled Buyer",
+        "phone": "9876543210",
+        "address": "12 Rose Lane",
+        "city": "Mumbai",
+        "state": "Maharashtra",
+        "pincode": "400001",
+        "total_amount": Decimal(total),
+    }
     fields.update(overrides)
     return Order.objects.create(**fields)
 

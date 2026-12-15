@@ -47,7 +47,7 @@ describe("apiFetch silent refresh", () => {
           refreshBody = init?.body as string;
           return jsonResponse({ access: "access-2" });
         }
-        if (url.includes("/api/orders/")) {
+        if (url.includes("/api/v1/store/orders/")) {
           orderCalls++;
           lastAuth = (init?.headers as Record<string, string>)?.Authorization;
           if (orderCalls === 1) return jsonResponse({ detail: "gone" }, 401);
@@ -170,7 +170,7 @@ describe("CSRF header on mutations (SPEC-17-03, R-17.18)", () => {
     );
     const { apiFetch } = await import("./api");
 
-    await apiFetch("/api/cart/", { method: "POST", body: { quantity: 1 } });
+    await apiFetch("/api/v1/store/cart/", { method: "POST", body: { quantity: 1 } });
 
     expect(headers["X-CSRFToken"]).toBe("tok-123");
   });
@@ -187,7 +187,7 @@ describe("CSRF header on mutations (SPEC-17-03, R-17.18)", () => {
     );
     const { apiFetch } = await import("./api");
 
-    await apiFetch("/api/cart/");
+    await apiFetch("/api/v1/store/cart/");
 
     expect(headers["X-CSRFToken"]).toBeUndefined();
   });
@@ -204,7 +204,7 @@ describe("CSRF header on mutations (SPEC-17-03, R-17.18)", () => {
     );
     const { apiFetch } = await import("./api");
 
-    await apiFetch("/api/cart/", { method: "DELETE" });
+    await apiFetch("/api/v1/store/cart/", { method: "DELETE" });
 
     expect(headers["X-CSRFToken"]).toBeUndefined();
   });

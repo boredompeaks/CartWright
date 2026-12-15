@@ -451,7 +451,9 @@ class ReconcileCommandTests(RefundInFlightBase):
                 row = self.reconcile_row(order)
 
                 class _RetryingAdapter:
-                    def list_refunds_for_payment(self, payment_id):
+                    def list_refunds_for_payment(
+                        self, payment_id, row=row, new_marker_age=new_marker_age
+                    ):
                         Refund.objects.filter(pk=row.pk).update(
                             gateway_attempted_at=timezone.now()
                             - timedelta(seconds=new_marker_age)

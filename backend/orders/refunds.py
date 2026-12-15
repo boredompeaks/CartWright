@@ -310,7 +310,7 @@ def _parse_amount(value):
         # all) must be refused, never raise out of the arithmetic.
         amount = quantize_money(Decimal(str(value)))
     except (ArithmeticError, TypeError, ValueError):
-        raise RefundRefused("amount must be a decimal amount", code="invalid")
+        raise RefundRefused("amount must be a decimal amount", code="invalid") from None
     # NaN/Infinity parse as Decimals but are not money, and comparing one
     # raises - so they are refused before any comparison (the is_finite()
     # short-circuit is what makes that safe).
@@ -372,8 +372,8 @@ def reserve_refund(
     with transaction.atomic():
         try:
             order = Order.objects.select_for_update().get(id=order_id)
-        except Order.DoesNotExist:
-            raise RefundRefused("Order not found", code="not_found")
+        except Order.DoesNotExist as error:
+            raise RefundRefused("Order not found", code="not_found") from error
 
         # F3: COD money never touched the gateway - cod_pending captured
         # nothing and cod_collected was cash at the door - so the gateway
@@ -430,7 +430,7 @@ def reserve_refund(
                         "A refund with this idempotency key is already in progress",
                         code="conflict",
                     )
-                if reservation.status == Refund.Status.FAILED:
+                if reservation.status == Refund.Status.FAILED and amount is not None:
                     # Retry in place: the unique index owns this key, so a
                     # second row is not an option. An explicit amount that
                     # disagrees with the stored one is a different request
@@ -440,13 +440,12 @@ def reserve_refund(
                     # issue_refund BEFORE this lock is taken) fetched the
                     # refund from the provider outside the lock and found it
                     # absent; this writer is never called directly in prod.
-                    if amount is not None:
-                        explicit_amount = _parse_amount(amount)
-                        if explicit_amount != quantize_money(reservation.amount):
-                            raise RefundRefused(
-                                "Idempotency-Key was used with a different amount",
-                                code="conflict",
-                            )
+                    explicit_amount = _parse_amount(amount)
+                    if explicit_amount != quantize_money(reservation.amount):
+                        raise RefundRefused(
+                            "Idempotency-Key was used with a different amount",
+                            code="conflict",
+                        )
 
         now = timezone.now()
         blocking = Refund.unresolved_attempts(
@@ -790,17 +789,19 @@ def _verify_expired_reopen(
     )
     if expired is None:
         return None, False
-    if expired.failure_code == Refund.FailureCode.SETTLE_OVERDRAWN:
+    if (
+        expired.failure_code == Refund.FailureCode.SETTLE_OVERDRAWN
+        and quantize_money(expired.amount) > order.refundable_remaining
+    ):
         # PR193-delta3: still overdrawn stays FAILED quietly (INFO, no fetch).
-        if quantize_money(expired.amount) > order.refundable_remaining:
-            logger.info(
-                "Refund %s settle_overdrawn still exceeds available %s "
-                "for order %s; stays FAILED for a later reconcile.",
-                expired.pk,
-                order.refundable_remaining,
-                order.pk,
-            )
-            return RefundReceipt(refund=expired, order=order, replayed=True), True
+        logger.info(
+            "Refund %s settle_overdrawn still exceeds available %s "
+            "for order %s; stays FAILED for a later reconcile.",
+            expired.pk,
+            order.refundable_remaining,
+            order.pk,
+        )
+        return RefundReceipt(refund=expired, order=order, replayed=True), True
     # Lost-response recovery (#189 Devin): with #168 the webhook echo lands
     # as its own PROCESSED row while this reservation never learned the
     # provider id. A keyless same-amount echo is a candidate only — the

@@ -140,4 +140,5 @@ jobs:
             --title "Cartwright $GITHUB_REF_NAME" \
             --notes-from-tag \
             --verify-tag \
-            $prerelease
+            $prerelease \
+            backend/docs/openapi.yaml

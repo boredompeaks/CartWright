@@ -22,7 +22,7 @@ REQUEST_ID_MAX_LENGTH = 64
 
 # Anchored with an identifier charset, so CR/LF or header-splitting characters
 # are rejected rather than sanitized into something that looks safe.
-_VALID_REQUEST_ID = re.compile(r"\A[A-Za-z0-9._:-]{1,%d}\Z" % REQUEST_ID_MAX_LENGTH)
+_VALID_REQUEST_ID = re.compile(rf"\A[A-Za-z0-9._:-]{{1,{REQUEST_ID_MAX_LENGTH}}}\Z")
 
 # Stand-in for records emitted outside a request, so the format never fails.
 NO_REQUEST_ID = "-"

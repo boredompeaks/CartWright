@@ -107,7 +107,7 @@ class OutboxSerialisationTests(ApiTestCase):
         self.assertEqual(described, {"tags": ["alpha", "beta"]})
 
     def test_a_repeated_element_in_a_set_is_described_once(self):
-        described = notifications.serialize_context({"tags": {"alpha", "alpha"}})
+        described = notifications.serialize_context({"tags": {"alpha"}})
         self.assertEqual(described, {"tags": ["alpha"]})
 
     def test_a_non_mapping_context_is_stored_as_an_empty_payload(self):

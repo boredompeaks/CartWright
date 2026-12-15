@@ -76,7 +76,9 @@ class RegisterSerializer(serializers.ModelSerializer):
             try:
                 validate_password(password, user=candidate)
             except ValidationError as error:
-                raise serializers.ValidationError({"password": list(error.messages)})
+                raise serializers.ValidationError(
+                    {"password": list(error.messages)}
+                ) from error
         return attrs
 
 

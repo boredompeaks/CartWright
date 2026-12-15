@@ -1045,7 +1045,7 @@ class CouponAdmin(RoleAwareModelAdmin):
         stored = (
             type(obj).objects.filter(pk=obj.pk).values_list(*self.list_editable).first()
         )
-        before = dict(zip(self.list_editable, stored or ()))
+        before = dict(zip(self.list_editable, stored or (), strict=False))
         super().save_model(request, obj, form, change)
         changes = model_field_changes(obj, self.list_editable, before=before)
         if changes:

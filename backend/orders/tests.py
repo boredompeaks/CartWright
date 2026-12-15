@@ -2338,16 +2338,16 @@ class AdminOrdersApiTests(ApiTestCase):
 
     @staticmethod
     def _make_order(user, status="pending", **overrides):
-        fields = dict(
-            user=user,
-            full_name="Seam Buyer",
-            phone="9999999999",
-            address="1 Test Lane",
-            city="Indore",
-            state="MP",
-            pincode="452001",
-            total_amount=Decimal("750.00"),
-        )
+        fields = {
+            "user": user,
+            "full_name": "Seam Buyer",
+            "phone": "9999999999",
+            "address": "1 Test Lane",
+            "city": "Indore",
+            "state": "MP",
+            "pincode": "452001",
+            "total_amount": Decimal("750.00"),
+        }
         fields.update(overrides)
         fields.setdefault("status", status)
         order = Order.objects.create(**fields)
@@ -2424,7 +2424,7 @@ class AdminOrdersApiTests(ApiTestCase):
     def test_list_uses_the_house_page_number_envelope(self):
         admin = self.make_staff()
         self.client.force_authenticate(admin)
-        for i in range(3):
+        for _ in range(3):
             self._make_order(self.buyer)
         res = self.client.get(self.LIST_URL)
         self.assertEqual(res.status_code, 200, res.data)
@@ -5421,7 +5421,7 @@ class CouponUsageReservationRaceTests(TransactionTestCase):
             [thread for thread in threads if thread.is_alive()],
             "a concurrent checkout thread hung",
         )
-        return [entry for entry in results]
+        return list(results)
 
     def test_a_usage_limit_of_one_never_oversells_under_concurrency(self):
         cache.clear()

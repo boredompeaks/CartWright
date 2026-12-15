@@ -22,11 +22,11 @@ test("orders list and detail render; pending order shows resume panel", async ({
   const merchandise = Number(prod.price) * qty;
 
   // Seed an order through the real API (session cart + JWT checkout).
-  await page.request.post(`${API}/api/cart/`, {
+  await page.request.post(`${API}/api/v1/store/cart/`, {
     data: { product_id: prod.id, quantity: qty },
   });
   const { access } = await apiLogin(page, CUSTOMER);
-  const res = await page.request.post(`${API}/api/orders/checkout/`, {
+  const res = await page.request.post(`${API}/api/v1/store/orders/checkout/`, {
     headers: { Authorization: `Bearer ${access}` },
     data: {
       full_name: "E2E Tester",

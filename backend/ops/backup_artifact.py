@@ -270,7 +270,7 @@ class FkCheck:
         child_cols, parent_cols = cols
         pairs = " AND ".join(
             f"p.{quote_ident(pc)} = c.{quote_ident(cc)}"
-            for cc, pc in zip(child_cols, parent_cols)
+            for cc, pc in zip(child_cols, parent_cols, strict=True)
         )
         # MATCH SIMPLE: a composite FK is satisfied when ANY column is NULL, and
         # a single-column FK is satisfied when it is NULL. Counting those as

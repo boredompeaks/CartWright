@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Release sequence for the deployable unit: pull, start db+redis, migration
-# review, migrate, collectstatic, restart. Every step is idempotent.
+# review, migrate, TOTP backfill, collectstatic, restart. Every step is
+# idempotent.
 #
 # `manage.py migrate` below is the ONLY release-time migrate path (no Procfile
 # release line, no compose migrate step): a second path always drifts.
@@ -79,6 +80,15 @@ log 'migrate: apply migrations'
 log 'WARNING (#121): PAUSE catalogue/variant-admin writes NOW - migrate is about to run (old backend still serving). Rerun-safe/idempotent.'
 log 'WARNING (#121): a variant created mid-run can leave an extra Default variant - delete the unintended Default afterwards.'
 manage migrate --noinput
+
+# #122 C2 (S1): encrypt any legacy plaintext TOTP secrets migrate alone can
+# leave readable (old-writer window / restored DB). The backfill is
+# idempotent, skips rows already encrypted under the configured key, and
+# aborts on a foreign-key token. Plain call under `set -euo pipefail` - no
+# swallowing - so a failure stops the release before collectstatic/restart
+# rather than serving with plaintext secrets still at rest.
+log 'totp-backfill: encrypt legacy plaintext TOTP secrets'
+manage backfill_totp_encryption
 
 # The image already collected at build time; this refreshes what the released
 # code changed, and whitenoise serves STATIC_ROOT.

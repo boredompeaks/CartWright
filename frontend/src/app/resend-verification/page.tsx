@@ -11,7 +11,7 @@ export default function ResendVerificationPage() {
   return (
     <AuthShell title="Resend verification email">
       <EmailOnlyForm
-        path="/api/accounts/resend-verification/"
+        path="/api/v1/account/resend-verification/"
         submitLabel="Send email"
         pendingLabel="Sending…"
       />
