@@ -33,7 +33,7 @@ async function getReturnWindow() {
 }
 
 describe("getReturnWindow", () => {
-  it("passes a positive number through, from /api/settings/ with the 60s cache", async () => {
+  it("passes a positive number through, from /api/v1/store/config/ with the 60s cache", async () => {
     let seenUrl = "";
     let seenInit: RequestInit | undefined;
     stubFetch(async (input, init) => {
@@ -43,7 +43,7 @@ describe("getReturnWindow", () => {
     });
 
     await expect((await getReturnWindow())()).resolves.toEqual({ days: 45 });
-    expect(seenUrl).toBe(`${API_BASE}/api/settings/`);
+    expect(seenUrl).toBe(`${API_BASE}/api/v1/store/config/`);
     expect(seenInit?.next).toEqual({ revalidate: 60 });
   });
 
