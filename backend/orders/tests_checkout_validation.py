@@ -56,6 +56,14 @@ class CheckoutInputValidationTests(ApiTestCase):
         response = self.post_checkout(phone="98765\x0043210")
         self.assert_refused(response)
 
+    def test_nul_bytes_are_refused_in_every_text_field(self):
+        # PostgreSQL text cannot store NUL: the boundary check covers every
+        # shipping field, not just the ones a format pattern would catch.
+        self.client.raise_request_exception = False
+        for field in ("full_name", "address", "city", "state"):
+            with self.subTest(field=field):
+                self.assert_refused(self.post_checkout(**{field: "a\x00b"}))
+
     # -- 2. pincode JSON list: base 500 (AttributeError at .strip()) --------
 
     def test_pincode_json_list_is_refused_before_shipping_pricing(self):
