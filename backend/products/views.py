@@ -2,6 +2,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.contrib.admin.models import ADDITION, CHANGE, DELETION
+from django.contrib.postgres.search import TrigramSimilarity
 from django.core.paginator import Paginator
 from django.db import connection, transaction
 from django.db.models import (
@@ -99,8 +100,6 @@ def _apply_search(queryset, search):
 
 
 def _order_by_relevance(queryset, search):
-    from django.contrib.postgres.search import TrigramSimilarity
-
     # Relevance weights: name 3, category 1, description 1 (SKU excluded:
     # its variant join would fan rows out, so SKU-only hits rank last).
     return queryset.annotate(
@@ -704,8 +703,6 @@ def inventory_adjust(request):
     variant = None
     variant_id = body.get("variant_id")
     if variant_id is not None:
-        from .models import ProductVariant
-
         try:
             variant = ProductVariant.objects.get(id=variant_id)
         except (ProductVariant.DoesNotExist, ValueError, TypeError):

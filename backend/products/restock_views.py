@@ -7,6 +7,7 @@ stays ownership-scoped to the caller.
 
 import hashlib
 
+from django.contrib.staticfiles.storage import staticfiles_storage
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import transaction
@@ -256,8 +257,6 @@ def restock_notification(request, slug):
 # — so mail scanners fetching the link cannot unsubscribe anyone, and the
 # script runs under the backend CSP's script-src 'self' (#241 Devin).
 def _unsubscribe_page():
-    from django.contrib.staticfiles.storage import staticfiles_storage
-
     script_url = staticfiles_storage.url("products/restock-unsubscribe.js")
     return (
         "<!doctype html><title>Unsubscribe</title>\n"
