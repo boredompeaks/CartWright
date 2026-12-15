@@ -4,21 +4,28 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('common', '0019_notificationintent_claimed_until'),
+        ("common", "0019_notificationintent_claimed_until"),
     ]
 
     operations = [
         migrations.CreateModel(
-            name='NotificationDrainHeartbeat',
+            name="NotificationDrainHeartbeat",
             fields=[
-                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
-                ('stamped_at', models.DateTimeField()),
+                (
+                    "id",
+                    models.BigAutoField(
+                        auto_created=True,
+                        primary_key=True,
+                        serialize=False,
+                        verbose_name="ID",
+                    ),
+                ),
+                ("stamped_at", models.DateTimeField()),
             ],
             options={
-                'verbose_name': 'Notification drain heartbeat',
-                'verbose_name_plural': 'Notification drain heartbeats',
+                "verbose_name": "Notification drain heartbeat",
+                "verbose_name_plural": "Notification drain heartbeats",
             },
         ),
     ]
