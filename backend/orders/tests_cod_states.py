@@ -296,9 +296,13 @@ class CodCheckoutTests(ApiTestCase):
         self.assertIsNone(res.data["user"])
 
     def test_identical_cod_replay_collapses_onto_the_first_order(self):
-        first = self.checkout(payment_method="cod")
+        first = self.checkout(
+            idempotency_key="cod-identical-replay", payment_method="cod"
+        )
         self.assertEqual(first.status_code, 201, first.data)
-        replay = self.checkout(payment_method="cod")
+        replay = self.checkout(
+            idempotency_key="cod-identical-replay", payment_method="cod"
+        )
         self.assertEqual(replay.status_code, 200, replay.data)
         self.assertEqual(replay.data["id"], first.data["id"])
         self.assertEqual(Order.objects.count(), 1)
