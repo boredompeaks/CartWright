@@ -218,6 +218,28 @@ CAPTURED_MONEY_PAYMENT_STATUSES = frozenset(
 # never sold and decrement its stock a second time.
 CAPTURED_SALE_PAYMENT_STATUSES = frozenset(_reachable_payment_values(PAYMENT_CAPTURED))
 
+# The COD values reachable from cod_pending that can still move no further:
+# the cash collected at the door, or refused when the parcel came back.
+# Terminal = no declared outgoing edge, so a future COD edge out of a settled
+# value widens this set instead of stranding it (the coupon-hold exclusion in
+# inventory asks this set, never a restated pair).
+COD_SETTLED_PAYMENT_STATUSES = frozenset(
+    value
+    for value in _reachable_payment_values("cod_pending")
+    if not PAYMENT_ALLOWED_TRANSITIONS.get(value)
+)
+
+# The payment values a refund can land a captured payment on: every target of
+# a declared edge out of the captured closure. DERIVED, NEVER LISTED - the
+# refund seam asks the machine which moves exist (via
+# payment_transition_allowed over this set) rather than restating the pair a
+# new post-capture edge would silently outgrow.
+REFUND_TARGET_PAYMENT_STATUSES = frozenset(
+    target
+    for source in _reachable_payment_values(PAYMENT_CAPTURED)
+    for target in PAYMENT_ALLOWED_TRANSITIONS.get(source, set())
+)
+
 # status_for_payment needs a progression, not a set: one payment value spans
 # several statuses, and the answer is the EARLIEST one it implies.
 LIFECYCLE_SEQUENCE = ("pending", "confirmed", "shipped", "delivered", "cancelled")
