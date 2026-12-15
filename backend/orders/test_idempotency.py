@@ -466,7 +466,7 @@ class GuestKeyAdoptionTests(GuestIdempotencyTestBase):
         candidate = Order.objects.create(
             user=None,
             guest_email="guest@example.com",
-            guest_token="legacy-keyless-token",
+            guest_token=f"legacy-keyless-token-{Order.objects.count()}",
             full_name="Buyer Person",
             phone="9876543210",
             address="12 Rose Lane",
@@ -514,6 +514,36 @@ class GuestKeyAdoptionTests(GuestIdempotencyTestBase):
         other = Order.objects.get(id=second.data["id"])
         self.assertEqual(other.idempotency_key, "guest-key-002")
         self.assertEqual(Order.objects.count(), 2)
+
+        # Settle both keyed orders so the dedup window leaves a fresh keyless
+        # candidate. Replaying the first key must resolve to its own order,
+        # not adopt the candidate (the existing-key probe).
+        for settle_me in (order, other):
+            settle_me.status = "confirmed"
+            settle_me.save(update_fields=["status"])
+        candidate_order = self._seed_keyless_guest_candidate()
+        self.assertIsNone(candidate_order.idempotency_key)
+
+        # The placing-session proof HTTP minting would have recorded for
+        # these orders (the ORM seeds bypass it): ids the guest browser
+        # placed, so both the candidate collapse and the K1 replay are
+        # disclosed to this session only.
+        from orders.views.checkout import GUEST_ORDER_SESSION_KEY
+
+        placed_session = self.guest.session
+        placed_session[GUEST_ORDER_SESSION_KEY] = [
+            order.id,
+            other.id,
+            candidate_order.id,
+        ]
+        placed_session.save()
+
+        replay = self.guest_post(key="guest-key-001")
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(replay.data["id"], order.id)
+        candidate_order.refresh_from_db()
+        self.assertIsNone(candidate_order.idempotency_key)
+        self.assertEqual(Order.objects.count(), 3)
 
 
 @tag("orders")
