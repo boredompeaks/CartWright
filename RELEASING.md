@@ -11,14 +11,33 @@ is no SDK yet; see `INTEGRATION.md`.
 
 | Where | What |
 |---|---|
-| `VERSION` (repo root) | canonical release version, one line |
+| `VERSION` (repo root) | canonical release version, one line — the single source of truth |
+| `backend/VERSION` | Docker-context copy (the repo root is outside the image build context) |
 | `backend/pyproject.toml` `[project].version` | backend package metadata |
 | `cli/pyproject.toml` `[project].version` | CLI package metadata |
+| `cli/cartwright/__init__.py` `__version__` | CLI runtime version |
+| `frontend/package.json` `version` | storefront version — the same unified version, though it deploys separately |
+| `backend/docs/openapi.yaml` `info.version` | generated from `VERSION` by `spectacular`, never hand-set |
 | `CHANGELOG.md` | the human-readable release record |
 | `backend/docs/changes.md` | the per-task engineering ledger (not a release log) |
 
-The frontend is a separate deployable with its own `package.json` version. All
-core sources must agree at a release; `VERSION` is canonical.
+Every copy carries the one version in root `VERSION`. Never edit a mirror by
+hand — sync them with the script below. A CI guard
+(`backend/tests/test_version_sync.py`) fails any change where a copy drifts
+from `VERSION`, and `scripts/bump_version.py check` does the same locally.
+
+## Syncing the version
+
+```bash
+python scripts/bump_version.py check                    # list any drifted copy, exit 1
+python scripts/bump_version.py apply                    # sync every copy to VERSION, regenerate openapi.yaml
+python scripts/bump_version.py apply --version 1.2.3    # set VERSION and every copy in one move
+```
+
+`apply` rewrites the mirrors first and regenerates `backend/docs/openapi.yaml`
+last (its version is read from `VERSION`). `--skip-openapi` is for a tree with
+no Django environment to regenerate in; `check` then still reports the stale
+generated copy until it is regenerated.
 
 ## SemVer policy
 
@@ -65,7 +84,8 @@ CARTWRIGHT_IMAGE=ghcr.io/<owner>/<repo>-backend:v0.1.0 docker compose up -d
 
 1. Green `backend-tests` and `secret-scan` on the exact commit.
 2. Decide the bump from the changelog entries since the last tag.
-3. Set the version in `VERSION`, `backend/pyproject.toml` and `cli/pyproject.toml`.
+3. Set the version everywhere with `python scripts/bump_version.py apply --version X.Y.Z`
+   (root `VERSION`, every mirror, and the regenerated `backend/docs/openapi.yaml`).
 4. Move `[Unreleased]` entries in `CHANGELOG.md` under the new version + date.
 5. Commit `chore(release): vX.Y.Z`, promote through the branch model, merge only
    on an all-green gate.
@@ -80,9 +100,9 @@ CARTWRIGHT_IMAGE=ghcr.io/<owner>/<repo>-backend:v0.1.0 docker compose up -d
 
 ## Current recommendation
 
-There are no tags yet. The current HEAD is a coherent baseline:
+No release tag has been pushed yet. The current HEAD is a coherent baseline:
 
-- **`v0.1.0`** - first tagged baseline.
+- **`v0.1.0`** - the baseline version in `VERSION`.
 - **`0.1.x`** - fixes only.
 - **`0.2.0`** - next minor, reserved for the breaking rename train
   (`razorpay_*` fields/env to provider-neutral names, repository and

@@ -1,0 +1,343 @@
+"""Hermetic tests for ``scripts/bump_version.py`` (RV1).
+
+Every case builds its own miniature tree -- root VERSION, both pyprojects,
+the CLI ``__init__``, ``frontend/package.json`` and a stand-in
+``docs/openapi.yaml`` -- in a temporary directory, so drift can be simulated
+per copy without touching the real tree. The OpenAPI regeneration is faked
+with a runner that edits the stand-in the way ``spectacular`` would (its
+version comes from the root stamp), which also pins the ordering: the root
+must be written before the regen is invoked.
+"""
+
+import contextlib
+import io
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import bump_version  # noqa: E402
+
+OLD = "0.1.0"
+NEW = "1.2.3"
+DRIFT = "0.2.0"
+
+# The hand-written copy list, never derived from the script under test.
+SYNC_PATHS = [
+    "backend/VERSION",
+    "backend/pyproject.toml",
+    "cli/pyproject.toml",
+    "cli/cartwright/__init__.py",
+    "frontend/package.json",
+]
+OPENAPI_PATH = "backend/docs/openapi.yaml"
+
+
+def build_tree(root, version=OLD):
+    (root / "backend" / "docs").mkdir(parents=True)
+    (root / "cli" / "cartwright").mkdir(parents=True)
+    (root / "frontend").mkdir(parents=True)
+    (root / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+    (root / "backend" / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+    (root / "backend" / "manage.py").write_text("# stand-in\n", encoding="utf-8")
+    # A decoy version in a later section: only [project] may be read/written.
+    (root / "backend" / "pyproject.toml").write_text(
+        "[project]\n"
+        'name = "cartwright-backend"\n'
+        f'version = "{version}"\n'
+        "\n"
+        "[tool.decoy]\n"
+        'version = "9.9.9"\n',
+        encoding="utf-8",
+    )
+    (root / "cli" / "pyproject.toml").write_text(
+        "[build-system]\n"
+        'requires = ["setuptools>=68"]\n'
+        "\n"
+        "[project]\n"
+        'name = "cartwright-cli"\n'
+        f'version = "{version}"  # keep in sync with VERSION\n',
+        encoding="utf-8",
+    )
+    (root / "cli" / "cartwright" / "__init__.py").write_text(
+        f'"""Cartwright CLI package."""\n\n__version__ = "{version}"\n',
+        encoding="utf-8",
+    )
+    (root / "frontend" / "package.json").write_text(
+        json.dumps(
+            {"name": "cartwright-storefront", "version": version, "private": True},
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (root / OPENAPI_PATH).write_text(
+        "openapi: 3.0.3\n"
+        "info:\n"
+        "  title: Cartwright API\n"
+        f"  version: {version}\n"
+        "paths: {}\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+def fake_spectacular(root, calls):
+    """Record the call, then rewrite info.version from the root stamp."""
+
+    def runner(argv, cwd, env):
+        calls.append((argv, cwd, env))
+        version = (root / "VERSION").read_text(encoding="utf-8").strip()
+        target = root / OPENAPI_PATH
+        text = target.read_text(encoding="utf-8")
+        target.write_text(
+            re.sub(
+                r"^  version: .*$", f"  version: {version}", text, flags=re.MULTILINE
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    return runner
+
+
+class BumpVersionTests(unittest.TestCase):
+    def setUp(self):
+        self._registry = tempfile.TemporaryDirectory()
+        self.addCleanup(self._registry.cleanup)
+        self.tmp = Path(self._registry.name)
+        self.root = build_tree(self.tmp / "repo")
+
+    def fresh_tree(self, label):
+        return build_tree(self.tmp / label)
+
+    def drift(self, root, relative):
+        path = root / relative
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(OLD, text, f"fixture {relative} does not carry {OLD}")
+        path.write_text(text.replace(OLD, DRIFT, 1), encoding="utf-8")
+
+    def test_clean_tree_has_no_problems(self):
+        self.assertEqual(bump_version.find_problems(self.root), [])
+
+    def test_check_detects_drift_in_each_copy(self):
+        for relative in SYNC_PATHS + [OPENAPI_PATH]:
+            with self.subTest(copy=relative):
+                root = self.fresh_tree("drift-" + relative.replace("/", "_"))
+                self.drift(root, relative)
+                problems = bump_version.find_problems(root)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(relative, problems[0])
+                self.assertIn(DRIFT, problems[0])
+
+    def test_check_reports_a_missing_copy_by_name(self):
+        (self.root / "cli" / "pyproject.toml").unlink()
+        problems = bump_version.find_problems(self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("cli/pyproject.toml", problems[0])
+        self.assertIn("missing", problems[0])
+
+    def test_check_reports_an_unparsable_copy_by_name(self):
+        target = self.root / "cli" / "pyproject.toml"
+        text = target.read_text(encoding="utf-8")
+        target.write_text(
+            text.replace(f'version = "{OLD}"  # keep in sync with VERSION\n', ""),
+            encoding="utf-8",
+        )
+        problems = bump_version.find_problems(self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("cli/pyproject.toml", problems[0])
+
+    def test_project_version_reads_only_the_project_section(self):
+        version = bump_version.read_copy_version(
+            self.root, "backend/pyproject.toml", "pyproject"
+        )
+        self.assertEqual(version, OLD)
+        target = self.root / "backend" / "pyproject.toml"
+        text = target.read_text(encoding="utf-8")
+        target.write_text(text.replace(f'version = "{OLD}"\n', ""), encoding="utf-8")
+        with self.assertRaises(bump_version.BumpError):
+            bump_version.read_copy_version(
+                self.root, "backend/pyproject.toml", "pyproject"
+            )
+
+    def test_ambiguous_python_version_is_rejected(self):
+        target = self.root / "cli" / "cartwright" / "__init__.py"
+        target.write_text(
+            target.read_text(encoding="utf-8") + f'__version__ = "{DRIFT}"\n',
+            encoding="utf-8",
+        )
+        problems = bump_version.find_problems(self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("cli/cartwright/__init__.py", problems[0])
+
+    def test_nested_package_json_version_is_never_read_or_rewritten(self):
+        target = self.root / "frontend" / "package.json"
+        document = json.loads(target.read_text(encoding="utf-8"))
+        document["overrides"] = {"nested": {"version": "3.3.3"}}
+        target.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(bump_version.find_problems(self.root), [])
+        bump_version.apply_version(self.root, version=NEW, skip_openapi=True)
+        rewritten = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(rewritten["version"], NEW)
+        self.assertEqual(rewritten["overrides"]["nested"]["version"], "3.3.3")
+
+    def test_apply_syncs_every_mirror_to_the_root(self):
+        (self.root / "VERSION").write_text(f"{NEW}\n", encoding="utf-8")
+        changed = bump_version.apply_version(self.root, skip_openapi=True)
+        self.assertEqual(changed, SYNC_PATHS)
+        # The generated copy still drifts, and check is what says so.
+        problems = bump_version.find_problems(self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(OPENAPI_PATH, problems[0])
+
+    def test_apply_with_version_bumps_root_mirrors_and_regens_openapi(self):
+        calls = []
+        changed = bump_version.apply_version(
+            self.root, version=NEW, runner=fake_spectacular(self.root, calls)
+        )
+        self.assertEqual(changed, ["VERSION"] + SYNC_PATHS + [OPENAPI_PATH])
+        self.assertEqual(bump_version.find_problems(self.root), [])
+        self.assertEqual(
+            (self.root / "VERSION").read_text(encoding="utf-8"), f"{NEW}\n"
+        )
+        argv, cwd, env = calls[0]
+        self.assertEqual(
+            argv,
+            [
+                sys.executable,
+                "manage.py",
+                "spectacular",
+                "--color",
+                "--validate",
+                "--file",
+                "docs/openapi.yaml",
+            ],
+        )
+        self.assertEqual(cwd, self.root / "backend")
+        self.assertEqual(env["PYTHONHASHSEED"], "0")
+        self.assertEqual(len(calls), 1)
+
+    def test_apply_is_idempotent(self):
+        calls = []
+        runner = fake_spectacular(self.root, calls)
+        bump_version.apply_version(self.root, version=NEW, runner=runner)
+        changed = bump_version.apply_version(self.root, version=NEW, runner=runner)
+        self.assertEqual(changed, [])
+        self.assertEqual(bump_version.find_problems(self.root), [])
+
+    def test_apply_preserves_unrelated_content(self):
+        bump_version.apply_version(
+            self.root,
+            version=NEW,
+            runner=fake_spectacular(self.root, []),
+        )
+        backend_toml = (self.root / "backend" / "pyproject.toml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('name = "cartwright-backend"', backend_toml)
+        self.assertIn('[tool.decoy]\nversion = "9.9.9"', backend_toml)
+        cli_toml = (self.root / "cli" / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn("# keep in sync with VERSION", cli_toml)
+        init = (self.root / "cli" / "cartwright" / "__init__.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('"""Cartwright CLI package."""', init)
+        package = json.loads(
+            (self.root / "frontend" / "package.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(package["name"], "cartwright-storefront")
+        self.assertEqual(package["version"], NEW)
+
+    def test_apply_writes_nothing_when_a_mirror_is_unparsable(self):
+        target = self.root / "cli" / "pyproject.toml"
+        broken = target.read_text(encoding="utf-8").replace(
+            f'version = "{OLD}"  # keep in sync with VERSION\n', ""
+        )
+        target.write_text(broken, encoding="utf-8")
+        before = (self.root / "VERSION").read_text(encoding="utf-8")
+        with self.assertRaises(bump_version.BumpError):
+            bump_version.apply_version(self.root, version=NEW, skip_openapi=True)
+        self.assertEqual((self.root / "VERSION").read_text(encoding="utf-8"), before)
+        self.assertEqual(
+            (self.root / "backend" / "VERSION").read_text(encoding="utf-8"),
+            f"{OLD}\n",
+        )
+
+    def test_regen_failure_is_loud_and_leaves_drift_visible(self):
+        def failing_runner(argv, cwd, env):
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr="spectacular exploded"
+            )
+
+        with self.assertRaises(bump_version.BumpError) as caught:
+            bump_version.apply_version(self.root, version=NEW, runner=failing_runner)
+        self.assertIn("spectacular exploded", str(caught.exception))
+        problems = bump_version.find_problems(self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(OPENAPI_PATH, problems[0])
+
+    def test_regen_without_manage_py_fails_loudly(self):
+        (self.root / "backend" / "manage.py").unlink()
+        with self.assertRaises(bump_version.BumpError):
+            bump_version.apply_version(self.root, version=NEW)
+
+    def test_invalid_versions_are_rejected(self):
+        for bad in ("", "1.2", "1.2.3.4", "v1.2.3", "1.2.x", "../1.2.3", "1.2.3+build"):
+            with self.subTest(version=bad):
+                with self.assertRaises(bump_version.BumpError):
+                    bump_version.validate_version(bad)
+        for good in ("0.1.0", "1.2.3", "10.20.30", "1.2.3-rc.1", "1.2.3-beta.2"):
+            with self.subTest(version=good):
+                self.assertEqual(bump_version.validate_version(good), good)
+
+    def test_missing_or_multiline_root_version_cannot_be_judged(self):
+        (self.root / "VERSION").unlink()
+        with self.assertRaises(bump_version.BumpError):
+            bump_version.read_root_version(self.root)
+        (self.root / "VERSION").write_text("1.2.3\n4.5.6\n", encoding="utf-8")
+        with self.assertRaises(bump_version.BumpError):
+            bump_version.read_root_version(self.root)
+
+    def test_main_check_exit_codes(self):
+        # --root is a top-level option: it precedes the subcommand.
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(bump_version.main(["--root", str(self.root), "check"]), 0)
+        self.drift(self.root, "cli/pyproject.toml")
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(bump_version.main(["--root", str(self.root), "check"]), 1)
+        self.assertIn("cli/pyproject.toml", stderr.getvalue())
+        (self.root / "VERSION").unlink()
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(bump_version.main(["--root", str(self.root), "check"]), 2)
+
+    def test_main_apply_rejects_an_invalid_version(self):
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(
+                bump_version.main(
+                    ["--root", str(self.root), "apply", "--version", "1.2"]
+                ),
+                2,
+            )
+        self.assertEqual(
+            (self.root / "VERSION").read_text(encoding="utf-8"), f"{OLD}\n"
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

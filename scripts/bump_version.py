@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""Sync every declared version copy from the root ``VERSION`` file (RV1).
+
+The root ``VERSION`` is the single source of truth. Every other copy is a
+mirror of it, rewritten here rather than by hand:
+
+- ``backend/VERSION`` (the Docker-context stamp),
+- ``backend/pyproject.toml`` and ``cli/pyproject.toml`` (``[project].version``),
+- ``cli/cartwright/__init__.py`` (``__version__``),
+- ``frontend/package.json`` (top-level ``version``; the storefront carries the
+  unified version even though it deploys separately).
+
+``backend/docs/openapi.yaml`` ``info.version`` is generated, not hand-set:
+``apply`` regenerates it with ``manage.py spectacular`` (which reads the root
+``VERSION`` via settings), and ``check`` holds it to the same value, mirroring
+the CI OpenAPI drift gate.
+
+``check`` (the default) exits 1 naming each drifted, missing or unparsable
+copy. ``apply`` rewrites the mirrors in memory first and only then touches
+disk, so an unparsable mirror aborts before anything is half-synced; it
+regenerates the OpenAPI document last, once the root stamp it reads is in
+place. ``apply --version X.Y.Z`` also moves the root stamp (validated as
+SemVer, prerelease suffix allowed). ``--skip-openapi`` exists for trees with
+no Django environment to regenerate in; the OpenAPI copy then still drifts
+until a regeneration, and ``check`` says so.
+
+Exit codes: 0 = in sync (check) or synced (apply), 1 = drift found or a
+mirror could not be read/written/regenerated, 2 = the root version itself
+could not be read or the requested version is invalid (nothing to judge
+against).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Hand-written, in this order: the backend guard
+# (backend/tests/test_version_sync.py) pins the same literal independently,
+# so dropping a copy here fails there instead of passing silently.
+SYNC_MIRRORS = (
+    ("backend/VERSION", "plain"),
+    ("backend/pyproject.toml", "pyproject"),
+    ("cli/pyproject.toml", "pyproject"),
+    ("cli/cartwright/__init__.py", "python"),
+    ("frontend/package.json", "json"),
+)
+GENERATED_MIRRORS = (("backend/docs/openapi.yaml", "openapi"),)
+DECLARED_COPIES = SYNC_MIRRORS + GENERATED_MIRRORS
+
+ROOT_RELATIVE = "VERSION"
+OPENAPI_RELATIVE = GENERATED_MIRRORS[0][0]
+
+VERSION_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+SECTION_RE = re.compile(r"^\s*\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?$")
+PYPROJECT_VERSION_RE = re.compile(r"^(\s*version\s*=\s*)(\"[^\"]*\"|'[^']*')")
+PYTHON_VERSION_RE = re.compile(
+    r"^(__version__\s*=\s*)(\"[^\"]*\"|'[^']*')", re.MULTILINE
+)
+# Anchored to the two-space indent of the committed top-level key, so a
+# nested "version" (e.g. under overrides) is never read or rewritten.
+JSON_VERSION_RE = re.compile(r'^(  "version"[ \t]*:[ \t]*)("[^"]*")', re.MULTILINE)
+OPENAPI_INFO_RE = re.compile(r"^info:\s*$")
+OPENAPI_VERSION_RE = re.compile(r"^  version:\s*(\S+)\s*$")
+
+
+class BumpError(ValueError):
+    """A mirror is missing, unparsable or ambiguous, or regen failed."""
+
+
+def validate_version(version):
+    if not VERSION_RE.match(version or ""):
+        raise BumpError(
+            f"invalid version {version!r}: expected MAJOR.MINOR.PATCH with an "
+            "optional -prerelease suffix"
+        )
+    return version
+
+
+def read_root_version(root):
+    """The canonical version; BumpError when it cannot be judged at all."""
+    path = Path(root) / ROOT_RELATIVE
+    if not path.is_file():
+        raise BumpError(f"{ROOT_RELATIVE} is missing under {root}")
+    return validate_version(_read_plain(path.read_text(encoding="utf-8")))
+
+
+def _read_plain(text):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise BumpError(f"expected exactly one non-blank line, found {len(lines)}")
+    return lines[0]
+
+
+def _project_version_lines(text):
+    """(index, match) pairs for `version =` lines inside `[project]` only."""
+    found = []
+    section = None
+    for index, line in enumerate(text.splitlines()):
+        if line.lstrip().startswith("[["):
+            section = None
+            continue
+        header = SECTION_RE.match(line)
+        if header:
+            section = header.group(1)
+            continue
+        if section == "project":
+            match = PYPROJECT_VERSION_RE.match(line)
+            if match:
+                found.append((index, match))
+    return found
+
+
+def _unquote(token):
+    return token[1:-1]
+
+
+def read_mirror_text(text, kind, relative):
+    if kind == "plain":
+        return _read_plain(text)
+    if kind == "pyproject":
+        found = _project_version_lines(text)
+        if len(found) != 1:
+            raise BumpError(
+                f"{relative}: expected exactly one [project] version, "
+                f"found {len(found)}"
+            )
+        return _unquote(found[0][1].group(2))
+    if kind == "python":
+        found = list(PYTHON_VERSION_RE.finditer(text))
+        if len(found) != 1:
+            raise BumpError(
+                f"{relative}: expected exactly one __version__, found {len(found)}"
+            )
+        return _unquote(found[0].group(2))
+    if kind == "json":
+        try:
+            document = json.loads(text)
+        except json.JSONDecodeError as error:
+            raise BumpError(f"{relative}: invalid JSON ({error})") from error
+        version = document.get("version") if isinstance(document, dict) else None
+        if not isinstance(version, str) or not version:
+            raise BumpError(f"{relative}: no top-level string version")
+        found = list(JSON_VERSION_RE.finditer(text))
+        if len(found) != 1:
+            raise BumpError(
+                f"{relative}: expected exactly one top-level version key, "
+                f"found {len(found)}"
+            )
+        return version
+    if kind == "openapi":
+        return _read_openapi_version(text, relative)
+    raise BumpError(f"{relative}: unknown mirror kind {kind!r}")
+
+
+def _read_openapi_version(text, relative):
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not OPENAPI_INFO_RE.match(line):
+            continue
+        found = []
+        for following in lines[index + 1 :]:
+            if following.strip() and not following[:1].isspace():
+                break
+            match = OPENAPI_VERSION_RE.match(following)
+            if match:
+                found.append(match.group(1).strip("\"'"))
+        if len(found) != 1:
+            raise BumpError(
+                f"{relative}: expected exactly one info.version, found {len(found)}"
+            )
+        return found[0]
+    raise BumpError(f"{relative}: no top-level info: block")
+
+
+def read_copy_version(root, relative, kind):
+    path = Path(root) / relative
+    if not path.is_file():
+        raise BumpError(f"{relative}: missing file")
+    return read_mirror_text(path.read_text(encoding="utf-8"), kind, relative)
+
+
+def find_problems(root, expected=None):
+    """One problem line per drifted/missing/unparsable copy; [] when in sync."""
+    root = Path(root)
+    if expected is None:
+        expected = read_root_version(root)
+    problems = []
+    for relative, kind in DECLARED_COPIES:
+        try:
+            actual = read_copy_version(root, relative, kind)
+        except (BumpError, OSError) as error:
+            problems.append(str(error))
+            continue
+        if actual != expected:
+            problems.append(f"{relative}: expected {expected}, got {actual}")
+    return problems
+
+
+def _rewritten_text(text, kind, relative, version):
+    if kind == "plain":
+        _read_plain(text)
+        return f"{version}\n"
+    if kind == "pyproject":
+        found = _project_version_lines(text)
+        if len(found) != 1:
+            raise BumpError(
+                f"{relative}: expected exactly one [project] version, "
+                f"found {len(found)}"
+            )
+        lines = text.splitlines()
+        index, match = found[0]
+        lines[index] = (
+            lines[index][: match.start(2)]
+            + f'"{version}"'
+            + lines[index][match.end(2) :]
+        )
+        return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+    if kind == "python":
+        found = list(PYTHON_VERSION_RE.finditer(text))
+        if len(found) != 1:
+            raise BumpError(
+                f"{relative}: expected exactly one __version__, found {len(found)}"
+            )
+        match = found[0]
+        return text[: match.start(2)] + f'"{version}"' + text[match.end(2) :]
+    if kind == "json":
+        found = list(JSON_VERSION_RE.finditer(text))
+        if len(found) != 1:
+            raise BumpError(
+                f"{relative}: expected exactly one version key, found {len(found)}"
+            )
+        match = found[0]
+        return text[: match.start(2)] + f'"{version}"' + text[match.end(2) :]
+    raise BumpError(f"{relative}: {kind} copies are generated, never hand-written")
+
+
+def _default_runner(argv, cwd, env):
+    return subprocess.run(
+        argv, cwd=cwd, env=env, capture_output=True, text=True, check=False
+    )
+
+
+def regen_openapi(root, runner=None):
+    """Regenerate the committed schema; its info.version follows the root."""
+    root = Path(root)
+    backend = root / "backend"
+    if not (backend / "manage.py").is_file():
+        raise BumpError(f"{OPENAPI_RELATIVE}: no backend/manage.py to regenerate with")
+    argv = [
+        sys.executable,
+        "manage.py",
+        "spectacular",
+        "--color",
+        "--validate",
+        "--file",
+        "docs/openapi.yaml",
+    ]
+    env = {**os.environ, "PYTHONHASHSEED": "0"}
+    result = (runner or _default_runner)(argv, cwd=backend, env=env)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[-2000:]
+        raise BumpError(f"{OPENAPI_RELATIVE}: spectacular regen failed: {detail}")
+
+
+def apply_version(root, version=None, skip_openapi=False, runner=None):
+    """Sync every copy to `version` (default: the root stamp). Returns changed.
+
+    All mirror rewrites are computed before any file is touched, and the
+    OpenAPI regen runs last (its settings read the root stamp just written),
+    so a failure cannot leave a silently half-synced tree unreported:
+    whatever was not regenerated still shows up in `find_problems`.
+    """
+    root = Path(root)
+    current = None
+    try:
+        current = read_root_version(root)
+    except BumpError:
+        if version is None:
+            raise
+    target = validate_version(version) if version is not None else current
+
+    rewritten = {}
+    for relative, kind in SYNC_MIRRORS:
+        path = root / relative
+        if not path.is_file():
+            raise BumpError(f"{relative}: missing file")
+        original = path.read_text(encoding="utf-8")
+        rewritten[relative] = _rewritten_text(original, kind, relative, target)
+        if rewritten[relative] == original:
+            del rewritten[relative]
+
+    changed = []
+    if current != target:
+        (root / ROOT_RELATIVE).write_text(f"{target}\n", encoding="utf-8")
+        changed.append(ROOT_RELATIVE)
+    for relative, text in rewritten.items():
+        (root / relative).write_text(text, encoding="utf-8")
+        changed.append(relative)
+
+    if not skip_openapi:
+        before = read_copy_version(root, OPENAPI_RELATIVE, "openapi")
+        regen_openapi(root, runner=runner)
+        after = read_copy_version(root, OPENAPI_RELATIVE, "openapi")
+        if after != target:
+            raise BumpError(
+                f"{OPENAPI_RELATIVE}: regenerated version {after}, expected {target}"
+            )
+        if before != after:
+            changed.append(OPENAPI_RELATIVE)
+    return changed
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Check or sync every version copy from the root VERSION."
+    )
+    parser.add_argument(
+        "--root",
+        default=str(REPO_ROOT),
+        help="repository root holding VERSION (default: this script's repo)",
+    )
+    subparsers = parser.add_subparsers(dest="command")
+    subparsers.add_parser("check", help="fail when any copy drifts from VERSION")
+    apply_parser = subparsers.add_parser(
+        "apply", help="rewrite every copy (and the OpenAPI doc) to the version"
+    )
+    apply_parser.add_argument(
+        "--version",
+        help="MAJOR.MINOR.PATCH[-prerelease] to set in VERSION and every copy "
+        "(default: sync copies to the existing VERSION)",
+    )
+    apply_parser.add_argument(
+        "--skip-openapi",
+        action="store_true",
+        help="do not regenerate docs/openapi.yaml (check will report its drift)",
+    )
+    args = parser.parse_args(argv)
+    root = Path(args.root)
+    command = args.command or "check"
+
+    if command == "check":
+        try:
+            expected = read_root_version(root)
+        except BumpError as error:
+            print(f"bump_version: {error}", file=sys.stderr)
+            return 2
+        problems = find_problems(root, expected)
+        for problem in problems:
+            print(f"bump_version: drift: {problem}", file=sys.stderr)
+        if problems:
+            return 1
+        print(
+            f"bump_version: all {len(DECLARED_COPIES)} copies match VERSION ({expected})"
+        )
+        return 0
+
+    if args.version is not None:
+        try:
+            validate_version(args.version)
+        except BumpError as error:
+            print(f"bump_version: {error}", file=sys.stderr)
+            return 2
+    try:
+        changed = apply_version(
+            root, version=args.version, skip_openapi=args.skip_openapi
+        )
+    except BumpError as error:
+        print(f"bump_version: {error}", file=sys.stderr)
+        return 1
+    if changed:
+        for relative in changed:
+            print(f"bump_version: synced {relative}")
+    else:
+        print("bump_version: already in sync")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
