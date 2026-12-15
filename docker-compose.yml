@@ -70,9 +70,11 @@ services:
       # (lock_timeout, statement_timeout,
       # idle_in_transaction_session_timeout) are set nowhere here: they
       # are per-environment DATABASE_URL ?options=-c values, else the
-      # server default -- see the deploy runbook.
-      DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE:-60}"
-      DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS:-true}"
+      # server default -- see the deploy runbook. The `-` form (not `:-`)
+      # defaults only when UNSET: a blank value passes through and keeps
+      # settings.py's own reading (blank health-checks = False).
+      DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE-60}"
+      DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS-true}"
       # The web process is also a Celery PRODUCER (enqueued shipping
       # bookings): without a broker default its .delay() would target
       # redis://localhost (settings fallback) inside this container and
@@ -195,8 +197,8 @@ services:
       # Same anchor as backend: one password home, one database.
       DATABASE_URL: *database-url
       # #63: same bounded, health-checked connection defaults as backend.
-      DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE:-60}"
-      DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS:-true}"
+      DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE-60}"
+      DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS-true}"
       # Defaulted HERE because settings.py falls back to redis://localhost,
       # which inside a container is the container itself - a worker would fail
       # every publish. A .env value overrides it. backend deliberately gets no
@@ -237,8 +239,8 @@ services:
       # Same anchor and boot-guard keys as the worker.
       DATABASE_URL: *database-url
       # #63: same bounded, health-checked connection defaults as backend.
-      DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE:-60}"
-      DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS:-true}"
+      DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE-60}"
+      DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS-true}"
       REDIS_URL: "${REDIS_URL:-redis://redis:6379/0}"
       DJANGO_ENV: "${DJANGO_ENV:-production}"
       CSRF_TRUSTED_ORIGINS: "${CSRF_TRUSTED_ORIGINS:?set CSRF_TRUSTED_ORIGINS in the repo-root .env}"

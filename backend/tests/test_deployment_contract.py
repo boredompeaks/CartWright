@@ -1334,20 +1334,23 @@ class DatabaseConnectionContractTests(SimpleTestCase):
         value = self.environment[key].strip()
         if len(value) >= 2 and value[0] == value[-1] == '"':
             value = value[1:-1]
-        match = re.match(r"^\$\{" + key + r":-([^}]*)\}$", value)
+        match = re.match(r"^\$\{" + key + r"-([^}]*)\}$", value)
         assert match, f"{key} is not a defaulted pass-through: {value!r}"
         return match.group(1)
 
     def test_every_app_service_pins_connection_age_and_health_checks(self):
         # backend, worker and beat all open database connections; the
-        # literal defaults are the oracle, on all three services.
+        # literal defaults are the oracle, on all three services. The
+        # colon-less `-` form defaults only when UNSET, so a blank .env
+        # value still passes through to settings.py's own reading
+        # (blank DB_CONN_HEALTH_CHECKS resolves False) -- `:-` would
+        # silently flip that blank case to the default (Devin, #288).
+        self.assertEqual(self.text.count('DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE-60}"'), 3)
         self.assertEqual(
-            self.text.count('DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE:-60}"'), 3
-        )
-        self.assertEqual(
-            self.text.count('DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS:-true}"'),
+            self.text.count('DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS-true}"'),
             3,
         )
+        self.assertNotIn("DB_CONN_HEALTH_CHECKS:-", self.text)
         self.assertEqual(self.compose_default("DB_CONN_MAX_AGE"), "60")
         self.assertEqual(self.compose_default("DB_CONN_HEALTH_CHECKS"), "true")
 
