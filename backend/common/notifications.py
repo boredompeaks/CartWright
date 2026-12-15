@@ -282,9 +282,9 @@ def _notify_order_paid(context):
     """order.paid -> order-confirmation email (task: T-20261118-009)."""
     order = context.get("order")
     if order is None:
-        # A call-site bug, not a send failure: warn and keep the caller alive.
-        logger.warning("dispatch order.paid: missing order in context")
-        return []
+        # S1/R1: no order, no mail. Raise so the drain retries/dead-letters
+        # loudly instead of stamping SENT on an empty send list.
+        raise UnresolvableNotification("dispatch order.paid: missing order in context")
     return [
         SendRequest(
             "email",
@@ -309,8 +309,10 @@ def _send_order_status(context, template_name, subject, *, event_label):
     """Lifecycle-transition mail, following ``_notify_order_paid`` exactly."""
     order = context.get("order")
     if order is None:
-        logger.warning("dispatch %s: missing order in context", event_label)
-        return []
+        # S1/R1: as in _notify_order_paid, never a silent empty success.
+        raise UnresolvableNotification(
+            f"dispatch {event_label}: missing order in context"
+        )
     return [
         SendRequest(
             "email",
@@ -856,6 +858,9 @@ def _mark_intent_done(intent):
 
 
 # PR194-delta3: outbox dedup row (key derived as in enqueue) proves delivery.
+# S1/R2: only a LIVE row counts (PENDING/FAILED will send, SENT has sent);
+# a DEAD or expired row proves the mail was not captured and must not
+# stamp the intent DONE.
 def _intent_enqueued(intent):
     payload = serialize_context(intent.payload)
     key = _dedup_key(
@@ -864,11 +869,24 @@ def _intent_enqueued(intent):
         intent.occurrence or None,
         channel=getattr(intent, "channel", "email") or "email",
     )
-    return NotificationOutbox.objects.filter(dedup_key=key).exists()
+    return NotificationOutbox.objects.filter(
+        dedup_key=key,
+        status__in=(
+            NotificationOutbox.Status.PENDING,
+            NotificationOutbox.Status.FAILED,
+            NotificationOutbox.Status.SENT,
+        ),
+        expires_at__gt=timezone.now(),
+    ).exists()
 
 
 def _attempt_intent(intent, context):
-    """One enqueue attempt for an intent; raises on failure, None is dedup."""
+    """One enqueue attempt for an intent; raises on failure.
+
+    S1/R2: ``enqueue`` returning None only means dedup, so success also
+    requires the standing row to be live (see ``_intent_enqueued``);
+    a DEAD/expired dedup row is a failed attempt, never DONE.
+    """
     if intent.last_error.startswith("NotificationPayloadError:"):
         # Deterministic poison: the stored payload could never serialize, so
         # replaying it would loop forever without the bound below.
@@ -885,6 +903,11 @@ def _attempt_intent(intent, context):
     if len(entry.channels) != 1:
         kwargs["channel"] = getattr(intent, "channel", "email") or "email"
     enqueue(intent.event_type, context, **kwargs)
+    if not _intent_enqueued(intent):
+        raise LookupError(
+            f"no live notification outbox row for {intent.event_type!r} "
+            "(dedup row missing, dead-lettered, or expired)"
+        )
 
 
 def enqueue_durable(event_type, context=None, occurrence=None):
