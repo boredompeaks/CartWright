@@ -452,9 +452,14 @@ class SourceDiscriminatorTests(AdminRoleChangeMixin, ApiTestCase):
 
         admin_rows = AuditEvent.objects.filter(source=AuditEvent.Source.ADMIN)
         api_rows = AuditEvent.objects.filter(source=AuditEvent.Source.API)
-        self.assertEqual(admin_rows.count(), 1)
+        # #186 field-aware mirror: the roles twin covers staff_roles only;
+        # the payload's second-precision date_joined differs in
+        # microseconds, so the generic mirror also records that field.
+        # Exactly one roles row, and it is the admin one.
+        self.assertEqual(admin_rows.count(), 2)
         self.assertEqual(api_rows.count(), 1)
-        self.assertEqual(admin_rows.get().event_type, "staff.roles_updated")
+        self.assertEqual(admin_rows.filter(event_type="staff.roles_updated").count(), 1)
+        self.assertEqual(admin_rows.filter(event_type="staff.admin_change").count(), 1)
         self.assertEqual(api_rows.get().event_type, "catalogue.created")
         self.assertFalse(
             AuditEvent.objects.filter(source=AuditEvent.Source.SYSTEM)

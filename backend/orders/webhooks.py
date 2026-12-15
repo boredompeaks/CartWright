@@ -910,6 +910,25 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
                 order.id,
                 order.currency,
             )
+            # #186 A2: audit like the direct path (_apply_refunded) and
+            # mark the recorded event terminal REFUSED bound to this order,
+            # so a later bind does not re-process and re-log it. The amount
+            # is re-stored at the payload currency, as the direct path does.
+            AuditEvent.record(
+                AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                order=order,
+                detail={
+                    "event_id": recorded.event_id,
+                    "refund_currency": entity_currency,
+                    "order_currency": order.currency,
+                },
+            )
+            recorded.order = order
+            recorded.outcome = PaymentEvent.Outcome.REFUSED
+            payload_amount = _store_money(entity.get("amount"), entity_currency)
+            if payload_amount is not None:
+                recorded.amount = payload_amount
+            recorded.save(update_fields=["order", "outcome", "amount"])
             continue
         amount = _store_money(
             entity.get("amount"),
@@ -941,9 +960,14 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
             occurrence=provider_refund_id,
         )
         reconciled = True
-        if recorded.order_id != order.id:
-            recorded.order = order
-            recorded.save(update_fields=["order"])
+        # #186 A2: a reconciled early refund is applied, not still-recorded,
+        # so later binds do not re-upsert and re-enqueue it. The amount is
+        # the order-scale recalculation above (the stored amount may be at
+        # the default scale when the entity omitted currency).
+        recorded.order = order
+        recorded.outcome = PaymentEvent.Outcome.APPLIED
+        recorded.amount = amount
+        recorded.save(update_fields=["order", "outcome", "amount"])
     if reconciled:
         payment_fields = apply_refund_to_payment(order, now=timezone.now())
         if payment_fields:
