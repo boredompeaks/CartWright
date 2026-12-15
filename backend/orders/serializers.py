@@ -72,9 +72,25 @@ class MoneyField(serializers.DecimalField):
         return money_string(value)
 
 
+class RowMoneyField(MoneyField):
+    """Money denominated in its row's currency, for the published schema.
+
+    The exponent map spans 0 (JPY) to 4 (CLF), so a row amount can carry up to
+    four fractional digits on top of the eight integral ones the (10, 2)
+    column allows. Declaring that here keeps the generated OpenAPI pattern
+    admitting every string :class:`MoneyField` can emit; the store-currency
+    coupon preview keeps the plain (10, 2) :class:`MoneyField`.
+    """
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("max_digits", 12)
+        kwargs.setdefault("decimal_places", 4)
+        super().__init__(**kwargs)
+
+
 class OrderItemSerializer(serializers.ModelSerializer):
-    price = MoneyField()
-    subtotal = MoneyField()
+    price = RowMoneyField()
+    subtotal = RowMoneyField()
 
     class Meta:
         model = OrderItem
@@ -124,9 +140,9 @@ class OrderSerializer(serializers.ModelSerializer):
         slug_field="code",
         read_only=True,
     )
-    discount_amount = MoneyField()
-    total_amount = MoneyField()
-    shipping_amount = MoneyField()
+    discount_amount = RowMoneyField()
+    total_amount = RowMoneyField()
+    shipping_amount = RowMoneyField()
 
     class Meta:
         model = Order

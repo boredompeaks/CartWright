@@ -7,7 +7,9 @@ surfaces (coupon preview) keep the 2 dp fallback.
 """
 
 from decimal import Decimal
+from pathlib import Path
 
+import yaml
 from django.test import SimpleTestCase, tag
 
 from orders.models import Order
@@ -19,6 +21,8 @@ from orders.serializers import (
 )
 
 from .tests import OrderTestBase
+
+COMMITTED_OPENAPI = Path(__file__).resolve().parents[1] / "docs" / "openapi.yaml"
 
 
 class MoneyStringTests(SimpleTestCase):
@@ -46,6 +50,33 @@ class MoneyStringTests(SimpleTestCase):
 
     def test_unbound_field_falls_back_to_two_decimals(self):
         self.assertEqual(MoneyField().to_representation(Decimal("1000.00")), "1000.00")
+
+
+class MoneySchemaTests(SimpleTestCase):
+    """The published contract admits every string the row fields can emit."""
+
+    def _schemas(self):
+        return yaml.safe_load(COMMITTED_OPENAPI.read_text())["components"]["schemas"]
+
+    def test_row_money_patterns_admit_every_exponent(self):
+        schemas = self._schemas()
+        order = schemas["Order"]["properties"]
+        item = schemas["OrderItem"]["properties"]
+        row_money = [
+            order["discount_amount"],
+            order["total_amount"],
+            order["shipping_amount"],
+            item["price"],
+            item["subtotal"],
+        ]
+        for field in row_money:
+            for rendered in ("1000", "1000.00", "1.020", "1.2345"):
+                self.assertRegex(rendered, field["pattern"])
+
+    def test_coupon_preview_keeps_the_two_place_pattern(self):
+        preview = self._schemas()["CouponPreview"]["properties"]
+        self.assertRegex("1000.00", preview["subtotal"]["pattern"])
+        self.assertNotRegex("1.020", preview["subtotal"]["pattern"])
 
 
 @tag("orders")
