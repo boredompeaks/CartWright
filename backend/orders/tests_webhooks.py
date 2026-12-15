@@ -4547,20 +4547,22 @@ class BareRefundHealingTests(WebhookTestCase):
             outcome=PaymentEvent.Outcome.RECORDED,
             payload={},
         )
-        PaymentEvent.objects.create(
-            event_id="evt_DRAIN_FAIL",
-            dedup_key="drain-fail",
-            event_type="payment.refunded",
-            gateway_payment_id="pay_FAIL",
-            outcome=PaymentEvent.Outcome.RECORDED,
-            payload={},
-        )
+        # Two poison rows: the counter accumulates, it is not pinned to one.
+        for suffix in ("FAIL", "FAIL2"):
+            PaymentEvent.objects.create(
+                event_id=f"evt_DRAIN_{suffix}",
+                dedup_key=f"drain-{suffix.lower()}",
+                event_type="payment.refunded",
+                gateway_payment_id=f"pay_{suffix}",
+                outcome=PaymentEvent.Outcome.RECORDED,
+                payload={},
+            )
         from orders import webhooks as webhook_module
 
         real = webhook_module._reconcile_bound_refunds
 
         def flaky(payment_id):
-            if payment_id == "pay_FAIL":
+            if payment_id in ("pay_FAIL", "pay_FAIL2"):
                 raise RuntimeError("lock timeout")
             return real(payment_id)
 
@@ -4573,13 +4575,14 @@ class BareRefundHealingTests(WebhookTestCase):
 
         self.assertEqual(
             out.getvalue().strip(),
-            "drain_recorded_refunds: examined 3 recorded refund(s); "
-            "booked 1; unbound 1; failed 1.",
+            "drain_recorded_refunds: examined 4 recorded refund(s); "
+            "booked 1; unbound 1; failed 2.",
         )
-        self.assertIn(
-            "recorded refund reconcile failed for event evt_DRAIN_FAIL; continuing",
-            "\n".join(logs.output),
-        )
+        for event_id in ("evt_DRAIN_FAIL", "evt_DRAIN_FAIL2"):
+            self.assertIn(
+                f"recorded refund reconcile failed for event {event_id}; continuing",
+                "\n".join(logs.output),
+            )
         self._assert_healed(order)
 
     def test_a_replayed_refund_keeps_one_ledger_row(self):

@@ -596,6 +596,26 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertTrue(Refund.objects.filter(order=heals).exists())
         self.assertEqual(self.enqueued, [(heals.pk, "pay_NEW2")])
 
+    def test_heal_skips_a_fully_refunded_stamped_order(self):
+        # Zero remaining is skipped silently, not attempted and refused.
+        from io import StringIO
+
+        order = self._stamped_held_order("pay_FULL1", "held-full")
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("500.00"),
+            reason="Early full",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_FULL1",
+        )
+
+        with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
+            with self.assertNoLogs("orders.held_auto_refund", level="CRITICAL"):
+                call_command("reconcile_held_capture_refunds", stdout=StringIO())
+
+        self.assertEqual(Refund.objects.count(), 1)
+
     def test_heal_skips_a_stamped_order_with_no_payment_reference(self):
         # An empty gateway reference is not a held intent candidate; the
         # sweep must not even attempt a reserve (which would log critical).
