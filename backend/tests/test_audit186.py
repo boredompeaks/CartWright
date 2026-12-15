@@ -394,6 +394,108 @@ class Audit186DjangoAdminAutoLogTests(ApiTestCase):
             0,
         )
 
+    def test_twin_covers_only_its_fields_other_fields_still_mirror(self):
+        # Strix review 2: the staff_roles twin covers only the roles part
+        # of a user save. A roles-only log_change is fully covered (no
+        # mirror row); a profile+roles log_change still mirrors, with the
+        # covered label filtered out of the mirrored message.
+        from django.contrib import admin as django_admin
+
+        from common.audit import log_mutation
+        from common.roles import ROLE_SUPPORT
+
+        chief = make_role_user(ROLE_ADMIN, "a186-twinchief")
+        user_admin = django_admin.site._registry[User]
+        request = RequestFactory().post("/")
+        request.user = chief
+
+        roles_only = make_role_user(ROLE_SUPPORT, "a186-roleonly")
+        log_mutation(
+            request,
+            roles_only,
+            AuditEvent.EventType.STAFF_ROLES_UPDATED,
+            "staff_roles_updated",
+            AuditEvent.Source.ADMIN,
+            changes=[("staff_roles", ["support"], ["marketing"])],
+        )
+        user_admin.log_change(
+            request, roles_only, [{"changed": {"fields": ["Staff roles"]}}]
+        )
+        self.assertEqual(
+            AuditEvent.objects.filter(event_type="staff.admin_change").count(),
+            0,
+        )
+
+        both = make_role_user(ROLE_SUPPORT, "a186-bothfields")
+        log_mutation(
+            request,
+            both,
+            AuditEvent.EventType.STAFF_ROLES_UPDATED,
+            "staff_roles_updated",
+            AuditEvent.Source.ADMIN,
+            changes=[("staff_roles", ["support"], ["marketing"])],
+        )
+        user_admin.log_change(
+            request,
+            both,
+            [{"changed": {"fields": ["Email", "Staff roles"]}}],
+        )
+        mirrors = AuditEvent.objects.filter(event_type="staff.admin_change")
+        self.assertEqual(mirrors.count(), 1)
+        mirror = mirrors.get()
+        self.assertEqual(mirror.detail["object_id"], str(both.pk))
+        self.assertIn("Email", mirror.detail["change_message"])
+        self.assertNotIn("Staff roles", mirror.detail["change_message"])
+
+    def test_successful_order_change_form_mirrors_exactly_once(self):
+        # The aborted-save guard must not over-skip: a legal status move
+        # through the change form persists and mirrors exactly once.
+        if not User.objects.filter(username="a186boss2").exists():
+            User.objects.create_superuser(
+                "a186boss2", "a186boss2@example.com", TEST_PASSWORD
+            )
+        self.assertTrue(self.client.login(username="a186boss2", password=TEST_PASSWORD))
+        buyer = self.make_user("a186-ok-buyer")
+        order = Order.objects.create(
+            user=buyer,
+            full_name="Seam Buyer",
+            phone="9999999999",
+            address="1 Test Lane",
+            city="Indore",
+            state="MP",
+            pincode="452001",
+            total_amount=Decimal("750.00"),
+            status="pending",
+        )
+        res = self.client.post(
+            f"/admin/orders/order/{order.id}/change/",
+            {
+                "user": order.user_id,
+                "full_name": order.full_name,
+                "phone": order.phone,
+                "address": order.address,
+                "city": order.city,
+                "state": order.state,
+                "pincode": order.pincode,
+                "status": "confirmed",
+                "_save": "Save",
+                "items-TOTAL_FORMS": "0",
+                "items-INITIAL_FORMS": "0",
+                "items-MIN_NUM_FORMS": "0",
+                "items-MAX_NUM_FORMS": "1000",
+            },
+            follow=True,
+        )
+        self.assertEqual(res.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                event_type="staff.admin_change", order=order
+            ).count(),
+            1,
+        )
+
     def test_coupon_toggle_with_structured_twin_is_not_doubled(self):
         # CouponAdmin.save_model already writes a structured AuditEvent;
         # the generic admin mirror must not add a second page row.

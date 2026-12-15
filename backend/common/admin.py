@@ -17,7 +17,7 @@ from django.db import transaction
 from django.shortcuts import render
 from django.urls import reverse
 
-from common.middleware import admin_audit_twin_seen
+from common.middleware import admin_audit_twin_covered, normalize_audit_field_name
 from common.permissions import user_has_capability
 
 logger = logging.getLogger(__name__)
@@ -192,10 +192,11 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
     # the page the complete reader without a LogEntry union at read time.
     # Writers that already record a structured AuditEvent via log_mutation
     # in save_model (coupon toggle, site settings, staff roles) are the
-    # twin: log_mutation registers it server-side for this request (never
-    # keyed on the caller-supplied X-Request-ID, which a staff user could
-    # reuse to suppress their own rows), and the mirror skips on that
-    # signal so the action is visible exactly once.
+    # twin: log_mutation registers it server-side for this request with the
+    # fields it covered (never keyed on the caller-supplied X-Request-ID,
+    # which a staff user could reuse to suppress their own rows), and the
+    # mirror skips only those covered fields so nothing is hidden or
+    # reported twice.
 
     def log_addition(self, request, obj, message=""):
         result = super().log_addition(request, obj, message)
@@ -229,23 +230,47 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
             "addition",
             "change",
         ):
-            # OrderAdmin.save_model refuses some status moves by returning
-            # early, yet Django still calls log_change afterwards (its
-            # LogEntry then over-claims). Mirror only when the persisted
-            # status is the one on the instance, so the page never repeats
-            # an aborted move as fact (#186/Strix LOW).
-            persisted_status = (
-                type(obj)
-                .objects.filter(pk=obj.pk)
-                .values_list("status", flat=True)
-                .first()
-            )
-            if persisted_status != obj.status:
+            # OrderAdmin.save_model refuses some moves by returning early,
+            # yet Django still calls log_change afterwards (its LogEntry
+            # then over-claims). Mirror only when every persisted concrete
+            # field matches the instance, so the page never repeats an
+            # aborted save as fact (#186/Strix LOW).
+            attnames = [f.attname for f in obj._meta.concrete_fields]
+            persisted = type(obj).objects.filter(pk=obj.pk).values(*attnames).first()
+            if persisted is None or any(
+                getattr(obj, attname) != persisted[attname] for attname in attnames
+            ):
                 return
-        if admin_audit_twin_seen(
+        covered = admin_audit_twin_covered(
             (getattr(request.user, "pk", None), obj._meta.label_lower, str(obj.pk))
-        ):
-            return
+        )
+        if covered is not None:
+            # A structured twin already reported part of this save. Skip
+            # only the fields it covered (#186/Strix MEDIUM): a user save
+            # editing both profile fields and staff roles must still
+            # mirror the profile part, with covered labels filtered out.
+            if isinstance(message, str):
+                return
+            kept = []
+            for entry in message:
+                changed = entry.get("changed") if isinstance(entry, dict) else None
+                if (
+                    isinstance(changed, dict)
+                    and "fields" in changed
+                    and "name" not in changed
+                ):
+                    fields = [
+                        label
+                        for label in changed["fields"]
+                        if normalize_audit_field_name(label) not in covered
+                    ]
+                    if fields:
+                        kept.append({"changed": {"fields": fields}})
+                else:
+                    kept.append(entry)
+            if not kept:
+                return
+            message = kept
         # Django's changeform passes a structured list message; the admin
         # LogEntry JSON-encodes it, so the mirror stores the same text.
         if not isinstance(message, str):

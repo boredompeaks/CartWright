@@ -156,7 +156,14 @@ def log_mutation(request, obj, event_type, action, source, changes=()):
         # never dedup on the caller-supplied request id.
         from common.middleware import register_admin_audit_twin
 
-        register_admin_audit_twin((event.actor_id, obj._meta.label_lower, str(obj.pk)))
+        register_admin_audit_twin(
+            (event.actor_id, obj._meta.label_lower, str(obj.pk)),
+            covered_fields=[
+                entry["field"]
+                for entry in structured
+                if isinstance(entry, dict) and "field" in entry
+            ],
+        )
     return event
 
 
