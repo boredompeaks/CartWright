@@ -145,11 +145,7 @@ def notify_out_of_stock(rows):
 def _failure_rows(recent):
     """Render the failed-payment AuditEvent instances for the alert body."""
     return [
-        "- {event_type} order {order_id} at {created_at:%Y-%m-%d %H:%M:%S}".format(
-            event_type=row.event_type,
-            order_id=row.order_id,
-            created_at=row.created_at,
-        )
+        f"- {row.event_type} order {row.order_id} at {row.created_at:%Y-%m-%d %H:%M:%S}"
         for row in recent
     ]
 
@@ -262,10 +258,7 @@ def notify_integration_outage(detail_text):
 def _backlog_rows(rows):
     """Render stale recorded-capture PaymentEvent rows for the alert body."""
     return [
-        "- {event_id} recorded at {created_at:%Y-%m-%d %H:%M:%S}".format(
-            event_id=row.event_id,
-            created_at=row.created_at,
-        )
+        f"- {row.event_id} recorded at {row.created_at:%Y-%m-%d %H:%M:%S}"
         for row in rows
     ]
 

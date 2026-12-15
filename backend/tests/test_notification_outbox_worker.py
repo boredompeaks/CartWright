@@ -60,16 +60,16 @@ def future():
 
 
 def make_order(user=None, total="499.99", **overrides):
-    fields = dict(
-        user=user,
-        full_name="Drain Buyer",
-        phone="9876543210",
-        address="12 Rose Lane",
-        city="Mumbai",
-        state="Maharashtra",
-        pincode="400001",
-        total_amount=Decimal(total),
-    )
+    fields = {
+        "user": user,
+        "full_name": "Drain Buyer",
+        "phone": "9876543210",
+        "address": "12 Rose Lane",
+        "city": "Mumbai",
+        "state": "Maharashtra",
+        "pincode": "400001",
+        "total_amount": Decimal(total),
+    }
     fields.update(overrides)
     order = Order.objects.create(**fields)
     if not order.order_number:

@@ -39,6 +39,16 @@ def _b32_decode_or_none(value):
         return None
 
 
+def _is_fernet_shaped(value):
+    # Test-owned shape oracle (not the production helper): urlsafe-base64
+    # decoding to a 0x80 version byte with >=73 bytes and (len-57)%16==0.
+    try:
+        raw = base64.urlsafe_b64decode(value.encode("ascii"))
+    except (UnicodeError, ValueError):
+        return False
+    return len(raw) >= 73 and raw[0] == 0x80 and (len(raw) - 57) % 16 == 0
+
+
 class TOTPEncryptionAtRestTests(TestCase):
     def setUp(self):
         self.user = User.objects.create_user(username="encuser", password="x")
@@ -153,6 +163,59 @@ class TOTPEncryptionAtRestTests(TestCase):
         raw = _raw_secret(self.device.pk)
         self.assertNotEqual(raw, SECRET)
         self.assertEqual(TOTPDevice.objects.get(pk=self.device.pk).secret, SECRET)
+
+    def test_backfill_sweep_leaves_zero_plaintext_and_is_idempotent(self):
+        # #122 S1/C2 dump-level proof: a production-shaped copy is a mixed
+        # estate - one row already Fernet-encrypted by current code, two
+        # legacy plaintext rows as a restored/old-writer DB holds them (raw
+        # SQL bypasses ORM encryption). A dump carries exactly these raw
+        # column bytes, so sweeping the raw column sweeps the dump. After
+        # the release-path backfill: 0 plaintext-shaped rows, every row
+        # decrypts to its original secret, and a rerun leaves every raw
+        # value byte-identical (idempotent, as in a re-run release).
+        originals = {self.device.pk: SECRET}
+        for username in ("sweep2", "sweep3"):
+            secret = totp.generate_secret()
+            device = TOTPDevice.objects.create(
+                user=User.objects.create_user(username=username, password="x"),
+                secret=secret,
+                enabled=True,
+                confirmed_at=timezone.now(),
+            )
+            originals[device.pk] = secret
+            self._write_raw(device.pk, secret)
+        self.assertEqual(len(set(originals.values())), 3)
+
+        def sweep():
+            table = connection.ops.quote_name(TOTPDevice._meta.db_table)
+            with connection.cursor() as cursor:
+                cursor.execute(f"SELECT id, secret FROM {table} ORDER BY id")
+                return dict(cursor.fetchall())
+
+        # Precondition: the sweep can see the legacy estate (2 plaintext, 1 token).
+        before = sweep()
+        self.assertEqual(set(before), set(originals))
+        self.assertEqual(sum(raw == originals[pk] for pk, raw in before.items()), 2)
+        self.assertEqual(sum(_is_fernet_shaped(raw) for raw in before.values()), 1)
+
+        call_command("backfill_totp_encryption", stdout=StringIO())
+
+        after = sweep()
+        self.assertEqual(set(after), set(originals))
+        plaintext_after = [
+            pk
+            for pk, raw in after.items()
+            if raw == originals[pk] or not _is_fernet_shaped(raw)
+        ]
+        self.assertEqual(plaintext_after, [])
+        self.assertEqual(after[self.device.pk], before[self.device.pk])
+        for pk, raw in after.items():
+            with self.subTest(pk=pk):
+                self.assertNotIn(originals[pk], raw)
+                self.assertEqual(TOTPDevice.objects.get(pk=pk).secret, originals[pk])
+
+        call_command("backfill_totp_encryption", stdout=StringIO())
+        self.assertEqual(sweep(), after)
 
     def test_backfill_does_not_overwrite_concurrent_reenrollment(self):
         # Interleave: after the snapshot, a live re-enrollment writes a new

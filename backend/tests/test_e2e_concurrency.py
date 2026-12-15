@@ -499,7 +499,7 @@ class CaptureRaceTests(TransactionTestCase):
         """Issue every verify at once; return (status_code, body) per buyer."""
         attempts = [
             (client, order_id, gateway_id)
-            for (client, order_id), gateway_id in zip(buyers, gateway_ids)
+            for (client, order_id), gateway_id in zip(buyers, gateway_ids, strict=True)
         ]
         if connection.vendor != "postgresql":
             return [
@@ -570,7 +570,7 @@ class CaptureRaceTests(TransactionTestCase):
             gateway.utility.verify_payment_signature.return_value = None
             gateway.payment.fetch.side_effect = _captured_payment_fetch
 
-            for (client, order_id), gateway_id in zip(buyers, gateway_ids):
+            for (client, order_id), gateway_id in zip(buyers, gateway_ids, strict=True):
                 intent = client.post(
                     "/api/orders/payment/", {"order_id": order_id}, format="json"
                 )

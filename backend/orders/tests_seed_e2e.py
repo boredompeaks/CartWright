@@ -56,7 +56,7 @@ def _credentials_env(**overrides):
 def _no_credentials_env():
     # An empty value is the resolver's "unset" case, so this needs no deletion and cannot
     # leave a developer's real env var behind.
-    with mock.patch.dict(os.environ, {name: "" for name in CREDENTIAL_ENV}):
+    with mock.patch.dict(os.environ, dict.fromkeys(CREDENTIAL_ENV, "")):
         yield
 
 

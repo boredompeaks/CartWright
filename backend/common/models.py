@@ -346,6 +346,45 @@ class NotificationIntent(models.Model):
         return f"{self.created_at:%Y-%m-%d %H:%M:%S} {self.event_type} ({self.status})"
 
 
+class NotificationDrainHeartbeat(models.Model):
+    """Singleton liveness stamp for the notification drain (issue #122 C4).
+
+    Every completed drain pass rewrites this one row; the health probe
+    (``ops.services._notification_pipeline_healthy``) degrades when the stamp
+    is older than five beat ticks, even when the outbox is empty -- a dead
+    worker owing no mail was previously invisible. A database row, not a
+    cache key: with no shared cache configured the default cache is
+    per-process, so a worker's stamp would never reach the web process
+    serving /health/. No row at all means no drain has completed since the
+    heartbeat migration was applied (the fresh-deploy grace case).
+    """
+
+    stamped_at = models.DateTimeField()
+
+    class Meta:
+        verbose_name = "Notification drain heartbeat"
+        verbose_name_plural = "Notification drain heartbeats"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1  # singleton, like ops.SiteSettings
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def stamp(cls, when=None):
+        """Record one completed drain pass at ``when`` (default: now)."""
+        cls.objects.update_or_create(
+            pk=1, defaults={"stamped_at": when or timezone.now()}
+        )
+
+    @classmethod
+    def last_stamped_at(cls):
+        """The last completed drain pass, or None if none has completed."""
+        return cls.objects.values_list("stamped_at", flat=True).first()
+
+    def __str__(self):
+        return f"Notification drain heartbeat {self.stamped_at:%Y-%m-%d %H:%M:%S}"
+
+
 class SavedFilter(models.Model):
     """One staff user's named changelist filter, private to the account and model.
 

@@ -5,6 +5,7 @@ import signal
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
 
@@ -136,7 +137,7 @@ class DatabaseSuiteLock:
                 if time.monotonic() >= deadline:
                     holder = self._holder()
                     os.close(fd)
-                    raise SuiteLockError(self._refusal(holder))
+                    raise SuiteLockError(self._refusal(holder)) from None
                 time.sleep(0.1)
         self._fd = fd
         self._write_owner()
@@ -145,22 +146,16 @@ class DatabaseSuiteLock:
     def release(self):
         fd, self._fd = self._fd, None
         for sig, previous in self._previous_handlers.items():
-            try:
+            with suppress(ValueError, OSError):
                 signal.signal(sig, previous)
-            except (ValueError, OSError):
-                pass
         self._previous_handlers.clear()
         if fd is None:
             return
-        try:
+        with suppress(OSError):
             _unlock(fd)
-        except OSError:
-            pass
         os.close(fd)
-        try:
+        with suppress(FileNotFoundError):
             self.owner_path.unlink()
-        except FileNotFoundError:
-            pass
 
     def __enter__(self):
         self.acquire()
@@ -171,10 +166,8 @@ class DatabaseSuiteLock:
         return False
 
     def _write_owner(self):
-        try:
+        with suppress(OSError):
             self.owner_path.write_text(f"{os.getpid()}\n", encoding="ascii")
-        except OSError:
-            pass
 
     def _holder(self):
         try:

@@ -2234,8 +2234,11 @@ class TOTPConsumeRaceTests(TransactionTestCase):
             for stale in stale_pair:
 
                 class FakeQS:
+                    def __init__(self, stale=stale):
+                        self._stale = stale
+
                     def first(self):
-                        return stale
+                        return self._stale
 
                 def fake_filter(*args, stale=stale, **kwargs):
                     if kwargs.get("enabled") is False:

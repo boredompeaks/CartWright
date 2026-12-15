@@ -8,7 +8,7 @@ export type RegisterResult = {
 };
 
 export function register(username: string, email: string, password: string) {
-  return apiFetch<RegisterResult>("/api/accounts/register/", {
+  return apiFetch<RegisterResult>("/api/v1/account/register/", {
     method: "POST",
     body: { username, email, password },
   });
@@ -16,12 +16,12 @@ export function register(username: string, email: string, password: string) {
 
 export function usernameAvailable(username: string) {
   return apiFetch<{ available: boolean; message: string }>(
-    `/api/accounts/username-available/?username=${encodeURIComponent(username)}`,
+    `/api/v1/account/username-available/?username=${encodeURIComponent(username)}`,
   );
 }
 
 export function verifyEmail(uid: string, token: string) {
-  return apiFetch<{ message: string }>("/api/accounts/verify-email/", {
+  return apiFetch<{ message: string }>("/api/v1/account/verify-email/", {
     method: "POST",
     body: { uid, token },
   });
@@ -29,20 +29,20 @@ export function verifyEmail(uid: string, token: string) {
 
 export function resendVerification(email: string) {
   return apiFetch<{ message: string }>(
-    "/api/accounts/resend-verification/",
+    "/api/v1/account/resend-verification/",
     { method: "POST", body: { email } },
   );
 }
 
 export function forgotUsername(email: string) {
-  return apiFetch<{ message: string }>("/api/accounts/forgot-username/", {
+  return apiFetch<{ message: string }>("/api/v1/account/forgot-username/", {
     method: "POST",
     body: { email },
   });
 }
 
 export function requestPasswordReset(email: string) {
-  return apiFetch<{ message: string }>("/api/accounts/password-reset/", {
+  return apiFetch<{ message: string }>("/api/v1/account/password-reset/", {
     method: "POST",
     body: { email },
   });
@@ -50,7 +50,7 @@ export function requestPasswordReset(email: string) {
 
 export function resetPassword(uid: string, token: string, password: string) {
   return apiFetch<{ message: string }>(
-    "/api/accounts/password-reset/confirm/",
+    "/api/v1/account/password-reset/confirm/",
     { method: "POST", body: { uid, token, password } },
   );
 }

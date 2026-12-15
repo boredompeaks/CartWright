@@ -1,6 +1,5 @@
 import json
-from datetime import datetime, timedelta
-from datetime import timezone as dt_timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -95,17 +94,17 @@ class ShipmentTestCase(ApiTestCase):
         self.guest_shipment = self._shipment(self.guest_order, "TRK-402")
 
     def _account_order(self, order_number, **overrides):
-        fields = dict(
-            user=self.buyer,
-            order_number=order_number,
-            full_name="Track Buyer",
-            phone="9876500011",
-            address="12 Secret Rose Lane",
-            city="Mumbai",
-            state="Maharashtra",
-            pincode="400001",
-            total_amount=Decimal("1048.99"),
-        )
+        fields = {
+            "user": self.buyer,
+            "order_number": order_number,
+            "full_name": "Track Buyer",
+            "phone": "9876500011",
+            "address": "12 Secret Rose Lane",
+            "city": "Mumbai",
+            "state": "Maharashtra",
+            "pincode": "400001",
+            "total_amount": Decimal("1048.99"),
+        }
         fields.update(overrides)
         return Order.objects.create(**fields)
 
@@ -124,13 +123,13 @@ class ShipmentTestCase(ApiTestCase):
         )
 
     def _shipment(self, order, tracking_number, **overrides):
-        fields = dict(
-            order=order,
-            tracking_number=tracking_number,
-            carrier="BlueDart",
-            status=Shipment.Status.LABEL_CREATED,
-            internal_note="Pallet 12, bay 4 - not before 09:00",
-        )
+        fields = {
+            "order": order,
+            "tracking_number": tracking_number,
+            "carrier": "BlueDart",
+            "status": Shipment.Status.LABEL_CREATED,
+            "internal_note": "Pallet 12, bay 4 - not before 09:00",
+        }
         fields.update(overrides)
         return Shipment.objects.create(**fields)
 
@@ -1476,7 +1475,7 @@ class OrderLifecycleSyncTests(ShipmentTestCase):
         # move that omits updated_at leaves the order looking untouched on any "changed since" query.
         order = self._order_in("confirmed")
         shipment = self._parcel(order)
-        stale = datetime(2026, 1, 1, tzinfo=dt_timezone.utc)
+        stale = datetime(2026, 1, 1, tzinfo=UTC)
         Order.objects.filter(pk=order.pk).update(updated_at=stale)
         order.refresh_from_db()
         self.assertEqual(order.updated_at, stale)
