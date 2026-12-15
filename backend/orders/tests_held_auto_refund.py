@@ -840,6 +840,41 @@ class HeldAutoRefundTests(WebhookTestCase):
         audit = AuditEvent.objects.get(event_type="payment.held_refund_narrowed")
         self.assertEqual(audit.detail["narrowed_amount"], "900.50")
 
+    def test_narrowing_skips_an_exact_fit_intent(self):
+        # amount == remaining needs no resize: no audit, straight to send.
+        from common.models import AuditEvent
+
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("200.00"),
+            reason="Early partial",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_EXACTPART",
+        )
+        intent = Refund.objects.create(
+            order=order,
+            amount=Decimal("1000.50"),
+            reason="Held capture auto-refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.PROVIDER_REFUSED,
+            idempotency_key=f"held-capture-{order.pk}-pay_TEST9",
+        )
+
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            self._drain(order.pk)
+
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type="payment.held_refund_narrowed"
+            ).exists()
+        )
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, Refund.Status.PROCESSED)
+        self.assertEqual(CountingAdapter.create_calls()[0][2], 100050)
+
     def test_narrowing_is_skipped_when_nothing_is_left(self):
         # Zero remaining is a skip, never a zero-amount narrowing.
         from common.models import AuditEvent
