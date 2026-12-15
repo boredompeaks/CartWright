@@ -13,7 +13,7 @@ from rest_framework.throttling import ScopedRateThrottle
 from common import notifications
 from common.models import NotificationIntent, NotificationOutbox
 from common.testing import ApiTestCase
-from products.models import ProductVariant, RestockNotification, products
+from products.models import Product, ProductVariant, RestockNotification
 
 
 @tag("restock")
@@ -87,7 +87,7 @@ class RestockOptInEndpointTests(ApiTestCase):
 
     def test_opt_in_to_delisted_product_is_uniform_with_unknown_slug(self):
         """A delisted product is not an offer, so on this surface it must be indistinguishable from a nonexistent one, or opt-in becomes an existence oracle."""
-        products.objects.filter(pk=self.product.pk).update(is_active=False)
+        Product.objects.filter(pk=self.product.pk).update(is_active=False)
         _, token = self.api_login(username=self.user.username)
         delisted = self.client.post(self._url(), format="json")
         unknown = self.client.post(
@@ -405,7 +405,7 @@ class RestockTriggerTests(ApiTestCase):
     # would link to a 404; relist releases the waiting rows through the same fan-out.
 
     def _delist(self):
-        products.objects.filter(pk=self.product.pk).update(is_active=False)
+        Product.objects.filter(pk=self.product.pk).update(is_active=False)
 
     def test_a_restock_while_delisted_sends_no_mail_and_leaves_optins_waiting(self):
         self._opt_in(self.buyer)
@@ -437,7 +437,7 @@ class RestockTriggerTests(ApiTestCase):
             self.client.login(username="releaser", password="S3cure-Passphrase!")
         )
         res = self.client.post(
-            "/admin/products/products/",
+            "/admin/products/product/",
             {
                 "action": "relist_products",
                 "_selected_action": [str(self.product.id)],
@@ -479,7 +479,7 @@ class RestockTriggerTests(ApiTestCase):
             self.client.login(username="releaser2", password="S3cure-Passphrase!")
         )
         res = self.client.post(
-            "/admin/products/products/",
+            "/admin/products/product/",
             {
                 "action": "relist_products",
                 "_selected_action": [str(self.product.id)],
@@ -678,7 +678,7 @@ class RestockGuestOptInTests(ApiTestCase):
             {"email": "guest@example.com"},
             format="json",
         )
-        products.objects.filter(pk=self.product.pk).update(is_active=False)
+        Product.objects.filter(pk=self.product.pk).update(is_active=False)
         guest_delisted = self._guest_post({"email": "guest@example.com"})
         self.assertEqual(guest_unknown.status_code, 404, guest_unknown.data)
         self.assertEqual(guest_delisted.status_code, 404, guest_delisted.data)
@@ -866,8 +866,8 @@ class RestockDurableTests(ApiTestCase):
         self._opt_in(self.buyer)
         self.product.adjust_stock(None, 5, "restock")
         self.assertEqual(NotificationOutbox.objects.count(), 1)
-        products.register_back_in_stock_release(self.product)
-        products.register_back_in_stock_release(self.product)
+        Product.register_back_in_stock_release(self.product)
+        Product.register_back_in_stock_release(self.product)
         self.assertEqual(NotificationOutbox.objects.count(), 1)
         self.assertEqual(NotificationIntent.objects.count(), 1)
         self.assertEqual(notifications.drain_notifications().sent, 1)
@@ -906,7 +906,7 @@ class RestockDurableTests(ApiTestCase):
     def test_delisted_before_drain_defers_until_relist(self):
         self._opt_in(self.buyer)
         self.product.adjust_stock(None, 5, "restock")
-        products.objects.filter(pk=self.product.pk).update(is_active=False)
+        Product.objects.filter(pk=self.product.pk).update(is_active=False)
         result = notifications.drain_notifications()
         self.assertEqual(result.failed, 1)
         self.assertEqual(result.sent, 0)
@@ -914,14 +914,12 @@ class RestockDurableTests(ApiTestCase):
         row = NotificationOutbox.objects.get()
         self.assertEqual(row.status, "failed")
         self.assertIn("delisted", row.last_error)
-        products.objects.filter(pk=self.product.pk).update(is_active=True)
+        Product.objects.filter(pk=self.product.pk).update(is_active=True)
         NotificationOutbox.objects.filter(pk=row.pk).update(
             next_attempt_at=timezone.now() - timezone.timedelta(seconds=1)
         )
         # Relist release finds the row already claimed: no second intent.
-        products.register_back_in_stock_release(
-            products.objects.get(pk=self.product.pk)
-        )
+        Product.register_back_in_stock_release(Product.objects.get(pk=self.product.pk))
         self.assertEqual(NotificationIntent.objects.count(), 1)
         self.assertEqual(notifications.drain_notifications().sent, 1)
         self.assertEqual(len(mail.outbox), 1)
@@ -950,7 +948,7 @@ class RestockDurableTests(ApiTestCase):
     def test_stale_full_save_preserves_the_episode_counter(self):
         """A catalogue edit saved from a pre-restock snapshot must not roll restock_cycle back (#241 Devin)."""
         self._opt_in(self.buyer)
-        stale = products.objects.get(pk=self.product.pk)
+        stale = Product.objects.get(pk=self.product.pk)
         self.assertEqual(stale.restock_cycle, 0)
         self.product.adjust_stock(None, 5, "restock")
         stale.description = "Edited from a stale snapshot."
@@ -1025,11 +1023,11 @@ class RestockDurableTests(ApiTestCase):
             mock.patch.object(notifications, "enqueue_durable", return_value=None),
             self.assertLogs("products.models", level="ERROR"),
         ):
-            products.register_back_in_stock_release(self.product)
+            Product.register_back_in_stock_release(self.product)
         self.assertIsNone(RestockNotification.objects.get(user=self.buyer).notified_at)
         self.assertEqual(NotificationIntent.objects.count(), 0)
         self.assertEqual(self.product.sellable_stock(), 5)
-        products.register_back_in_stock_release(self.product)
+        Product.register_back_in_stock_release(self.product)
         self.assertEqual(notifications.drain_notifications().sent, 1)
         self.assertEqual(mail.outbox[0].to, ["durablebuyer@example.com"])
 
@@ -1341,7 +1339,7 @@ class RestockDurableTests(ApiTestCase):
         """Variant-less legacy product at 0 gains its first variant at 5: that is a crossing, not a migration (no phantom exemption)."""
         from decimal import Decimal
 
-        legacy = products.objects.create(
+        legacy = Product.objects.create(
             name="Legacy Rose",
             description="No variants yet.",
             price=Decimal("10.00"),
@@ -1529,7 +1527,7 @@ class RestockConcurrencyTests(TransactionTestCase):
 
         from django.db import close_old_connections
 
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Concurrent Rose",
             description="Contended restock.",
             price=Decimal("10.00"),
@@ -1551,7 +1549,7 @@ class RestockConcurrencyTests(TransactionTestCase):
             close_old_connections()
             try:
                 barrier.wait(timeout=30)
-                products.objects.get(pk=product.pk).adjust_stock(None, 3, "restock")
+                Product.objects.get(pk=product.pk).adjust_stock(None, 3, "restock")
             except Exception as exc:  # collected, asserted empty below
                 errors.append(exc)
             finally:
@@ -1587,7 +1585,7 @@ class RestockConcurrencyTests(TransactionTestCase):
         from django.contrib.auth.models import User
         from django.db import close_old_connections
 
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Retire Race Rose",
             description="Contended retirements.",
             price=Decimal("10.00"),
@@ -1680,7 +1678,7 @@ class RestockConcurrencyTests(TransactionTestCase):
             close_old_connections()
             try:
                 barrier.wait(timeout=30)
-                products.objects.get(pk=product.pk).adjust_stock(None, 3, "restock")
+                Product.objects.get(pk=product.pk).adjust_stock(None, 3, "restock")
             except Exception as exc:  # collected, asserted empty below
                 errors.append(exc)
             finally:
@@ -1704,7 +1702,7 @@ class RestockConcurrencyTests(TransactionTestCase):
 
         from django.contrib.auth.models import User
 
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Patch Race Legacy",
             description="Variant-less race.",
             price=Decimal("10.00"),
@@ -1734,7 +1732,7 @@ class RestockConcurrencyTests(TransactionTestCase):
 
         from django.contrib.auth.models import User
 
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Patch Race Variant",
             description="Variant-ful race.",
             price=Decimal("10.00"),
@@ -1766,7 +1764,7 @@ class RestockConcurrencyTests(TransactionTestCase):
         from django.contrib.auth.models import User
         from django.db import close_old_connections
 
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Stale Save Rose",
             description="Contended saves.",
             price=Decimal("10.00"),
@@ -1780,7 +1778,7 @@ class RestockConcurrencyTests(TransactionTestCase):
             ),
             product=product,
         )
-        stale = products.objects.get(pk=product.pk)
+        stale = Product.objects.get(pk=product.pk)
         barrier = threading.Barrier(2)
         errors = []
 
@@ -1801,8 +1799,8 @@ class RestockConcurrencyTests(TransactionTestCase):
             try:
                 barrier.wait(timeout=30)
                 for _ in range(30):
-                    products.objects.get(pk=product.pk).adjust_stock(None, 1, "restock")
-                    products.objects.get(pk=product.pk).adjust_stock(None, -1, "sale")
+                    Product.objects.get(pk=product.pk).adjust_stock(None, 1, "restock")
+                    Product.objects.get(pk=product.pk).adjust_stock(None, -1, "sale")
             except Exception as exc:  # collected, asserted empty below
                 errors.append(exc)
             finally:

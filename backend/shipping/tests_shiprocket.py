@@ -14,7 +14,7 @@ from django.test import TestCase, TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 
 from orders.models import Order, OrderItem
-from products.models import products
+from products.models import Product
 from shipping.checks import _shipping_adapter_check
 from shipping.lifecycle import (
     book_shipment,
@@ -151,7 +151,7 @@ def make_order(**overrides):
 
 
 def add_item(order, quantity=1, price="1048.99", name="Attar"):
-    product = products.objects.create(
+    product = Product.objects.create(
         name=name, description="desc", price=Decimal(price), size=50, category="attar"
     )
     return OrderItem.objects.create(
@@ -2326,7 +2326,7 @@ class CheckoutNoLockAcrossNetworkTests(TransactionTestCase):
 
         from cart.models import Cart, CartItem
         from orders.views.checkout import _place_order
-        from products.models import products
+        from products.models import Product
 
         if connection.vendor != "postgresql":
             self.skipTest("row-lock probe needs PostgreSQL")
@@ -2342,7 +2342,7 @@ class CheckoutNoLockAcrossNetworkTests(TransactionTestCase):
             method=method, amount=Decimal("99.00"), postal_code_prefix="41"
         )
         buyer = User.objects.create_user(username="lockprobe")
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Lock Probe Attar",
             description="desc",
             price=Decimal("500.00"),

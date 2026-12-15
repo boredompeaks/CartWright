@@ -120,7 +120,7 @@ class WishlistItem(models.Model):
         related_name="wishlist_items",
     )
     product = models.ForeignKey(
-        "products.products",
+        "products.product",
         on_delete=models.CASCADE,
         related_name="wishlist_items",
     )

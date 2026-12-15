@@ -4,7 +4,7 @@ Rules for all future changes to this repo. Existing code predates some of these;
 
 ## Naming
 
-- Models: singular, `CapWords` (`Product`, not `products`). `products.models.products` is legacy and will be renamed in a later phase with a migration.
+- Models: singular, `CapWords` (`Product`, not `products`).
 - Views: verb-first (`product_list_create`, not `product_list` handling 5 methods).
 - Private helpers prefixed `_` (existing pattern: `_send_email`).
 

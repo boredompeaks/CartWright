@@ -11,7 +11,7 @@ from rest_framework.test import APIClient
 
 import cart.views as cart_views
 from cart.models import Cart, CartItem
-from products.models import ProductVariant, products
+from products.models import Product, ProductVariant
 
 CONFLICT = "Product already in cart with a different variant"
 
@@ -30,7 +30,7 @@ class CartVariantRaceTests(TransactionTestCase):
             username="racer", password="S3cure-Passphrase!"
         )
         self.cart = Cart.objects.create(user=self.user)
-        self.product = products.objects.create(
+        self.product = Product.objects.create(
             name="Race Rose",
             description="Contended cart product.",
             price=Decimal("10.00"),

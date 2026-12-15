@@ -18,7 +18,7 @@ from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from orders.models import Order, OrderItem
-from products.models import products
+from products.models import Product
 from shipping.checks import _shipping_adapter_check
 from shipping.delhivery import (
     DelhiveryAdapter,
@@ -193,7 +193,7 @@ def make_order(**overrides):
 
 
 def add_item(order, quantity=1, price="1048.99", name="Attar"):
-    product = products.objects.create(
+    product = Product.objects.create(
         name=name, description="desc", price=Decimal(price), size=50, category="attar"
     )
     return OrderItem.objects.create(

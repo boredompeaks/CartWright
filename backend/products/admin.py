@@ -12,7 +12,7 @@ from django.utils.html import format_html, mark_safe
 from common.admin import DEFAULT_CONFIRM_WARNING, RoleAwareModelAdmin
 from common.saved_filters import SavedFilterMixin
 
-from .models import ProductVariant, StockMovement, products
+from .models import Product, ProductVariant, StockMovement
 
 INLINE_STOCK_FIELD = "stock"
 INLINE_STOCK_REASON = StockMovement.Reason.CORRECTION
@@ -45,7 +45,7 @@ class StockMovementInline(admin.TabularInline):
         return False
 
 
-@admin.register(products)
+@admin.register(Product)
 class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
     # SavedFilterMixin rides first so the saved-filter merge precedes both
     # changelist_view branches. Delete rides ``products.publish``.
@@ -304,18 +304,18 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             return None
         log_message = self.RELIST_LOG_MESSAGE if on_sale else self.DELIST_LOG_MESSAGE
         with transaction.atomic():
-            products.objects.filter(pk__in=[target.pk for target in targets]).update(
+            Product.objects.filter(pk__in=[target.pk for target in targets]).update(
                 is_active=on_sale
             )
             self.log_bulk_action(request, targets, log_message)
             if on_sale:
                 # Relist makes "you can buy it again" true: register the same
                 # fan-out for in-stock rows (the claim machinery dedupes).
-                for target in products.objects.filter(
+                for target in Product.objects.filter(
                     pk__in=[t.pk for t in targets], is_active=True
                 ):
                     if target.sellable_stock() > 0:
-                        products.register_back_in_stock_release(target)
+                        Product.register_back_in_stock_release(target)
         self.message_user(
             request,
             f"{len(targets)} product(s) "
@@ -387,7 +387,7 @@ class ProductVariantAdmin(RoleAwareModelAdmin):
         with transaction.atomic():
             locked = {
                 product.pk: product
-                for product in products.objects.select_for_update()
+                for product in Product.objects.select_for_update()
                 .filter(pk__in=by_product)
                 .order_by("id")
             }
@@ -397,7 +397,7 @@ class ProductVariantAdmin(RoleAwareModelAdmin):
             result = super().delete_queryset(request, queryset)
             for pid, product in locked.items():
                 if aggregate_before[pid] and product.sellable_stock() == 0:
-                    products._rearm_restock_notifications(product)
+                    Product._rearm_restock_notifications(product)
             return result
 
     def delete_view(self, request, object_id, extra_context=None):

@@ -14,12 +14,12 @@ from unittest.mock import patch
 from django.db import close_old_connections, connection, connections
 from django.test import TestCase, TransactionTestCase
 
-from products.models import ProductVariant, products
+from products.models import Product, ProductVariant
 
 
 class StockOnlySaveVariantPriceTests(TestCase):
     def make_product_with_unset_variant(self):
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Unset Variant Price",
             description="A fragrance with rose and musk notes.",
             price=Decimal("10.00"),
@@ -103,7 +103,7 @@ class StockOnlySaveVariantPriceTests(TestCase):
 
 
 def _make_legacy_product():
-    return products.objects.create(
+    return Product.objects.create(
         name="Prefetch Cache Rose",
         description="A fragrance with rose and musk notes.",
         price=Decimal("30.00"),
@@ -119,7 +119,7 @@ class PrefetchFreezeGuardTests(TestCase):
 
     def test_prefetched_empty_cache_partial_price_save_refused(self):
         product = _make_legacy_product()
-        stale = products.objects.prefetch_related("variants").get(pk=product.pk)
+        stale = Product.objects.prefetch_related("variants").get(pk=product.pk)
         self.assertEqual(list(stale.variants.all()), [])
 
         ProductVariant.objects.create(
@@ -134,7 +134,7 @@ class PrefetchFreezeGuardTests(TestCase):
 
     def test_prefetched_empty_cache_full_price_save_refused(self):
         product = _make_legacy_product()
-        stale = products.objects.prefetch_related("variants").get(pk=product.pk)
+        stale = Product.objects.prefetch_related("variants").get(pk=product.pk)
         ProductVariant.objects.create(
             product=product, name="Late", price=Decimal("30.00"), stock=10
         )
@@ -151,7 +151,7 @@ class PrefetchFreezeGuardTests(TestCase):
         # copy, so a stale stock edit on a variant product is refused,
         # not silently overwritten.
         product = _make_legacy_product()
-        stale = products.objects.prefetch_related("variants").get(pk=product.pk)
+        stale = Product.objects.prefetch_related("variants").get(pk=product.pk)
         ProductVariant.objects.create(
             product=product, name="Late", price=Decimal("30.00"), stock=10
         )
@@ -165,7 +165,7 @@ class PrefetchFreezeGuardTests(TestCase):
 
     def test_prefetched_variantless_product_saves_still_work(self):
         product = _make_legacy_product()
-        stale = products.objects.prefetch_related("variants").get(pk=product.pk)
+        stale = Product.objects.prefetch_related("variants").get(pk=product.pk)
         self.assertEqual(list(stale.variants.all()), [])
 
         stale.price = Decimal("5.00")
@@ -185,7 +185,7 @@ class PrefetchFreezeGuardTests(TestCase):
         variant = ProductVariant.objects.create(
             product=product, name="Short Lived", price=Decimal("30.00"), stock=10
         )
-        stale = products.objects.prefetch_related("variants").get(pk=product.pk)
+        stale = Product.objects.prefetch_related("variants").get(pk=product.pk)
         self.assertEqual(len(list(stale.variants.all())), 1)
         variant.delete()
 
@@ -197,7 +197,7 @@ class PrefetchFreezeGuardTests(TestCase):
 
     def test_name_only_partial_on_prefetched_stale_instance_still_works(self):
         product = _make_legacy_product()
-        stale = products.objects.prefetch_related("variants").get(pk=product.pk)
+        stale = Product.objects.prefetch_related("variants").get(pk=product.pk)
         ProductVariant.objects.create(
             product=product, name="Late", price=Decimal("30.00"), stock=10
         )
@@ -221,7 +221,7 @@ class PrefetchFreezeGuardRaceTests(TransactionTestCase):
 
     def test_creation_in_flight_then_prefetched_price_save_refused(self):
         product = _make_legacy_product()
-        stale = products.objects.prefetch_related("variants").get(pk=product.pk)
+        stale = Product.objects.prefetch_related("variants").get(pk=product.pk)
         self.assertEqual(list(stale.variants.all()), [])
 
         entered = threading.Event()

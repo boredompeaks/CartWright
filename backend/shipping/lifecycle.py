@@ -25,7 +25,7 @@ from orders.state import (
     precondition_failures,
     transition_allowed,
 )
-from products.models import ProductVariant, StockMovement, products
+from products.models import Product, ProductVariant, StockMovement
 
 from .models import Shipment, ShipmentEvent, ShippingProvider
 from .parcel import build_parcel
@@ -278,7 +278,7 @@ def _restock_cod_rto_intact(shipment, order):
             if variant_id is not None
             else None
         )
-        products.objects.get(pk=product_id).adjust_stock(
+        Product.objects.get(pk=product_id).adjust_stock(
             None,
             quantity,
             StockMovement.Reason.RETURNED,
@@ -386,7 +386,7 @@ def _decrement_cod_sale_stock(order, shipment):
             else None
         )
         try:
-            products.objects.get(pk=product_id).adjust_stock(
+            Product.objects.get(pk=product_id).adjust_stock(
                 None,
                 -quantity,
                 StockMovement.Reason.SALE,

@@ -111,7 +111,7 @@ class ApiTestCase(TestCase):
         category="Floral",
         **overrides,
     ):
-        from products.models import products
+        from products.models import Product
 
         fields = {
             "name": name,
@@ -122,7 +122,7 @@ class ApiTestCase(TestCase):
             "category": category,
         }
         fields.update(overrides)
-        product = products.objects.create(**fields)
+        product = Product.objects.create(**fields)
         # task: T-20261120-003 — test-only bridge: production stays additive
         # with no default-variant backfill, but every fixture product needs a
         # variant for the suite to read.
@@ -145,14 +145,14 @@ class ApiTestCase(TestCase):
         **overrides,
     ):
         """Create a ProductVariant; a blank sku exercises save-time generation."""
-        from products.models import ProductVariant, products
+        from products.models import Product, ProductVariant
 
         if product is None:
             # task: T-20261120-005 — a bare product, not self.make_product():
             # make_product routes its default variant through this helper, so
             # calling back into it here would make the two fixtures recurse if
             # ever the product guard is wrong.
-            product = products.objects.create(
+            product = Product.objects.create(
                 name="Variant Product",
                 description="A fragrance with rose and musk notes.",
                 price=Decimal("0.00"),

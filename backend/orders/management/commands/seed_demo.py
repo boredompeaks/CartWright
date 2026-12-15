@@ -50,7 +50,7 @@ from django.utils import timezone
 from common.roles import STAFF_ROLES
 from orders.management.commands.seed_e2e import _database_is_a_test_db
 from orders.models import Coupon, Order, OrderItem
-from products.models import StockMovement, products
+from products.models import Product, StockMovement
 
 DEMO_TAG = "demo-"
 # The only declared deployment environments that are demo-safe. local covers a
@@ -96,7 +96,7 @@ def _demo_users():
 
 
 def _demo_products():
-    return products.objects.filter(name__startswith=DEMO_TAG)
+    return Product.objects.filter(name__startswith=DEMO_TAG)
 
 
 def _demo_coupons():
@@ -135,7 +135,7 @@ def _seed_staff_users(credentials):
 
 def _seed_products():
     """Create the three catalog rows the demo programs expect."""
-    p_plenty = products.objects.create(
+    p_plenty = Product.objects.create(
         name=f"{DEMO_TAG}Plenty Cartwright",
         slug=f"{DEMO_TAG}plenty-cartwright",
         description="Demo product with ample stock.",
@@ -144,7 +144,7 @@ def _seed_products():
         stock=50,
         category="demo",
     )
-    p_last = products.objects.create(
+    p_last = Product.objects.create(
         name=f"{DEMO_TAG}Last Unit Cartwright",
         slug=f"{DEMO_TAG}last-unit-cartwright",
         description="Demo product with exactly one unit left.",
@@ -153,7 +153,7 @@ def _seed_products():
         stock=1,
         category="demo",
     )
-    p_low = products.objects.create(
+    p_low = Product.objects.create(
         name=f"{DEMO_TAG}Low Stock Cartwright",
         slug=f"{DEMO_TAG}low-stock-cartwright",
         description="Demo product with low stock.",

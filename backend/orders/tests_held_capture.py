@@ -28,7 +28,7 @@ from common.models import AuditEvent
 from orders.inventory import CouponUsageExceeded
 from orders.models import Order, PaymentEvent, Refund
 from orders.tests_webhooks import WEBHOOK_SECRET, WebhookTestCase
-from products.models import StockMovement, StockReservation, products
+from products.models import Product, StockMovement, StockReservation
 
 
 def _assert_held_shape(test, order, *, payment_id="pay_TEST9", minor=120050):
@@ -134,7 +134,7 @@ class VerifyHeldBindTests(WebhookTestCase):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
         hold = self.hold_for(order, product, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
         self._login_and_mock(order)
 
@@ -168,7 +168,7 @@ class VerifyHeldBindTests(WebhookTestCase):
         product = self.add_item(order, quantity=2)
         self.add_item(order, product=product, quantity=2)
         hold = self.hold_for(order, product, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=3)
+        Product.objects.filter(pk=product.pk).update(stock=3)
         product.variants.update(stock=3)
         self._login_and_mock(order)
 
@@ -318,7 +318,7 @@ class VerifyHeldBindTests(WebhookTestCase):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
         self.hold_for(order, product, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
         client_mock = self._login_and_mock(order)
         res = self._verify(order)
@@ -620,7 +620,7 @@ class HeldFulfilmentGateTests(WebhookTestCase):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
         hold = self.hold_for(order, product, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
         self.api_login()
         client_mock = self.razorpay_mock(order_id=order.razorpay_order_id)
@@ -772,7 +772,7 @@ class HeldBindRefundScaleTests(WebhookTestCase):
         order.refresh_from_db()
         product = self.add_item(order, quantity=4)
         self.hold_for(order, product, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
         self.api_login(username)
         self.razorpay_mock(order_id=order.razorpay_order_id)
@@ -869,7 +869,7 @@ class ConcurrentHeldBindTests(TransactionTestCase):
         buyer = User.objects.create_user(
             username="ic7-buyer", password="S3cure-Passphrase!"
         )
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Race Cartwright",
             description="",
             price=Decimal("600.25"),

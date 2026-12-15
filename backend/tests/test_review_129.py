@@ -26,7 +26,7 @@ from common.testing import ApiTestCase
 from orders.access import guest_token, owns_order
 from orders.models import Coupon, Order, OrderItem, PaymentEvent
 from orders.views import checkout as checkout_views
-from products.models import StockReservation, products
+from products.models import Product, StockReservation
 
 GUEST_EMAIL = "review-guest@example.com"
 WEBHOOK_URL = "/api/v1/webhooks/razorpay/"
@@ -87,7 +87,7 @@ class ReviewDerivedPriceTests(ApiTestCase):
         small = self.make_variant(product=product, name="Small", price="10.00", stock=5)
         self.make_variant(product=product, name="Large", price="20.00", stock=1)
         # Product-only edit: the multi-variant rows stay the authority.
-        products.objects.filter(pk=product.pk).update(price=Decimal("99.00"))
+        Product.objects.filter(pk=product.pk).update(price=Decimal("99.00"))
         # Post-flip the line names the minimum-priced variant explicitly
         # (a product-only legacy line on a multi-variant product is
         # ambiguous); its own price is the displayed minimum.
@@ -159,7 +159,7 @@ class ReviewCouponSubtotalBoundaryTests(ApiTestCase):
         )
         # Make the legacy column disagree with the public variant-derived
         # price so the base implementation cannot satisfy these pins.
-        products.objects.filter(pk=self.product.pk).update(price=Decimal("99.00"))
+        Product.objects.filter(pk=self.product.pk).update(price=Decimal("99.00"))
 
     def validate(self, coupon, cart):
         return checkout_views.validate_redeemable_coupon(coupon.code, cart)

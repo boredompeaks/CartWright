@@ -560,9 +560,9 @@ class GuestCheckoutRaceTests(TransactionTestCase):
 
     def setUp(self):
         cache.clear()
-        from products.models import ProductVariant, products
+        from products.models import Product, ProductVariant
 
-        self.product = products.objects.create(
+        self.product = Product.objects.create(
             name="Race Rose",
             description="Contended guest checkout.",
             price=Decimal("500.00"),

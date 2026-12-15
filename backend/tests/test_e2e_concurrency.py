@@ -16,8 +16,7 @@ from cart.models import Cart, CartItem
 from common.money import to_minor_units
 from common.testing import ApiTestCase
 from orders.models import Order, OrderItem
-from products.models import StockMovement, StockReservation
-from products.models import products as Product
+from products.models import Product, StockMovement, StockReservation
 
 
 def _captured_payment_fetch(payment_id, timeout=None):

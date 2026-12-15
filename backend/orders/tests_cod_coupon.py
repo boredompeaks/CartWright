@@ -27,7 +27,7 @@ from orders.inventory import (
     valid_coupon_hold_count,
 )
 from orders.models import Coupon, Order, OrderItem
-from products.models import products
+from products.models import Product
 from shipping.lifecycle import append_carrier_scan
 from shipping.models import Shipment
 from shipping.provider import CarrierScan
@@ -500,7 +500,7 @@ class CodCouponRaceTests(TransactionTestCase):
                 "wt38 COD race pin is a two-connection Coupon-lock race; "
                 "only PostgreSQL row locks make it real"
             )
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Race Rose",
             description="A fragrance raced by two COD buyers.",
             price=Decimal("500.00"),

@@ -43,7 +43,7 @@ from common.permissions import (
 )
 from config.openapi import ERROR_ENVELOPE_REF
 
-from .models import ProductVariant, StockMovement, products
+from .models import Product, ProductVariant, StockMovement
 from .serializers import ProductSerializer, _ProductWriteSerializer
 
 
@@ -55,7 +55,7 @@ def _catalogue_queryset():
     variant_rows = ProductVariant.objects.filter(product=OuterRef("pk"))
     active_variant = variant_rows.filter(is_active=True)
     return (
-        products.objects.filter(is_active=True)
+        Product.objects.filter(is_active=True)
         .annotate(_has_variants=Exists(variant_rows))
         .filter(Q(_has_variants=False) | Q(Exists(active_variant)))
         .annotate(
@@ -502,14 +502,14 @@ def _save_product_update(request, serializer):
 def product_detail(request, slug):
 
     try:
-        product = products.objects.prefetch_related(
+        product = Product.objects.prefetch_related(
             Prefetch(
                 "variants",
                 queryset=ProductVariant.objects.order_by("position", "id"),
             )
         ).get(slug=slug)
 
-    except products.DoesNotExist:
+    except Product.DoesNotExist:
         return Response(
             {"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND
         )
@@ -692,8 +692,8 @@ def inventory_adjust(request):
         )
 
     try:
-        product = products.objects.get(id=product_id)
-    except products.DoesNotExist:
+        product = Product.objects.get(id=product_id)
+    except Product.DoesNotExist:
         return Response(
             {"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND
         )

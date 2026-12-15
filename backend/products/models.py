@@ -39,7 +39,7 @@ def validate_image_size(image):
         )
 
 
-class products(models.Model):
+class Product(models.Model):
     name = models.CharField(max_length=100)
 
     slug = models.SlugField(max_length=100, unique=True, null=True, blank=True)
@@ -76,6 +76,7 @@ class products(models.Model):
     class Meta:
         # ``category`` is the public listing/filter key. ``slug`` and
         # ``ProductVariant.sku`` already have unique indexes; no status column.
+        db_table = "products_products"
         indexes = [
             models.Index(fields=["category"], name="products_category_idx"),
         ]
@@ -136,7 +137,7 @@ class products(models.Model):
             return
         if persisted is None:
             persisted = (
-                products.objects.filter(pk=self.pk).values("price", "stock").first()
+                Product.objects.filter(pk=self.pk).values("price", "stock").first()
             )
         if persisted is None:
             return
@@ -181,7 +182,7 @@ class products(models.Model):
         # update), but on a variant product a disagreeing stale stock is
         # refused rather than silently overwritten.
         with transaction.atomic():
-            persisted = products.objects.select_for_update().filter(pk=self.pk).first()
+            persisted = Product.objects.select_for_update().filter(pk=self.pk).first()
             self._guard_legacy_frozen(update_fields, persisted=persisted)
             if update_fields is None and persisted is not None:
                 self.restock_cycle = persisted.restock_cycle
@@ -234,7 +235,7 @@ class products(models.Model):
             # Locked re-reads: the instance snapshot is stale once payment
             # decrements under a lock, so guard and ledger see real values.
             # Lock order product -> variants id ASC matches the sale writer.
-            locked = products.objects.select_for_update().get(pk=self.pk)
+            locked = Product.objects.select_for_update().get(pk=self.pk)
             variants = list(locked.variants.select_for_update().order_by("id"))
             if variant is not None:
                 target = next((row for row in variants if row.pk == variant.pk), None)
@@ -359,10 +360,10 @@ class products(models.Model):
 
         from .notifications import BACK_IN_STOCK_EVENT
 
-        if not products.objects.filter(pk=product.pk, is_active=True).exists():
+        if not Product.objects.filter(pk=product.pk, is_active=True).exists():
             return
         cycle = (
-            products.objects.filter(pk=product.pk)
+            Product.objects.filter(pk=product.pk)
             .values_list("restock_cycle", flat=True)
             .first()
         )
@@ -453,7 +454,7 @@ class ProductVariant(models.Model):
 
     # task: T-20261120-003
     product = models.ForeignKey(
-        products,
+        Product,
         on_delete=models.CASCADE,
         related_name="variants",
     )
@@ -545,14 +546,14 @@ class ProductVariant(models.Model):
             # (no variant existed at its write) or after this commit (and
             # sees the variant) — never in between (#187 F5).
             with transaction.atomic():
-                products.objects.select_for_update().filter(pk=self.product_id).first()
+                Product.objects.select_for_update().filter(pk=self.product_id).first()
                 self._save_with_generated_sku(*args, **kwargs)
             return
         if not persisted:
             self._save_with_generated_sku(*args, **kwargs)
             return
         with transaction.atomic():
-            products.objects.select_for_update().filter(pk=self.product_id).first()
+            Product.objects.select_for_update().filter(pk=self.product_id).first()
 
             def _aggregate():
                 return (
@@ -565,7 +566,7 @@ class ProductVariant(models.Model):
             aggregate_before = _aggregate()
             self._save_with_generated_sku(*args, **kwargs)
             if aggregate_before and _aggregate() == 0:
-                products._rearm_restock_notifications(self.product)
+                Product._rearm_restock_notifications(self.product)
 
     def _save_with_generated_sku(self, *args, **kwargs):
         # task: T-20261120-003
@@ -598,7 +599,7 @@ class ProductVariant(models.Model):
         if self.pk is None:
             return super().delete(*args, **kwargs)
         with transaction.atomic():
-            products.objects.select_for_update().filter(pk=self.product_id).first()
+            Product.objects.select_for_update().filter(pk=self.product_id).first()
             aggregate_before = (
                 ProductVariant.objects.filter(
                     product_id=self.product_id, is_active=True
@@ -613,7 +614,7 @@ class ProductVariant(models.Model):
                 or 0
             )
             if aggregate_before and aggregate_after == 0:
-                products._rearm_restock_notifications(self.product)
+                Product._rearm_restock_notifications(self.product)
             return result
 
     def available_to_sell(self, *, at=None, exclude_order=None):
@@ -667,7 +668,7 @@ class StockMovement(models.Model):
     # so a product with movements cannot be hard-deleted out from under it —
     # delist (is_active=False) removes it from sale without erasing history.
     product = models.ForeignKey(
-        products,
+        Product,
         on_delete=models.PROTECT,
         related_name="stock_movements",
     )
@@ -734,7 +735,7 @@ class RestockNotification(models.Model):
     # and never NULL — the XOR constraint reads the empty/non-empty split.
     email = models.EmailField(max_length=254, blank=True, default="")
     product = models.ForeignKey(
-        products,
+        Product,
         on_delete=models.CASCADE,
         related_name="restock_notifications",
     )
@@ -805,7 +806,7 @@ class StockReservation(models.Model):
         EXPIRED = "expired", "Expired"
 
     product = models.ForeignKey(
-        products,
+        Product,
         on_delete=models.CASCADE,
         related_name="stock_reservations",
     )
