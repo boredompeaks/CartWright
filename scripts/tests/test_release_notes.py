@@ -717,6 +717,97 @@ class GitIntegrationTests(unittest.TestCase):
         self.assertEqual(rendered.count("(#50)"), 1)
         self.assertEqual(rendered.count("\n- "), 3)
 
+    def test_superseded_nested_resolution_is_not_rendered(self):
+        # PR303-devin-delta2: the integration merge resolved a conflict to a
+        # line neither parent has, then a later merge resolved it back to
+        # main's content. The promotion's net diff is empty, so it is not a
+        # change of its own and must not render - the nested resolution was
+        # superseded.
+        (self.root / "f.txt").write_text("l0\n", encoding="utf-8")
+        self.git("add", "f.txt")
+        self.git("commit", "-m", "chore: base")
+        self.git("tag", "-a", "v1.0.0", "-m", "v1.0.0")
+
+        (self.root / "f.txt").write_text("main1\n", encoding="utf-8")
+        self.git("commit", "-am", "fix: main one (#50)")
+        main_one = self.git("rev-parse", "HEAD").strip()
+
+        self.git("checkout", "-b", "integration", "v1.0.0")
+        (self.root / "f.txt").write_text("int\n", encoding="utf-8")
+        self.git("commit", "-am", "fix: int (#42)")
+        int_change = self.git("rev-parse", "HEAD").strip()
+
+        def merge_main(resolution: str) -> None:
+            subprocess.run(
+                ["git", "merge", "main"],
+                cwd=self.root,
+                capture_output=True,
+                check=False,
+            )
+            (self.root / "f.txt").write_text(resolution, encoding="utf-8")
+            self.git("add", "f.txt")
+            self.git("commit", "--no-edit")
+
+        merge_main("res\n")
+        self.git("checkout", "main")
+        (self.root / "f.txt").write_text("main2\n", encoding="utf-8")
+        self.git("commit", "-am", "fix: main two (#51)")
+        main_two = self.git("rev-parse", "HEAD").strip()
+        self.git("checkout", "integration")
+        merge_main("main2\n")
+        self.git("checkout", "main")
+        self.git(
+            "merge",
+            "--no-ff",
+            "integration",
+            "-m",
+            "Merge pull request #100 from boredompeaks/integration",
+        )
+        promotion = self.git("rev-parse", "HEAD").strip()
+        prs = self.root / "prs.json"
+        prs.write_text(
+            json.dumps(
+                [
+                    {
+                        "number": number,
+                        "title": title,
+                        "body": "Release-Level: patch",
+                        "mergeCommit": {"oid": sha},
+                    }
+                    for number, title, sha in (
+                        (42, "fix: int", int_change),
+                        (50, "fix: main one", main_one),
+                        (51, "fix: main two", main_two),
+                        (100, "Promotion: superseded resolution", promotion),
+                    )
+                ]
+            ),
+            encoding="utf-8",
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(
+                rn.main(
+                    [
+                        "changelog",
+                        "--version",
+                        "1.1.0",
+                        "--date",
+                        "2026-01-01",
+                        "--repo-root",
+                        str(self.root),
+                        "--prs",
+                        str(prs),
+                    ]
+                ),
+                0,
+            )
+        rendered = out.getvalue()
+        self.assertNotIn("(#100)", rendered)
+        for number in (42, 50, 51):
+            self.assertEqual(rendered.count(f"(#{number})"), 1)
+        self.assertEqual(rendered.count("\n- "), 3)
+
     def test_version_file_is_never_touched(self):
         version_file = self.root / "VERSION"
         version_file.write_text("0.1.0\n", encoding="utf-8")

@@ -513,7 +513,13 @@ def _merge_carries_own_change(sha: str, repo_root: Path) -> bool:
     promotion brought cannot represent it. The combined diff (``--cc``)
     prints exactly the lines that differ from every parent, so empty output
     means the merge is a pure promotion.
+
+    A resolution can also be superseded later in the same branch: the merge
+    tree then equals its first parent's and the promotion contributes
+    nothing net, no matter what a nested merge resolved on the way.
     """
+    if not _git(["diff", "--name-only", f"{sha}^1", sha], repo_root).strip():
+        return False
     history = _git(["rev-list", "--merges", f"{sha}^2", "--not", f"{sha}^1"], repo_root)
     for merge_sha in [sha, *history.split()]:
         if _git(
