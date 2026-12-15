@@ -167,7 +167,11 @@ evidence of health — `GET /health/` is the authority.
    - `auth_user` count vs the expected customer count;
    - the last `AuditEvent` timestamp (the trail must not be *ahead* of the
      data it describes).
-5. Re-point `DATABASE_URL`, `manage.py check`, then `GET /health/`.
+5. If the dump was taken before a key rotation (§3d), run the restored
+   instance under the OLD `TOTP_ENCRYPTION_KEY` that encrypted its rows,
+   not the new key — under the new key its TOTP rows raise
+   `FieldDecryptionError` (§3d). Re-point `DATABASE_URL`,
+   `manage.py check`, then `GET /health/`.
 6. Re-open writes, then reconcile: §3b.
 
 ### 3b. Manual reconciliation — the contract that already exists
@@ -321,18 +325,25 @@ old-label rows.
    key — in `manage.py shell`, assign, never print:
    `for d in TOTPDevice.objects.all(): _ = d.secret` (any old-key token raises
    `FieldDecryptionError` here, not at a user's login).
-2. One existing user logs in with their authenticator (the secret value is
+2. If the web tier is still scaled to zero, start it now — the login and
+   enrollment below (and step 3's health check) need it; the
+   `rotate_totp_encryption_key` path already restarted the tiers above.
+   One existing user logs in with their authenticator (the secret value is
    unchanged; only its ciphertext moved), and one fresh enrollment completes:
    `POST /api/accounts/mfa/setup/` + confirm. `manage.py totp_code` is a
    DEBUG-only local helper and is **not** a production smoke test.
-3. `GET /health/` → `status: ok` (§4). Only then restart the tiers and
-   reopen writes.
+3. `GET /health/` → `status: ok` (§4). Only then reopen writes (restarting
+   any tier not already restarted).
 
-**Rollback.** Before step 4: env is still the old key (or plaintext at
-0003) — `manage.py migrate accounts 0004` restores old-key ciphertext.
-After step 4 but before reopening: set env back to the old key only as part
-of the pair `migrate accounts 0003` then `migrate accounts 0004` (decrypt
-under new, re-encrypt under old). Restoring the precondition backup (§3a) is
+**Rollback.** Before step 4 (at 0003, rows plaintext): with the OLD key in
+env — switch back to it first if step 3 already set the new key —
+`manage.py migrate accounts 0004` re-encrypts under the old key.
+After step 4 but before reopening, run the reverse pair in this order,
+switching env between the commands: with `TOTP_ENCRYPTION_KEY` set to the
+NEW key, `manage.py migrate accounts 0003` (decrypts under the new key);
+then set it to the OLD key and run `manage.py migrate accounts 0004`
+(re-encrypts under the old key). Do not set the old key before both
+commands. Restoring the precondition backup (§3a) is
 the fallback; after reopening it would discard writes made under the new
 key, so prefer the reverse pair. **Never** roll back by swapping env alone —
 new-key tokens under the old key raise on every read.
