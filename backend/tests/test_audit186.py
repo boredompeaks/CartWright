@@ -19,6 +19,7 @@ from django.utils import timezone
 from common.models import AuditEvent
 from common.roles import ROLE_ADMIN, ROLE_FINANCE
 from common.testing import ApiTestCase
+from orders import refunds as refunds_module
 from orders.models import Order, Refund
 from orders.provider import ProviderUnavailable
 from orders.refunds import (
@@ -82,8 +83,8 @@ class Audit186RefundVisibilityTests(ApiTestCase):
 
     def test_refund_settled_is_visible_on_the_page_exactly_once(self):
         order = self.captured_order()
-        with mock.patch(
-            "orders.refunds.refund_payment", return_value="rfnd_A186SETTLED"
+        with mock.patch.object(
+            refunds_module, "refund_payment", return_value="rfnd_A186SETTLED"
         ):
             receipt = issue_refund(
                 self.request_by(),
@@ -144,8 +145,9 @@ class Audit186RefundVisibilityTests(ApiTestCase):
 
     def test_refund_gateway_refused_is_visible_on_the_page(self):
         order = self.captured_order()
-        with mock.patch(
-            "orders.refunds.refund_payment",
+        with mock.patch.object(
+            refunds_module,
+            "refund_payment",
             side_effect=RefundGatewayRefused("provider refused"),
         ):
             with self.assertRaises(RefundGatewayError):
@@ -173,8 +175,9 @@ class Audit186RefundVisibilityTests(ApiTestCase):
 
     def test_refund_gateway_unknown_is_visible_on_the_page(self):
         order = self.captured_order()
-        with mock.patch(
-            "orders.refunds.refund_payment",
+        with mock.patch.object(
+            refunds_module,
+            "refund_payment",
             side_effect=RefundGatewayError("provider timed out"),
         ):
             with self.assertRaises(RefundGatewayError):
@@ -217,8 +220,8 @@ class Audit186RefundVisibilityTests(ApiTestCase):
             def create_refund(self, *args, **kwargs):  # pragma: no cover
                 raise AssertionError("blocked reopen must not create")
 
-        with mock.patch(
-            "orders.refunds.get_provider_adapter", return_value=_StubAdapter()
+        with mock.patch.object(
+            refunds_module, "get_provider_adapter", return_value=_StubAdapter()
         ):
             with self.assertRaises(RefundGatewayError):
                 issue_refund(

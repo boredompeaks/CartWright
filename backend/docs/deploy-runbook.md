@@ -44,10 +44,10 @@ writable).
 
 ## Web capacity: gunicorn workers and threads (issue #64)
 
-Both web entrypoints (`backend/Dockerfile` CMD and the `Procfile` web line,
-whose gunicorn argv must stay identical - pinned by
-`backend/tests/test_gunicorn_threads_contract.py`)
-run gthread workers sized from the environment, so capacity is tunable
+Both web entrypoints (`backend/Dockerfile` CMD and the `Procfile` web line)
+delegate to the one shared startup script, `backend/scripts/gunicorn-web.sh`
+(pinned by `backend/tests/test_gunicorn_threads_contract.py`), which runs
+gthread workers sized from the environment, so capacity is tunable
 without a code edit or an image rebuild:
 
 | Key | Committed default | Meaning |
@@ -60,9 +60,14 @@ service's `env_file` passes them through) or in the platform environment
 for a Procfile deployment. Gunicorn reads them once at boot, so a change
 takes effect on the next container recreate - `scripts/release.sh`'s
 restart step is enough; unset or empty falls back to the defaults above.
-A non-integer value is not coerced: gunicorn refuses to boot and the
-healthcheck reports unhealthy, which is deliberately louder than silently
-serving at the wrong size.
+A zero or negative count is refused by name before gunicorn binds
+(`scripts/gunicorn-web.sh` exits non-zero; PR285-devin) - 0 workers would
+listen without ever serving and 0 threads would fail worker boot.
+Counts are parsed with Python `int()` semantics - the parser gunicorn
+itself uses - so surrounding whitespace, an optional sign and underscores
+between digits (`" 2"`, `"+2"`, `"1_0"`) are accepted and normalized,
+while a value `int()` cannot parse is refused by name at startup.
+That refusal is deliberately louder than silently serving at the wrong size.
 
 ### Why 3 x 4, and the connection arithmetic
 
