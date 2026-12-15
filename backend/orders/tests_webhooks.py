@@ -291,7 +291,18 @@ class SignatureVerificationTests(WebhookTestCase):
         self.assertEqual(order.payment_status, "pending")
         event = PaymentEvent.objects.get(event_id="evt_TEST0001")
         self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
-        self.assertEqual(event.amount, Decimal("1.02"))
+        # 1015 fils is 1.015: not representable in the 2-dp column, so the
+        # forensic amount is refused rather than recorded as 1.02.
+        self.assertIsNone(event.amount)
+
+    def test_store_money_refuses_only_amounts_the_column_cannot_hold(self):
+        from orders.webhooks import _store_money
+
+        self.assertIsNone(_store_money(1015, "KWD"))
+        self.assertIsNone(_store_money(1, "KWD"))
+        self.assertEqual(_store_money(1020, "KWD"), Decimal("1.02"))
+        self.assertEqual(_store_money(1000, "JPY"), Decimal("1000.00"))
+        self.assertEqual(_store_money(1000, "INR"), Decimal("10.00"))
 
     def test_three_decimal_capture_accepts_exact_minor_units(self):
         order = self.make_pending_order(total="1.02")

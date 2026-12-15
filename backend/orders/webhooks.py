@@ -33,6 +33,7 @@ from common import notifications
 from common.audit import is_excluded_field
 from common.models import AuditEvent
 from common.money import (
+    StorageInexactError,
     UnsupportedCurrencyError,
     from_minor_units,
     is_exact_minor_units,
@@ -96,8 +97,9 @@ def _store_money(amount_minor_units, currency=None):
     Decimal out of a malformed provider value is how float money starts; a
     refused value still leaves the delivery recorded, just without an amount.
     The provider's own currency decides the scale; a missing currency falls
-    back to the store default, and a currency with no minor unit is refused
-    rather than scaled.
+    back to the store default, a currency with no minor unit is refused rather
+    than scaled, and an amount the 2-dp column cannot hold exactly (KWD 1015
+    -> 1.015) is refused rather than stored as a different number.
     """
     if isinstance(amount_minor_units, bool) or not isinstance(amount_minor_units, int):
         return None
@@ -107,7 +109,7 @@ def _store_money(amount_minor_units, currency=None):
         currency = settings.DEFAULT_CURRENCY
     try:
         return from_minor_units(amount_minor_units, currency)
-    except UnsupportedCurrencyError:
+    except (StorageInexactError, UnsupportedCurrencyError):
         return None
 
 
