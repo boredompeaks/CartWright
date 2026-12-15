@@ -442,6 +442,12 @@ class CommittedOpenApiFileTests(SimpleTestCase):
             f"only {operation_count} committed operations",
         )
 
+    def test_no_description_names_a_legacy_api_path(self):
+        """#79 PR4: every URL a view docstring puts in the contract is v1."""
+        text = COMMITTED_OPENAPI.read_text(encoding="utf-8")
+        legacy = re.findall(r"/api/(?!v1/)", text)
+        self.assertEqual(legacy, [], "legacy /api/ paths still in openapi.yaml")
+
     def test_committed_file_carries_bearer_scheme_and_error_envelope(self):
         document = self._load_committed()
         schemes = document["components"]["securitySchemes"]

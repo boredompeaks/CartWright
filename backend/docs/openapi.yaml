@@ -11,7 +11,7 @@ paths:
     post:
       operationId: account_account_erase_create
       description: |-
-        POST /api/accounts/account/erase/ — tombstone the CALLER in place.
+        POST /api/v1/account/account/erase/ — tombstone the CALLER in place.
 
         ``IsAuthenticated`` plus ``request.user`` is the whole authorization
         boundary: ``user``/``id`` fields in the body are ignored, and no query
@@ -70,7 +70,7 @@ paths:
     get:
       operationId: account_account_export_retrieve
       description: |-
-        GET /api/accounts/account/export/ — the CALLER's own data only.
+        GET /api/v1/account/account/export/ — the CALLER's own data only.
 
         ``request.user`` scopes every query (profile, addresses, orders); no path
         or query value can select another account's rows. The projection carries
@@ -438,7 +438,7 @@ paths:
       description: |-
         Secure logout: blacklist the presented refresh token.
 
-        POST /api/accounts/logout/ with a valid access token blacklists the refresh
+        POST /api/v1/account/logout/ with a valid access token blacklists the refresh
         token and clears its HttpOnly cookie, so a stolen token can no longer mint
         access tokens. The cookie is the browser source; an explicit body token works
         for non-browser clients. Authentication is required and 'auth'-throttled.
@@ -486,7 +486,7 @@ paths:
     post:
       operationId: account_mfa_confirm_create
       description: |-
-        POST /api/accounts/mfa/confirm/ {code} — verify and enable the device.
+        POST /api/v1/account/mfa/confirm/ {code} — verify and enable the device.
 
         Shares the setup view's dual trust path: a bootstrapped user still holds no
         JWT, so confirm accepts the same credential proof while no device is active.
@@ -538,7 +538,7 @@ paths:
     post:
       operationId: account_mfa_disable_create
       description: |-
-        POST /api/accounts/mfa/disable/ {code} — turn MFA off.
+        POST /api/v1/account/mfa/disable/ {code} — turn MFA off.
 
         Disabling requires a valid code from the enabled device, so a stolen session
         or password alone cannot strip the factor. The row survives (enrollment
@@ -652,7 +652,7 @@ paths:
   /api/v1/account/mfa/status/:
     get:
       operationId: account_mfa_status_retrieve
-      description: GET /api/accounts/mfa/status/ — {enabled} only, never the secret.
+      description: GET /api/v1/account/mfa/status/ — {enabled} only, never the secret.
       tags:
       - account
       security:
@@ -674,7 +674,7 @@ paths:
     post:
       operationId: account_mfa_trust_create
       description: |-
-        POST /api/accounts/mfa/trust/ {code} — trust THIS device for N days.
+        POST /api/v1/account/mfa/trust/ {code} — trust THIS device for N days.
 
         SPEC-20-8: the opt-in half of "trust this device for 30 days". It is
         never reached implicitly — the MFA-required user asks for it, from a
@@ -791,7 +791,7 @@ paths:
     post:
       operationId: account_register_create
       description: |-
-        POST /api/accounts/register/ — the access gate.
+        POST /api/v1/account/register/ — the access gate.
 
         Throttled on its own ``register`` scope and gated by the signed-challenge
         hook when configured. The response carries no numeric ``user.id``: an
@@ -874,7 +874,7 @@ paths:
     post:
       operationId: account_storefront_login_create
       description: |-
-        POST /api/accounts/storefront/login/ — the CUSTOMER door.
+        POST /api/v1/account/storefront/login/ — the CUSTOMER door.
 
         Inherited wholesale from LoginView, so the throttle, audit trail and HttpOnly
         refresh cookie are the same code; only the serializer differs — no ``totp``
@@ -1196,7 +1196,7 @@ paths:
     get:
       operationId: admin_orders_retrieve
       description: |-
-        GET /api/admin/orders/ — every order, staff eyes only: ``orders.read``
+        GET /api/v1/admin/orders/ — every order, staff eyes only: ``orders.read``
         is the gate, so the queryset is unscoped unlike the customer list.
       parameters:
       - in: query
@@ -1235,7 +1235,7 @@ paths:
     get:
       operationId: admin_orders_retrieve_2
       description: |-
-        GET /api/admin/orders/:id/ — one order, staff eyes only. Unlike the
+        GET /api/v1/admin/orders/:id/ — one order, staff eyes only. Unlike the
         customer detail there is no ownership scoping, so an unknown id is a
         plain uniform 404.
       parameters:
@@ -1277,7 +1277,7 @@ paths:
     post:
       operationId: admin_orders_cancel_create
       description: |-
-        POST /api/admin/orders/:id/cancel — cancel an unpaid order; only
+        POST /api/v1/admin/orders/:id/cancel — cancel an unpaid order; only
         ``pending`` carries a cancel edge, so a paid order's money returns through
         the refund seam instead. Idempotent: a re-cancel is a no-op 200 with no
         second audit row, and ``cancelled_at`` is written once.
@@ -1326,7 +1326,7 @@ paths:
     post:
       operationId: admin_orders_fulfill_create
       description: |-
-        POST /api/admin/orders/:id/fulfill — advance one step under the row
+        POST /api/v1/admin/orders/:id/fulfill — advance one step under the row
         lock, so concurrent calls cannot skip a step; deliberately not idempotent.
         Callers holding only ``orders.fulfill`` are scoped to the fulfilment
         queue, and an out-of-queue order gets the same 404 as an unknown id.
@@ -1375,7 +1375,7 @@ paths:
     post:
       operationId: admin_orders_refund_create
       description: |-
-        [R-1.14] POST /api/admin/orders/:id/refund — refund a captured payment.
+        [R-1.14] POST /api/v1/admin/orders/:id/refund — refund a captured payment.
 
         Spec 1.14 makes a paid order refundable in full or in part, and the
         finance operator the one who reconciles payments and refunds ([1.31]), so
@@ -1890,7 +1890,7 @@ paths:
     post:
       operationId: store_orders_refund_request_create
       description: |-
-        POST /api/orders/:id/refund-request/ — the customer's ask, not the
+        POST /api/v1/store/orders/:id/refund-request/ — the customer's ask, not the
         refund: no gateway call and no ``Refund`` row, so it never touches
         ``payment_status``. The lookup is ownership-scoped and locked, and a
         partial unique index bounds filings to one pending request per order.
@@ -2055,7 +2055,8 @@ paths:
   /api/v1/store/orders/guest/:
     get:
       operationId: store_orders_guest_retrieve
-      description: GET /api/orders/guest/[<order_number>/] — a guest's own order.
+      description: GET /api/v1/store/orders/guest/[<order_number>/] — a guest's own
+        order.
       parameters:
       - in: header
         name: X-Guest-Order-Token
@@ -2187,7 +2188,8 @@ paths:
   /api/v1/store/orders/guest/{order_number}/:
     get:
       operationId: store_orders_guest_retrieve_2
-      description: GET /api/orders/guest/[<order_number>/] — a guest's own order.
+      description: GET /api/v1/store/orders/guest/[<order_number>/] — a guest's own
+        order.
       parameters:
       - in: header
         name: X-Guest-Order-Token
