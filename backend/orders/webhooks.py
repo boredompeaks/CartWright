@@ -33,6 +33,7 @@ from common import notifications
 from common.audit import is_excluded_field
 from common.models import AuditEvent
 from common.money import (
+    StorageInexactError,
     UnsupportedCurrencyError,
     from_minor_units,
     is_exact_minor_units,
@@ -96,8 +97,9 @@ def _store_money(amount_minor_units, currency=None):
     Decimal out of a malformed provider value is how float money starts; a
     refused value still leaves the delivery recorded, just without an amount.
     The provider's own currency decides the scale; a missing currency falls
-    back to the store default, and a currency with no minor unit is refused
-    rather than scaled.
+    back to the store default, a currency with no minor unit is refused rather
+    than scaled, and an amount the 2-dp column cannot hold exactly (KWD 1015
+    -> 1.015) is refused rather than stored as a different number.
     """
     if isinstance(amount_minor_units, bool) or not isinstance(amount_minor_units, int):
         return None
@@ -107,7 +109,7 @@ def _store_money(amount_minor_units, currency=None):
         currency = settings.DEFAULT_CURRENCY
     try:
         return from_minor_units(amount_minor_units, currency)
-    except UnsupportedCurrencyError:
+    except (StorageInexactError, UnsupportedCurrencyError):
         return None
 
 
@@ -930,13 +932,45 @@ def _reconcile_recorded_refunds(order, gateway_payment_id):
                 recorded.amount = payload_amount
             recorded.save(update_fields=["order", "outcome", "amount"])
             continue
+        raw_amount = entity.get("amount")
         amount = _store_money(
-            entity.get("amount"),
+            raw_amount,
             entity_currency
             if isinstance(entity_currency, str) and entity_currency
             else order.currency,
         )
         if amount is None:
+            if raw_amount is not None:
+                # The provider named an amount the (10, 2) column cannot hold
+                # exactly at this order's scale (KWD 1015 fils = 1.015).
+                # ``recorded.amount`` is only a provisional default-scale
+                # figure, never a substitute: booking it would move a
+                # different amount (a KWD order can read it as 100x the
+                # refund). Terminal and bound, too: an unbound RECORDED row
+                # whose provisional amount still looks bindable would be
+                # exempted from the payment-event purge forever.
+                logger.warning(
+                    "Recorded refund %s amount %r cannot be stored exactly in "
+                    "%s; not reconciled into the ledger",
+                    recorded.event_id,
+                    raw_amount,
+                    order.currency,
+                )
+                recorded.order = order
+                recorded.outcome = PaymentEvent.Outcome.REFUSED
+                recorded.amount = None
+                recorded.save(update_fields=["order", "outcome", "amount"])
+                AuditEvent.record(
+                    AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                    order=order,
+                    detail={
+                        "event_id": recorded.event_id,
+                        "reason": "storage_inexact_refund",
+                        "refund_amount_minor_units": raw_amount,
+                        "order_currency": order.currency,
+                    },
+                )
+                continue
             amount = recorded.amount
         if not _bindable_refund(gateway_payment_id, provider_refund_id, amount):
             continue
