@@ -5,6 +5,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from django.conf import settings
+from django.contrib.auth.models import User
 from django.db import OperationalError
 from django.db.models import (
     Case,
@@ -18,9 +19,18 @@ from django.db.models import (
     Value,
     When,
 )
-from django.db.models.functions import Coalesce, Greatest
+from django.db.models.functions import Coalesce, Greatest, TruncDate
+from django.utils import timezone
 
+from cart.models import Cart
+from common.models import NotificationIntent, NotificationOutbox
 from common.money import quantize_money
+from orders.models import Order, Refund
+from products.models import products
+from shipping.pricing import shipping_configured
+
+from .alerts import _recipients, notify_low_stock, notify_out_of_stock
+from .models import SiteSettings
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +41,6 @@ def sellable_queryset():
     only for products with no variant rows at all. A product whose
     variants are all inactive is sellable 0, never its frozen legacy
     count."""
-    from products.models import products
-
     return products.objects.annotate(
         _variant_sum=Sum("variants__stock", filter=Q(variants__is_active=True)),
         _variant_count=Count("variants"),
@@ -63,8 +71,6 @@ def _net_paid_orders(queryset):
     """Annotate per-order net revenue: captured minus PROCESSED refunds, clamped at 0.00.
 
     Attribution is by order created_at (existing period semantics): a late refund restates the order day rather than making the refund day negative."""
-    from orders.models import Refund
-
     # Subquery (not a join-aggregate) so the clamped net can be Sum()ed by day.
     refunded_subquery = (
         Refund.objects.filter(order=OuterRef("pk"), status=Refund.Status.PROCESSED)
@@ -108,11 +114,6 @@ def get_sales_series(days=None):
     of PROCESSED refunds attributed to the order's day (see
     :func:`_net_paid_orders`), stays Decimal and is quantized to the paisa.
     """
-    from django.db.models.functions import TruncDate
-    from django.utils import timezone
-
-    from orders.models import Order
-
     if days is None:
         # Read at call time, not import time: env-driven and test-overridable.
         days = settings.DASHBOARD_SALES_WINDOW_DAYS
@@ -175,16 +176,12 @@ def _razorpay_mode() -> str:
 
 
 def _shipping_configured() -> bool:
-    """Whether the store has at least one ACTIVE shipping method; the lazy import keeps the shipping app out of this module's import time."""
-    from shipping.pricing import shipping_configured
-
+    """Whether the store has at least one ACTIVE shipping method."""
     return shipping_configured()
 
 
 def _alert_recipients_configured() -> bool:
     """Reuse the alert gate itself so the reported status cannot disagree with the sends it describes (T-20261118-010)."""
-    from .alerts import _recipients
-
     return bool(_recipients())
 
 
@@ -203,10 +200,6 @@ def _notification_pipeline_healthy() -> bool:
     stale. An empty outbox is healthy -- it owes no mail and holds no evidence
     of a dead worker, and degraded would fail every fresh deploy's health gate
     until the first order arrives."""
-    from django.utils import timezone
-
-    from common.models import NotificationOutbox
-
     now = timezone.now()
     claimable = NotificationOutbox.objects.filter(
         status__in=(
@@ -227,8 +220,6 @@ def _notification_pipeline_healthy() -> bool:
 
 def notifications_dead_letter_count() -> int:
     """Dead outbox rows + dead durable intents (issue #110 R3, reported only)."""
-    from common.models import NotificationIntent, NotificationOutbox
-
     return (
         NotificationOutbox.objects.filter(status=NotificationOutbox.Status.DEAD).count()
         + NotificationIntent.objects.filter(
@@ -239,8 +230,6 @@ def notifications_dead_letter_count() -> int:
 
 def notifications_pending_intent_count() -> int:
     """Pending durable intents awaiting replay (PR194-delta1, reported only)."""
-    from common.models import NotificationIntent
-
     return NotificationIntent.objects.filter(
         status=NotificationIntent.Status.PENDING
     ).count()
@@ -248,9 +237,6 @@ def notifications_pending_intent_count() -> int:
 
 def get_health() -> dict:
     """Cheap checks only — no network calls, safe to poll."""
-    from cart.models import Cart
-    from orders.models import Order
-
     checks = _channel_status_checks()
     try:
         pending_orders = Order.objects.filter(status="pending").count()
@@ -322,8 +308,6 @@ def _alert_rows(queryset):
 
 def check_stock_alerts():
     """Low/out-of-stock breach detection + admin alert, using the same threshold the dashboard renders; dispatch is cooldown-deduped and log-only."""
-    from .alerts import notify_low_stock, notify_out_of_stock
-
     threshold = _low_stock_threshold()
     notify_low_stock(
         _alert_rows(sellable_queryset().filter(sellable__gt=0, sellable__lte=threshold))
@@ -332,13 +316,6 @@ def check_stock_alerts():
 
 
 def get_stats() -> dict:
-    from django.contrib.auth.models import User
-
-    from orders.models import Order
-    from products.models import products
-
-    from .models import SiteSettings
-
     by_status = {status: 0 for status, _ in Order.STATUS_CHOICES}
     for row in Order.objects.values("status").annotate(n=Count("id")):
         by_status[row["status"]] = row["n"]

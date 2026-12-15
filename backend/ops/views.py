@@ -1,5 +1,6 @@
 from decimal import Decimal
 
+from django.contrib.auth.models import User
 from django.core.paginator import Paginator
 from django.http import JsonResponse
 from django.shortcuts import render
@@ -9,9 +10,12 @@ from rest_framework.response import Response
 
 from common.models import AuditEvent
 from common.permissions import HasReportsRead, capability_required
+from orders.models import Order
+from products.models import StockMovement
 
 from . import alerts
 from .alerts import check_payment_failure_spike
+from .models import SiteSettings
 from .services import (
     check_stock_alerts,
     get_health,
@@ -90,8 +94,6 @@ def _absolute_media_url(request, file_field):
 
 def api_settings(request):
     """Public store settings consumed by the frontend (contact channels)."""
-    from .models import SiteSettings
-
     row = SiteSettings.load()
     return JsonResponse(
         {
@@ -135,11 +137,6 @@ def dashboard(request):
         f"Sales over time for the last {len(sales_series)} days: "
         f"{sales_total_orders} paid orders, total revenue ₹{sales_total_revenue}"
     )
-
-    from django.contrib.auth.models import User
-
-    from orders.models import Order
-    from products.models import StockMovement
 
     # One batched pk -> username fetch (no N+1); a user that vanishes between
     # get_stats() and here degrades to a dash, never a 500.

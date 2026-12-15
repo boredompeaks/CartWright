@@ -1,4 +1,5 @@
 from django.contrib import admin
+from django.shortcuts import redirect
 
 from common.admin import RoleAwareModelAdmin
 from common.audit import log_mutation, model_field_changes
@@ -146,8 +147,6 @@ class SiteSettingsAdmin(RoleAwareModelAdmin):
 
     def changelist_view(self, request, extra_context=None):
         # Singleton: send editors straight to the change form.
-        from django.shortcuts import redirect
-
         obj = self.get_queryset(request).first()
         if obj:
             return redirect("admin:ops_sitesettings_change", object_id=str(obj.pk))
