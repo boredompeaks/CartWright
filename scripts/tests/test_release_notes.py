@@ -676,10 +676,12 @@ class GitIntegrationTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(rn.main([*args, "--strict"]), 1)
 
-    def _conflict_resolution_repo(self) -> Path:
+    def _conflict_resolution_repo(self, promotion_title: str | None = None) -> Path:
         """A promotion whose only own change is a conflict resolution.
 
-        Returns the full PR export; the promotion (#100) is in it.
+        Returns the full PR export; the promotion (#100) is in it. GitHub
+        appends the PR title to a merge commit's message, so ``promotion_title``
+        reproduces what the merge body really carries.
         """
         (self.root / "checkout.py").write_text("base\n", encoding="utf-8")
         self.git("add", "checkout.py")
@@ -704,13 +706,16 @@ class GitIntegrationTests(unittest.TestCase):
         self.git("commit", "--no-edit")
 
         self.git("checkout", "main")
-        self.git(
+        merge_args = [
             "merge",
             "--no-ff",
             "integration",
             "-m",
             "Merge pull request #100 from boredompeaks/integration",
-        )
+        ]
+        if promotion_title is not None:
+            merge_args += ["-m", promotion_title]
+        self.git(*merge_args)
         promotion = self.git("rev-parse", "HEAD").strip()
         prs = self.root / "prs.json"
         prs.write_text(
@@ -795,6 +800,51 @@ class GitIntegrationTests(unittest.TestCase):
                 self.assertEqual(rendered.count("(#42)"), 1)
                 self.assertEqual(rendered.count("(#50)"), 1)
                 self.assertEqual(rendered.count("\n- "), 3)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(
+                rn.main(
+                    [
+                        "changelog",
+                        "--version",
+                        "1.1.0",
+                        "--repo-root",
+                        str(self.root),
+                        "--prs",
+                        str(subset),
+                        "--strict",
+                    ]
+                ),
+                1,
+            )
+        self.assertIn("PR #100", stderr.getvalue())
+
+    def test_omitted_promotion_merge_renders_the_title_in_its_body(self):
+        # PR303-r4 P2 (Devin PRRT_kwDOUfM2k87EqsVW): the merge walk kept only
+        # the subject, so an omitted promotion fell back to "Merge pull
+        # request #100 ..." and its level was just the promoted content's
+        # lower bound. The merge body carries the real PR title; reading it
+        # restores the title and the level it implies, while --strict still
+        # refuses the undeclared level.
+        prs = self._conflict_resolution_repo(
+            promotion_title="feat: combine checkout and retry"
+        )
+        subset = self.root / "prs-subset.json"
+        subset.write_text(
+            json.dumps(
+                [
+                    record
+                    for record in json.loads(prs.read_text(encoding="utf-8"))
+                    if record["number"] != 100
+                ]
+            ),
+            encoding="utf-8",
+        )
+        changelog = self._notes(subset, "changelog")
+        self.assertIn("- feat: combine checkout and retry (#100)", changelog)
+        self.assertNotIn("Merge pull request #100", changelog)
+        body = self._notes(subset, "release-body")
+        self.assertIn("## Minor\n- feat: combine checkout and retry (#100)", body)
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
             self.assertEqual(

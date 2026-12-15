@@ -659,11 +659,15 @@ def collect_commits(
     merge_shas: list[str] = []
     merge_markers: list[Commit] = []
     pr_by_sha: dict[str, int] = {}
-    merges = _git(["log", "--merges", "--format=%H%x1f%P%x1f%s", range_spec], repo_root)
-    for line in merges.splitlines():
-        if not line.strip():
+    merges = _git(
+        ["log", "--merges", "--format=%H%x1f%P%x1f%s%x1f%b%x1e", range_spec],
+        repo_root,
+    )
+    for record in merges.split("\x1e"):
+        record = record.strip("\n")
+        if not record:
             continue
-        sha, parents, subject = line.split("\x1f", 2)
+        sha, parents, subject, body = record.split("\x1f", 3)
         merge_shas.append(sha)
         match = MERGE_PR_RE.match(subject)
         if match is None or len(parents.split()) < 2:
@@ -677,10 +681,14 @@ def collect_commits(
         # PR303-devin-delta3: the marker lets collect_entries tell a merge PR
         # from a metadata-only squash PR with no in-range commit left, and
         # own_change keeps a resolution that is still in range.
+        # PR303-r4: the body is where GitHub appends the PR title, and
+        # _marker_title reads it - dropping it misclassifies an omitted
+        # promotion as the generic merge subject.
         merge_markers.append(
             Commit(
                 sha=sha,
                 subject=subject,
+                body=body.strip(),
                 pr=number,
                 merge=True,
                 own_change=_merge_carries_own_change(sha, since, repo_root),
