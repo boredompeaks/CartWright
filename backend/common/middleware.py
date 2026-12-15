@@ -129,6 +129,21 @@ _LEGACY_TO_V1_PREFIXES = (
 logger = logging.getLogger(__name__)
 
 
+def log_safe(value):
+    """Escape non-printable characters so attacker-supplied text cannot
+    forge or split a log record (CWE-117), mirroring ``sanitize_request_id``."""
+    return "".join(
+        char if char.isprintable() else "\\x%02x" % ord(char) for char in value
+    )
+
+
+def _is_link_safe(v1_path):
+    """True when ``v1_path`` can sit inside a ``Link`` header value: printable
+    ASCII, no spaces/controls/delimiters. Unsafe paths omit ``Link`` instead
+    of tripping Django's ``BadHeaderError`` and turning a 404 into a 500."""
+    return all(0x21 <= ord(char) <= 0x7E and char not in '<>"\\' for char in v1_path)
+
+
 def v1_path_for_legacy_path(path):
     """Map a legacy ``/api/`` path to its v1 twin, or ``""`` if underivable."""
     for legacy_prefix, v1_prefix in _LEGACY_TO_V1_PREFIXES:
@@ -174,20 +189,21 @@ class LegacyAPIDeprecationMiddleware:
         v1_path = v1_path_for_legacy_path(path)
         response["Deprecation"] = "true"
         response["Sunset"] = LEGACY_API_SUNSET
-        if v1_path:
+        if v1_path and _is_link_safe(v1_path):
             response["Link"] = f'<{v1_path}>; rel="successor-version"'
+        safe_v1_path = log_safe(v1_path) if v1_path else "-"
         logger.info(
             "legacy_api_hit method=%s path=%s status=%s v1_path=%s",
-            request.method,
-            path,
+            log_safe(request.method),
+            log_safe(path),
             response.status_code,
-            v1_path or "-",
+            safe_v1_path,
             extra={
                 "legacy_event": "legacy_api_hit",
                 "legacy_method": request.method,
-                "legacy_path": path,
+                "legacy_path": log_safe(path),
                 "legacy_status": response.status_code,
-                "legacy_v1_path": v1_path or "-",
+                "legacy_v1_path": safe_v1_path,
                 "legacy_remove_by": LEGACY_API_REMOVE_BY,
             },
         )

@@ -23,7 +23,11 @@ from django.urls import resolve, reverse
 
 from accounts.views import register
 from cart.views import cart_detail
-from common.middleware import is_deprecated_legacy_api_path, v1_path_for_legacy_path
+from common.middleware import (
+    is_deprecated_legacy_api_path,
+    log_safe,
+    v1_path_for_legacy_path,
+)
 from ops.views import api_settings, audit_log, dashboard
 from orders.views.checkout import create_order
 from orders.webhooks import razorpay_webhook
@@ -226,6 +230,28 @@ class LegacyAPIDeprecationTests(TestCase):
         for legacy_path, expected in cases.items():
             with self.subTest(legacy_path=legacy_path):
                 self.assertEqual(v1_path_for_legacy_path(legacy_path), expected)
+
+    def test_log_safe_escapes_line_breaks(self):
+        self.assertEqual(log_safe("/api/settings/"), "/api/settings/")
+        self.assertEqual(log_safe("a\r\nb\tc"), r"a\x0d\x0ab\x09c")
+        self.assertNotIn("\r", log_safe("a\r\nb"))
+        self.assertNotIn("\n", log_safe("a\r\nb"))
+
+    def test_crlf_legacy_path_single_log_record_and_no_500(self):
+        with self.assertLogs("common.middleware", level="INFO") as logs:
+            response = self.client.get("/api/products/foo%0d%0aforged/")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.get("Deprecation"), "true")
+        self.assertEqual(response.get("Sunset"), "Wed, 30 Jun 2027 00:00:00 GMT")
+        records = [
+            record
+            for record in logs.records
+            if record.getMessage().startswith("legacy_api_hit")
+        ]
+        self.assertEqual(len(records), 1)
+        self.assertNotIn("\r", records[0].getMessage())
+        self.assertNotIn("\n", records[0].getMessage())
+        self.assertNotIn("\nforged", "\n".join(logs.output))
 
     def test_deprecated_path_classification_literals(self):
         cases = {
