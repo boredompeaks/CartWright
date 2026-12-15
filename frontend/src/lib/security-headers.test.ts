@@ -115,6 +115,23 @@ function filesUnder(dir: string): string[] {
   });
 }
 
+// Next matches the request against the exported matcher before proxy() runs,
+// so an exclusion added there silently drops the enforcing policy from that
+// route while every proxy()-level assertion above still passes. Evaluate the
+// matcher's negative lookahead exactly: "/" followed by the excluded prefixes.
+function matcherExclusions(source: string): RegExp[] {
+  const lookahead = source.match(/\(\?!([^)]*)\)/)?.[1];
+  if (!lookahead) {
+    throw new Error(`matcher source has no exclusion lookahead: ${source}`);
+  }
+  return lookahead.split("|").map((part) => new RegExp(`^(?:${part})`));
+}
+
+function matcherExcludes(path: string, exclusions: RegExp[]): boolean {
+  const rest = path.replace(/^\//, "");
+  return exclusions.some((pattern) => pattern.test(rest));
+}
+
 beforeEach(() => {
   delete process.env.NEXT_PUBLIC_SENTRY_DSN;
   delete process.env.NEXT_PUBLIC_API_BASE_URL;
@@ -252,6 +269,39 @@ describe("storefront CSP", () => {
     expect(
       first.headers.get("x-middleware-request-content-security-policy"),
     ).toBe(firstCsp);
+  });
+
+  // task: PR323-delta1
+  it("admits every document route through the proxy matcher", async () => {
+    const { proxy, config } = await loadProxy();
+    expect(config.matcher).toEqual([
+      {
+        source: "/((?!api|_next/static|_next/image|favicon.ico|.*\\.[^/]+$).*)",
+        missing: [
+          { type: "header", key: "next-router-prefetch" },
+          { type: "header", key: "purpose", value: "prefetch" },
+        ],
+      },
+    ]);
+
+    const exclusions = matcherExclusions(config.matcher[0].source);
+    for (const path of ROUTES) {
+      expect(matcherExcludes(path, exclusions), path).toBe(false);
+    }
+    for (const path of [
+      "/api/orders/",
+      "/_next/static/chunks/main.js",
+      "/_next/image",
+      "/favicon.ico",
+      "/robots.txt",
+    ]) {
+      expect(matcherExcludes(path, exclusions), path).toBe(true);
+    }
+
+    for (const path of ["/checkout", "/products/example"]) {
+      const response = proxy(new NextRequest(`http://localhost:3000${path}`));
+      expect(policyOf(response, "Content-Security-Policy"), path).not.toBe("");
+    }
   });
 
   it("leaves CSP to the proxy and keeps every other header enforced", async () => {
