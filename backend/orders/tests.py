@@ -3051,6 +3051,42 @@ class LifecycleWiringTests(OrderTestBase):
         self.assertEqual(order.fulfilment_status, "fulfilled")
         self.assertEqual(order.payment_status, "captured")
 
+    def test_admin_change_form_same_status_edit_keeps_a_partial_fulfilment(self):
+        # A parcel aggregate can leave the row partially fulfilled (#66 S4);
+        # editing customer details without touching the status must not
+        # re-derive fulfilment from the legacy status map.
+        order = self._order_with_status(self.buyer, "confirmed")
+        _attach_order_item(order, self.product)
+        order.status = "shipped"
+        order.fulfilment_status = "partially_fulfilled"
+        order.save(update_fields=["status", "fulfilment_status"])
+        admin_client = self._admin_client()
+
+        res = admin_client.post(
+            f"/admin/orders/order/{order.id}/change/",
+            {
+                "user": order.user_id,
+                "full_name": order.full_name,
+                "phone": "9876543210",
+                "address": order.address,
+                "city": order.city,
+                "state": order.state,
+                "pincode": order.pincode,
+                "status": "shipped",
+                "_save": "Save",
+                "items-TOTAL_FORMS": "0",
+                "items-INITIAL_FORMS": "0",
+                "items-MIN_NUM_FORMS": "0",
+                "items-MAX_NUM_FORMS": "1000",
+            },
+            follow=True,
+        )
+
+        self.assertEqual(res.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(order.fulfilment_status, "partially_fulfilled")
+
     def test_admin_change_form_stamps_the_shipping_event_timestamps(self):
         order = self._order_with_status(self.buyer, "confirmed")
         _attach_order_item(order, self.product)
