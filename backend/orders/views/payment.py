@@ -15,7 +15,8 @@ from functools import wraps
 from django.conf import settings
 from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
-from rest_framework import status
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers, status
 from rest_framework.decorators import (
     api_view,
     permission_classes,
@@ -31,12 +32,19 @@ from cart.models import Cart
 from common import notifications
 from common.models import AuditEvent
 from common.money import is_exact_minor_units, quantize_money, to_minor_units
+from config.openapi import ERROR_ENVELOPE_REF
 
 # verify_payment releases the holds create_order minted; the sale itself is
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
 from products.models import StockReservation, products
 
-from ..access import guest_token, order_not_found, owns_order, resolve_owned_order
+from ..access import (
+    GUEST_TOKEN_HEADER,
+    guest_token,
+    order_not_found,
+    owns_order,
+    resolve_owned_order,
+)
 from ..inventory import (
     CouponUsageExceeded,
     StockUnavailable,
@@ -618,6 +626,64 @@ def _mint_recovery_unavailable(request, *, order, stale_token, receipt, unavaila
     )
 
 
+_GUEST_TOKEN_PARAM = OpenApiParameter(
+    name=GUEST_TOKEN_HEADER,
+    type=str,
+    location=OpenApiParameter.HEADER,
+    required=False,
+    description="Guest order credential; required for an anonymous caller "
+    "instead of a JWT.",
+)
+_CREATE_PAYMENT_REQUEST = inline_serializer(
+    name="CreatePaymentRequest",
+    fields={
+        "order_id": serializers.IntegerField(),
+    },
+)
+_CREATE_PAYMENT_RESPONSE = inline_serializer(
+    name="CreatePaymentResponse",
+    fields={
+        "order_id": serializers.IntegerField(),
+        "razorpay_order_id": serializers.CharField(),
+        "amount": serializers.IntegerField(
+            help_text="Provider amount in the currency's minor units."
+        ),
+        "amount_in_rupees": serializers.DecimalField(max_digits=10, decimal_places=2),
+        "currency": serializers.CharField(),
+        "key_id": serializers.CharField(allow_null=True),
+    },
+)
+_VERIFY_PAYMENT_REQUEST = inline_serializer(
+    name="VerifyPaymentRequest",
+    fields={
+        "order_id": serializers.IntegerField(),
+        "razorpay_order_id": serializers.CharField(),
+        "razorpay_payment_id": serializers.CharField(),
+        "razorpay_signature": serializers.CharField(),
+    },
+)
+_VERIFY_PAYMENT_RESPONSE = inline_serializer(
+    name="VerifyPaymentResponse",
+    fields={
+        "message": serializers.CharField(),
+        "order_id": serializers.IntegerField(),
+        "status": serializers.CharField(),
+        "razorpay_payment_id": serializers.CharField(),
+    },
+)
+
+
+@extend_schema(
+    request=_CREATE_PAYMENT_REQUEST,
+    parameters=[_GUEST_TOKEN_PARAM],
+    responses={
+        200: _CREATE_PAYMENT_RESPONSE,
+        400: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @_maintenance_gated_before_auth
 @api_view(["POST"])
 @permission_classes([AllowAny])
@@ -889,6 +955,17 @@ def _provider_rejection(request, adapter, order, razorpay_payment_id):
     return Response({"error": message}, status=status_code)
 
 
+@extend_schema(
+    request=_VERIFY_PAYMENT_REQUEST,
+    parameters=[_GUEST_TOKEN_PARAM],
+    responses={
+        200: _VERIFY_PAYMENT_RESPONSE,
+        400: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @_maintenance_gated_before_auth
 @api_view(["POST"])
 @permission_classes([AllowAny])

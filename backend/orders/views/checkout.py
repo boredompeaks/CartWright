@@ -17,7 +17,8 @@ from django.core.validators import validate_email
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Q
 from django.utils import timezone
-from rest_framework import status
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes, throttle_scope
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -26,6 +27,7 @@ from cart.models import Cart
 from cart.services import resolve_cart
 from common.models import AuditEvent
 from common.money import quantize_money
+from config.openapi import ERROR_ENVELOPE_REF
 
 # Checkout mints the lifecycle's stock holds.
 from products.models import ProductVariant, StockReservation
@@ -1534,6 +1536,62 @@ def _record_order_trail(user, order, cart_items, coupon, shipping):
     )
 
 
+_CHECKOUT_REQUEST = inline_serializer(
+    name="CheckoutRequest",
+    fields={
+        "full_name": serializers.CharField(),
+        "phone": serializers.CharField(),
+        "address": serializers.CharField(),
+        "city": serializers.CharField(),
+        "state": serializers.CharField(),
+        "pincode": serializers.CharField(),
+        "guest_email": serializers.EmailField(
+            required=False,
+            help_text="Required for an anonymous guest checkout; ignored "
+            "for an authenticated caller.",
+        ),
+        "coupon_code": serializers.CharField(required=False, allow_blank=True),
+        "shipping_method": serializers.CharField(
+            required=False,
+            allow_blank=True,
+            help_text="Delivery option code only, never an amount.",
+        ),
+        "payment_method": serializers.ChoiceField(
+            choices=[PAYMENT_METHOD_PREPAID, PAYMENT_METHOD_COD],
+            required=False,
+            help_text="Absent means prepaid.",
+        ),
+    },
+)
+_APPLY_COUPON_REQUEST = inline_serializer(
+    name="ApplyCouponRequest",
+    fields={
+        "code": serializers.CharField(),
+    },
+)
+
+
+@extend_schema(
+    request=_CHECKOUT_REQUEST,
+    parameters=[
+        OpenApiParameter(
+            name=IDEMPOTENCY_KEY_HEADER,
+            type=str,
+            location=OpenApiParameter.HEADER,
+            required=False,
+            description="Optional submission key (max 128 chars); a retry "
+            "with the same key collapses onto the order it placed.",
+        )
+    ],
+    responses={
+        200: OrderSerializer,
+        201: OrderSerializer,
+        400: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 # AllowAny is deliberate: an anonymous caller is a guest checkout, not DRF's
 # generic 401. An authenticated caller is still scoped to their own orders.
@@ -1877,6 +1935,20 @@ def _create_order_atomically(
     )
 
 
+@extend_schema(
+    auth=[],
+    parameters=[
+        OpenApiParameter(
+            name=GUEST_TOKEN_HEADER,
+            type=str,
+            location=OpenApiParameter.HEADER,
+            required=True,
+            description="The guest token minted at checkout; it is the "
+            "credential, not the order number.",
+        )
+    ],
+    responses={200: OrderSerializer, 404: ERROR_ENVELOPE_REF},
+)
 @api_view(["GET"])
 # Opened deliberately: a guest has no session, so the 256-bit token is the
 # credential and the lookup below only finds the candidate row.
@@ -1972,6 +2044,14 @@ def coupon_merchandise_discount(coupon, subtotal):
     return min(discount, subtotal)
 
 
+@extend_schema(
+    request=_APPLY_COUPON_REQUEST,
+    responses={
+        200: CouponPreviewSerializer,
+        400: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 # Public: the coupon is validated against the guest's session cart.
 @permission_classes([AllowAny])

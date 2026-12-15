@@ -18,7 +18,8 @@ from typing import Any, cast
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
-from rest_framework import status
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers, status
 from rest_framework.decorators import (
     api_view,
     authentication_classes,
@@ -38,6 +39,7 @@ from common.money import (
     quantize_money,
     to_minor_units,
 )
+from config.openapi import ERROR_ENVELOPE_REF
 
 from .inventory import (
     CouponUsageExceeded,
@@ -1140,6 +1142,59 @@ def replay_recorded_event(event):
         return locked.outcome
 
 
+_RAZORPAY_WEBHOOK_REQUEST = inline_serializer(
+    name="RazorpayWebhookRequest",
+    fields={
+        "event": serializers.CharField(
+            required=False,
+            help_text="Provider event type, e.g. a payment-captured or refund event.",
+        ),
+        "entity": serializers.CharField(required=False),
+        "payload": serializers.DictField(
+            required=False,
+            help_text="Provider entities keyed by name; each entity with "
+            "id, amount (minor units) and currency is reconciled under "
+            "the signature.",
+        ),
+    },
+)
+_RAZORPAY_WEBHOOK_RESPONSE = inline_serializer(
+    name="RazorpayWebhookResponse",
+    fields={
+        "status": serializers.CharField(),
+        "event_id": serializers.CharField(),
+        "event_type": serializers.CharField(required=False),
+        "outcome": serializers.CharField(required=False),
+    },
+)
+
+
+@extend_schema(
+    request=_RAZORPAY_WEBHOOK_REQUEST,
+    auth=[],
+    parameters=[
+        OpenApiParameter(
+            name=WEBHOOK_SIGNATURE_HEADER,
+            type=str,
+            location=OpenApiParameter.HEADER,
+            required=True,
+            description="HMAC-SHA256 signature over the raw body; the "
+            "webhook's only credential.",
+        ),
+        OpenApiParameter(
+            name=WEBHOOK_EVENT_ID_HEADER,
+            type=str,
+            location=OpenApiParameter.HEADER,
+            required=True,
+            description="Provider delivery id, recorded as the delivery label.",
+        ),
+    ],
+    responses={
+        200: _RAZORPAY_WEBHOOK_RESPONSE,
+        400: ERROR_ENVELOPE_REF,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 @permission_classes([AllowAny])
 # Server-to-server: the gateway sends no session cookie or bearer token, so this
