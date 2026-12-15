@@ -34,6 +34,9 @@ from . import refunds as refunds_core
 # The per-transition side-effect contract, shared with the JSON seam.
 from .events import notify_transition
 
+# The committed-uses count the coupon changelist displays (#236).
+from .inventory import coupon_committed_uses
+
 # The order machine lives in orders.state; the return row and its own machine
 # stay here, out of orders.state on purpose (that module is audited and holds
 # the order dimensions only).
@@ -1062,8 +1065,6 @@ class CouponAdmin(RoleAwareModelAdmin):
     def usage_display(self, obj):
         # wt38-delta1 (#236): show effective uses (counter + capped COD
         # redemptions) so a limit raise is judged against the truth.
-        from .inventory import coupon_committed_uses
-
         committed = coupon_committed_uses(obj)
         if obj.usage_limit is None:
             return f"{committed} / ∞"
@@ -1071,8 +1072,6 @@ class CouponAdmin(RoleAwareModelAdmin):
 
     @admin.display(description="Validity", ordering="valid_until")
     def validity_state(self, obj):
-        from django.utils import timezone
-
         now = timezone.now()
         if not obj.active:
             return "inactive"
