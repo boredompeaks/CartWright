@@ -155,7 +155,10 @@ class ErrorEnvelopeWireTests(ApiTestCase):
         product = self.make_product()
         self.seed_session_cart([(product, 1)])
         res = self.client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="envelope-guest-checkout",
         )
         self.assertEqual(res.status_code, 400)
         self.assertEqual(
