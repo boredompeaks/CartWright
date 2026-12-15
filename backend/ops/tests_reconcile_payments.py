@@ -912,6 +912,19 @@ class AmountCurrencyTests(ReconcilePaymentsBase):
         message = self.assert_divergence("amount or currency mismatch")
         self.assertIn("not integer minor units", message.body)
 
+    def test_a_fractional_local_amount_is_reported_not_rounded(self):
+        client = self.gateway()
+        order = self.order(total="1000.60")
+        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        # 1001 is exactly what a silent HALF_EVEN conversion of 1000.60 JPY
+        # would compare against; the guard must report the amount instead.
+        client.payment.fetch.return_value = self.gateway_payment(
+            amount=1001, currency="JPY"
+        )
+        message = self.assert_divergence("amount or currency mismatch")
+        self.assertIn(f"order #{order.id}", message.body)
+        self.assertIn("not a whole number of minor units", message.body)
+
 
 @tag("ops")
 class RefundDivergenceTests(ReconcilePaymentsBase):

@@ -40,7 +40,7 @@ from orders.state import (
     status_for_payment,
 )
 from orders.webhooks import razorpay_webhook
-from products.models import StockMovement, StockReservation, products
+from products.models import Product, StockMovement, StockReservation
 
 WEBHOOK_URL = "/api/v1/webhooks/razorpay/"
 WEBHOOK_SECRET = "TESTINGONLY-WEBHOOK-SECRET-DO-NOT-USE"
@@ -291,7 +291,18 @@ class SignatureVerificationTests(WebhookTestCase):
         self.assertEqual(order.payment_status, "pending")
         event = PaymentEvent.objects.get(event_id="evt_TEST0001")
         self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
-        self.assertEqual(event.amount, Decimal("1.02"))
+        # 1015 fils is 1.015: not representable in the 2-dp column, so the
+        # forensic amount is refused rather than recorded as 1.02.
+        self.assertIsNone(event.amount)
+
+    def test_store_money_refuses_only_amounts_the_column_cannot_hold(self):
+        from orders.webhooks import _store_money
+
+        self.assertIsNone(_store_money(1015, "KWD"))
+        self.assertIsNone(_store_money(1, "KWD"))
+        self.assertEqual(_store_money(1020, "KWD"), Decimal("1.02"))
+        self.assertEqual(_store_money(1000, "JPY"), Decimal("1000.00"))
+        self.assertEqual(_store_money(1000, "INR"), Decimal("10.00"))
 
     def test_three_decimal_capture_accepts_exact_minor_units(self):
         order = self.make_pending_order(total="1.02")
@@ -1645,7 +1656,7 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
     def test_capture_with_stock_gone_sells_nothing_and_is_recorded(self):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
 
         response = self.deliver(self.capture_event(order))
@@ -1661,7 +1672,7 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
     def test_the_stock_conflict_is_recorded_for_reconciliation(self):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
 
         self.deliver(self.capture_event(order), event_id="evt_RACE1")
@@ -1679,7 +1690,7 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
         hold = self.hold_for(order, product, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
 
         self.deliver(self.capture_event(order))
@@ -1692,7 +1703,7 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
         # refund (task: GH-105/T3), so paid_at records the gateway capture.
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
 
         self.deliver(self.capture_event(order))
@@ -1717,7 +1728,7 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
         order = self.make_pending_order(username="late-buyer")
         product = self.add_item(order, quantity=1)
         self.attach_coupon(order, coupon)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
         own_hold = self.hold_for(order, product, quantity=1)
 
@@ -2917,6 +2928,73 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(event.amount, Decimal("0.10"))
         self.assertEqual(Refund.objects.get().amount, Decimal("0.10"))
 
+    def test_reconciled_currency_omitted_inexact_refund_books_nothing(self):
+        # Devin BUG on #114 S3: a KWD refund of 1015 fils is exact in the
+        # currency but not in the 2-dp column. Reconciliation must not fall
+        # back to the provisional default-scale amount (10.15 KWD, 100x the
+        # refund), which would book a bogus refund and mark the order fully
+        # refunded.
+        from orders.webhooks import _reconcile_recorded_refunds
+
+        order = self.make_pending_order(
+            total="2.00", gateway_order="order_INEXACT", gateway_payment=None
+        )
+        order.currency = "KWD"
+        order.payment_status = "captured"
+        order.razorpay_payment_id = "pay_INEXACT"
+        order.save(update_fields=["currency", "payment_status", "razorpay_payment_id"])
+        event = PaymentEvent.objects.create(
+            event_id="evt_REFUND_INEXACT",
+            event_type="payment.refunded",
+            gateway_payment_id="pay_INEXACT",
+            amount=Decimal("10.15"),
+            payload={
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_INEXACT",
+                            "payment_id": "pay_INEXACT",
+                            "amount": 1015,
+                            "status": "processed",
+                        }
+                    }
+                }
+            },
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+
+        with self.assertLogs("orders.webhooks", level="WARNING") as logs:
+            _reconcile_recorded_refunds(order, "pay_INEXACT")
+
+        output = "\n".join(logs.output)
+        self.assertIn("evt_REFUND_INEXACT", output)
+        self.assertIn(
+            "Recorded refund evt_REFUND_INEXACT amount 1015 cannot be "
+            "stored exactly in KWD; not reconciled into the ledger",
+            output,
+        )
+        event.refresh_from_db()
+        self.assertEqual(event.order, order)
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
+        self.assertIsNone(event.amount)
+        self.assertFalse(Refund.objects.exists())
+        audit = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+            order=order,
+        )
+        self.assertEqual(audit.detail["reason"], "storage_inexact_refund")
+        self.assertEqual(audit.detail["refund_amount_minor_units"], 1015)
+        self.assertEqual(audit.detail["order_currency"], "KWD")
+
+        # Terminal and bound means the aged delivery is ordinary history the
+        # purge may expire - it can never be reconciled into a refund row.
+        PaymentEvent.objects.filter(pk=event.pk).update(
+            created_at=timezone.now() - timedelta(days=31)
+        )
+        call_command("purge_payment_events", days=30, stdout=StringIO())
+        self.assertFalse(PaymentEvent.objects.filter(pk=event.pk).exists())
+        self.assertFalse(Refund.objects.exists())
+
     def test_an_early_full_refund_is_never_credited_to_a_later_staff_request(self):
         # The provider refunded the payment in full out-of-band and its
         # webhook arrived before the store bound the payment. The checkout
@@ -3369,7 +3447,7 @@ class WebhookCouponUsageTests(WebhookTestCase):
         coupon = self.make_coupon(code="WEBHOOK20", usage_limit=1)
         product = self.add_item(order, quantity=4)
         self.attach_coupon(order, coupon)
-        products.objects.filter(pk=product.pk).update(stock=1)
+        Product.objects.filter(pk=product.pk).update(stock=1)
         product.variants.update(stock=1)
 
         self.deliver(self.capture_event(order))
@@ -3554,10 +3632,10 @@ class SaleCommitCouponTests(WebhookTestCase):
             commit_order_sale(order)
 
         acquired = [name for name, _ in recorded.locked_reads]
-        self.assertIn(products._meta.db_table, acquired)
+        self.assertIn(Product._meta.db_table, acquired)
         self.assertIn(Coupon._meta.db_table, acquired)
         self.assertLess(
-            acquired.index(products._meta.db_table),
+            acquired.index(Product._meta.db_table),
             acquired.index(Coupon._meta.db_table),
             "the Coupon was locked before the products: a lock-order inversion",
         )
@@ -3845,7 +3923,7 @@ class SaleCommitServiceTests(WebhookTestCase):
         order = self.make_pending_order()
         product = self.add_item(order, quantity=5)
         hold = self.hold_for(order, product, quantity=5)
-        products.objects.filter(pk=product.pk).update(stock=2)
+        Product.objects.filter(pk=product.pk).update(stock=2)
         product.variants.update(stock=2)
 
         with self.assertRaises(StockUnavailable) as caught:
@@ -3940,7 +4018,7 @@ class SaleCommitServiceTests(WebhookTestCase):
         with _LockedReadRecorder() as recorded:
             commit_order_sale(order)
 
-        product_locks = recorded.for_table(products._meta.db_table)
+        product_locks = recorded.for_table(Product._meta.db_table)
         self.assertEqual(
             len(product_locks),
             1,

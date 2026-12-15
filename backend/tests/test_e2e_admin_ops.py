@@ -302,7 +302,7 @@ class AdminSurfaceSmokeTests(ApiTestCase):
         cart = Cart.objects.create(session_id="session-abc-123")
         CartItem.objects.create(cart=cart, product=self.product, quantity=2)
 
-        res = self.client.get("/admin/products/products/")
+        res = self.client.get("/admin/products/product/")
         self.assertEqual(res.status_code, 200)
         self.assertContains(res, "low (2)")
         res = self.client.get("/admin/cart/cart/")

@@ -1,6 +1,7 @@
 import re
 from decimal import Decimal
 
+from django.contrib.admin.models import ADDITION, LogEntry
 from django.contrib.auth.models import Group, User
 
 from accounts.models import TOTPDevice
@@ -11,13 +12,14 @@ from common.audit import (
     clean_audit_value,
     field_changes,
     is_excluded_field,
+    log_api_action,
     log_mutation,
     model_field_changes,
 )
 from common.models import AuditEvent
 from common.roles import ROLE_ADMIN, ROLE_MARKETING, ROLE_SUPPORT
 from common.testing import ApiTestCase
-from products.models import products
+from products.models import Product
 
 from .test_staff_roles_admin import user_change_post
 
@@ -202,6 +204,22 @@ class RecordSanitizingTests(ApiTestCase):
             ],
         )
 
+    def test_log_api_action_without_an_actor_pk_is_a_silent_noop(self):
+        # System callers (reconcile command, held-capture auto-refund) pass
+        # user=None; LogEntry has no user_id for them, and the old
+        # request.user.pk raised AttributeError that callers logged as a
+        # misleading audit failure. The AuditEvent mirror is their trail.
+        product = self.make_product(name="System Rose")
+        for user in (None, type("Actorless", (), {"pk": None})()):
+            with self.subTest(user=user):
+                with self.assertNoLogs("common.audit", level="ERROR"):
+                    self.assertIsNone(
+                        log_api_action(
+                            fake_request(user), product, ADDITION, "System action."
+                        )
+                    )
+        self.assertFalse(LogEntry.objects.exists())
+
     def test_log_mutation_omits_the_changes_key_when_there_are_none(self):
         user = self.make_user("buyer")
         event = log_mutation(
@@ -231,9 +249,9 @@ class ProductApiMutationTests(ApiTestCase):
         )
         self.assertEqual(event.source, AuditEvent.Source.API)
         self.assertEqual(event.actor, self.writer)
-        self.assertEqual(event.detail["model"], "products.products")
+        self.assertEqual(event.detail["model"], "products.product")
         self.assertEqual(
-            event.detail["object_id"], str(products.objects.get(name="Audit Rose").pk)
+            event.detail["object_id"], str(Product.objects.get(name="Audit Rose").pk)
         )
         self.assertEqual(event.detail["object_repr"], "Audit Rose")
         changes = {change["field"]: change for change in event.detail["changes"]}
@@ -295,7 +313,7 @@ class ProductApiMutationTests(ApiTestCase):
         self.assertEqual(event.detail["object_id"], str(product.pk))
         self.assertEqual(event.detail["object_repr"], "Doomed Rose")
         self.assertNotIn("changes", event.detail)
-        self.assertFalse(products.objects.filter(pk=product.pk).exists())
+        self.assertFalse(Product.objects.filter(pk=product.pk).exists())
 
     def test_a_secret_named_field_cannot_enter_the_audit_trail(self):
         product = self.make_product(name="Guarded Rose")

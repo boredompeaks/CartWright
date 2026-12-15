@@ -68,13 +68,16 @@ from common import notifications
 from common.audit import log_api_action
 from common.models import AuditEvent
 from common.money import (
+    DEFAULT_CURRENCY_EXPONENT,
+    StorageInexactError,
     currency_exponent,
     is_exact_minor_units,
+    quantize_for_storage,
     quantize_money,
     to_minor_units,
 )
 
-from .inventory import with_deadlock_retries
+from ._deadlock import with_deadlock_retries
 from .lifecycle import REFUND_SETTLED, LifecycleEvent, emit
 from .models import REFUND_ALLOWED_TRANSITIONS, Order, Refund
 from .provider import (
@@ -298,24 +301,54 @@ def _transition_refund(
     return updated
 
 
-def _parse_amount(value):
-    """Parse one caller-supplied amount into quantized 2-dp money.
+def _parse_amount(value, currency):
+    """Parse one caller-supplied amount for ``currency`` into storage money.
 
-    A value that is not money, or not a positive finite amount, is a domain
-    refusal (never an arithmetic crash out of the writer).
+    The amount is quantized to the currency's exponent and then to the
+    (10, 2) storage form, and refused unless exact in both: a KWD ``1.005``
+    is a whole number of fils but cannot be stored at 2 dp, and a fractional
+    JPY ``0.60`` is not a whole yen, so either would silently move different
+    money than was asked for. For a 2-dp currency, exponent quantization
+    and storage quantization are the same HALF_EVEN step, so the pinned
+    store rounding (INR ``0.015`` -> ``0.02``) is kept; non-2-dp currencies
+    get no rounding at all. A value that is not money, or not a positive
+    finite amount, is a domain refusal (never an arithmetic crash).
     """
+    code = str(currency or "").strip().upper()
     try:
         # The value is stringified before it is parsed, so a JSON number never
-        # becomes binary-float money, and the quantization happens inside the
-        # guard because a value too large for 2-dp money (or not a number at
-        # all) must be refused, never raise out of the arithmetic.
-        amount = quantize_money(Decimal(str(value)))
+        # becomes binary-float money.
+        parsed = Decimal(str(value))
     except (ArithmeticError, TypeError, ValueError):
         raise RefundRefused("amount must be a decimal amount", code="invalid") from None
     # NaN/Infinity parse as Decimals but are not money, and comparing one
     # raises - so they are refused before any comparison (the is_finite()
     # short-circuit is what makes that safe).
-    if not amount.is_finite() or amount <= Decimal("0.00"):
+    if not parsed.is_finite() or parsed <= Decimal("0"):
+        raise RefundRefused("amount must be a positive decimal amount", code="invalid")
+    exponent = currency_exponent(currency)
+    if exponent is None:
+        raise RefundRefused(f"amount currency {code} has no minor unit", code="invalid")
+    if exponent != DEFAULT_CURRENCY_EXPONENT and not is_exact_minor_units(
+        parsed, currency
+    ):
+        raise RefundRefused(
+            f"Refund of {parsed} {code} is not an exact number of {code} minor units",
+            code="invalid",
+        )
+    try:
+        amount = quantize_for_storage(parsed, currency)
+    except StorageInexactError:
+        raise RefundRefused(
+            f"Refund of {parsed} {code} is not exactly representable in the "
+            "store's 2-decimal money columns",
+            code="invalid",
+        ) from None
+    except (ArithmeticError, TypeError, ValueError):
+        # A value too large for 2-dp money must be refused, never raise out
+        # of the arithmetic.
+        raise RefundRefused("amount must be a decimal amount", code="invalid") from None
+    if amount <= Decimal("0.00"):
         raise RefundRefused("amount must be a positive decimal amount", code="invalid")
     return amount
 
@@ -441,7 +474,7 @@ def reserve_refund(
                     # issue_refund BEFORE this lock is taken) fetched the
                     # refund from the provider outside the lock and found it
                     # absent; this writer is never called directly in prod.
-                    explicit_amount = _parse_amount(amount)
+                    explicit_amount = _parse_amount(amount, order.currency)
                     if explicit_amount != quantize_money(reservation.amount):
                         raise RefundRefused(
                             "Idempotency-Key was used with a different amount",
@@ -520,7 +553,7 @@ def reserve_refund(
             # No amount asked for: the rest of the order's money.
             amount = remaining
         else:
-            amount = _parse_amount(amount)
+            amount = _parse_amount(amount, order.currency)
 
         # The provider moves whole minor units, so an amount that would be
         # rounded (0.60 JPY -> 1 JPY) must be refused: the row would record
@@ -892,7 +925,7 @@ def _verify_expired_reopen(
         # #183: a caller explicit amount binds the clean settle too, exactly
         # as the locked retry's equality check binds it (reserve_refund).
         if amount is not None:
-            explicit_amount = _parse_amount(amount)
+            explicit_amount = _parse_amount(amount, order.currency)
             if explicit_amount != quantize_money(expired.amount):
                 raise RefundRefused(
                     "Idempotency-Key was used with a different amount",

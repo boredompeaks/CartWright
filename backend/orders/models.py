@@ -10,7 +10,7 @@ from django.db.models import Expression, F, Q, Sum
 from django.utils import timezone
 
 from common.money import quantize_money
-from products.models import ProductVariant, StockMovement, StockReservation, products
+from products.models import Product, ProductVariant, StockMovement, StockReservation
 
 # Named imports: a plain ``from . import state`` would be shadowed inside the
 # Order class body by its address ``state`` field.
@@ -24,6 +24,7 @@ from .state import (
     STATUS_CHOICES,
     STATUS_EVENT_TRIGGERS,
     WEBHOOK_EVENT_CAPTURED,
+    fulfilment_transition_allowed,
     payment_transition_allowed,
     register_transition_preconditions,
     transition_allowed,
@@ -124,7 +125,7 @@ ORDER_FULL_SAVE_EXCLUDED_FIELDS = (
 
 # The three lifecycle columns a queryset write cannot machine-check (#66
 # slice): refused in update()/bulk_update(); instance save() edge-checks
-# status/payment_status, and fulfilment edges stay writer-side.
+# all three against the stored row.
 ORDER_QS_REFUSED_COLUMNS = ("status", "payment_status", "fulfilment_status")
 
 
@@ -580,20 +581,36 @@ class Order(models.Model):
         # Edge guard (#66 slice): only a column this save actually writes is
         # checked; create/self-transition pass, preconditions stay writer-side.
         # A full save strips payment_status below, so it counts as written
-        # only when explicitly listed in update_fields.
+        # only when explicitly listed in update_fields; status and
+        # fulfilment_status are written by a full save, so an absent
+        # update_fields counts for them.
         _payment_written = (
             update_fields is not None and "payment_status" in update_fields
         )
         _status_written = update_fields is None or "status" in update_fields
-        if self.pk is not None and not adding and (_status_written or _payment_written):
+        _fulfilment_written = (
+            update_fields is None or "fulfilment_status" in update_fields
+        )
+        if (
+            self.pk is not None
+            and not adding
+            and (_status_written or _payment_written or _fulfilment_written)
+        ):
             stored_row = (
                 type(self)
                 ._default_manager.filter(pk=self.pk)
-                .values_list("status", "payment_status", "payment_method")
+                .values_list(
+                    "status", "payment_status", "payment_method", "fulfilment_status"
+                )
                 .first()
             )
             if stored_row is not None:
-                stored_status, stored_payment, stored_method = stored_row
+                (
+                    stored_status,
+                    stored_payment,
+                    stored_method,
+                    stored_fulfilment,
+                ) = stored_row
                 # F3: a confirmed but still-unpaid COD order (cod_pending)
                 # cancels pre-dispatch; the status table alone cannot say
                 # so, and the refund seam refuses COD outright.
@@ -618,6 +635,13 @@ class Order(models.Model):
                     raise ValueError(
                         f"Order #{self.pk} cannot move payment_status from "
                         f"'{stored_payment}' to '{self.payment_status}'."
+                    )
+                if _fulfilment_written and not fulfilment_transition_allowed(
+                    stored_fulfilment, self.fulfilment_status
+                ):
+                    raise ValueError(
+                        f"Order #{self.pk} cannot move fulfilment_status from "
+                        f"'{stored_fulfilment}' to '{self.fulfilment_status}'."
                     )
         status_is_written = update_fields is None or "status" in update_fields
         if self.pk is not None and status_is_written:
@@ -702,7 +726,7 @@ class Order(models.Model):
 class OrderItem(models.Model):
     order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="items")
 
-    product = models.ForeignKey(products, on_delete=models.SET_NULL, null=True)
+    product = models.ForeignKey(Product, on_delete=models.SET_NULL, null=True)
 
     # task: T-20261120-003 — nullable for historical lines during the
     # additive train; PROTECT so a sale's line can never lose its variant and

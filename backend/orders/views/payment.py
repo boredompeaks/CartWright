@@ -36,7 +36,7 @@ from config.openapi import ERROR_ENVELOPE_REF
 
 # verify_payment releases the holds create_order minted; the sale itself is
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
-from products.models import StockReservation, products
+from products.models import Product, StockReservation
 
 from ..access import (
     GUEST_TOKEN_HEADER,
@@ -251,14 +251,17 @@ def _record_verify_audit(request, owned_order, event_type, detail):
     AuditEvent.record(event_type, actor=request.user, detail=detail)
 
 
-def _stored_intent_minor_units(order):
-    """The provider amount the order's current intent represents.
+def _legacy_intent_minor_units(order):
+    """The provider amount ``order``'s current intent represents.
 
     task: T-20261206-002
     ``razorpay_order_minor_units`` records intents created after the marker
-    existed. A NULL marker is the legacy x100 intent, which is still correct
-    for two-decimal currencies and exactly the mis-scaled case the capture
-    webhook refuses for any other exponent.
+    existed and is returned as-is. A NULL marker is a legacy *reconstruction*,
+    not a conversion: the intent really was minted at the 2-dp x100 scale, so
+    replaying that arithmetic is what identifies it. It stays correct for
+    two-decimal currencies and is exactly the mis-scaled case the capture
+    webhook refuses for any other exponent; switching it to ``to_minor_units``
+    would make a mis-scaled legacy JPY intent look reusable.
     """
     if order.razorpay_order_minor_units is not None:
         return order.razorpay_order_minor_units
@@ -314,7 +317,7 @@ def _amount_scale_rejection(request, order, payment_id):
     same scale to the amount the order's intent represents.
     """
     expected_minor_units = _expected_minor_units(order)
-    intent_minor_units = _stored_intent_minor_units(order)
+    intent_minor_units = _legacy_intent_minor_units(order)
     if expected_minor_units is not None and intent_minor_units == expected_minor_units:
         return None
 
@@ -343,13 +346,6 @@ def _amount_scale_rejection(request, order, payment_id):
         {"error": "Payment amount does not match this order"},
         status=status.HTTP_400_BAD_REQUEST,
     )
-
-
-def _intent_minor_units(locked):
-    """Minor units ``locked``'s current intent represents (legacy: 2-dp x100)."""
-    if locked.razorpay_order_minor_units is not None:
-        return locked.razorpay_order_minor_units
-    return int(quantize_money(locked.total_amount) * 100)
 
 
 def _claim_mint_sentinel(locked, token, receipt):
@@ -383,7 +379,7 @@ def _mint_phase_a(*, order_pk, amount, receipt, token):
         locked = Order.objects.select_for_update().get(pk=order_pk)
         if locked.status != "pending":
             return ("unpayable", None)
-        if locked.razorpay_order_id and _intent_minor_units(locked) == amount:
+        if locked.razorpay_order_id and _legacy_intent_minor_units(locked) == amount:
             return ("reuse", locked.razorpay_order_id)
         if locked.payment_mint_token:
             if not _sentinel_is_stale(locked):
@@ -415,7 +411,7 @@ def _finalize_mint(
                 ):
                     if (
                         locked.razorpay_order_id
-                        and _intent_minor_units(locked) == amount
+                        and _legacy_intent_minor_units(locked) == amount
                         and locked.status == "pending"
                     ):
                         return locked.razorpay_order_id
@@ -455,7 +451,10 @@ def _finalize_mint(
                     .filter(status="pending")
                     .first()
                 )
-                if existing is not None and _intent_minor_units(existing) == amount:
+                if (
+                    existing is not None
+                    and _legacy_intent_minor_units(existing) == amount
+                ):
                     return gateway_id
                 raise
     if voided:
@@ -1242,7 +1241,7 @@ def verify_payment(request):
         # StockUnavailable branch below records the same stock-conflict
         # audit and held-for-refund bind with the variant figure.
         list(
-            products.objects.select_for_update()
+            Product.objects.select_for_update()
             .filter(id__in=product_ids)
             .order_by("id")
             .values_list("id", flat=True)
@@ -1372,13 +1371,22 @@ def verify_payment(request):
         order.paid_at = order.paid_at or timezone.now()
         order.status = "confirmed"
         order.razorpay_payment_id = razorpay_payment_id
-        order.save(update_fields=["status", "razorpay_payment_id", "paid_at"])
-        # Payment dimension is captured by the same event, in a second
-        # persistence of the locked row so both UPDATEs commit or roll back.
+        # Payment dimension is captured by the same event in the SAME UPDATE,
+        # after the sale commit above: one atomic row, so the edge check sees
+        # the final tuple and status=confirmed with payment pending is never
+        # persisted.
         order.payment_status = payment_for_status(
             "confirmed", payment_method=order.payment_method
         )
-        order.save(update_fields=["payment_status"])
+        order.save(
+            update_fields=[
+                "status",
+                "razorpay_payment_id",
+                "paid_at",
+                "payment_status",
+                "updated_at",
+            ]
+        )
         # Transition audit row rides the same block; no admin acts here, so the
         # actor stays NULL.
         OrderStatusEvent.objects.create(

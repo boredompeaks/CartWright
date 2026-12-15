@@ -11,6 +11,7 @@ from django.test import tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
+from common import models as common_models
 from common.models import AuditEvent
 from common.roles import (
     CAPABILITY_ROLES,
@@ -21,7 +22,7 @@ from common.roles import (
     STAFF_ROLES,
 )
 from common.testing import ApiTestCase
-from products.models import products
+from products.models import Product
 
 TEST_PASSWORD = "S3cure-Passphrase!"
 
@@ -60,15 +61,13 @@ class ApiPrivilegedActionLoggingTests(ApiTestCase):
             "/api/products/", write_payload("Audit Rose"), format="json"
         )
         self.assertEqual(res.status_code, 201, res.data)
-        product = products.objects.get(name="Audit Rose")
+        product = Product.objects.get(name="Audit Rose")
         entry = LogEntry.objects.get(change_message="Created via API.")
         self.assertEqual(entry.user, self.writer)
         self.assertEqual(entry.action_flag, ADDITION)
         self.assertEqual(entry.object_repr, "Audit Rose")
         self.assertEqual(str(entry.object_id), str(product.pk))
-        self.assertEqual(
-            entry.content_type, ContentType.objects.get_for_model(products)
-        )
+        self.assertEqual(entry.content_type, ContentType.objects.get_for_model(Product))
 
     def test_patch_and_put_each_log_a_change(self):
         product = self.make_product(name="Edit Rose")
@@ -99,7 +98,7 @@ class ApiPrivilegedActionLoggingTests(ApiTestCase):
         self.assertEqual(entry.action_flag, DELETION)
         self.assertEqual(entry.object_repr, "Doomed Rose")
         self.assertEqual(str(entry.object_id), str(product.pk))
-        self.assertFalse(products.objects.filter(pk=product.pk).exists())
+        self.assertFalse(Product.objects.filter(pk=product.pk).exists())
 
     def test_denied_and_invalid_attempts_log_nothing(self):
         make_role_user(ROLE_SUPPORT, "blocked-scribe")
@@ -116,7 +115,7 @@ class ApiPrivilegedActionLoggingTests(ApiTestCase):
         res = self.client.post("/api/products/", {"name": ""}, format="json")
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(LogEntry.objects.count(), 0)
-        self.assertFalse(products.objects.exists())
+        self.assertFalse(Product.objects.exists())
 
 
 @tag("e2e")
@@ -234,7 +233,7 @@ class AuditEventAuditLogReadTests(ApiTestCase):
     def _record_at(self, when, event_type, actor, detail=None):
         # auto_now_add reads timezone.now(); pinning it stamps one exact
         # instant (append-only rows cannot be backdated afterwards).
-        with mock.patch("django.utils.timezone.now", return_value=when):
+        with mock.patch.object(timezone, "now", return_value=when):
             return AuditEvent.record(event_type, actor=actor, detail=detail or {})
 
     def _page_pks(self, query=""):
@@ -245,8 +244,8 @@ class AuditEventAuditLogReadTests(ApiTestCase):
 
     def test_recorded_event_appears_with_mapped_fields(self):
         actor = make_role_user(ROLE_CATALOGUE, "ledger-scribe")
-        with mock.patch(
-            "common.models.current_request_id", return_value="req-g61-marker"
+        with mock.patch.object(
+            common_models, "current_request_id", return_value="req-g61-marker"
         ):
             event = AuditEvent.record(
                 AuditEvent.EventType.CATALOGUE_CREATED,

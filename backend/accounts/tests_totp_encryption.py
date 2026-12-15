@@ -285,6 +285,6 @@ class TOTPCodeGuardTests(TestCase):
             user=user, secret=SECRET, enabled=True, confirmed_at=timezone.now()
         )
         out = StringIO()
-        with mock.patch("common.totp.now", return_value=59):
+        with mock.patch.object(totp, "now", return_value=59):
             call_command("totp_code", "bob62", stdout=out)
         self.assertIn("code: 287082", out.getvalue())

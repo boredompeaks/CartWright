@@ -288,13 +288,13 @@ venv\Scripts\python manage.py shell
 from decimal import Decimal
 from django.contrib.auth.models import User
 from orders.models import Coupon
-from products.models import products
+from products.models import Product
 
 # A synthetic catalogue. Invented names/prices; `category` is a CharField.
 for i, (name, price) in enumerate(
     [("Rose Aurum", "1499.00"), ("Amber Nocturne", "1899.50"), ("Cedre Blanc", "1299.00")]
 ):
-    products.objects.get_or_create(
+    Product.objects.get_or_create(
         slug=f"sample-{i}",
         defaults=dict(
             name=name,
@@ -366,7 +366,7 @@ answer is an **approved, sanitised artefact**, not a dump:
 | Written approval from the privacy owner **and** the deployment owner, recorded before any production row is read (who, when, purpose, which fields, which environment, who holds the artefact) | a data copy without a named owner and an end date is how personal data goes missing |
 | The transformation runs **inside the production perimeter** (the deploy host or a controlled copy there); the raw dump never leaves it, and the artefact is the sanitised output only | a sanitiser on a laptop has already copied the raw data |
 | Every field in the `retention.md` register is dropped or replaced, by **data class**, not by a hand-picked column list: `User.email`, `User.username`, `Order.full_name` / `.phone` / `.address` / `.city` / `.state` / `.pincode` / guest `.email`, `TOTPDevice.secret` (MFA secrets never leave, transformed or not), `AuditEvent.detail` (it carries usernames - [R-17.32]) | a field-level mapping that misses one column ships a customer's name |
-| **Free text is the trap**: `products.description`, order notes, `StockMovement.note`, admin `LogEntry` messages and any string inside `AuditEvent.detail` can hold a human-typed name, so the artefact is **reviewed by a human** before it is loaded anywhere | redaction rules over structured columns cannot see a name typed into a text area |
+| **Free text is the trap**: `Product.description`, order notes, `StockMovement.note`, admin `LogEntry` messages and any string inside `AuditEvent.detail` can hold a human-typed name, so the artefact is **reviewed by a human** before it is loaded anywhere | redaction rules over structured columns cannot see a name typed into a text area |
 | Keep shape, drop values: volumes, key distributions, index selectivity and pagination depth survive sanitisation, which is what a non-prod environment is for | the point of the artefact is realism of *behaviour*, not of *people* |
 | The artefact is named with its approval, loaded into a throwaway database, and deleted when the work ends - never committed, never uploaded to a shared drive, never attached to a ticket | it is still personal data until proven otherwise |
 | If it reaches a developer machine, that machine is a production-data machine: full-disk encryption, no cloud sync, no backup, and it is wiped at the end | the copy outlives the ticket that justified it otherwise |
@@ -435,7 +435,10 @@ location / {
     proxy_pass http://127.0.0.1:8000;
     proxy_set_header Host              $host;
     proxy_set_header X-Forwarded-Proto $scheme;   # required: the SSL redirect
-    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    # Never $proxy_add_x_forwarded_for: it keeps the caller's entries and
+    # appends the proxy hop. Client identity is resolved in
+    # backend/deploy/nginx/perfume-api.conf (include it in this location).
+    proxy_set_header X-Forwarded-For   $remote_addr;
 }
 ```
 
@@ -473,6 +476,32 @@ out of the committed compose file, boots the app with them, and asserts that
 `DJANGO_DEBUG=true` with no hardening keys keeps the development-safe
 defaults - so the deploy layer can be hardened without the settings defaults
 (and therefore local development and the test suite) moving.
+
+## Client IP behind Cloudflare (throttle keys)
+
+The deployed chain is **client -> Cloudflare edge -> nginx -> gunicorn**.
+Anonymous throttle budgets are keyed on the client address DRF derives from
+`X-Forwarded-For` and `NUM_PROXIES`; with the hop count wrong, one client's
+budget splits across rotating Cloudflare edge addresses and a burst never
+reaches 429.
+
+- **nginx** (`backend/deploy/nginx/perfume-api.conf`): `real_ip` trusts only
+  the Cloudflare ranges and reads `CF-Connecting-IP`, then nginx **overwrites**
+  `X-Forwarded-For` with the resolved `$remote_addr` - never
+  `$proxy_add_x_forwarded_for`. A peer outside those ranges keeps its own
+  address, so forged headers buy nothing. Include it in the backend
+  `location`: `proxy_set_header` is not inherited into a location that
+  declares its own.
+- **Django**: `NUM_PROXIES=2` - the two hops above. `docker-compose.yml`
+  defaults it; an explicit `NUM_PROXIES` in the deploy host's `.env`
+  outranks compose, so remove a stale `NUM_PROXIES=1` when rolling this out.
+  `2` also stays correct while an older nginx config is still appending.
+- The backend port is published on loopback only (`127.0.0.1:8000`): a
+  caller who reaches gunicorn directly could otherwise supply both XFF
+  entries and rotate them.
+
+Verify after reload: one fixed client bursts the coupon preview and sees
+`10x400 -> 429` with `Retry-After`, while a second client still gets 400.
 
 ## Error tracking and uptime (SPEC-22-04, R-22.13 / R-22.12)
 
@@ -940,56 +969,66 @@ candidate, so it cannot mask a newer backup. The selected dump's manifest is
 required, and the drill exits non-zero if the drill cannot run or the backup
 does not verify - cron mails that. It needs `pg_restore`, `createdb`, `dropdb`
 and `psql` in the backend image, the same `postgresql-client` prerequisite as
-`backup_db` (below); until the image carries it, the drill refuses by name
-rather than passing an unverified artifact.
+`backup_db` (below); the image now ships it, and the drill refuses by name
+rather than passing an unverified artifact if the binaries are ever absent.
 
-The drill runs in the same topology as the release. On a host with the UAT
-release's standalone `cartwright-pg` container it adds `compose.uat.yml` and
+Both scripts run in the same topology as the release, through one shared
+selector (`scripts/lib/release-topology.sh`). On a host with the UAT release's
+standalone `cartwright-pg` container they add `compose.uat.yml` and
 `--no-deps`, so the one-shot backend joins `cartwright-net` and the bundled `db`
 service is not started. Hosts using the bundled database keep the base compose
-configuration. `RESTORE_DRILL_TOPOLOGY=base|uat|auto` (default `auto`) makes
-the choice explicit when needed.
+configuration. `BACKUP_TOPOLOGY` and `RESTORE_DRILL_TOPOLOGY`
+(`base|uat|auto`, default `auto`) make the choice explicit when needed.
 
-### The prerequisite: the image has no `pg_dump`
+### The prerequisite: the PostgreSQL client in the image
 
-`backup_db` shells out to `pg_dump`, and the backend image (SPEC-2-10a)
-installs `psycopg` - the *driver* - not the *client*. Until the image carries
-the PostgreSQL client the script stops with that refusal by name rather than
-producing nothing quietly. Either remedy, in order of preference:
+`backup_db` shells out to `pg_dump` and the drill to `pg_restore`, `createdb`,
+`dropdb` and `psql`. The backend image ships the PostgreSQL client from PGDG
+(`postgresql-client-18`), version-pinned in `backend/Dockerfile` and
+major-matched to the release database (PostgreSQL 18): `pg_dump` refuses a
+server newer than itself, so a client older than the server cannot dump it,
+while a newer client reads older servers such as the bundled
+`postgres:17-alpine`. The topology each script runs in is chosen at run time
+(above), so the client is the one prerequisite they share.
+`tests/test_postgres_client_contract.py` pins the package, its client major
+and the exact version, so the image cannot silently regress to "no
+`pg_dump`".
 
-1. **Add the client to the image** (one line in `backend/Dockerfile`, next to
-   `pip install`):
-   `RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client && rm -rf /var/lib/apt/lists/*`.
-   Then `scripts/backup.sh` works unchanged.
-2. **No image change - dump with the postgres image's own client.** The `db`
-   service (`postgres:17-alpine`) already carries `pg_dump`, and inside that
-   container `POSTGRES_USER`/`POSTGRES_DB` are already in the environment, so
-   no credential is passed on any command line:
+PGDG rotates point releases out of its index. When the pinned version stops
+resolving, bump the Dockerfile pin and `CLIENT_VERSION` in
+`tests/test_postgres_client_contract.py` together, to the current
+`postgresql-client-18` (`apt-cache policy` on a build host shows it).
 
-   ```bash
-   cd /srv/cartwright-store
-   dump="$BACKUP_DIR/cartwright-$(date -u +%Y%m%dT%H%M%SZ).dump"
-   docker compose exec -T db sh -c \
-     'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom --no-owner --no-privileges --no-password' \
-     > "$dump"
-   # then apply the same retention policy with the same code:
-   docker compose run --rm -T -v "$BACKUP_DIR:/backups" -e BACKUP_DIR=/backups \
-     backend python manage.py backup_db --prune-only
-   ```
+The no-image-change fallback below remains for an operator whose host has not
+yet been redeployed. **Dump with the postgres image's own client.** The `db`
+service (`postgres:17-alpine`) already carries `pg_dump`, and inside that
+container `POSTGRES_USER`/`POSTGRES_DB` are already in the environment, so
+no credential is passed on any command line:
 
-   `--prune-only` is why it exists: the retention policy is the command's, so
-   both routes keep exactly the newest `BACKUP_RETENTION` dumps and cannot
-   disagree about the filename scheme. It also removes the manifests of the
-   dumps it prunes, and any manifest whose dump is already gone.
+```bash
+cd /srv/cartwright-store
+dump="$BACKUP_DIR/cartwright-$(date -u +%Y%m%dT%H%M%SZ).dump"
+docker compose exec -T db sh -c \
+  'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom --no-owner --no-privileges --no-password' \
+  > "$dump"
+# then apply the same retention policy with the same code:
+docker compose run --rm -T -v "$BACKUP_DIR:/backups" -e BACKUP_DIR=/backups \
+  backend python manage.py backup_db --prune-only
+```
 
-   **This route writes no manifest.** The manifest must be read from the same
-   snapshot `pg_dump` exports, and that snapshot belongs to the process that
-   takes the dump; `backup_db --prune-only` only applies retention. A dump taken
-   this way has no `<dump>.manifest.json`, so `restore_drill --from-backup`
-   refuses it rather than passing an unverified artifact. Use option 1 for
-   backups you intend to verify with the drill. Until then, restore these dumps
-   manually per `runbook-incident-recovery.md` §3a and verify the row counts
-   yourself; do not treat them as drill-verified.
+`--prune-only` is why it exists: the retention policy is the command's, so
+the image route and this fallback keep exactly the newest `BACKUP_RETENTION`
+dumps and cannot disagree about the filename scheme. It also removes the
+manifests of the dumps it prunes, and any manifest whose dump is already gone.
+
+**This route writes no manifest.** The manifest must be read from the same
+snapshot `pg_dump` exports, and that snapshot belongs to the process that
+takes the dump; `backup_db --prune-only` only applies retention. A dump taken
+this way has no `<dump>.manifest.json`, so `restore_drill --from-backup`
+refuses it rather than passing an unverified artifact. Use the image's own
+backup for backups you intend to verify with the drill. Until then, restore
+these dumps manually per `runbook-incident-recovery.md` §3a and verify the row
+counts yourself; do not treat them as drill-verified.
 
 ### What this does and does not cover
 

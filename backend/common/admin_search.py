@@ -14,12 +14,10 @@ from django.utils.http import urlencode
 
 from common.permissions import capability_required_any
 
-# The heading is declared because the ``products`` model's derived plural reads
-# "productss".
 SearchTarget = namedtuple("SearchTarget", "app_label model_name label")
 
 SEARCH_TARGETS = (
-    SearchTarget("products", "products", "Products"),
+    SearchTarget("products", "product", "Products"),
     SearchTarget("orders", "order", "Orders"),
     SearchTarget("auth", "user", "Customers"),
 )

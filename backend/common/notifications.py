@@ -29,6 +29,17 @@ from common.models import (
     NotificationOutbox,
 )
 
+# Re-exported: existing callers import these from common.notifications.
+from common.notification_registry import (  # noqa: F401
+    _NOTIFICATION_HANDLERS,
+    NotificationHandlerRegistration,
+    _derived_category,
+    category_for_event,
+    get_handler_registration,
+    registered_notification_handlers,
+    template_name_for_event,
+)
+
 # Dedicated channel so deployments can route notification output in log tooling.
 logger = logging.getLogger("common.notifications")
 
@@ -90,30 +101,8 @@ class EmailChannel:
         )
 
 
-def template_name_for_event(event_type):
-    """Template by convention: ``emails/<event with dots as underscores>.txt``."""
-    return str(event_type).replace(".", "_")
-
-
-@dataclass(frozen=True)
-class NotificationHandlerRegistration:
-    """One registered handler: callable, its channels, and audit category."""
-
-    event: str
-    handler: Callable
-    channels: tuple = ("email",)
-    category: str | None = None
-    template: str | None = None
-    terminal_scrub_keys: tuple = ()
-
-    @property
-    def template_name(self):
-        return self.template or template_name_for_event(self.event)
-
-
-# String-keyed registry: a new module registers from its AppConfig.ready()
-# with zero edits to core handlers or enqueue sites.
-_NOTIFICATION_HANDLERS: dict[str, NotificationHandlerRegistration] = {}
+# Channels stay here (they are delivery adapters, not registry state); the
+# handler registry itself lives in common.notification_registry.
 _CHANNELS: dict[str, Channel] = {"email": EmailChannel()}
 CHANNELS = _CHANNELS
 
@@ -148,13 +137,6 @@ def _legacy_handler(entry):
         _send_requests(entry.handler(context or {}))
 
     return handler
-
-
-def _derived_category(event_name):
-    try:
-        return str(AuditEvent.Category(event_name.split(".", 1)[0]))
-    except (ValueError, AttributeError):
-        return None
 
 
 def register_notification_handler(
@@ -235,10 +217,6 @@ def _patched_legacy_handler(event_name):
     return shim
 
 
-def get_handler_registration(event):
-    return _NOTIFICATION_HANDLERS.get(str(event))
-
-
 def handler_for(event):
     """The registered callable for ``event``, or None."""
     entry = get_handler_registration(event)
@@ -267,29 +245,13 @@ def get_notification_channel(name):
     return _CHANNELS.get(str(name))
 
 
-def registered_notification_handlers():
-    """All registrations, in registration order."""
-    return tuple(_NOTIFICATION_HANDLERS.values())
-
-
-def category_for_event(event):
-    """Registry category for ``event``, else its prefix category, else None."""
-    entry = get_handler_registration(event)
-    if entry is not None and entry.category:
-        return entry.category
-    derived = _derived_category(str(event))
-    if derived is not None:
-        return derived
-    return entry.category if entry is not None else None
-
-
 def _notify_order_paid(context):
     """order.paid -> order-confirmation email (task: T-20261118-009)."""
     order = context.get("order")
     if order is None:
-        # A call-site bug, not a send failure: warn and keep the caller alive.
-        logger.warning("dispatch order.paid: missing order in context")
-        return []
+        # S1/R1: no order, no mail. Raise so the drain retries/dead-letters
+        # loudly instead of stamping SENT on an empty send list.
+        raise UnresolvableNotification("dispatch order.paid: missing order in context")
     return [
         SendRequest(
             "email",
@@ -314,8 +276,10 @@ def _send_order_status(context, template_name, subject, *, event_label):
     """Lifecycle-transition mail, following ``_notify_order_paid`` exactly."""
     order = context.get("order")
     if order is None:
-        logger.warning("dispatch %s: missing order in context", event_label)
-        return []
+        # S1/R1: as in _notify_order_paid, never a silent empty success.
+        raise UnresolvableNotification(
+            f"dispatch {event_label}: missing order in context"
+        )
     return [
         SendRequest(
             "email",
@@ -861,6 +825,9 @@ def _mark_intent_done(intent):
 
 
 # PR194-delta3: outbox dedup row (key derived as in enqueue) proves delivery.
+# S1/R2: only a LIVE row counts (PENDING/FAILED will send, SENT has sent);
+# a DEAD or expired row proves the mail was not captured and must not
+# stamp the intent DONE.
 def _intent_enqueued(intent):
     payload = serialize_context(intent.payload)
     key = _dedup_key(
@@ -869,11 +836,24 @@ def _intent_enqueued(intent):
         intent.occurrence or None,
         channel=getattr(intent, "channel", "email") or "email",
     )
-    return NotificationOutbox.objects.filter(dedup_key=key).exists()
+    return NotificationOutbox.objects.filter(
+        dedup_key=key,
+        status__in=(
+            NotificationOutbox.Status.PENDING,
+            NotificationOutbox.Status.FAILED,
+            NotificationOutbox.Status.SENT,
+        ),
+        expires_at__gt=timezone.now(),
+    ).exists()
 
 
 def _attempt_intent(intent, context):
-    """One enqueue attempt for an intent; raises on failure, None is dedup."""
+    """One enqueue attempt for an intent; raises on failure.
+
+    S1/R2: ``enqueue`` returning None only means dedup, so success also
+    requires the standing row to be live (see ``_intent_enqueued``);
+    a DEAD/expired dedup row is a failed attempt, never DONE.
+    """
     if intent.last_error.startswith("NotificationPayloadError:"):
         # Deterministic poison: the stored payload could never serialize, so
         # replaying it would loop forever without the bound below.
@@ -890,6 +870,11 @@ def _attempt_intent(intent, context):
     if len(entry.channels) != 1:
         kwargs["channel"] = getattr(intent, "channel", "email") or "email"
     enqueue(intent.event_type, context, **kwargs)
+    if not _intent_enqueued(intent):
+        raise LookupError(
+            f"no live notification outbox row for {intent.event_type!r} "
+            "(dedup row missing, dead-lettered, or expired)"
+        )
 
 
 def enqueue_durable(event_type, context=None, occurrence=None):
@@ -938,7 +923,13 @@ def enqueue_durable(event_type, context=None, occurrence=None):
         return intents[0]
     for intent in intents:
         try:
-            _attempt_intent(intent, context)
+            # PR271-delta2: the attempt runs in its own savepoint. A
+            # DatabaseError in its outbox SELECT (timeout/cancel/serialization)
+            # aborts the CALLER's transaction, and a money caller would then
+            # roll back a capture the gateway already took; the savepoint
+            # contains it so the failure is recorded and replayed instead.
+            with transaction.atomic():
+                _attempt_intent(intent, context)
         except Exception as exc:
             logger.exception(
                 "notification enqueue failed; intent persisted for replay event=%s",
@@ -1138,18 +1129,36 @@ def _record_success(pk):
     return DrainOutcome.SENT
 
 
+# The operator alert for dead-lettered rows is registered from the ops boot
+# seam (OpsConfig.ready imports ops.checks): ops imports common (the correct
+# layer direction), so common must not import ops back. The slot keeps the
+# alert one call away without a lazy import.
+_DEAD_LETTER_HOOK = None
+
+
+def register_dead_letter_hook(hook):
+    """Register ``hook(pk, event_type, attempts, reason_text)`` for dead letters."""
+    global _DEAD_LETTER_HOOK
+    _DEAD_LETTER_HOOK = hook
+    return hook
+
+
 def _alert_dead_letter(pk, event_type, attempts, reason):
-    """Raise the admin alert for one row that has just been dead-lettered.
+    """Dispatch the admin alert for one row that has just been dead-lettered.
 
-    The import is function-local because ``ops.alerts`` imports this module, and
-    this never raises into the caller.
+    Never raises into the caller: the dead-letter transition is already
+    committed, and a failing alert must not abort the drain pass.
     """
-    from ops import alerts
-
-    alerts.notify_background_job_failure(
-        f"notification outbox row {pk} (event {event_type!r}) was "
-        f"dead-lettered after {attempts} attempt(s): {_error_text(reason)}"
-    )
+    hook = _DEAD_LETTER_HOOK
+    if hook is None:
+        logger.warning(
+            "notification outbox row dead-lettered with no alert hook pk=%s", pk
+        )
+        return
+    try:
+        hook(pk, event_type, attempts, _error_text(reason))
+    except Exception:
+        logger.exception("notification outbox row dead-letter alert failed pk=%s", pk)
 
 
 def _record_failure(pk, event_type, attempts, error):

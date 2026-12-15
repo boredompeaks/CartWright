@@ -14,6 +14,7 @@ import re
 import threading
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest import mock
 
 from django.core import mail
@@ -26,6 +27,7 @@ from rest_framework.test import APIClient
 from rest_framework.throttling import SimpleRateThrottle
 
 from common import notifications
+from orders.access import GUEST_TOKEN_HEADER, guest_token
 from orders.models import GuestClaimCode, Order
 from orders.tests_guest import GUEST_EMAIL, TOKEN_HEADER, GuestOrderRowTestBase
 from orders.views.guest_claim import (
@@ -555,6 +557,154 @@ class GuestClaimThrottleTests(GuestOrderRowTestBase):
 
 
 @tag("orders")
+class GuestLookupHardeningTests(GuestOrderRowTestBase):
+    """#82 S1: NUL/control bytes in a guest lookup value never reach the ORM.
+
+    PostgreSQL refuses NUL in text, so on base each probe below is a DataError
+    500; the guard must keep the endpoint's one uniform answer instead.
+    """
+
+    def _requires_postgres(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL: NUL in a text lookup is a PG DataError")
+
+    def _recovery(self, payload):
+        return self.guest.post(RECOVERY_URL, payload, format="json")
+
+    def test_recovery_with_a_control_byte_order_number_keeps_the_uniform_200(self):
+        self._requires_postgres()
+        order = self.make_guest_order()
+        token = order.guest_token
+        mail.outbox.clear()
+        for bad in ("\x00", "ORD-2026-1\x01", "ORD\x1f2026"):
+            with self.subTest(order_number=bad):
+                res = self._recovery({"email": GUEST_EMAIL, "order_number": bad})
+                self.assertEqual(res.status_code, 200, res.data)
+                self.assertEqual(
+                    res.data,
+                    {
+                        "message": "If that order exists for this email, "
+                        "a claim code has been sent."
+                    },
+                )
+        notifications.drain_notifications()
+        self.assertEqual(len(mail.outbox), 0, mail.outbox)
+        self.assertEqual(GuestClaimCode.objects.count(), 0)
+        order.refresh_from_db()
+        self.assertEqual(order.guest_token, token)
+
+    def test_claim_with_a_control_byte_order_number_keeps_the_uniform_400(self):
+        self._requires_postgres()
+        order = self.make_guest_order()
+        token = order.guest_token
+        row = GuestClaimCode.objects.create(
+            order=order,
+            code_hash=GuestClaimCode.hash_code("right-code"),
+            expires_at=GuestClaimCode.expiry_from_now(),
+        )
+        miss = self.guest.post(
+            CLAIM_URL,
+            {"order_number": "ORD-1999-999999", "code": "right-code"},
+            format="json",
+        )
+        self.assertEqual(miss.status_code, 400, miss.data)
+        for bad in ("\x00", "ORD-2026-1\x01"):
+            with self.subTest(order_number=bad):
+                res = self.guest.post(
+                    CLAIM_URL,
+                    {"order_number": bad, "code": "right-code"},
+                    format="json",
+                )
+                self.assertEqual(res.status_code, 400, res.data)
+                self.assertEqual(res.content, miss.content)
+        row.refresh_from_db()
+        self.assertEqual(row.attempts, 0)
+        self.assertIsNone(row.consumed_at)
+        order.refresh_from_db()
+        self.assertEqual(order.guest_token, token)
+
+    def test_guest_read_with_a_control_byte_order_number_keeps_the_uniform_404(self):
+        self._requires_postgres()
+        order = self.make_guest_order()
+        miss = self.guest.get(
+            f"{GUEST_DETAIL_URL}ORD-1999-999999/",
+            **{TOKEN_HEADER: order.guest_token},
+        )
+        self.assertEqual(miss.status_code, 404, miss.data)
+        for bad in ("\x00", "ORD-2026-1\x01"):
+            with self.subTest(order_number=bad):
+                res = self.guest.get(
+                    f"{GUEST_DETAIL_URL}{bad}/",
+                    **{TOKEN_HEADER: order.guest_token},
+                )
+                self.assertEqual(res.status_code, 404, res.data)
+                self.assertEqual(res.content, miss.content)
+
+    def test_a_valid_round_trip_still_works(self):
+        order = self.make_guest_order()
+        token = order.guest_token
+        read = self.guest.get(
+            f"{GUEST_DETAIL_URL}{order.order_number}/",
+            **{TOKEN_HEADER: token},
+        )
+        self.assertEqual(read.status_code, 200, read.data)
+        self.assertEqual(read.data["id"], order.id)
+
+        mail.outbox.clear()
+        recovered = self._recovery(
+            {"email": GUEST_EMAIL, "order_number": order.order_number}
+        )
+        self.assertEqual(recovered.status_code, 200, recovered.data)
+        notifications.drain_notifications()
+        self.assertEqual(len(mail.outbox), 1, mail.outbox)
+        code = _code_from_mail(mail.outbox[0])
+
+        claimed = self.guest.post(
+            CLAIM_URL,
+            {"order_number": order.order_number, "code": code},
+            format="json",
+        )
+        self.assertEqual(claimed.status_code, 200, claimed.data)
+        rotated = claimed.data["guest_token"]
+        self.assertNotEqual(rotated, token)
+        alive = self.guest.get(
+            f"{GUEST_DETAIL_URL}{order.order_number}/",
+            **{TOKEN_HEADER: rotated},
+        )
+        self.assertEqual(alive.status_code, 200, alive.data)
+
+    def test_a_control_byte_probe_cannot_cross_guest_boundaries(self):
+        self._requires_postgres()
+        mine = self.make_guest_order(email="mine@example.com")
+        theirs = self.make_guest_order(email="theirs@example.com")
+        plain_miss = self.guest.get(
+            f"{GUEST_DETAIL_URL}{theirs.order_number}/",
+            **{TOKEN_HEADER: mine.guest_token},
+        )
+        self.assertEqual(plain_miss.status_code, 404, plain_miss.data)
+        control_miss = self.guest.get(
+            f"{GUEST_DETAIL_URL}{theirs.order_number}\x00/",
+            **{TOKEN_HEADER: mine.guest_token},
+        )
+        self.assertEqual(control_miss.status_code, 404, control_miss.data)
+        self.assertEqual(control_miss.content, plain_miss.content)
+        own = self.guest.get(
+            f"{GUEST_DETAIL_URL}{theirs.order_number}/",
+            **{TOKEN_HEADER: theirs.guest_token},
+        )
+        self.assertEqual(own.status_code, 200, own.data)
+        self.assertEqual(own.data["id"], theirs.id)
+
+    def test_the_token_helper_rejects_control_bytes(self):
+        for value in ("tok\x00en", "tok\x01en", "tok\nen", "café", "x" * 65):
+            with self.subTest(value=value):
+                request = SimpleNamespace(headers={GUEST_TOKEN_HEADER: value})
+                self.assertEqual(guest_token(request), "")
+        request = SimpleNamespace(headers={GUEST_TOKEN_HEADER: "valid-token_1"})
+        self.assertEqual(guest_token(request), "valid-token_1")
+
+
+@tag("orders")
 class GuestCheckoutRaceTests(TransactionTestCase):
     """Two cross-session guest checkouts, same email + Idempotency-Key, fired
     at the same barrier on two connections (#82): exactly one order commits,
@@ -563,9 +713,9 @@ class GuestCheckoutRaceTests(TransactionTestCase):
 
     def setUp(self):
         cache.clear()
-        from products.models import ProductVariant, products
+        from products.models import Product, ProductVariant
 
-        self.product = products.objects.create(
+        self.product = Product.objects.create(
             name="Race Rose",
             description="Contended guest checkout.",
             price=Decimal("500.00"),

@@ -134,7 +134,7 @@ _REFUND_RECEIPT = inline_serializer(
 @api_view(["POST"])
 @permission_classes([HasRefundsCreate])
 def admin_order_refund(request, order_id):
-    """[R-1.14] POST /api/admin/orders/:id/refund — refund a captured payment.
+    """[R-1.14] POST /api/v1/admin/orders/:id/refund — refund a captured payment.
 
     Spec 1.14 makes a paid order refundable in full or in part, and the
     finance operator the one who reconciles payments and refunds ([1.31]), so
@@ -283,7 +283,7 @@ def refund_request_amount(order, item_ids):
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def refund_request(request, order_id):
-    """POST /api/orders/:id/refund-request/ — the customer's ask, not the
+    """POST /api/v1/store/orders/:id/refund-request/ — the customer's ask, not the
     refund: no gateway call and no ``Refund`` row, so it never touches
     ``payment_status``. The lookup is ownership-scoped and locked, and a
     partial unique index bounds filings to one pending request per order."""

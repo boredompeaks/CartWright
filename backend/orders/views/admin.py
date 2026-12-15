@@ -88,7 +88,7 @@ _PAGE_PARAMS = [
 @api_view(["GET"])
 @permission_classes([HasOrdersRead])
 def admin_order_list(request):
-    """GET /api/admin/orders/ — every order, staff eyes only: ``orders.read``
+    """GET /api/v1/admin/orders/ — every order, staff eyes only: ``orders.read``
     is the gate, so the queryset is unscoped unlike the customer list."""
     orders = Order.objects.select_related("coupon").order_by("-created_at", "-id")
 
@@ -122,7 +122,7 @@ def admin_order_list(request):
 @api_view(["GET"])
 @permission_classes([HasOrdersRead])
 def admin_order_detail(request, order_id):
-    """GET /api/admin/orders/:id/ — one order, staff eyes only. Unlike the
+    """GET /api/v1/admin/orders/:id/ — one order, staff eyes only. Unlike the
     customer detail there is no ownership scoping, so an unknown id is a
     plain uniform 404."""
     try:
@@ -157,7 +157,7 @@ def _may_fulfil(user, order):
 @api_view(["POST"])
 @permission_classes([HasOrdersFulfill])
 def admin_order_fulfill(request, order_id):
-    """POST /api/admin/orders/:id/fulfill — advance one step under the row
+    """POST /api/v1/admin/orders/:id/fulfill — advance one step under the row
     lock, so concurrent calls cannot skip a step; deliberately not idempotent.
     Callers holding only ``orders.fulfill`` are scoped to the fulfilment
     queue, and an out-of-queue order gets the same 404 as an unknown id."""
@@ -199,11 +199,10 @@ def admin_order_fulfill(request, order_id):
 
         previous_status = order.status
         order.status = target
-        # Fulfilment dimension rides the transition, in a second
-        # same-transaction write to the already-locked row.
+        # Fulfilment dimension rides the transition in the SAME UPDATE: the
+        # edge check sees the final tuple and no split row is ever persisted.
         order.fulfilment_status = fulfilment_for_status(target)
-        order.save(update_fields=["status"])
-        order.save(update_fields=["fulfilment_status"])
+        order.save(update_fields=["status", "fulfilment_status", "updated_at"])
         # Audit row lands in the same transaction, so a rolled-back fulfil
         # leaves no phantom event.
         OrderStatusEvent.objects.create(
@@ -262,7 +261,7 @@ def admin_order_fulfill(request, order_id):
 @api_view(["POST"])
 @permission_classes([HasOrdersCancel])
 def admin_order_cancel(request, order_id):
-    """POST /api/admin/orders/:id/cancel — cancel an unpaid order; only
+    """POST /api/v1/admin/orders/:id/cancel — cancel an unpaid order; only
     ``pending`` carries a cancel edge, so a paid order's money returns through
     the refund seam instead. Idempotent: a re-cancel is a no-op 200 with no
     second audit row, and ``cancelled_at`` is written once."""
@@ -314,7 +313,7 @@ def admin_order_cancel(request, order_id):
                     "error": f"Order cannot be cancelled as unpaid: payment "
                     f"'{order.payment_status}' is held against order "
                     f"'{order.status}'. Issue a refund instead "
-                    f"(POST /api/admin/orders/<id>/refund/).",
+                    f"(POST /api/v1/admin/orders/<id>/refund/).",
                 },
                 status=status.HTTP_409_CONFLICT,
             )
@@ -336,7 +335,7 @@ def admin_order_cancel(request, order_id):
                     "error": f"Order cannot be cancelled from status "
                     f"'{order.status}'. A paid order cannot be "
                     f"cancelled — issue a refund instead "
-                    f"(POST /api/admin/orders/<id>/refund/).",
+                    f"(POST /api/v1/admin/orders/<id>/refund/).",
                 },
                 status=status.HTTP_409_CONFLICT,
             )
@@ -344,10 +343,11 @@ def admin_order_cancel(request, order_id):
         previous_status = order.status
         order.status = "cancelled"
         order.cancelled_at = order.cancelled_at or timezone.now()
-        # Fulfilment dimension rides the cancel transition.
+        # Fulfilment dimension rides the cancel transition in the SAME UPDATE.
         order.fulfilment_status = fulfilment_for_status("cancelled")
-        order.save(update_fields=["status", "cancelled_at"])
-        order.save(update_fields=["fulfilment_status"])
+        order.save(
+            update_fields=["status", "cancelled_at", "fulfilment_status", "updated_at"]
+        )
         # Audit row lands in this transaction; the replay above returns before
         # it, so a re-cancel never appends a second event.
         OrderStatusEvent.objects.create(

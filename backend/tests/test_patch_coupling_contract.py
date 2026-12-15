@@ -9,8 +9,9 @@ patch site, and neither are ``patch.object``/``patch.dict`` nor DRF test
 client ``.patch(`` HTTP calls.
 
 The baselines below enumerate every remaining string-patch site as
-``"<test file>::<target>": count`` after the shipping slice
-of #74 (slice 2; the slice 1 ops pilot merged as #287). They are
+``"<test file>::<target>": count`` after the tests/ slice
+of #74 (slice 5; the ops pilot, shipping, products and accounts slices merged as
+#287/#296/#306/#307). They are
 closed in both directions: a new site, or a silently removed baseline site,
 fails here. Each follow-up slice converts sites and shrinks its baseline;
 the final slice deletes both. Internal roots are the backend apps; the
@@ -39,16 +40,10 @@ _INTERNAL_ROOTS = frozenset(
     }
 )
 
-EXPECTED_INTERNAL_TOTAL = 114
-EXPECTED_EXTERNAL_TOTAL = 28
+EXPECTED_INTERNAL_TOTAL = 62
+EXPECTED_EXTERNAL_TOTAL = 9
 
 INTERNAL_BASELINE = {
-    "accounts/tests.py::accounts.views.Address.objects.select_for_update": 1,
-    "accounts/tests.py::accounts.views.OutstandingToken.objects.select_for_update": 2,
-    "accounts/tests.py::accounts.views._send_verification_email": 3,
-    "accounts/tests.py::common.notifications.send_email": 2,
-    "accounts/tests_totp_code.py::common.totp.now": 2,
-    "accounts/tests_totp_encryption.py::common.totp.now": 1,
     "orders/tests.py::orders.events.notifications.enqueue": 8,
     "orders/tests.py::orders.views.payment.commit_order_sale": 1,
     "orders/tests_cod_states.py::orders.views.payment.get_provider_adapter": 2,
@@ -75,29 +70,9 @@ INTERNAL_BASELINE = {
     "orders/tests_variant_authority.py::orders.inventory.Cart": 1,
     "orders/tests_webhooks.py::orders.views.payment._reconcile_recorded_refunds": 1,
     "orders/tests_webhooks.py::orders.webhooks.notifications.enqueue": 1,
-    "products/test_restock.py::common.notifications._dedup_key": 2,
-    "products/test_restock.py::common.notifications.enqueue": 1,
-    "products/test_restock.py::common.notifications.send_email": 7,
-    "tests/test_alerts.py::common.models.AuditEvent.objects.filter": 2,
-    "tests/test_alerts.py::common.notifications.send_email": 3,
-    "tests/test_alerts.py::ops.views.get_health": 1,
-    "tests/test_audit_log.py::common.models.current_request_id": 1,
-    "tests/test_email_send_probe.py::common.notifications.send_email": 1,
-    "tests/test_error_envelope.py::common.errors.settings": 2,
-    "tests/test_error_envelope.py::ops.views.get_health": 2,
-    "tests/test_mfa.py::common.permissions.CAPABILITY_ROLES": 1,
-    "tests/test_mfa.py::common.permissions.MFA_REQUIRED_CAPABILITIES": 2,
-    "tests/test_notification_outbox.py::common.notifications.NotificationOutbox.objects.create": 1,
-    "tests/test_notification_outbox.py::orders.events.notifications.enqueue": 1,
-    "tests/test_notification_refund_return_durable.py::ops.alerts.notify_background_job_failure": 6,
-    "tests/test_notification_refund_return_durable.py::orders.models.Order.objects.filter": 1,
-    "tests/test_notifications.py::common.notifications.send_email": 2,
-    "tests/test_sentry_send_probe.py::common.sentry.init_sentry": 5,
 }
 
 EXTERNAL_BASELINE = {
-    "accounts/tests.py::django.core.signing.time.time": 1,
-    "accounts/tests.py::time.time": 1,
     "orders/tests.py::razorpay.Client": 2,
     "orders/tests_mint_sentinel.py::razorpay.Client": 1,
     "orders/tests_provider_adapter.py::razorpay.Client": 1,
@@ -106,18 +81,6 @@ EXTERNAL_BASELINE = {
     "orders/tests_refunds.py::razorpay.client.requests.Session": 1,
     "orders/tests_variant_authority.py::razorpay.Client": 1,
     "orders/tests_webhooks.py::celery.beat.Scheduler.tick": 1,
-    "products/test_variant.py::django.db.models.Model.save": 2,
-    "products/tests.py::django.db.models.Model.save": 1,
-    "tests/test_alerts.py::django.db.models.fields.timezone.now": 1,
-    "tests/test_audit_log.py::django.utils.timezone.now": 1,
-    "tests/test_backup_db.py::django.db.connections": 1,
-    "tests/test_backup_db.py::django.db.transaction.atomic": 1,
-    "tests/test_celery_scheduling.py::sys.stdout": 1,
-    "tests/test_e2e_concurrency.py::razorpay.Client": 3,
-    "tests/test_email_send_probe.py::smtplib.SMTP": 2,
-    "tests/test_error_tracking.py::urllib.request.urlopen": 1,
-    "tests/test_mfa.py::django.core.signing.time.time": 2,
-    "tests/test_settings_security.py::smtplib.SMTP": 1,
 }
 
 
@@ -274,7 +237,7 @@ class RatchetTests(SimpleTestCase):
 
     def test_no_new_internal_string_patches_beyond_the_baseline(self):
         _files, internal, _external = _scan_tree()
-        self.assertEqual(sum(internal.values()), 114)
+        self.assertEqual(sum(internal.values()), 62)
         self.assertEqual(
             dict(internal),
             dict(INTERNAL_BASELINE),
@@ -283,7 +246,7 @@ class RatchetTests(SimpleTestCase):
 
     def test_no_new_external_string_patches_beyond_the_baseline(self):
         _files, _internal, external = _scan_tree()
-        self.assertEqual(sum(external.values()), 28)
+        self.assertEqual(sum(external.values()), 9)
         self.assertEqual(
             dict(external),
             dict(EXTERNAL_BASELINE),

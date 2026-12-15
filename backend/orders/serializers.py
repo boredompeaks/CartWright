@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from common.money import quantize_money
+from common.money import is_exact_minor_units, quantize_money
 
 from .models import (
     Coupon,
@@ -12,18 +12,44 @@ from .models import (
 )
 
 
-def money_string(value):
-    """Render a money ``Decimal`` as the 2-dp string the JSON wire carries.
+class _CurrencyTaggedMoney:
+    """A money amount paired with the currency of the row it was read from."""
+
+    __slots__ = ("amount", "currency")
+
+    def __init__(self, amount, currency):
+        self.amount = amount
+        self.currency = currency
+
+
+def money_string(value, currency=None):
+    """Render a money ``Decimal`` as the string the JSON wire carries.
 
     DRF's JSON renderer encodes a bare ``Decimal`` as a float, dropping the
     trailing zero, so every money value leaves through this one formatter while
-    the stored column stays a ``Decimal``.
+    the stored column stays a ``Decimal``. ``currency`` is the denomination of
+    the row being rendered: its minor-unit exponent decides the decimals (JPY
+    ``"1000"``, KWD ``"1.020"``). Without one -- catalogue prices, the coupon
+    preview, settings thresholds -- the historical 2-dp form is kept, which the
+    boot gate makes exact for the store currency. A historical row that is
+    fractional in its currency (0.60 JPY) has no exponent form that preserves
+    it, so it too keeps the stored 2-dp form rather than being rounded into a
+    number the row does not hold.
     """
-    return f"{quantize_money(value):f}"
+    if currency is not None and not is_exact_minor_units(value, currency):
+        currency = None
+    return f"{quantize_money(value, currency):f}"
 
 
 class MoneyField(serializers.DecimalField):
-    """Read-only money field whose representation is :func:`money_string`."""
+    """Read-only money field whose representation is :func:`money_string`.
+
+    The currency is read from the row being rendered (``Order.currency`` /
+    ``OrderItem.currency``), never from the store setting, so a historical
+    JPY/KWD order keeps its own exponent in detail, list and nested
+    representations. A value with no currency-bearing row (the coupon preview
+    dict, an unbound field) falls back to the 2-dp form.
+    """
 
     def __init__(self, **kwargs):
         kwargs.setdefault("max_digits", 10)
@@ -31,13 +57,40 @@ class MoneyField(serializers.DecimalField):
         kwargs.setdefault("read_only", True)
         super().__init__(**kwargs)
 
+    def get_attribute(self, instance):
+        amount = super().get_attribute(instance)
+        if amount is None:
+            return None
+        return _CurrencyTaggedMoney(amount, getattr(instance, "currency", None))
+
     def to_representation(self, value):
+        if value is None:
+            return None
+        if isinstance(value, _CurrencyTaggedMoney):
+            return money_string(value.amount, value.currency)
+        # An unbound field rendered with a bare value has no row currency.
         return money_string(value)
 
 
+class RowMoneyField(MoneyField):
+    """Money denominated in its row's currency, for the published schema.
+
+    The exponent map spans 0 (JPY) to 4 (CLF), so a row amount can carry up to
+    four fractional digits on top of the eight integral ones the (10, 2)
+    column allows. Declaring that here keeps the generated OpenAPI pattern
+    admitting every string :class:`MoneyField` can emit; the store-currency
+    coupon preview keeps the plain (10, 2) :class:`MoneyField`.
+    """
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("max_digits", 12)
+        kwargs.setdefault("decimal_places", 4)
+        super().__init__(**kwargs)
+
+
 class OrderItemSerializer(serializers.ModelSerializer):
-    price = MoneyField()
-    subtotal = MoneyField()
+    price = RowMoneyField()
+    subtotal = RowMoneyField()
 
     class Meta:
         model = OrderItem
@@ -87,9 +140,9 @@ class OrderSerializer(serializers.ModelSerializer):
         slug_field="code",
         read_only=True,
     )
-    discount_amount = MoneyField()
-    total_amount = MoneyField()
-    shipping_amount = MoneyField()
+    discount_amount = RowMoneyField()
+    total_amount = RowMoneyField()
+    shipping_amount = RowMoneyField()
 
     class Meta:
         model = Order

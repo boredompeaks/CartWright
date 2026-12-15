@@ -49,8 +49,7 @@ from common.models import AuditEvent
 from common.permissions import requires_mfa
 from config.openapi import ERROR_ENVELOPE_REF
 from ops import alerts
-from products.models import ProductVariant
-from products.models import products as Product
+from products.models import Product, ProductVariant
 
 from . import mfa_trust
 from .login_backoff import AccountLoginBackoff, submitted_username
@@ -291,7 +290,7 @@ class _SelfServiceAccountView(APIView):
 
 
 class AccountEraseView(_SelfServiceAccountView):
-    """POST /api/accounts/account/erase/ — tombstone the CALLER in place.
+    """POST /api/v1/account/account/erase/ — tombstone the CALLER in place.
 
     ``IsAuthenticated`` plus ``request.user`` is the whole authorization
     boundary: ``user``/``id`` fields in the body are ignored, and no query
@@ -400,7 +399,7 @@ def _export_order(order):
 
 
 class AccountExportView(_SelfServiceAccountView):
-    """GET /api/accounts/account/export/ — the CALLER's own data only.
+    """GET /api/v1/account/account/export/ — the CALLER's own data only.
 
     ``request.user`` scopes every query (profile, addresses, orders); no path
     or query value can select another account's rows. The projection carries
@@ -600,7 +599,7 @@ class LoginView(TokenObtainPairView):
 
 
 class StorefrontLoginView(LoginView):
-    """POST /api/accounts/storefront/login/ — the CUSTOMER door.
+    """POST /api/v1/account/storefront/login/ — the CUSTOMER door.
 
     Inherited wholesale from LoginView, so the throttle, audit trail and HttpOnly
     refresh cookie are the same code; only the serializer differs — no ``totp``
@@ -809,7 +808,7 @@ class RefreshView(TokenRefreshView):
 class LogoutView(APIView):
     """Secure logout: blacklist the presented refresh token.
 
-    POST /api/accounts/logout/ with a valid access token blacklists the refresh
+    POST /api/v1/account/logout/ with a valid access token blacklists the refresh
     token and clears its HttpOnly cookie, so a stolen token can no longer mint
     access tokens. The cookie is the browser source; an explicit body token works
     for non-browser clients. Authentication is required and 'auth'-throttled.
@@ -1030,7 +1029,7 @@ class _UsernameProbeHardThrottle(SimpleRateThrottle):
 @permission_classes([AllowAny])
 @throttle_scope("register")
 def register(request):
-    """POST /api/accounts/register/ — the access gate.
+    """POST /api/v1/account/register/ — the access gate.
 
     Throttled on its own ``register`` scope and gated by the signed-challenge
     hook when configured. The response carries no numeric ``user.id``: an
@@ -1450,7 +1449,7 @@ def _consume_code(device, code):
 
 
 class MFAStatusView(APIView):
-    """GET /api/accounts/mfa/status/ — {enabled} only, never the secret."""
+    """GET /api/v1/account/mfa/status/ — {enabled} only, never the secret."""
 
     permission_classes = [IsMfaRequired]
     # The accounts URLConf wiring guard requires a scope on every route;
@@ -1572,7 +1571,7 @@ class MFASetupView(APIView):
 
 
 class MFAConfirmView(APIView):
-    """POST /api/accounts/mfa/confirm/ {code} — verify and enable the device.
+    """POST /api/v1/account/mfa/confirm/ {code} — verify and enable the device.
 
     Shares the setup view's dual trust path: a bootstrapped user still holds no
     JWT, so confirm accepts the same credential proof while no device is active.
@@ -1639,7 +1638,7 @@ class MFAConfirmView(APIView):
 
 
 class MFADisableView(APIView):
-    """POST /api/accounts/mfa/disable/ {code} — turn MFA off.
+    """POST /api/v1/account/mfa/disable/ {code} — turn MFA off.
 
     Disabling requires a valid code from the enabled device, so a stolen session
     or password alone cannot strip the factor. The row survives (enrollment
@@ -1683,7 +1682,7 @@ class MFADisableView(APIView):
 
 
 class MFATrustDeviceView(APIView):
-    """POST /api/accounts/mfa/trust/ {code} — trust THIS device for N days.
+    """POST /api/v1/account/mfa/trust/ {code} — trust THIS device for N days.
 
     SPEC-20-8: the opt-in half of "trust this device for 30 days". It is
     never reached implicitly — the MFA-required user asks for it, from a

@@ -7,7 +7,7 @@ from rest_framework.exceptions import PermissionDenied
 from common.money import quantize_money
 from common.permissions import user_has_capability
 
-from .models import ProductVariant, StockMovement, products
+from .models import Product, ProductVariant, StockMovement
 
 
 # task: T-20261120-009 — products may not import orders.serializers.MoneyField
@@ -57,7 +57,7 @@ class ProductSerializer(serializers.ModelSerializer):
     variants = serializers.SerializerMethodField()
 
     class Meta:
-        model = products
+        model = Product
         fields = [
             "id",
             "name",
@@ -127,7 +127,7 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
     variants = _ProductVariantSerializer(many=True, required=False, allow_empty=False)
 
     class Meta:
-        model = products
+        model = Product
         fields = [
             "id",
             "name",
@@ -388,7 +388,7 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         # below, which no variant lock covers (#241 gate).
         locked_product = None
         if not opening:
-            locked_product = products.objects.select_for_update().get(pk=product.pk)
+            locked_product = Product.objects.select_for_update().get(pk=product.pk)
         existing = (
             list(product.variants.select_for_update().order_by("id"))
             if not opening
@@ -416,13 +416,13 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
                     # New back-in-stock episode (#241): bump the cycle the
                     # durable enqueue keys on, atomically (a variant-less
                     # product holds no variant locks to serialize this).
-                    products.objects.filter(pk=product.pk).update(
+                    Product.objects.filter(pk=product.pk).update(
                         restock_cycle=F("restock_cycle") + 1
                     )
                     product.refresh_from_db(fields=["restock_cycle"])
-                    products.register_back_in_stock_release(product)
+                    Product.register_back_in_stock_release(product)
                 elif target_stock == 0 and current_stock > 0:
-                    products._rearm_restock_notifications(product)
+                    Product._rearm_restock_notifications(product)
             elif existing:
                 # Constant total: no product-level row (its delta would be
                 # zero), but every variant whose active contribution moved

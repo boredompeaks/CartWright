@@ -9,15 +9,12 @@ of failing at drain time with a customer's mail at stake.
 from django.core.checks import Error, register
 from django.template.loader import get_template
 
+from common.notifications import _CHANNELS, registered_notification_handlers
+
 
 @register()
 def _notification_registry_check(app_configs, **kwargs):
     """Every registered template is loadable; every declared channel conforms."""
-    from common.notifications import (
-        _CHANNELS,
-        registered_notification_handlers,
-    )
-
     errors = []
     for entry in registered_notification_handlers():
         template_name = f"emails/{entry.template_name}.txt"

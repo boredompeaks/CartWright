@@ -48,6 +48,7 @@ from ..access import (
     GUEST_TOKEN_MAX_LENGTH,
     guest_email_fingerprint,
     guest_token,
+    is_lookup_safe,
     order_not_found,
     owns_order,
     resolve_owned_order,
@@ -522,7 +523,7 @@ def _public_unit_price(product, variant=None):
     task: T-20261206-002; #108/#130 slice E
     A line naming a variant is charged that variant's own price — what
     the catalogue shows for the bought variant — never the legacy
-    ``products.price`` column and never another variant's minimum. A
+    ``Product.price`` column and never another variant's minimum. A
     legacy line reads the same active-variant minimum as
     ``ProductSerializer.get_price``. A product with no variant row at all
     is the pre-variant legacy shape and keeps its column price; a variant
@@ -1959,9 +1960,14 @@ def _create_order_atomically(
 # credential and the lookup below only finds the candidate row.
 @permission_classes([AllowAny])
 def guest_order_detail(request, order_number=None):
-    """GET /api/orders/guest/[<order_number>/] — a guest's own order."""
+    """GET /api/v1/store/orders/guest/[<order_number>/] — a guest's own order."""
     token = guest_token(request)
     if not token or len(token) > GUEST_TOKEN_MAX_LENGTH:
+        return _guest_lookup_miss()
+    # A NUL/control byte can never match a stored order number and PostgreSQL
+    # refuses NUL in text: treat it as absent so the one 404 stands instead of
+    # a DataError 500 (#82).
+    if order_number is not None and not is_lookup_safe(order_number):
         return _guest_lookup_miss()
     lookup = Order.objects.filter(guest_token=token)
     if order_number is not None:
