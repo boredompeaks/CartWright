@@ -17,7 +17,7 @@ from django.db import transaction
 from django.shortcuts import render
 from django.urls import reverse
 
-from common.middleware import current_request_id
+from common.middleware import admin_audit_twin_seen
 from common.permissions import user_has_capability
 
 logger = logging.getLogger(__name__)
@@ -192,8 +192,10 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
     # the page the complete reader without a LogEntry union at read time.
     # Writers that already record a structured AuditEvent via log_mutation
     # in save_model (coupon toggle, site settings, staff roles) are the
-    # twin: the mirror skips when that event already exists for this
-    # request/actor/object, so the action is visible exactly once.
+    # twin: log_mutation registers it server-side for this request (never
+    # keyed on the caller-supplied X-Request-ID, which a staff user could
+    # reuse to suppress their own rows), and the mirror skips on that
+    # signal so the action is visible exactly once.
 
     def log_addition(self, request, obj, message=""):
         result = super().log_addition(request, obj, message)
@@ -223,15 +225,25 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
 
         if obj.pk is None:
             return
-        request_id = current_request_id()
-        if (
-            request_id
-            and AuditEvent.objects.filter(
-                actor_id=getattr(request.user, "pk", None),
-                request_id=request_id,
-                detail__model=obj._meta.label_lower,
-                detail__object_id=str(obj.pk),
-            ).exists()
+        if obj._meta.label_lower == "orders.order" and action in (
+            "addition",
+            "change",
+        ):
+            # OrderAdmin.save_model refuses some status moves by returning
+            # early, yet Django still calls log_change afterwards (its
+            # LogEntry then over-claims). Mirror only when the persisted
+            # status is the one on the instance, so the page never repeats
+            # an aborted move as fact (#186/Strix LOW).
+            persisted_status = (
+                type(obj)
+                .objects.filter(pk=obj.pk)
+                .values_list("status", flat=True)
+                .first()
+            )
+            if persisted_status != obj.status:
+                return
+        if admin_audit_twin_seen(
+            (getattr(request.user, "pk", None), obj._meta.label_lower, str(obj.pk))
         ):
             return
         # Django's changeform passes a structured list message; the admin

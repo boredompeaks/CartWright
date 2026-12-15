@@ -6,6 +6,7 @@ injection-free value is accepted; anything else is replaced with a fresh id.
 
 import logging
 import re
+import time
 import uuid
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -37,6 +38,41 @@ _request_id = ContextVar("request_id", default="")
 def current_request_id(default=""):
     """The correlation id of the request being served, or ``default``."""
     return _request_id.get() or default
+
+
+# Server-side registry of structured admin AuditEvents (log_mutation twins)
+# recorded earlier in this request, so the Django-admin mirror in
+# common.admin can skip a duplicate. key = (actor_id, model label, object_id
+# as str). Deliberately NOT keyed on the request id: X-Request-ID is
+# caller-supplied, so keying dedup on it would let a staff user suppress
+# their own later audit rows by reusing a header value (#186/Strix).
+_admin_audit_twins: ContextVar[dict[tuple, float] | None] = ContextVar(
+    "admin_audit_twins", default=None
+)
+_ADMIN_TWIN_TTL_SECONDS = 120
+
+
+def register_admin_audit_twin(key):
+    """Note that a structured twin for ``key`` was recorded in this request."""
+    twins = _admin_audit_twins.get()
+    if twins is None:
+        twins = {}
+        _admin_audit_twins.set(twins)
+    twins[key] = time.monotonic()
+
+
+def admin_audit_twin_seen(key):
+    """Whether a fresh structured twin for ``key`` exists in this request."""
+    twins = _admin_audit_twins.get()
+    if not twins:
+        return False
+    seen_at = twins.get(key)
+    if seen_at is None:
+        return False
+    if time.monotonic() - seen_at > _ADMIN_TWIN_TTL_SECONDS:
+        del twins[key]
+        return False
+    return True
 
 
 def sanitize_request_id(value):
@@ -86,6 +122,7 @@ class RequestIDMiddleware:
         # see the request.
         request.request_id = request_id
         token = _request_id.set(request_id)
+        twins_token = _admin_audit_twins.set({})
         try:
             try:
                 response = self.get_response(request)
@@ -96,6 +133,7 @@ class RequestIDMiddleware:
                 response = response_for_exception(request, exc)
         finally:
             # Reset so the id cannot leak into the next request on this thread.
+            _admin_audit_twins.reset(twins_token)
             _request_id.reset(token)
         response[REQUEST_ID_HEADER] = request_id
         return response

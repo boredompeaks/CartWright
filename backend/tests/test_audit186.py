@@ -298,6 +298,102 @@ class Audit186DjangoAdminAutoLogTests(ApiTestCase):
         self.assertEqual(page.status_code, 200)
         self.assertEqual(page.context["entries"].paginator.count, 1)
 
+    def test_reused_request_id_header_does_not_suppress_later_admin_save(self):
+        # Strix MEDIUM: X-Request-ID is caller-supplied. Reusing one header
+        # value across two admin saves must not let the second save's
+        # mirror be suppressed as a "twin" of the first.
+        finance = make_role_user(ROLE_FINANCE, "a186-ridfin")
+        self.client.force_login(finance)
+        headers = {"X-Request-ID": "a186-reused-rid"}
+        res = self.client.post(
+            "/admin/shipping/shippingprovider/add/",
+            {
+                "name": "Rid Carrier",
+                "code": "rid-carrier",
+                "tracking_url_template": "https://track.example.com/{tracking_number}",
+                "is_active": "on",
+                "_save": "Save",
+            },
+            headers=headers,
+        )
+        self.assertEqual(res.status_code, 302, getattr(res, "context", None))
+        from shipping.models import ShippingProvider
+
+        provider = ShippingProvider.objects.get(code="rid-carrier")
+        res = self.client.post(
+            f"/admin/shipping/shippingprovider/{provider.pk}/change/",
+            {
+                "name": "Rid Carrier Renamed",
+                "code": "rid-carrier",
+                "tracking_url_template": "https://track.example.com/{tracking_number}",
+                "is_active": "on",
+                "_save": "Save",
+            },
+            headers=headers,
+        )
+        self.assertEqual(res.status_code, 302, getattr(res, "context", None))
+        self.assertEqual(
+            AuditEvent.objects.filter(event_type="staff.admin_addition").count(),
+            1,
+        )
+        changes = AuditEvent.objects.filter(event_type="staff.admin_change")
+        self.assertEqual(changes.count(), 1)
+        self.assertEqual(changes.get().detail["object_id"], str(provider.pk))
+
+    def test_blocked_order_status_save_publishes_no_mirror_event(self):
+        # Strix LOW: OrderAdmin.save_model refuses this cancel (held
+        # capture) yet Django still calls log_change. The mirror must not
+        # publish a page row claiming a change that never persisted.
+        if not User.objects.filter(username="a186boss").exists():
+            User.objects.create_superuser(
+                "a186boss", "a186boss@example.com", TEST_PASSWORD
+            )
+        self.assertTrue(self.client.login(username="a186boss", password=TEST_PASSWORD))
+        buyer = self.make_user("a186-blocked-buyer")
+        order = Order.objects.create(
+            user=buyer,
+            full_name="Seam Buyer",
+            phone="9999999999",
+            address="1 Test Lane",
+            city="Indore",
+            state="MP",
+            pincode="452001",
+            total_amount=Decimal("750.00"),
+            status="pending",
+            payment_status="captured",
+            razorpay_payment_id="pay_A186BLOCKED",
+            paid_at=timezone.now(),
+        )
+        res = self.client.post(
+            f"/admin/orders/order/{order.id}/change/",
+            {
+                "user": order.user_id,
+                "full_name": order.full_name,
+                "phone": order.phone,
+                "address": order.address,
+                "city": order.city,
+                "state": order.state,
+                "pincode": order.pincode,
+                "status": "cancelled",
+                "_save": "Save",
+                "items-TOTAL_FORMS": "0",
+                "items-INITIAL_FORMS": "0",
+                "items-MIN_NUM_FORMS": "0",
+                "items-MAX_NUM_FORMS": "1000",
+            },
+            follow=True,
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("captured payment is held", res.content.decode().lower())
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                event_type="staff.admin_change", order=order
+            ).count(),
+            0,
+        )
+
     def test_coupon_toggle_with_structured_twin_is_not_doubled(self):
         # CouponAdmin.save_model already writes a structured AuditEvent;
         # the generic admin mirror must not add a second page row.
