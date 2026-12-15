@@ -2,7 +2,7 @@ import { API_BASE } from "./config";
 
 /**
  * The only place the return window may be read: a number renders only when
- * `GET /api/settings/` publishes a positive integer. Absent, malformed, `0`
+ * `GET /api/v1/store/config/` publishes a positive integer. Absent, malformed, `0`
  * or a dead backend yields `{}` — never a fabricated default.
  */
 export type ReturnWindow = { days?: number };
@@ -13,7 +13,7 @@ export type ReturnWindow = { days?: number };
  */
 export async function getReturnWindow(): Promise<ReturnWindow> {
   try {
-    const res = await fetch(`${API_BASE}/api/settings/`, {
+    const res = await fetch(`${API_BASE}/api/v1/store/config/`, {
       next: { revalidate: 60 },
     });
     if (!res.ok) return {};
