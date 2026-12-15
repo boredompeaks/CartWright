@@ -807,8 +807,11 @@ def _provider_rejection(request, adapter, order, razorpay_payment_id):
     #111: post-signature, pre-commit, and fail-closed — a mismatch answers
     400, a provider that cannot be read answers retryable 503, and every
     refusal leaves an audit row while writing no stock, coupon or status.
-    The confirm is bound to the order's stored gateway id; the claimed id's
-    reference check still runs inside the sale transaction below.
+    The caller holds the order row lock inside its transaction and passes
+    that locked row: the fetch therefore binds against the total, currency
+    and gateway id as locked, so no concurrent writer can reprice the order
+    between the provider answer and the sale. The claimed-id reference
+    check has already run on the same locked row.
 
     Holds follow the refusal kind (#86 N4): a definitive refusal releases
     the order's ACTIVE holds, so a claim the provider definitively disowns
@@ -863,28 +866,29 @@ def _provider_rejection(request, adapter, order, razorpay_payment_id):
         order.id,
         reason,
     )
-    with transaction.atomic():
-        locked = Order.objects.select_for_update().get(pk=order.pk)
-        if release_holds:
-            locked.stock_reservations.filter(
-                status=StockReservation.Status.ACTIVE
-            ).update(status=StockReservation.Status.RELEASED)
-        AuditEvent.record(
-            AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
-            actor=request.user,
-            order=locked,
-            detail={**detail, "reason": reason},
+    # The caller's transaction already holds this row locked, and its
+    # pending/unbound gate has passed on that locked row, so a definitive
+    # refusal releases holds here -- never on a stale unlocked snapshot.
+    if release_holds and order.status == "pending" and not order.razorpay_payment_id:
+        order.stock_reservations.filter(status=StockReservation.Status.ACTIVE).update(
+            status=StockReservation.Status.RELEASED
         )
-        emit(
+    AuditEvent.record(
+        AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+        actor=request.user,
+        order=order,
+        detail={**detail, "reason": reason},
+    )
+    emit(
+        PAYMENT_CAPTURE_REFUSED,
+        LifecycleEvent(
             PAYMENT_CAPTURE_REFUSED,
-            LifecycleEvent(
-                PAYMENT_CAPTURE_REFUSED,
-                locked.pk,
-                razorpay_payment_id,
-                _expected_minor_units(locked),
-                reason,
-            ),
-        )
+            order.pk,
+            razorpay_payment_id,
+            _expected_minor_units(order),
+            reason,
+        ),
+    )
     return Response({"error": message}, status=status_code)
 
 
@@ -1004,20 +1008,6 @@ def verify_payment(request):
             {"error": "order_id is required"}, status=status.HTTP_400_BAD_REQUEST
         )
 
-    # The provider's own record must bind to this order before any sale can
-    # commit (#111); an unowned/unknown claim skips the fetch and takes the
-    # uniform 404 inside the transaction below, writing nothing.
-    try:
-        claimed_order = resolve_owned_order(request, order_id)
-    except Order.DoesNotExist:
-        claimed_order = None
-    if claimed_order is not None:
-        rejection = _provider_rejection(
-            request, adapter, claimed_order, razorpay_payment_id
-        )
-        if rejection is not None:
-            return rejection
-
     with transaction.atomic():
         try:
             resolved = resolve_owned_order(request, order_id)
@@ -1070,6 +1060,15 @@ def verify_payment(request):
             return _reference_mismatch_response(
                 request, order, razorpay_order_id, razorpay_payment_id
             )
+
+        # The provider's own record must bind to this locked order before
+        # any sale can commit (#111): the fetch runs here, inside the
+        # transaction and after the row lock, against the locked total,
+        # currency and gateway id. An already-processed order never reaches
+        # it, so a replay answers from the locked row without a refetch.
+        rejection = _provider_rejection(request, adapter, order, razorpay_payment_id)
+        if rejection is not None:
+            return rejection
 
         order_items = list(order.items.all())
         product_ids = [item.product_id for item in order_items]
