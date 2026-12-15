@@ -9,8 +9,9 @@ patch site, and neither are ``patch.object``/``patch.dict`` nor DRF test
 client ``.patch(`` HTTP calls.
 
 The baselines below enumerate every remaining string-patch site as
-``"<test file>::<target>": count`` after the products slice
-of #74 (slice 3; the ops pilot and shipping slices merged as #287/#296). They are
+``"<test file>::<target>": count`` after the accounts slice
+of #74 (slice 4; the ops pilot, shipping and products slices merged as
+#287/#296/#306). They are
 closed in both directions: a new site, or a silently removed baseline site,
 fails here. Each follow-up slice converts sites and shrinks its baseline;
 the final slice deletes both. Internal roots are the backend apps; the
@@ -39,16 +40,10 @@ _INTERNAL_ROOTS = frozenset(
     }
 )
 
-EXPECTED_INTERNAL_TOTAL = 104
-EXPECTED_EXTERNAL_TOTAL = 25
+EXPECTED_INTERNAL_TOTAL = 93
+EXPECTED_EXTERNAL_TOTAL = 23
 
 INTERNAL_BASELINE = {
-    "accounts/tests.py::accounts.views.Address.objects.select_for_update": 1,
-    "accounts/tests.py::accounts.views.OutstandingToken.objects.select_for_update": 2,
-    "accounts/tests.py::accounts.views._send_verification_email": 3,
-    "accounts/tests.py::common.notifications.send_email": 2,
-    "accounts/tests_totp_code.py::common.totp.now": 2,
-    "accounts/tests_totp_encryption.py::common.totp.now": 1,
     "orders/tests.py::orders.events.notifications.enqueue": 8,
     "orders/tests.py::orders.views.payment.commit_order_sale": 1,
     "orders/tests_cod_states.py::orders.views.payment.get_provider_adapter": 2,
@@ -93,8 +88,6 @@ INTERNAL_BASELINE = {
 }
 
 EXTERNAL_BASELINE = {
-    "accounts/tests.py::django.core.signing.time.time": 1,
-    "accounts/tests.py::time.time": 1,
     "orders/tests.py::razorpay.Client": 2,
     "orders/tests_mint_sentinel.py::razorpay.Client": 1,
     "orders/tests_provider_adapter.py::razorpay.Client": 1,
@@ -269,7 +262,7 @@ class RatchetTests(SimpleTestCase):
 
     def test_no_new_internal_string_patches_beyond_the_baseline(self):
         _files, internal, _external = _scan_tree()
-        self.assertEqual(sum(internal.values()), 104)
+        self.assertEqual(sum(internal.values()), 93)
         self.assertEqual(
             dict(internal),
             dict(INTERNAL_BASELINE),
@@ -278,7 +271,7 @@ class RatchetTests(SimpleTestCase):
 
     def test_no_new_external_string_patches_beyond_the_baseline(self):
         _files, _internal, external = _scan_tree()
-        self.assertEqual(sum(external.values()), 25)
+        self.assertEqual(sum(external.values()), 23)
         self.assertEqual(
             dict(external),
             dict(EXTERNAL_BASELINE),
