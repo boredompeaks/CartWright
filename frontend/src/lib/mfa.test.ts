@@ -18,6 +18,7 @@ describe("enrollment steps (SPEC-20-13 reach)", () => {
   it("step 1 posts the credential proof to the setup endpoint", () => {
     const req = enrollmentSetupRequest(CREDS);
     expect(req.path).toBe(MFA_SETUP_PATH);
+    expect(MFA_SETUP_PATH).toBe("/api/v1/account/mfa/setup/");
     expect(req.method).toBe("POST");
     // Username trimmed, password byte-exact; no token exists yet.
     expect(req.body).toEqual({
@@ -39,6 +40,7 @@ describe("enrollment steps (SPEC-20-13 reach)", () => {
   it("step 2 posts the same proof plus the code to the confirm endpoint", () => {
     const req = enrollmentConfirmRequest(CREDS, " 654321 ");
     expect(req.path).toBe(MFA_CONFIRM_PATH);
+    expect(MFA_CONFIRM_PATH).toBe("/api/v1/account/mfa/confirm/");
     expect(req.method).toBe("POST");
     expect(req.body).toEqual({
       username: "boss",
@@ -72,8 +74,8 @@ describe("code normalisation", () => {
 describe("sign-in doors (SPEC-20-10)", () => {
   it("each surface posts to its own endpoint", () => {
     // Staff enforces TOTP; the customer serializer has no totp field.
-    expect(loginEndpoint("staff")).toBe("/api/accounts/login/");
-    expect(loginEndpoint("customer")).toBe("/api/accounts/storefront/login/");
+    expect(loginEndpoint("staff")).toBe("/api/v1/account/login/");
+    expect(loginEndpoint("customer")).toBe("/api/v1/account/storefront/login/");
     expect(loginEndpoint("customer")).not.toBe(loginEndpoint("staff"));
   });
 
