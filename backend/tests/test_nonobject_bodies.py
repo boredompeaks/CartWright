@@ -14,15 +14,15 @@ RAW_BODIES = ("[]", "[1,2]", "42", '"hello"', "null", "true")
 
 
 class NonObjectBodyRefusalMixin:
-    def _post_raw(self, path, body):
-        return self.client.post(path, body, content_type="application/json")
+    def _post_raw(self, path, body, **extra):
+        return self.client.post(path, body, content_type="application/json", **extra)
 
-    def _refuse_same_as_empty_object(self, path):
-        expected = self._post_raw(path, "{}")
+    def _refuse_same_as_empty_object(self, path, **extra):
+        expected = self._post_raw(path, "{}", **extra)
         self.assertEqual(expected.status_code, 400, expected.data)
         for body in RAW_BODIES:
             with self.subTest(body=body):
-                res = self._post_raw(path, body)
+                res = self._post_raw(path, body, **extra)
                 self.assertEqual(res.status_code, 400, res.data)
                 self.assertEqual(res.content, expected.content)
                 self.assertEqual(res.data, expected.data)
@@ -115,7 +115,9 @@ class CheckoutNonObjectBodyTests(NonObjectBodyRefusalMixin, ApiTestCase):
         self.cart = Cart.objects.get()
 
     def test_checkout_refuses_a_non_object_body_like_an_empty_object(self):
-        expected = self._refuse_same_as_empty_object("/api/orders/checkout/")
+        expected = self._refuse_same_as_empty_object(
+            "/api/orders/checkout/", HTTP_IDEMPOTENCY_KEY="nonobject-checkout"
+        )
         # The caller HAS a session cart, so this reaches the endpoint's own missing-field refusal, past the cart gates.
         self.assertEqual(expected.data["error"], "full_name is required")
         self.assertEqual(Order.objects.count(), 0)

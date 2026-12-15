@@ -10,6 +10,7 @@ production change.
 import json
 from decimal import Decimal
 from unittest import mock
+from uuid import uuid4
 
 from django.core import mail
 from django.core.cache import cache
@@ -47,6 +48,7 @@ class GuestPaymentTestBase(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(guest_email=email),
             format="json",
+            HTTP_IDEMPOTENCY_KEY=f"guest-payment-{uuid4().hex[:12]}",
         )
         self.assertEqual(res.status_code, 201, res.data)
         return client, Order.objects.get(id=res.data["id"]), res.data["guest_token"]

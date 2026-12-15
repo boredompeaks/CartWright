@@ -17,6 +17,7 @@ from django.conf import settings
 from django.core.checks import Error, register
 from django.utils.module_loading import import_string
 
+from . import webhooks
 from .provider import PROVIDER_ADAPTER_METHODS
 
 # The webhook surface that exists today: the signature gate and the
@@ -94,10 +95,6 @@ def _provider_adapter_check(app_configs, **kwargs):
                     id="orders.E002",
                 )
             )
-
-    # Imported here, not at module scope: this module loads from ready(),
-    # before it is safe to drag the webhook module's imports into every boot.
-    from . import webhooks
 
     missing_builtins = [
         name

@@ -22,7 +22,12 @@ from django.db.models import Count
 from django.template.loader import render_to_string
 from django.utils import timezone
 
-from common.models import AuditEvent, NotificationIntent, NotificationOutbox
+from common.models import (
+    AuditEvent,
+    NotificationDrainHeartbeat,
+    NotificationIntent,
+    NotificationOutbox,
+)
 
 # Dedicated channel so deployments can route notification output in log tooling.
 logger = logging.getLogger("common.notifications")
@@ -1295,6 +1300,12 @@ def drain_notifications(batch_size=None, now=None):
             break
         examined += 1
         counts[_deliver(pk).value] += 1
+    # A completed pass -- idle or not -- is the drain's liveness proof
+    # (#122 C4): the health probe degrades on a stale stamp even with an
+    # empty outbox. Stamped only here, on normal completion, so a pass that
+    # raises proves nothing and --status-only (which never calls this)
+    # stamps nothing.
+    NotificationDrainHeartbeat.stamp(now)
     return DrainResult(examined=examined, **counts)
 
 

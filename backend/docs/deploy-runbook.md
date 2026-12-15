@@ -42,6 +42,69 @@ the app, never to a 404. The app process must therefore have read access to
 `DJANGO_MEDIA_ROOT` (`/health/` already reports degraded when it is not
 writable).
 
+## Web capacity: gunicorn workers and threads (issue #64)
+
+Both web entrypoints (`backend/Dockerfile` CMD and the `Procfile` web line)
+delegate to the one shared startup script, `backend/scripts/gunicorn-web.sh`
+(pinned by `backend/tests/test_gunicorn_threads_contract.py`), which runs
+gthread workers sized from the environment, so capacity is tunable
+without a code edit or an image rebuild:
+
+| Key | Committed default | Meaning |
+| --- | --- | --- |
+| `GUNICORN_WORKERS` | `3` | worker **processes** (`--workers`) |
+| `GUNICORN_THREADS` | `4` | threads per worker (`--threads`, gthread) |
+
+Set them in the repo-root `.env` for a compose deployment (the backend
+service's `env_file` passes them through) or in the platform environment
+for a Procfile deployment. Gunicorn reads them once at boot, so a change
+takes effect on the next container recreate - `scripts/release.sh`'s
+restart step is enough; unset or empty falls back to the defaults above.
+A zero or negative count is refused by name before gunicorn binds
+(`scripts/gunicorn-web.sh` exits non-zero; PR285-devin) - 0 workers would
+listen without ever serving and 0 threads would fail worker boot.
+Counts are parsed with Python `int()` semantics - the parser gunicorn
+itself uses - so surrounding whitespace, an optional sign and underscores
+between digits (`" 2"`, `"+2"`, `"1_0"`) are accepted and normalized,
+while a value `int()` cannot parse is refused by name at startup.
+That refusal is deliberately louder than silently serving at the wrong size.
+
+### Why 3 x 4, and the connection arithmetic
+
+Concurrency is `workers x threads`: the defaults give **3 x 4 = 12**
+concurrent requests, replacing the old 3 sync workers where three slow
+outbound calls (a stalled Razorpay or SMTP wait, bounded by the
+`RAZORPAY_TIMEOUT` / `EMAIL_TIMEOUT` defaults in `backend/.env.example`)
+pinned the whole site. Raise threads first for that failure mode - a
+waiting thread costs almost nothing - and raise workers only with the
+CPU/RAM to feed them: a worker is a process, Python CPU work is GIL-bound
+per process, and 3 workers suit a small 2-4 vCPU container. More workers
+than vCPUs mostly buys context-switching, not throughput.
+
+The same product bounds database demand. With `DB_CONN_MAX_AGE=60` (the
+`DB_CONN_MAX_AGE` default; issue #63) each serving thread can hold one
+pooled connection, so the web tier needs at most **`workers x threads`
+connections**. The budget on one default Postgres (`max_connections=100`,
+97 usable after the 3 superuser-reserved slots) is:
+
+```
+replicas x workers x threads   (web, this knob)
++ Celery worker concurrency    (defaults to the CPU count)
++ beat / migrate / admin       (a handful of one-off sessions)
+<= max_connections - 3 reserved
+```
+
+Defaults: `1 x 3 x 4 = 12` web connections, leaving 85 slots for Celery,
+one-off sessions and growth. Keep the web share under half the budget on
+a default Postgres (the contract pin asserts the committed defaults do);
+if a load test ever shows connection saturation, raise `max_connections`
+deliberately or put PgBouncer in front - do not just multiply workers,
+and remember every extra replica multiplies the web term again.
+
+Tuning the knobs does not replace the load test: #64's acceptance is that
+the storefront stays responsive while the gateway is slow, which is an
+observed property of a sized deployment, not of these defaults alone.
+
 ## Environments and the database (SPEC-22-03, closes R-22.3)
 
 `DJANGO_ENV` names the deployment: `local`, `ci`, `staging` or `production`.
@@ -114,6 +177,67 @@ answers 200 in-process), and it asserts that dropping **any one** of the five
 keys is still refused by name. So neither file can drift back into an
 unbuildable image or a crash-looping container without a red test, and the
 production guard cannot be quietly weakened from the deployment side.
+
+### Database connections and session timeouts (#63)
+
+Every app service (backend, worker, beat) opens pooled Django connections
+with **`CONN_MAX_AGE`: 60** seconds and **`CONN_HEALTH_CHECKS`: `True`** by
+default (`DB_CONN_MAX_AGE` / `DB_CONN_HEALTH_CHECKS` override; `0` is
+Django's close-per-request, a malformed int falls back to 60). Compose pins
+the same defaults on all three services, so a deployment that sets
+neither name in the repo-root `.env` still runs 60 / `true`; that is the
+value in force in local, CI, staging and production alike, because none
+of those environments sets the names in committed files.
+
+The Postgres **session** timeouts are a different thing, and the honest
+per-environment statement is that **this repository sets none of them
+anywhere** — not `settings.py`, not compose, not the build layer:
+
+| Setting | Committed value in every environment | How an environment could set it |
+| --- | --- | --- |
+| `lock_timeout` | unset → server default (`0` = no timeout on a stock Postgres) | `DATABASE_URL` `?options=-c lock_timeout=…` |
+| `statement_timeout` | unset → server default (`0` on stock) | `?options=-c statement_timeout=…` |
+| `idle_in_transaction_session_timeout` | unset → server default (`0` on stock) | `?options=-c idle_in_transaction_session_timeout=…` |
+
+Compose's `DATABASE_URL` anchor carries only `sslmode=disable`, and CI's
+and the local test `DATABASE_URL` carry no `options` pair, so 0 is the
+value actually in force for those; a staging/production host whose
+repo-root `.env` overrides `DATABASE_URL` with `-c` pairs runs *those*
+values instead — record them here when you set them, per environment, or
+nobody can confirm them (that confirmation gap is #63). Two traps, both
+probed live: a bare `?lock_timeout=5000` is forwarded into `OPTIONS` by
+`settings.py` but psycopg rejects it at connect (`invalid connection
+option`) — only the `?options=-c …` form reaches the server (URL-encode
+it, see `backend/.env.example`); and `SET LOCAL lock_timeout` inside
+backup/migration code is per-transaction, not a session value.
+
+Verify on a live connection (`manage.py shell`):
+
+```python
+from django.db import connection
+with connection.cursor() as cursor:
+    for name in ("lock_timeout", "statement_timeout",
+                 "idle_in_transaction_session_timeout"):
+        cursor.execute(f"SHOW {name}")
+        print(name, cursor.fetchone()[0])
+```
+
+`DatabaseSessionTimeoutSmokeTests` runs exactly this check in the suite
+(skipped on sqlite, which has no such settings): it asserts each `SHOW`
+value equals the `-c` value its `DATABASE_URL` supplied, or the
+documented server default `0` when none was supplied.
+
+Django **session/cookie ages** are the same in every environment because
+`settings.py` sets neither: **`SESSION_COOKIE_AGE` 1209600** (two weeks,
+Django's default; `SESSION_EXPIRE_AT_BROWSER_CLOSE` is `False`, so the
+age governs) and **`CSRF_COOKIE_AGE` 31449600** (52 weeks, Django's
+default), probed on the pinned Django. Setting those env names changes
+nothing until `settings.py` reads them. The sign-in lifetimes that do
+read env are the JWT pair: access 900s and refresh 604800s (seven days;
+the refresh cookie's `Max-Age` is synced to it), rotatable/revocable per
+`backend/.env.example`. `DatabaseConnectionContractTests` pins every
+literal in this section against compose, the boot env and this file, so
+changing a value without updating its pin fails the deployment contract.
 
 ## Non-production data: the controlled process (SPEC-22-09, closes R-22.4)
 

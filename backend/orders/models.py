@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.db.models import Expression, F, Q, Sum
 from django.utils import timezone
@@ -822,7 +823,7 @@ def _require_captured_payment(order):
                 f"cod payment must be cod_pending to ship (is '{order.payment_status}')"
             ]
         return []
-    if order.payment_status not in ("captured", "partially_refunded"):
+    if order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES:
         return [f"payment must be captured (is '{order.payment_status}')"]
     # PR172-merge (#158/#162): held-stamp gate first (cheap, contextual for
     # pending), then evidence gate for stamp-less confirmed held rows.
@@ -1704,8 +1705,6 @@ class ReturnRequestLine(models.Model):
         ]
 
     def clean(self):
-        from django.core.exceptions import ValidationError
-
         super().clean()
         try:
             _validate_return_line(self)

@@ -14,6 +14,7 @@ from django.db.models import F, Q
 from django.utils import timezone
 
 from cart.models import Cart
+from common.models import AuditEvent
 from orders.events import notify_transition
 from orders.inventory import coupon_committed_uses
 from orders.models import Coupon, Order, OrderStatusEvent
@@ -119,6 +120,36 @@ def sync_order_status(shipment, *, actor=None):
             to_status=target,
             actor=actor,
             trigger=TRIGGER_ADMIN_CHANGE_FORM,
+        )
+        # #186: the ops audit page reads AuditEvent only, so a shipment-
+        # driven order transition (including an unchanged-parcel resave
+        # retrying a previously refused sync) records its event here,
+        # inside the transition transaction, exactly once per move.
+        AuditEvent.record(
+            {
+                "shipped": AuditEvent.EventType.ORDER_SHIPPED,
+                "delivered": AuditEvent.EventType.ORDER_DELIVERED,
+            }[target],
+            actor=actor,
+            order=order,
+            detail={
+                "from_status": previous,
+                "to_status": target,
+                # Only the staff admin save passes an actor; carrier
+                # poll/webhook scans arrive actorless and must not be
+                # attributed to an admin form nobody submitted.
+                "trigger": (
+                    TRIGGER_ADMIN_CHANGE_FORM
+                    if getattr(actor, "is_authenticated", False)
+                    else "carrier_scan"
+                ),
+                "shipment_id": shipment.pk,
+            },
+            source=(
+                AuditEvent.Source.ADMIN
+                if getattr(actor, "is_authenticated", False)
+                else AuditEvent.Source.SYSTEM
+            ),
         )
         notify_transition(order, previous, target)
     return OrderSyncResult(moved_to=target)

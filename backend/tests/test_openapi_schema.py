@@ -677,7 +677,7 @@ class S12AnnotationContractTests(SimpleTestCase):
         enum = self.schemas["CheckoutRequestPaymentMethodEnum"]
         self.assertEqual(enum["enum"], ["prepaid", "cod"])
         header = {p["name"]: p for p in op["parameters"]}
-        self.assertFalse(header["Idempotency-Key"].get("required", False))
+        self.assertTrue(header["Idempotency-Key"]["required"])
         self.assertEqual(_ref_schema(op["responses"], 201), {"$ref": REF + "Order"})
 
     def test_razorpay_webhook_is_signature_documented_not_jwt_secured(self):
