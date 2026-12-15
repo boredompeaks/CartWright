@@ -1340,7 +1340,7 @@ class CacheAliasTests(SimpleTestCase):
         )
         self.assertNotEqual(location.strip(), "")
         self.assertNotEqual(location.strip(), tempfile.gettempdir())
-        self.assertEqual(os.path.basename(location.strip()), "alert_cache")
+        self.assertTrue(os.path.basename(location.strip()).startswith("alert_cache"))
 
     def test_default_alert_cache_location_is_not_under_base_dir(self):
         # Pin: the image runs the worker as non-root and BASE_DIR is
@@ -1360,17 +1360,21 @@ class CacheAliasTests(SimpleTestCase):
             for line in res.stdout.splitlines()
             if line.startswith(("LOCATION ", "TMPDIR "))
         )
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        name = "alert_cache" if uid is None else f"alert_cache-{uid}"
         self.assertEqual(
             values["LOCATION"].strip(),
-            os.path.join(values["TMPDIR"].strip(), "alert_cache"),
+            os.path.join(values["TMPDIR"].strip(), name),
         )
 
     def test_a_pre_claimed_alert_cache_directory_refuses_to_boot(self):
         # Pin: in a world-writable temp dir another local user can create
         # alert_cache first; FileBasedCache would then unpickle their files.
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        name = "alert_cache" if uid is None else f"alert_cache-{uid}"
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "elsewhere"))
-            os.symlink(os.path.join(tmp, "elsewhere"), os.path.join(tmp, "alert_cache"))
+            os.symlink(os.path.join(tmp, "elsewhere"), os.path.join(tmp, name))
             res = run_settings_import(
                 {**_DEV_ENV, "TMPDIR": tmp},
                 snippet="import config.settings; print('IMPORT_OK')",
