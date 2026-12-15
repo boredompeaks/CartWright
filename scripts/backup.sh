@@ -13,6 +13,10 @@
 # ships the PostgreSQL 18 client tools (backend/Dockerfile); a command run
 # outside the image needs the same client on PATH. Version matching and the
 # no-image fallback are in backend/docs/deploy-runbook.md ("Backups").
+#
+# The one-shot container joins the release topology through the selector it
+# shares with restore-drill.sh (scripts/lib/release-topology.sh):
+# BACKUP_TOPOLOGY=base|uat|auto (default auto) overrides detection.
 
 set -euo pipefail
 
@@ -43,18 +47,26 @@ esac
 mkdir -p "$BACKUP_DIR"
 [ -d "$BACKUP_DIR" ] || fail "BACKUP_DIR '$BACKUP_DIR' is not a directory."
 
-compose() { docker compose -f "$COMPOSE_FILE" "$@"; }
+# Same selector as restore-drill.sh: on UAT the release database is standalone
+# cartwright-pg on cartwright-net, not the bundled db, and a base-topology run
+# could not resolve it.
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/release-topology.sh
+. scripts/lib/release-topology.sh
+select_release_topology BACKUP_TOPOLOGY "${BACKUP_TOPOLOGY:-auto}"
+
+compose() { docker compose "${COMPOSE_FILES[@]}" "$@"; }
 
 # BACKUP_DIR is overridden with the container-side path, and BACKUP_RETENTION
 # is passed explicitly: `docker compose run` does not forward the host
 # environment.
 manage() {
-  compose run --rm -T \
+  compose run --rm -T "${COMPOSE_RUN_ARGS[@]}" \
     -v "$BACKUP_DIR:$CONTAINER_BACKUP_DIR" \
     -e BACKUP_DIR="$CONTAINER_BACKUP_DIR" \
     -e BACKUP_RETENTION="$BACKUP_RETENTION" \
     "$SERVICE" python manage.py "$@"
 }
 
-log "dump and prune into $BACKUP_DIR (keeping $BACKUP_RETENTION dumps, default 7)"
+log "dump and prune into $BACKUP_DIR ($topology topology, keeping $BACKUP_RETENTION dumps, default 7)"
 manage backup_db

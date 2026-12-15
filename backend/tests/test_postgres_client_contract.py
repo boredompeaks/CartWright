@@ -3,12 +3,15 @@
 ``backup_db`` shells out to ``pg_dump`` and the restore drill to
 ``pg_restore``/``createdb``/``dropdb``/``psql``, so the image must ship the
 PostgreSQL client. ``pg_dump`` refuses a server newer than itself, which makes
-the client MAJOR the invariant: it must match the release database
-(PostgreSQL 18) and must never be older than any server the repository pins
-for dev/CI. The exact package version is pinned in the Dockerfile like every
-other dependency in this repository.
+the client MAJOR the invariant: it must be the release database's major
+(PostgreSQL 18 on the deploy host) and must never be older than any server the
+repository pins for dev/CI. The release server is a host fact, not a
+repository pin; the servers this repository does pin are read from every
+location that pins one. The exact package version is pinned in the Dockerfile
+like every other dependency in this repository.
 """
 
+import json
 import re
 from pathlib import Path
 
@@ -21,13 +24,22 @@ BACKEND_DIR = REPO_ROOT / "backend"
 # PostgreSQL 18, the client is the PGDG package, and this exact version is
 # the pin the Dockerfile must install. Never derived from the file under
 # test - a silent bump or a dropped pin has to fail here.
-SERVER_MAJOR = 18
+CLIENT_MAJOR = 18
 CLIENT_PACKAGE = "postgresql-client-18"
 CLIENT_VERSION = "18.7-1.pgdg13+5"
 PGDG_SUITE = "trixie-pgdg"
 
 # Every client binary the backup/restore code resolves through PATH.
 REQUIRED_BINARIES = ("pg_dump", "pg_restore", "psql", "createdb", "dropdb")
+
+# Every location that pins a PostgreSQL server image: both compose files, the
+# CI service, and the pg gate's certified baseline.
+SERVER_PIN_FILES = (
+    "docker-compose.yml",
+    "docker-compose.test.yml",
+    ".github/workflows/backend-tests.yml",
+    "scripts/pg_baseline.json",
+)
 
 INSTALL = re.compile(r"apt-get install\b")
 POSTGRES_IMAGE = re.compile(r"postgres:(\d+)")
@@ -90,13 +102,13 @@ def client_contract_problems(text):
         problems.append(f"client pin drifted: expected {CLIENT_VERSION}, got {pin}")
     else:
         major = int(pin.split(".")[0])
-        if major != SERVER_MAJOR:
-            problems.append(f"client major {major} != server major {SERVER_MAJOR}")
+        if major != CLIENT_MAJOR:
+            problems.append(f"client major {major} != {CLIENT_MAJOR}")
     if "--no-install-recommends" not in layer:
         problems.append("the client install does not pass --no-install-recommends")
     for package in installed_packages(layer):
         name = package.split("=", 1)[0]
-        if name == f"postgresql-{SERVER_MAJOR}" or name == "postgresql":
+        if name == "postgresql" or re.fullmatch(r"postgresql-\d+", name):
             problems.append(f"the image installs a PostgreSQL server package: {name}")
     if "rm -rf /var/lib/apt/lists/*" not in layer:
         problems.append("the apt lists are not removed in the same layer")
@@ -108,9 +120,19 @@ def client_contract_problems(text):
 
 
 def repo_server_majors():
-    """Server majors pinned anywhere in the repository (compose + CI)."""
-    text = read("docker-compose.yml") + read(".github/workflows/backend-tests.yml")
-    return {int(major) for major in POSTGRES_IMAGE.findall(text)}
+    """Server majors pinned per repository location, keyed by path.
+
+    All four locations are read: docker-compose.yml, docker-compose.test.yml,
+    the CI service in backend-tests.yml, and the pg gate's certified baseline
+    image. The baseline is JSON, so its image string is extracted first.
+    """
+    pinned = {}
+    for relative_path in SERVER_PIN_FILES:
+        text = read(relative_path)
+        if relative_path.endswith(".json"):
+            text = json.loads(text)["postgres_image"]
+        pinned[relative_path] = {int(major) for major in POSTGRES_IMAGE.findall(text)}
+    return pinned
 
 
 class PostgresClientContractTests(SimpleTestCase):
@@ -121,19 +143,22 @@ class PostgresClientContractTests(SimpleTestCase):
         self.assertEqual(client_contract_problems(self.text), [])
         self.assertEqual(client_pin(self.text), CLIENT_VERSION)
 
-    def test_client_major_matches_the_release_server_and_reads_every_pinned_server(
-        self,
-    ):
-        # pg_dump refuses a server newer than itself: equal to the release
-        # database (18) and never older than the PG17 dev/CI services.
+    def test_client_major_covers_every_pinned_server(self):
+        # pg_dump refuses a server newer than itself. The client major is the
+        # release database's (18, a deployment fact); the repository only pins
+        # the dev/CI servers, and this client must never be older than any.
         client_major = int(CLIENT_VERSION.split(".")[0])
-        self.assertEqual(client_major, SERVER_MAJOR)
-        self.assertEqual(CLIENT_PACKAGE, f"postgresql-client-{SERVER_MAJOR}")
-        majors = repo_server_majors()
-        self.assertTrue(majors, "no PostgreSQL server image is pinned in the repo")
-        for major in majors:
-            with self.subTest(server=major):
-                self.assertGreaterEqual(client_major, major)
+        self.assertEqual(client_major, CLIENT_MAJOR)
+        self.assertEqual(CLIENT_PACKAGE, f"postgresql-client-{CLIENT_MAJOR}")
+        pinned = repo_server_majors()
+        self.assertEqual(set(pinned), set(SERVER_PIN_FILES))
+        for relative_path, majors in pinned.items():
+            with self.subTest(source=relative_path):
+                self.assertTrue(
+                    majors, f"no PostgreSQL server image parsed from {relative_path}"
+                )
+                for major in majors:
+                    self.assertGreaterEqual(client_major, major)
 
     def test_pinned_client_carries_every_binary_the_backup_code_shells_out_to(self):
         code = read("backend/ops/backup_artifact.py") + read(
@@ -163,8 +188,9 @@ class PostgresClientContractTests(SimpleTestCase):
 
     def test_sabotage_server_package_is_detected(self):
         pin = f"{CLIENT_PACKAGE}={CLIENT_VERSION}"
+        # Any server package, not only the release major's: the pin here is 17.
         problems = client_contract_problems(
-            self.text.replace(pin, f"{pin} postgresql-{SERVER_MAJOR}")
+            self.text.replace(pin, f"{pin} postgresql-17")
         )
         self.assertTrue(any("server package" in p for p in problems), problems)
 

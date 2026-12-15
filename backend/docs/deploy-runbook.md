@@ -943,12 +943,13 @@ and `psql` in the backend image, the same `postgresql-client` prerequisite as
 `backup_db` (below); the image now ships it, and the drill refuses by name
 rather than passing an unverified artifact if the binaries are ever absent.
 
-The drill runs in the same topology as the release. On a host with the UAT
-release's standalone `cartwright-pg` container it adds `compose.uat.yml` and
+Both scripts run in the same topology as the release, through one shared
+selector (`scripts/lib/release-topology.sh`). On a host with the UAT release's
+standalone `cartwright-pg` container they add `compose.uat.yml` and
 `--no-deps`, so the one-shot backend joins `cartwright-net` and the bundled `db`
 service is not started. Hosts using the bundled database keep the base compose
-configuration. `RESTORE_DRILL_TOPOLOGY=base|uat|auto` (default `auto`) makes
-the choice explicit when needed.
+configuration. `BACKUP_TOPOLOGY` and `RESTORE_DRILL_TOPOLOGY`
+(`base|uat|auto`, default `auto`) make the choice explicit when needed.
 
 ### The prerequisite: the PostgreSQL client in the image
 
@@ -958,10 +959,16 @@ the choice explicit when needed.
 major-matched to the release database (PostgreSQL 18): `pg_dump` refuses a
 server newer than itself, so a client older than the server cannot dump it,
 while a newer client reads older servers such as the bundled
-`postgres:17-alpine`. `scripts/backup.sh` and `scripts/restore-drill.sh`
-therefore work unchanged. `tests/test_postgres_client_contract.py` pins the
-package, its major and the exact version, so the image cannot silently regress
-to "no `pg_dump`".
+`postgres:17-alpine`. The topology each script runs in is chosen at run time
+(above), so the client is the one prerequisite they share.
+`tests/test_postgres_client_contract.py` pins the package, its client major
+and the exact version, so the image cannot silently regress to "no
+`pg_dump`".
+
+PGDG rotates point releases out of its index. When the pinned version stops
+resolving, bump the Dockerfile pin and `CLIENT_VERSION` in
+`tests/test_postgres_client_contract.py` together, to the current
+`postgresql-client-18` (`apt-cache policy` on a build host shows it).
 
 The no-image-change fallback below remains for an operator whose host has not
 yet been redeployed. **Dump with the postgres image's own client.** The `db`
