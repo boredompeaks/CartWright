@@ -60,6 +60,7 @@ from .refunds import _transition_refund, apply_refund_to_payment
 from .state import (
     CAPTURED_SALE_PAYMENT_STATUSES,
     PAYMENT_CAPTURED,
+    PAYMENT_METHOD_COD,
     TRIGGER_PAYMENT_WEBHOOK,
     WEBHOOK_EVENT_CAPTURED,
     WEBHOOK_EVENT_REFUND_DONE,
@@ -598,7 +599,16 @@ def _apply_captured(event, body):
             not payment_transition_allowed(order.payment_status, PAYMENT_CAPTURED)
         ):
             # Both machine gates, asked rather than restated; a cancelled or
-            # already advanced order is out of scope for a capture.
+            # already advanced order is out of scope for a capture. #86 S2/G4:
+            # every gate above has already proved this is this order's
+            # captured money (gateway order id, exact amount/currency,
+            # captured entity, no different payment bound), so where the
+            # payment dimension itself may still move to captured the money
+            # is bound held-for-refund exactly like the stock/coupon refusal
+            # sites below: visible, refundable through the seam, and the
+            # order status does not move. A COD-money row declares no
+            # captured edge and the seam refuses COD outright, so it keeps
+            # the log-only refusal and its gateway-side detector alert.
             logger.warning(
                 "Payment webhook %s: order %s cannot be captured from "
                 "status %s / payment %s; nothing applied",
@@ -607,6 +617,28 @@ def _apply_captured(event, body):
                 order.status,
                 order.payment_status,
             )
+            if (
+                order.payment_method != PAYMENT_METHOD_COD
+                and payment_transition_allowed(order.payment_status, PAYMENT_CAPTURED)
+            ):
+                AuditEvent.record(
+                    AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                    order=order,
+                    detail={
+                        "event_id": event.event_id,
+                        "razorpay_payment_id": gateway_payment_id,
+                        "order_status": order.status,
+                        "payment_status": order.payment_status,
+                        "reason": "capture_transition_refused",
+                        "settlement": "held_for_refund",
+                    },
+                )
+                bind_held_capture(
+                    order,
+                    gateway_payment_id=gateway_payment_id,
+                    amount_minor=payment.get("amount"),
+                    source="webhook_transition_refused",
+                )
             return PaymentEvent.Outcome.REFUSED
 
         if maintenance_active():
