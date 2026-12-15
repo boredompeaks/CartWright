@@ -2983,6 +2983,8 @@ class RefundEventTests(WebhookTestCase):
             order=order,
         )
         self.assertEqual(audit.detail["reason"], "storage_inexact_refund")
+        self.assertEqual(audit.detail["refund_amount_minor_units"], 1015)
+        self.assertEqual(audit.detail["order_currency"], "KWD")
 
         # Terminal and bound means the aged delivery is ordinary history the
         # purge may expire - it can never be reconciled into a refund row.
