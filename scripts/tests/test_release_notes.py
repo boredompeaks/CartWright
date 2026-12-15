@@ -217,6 +217,74 @@ class CollectEntriesTests(unittest.TestCase):
         )
         self.assertEqual([e.number for e in entries], [1, 2])
 
+    def test_promoted_squash_commit_renders_once_as_its_original_pr(self):
+        # PR303-devin: S is PR 42's squash merge, later brought into main by
+        # merge PR 100. The merge annotation must not relabel S as 100, and
+        # the metadata pass must not add 42 a second time for the same SHA.
+        entries = rn.collect_entries(
+            [commit(SHA_A, "fix: checkout", pr=100)],
+            [
+                pull_request(
+                    42, "fix: checkout done right", "Release-Level: patch", SHA_A
+                ),
+                pull_request(
+                    100, "Promotion release train", "Release-Level: minor", MERGE_SHA
+                ),
+            ],
+            (SHA_A, MERGE_SHA),
+        )
+        self.assertEqual(
+            [(e.number, e.title) for e in entries],
+            [(42, "fix: checkout done right")],
+        )
+        # Both renderers share the entries, so both tell the same story.
+        for rendered in (
+            rn.render_changelog("1.1.0", "2026-12-15", entries),
+            rn.render_release_body("1.1.0", entries),
+        ):
+            self.assertIn("(#42)", rendered)
+            self.assertNotIn("(#100)", rendered)
+
+    def test_promoted_squash_keeps_the_promoting_prs_own_change(self):
+        # PR303-devin: PR 100 promoted 42's S but also carries its own T;
+        # deduping by SHA must not swallow 100 entirely.
+        entries = rn.collect_entries(
+            [
+                commit(SHA_A, "fix: promoted", pr=100),
+                commit(SHA_B, "feat: own work", pr=100),
+            ],
+            [
+                pull_request(
+                    42, "fix: promoted done right", "Release-Level: patch", SHA_A
+                ),
+                pull_request(
+                    100, "feat: promotion train", "Release-Level: minor", MERGE_SHA
+                ),
+            ],
+            (SHA_A, SHA_B, MERGE_SHA),
+        )
+        self.assertEqual([e.number for e in entries], [42, 100])
+
+    def test_same_pr_reopened_and_remerged_renders_once(self):
+        # PR303-devin: two merges of one PR collapse on the PR number, and
+        # the declared metadata still supplies the level and title.
+        entries = rn.collect_entries(
+            [
+                commit(SHA_A, "fix: first merge", pr=5),
+                commit(SHA_B, "feat: re-merged", pr=5),
+            ],
+            [
+                pull_request(
+                    5, "feat: re-merged title", "Release-Level: major", MERGE_SHA
+                )
+            ],
+            (SHA_A, SHA_B, MERGE_SHA),
+        )
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].number, 5)
+        self.assertEqual(entries[0].title, "feat: re-merged title")
+        self.assertEqual(entries[0].level, "major")
+
 
 class ChangelogRenderTests(unittest.TestCase):
     def test_grouping(self):
@@ -480,6 +548,16 @@ class LoadPrsTests(unittest.TestCase):
         with self.assertRaises(rn.NotesError):
             rn.load_prs(self.path)
 
+    def test_non_integer_number_is_a_notes_error(self):
+        # PR303-devin: gh exports an int; a string or null must not traceback.
+        for number in ("abc", None, 1.5):
+            with self.subTest(number=number):
+                self.path.write_text(
+                    json.dumps([{"number": number, "title": "x"}]), encoding="utf-8"
+                )
+                with self.assertRaises(rn.NotesError):
+                    rn.load_prs(self.path)
+
 
 class GitIntegrationTests(unittest.TestCase):
     """A throwaway repository pins the range and the merge annotation."""
@@ -575,6 +653,20 @@ class GitIntegrationTests(unittest.TestCase):
     def test_invalid_version_is_usage_error(self):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(rn.main(["release-body", "--version", "1.2"]), 2)
+
+    def test_missing_repo_root_is_a_notes_error(self):
+        # PR303-devin: a nonexistent --repo-root is bad input, not a traceback.
+        missing = self.root / "does-not-exist"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(
+                rn.main(
+                    ["changelog", "--version", "1.0.0", "--repo-root", str(missing)]
+                ),
+                2,
+            )
+        self.assertIn("release-notes:", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
 
 
 if __name__ == "__main__":

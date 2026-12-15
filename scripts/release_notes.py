@@ -269,13 +269,24 @@ def collect_entries(
     by_number = {pr.number: pr for pr in prs}
     by_merge_sha = {pr.merge_commit: pr for pr in prs if pr.merge_commit}
     entries: dict[tuple[str, object], Entry] = {}
+    # PR303-devin: one commit, one identity. A commit that is a PR's merge
+    # commit belongs to that PR even when a later merge also brought it in:
+    # the merge annotation names the promoting PR, the metadata names the
+    # original one. `owned` remembers what each merge annotation claimed so a
+    # promotion with nothing of its own left is not rendered as a second
+    # change, and `attributed` is the SHA map both passes dedupe through.
+    attributed: dict[str, int] = {}
+    owned: dict[int, set[str]] = {}
     for commit in commits:
-        number = commit.pr
-        if number is None and commit.sha in by_merge_sha:
-            number = by_merge_sha[commit.sha].number
+        if commit.pr is not None:
+            owned.setdefault(commit.pr, set()).add(commit.sha)
+        original = by_merge_sha.get(commit.sha)
+        number = original.number if original is not None else commit.pr
         if number is None:
             match = PR_SUFFIX_RE.search(commit.subject)
             number = int(match.group("number")) if match else None
+        if number is not None:
+            attributed[commit.sha] = number
         metadata = by_number.get(number) if number is not None else None
         title = metadata.title if metadata is not None else commit.subject
         body = metadata.body if metadata is not None else commit.body
@@ -295,6 +306,15 @@ def collect_entries(
         if key in entries:
             continue
         if pr.merge_commit is None or pr.merge_commit not in range_set:
+            continue
+        if pr.merge_commit in attributed:
+            # PR303-devin: the merge commit is already rendered under the PR
+            # that really owns it; a stale duplicate record adds nothing.
+            continue
+        claimed = owned.get(pr.number)
+        if claimed and all(attributed.get(sha) != pr.number for sha in claimed):
+            # PR303-devin: every commit this merge brought is rendered as
+            # another PR - it promoted them, it is not a change of its own.
             continue
         entries[key] = _entry_from(
             title=pr.title,
@@ -458,14 +478,18 @@ def _git(args: list[str], repo_root: Path, *, check: bool = True) -> str:
         for key, value in os.environ.items()
         if key not in GIT_LOCATION_ENV_VARS
     }
-    result = subprocess.run(
-        ["git", *args],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+    except OSError as exc:
+        # PR303-devin: a missing --repo-root (or git) is bad input, not a crash.
+        raise NotesError(f"cannot run git in {repo_root}: {exc}") from exc
     if check and result.returncode != 0:
         raise NotesError(
             f"git {' '.join(args)} failed: {result.stderr.strip() or 'no output'}"
@@ -542,12 +566,16 @@ def load_prs(path: Path) -> list[PullRequest]:
     for item in data:
         if not isinstance(item, dict) or "number" not in item or "title" not in item:
             raise NotesError("each PR record needs `number` and `title`")
+        number = item["number"]
+        if not isinstance(number, int) or isinstance(number, bool):
+            # PR303-devin: gh always exports an int; anything else is bad input.
+            raise NotesError(f"PR `number` must be an integer, got {number!r}")
         merge = item.get("merge_commit")
         if merge is None and isinstance(item.get("mergeCommit"), dict):
             merge = item["mergeCommit"].get("oid")
         prs.append(
             PullRequest(
-                number=int(item["number"]),
+                number=number,
                 title=str(item["title"]),
                 body=str(item.get("body") or ""),
                 merge_commit=str(merge) if merge else None,
