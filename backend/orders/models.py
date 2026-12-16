@@ -694,6 +694,7 @@ class Order(models.Model):
                         effective_payment,
                         effective_fulfilment,
                         stored=(stored_status, stored_payment, stored_fulfilment),
+                        held_for_refund=self.held_for_refund_at is not None,
                     )
                     if joint_failures:
                         raise ValueError(

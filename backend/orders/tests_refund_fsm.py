@@ -765,6 +765,53 @@ class OrderHardeningTests(RefundFSMBase):
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "partially_refunded")
 
+    def test_joint_guard_allows_a_late_held_capture_on_a_cancelled_order(self):
+        # #299 seam: the gateway captures money for an order already
+        # cancelled. Recording it (with the held marker) is the only way the
+        # refund seam can return it, so this one direction must save.
+        order = self._lifecycle_order(status="cancelled", payment="pending")
+        order.payment_status = "captured"
+        order.held_for_refund_at = timezone.now()
+        order.razorpay_payment_id = "pay_LATE"
+        order.save(
+            update_fields=[
+                "payment_status",
+                "held_for_refund_at",
+                "razorpay_payment_id",
+            ]
+        )
+        order.refresh_from_db()
+        self.assertEqual(
+            (order.status, order.payment_status), ("cancelled", "captured")
+        )
+        self.assertIsNotNone(order.held_for_refund_at)
+
+    def test_joint_guard_still_refuses_a_late_capture_without_the_held_marker(self):
+        # Same tuple move, no marker: not the held-capture writer, refused.
+        order = self._lifecycle_order(status="cancelled", payment="pending")
+        order.payment_status = "captured"
+        with self.assertRaises(ValueError) as caught:
+            order.save(update_fields=["payment_status"])
+        self.assertEqual(
+            str(caught.exception),
+            f"Order #{order.pk} cannot be 'cancelled': payment_status is "
+            "'captured' (captured money is still held; refund it before "
+            "cancelling).",
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+
+    def test_joint_guard_still_refuses_cancelling_a_held_capture(self):
+        # The exemption is one-directional: a held capture cannot be
+        # cancelled out from under the refund.
+        order = self._lifecycle_order(payment="captured", held=True)
+        order.status = "cancelled"
+        with self.assertRaises(ValueError) as caught:
+            order.save(update_fields=["status"])
+        self.assertIn("payment_status is 'captured'", str(caught.exception))
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+
     def test_shipped_without_items_refused_in_save(self):
         order = self._lifecycle_order(status="confirmed", payment="captured")
         order.status = "shipped"

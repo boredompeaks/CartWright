@@ -375,7 +375,9 @@ JOINT_GUARD_RULES = {
 }
 
 
-def joint_guard_failures(status, payment_status, fulfilment_status, stored=None):
+def joint_guard_failures(
+    status, payment_status, fulfilment_status, stored=None, *, held_for_refund=False
+):
     """Every NEW joint-combination reason for proposing this tuple.
 
     Each dimension's edge table says a move is legal on its own; this says the
@@ -387,14 +389,24 @@ def joint_guard_failures(status, payment_status, fulfilment_status, stored=None)
     on a cancelled order moves ``captured`` -> ``partially_refunded``, both
     "captured money", and must settle because the gateway already moved the
     money - while every move that ADDS a violation is refused.
+
+    ``held_for_refund`` marks a save that records money already captured for
+    return (``Order.held_for_refund_at``). A late capture landing on an
+    ALREADY-cancelled order is a gateway fact, and recording it is the only
+    way the refund seam can return it (admission requires captured money), so
+    the payment dimension may enter captured money on such a row. The cancel
+    direction is untouched: moving a row INTO ``cancelled`` while it holds
+    captured money is still refused, held or not.
     """
     proposed = {
         "payment_status": payment_status,
         "fulfilment_status": fulfilment_status,
     }
     already_violated = set()
+    already_cancelled = False
     if stored is not None:
         stored_status, stored_payment, stored_fulfilment = stored
+        already_cancelled = stored_status == "cancelled" and status == "cancelled"
         persisted = {
             "payment_status": stored_payment,
             "fulfilment_status": stored_fulfilment,
@@ -408,6 +420,11 @@ def joint_guard_failures(status, payment_status, fulfilment_status, stored=None)
     for dimension, forbidden, reason in JOINT_GUARD_RULES.get(status, ()):
         value = proposed[dimension]
         if value in forbidden and (status, dimension) not in already_violated:
+            if dimension == "payment_status" and held_for_refund and already_cancelled:
+                # A late capture on a cancelled order, recorded only so the
+                # held-refund path can return it; the money is not kept
+                # silently (the marker and the refund intent own it).
+                continue
             failures.append(f"{dimension} is '{value}' ({reason})")
     return failures
 
