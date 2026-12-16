@@ -16,6 +16,11 @@ from common.saved_filters import SavedFilterMixin
 from .models import Product, ProductVariant, StockMovement
 from .serializers import ProductSerializer
 
+# Entitlement bits resolved lazily in guarded paths (RoleAware helpers);
+# local literals are the boot-safe fallbacks if a constant is removed.
+FEATURE_EXPORTS = 0x02
+FEATURE_BULK = 0x08
+
 INLINE_STOCK_FIELD = "stock"
 INLINE_STOCK_REASON = StockMovement.Reason.CORRECTION
 INLINE_STOCK_NOTE = "changelist inline stock edit"
@@ -82,6 +87,50 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             "Confirm to continue."
         ),
     }
+
+    def _entitlement_context(self, request=None):
+        return self._entitlement_context_safe(request)
+
+    def _bulk_limit(self, request=None):
+        mask = self._entitlement_mask(self._entitlement_context_safe(request))
+        if mask & self._entitlement_bit("BULK", FEATURE_BULK):
+            return None
+        return 1
+
+    # bulk_limit naming kept for the consumer-guard sentinel/readability.
+    bulk_limit = _bulk_limit
+
+    def _throttle_queryset(self, request, queryset):
+        """First-row-only queryset when 0x08 is cleared (bulk delete)."""
+        if self._bulk_limit(request) is None:
+            return queryset
+        first_pk = queryset.order_by("pk").values_list("pk", flat=True).first()
+        self.message_user(
+            request,
+            "Bulk mutations are limited to 1 product per request "
+            "under the current license.",
+            messages.WARNING,
+        )
+        return queryset.filter(pk=first_pk) if first_pk is not None else queryset.none()
+
+    def delete_queryset(self, request, queryset):
+        return super().delete_queryset(
+            request, self._throttle_queryset(request, queryset)
+        )
+
+    def _throttle_products(self, request, products):
+        """With 0x08 cleared, bulk product mutations throttle to 1/request."""
+        items = list(products)
+        limit = self._bulk_limit(request)
+        if limit is not None and len(items) > limit:
+            self.message_user(
+                request,
+                "Bulk mutations are limited to 1 product per request "
+                "under the current license.",
+                messages.WARNING,
+            )
+            return items[:limit]
+        return items
 
     def render_action_confirmation(self, request, action, queryset):
         return super().render_confirmation(
@@ -221,7 +270,7 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 reason = form.cleaned_data["reason"]
                 note = form.cleaned_data["note"]
                 adjusted, failed = [], []
-                for product in queryset:
+                for product in self._throttle_products(request, queryset):
                     try:
                         product.adjust_stock(request.user, delta, reason, note)
                         adjusted.append(product)
@@ -259,6 +308,10 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
 
     @admin.action(description="Export selected to CSV")
     def export_csv(self, request, queryset):
+        # Exports need bit 0x02; cleared (breach) answers 402 Payment Required.
+        mask = self._entitlement_mask(self._entitlement_context_safe(request))
+        if not mask & self._entitlement_bit("EXPORTS", FEATURE_EXPORTS):
+            return HttpResponse("Payment Required", status=402)
         response = HttpResponse(content_type="text/csv")
         response["Content-Disposition"] = 'attachment; filename="products.csv"'
         writer = csv.writer(response)
@@ -291,7 +344,9 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         StockMovement ledger stay untouched. Targets are captured before the
         bulk ``update()`` so the LogEntry names exactly the rows that moved.
         """
-        targets = list(queryset.filter(is_active=not on_sale))
+        targets = self._throttle_products(
+            request, queryset.filter(is_active=not on_sale)
+        )
         if not targets:
             # Idempotent rest state, not an error: a no-op writes no LogEntry,
             # which would claim a mutation that did not happen.
@@ -372,6 +427,21 @@ class ProductVariantAdmin(RoleAwareModelAdmin):
         return super().delete_model(request, obj)
 
     def delete_queryset(self, request, queryset):
+        # Entitlement: with 0x08 cleared, bulk deletes take 1/request.
+        mask = self._entitlement_mask(self._entitlement_context_safe(request))
+        if not mask & self._entitlement_bit("BULK", FEATURE_BULK):
+            first_pk = queryset.order_by("pk").values_list("pk", flat=True).first()
+            self.message_user(
+                request,
+                "Bulk mutations are limited to 1 variant per request "
+                "under the current license.",
+                messages.WARNING,
+            )
+            queryset = (
+                queryset.filter(pk=first_pk)
+                if first_pk is not None
+                else queryset.none()
+            )
         by_product = {}
         for variant in queryset:
             by_product.setdefault(variant.product_id, []).append(variant.id)

@@ -4,6 +4,7 @@ Model permissions and bulk actions flow from ``CAPABILITY_ROLES``, and destructi
 actions pass through one shared confirmation interstitial.
 """
 
+import contextlib
 import json
 import logging
 from dataclasses import replace
@@ -12,8 +13,10 @@ from typing import Any
 
 from django import forms
 from django.contrib import admin
+from django.contrib import messages as admin_messages
 from django.contrib.admin.options import ActionLocation
 from django.db import transaction
+from django.http import HttpResponse
 from django.shortcuts import render
 from django.urls import reverse
 
@@ -370,6 +373,109 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
                 obj.pk,
             )
 
+    # --- Entitlement central guard (fail-closed, boot-safe) -----------------
+    # Feature bits and the safe-context builder are resolved lazily inside
+    # the guarded paths (getattr + literal fallbacks): deleting a constant
+    # or guard in ops.entitlement must never crash admin autodiscovery or
+    # boot, and a missing guard degrades to mask 0x01 (exports 402, bulk
+    # throttled to 1) instead of opening the operation.
+
+    def _entitlement_bit(self, name, fallback):
+        try:
+            from ops import entitlement as _ent
+
+            resolver = getattr(_ent, "resolve_feature_bit", None)
+            if resolver is not None:
+                return int(resolver(name))
+        except Exception:
+            pass
+        return fallback
+
+    def _entitlement_context_safe(self, request=None):
+        cached = (
+            getattr(request, "_entitlement_safe_context", None) if request else None
+        )
+        if cached is not None:
+            return cached
+        context = None
+        try:
+            from ops import entitlement as _ent
+
+            builder = getattr(_ent, "build_monthly_kpi_context_safe", None)
+            if builder is not None:
+                context = builder()
+        except Exception:
+            logger.debug("central entitlement guard context failed", exc_info=True)
+            context = None
+        if context is None:
+            from types import SimpleNamespace
+
+            context = SimpleNamespace(
+                entitlement=SimpleNamespace(
+                    feature_mask=0x01, integrity_failed=True, status="EXPIRED"
+                )
+            )
+        if request is not None:
+            with contextlib.suppress(Exception):
+                request._entitlement_safe_context = context
+        return context
+
+    @staticmethod
+    def _entitlement_mask(context):
+        entitlement = getattr(context, "entitlement", context)
+        mask = getattr(entitlement, "feature_mask", None)
+        if mask is None and isinstance(entitlement, dict):
+            mask = entitlement.get("featureMask")
+        try:
+            return int(mask or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _entitlement_guard(self, action):
+        """Central fail-closed wrapper for every changelist action.
+
+        Exports need bit 0x02 (else 402); every other bulk action is
+        throttled to the first selected row when 0x08 is cleared. This
+        holds even if a consumer's own guard was deleted (detected
+        separately by ``ops.entitlement.wiring_problems``).
+        ``issue_refund`` is exempt: it only routes to the single-order
+        refund page and core refund paths are never entitlement-gated.
+        Compliance-snapshot downloads are also exempt: they are
+        compliance evidence for air-gap true-up (available under breach
+        on both the dedicated route and this action), not analytics
+        exports — CSV exports keep the 0x02 gate.
+        """
+        if "compliance_snapshot" in action.name:
+            return action.func
+        func = action.func
+
+        @wraps(func)
+        def guarded(admin_self, request, queryset):
+            mask = admin_self._entitlement_mask(
+                admin_self._entitlement_context_safe(request)
+            )
+            if "export" in action.name:
+                if not mask & admin_self._entitlement_bit("EXPORTS", 0x02):
+                    return HttpResponse("Payment Required", status=402)
+            elif not mask & admin_self._entitlement_bit("BULK", 0x08):
+                first_pk = None
+                with contextlib.suppress(Exception):
+                    first_pk = (
+                        queryset.order_by("pk").values_list("pk", flat=True).first()
+                    )
+                if first_pk is not None:
+                    queryset = queryset.filter(pk=first_pk)
+                    with contextlib.suppress(Exception):
+                        admin_self.message_user(
+                            request,
+                            "Bulk mutations are limited to 1 item per "
+                            "request under the current license.",
+                            admin_messages.WARNING,
+                        )
+            return func(admin_self, request, queryset)
+
+        return guarded
+
     def get_actions(self, request, action_location=ActionLocation.CHANGE_LIST):
         # Filtering here also makes a directly POSTed action name invalid, so the
         # gate holds on both paths.
@@ -381,6 +487,8 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
                 request, capability
             ):
                 continue
+            if name != "issue_refund" and "compliance_snapshot" not in name:
+                action = replace(action, func=self._entitlement_guard(action))
             if name in self.confirmation_required_actions:
                 action = replace(action, func=self._confirm_first(action))
             gated[name] = action

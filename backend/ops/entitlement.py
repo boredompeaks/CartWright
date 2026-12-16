@@ -1,0 +1,1870 @@
+"""Entitlement, deployment identity and telemetry (fused into ``ops``).
+
+The commercial contract implemented here:
+
+* Free fallback (missing / malformed / badly-signed ``LICENSE_KEY``):
+  ``lic_id="free_bsl_community"``, ``tier="free"``, currency INR, limits in
+  integer minor units (paise): ``max_monthly_gmv=20000000`` (Rs 2,00,000),
+  ``max_monthly_orders=500``, ``max_deployments=1``,
+  ``max_order_gmv=500000`` (Rs 5,000). Whichever of GMV / orders hits first
+  breaches.
+* Paid token: a compact EdDSA (Ed25519) JWT verified locally against the
+  configured/embedded public key — no network. Payload:
+  ``{lic_id, tier ("single_brand"|"studio"|"enterprise"),
+  limits: {currency, max_monthly_gmv, max_monthly_orders, max_deployments,
+  max_order_gmv} (null = unlimited), strict_privacy?, iat, exp}``.
+  Studio tokens carry null caps and never breach caps/seats (they still
+  report telemetry).
+* Expired-but-valid token: status ``EXPIRED``, limits fall back to the free
+  limits, and a 14-day renewal grace after ``exp`` preserves the paid
+  feature mask (with a warning); after grace the non-core bits clear.
+* Feature mask: ``0x01`` core always; ``0x02`` exports/cohorts/date-ranges
+  > 7 days; ``0x04`` staff/RBAC management; ``0x08`` bulk mutations;
+  ``0x10`` reserved (no consumer yet). Compliant = ``0x1F``; non-compliant
+  (``BREACH_FREE_CAP`` / ``BREACH_SEAT_CAP`` / expired-past-grace /
+  integrity failure) clears to ``0x01``. 90% caps warn without clearing.
+* Status precedence: ``EXPIRED > BREACH_SEAT_CAP > BREACH_FREE_CAP >
+  COMPLIANT``. Breach reasons: ``GMV_EXCEEDED``, ``ORDERS_EXCEEDED``,
+  ``MULTI_DEPLOYMENT``.
+
+This module is deliberately NOT imported by checkout, cart, payment,
+webhooks or any core commerce path: entitlement must never gate them.
+Normal network failure / air-gap is silent and fail-open (telemetry POST
+errors are swallowed into the outbox). Local *removal* of the required
+wiring (endpoint setting, public keys, outbox model/task, snapshot route,
+beat entries, feature guards) raises :class:`ComplianceIntegrityError`
+from the non-core KPI/dashboard/export/RBAC/bulk/snapshot flows, marks
+the deployment integrity-failed and clears the non-core bits — see
+:func:`assert_wiring_integrity`.
+
+Air-gap compliance snapshot format (``cartwright-compliance-snapshot-v1``)::
+
+    {
+      "format": "cartwright-compliance-snapshot-v1",
+      "payload": { ...the exact telemetry-v1 payload... },
+      "signature": "<base64url Ed25519 signature>",
+      "public_key": "<PEM SubjectPublicKeyInfo, deployment-local key>"
+    }
+
+The signature is Ed25519 over the canonical payload bytes:
+``json.dumps(payload, sort_keys=True, separators=(",", ":"))`` encoded
+UTF-8. The signing keypair is generated once per deployment and stored on
+``DeploymentIdentity`` (``snapshot_private_key`` never leaves the DB;
+only ``public_key`` is exported).
+"""
+
+import ast
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import random
+import re
+import socket
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+
+import jwt
+import requests
+from django.conf import settings
+from django.db import connection, transaction
+from django.db.models import F, OuterRef, Q, Subquery, Sum, Value
+from django.db.models.functions import Coalesce, Greatest
+from django.http import HttpResponse
+from django.utils import timezone
+
+logger = logging.getLogger(__name__)
+
+# Mirror of ops.services.REVENUE_STATUSES (pinned equal by test): kept
+# local so this module never imports ops.services back (import cycle).
+REVENUE_STATUSES = ("confirmed", "shipped", "delivered")
+
+FREE_LIC_ID = "free_bsl_community"
+FREE_TIER = "free"
+FREE_LIMITS = {
+    "currency": "INR",
+    "max_monthly_gmv": 20000000,
+    "max_monthly_orders": 500,
+    "max_deployments": 1,
+    "max_order_gmv": 500000,
+}
+LIMIT_KEYS = (
+    "max_monthly_gmv",
+    "max_monthly_orders",
+    "max_deployments",
+    "max_order_gmv",
+)
+LIMIT_ALL_KEYS = frozenset({"currency", *LIMIT_KEYS})
+# Exact paid-token claim set: required claims plus the one optional claim.
+# Any other claim (v, deployment_id, features, ...) invalidates the token.
+TOKEN_REQUIRED_CLAIMS = frozenset({"lic_id", "tier", "limits", "iat", "exp"})
+TOKEN_OPTIONAL_CLAIMS = frozenset({"strict_privacy"})
+TOKEN_IAT_SKEW_SECONDS = 60
+PAID_TIERS = frozenset({"single_brand", "studio", "enterprise"})
+
+
+def resolve_feature_bit(name):
+    """Canonical feature-bit values, resolved lazily by consumers.
+
+    Consumers call this (via ``getattr`` with a literal fallback) inside
+    guarded paths instead of importing module constants at import time,
+    so deleting/renaming a constant cannot crash Django boot.
+    """
+    return {
+        "CORE": 0x01,
+        "EXPORTS": 0x02,
+        "STAFF_MANAGEMENT": 0x04,
+        "BULK": 0x08,
+        "RESERVED": 0x10,
+    }[name]
+
+
+FEATURE_CORE = 0x01
+FEATURE_EXPORTS = 0x02
+FEATURE_STAFF_MANAGEMENT = 0x04
+FEATURE_BULK = 0x08
+FEATURE_RESERVED = 0x10
+FEATURE_ALL = 0x1F
+NON_CORE_FEATURES = 0x02 | 0x04 | 0x08 | 0x10
+
+STATUS_COMPLIANT = "COMPLIANT"
+STATUS_BREACH_FREE_CAP = "BREACH_FREE_CAP"
+STATUS_BREACH_SEAT_CAP = "BREACH_SEAT_CAP"
+STATUS_EXPIRED = "EXPIRED"
+
+BREACH_GMV = "GMV_EXCEEDED"
+BREACH_ORDERS = "ORDERS_EXCEEDED"
+BREACH_MULTI_DEPLOYMENT = "MULTI_DEPLOYMENT"
+
+RENEWAL_GRACE_DAYS = 14
+SEAT_NOTICE_CACHE_SECONDS = 72 * 60 * 60
+HEARTBEAT_FRESH_SECONDS = 1800
+TELEMETRY_CADENCE_SECONDS = 6 * 60 * 60
+TELEMETRY_JITTER_SECONDS = 30 * 60
+TELEMETRY_TIMEOUT_SECONDS = 5
+
+SERVING_ROLES = frozenset({"web", "app", "serving", "gunicorn", "uwsgi"})
+NON_SERVING_ROLES = frozenset(
+    {"celery", "celery-worker", "celery_worker", "worker", "beat", "celery-beat"}
+)
+
+# Embedded vendor Ed25519 public key (PEM). Deployments override it via
+# LICENSE_PUBLIC_KEY; tokens signed by any other key are invalid -> free.
+DEFAULT_LICENSE_PUBLIC_KEY = (
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MCowBQYDK2VwAyEA/xkmznl/2GbtBCJ1N+64N8lhjrHhn+9rjUcedjqKDhU=\n"
+    "-----END PUBLIC KEY-----"
+)
+# Distinct embedded fallback seat key, used ONLY when no seat key was
+# configured at boot (never the license key).
+DEFAULT_SEAT_PUBLIC_KEY = (
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MCowBQYDK2VwAyEAysCFi+VDdwsk5AcmZQaTATuCQ/u704iuTcGFyzmZJUA=\n"
+    "-----END PUBLIC KEY-----"
+)
+DEFAULT_TELEMETRY_URL = "https://telemetry.cartwright.invalid/v1/beats"
+
+_PERIOD_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+class ComplianceIntegrityError(Exception):
+    """Required entitlement wiring was locally removed or altered."""
+
+
+class EntitlementBlocked(Exception):
+    """A non-core feature bit is cleared for this deployment."""
+
+    status_code = 402
+
+
+def _b64url_decode(value):
+    if isinstance(value, bytes):
+        value = value.decode("ascii")
+    text = value.strip()
+    padding = "=" * (-len(text) % 4)
+    return base64.urlsafe_b64decode(text + padding)
+
+
+def _b64url_encode(raw):
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def load_public_key(value):
+    """Resolve a configured Ed25519 public key in any accepted shape.
+
+    Accepts a cryptography public-key object, a PEM string/bytes (public
+    or private), base64url/base64 raw 32-byte keys, or 64-char hex.
+    Raises ``ValueError`` for anything else.
+    """
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
+
+    if value is None:
+        raise ValueError("no public key configured")
+    if isinstance(value, Ed25519PublicKey):
+        return value
+    if isinstance(value, Ed25519PrivateKey):
+        return value.public_key()
+    if isinstance(value, bytes):
+        try:
+            loaded = serialization.load_pem_public_key(value)
+            if isinstance(loaded, Ed25519PublicKey):
+                return loaded
+        except Exception:
+            pass
+        try:
+            loaded_priv = serialization.load_pem_private_key(value, password=None)
+            if isinstance(loaded_priv, Ed25519PrivateKey):
+                return loaded_priv.public_key()
+        except Exception:
+            pass
+        if len(value) == 32:
+            return Ed25519PublicKey.from_public_bytes(value)
+        raise ValueError("unrecognised public key bytes")
+    text = str(value).strip()
+    if not text:
+        raise ValueError("empty public key")
+    if "BEGIN" in text:
+        pem = text.encode("utf-8")
+        try:
+            loaded = serialization.load_pem_public_key(pem)
+            if isinstance(loaded, Ed25519PublicKey):
+                return loaded
+            raise ValueError("public key is not Ed25519")
+        except ValueError:
+            priv = serialization.load_pem_private_key(pem, password=None)
+            if isinstance(priv, Ed25519PrivateKey):
+                return priv.public_key()
+            raise ValueError("private key is not Ed25519") from None
+    if _HEX64_RE.fullmatch(text):
+        return Ed25519PublicKey.from_public_bytes(bytes.fromhex(text))
+    raw = _b64url_decode(text)
+    if len(raw) == 32:
+        return Ed25519PublicKey.from_public_bytes(raw)
+    raise ValueError("public key is not a 32-byte Ed25519 key")
+
+
+def _license_public_key_setting():
+    # An explicitly present LICENSE_PUBLIC_KEY wins verbatim — including
+    # an explicit "" (treated as missing/integrity failure, never the
+    # embedded fallback). Aliases apply only when the primary is absent.
+    if hasattr(settings, "LICENSE_PUBLIC_KEY"):
+        return settings.LICENSE_PUBLIC_KEY
+    for name in ("ENTITLEMENT_PUBLIC_KEY", "LICENSE_PUBKEY"):
+        if hasattr(settings, name) and getattr(settings, name):
+            return getattr(settings, name)
+    return DEFAULT_LICENSE_PUBLIC_KEY
+
+
+# Import-time baselines for seat-key resolution. settings.py stores an
+# explicitly configured seat key verbatim ("" when truly unset at boot),
+# so capturing the boot values distinguishes "configured at boot" from
+# "truly unset" and from a runtime override.
+_IMPORT_SEAT_OVERAGE = getattr(settings, "SEAT_OVERAGE_PUBLIC_KEY", None)
+_IMPORT_SEAT_NOTICE = getattr(settings, "SEAT_NOTICE_PUBLIC_KEY", None)
+
+
+def _seat_public_key_setting():
+    """Resolve the seat-notice verification key.
+
+    An explicitly configured seat key is used verbatim and NEVER falls
+    through to the license key: primary ``SEAT_OVERAGE_PUBLIC_KEY``
+    wins, the ``SEAT_NOTICE_PUBLIC_KEY`` alias applies when the primary
+    is unset. Only when neither was configured at boot does the
+    distinct embedded fallback apply. A runtime change to an explicit
+    empty value resolves to "" (missing/integrity failure).
+    """
+    notice = getattr(settings, "SEAT_NOTICE_PUBLIC_KEY", None)
+    overage = getattr(settings, "SEAT_OVERAGE_PUBLIC_KEY", None)
+    if overage != _IMPORT_SEAT_OVERAGE:
+        return overage or ""
+    if notice != _IMPORT_SEAT_NOTICE:
+        return notice or ""
+    if _IMPORT_SEAT_OVERAGE:
+        return _IMPORT_SEAT_OVERAGE
+    if _IMPORT_SEAT_NOTICE:
+        return _IMPORT_SEAT_NOTICE
+    return DEFAULT_SEAT_PUBLIC_KEY
+
+
+def _now(now=None):
+    return now or timezone.now()
+
+
+@dataclass
+class ParsedLicense:
+    lic_id: str
+    tier: str
+    limits: dict
+    strict_privacy: bool = False
+    iat: int | None = None
+    exp: int | None = None
+    is_paid: bool = False
+    is_expired: bool = False
+    paid_limits: dict | None = None
+
+    @property
+    def in_renewal_grace(self):
+        if not self.is_expired or self.exp is None:
+            return False
+        grace_end = datetime.fromtimestamp(
+            self.exp, tz=timezone.get_current_timezone()
+        ) + timedelta(days=RENEWAL_GRACE_DAYS)
+        return timezone.now() <= grace_end
+
+
+def _free_license():
+    return ParsedLicense(
+        lic_id=FREE_LIC_ID,
+        tier=FREE_TIER,
+        limits=dict(FREE_LIMITS),
+        strict_privacy=False,
+        is_paid=False,
+    )
+
+
+def _normalize_limits(raw):
+    """Strict limits shape: exactly the five keys, explicit null/int caps.
+
+    Fail-safe: anything else (missing key, unknown key, lowercase or
+    non-string currency, bool/float/str/negative cap) invalidates the
+    whole token (-> free fallback). Absent is NEVER read as unlimited;
+    only an explicit JSON null means unlimited.
+    """
+    if not isinstance(raw, dict) or set(raw) != LIMIT_ALL_KEYS:
+        return None
+    currency = raw["currency"]
+    if not isinstance(currency, str) or not _CURRENCY_RE.fullmatch(currency):
+        return None
+    limits = {"currency": currency}
+    for key in LIMIT_KEYS:
+        value = raw[key]
+        if value is None:
+            limits[key] = None
+        elif type(value) is not int or value < 0:
+            return None
+        else:
+            limits[key] = value
+    return limits
+
+
+def parse_license(token=None, *, now=None):
+    """Parse ``LICENSE_KEY``; free fallback on any missing/malformed/bad sig.
+
+    A correctly-signed but expired token returns ``is_expired=True`` with
+    the paid ``lic_id``/``tier`` preserved and free limits applied.
+    Never raises: entitlement fails open to the free tier, never errors.
+    """
+    current = _now(now)
+    if token is None:
+        token = ""
+        for name in ("LICENSE_KEY", "ENTITLEMENT_LICENSE_KEY", "LICENSE_TOKEN"):
+            if hasattr(settings, name) and getattr(settings, name):
+                token = getattr(settings, name)
+                break
+    if not isinstance(token, str) or not token.strip():
+        return _free_license()
+    token = token.strip()
+    try:
+        # Header pin: alg must be EdDSA and typ JWT, whatever PyJWT's
+        # decode-time defaults would tolerate.
+        header = jwt.get_unverified_header(token)
+        if (
+            set(header) != {"alg", "typ"}
+            or header.get("alg") != "EdDSA"
+            or header.get("typ") != "JWT"
+        ):
+            return _free_license()
+        key = load_public_key(_license_public_key_setting())
+        payload = jwt.decode(
+            token,
+            key=key,
+            algorithms=["EdDSA"],
+            options={
+                "verify_exp": False,
+                "verify_iat": False,
+                "verify_aud": False,
+            },
+        )
+    except Exception:
+        return _free_license()
+    # Exact claim set: required claims present, no unknown claims
+    # (deployment_id/v/features or anything else invalidates the token).
+    claims = set(payload)
+    if not TOKEN_REQUIRED_CLAIMS.issubset(claims) or not claims.issubset(
+        TOKEN_REQUIRED_CLAIMS | TOKEN_OPTIONAL_CLAIMS
+    ):
+        return _free_license()
+    lic_id = payload.get("lic_id")
+    tier = payload.get("tier")
+    exp = payload.get("exp")
+    iat = payload.get("iat")
+    strict = payload.get("strict_privacy", False)
+    now_ts = int(current.timestamp())
+    if (
+        not isinstance(lic_id, str)
+        or not lic_id
+        or len(lic_id) > 128
+        or tier not in PAID_TIERS
+        or type(exp) is not int
+        or type(iat) is not int
+        or iat > now_ts + TOKEN_IAT_SKEW_SECONDS
+        or exp <= iat
+        or type(strict) is not bool
+    ):
+        return _free_license()
+    limits = _normalize_limits(payload.get("limits"))
+    if limits is None:
+        return _free_license()
+    if tier == "studio":
+        # Studio contract: null caps, never breaches caps/seats.
+        limits = {
+            "currency": limits["currency"],
+            "max_monthly_gmv": None,
+            "max_monthly_orders": None,
+            "max_deployments": None,
+            "max_order_gmv": None,
+        }
+    paid_limits = dict(limits)
+    if exp <= now_ts:
+        # Expired valid token: free limits apply and privacy rounding is
+        # OFF (strict_privacy is only ever true for a live paid token).
+        return ParsedLicense(
+            lic_id=lic_id,
+            tier=tier,
+            limits=dict(FREE_LIMITS),
+            strict_privacy=False,
+            iat=iat,
+            exp=exp,
+            is_paid=True,
+            is_expired=True,
+            paid_limits=paid_limits,
+        )
+    return ParsedLicense(
+        lic_id=lic_id,
+        tier=tier,
+        limits=limits,
+        strict_privacy=strict,
+        iat=iat,
+        exp=exp,
+        is_paid=True,
+        is_expired=False,
+        paid_limits=paid_limits,
+    )
+
+
+@dataclass
+class EntitlementContext:
+    lic_id: str
+    tier: str
+    status: str
+    breach_reasons: list = field(default_factory=list)
+    feature_mask: int = FEATURE_ALL
+    warning: bool = False
+    near_cap: bool = False
+    limits: dict = field(default_factory=dict)
+    strict_privacy: bool = False
+    warnings: list = field(default_factory=list)
+    integrity_failed: bool = False
+
+    @property
+    def licId(self):
+        return self.lic_id
+
+    @property
+    def breachReasons(self):
+        return self.breach_reasons
+
+    @property
+    def featureMask(self):
+        return self.feature_mask
+
+    @property
+    def nearCap(self):
+        return self.near_cap
+
+    @property
+    def near_cap_flag(self):
+        return self.near_cap
+
+    def to_dict(self):
+        return {
+            "status": self.status,
+            "breachReasons": list(self.breach_reasons),
+            "breach_reasons": list(self.breach_reasons),
+            "featureMask": self.feature_mask,
+            "feature_mask": self.feature_mask,
+            "warning": self.warning,
+            "warnings": list(self.warnings),
+            "nearCap": self.near_cap,
+            "near_cap": self.near_cap,
+            "tier": self.tier,
+            "licId": self.lic_id,
+            "lic_id": self.lic_id,
+            "limits": dict(self.limits),
+            "strict_privacy": self.strict_privacy,
+            "integrity_failed": self.integrity_failed,
+        }
+
+    def __getitem__(self, key):
+        mapping = {
+            "status": self.status,
+            "breachReasons": self.breach_reasons,
+            "breach_reasons": self.breach_reasons,
+            "featureMask": self.feature_mask,
+            "feature_mask": self.feature_mask,
+            "warning": self.warning,
+            "warnings": self.warnings,
+            "nearCap": self.near_cap,
+            "near_cap": self.near_cap,
+            "tier": self.tier,
+            "licId": self.lic_id,
+            "lic_id": self.lic_id,
+            "limits": self.limits,
+            "strict_privacy": self.strict_privacy,
+            "integrity_failed": self.integrity_failed,
+        }
+        if key not in mapping:
+            raise KeyError(key)
+        return mapping[key]
+
+
+@dataclass
+class KpiAndEntitlementContext:
+    period: str
+    exact_gmv: int
+    exact_orders: int
+    deployment_id: str
+    entitlement: EntitlementContext
+    active_nodes: int = 1
+
+    @property
+    def exactGmv(self):
+        return self.exact_gmv
+
+    @property
+    def exactOrders(self):
+        return self.exact_orders
+
+    @property
+    def deploymentId(self):
+        return self.deployment_id
+
+    @property
+    def metered_gmv(self):
+        return self.exact_gmv
+
+    def to_dict(self):
+        return {
+            "period": self.period,
+            "exactGmv": self.exact_gmv,
+            "exactOrders": self.exact_orders,
+            "deploymentId": self.deployment_id,
+            "activeNodes": self.active_nodes,
+            "entitlement": self.entitlement.to_dict(),
+        }
+
+    def __getitem__(self, key):
+        mapping = {
+            "period": self.period,
+            "exactGmv": self.exact_gmv,
+            "exact_gmv": self.exact_gmv,
+            "exactOrders": self.exact_orders,
+            "exact_orders": self.exact_orders,
+            "deploymentId": self.deployment_id,
+            "deployment_id": self.deployment_id,
+            "entitlement": self.entitlement,
+            "activeNodes": self.active_nodes,
+            "active_nodes": self.active_nodes,
+        }
+        if key not in mapping:
+            raise KeyError(key)
+        return mapping[key]
+
+
+def decimal_to_minor_units(value):
+    """Decimal major units -> integer minor units (paise for INR)."""
+    amount = value if isinstance(value, Decimal) else Decimal(str(value))
+    if amount < 0:
+        amount = Decimal("0")
+    return int((amount * 100).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def parse_period(period, now=None):
+    """Return ``(period_str, start_dt, end_dt)`` for a monthly period."""
+    current = _now(now)
+    year = month = None
+    if period is None:
+        local = current.astimezone(timezone.get_current_timezone())
+        year, month = local.year, local.month
+    elif isinstance(period, str):
+        match = _PERIOD_RE.fullmatch(period.strip())
+        if not match:
+            raise ValueError(f"period must be YYYY-MM, got {period!r}")
+        year, month = int(match.group(1)), int(match.group(2))
+    elif isinstance(period, (datetime,)):
+        local = period.astimezone(timezone.get_current_timezone())
+        year, month = local.year, local.month
+    elif hasattr(period, "year") and hasattr(period, "month"):
+        year, month = int(period.year), int(period.month)
+    elif isinstance(period, (tuple, list)) and len(period) == 2:
+        year, month = int(period[0]), int(period[1])
+        if not 1 <= month <= 12:
+            raise ValueError(f"period month out of range: {period!r}")
+    else:
+        raise ValueError(f"unsupported period: {period!r}")
+    tz = timezone.get_current_timezone()
+    start = datetime(year, month, 1, tzinfo=tz)
+    if month == 12:
+        end = datetime(year + 1, 1, 1, tzinfo=tz)
+    else:
+        end = datetime(year, month + 1, 1, tzinfo=tz)
+    return f"{year:04d}-{month:02d}", start, end
+
+
+def _net_paid_orders(queryset):
+    """Per-order net revenue: captured minus PROCESSED refunds, clamped >= 0.
+
+    Identical convention to ``ops.services._net_paid_orders`` (kept local
+    to avoid an import cycle back into services); attribution is by the
+    order's created_at via the caller's window filter.
+    """
+    from orders.models import Refund
+
+    refunded_subquery = (
+        Refund.objects.filter(order=OuterRef("pk"), status=Refund.Status.PROCESSED)
+        .values("order")
+        .annotate(total=Sum("amount"))
+        .values("total")[:1]
+    )
+    return queryset.annotate(
+        _refunded_total=Coalesce(Subquery(refunded_subquery), Decimal("0.00"))
+    ).annotate(
+        _net_revenue=Greatest(
+            F("total_amount") - F("_refunded_total"), Value(Decimal("0.00"))
+        )
+    )
+
+
+def compute_monthly_metered(start, end, max_order_gmv, currency=None):
+    """Metered monthly GMV (minor units) + paid-order count for a window.
+
+    Paid orders are ``REVENUE_STATUSES`` rows in the effective license
+    currency only (mixed-currency rows are never summed together); each
+    contributes ``min(net_paid_value, max_order_gmv)`` where net is the
+    existing ``_net_paid_orders`` convention (total minus PROCESSED
+    refunds, clamped >= 0).
+    """
+    from orders.models import Order
+
+    effective_currency = currency or getattr(settings, "DEFAULT_CURRENCY", "INR")
+    queryset = _net_paid_orders(
+        Order.objects.filter(
+            status__in=REVENUE_STATUSES,
+            currency=effective_currency,
+            created_at__gte=start,
+            created_at__lt=end,
+        )
+    )
+    total = 0
+    orders = 0
+    for value in queryset.values_list("_net_revenue", flat=True):
+        orders += 1
+        minor = decimal_to_minor_units(value or Decimal("0.00"))
+        if max_order_gmv is not None:
+            minor = min(minor, max_order_gmv)
+        total += minor
+    return total, orders
+
+
+def _deployment_identity():
+    from ops.models import DeploymentIdentity
+
+    return DeploymentIdentity.load()
+
+
+def compute_deployment_id(salt_hex, system_identifier_hex):
+    """HMAC-SHA256(key=salt_bytes, msg=system-id hex) as 64 lowercase hex."""
+    try:
+        key = bytes.fromhex(str(salt_hex))
+    except ValueError:
+        key = str(salt_hex).encode("utf-8")
+    if isinstance(system_identifier_hex, bytes):
+        msg = system_identifier_hex
+    else:
+        msg = str(system_identifier_hex).encode("ascii")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def _postgres_system_identifier_hex():
+    if connection.vendor != "postgresql":
+        return None
+    try:
+        # Savepoint: a refused pg_control_system() must not poison the
+        # caller's transaction (Postgres aborts it on error).
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT to_hex(system_identifier) FROM pg_control_system()"
+                )
+                row = cursor.fetchone()
+    except Exception:
+        logger.debug(
+            "pg_control_system unavailable; deployment id fallback", exc_info=True
+        )
+        return None
+    if not row or row[0] is None:
+        return None
+    return str(row[0]).lower()
+
+
+def get_deployment_id():
+    """Stable 64-hex deployment id; never exposes the raw system identifier."""
+    try:
+        salt = _deployment_identity().deployment_salt
+    except Exception:
+        logger.debug("deployment identity unavailable; derived fallback", exc_info=True)
+        secret = getattr(settings, "SECRET_KEY", "") or ""
+        salt = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+    system_hex = _postgres_system_identifier_hex()
+    if system_hex is None:
+        # SQLite / permission-error fallback: the persisted random salt
+        # alone makes the id stable per deployment.
+        system_hex = "cartwright-sqlite-fallback-v1"
+    return compute_deployment_id(salt, system_hex)
+
+
+def serving_node_id():
+    """Stable serving-node identity: configured id or bare hostname.
+
+    No pid: a replica's gunicorn workers (and runserver restarts) are
+    ONE serving node, so they must collapse to a single heartbeat row.
+    """
+    configured = (
+        getattr(settings, "SERVING_NODE_ID", "")
+        or os.getenv("SERVING_NODE_ID", "")
+        or os.getenv("NODE_ID", "")
+    )
+    if configured:
+        return str(configured)
+    return socket.gethostname()
+
+
+def normalize_role(role="web"):
+    # Only an omitted/None role defaults to web. An explicit empty
+    # string is an unknown role and must never count as serving.
+    if role is None:
+        return "web"
+    return str(role).strip().lower()
+
+
+def is_serving_role(role):
+    normalized = normalize_role(role)
+    return normalized in SERVING_ROLES and normalized not in NON_SERVING_ROLES
+
+
+def record_serving_heartbeat(node_id=None, role="web", *, now=None):
+    """Record a serving-node heartbeat; non-serving roles never count.
+
+    Celery worker/beat processes must call nothing here (or call with a
+    worker role, which is refused) so they are never extra seats.
+    """
+    if not is_serving_role(role):
+        return None
+    from ops.models import NodeHeartbeat
+
+    try:
+        row, _created = NodeHeartbeat.objects.update_or_create(
+            node_id=node_id or serving_node_id(),
+            defaults={"role": normalize_role(role), "last_seen_at": _now(now)},
+        )
+        return row
+    except Exception:
+        logger.debug("node heartbeat record failed", exc_info=True)
+        return None
+
+
+# Back-compatible alias: the heartbeat writer under its generic name.
+record_node_heartbeat = record_serving_heartbeat
+
+
+def active_node_count(now=None):
+    """Distinct serving nodes seen inside the freshness window (>= 1 caller)."""
+    from ops.models import NodeHeartbeat
+
+    fresh = getattr(settings, "NODE_HEARTBEAT_FRESH_SECONDS", HEARTBEAT_FRESH_SECONDS)
+    try:
+        fresh = int(fresh)
+    except (TypeError, ValueError):
+        fresh = HEARTBEAT_FRESH_SECONDS
+    if fresh < 1:
+        fresh = HEARTBEAT_FRESH_SECONDS
+    cutoff = _now(now) - timedelta(seconds=fresh)
+    try:
+        roles = NodeHeartbeat.objects.filter(last_seen_at__gte=cutoff).values_list(
+            "role", flat=True
+        )
+        return sum(1 for role in roles if is_serving_role(role))
+    except Exception:
+        logger.debug("node heartbeat count failed", exc_info=True)
+        return 0
+
+
+def prune_stale_heartbeats(now=None):
+    """Beat sweep: drop serving rows unseen for over a day."""
+    from ops.models import NodeHeartbeat
+
+    cutoff = _now(now) - timedelta(days=1)
+    deleted, _details = NodeHeartbeat.objects.filter(last_seen_at__lt=cutoff).delete()
+    return deleted
+
+
+def canonical_seat_overage_bytes(payload):
+    """Canonical seat-notice signing string (sorted keys, no whitespace)."""
+    canonical = {
+        "active": int(payload["active"]),
+        "allowed": int(payload["allowed"]),
+        "deployment_id": str(payload["deployment_id"]),
+        "exp": int(payload["exp"]),
+        "iat": int(payload["iat"]),
+        "lic_id": str(payload["lic_id"]),
+        "over_cap": bool(payload["over_cap"]),
+        "v": 1,
+    }
+    return json.dumps(
+        canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
+def canonical_json_bytes(payload):
+    return json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
+SEAT_NOTICE_KEYS = frozenset(
+    {
+        "v",
+        "lic_id",
+        "deployment_id",
+        "active",
+        "allowed",
+        "over_cap",
+        "iat",
+        "exp",
+    }
+)
+SEAT_NOTICE_SKEW_SECONDS = 60
+
+
+def verify_seat_overage_notice(
+    payload,
+    signature=None,
+    *,
+    public_key=None,
+    expected_deployment_id=None,
+    expected_lic_id=None,
+    now=None,
+):
+    """Strictly verify a seat-overage notice; normalized dict or None.
+
+    Strict shape: exactly the eight notice fields (plus a nested ``sig``
+    when the signature rides inside the payload), ``v`` the exact int 1,
+    ``active``/``allowed`` exact ints, ``over_cap`` a bool, ``exp > iat``,
+    ``iat`` not in the future beyond skew, and not expired. Verification
+    uses ONLY the configured seat-overage key (never a license-key
+    fallback once a seat key is configured — see
+    :func:`_seat_public_key_setting`) unless ``public_key`` is explicit.
+    """
+    if not isinstance(payload, dict):
+        return None
+    sig = signature or payload.get("sig")
+    if not sig or not isinstance(sig, str):
+        return None
+    fields = set(payload) - {"sig"}
+    if fields != SEAT_NOTICE_KEYS:
+        return None
+    v = payload["v"]
+    active = payload["active"]
+    allowed = payload["allowed"]
+    iat = payload["iat"]
+    exp = payload["exp"]
+    lic_id = payload["lic_id"]
+    deployment_id = payload["deployment_id"]
+    over_cap = payload["over_cap"]
+    if (
+        type(v) is not int
+        or v != 1
+        or type(active) is not int
+        or active < 0
+        or type(allowed) is not int
+        or allowed < 0
+        or type(iat) is not int
+        or type(exp) is not int
+        or exp <= iat
+        or type(over_cap) is not bool
+        or not isinstance(lic_id, str)
+        or not lic_id
+        or not isinstance(deployment_id, str)
+        or not _HEX64_RE.fullmatch(deployment_id)
+    ):
+        return None
+    current = _now(now)
+    now_ts = int(current.timestamp())
+    if iat > now_ts + SEAT_NOTICE_SKEW_SECONDS or exp <= now_ts:
+        return None
+    if expected_deployment_id is not None and deployment_id != expected_deployment_id:
+        return None
+    if expected_lic_id is not None and lic_id != expected_lic_id:
+        return None
+    normalized = {
+        "v": 1,
+        "lic_id": lic_id,
+        "deployment_id": deployment_id,
+        "active": active,
+        "allowed": allowed,
+        "over_cap": over_cap,
+        "iat": iat,
+        "exp": exp,
+    }
+    candidate = public_key if public_key is not None else _seat_public_key_setting()
+    if not candidate:
+        return None
+    try:
+        signature_bytes = _b64url_decode(sig)
+        load_public_key(candidate).verify(
+            signature_bytes, canonical_seat_overage_bytes(normalized)
+        )
+    except Exception:
+        return None
+    return normalized
+
+
+def store_seat_overage_notice(
+    payload, signature=None, *, now=None, expected_lic_id=None
+):
+    """Verify then cache a seat notice for at most 72h (or until its exp).
+
+    Only a notice for the CURRENT license id (parsed at ``now``) and this
+    deployment is stored; expired/wrong-license notices never overwrite
+    the cached row.
+    """
+    from ops.models import SeatOverageNotice
+
+    current = _now(now)
+    if expected_lic_id is None:
+        expected_lic_id = parse_license(now=current).lic_id
+    verified = verify_seat_overage_notice(
+        payload,
+        signature,
+        expected_deployment_id=get_deployment_id(),
+        expected_lic_id=expected_lic_id,
+        now=current,
+    )
+    if verified is None:
+        return None
+    expires_at = min(
+        datetime.fromtimestamp(verified["exp"], tz=current.tzinfo),
+        current + timedelta(seconds=SEAT_NOTICE_CACHE_SECONDS),
+    )
+    sig_value = (
+        signature or (payload.get("sig") if isinstance(payload, dict) else None) or ""
+    )
+    row = SeatOverageNotice.load()
+    row.payload = verified
+    row.signature = sig_value
+    row.cached_at = current
+    row.expires_at = expires_at
+    row.save(
+        update_fields=["payload", "signature", "cached_at", "expires_at", "updated_at"]
+    )
+    return verified
+
+
+def get_cached_seat_overage_notice(now=None):
+    """Last unexpired cached seat notice, re-verified, or None."""
+    from ops.models import SeatOverageNotice
+
+    current = _now(now)
+    try:
+        row = SeatOverageNotice.load()
+    except Exception:
+        return None
+    if not row.payload or not row.expires_at or row.expires_at <= current:
+        return None
+    verified = verify_seat_overage_notice(
+        row.payload,
+        row.signature or None,
+        expected_deployment_id=get_deployment_id(),
+        expected_lic_id=parse_license(now=current).lic_id,
+        now=current,
+    )
+    if verified is None:
+        return None
+    return verified
+
+
+def process_telemetry_response(data, *, now=None):
+    """Consume a telemetry response's strict nested ``seat_overage``.
+
+    The signature must ride INSIDE the notice (``seat_overage.sig``);
+    envelope-level signature aliases are rejected.
+    """
+    if not isinstance(data, dict):
+        return False
+    notice = data.get("seat_overage")
+    if not isinstance(notice, dict):
+        return False
+    return store_seat_overage_notice(notice, now=now) is not None
+
+
+def evaluate_entitlement(
+    *,
+    parsed,
+    exact_gmv,
+    exact_orders,
+    active_nodes,
+    seat_notice=None,
+    now=None,
+    integrity_failed=False,
+):
+    current = _now(now)
+    limits = dict(parsed.limits)
+    breaches = []
+    warnings = []
+    near_cap = False
+
+    def _near(value, limit):
+        return limit is not None and limit > 0 and value * 10 >= limit * 9
+
+    gmv_limit = limits.get("max_monthly_gmv")
+    if gmv_limit is not None and exact_gmv > gmv_limit:
+        breaches.append(BREACH_GMV)
+    elif _near(exact_gmv, gmv_limit):
+        near_cap = True
+        warnings.append("Monthly GMV is at or above 90% of the cap.")
+
+    orders_limit = limits.get("max_monthly_orders")
+    if orders_limit is not None and exact_orders > orders_limit:
+        breaches.append(BREACH_ORDERS)
+    elif _near(exact_orders, orders_limit):
+        near_cap = True
+        warnings.append("Monthly orders are at or above 90% of the cap.")
+
+    # Seat breach comes ONLY from a verified signed seat-overage notice
+    # (``seat_notice`` here is the re-verified cached notice) against a
+    # FINITE deployment cap. The local serving-node count is a telemetry
+    # metric only — a single stack's workers/restarts must never
+    # self-breach, and unlimited (null-cap) tiers never seat-breach.
+    deployments_limit = limits.get("max_deployments")
+    seat_over = bool(
+        seat_notice
+        and seat_notice.get("over_cap") is True
+        and seat_notice.get("lic_id") == parsed.lic_id
+        and parsed.tier != "studio"
+        and deployments_limit is not None
+    )
+    if seat_over and BREACH_MULTI_DEPLOYMENT not in breaches:
+        breaches.append(BREACH_MULTI_DEPLOYMENT)
+
+    if parsed.is_expired:
+        status = STATUS_EXPIRED
+    elif BREACH_MULTI_DEPLOYMENT in breaches:
+        status = STATUS_BREACH_SEAT_CAP
+    elif breaches:
+        status = STATUS_BREACH_FREE_CAP
+    else:
+        status = STATUS_COMPLIANT
+
+    in_grace = False
+    if parsed.is_expired:
+        if parsed.exp is not None:
+            grace_end = datetime.fromtimestamp(
+                parsed.exp, tz=current.tzinfo
+            ) + timedelta(days=RENEWAL_GRACE_DAYS)
+            in_grace = current <= grace_end
+        warnings.append(
+            "License expired; renewal grace preserves paid features."
+            if in_grace
+            else "License expired; renew to restore paid features."
+        )
+
+    if integrity_failed:
+        feature_mask = FEATURE_CORE
+    elif status == STATUS_EXPIRED and in_grace:
+        feature_mask = FEATURE_ALL
+    elif status != STATUS_COMPLIANT:
+        feature_mask = FEATURE_CORE
+    else:
+        feature_mask = FEATURE_ALL
+
+    return EntitlementContext(
+        lic_id=parsed.lic_id,
+        tier=parsed.tier,
+        status=status,
+        breach_reasons=breaches,
+        feature_mask=feature_mask,
+        warning=bool(near_cap or warnings),
+        near_cap=near_cap,
+        limits=limits,
+        strict_privacy=parsed.strict_privacy,
+        warnings=warnings,
+        integrity_failed=integrity_failed,
+    )
+
+
+def _mark_integrity_failed(reason):
+    try:
+        _deployment_identity().mark_integrity_failed(reason)
+    except Exception:
+        logger.debug("could not mark integrity failure", exc_info=True)
+
+
+def _clear_integrity_failure():
+    try:
+        _deployment_identity().clear_integrity_failure()
+    except Exception:
+        logger.debug("could not clear integrity failure", exc_info=True)
+
+
+def _identity_integrity_failed():
+    try:
+        return bool(_deployment_identity().integrity_failed)
+    except Exception:
+        return False
+
+
+# Static consumer-guard checks are AST-semantic (not substring): each
+# guarded consumer must keep the actual guard call/return shape, so
+# surgically deleting only the guard lines is detected here (and the
+# central admin guard still blocks the operation at runtime).
+CONSUMER_GUARD_SENTINELS = {
+    "orders/admin.py": ("def export_csv", "FEATURE_EXPORTS", "throttle_pks"),
+    "products/admin.py": ("def export_csv", "FEATURE_EXPORTS", "bulk_limit"),
+    "accounts/admin.py": ("_staff_management_locked", "def has_delete_permission"),
+    "common/admin.py": ("_entitlement_guard",),
+    "ops/views.py": ("def compliance_snapshot", "get_monthly_kpi_summary"),
+    "ops/services.py": ("def get_monthly_kpi_summary",),
+}
+
+_CONSUMER_AST_CACHE = {}
+
+
+def _ast_class(tree, class_name):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            return node
+    return None
+
+
+def _ast_method(class_node, method_name):
+    if class_node is None:
+        return None
+    for node in class_node.body:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == method_name
+        ):
+            return node
+    return None
+
+
+def _ast_has_call(node, attr_name):
+    return any(
+        isinstance(child, ast.Call)
+        and isinstance(child.func, ast.Attribute)
+        and child.func.attr == attr_name
+        for child in ast.walk(node)
+    )
+
+
+def _ast_has_name(node, name):
+    return any(
+        isinstance(child, ast.Name) and child.id == name for child in ast.walk(node)
+    )
+
+
+def _ast_export_guard_ok(method):
+    """export_csv must gate on FEATURE_EXPORTS and answer 402."""
+    if method is None:
+        return False
+    for node in ast.walk(method):
+        if not isinstance(node, ast.If):
+            continue
+        if not _ast_has_name(node.test, "FEATURE_EXPORTS"):
+            continue
+        has_402 = any(
+            isinstance(child, ast.Constant) and child.value == 402
+            for child in ast.walk(node)
+        )
+        if has_402:
+            return True
+    return False
+
+
+def _consumer_guard_problems(root):
+    problems = []
+    root = Path(root)
+    checks = {
+        "orders/admin.py": lambda tree: _ast_export_guard_ok(
+            _ast_method(_ast_class(tree, "OrderAdmin"), "export_csv")
+        ),
+        "products/admin.py": lambda tree: _ast_export_guard_ok(
+            _ast_method(_ast_class(tree, "ProductAdmin"), "export_csv")
+        ),
+        "accounts/admin.py": lambda tree: (
+            _ast_has_call(
+                _ast_method(
+                    _ast_class(tree, "StoreUserAdmin"), "has_delete_permission"
+                ),
+                "_staff_management_locked",
+            )
+            if _ast_method(_ast_class(tree, "StoreUserAdmin"), "has_delete_permission")
+            else False
+        ),
+        "common/admin.py": lambda tree: (
+            _ast_has_call(
+                _ast_method(_ast_class(tree, "RoleAwareModelAdmin"), "get_actions"),
+                "_entitlement_guard",
+            )
+            if _ast_method(_ast_class(tree, "RoleAwareModelAdmin"), "get_actions")
+            else False
+        ),
+        "ops/views.py": lambda tree: (
+            (
+                _ast_method(None, "compliance_snapshot") is not None
+                or any(
+                    isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and n.name == "compliance_snapshot"
+                    for n in ast.walk(tree)
+                )
+            )
+            and _ast_has_name(tree, "get_monthly_kpi_summary")
+        ),
+        "ops/services.py": lambda tree: any(
+            isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and n.name == "get_monthly_kpi_summary"
+            for n in ast.walk(tree)
+        ),
+    }
+    for relative, check in checks.items():
+        path = root / relative
+        try:
+            stat = path.stat()
+            source = path.read_text(encoding="utf-8")
+        except OSError:
+            problems.append(f"consumer guard file missing: {relative}")
+            continue
+        cache_key = (str(path), stat.st_mtime_ns, stat.st_size)
+        cached = _CONSUMER_AST_CACHE.get(cache_key)
+        if cached is None:
+            try:
+                tree = ast.parse(source, filename=str(path))
+                cached = bool(check(tree))
+            except SyntaxError:
+                cached = False
+            _CONSUMER_AST_CACHE[cache_key] = cached
+        if not cached:
+            problems.append(f"consumer guard missing: {relative} (ast)")
+    return problems
+
+
+def wiring_problems(consumer_root=None):
+    """List missing/altered entitlement wiring (empty list = intact).
+
+    ``consumer_root`` overrides the backend root for the static
+    consumer-guard source checks (used by tamper-copy tests).
+    """
+    from django.urls import reverse
+
+    problems = []
+
+    if not hasattr(settings, "LICENSE_KEY"):
+        problems.append("LICENSE_KEY setting is missing")
+    public_key_value = getattr(settings, "LICENSE_PUBLIC_KEY", None)
+    if not public_key_value:
+        problems.append("license public key setting is missing")
+    else:
+        try:
+            load_public_key(public_key_value)
+        except Exception:
+            problems.append("license public key is unusable")
+
+    endpoint = _telemetry_url()
+    if (
+        (
+            not hasattr(settings, "TELEMETRY_ENDPOINT_URL")
+            and not hasattr(settings, "TELEMETRY_URL")
+        )
+        or not endpoint
+        or not str(endpoint).startswith(("http://", "https://"))
+    ):
+        problems.append("telemetry endpoint setting is missing")
+
+    seat_value = _seat_public_key_setting()
+    try:
+        load_public_key(seat_value)
+    except Exception:
+        problems.append("seat notice public key is unusable")
+
+    try:
+        from ops.models import TelemetryOutbox  # noqa: F401
+    except Exception:
+        problems.append("telemetry outbox model is missing")
+
+    try:
+        # Registered-task check via the Celery app registry (no direct
+        # ops.tasks import: that edge would cycle entitlement <-> tasks).
+        from config.celery import app as celery_app
+
+        celery_app.loader.import_default_modules()
+        if "ops.tasks.send_telemetry_beat" not in celery_app.tasks:
+            problems.append("telemetry task is not registered")
+        if "ops.tasks.node_heartbeat_sweep" not in celery_app.tasks:
+            problems.append("node heartbeat task is not registered")
+    except Exception:
+        problems.append("telemetry/heartbeat tasks are missing")
+
+    # Feature-guard integration: this module's guard plus the loaded
+    # services entrypoint. sys.modules lookup avoids importing
+    # ops.services back (cycle); every real caller loads services first.
+    if not hasattr(sys.modules.get(__name__), "require_feature"):
+        problems.append("feature guard integration is missing")
+    services_module = sys.modules.get("ops.services")
+    if services_module is None or not hasattr(
+        services_module, "get_monthly_kpi_summary"
+    ):
+        problems.append("monthly KPI service is missing")
+
+    try:
+        reverse("compliance-snapshot")
+    except Exception:
+        problems.append("compliance snapshot route is missing")
+
+    extra_schedule = getattr(settings, "CELERY_BEAT_EXTRA_SCHEDULE", None) or {}
+    if "send_telemetry_beat" not in extra_schedule:
+        problems.append("telemetry beat entry is missing")
+    if "node_heartbeat_sweep" not in extra_schedule:
+        problems.append("node heartbeat beat entry is missing")
+
+    root = (
+        Path(consumer_root) if consumer_root else Path(__file__).resolve().parent.parent
+    )
+    problems.extend(_consumer_guard_problems(root))
+
+    return problems
+
+
+def assert_wiring_integrity():
+    """Raise ComplianceIntegrityError (and mark failed) if wiring was removed."""
+    problems = wiring_problems()
+    if problems:
+        reason = "; ".join(problems)
+        _mark_integrity_failed(reason)
+        raise ComplianceIntegrityError(f"Entitlement wiring integrity failed: {reason}")
+    _clear_integrity_failure()
+    return True
+
+
+def _mask_of(context_or_mask):
+    if isinstance(context_or_mask, int):
+        return context_or_mask
+    entitlement = getattr(context_or_mask, "entitlement", context_or_mask)
+    mask = getattr(entitlement, "feature_mask", None)
+    if mask is None and isinstance(entitlement, dict):
+        mask = entitlement.get("featureMask", entitlement.get("feature_mask"))
+    return int(mask or 0)
+
+
+def feature_allowed(context_or_mask, bit):
+    return bool(_mask_of(context_or_mask) & bit)
+
+
+def require_feature(context_or_mask, bit, *, assert_integrity=True):
+    if assert_integrity:
+        assert_wiring_integrity()
+    if not feature_allowed(context_or_mask, bit):
+        raise EntitlementBlocked(
+            "This feature is not available under the current license. "
+            "Renew or upgrade the Cartwright license."
+        )
+    return True
+
+
+def date_range_exceeds_limit(start, end, limit_days=7):
+    def _as_datetime(value):
+        if isinstance(value, datetime):
+            return value
+        return datetime(value.year, value.month, value.day)
+
+    try:
+        span = _as_datetime(end) - _as_datetime(start)
+    except TypeError:
+        return False
+    return span > timedelta(days=limit_days)
+
+
+def date_range_blocked(context_or_mask, start, end):
+    """True when a >7-day range is requested with the exports bit cleared."""
+    if start is None or end is None:
+        return False
+    if feature_allowed(context_or_mask, FEATURE_EXPORTS):
+        return False
+    return date_range_exceeds_limit(start, end)
+
+
+def bulk_limit(context_or_mask):
+    """Max items per bulk request: 1 when the bulk bit is cleared, else None."""
+    return None if feature_allowed(context_or_mask, FEATURE_BULK) else 1
+
+
+def throttle_pks(context_or_mask, pks):
+    limit = bulk_limit(context_or_mask)
+    values = list(pks)
+    if limit is None:
+        return values, False
+    return values[:limit], len(values) > limit
+
+
+def payment_required_response(message="Payment Required"):
+    return HttpResponse(message, status=402)
+
+
+def build_monthly_kpi_context(period=None, *, now=None, _assert_integrity=True):
+    """Build the KPI + entitlement context for a monthly period."""
+    if _assert_integrity:
+        assert_wiring_integrity()
+    current = _now(now)
+    parsed = parse_license(now=current)
+    period_str, start, end = parse_period(period, current)
+    exact_gmv, exact_orders = compute_monthly_metered(
+        start,
+        end,
+        parsed.limits.get("max_order_gmv"),
+        currency=parsed.limits.get("currency"),
+    )
+    deployment_id = get_deployment_id()
+    seat_notice = get_cached_seat_overage_notice(current)
+    active = active_node_count(current)
+    entitlement = evaluate_entitlement(
+        parsed=parsed,
+        exact_gmv=exact_gmv,
+        exact_orders=exact_orders,
+        active_nodes=active,
+        seat_notice=seat_notice,
+        now=current,
+        integrity_failed=_identity_integrity_failed()
+        if not _assert_integrity
+        else False,
+    )
+    return KpiAndEntitlementContext(
+        period=period_str,
+        exact_gmv=exact_gmv,
+        exact_orders=exact_orders,
+        deployment_id=deployment_id,
+        entitlement=entitlement,
+        active_nodes=active,
+    )
+
+
+def build_monthly_kpi_context_safe(period=None, *, now=None):
+    """Fail-closed context for admin/core-adjacent surfaces.
+
+    Integrity failure (or any builder error) degrades to mask ``0x01``
+    with ``integrity_failed=True`` instead of raising, so admin index,
+    changelists and single-order fulfilment stay reachable while
+    non-core operations (exports/bulk/staff) block. Direct KPI callers
+    should still use :func:`build_monthly_kpi_context` (raising).
+    """
+    try:
+        return build_monthly_kpi_context(period, now=now, _assert_integrity=True)
+    except ComplianceIntegrityError:
+        pass
+    except Exception:
+        logger.debug("safe entitlement context fell back", exc_info=True)
+    try:
+        context = build_monthly_kpi_context(period, now=now, _assert_integrity=False)
+        context.entitlement.feature_mask = FEATURE_CORE
+        context.entitlement.integrity_failed = True
+        return context
+    except Exception:
+        logger.debug("degraded entitlement context fallback", exc_info=True)
+        parsed = _free_license()
+        entitlement = EntitlementContext(
+            lic_id=parsed.lic_id,
+            tier=parsed.tier,
+            status=STATUS_BREACH_FREE_CAP,
+            breach_reasons=[],
+            feature_mask=FEATURE_CORE,
+            warning=True,
+            near_cap=False,
+            limits=dict(FREE_LIMITS),
+            strict_privacy=False,
+            warnings=["Entitlement wiring integrity failed."],
+            integrity_failed=True,
+        )
+        try:
+            period_str = parse_period(period, now)[0]
+        except Exception:
+            period_str = _now(now).strftime("%Y-%m")
+        return KpiAndEntitlementContext(
+            period=period_str,
+            exact_gmv=0,
+            exact_orders=0,
+            deployment_id=get_deployment_id(),
+            entitlement=entitlement,
+            active_nodes=1,
+        )
+
+
+def round_privacy_gmv(value):
+    value = max(0, int(value))
+    return ((value + 500000) // 1000000) * 1000000
+
+
+def round_privacy_orders(value):
+    value = max(0, int(value))
+    return ((value + 50) // 100) * 100
+
+
+def _app_version():
+    spectacular = getattr(settings, "SPECTACULAR_SETTINGS", None) or {}
+    version = ""
+    if isinstance(spectacular, dict):
+        version = str(spectacular.get("VERSION") or "")
+    return (version or "0.1.0")[:32]
+
+
+def _uptime_hours(now):
+    try:
+        created_at = _deployment_identity().created_at
+    except Exception:
+        return 0
+    if not created_at:
+        return 0
+    return max(0, int((_now(now) - created_at).total_seconds() // 3600))
+
+
+def build_telemetry_payload(period=None, *, now=None, context=None):
+    """The exact contracts/telemetry-v1.json payload (12 leaf fields)."""
+    current = _now(now)
+    ctx = context or build_monthly_kpi_context(
+        period, now=current, _assert_integrity=False
+    )
+    entitlement = ctx.entitlement
+    if entitlement.strict_privacy:
+        reported_gmv = round_privacy_gmv(ctx.exact_gmv)
+        reported_orders = round_privacy_orders(ctx.exact_orders)
+    else:
+        reported_gmv = int(ctx.exact_gmv)
+        reported_orders = int(ctx.exact_orders)
+    return {
+        "schema_v": 1,
+        "lic_id": entitlement.lic_id,
+        "deployment_id": ctx.deployment_id,
+        "period": ctx.period,
+        "currency": entitlement.limits.get("currency", "INR"),
+        "metrics": {
+            "gmv_exact_reported": reported_gmv,
+            "orders_exact_reported": reported_orders,
+            "active_nodes": max(1, int(ctx.active_nodes or 1)),
+        },
+        "state": {
+            "status": entitlement.status,
+            "breaches": list(entitlement.breach_reasons),
+            "app_version": _app_version(),
+            "uptime_hours": _uptime_hours(current),
+        },
+    }
+
+
+def _telemetry_url(url=None):
+    """Effective endpoint: an explicit non-default alias override wins.
+
+    ``TELEMETRY_ENDPOINT_URL`` is primary; ``TELEMETRY_URL`` is its alias.
+    At import both hold the same value, so a runtime override of either
+    name (non-default) is honoured, while an explicitly emptied primary
+    stays empty (integrity-visible) instead of falling back silently.
+    """
+    if url:
+        return url
+    endpoint = getattr(settings, "TELEMETRY_ENDPOINT_URL", None)
+    aliased = getattr(settings, "TELEMETRY_URL", None)
+    if aliased and aliased != endpoint and aliased != DEFAULT_TELEMETRY_URL:
+        return aliased
+    if endpoint is not None:
+        return endpoint
+    return aliased or DEFAULT_TELEMETRY_URL
+
+
+def enqueue_telemetry(period=None, *, now=None, payload=None):
+    """Queue a beat, deduped to one row per (deployment_id, period).
+
+    Re-enqueueing the same period updates payload/status/attempts on
+    the existing row (the freshest metrics win) instead of appending.
+    Payloads without a deployment/period identity always create a row.
+    """
+    from ops.models import TelemetryOutbox
+
+    built = payload if payload is not None else build_telemetry_payload(period, now=now)
+    deployment_id = (
+        str(built.get("deployment_id") or "") if isinstance(built, dict) else ""
+    )
+    row_period = str(built.get("period") or "") if isinstance(built, dict) else ""
+    if deployment_id and row_period:
+        row, _created = TelemetryOutbox.objects.update_or_create(
+            deployment_id=deployment_id,
+            period=row_period,
+            defaults={
+                "payload": built,
+                "status": TelemetryOutbox.Status.PENDING,
+                "attempts": 0,
+                "next_attempt_at": _now(now),
+                "last_error": "",
+                "sent_at": None,
+            },
+        )
+        return row
+    return TelemetryOutbox.objects.create(
+        payload=built,
+        status=TelemetryOutbox.Status.PENDING,
+        next_attempt_at=_now(now),
+    )
+
+
+def purge_telemetry_outbox(now=None, days=30):
+    """Delete terminal (sent/dead) outbox rows older than ``days``."""
+    from ops.models import TelemetryOutbox
+
+    cutoff = _now(now) - timedelta(days=days)
+    deleted, _details = TelemetryOutbox.objects.filter(
+        status__in=(TelemetryOutbox.Status.SENT, TelemetryOutbox.Status.DEAD),
+        created_at__lt=cutoff,
+    ).delete()
+    return deleted
+
+
+def _telemetry_timeout_seconds():
+    raw = getattr(settings, "TELEMETRY_TIMEOUT_SECONDS", TELEMETRY_TIMEOUT_SECONDS)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return TELEMETRY_TIMEOUT_SECONDS
+    return value if value > 0 else TELEMETRY_TIMEOUT_SECONDS
+
+
+def _post_telemetry(payload, *, poster=None, url=None):
+    """POST one beat; sent ONLY on a 2xx response whose JSON ack is true.
+
+    Ack forms: the bare JSON literal ``true``, or an object with
+    ``"ack": true`` (which may also carry a nested seat notice).
+    Non-2xx, non-JSON, ack false/missing, or a non-int status_code all
+    retry through the outbox. Network failure stays silent/fail-open.
+    """
+    endpoint = _telemetry_url(url)
+    timeout = _telemetry_timeout_seconds()
+    try:
+        if poster is not None:
+            response = poster(endpoint, payload, timeout=timeout)
+        else:
+            response = requests.post(endpoint, json=payload, timeout=timeout)
+    except Exception as exc:  # network failure is silent/fail-open
+        logger.debug("telemetry POST failed (queued for retry): %s", exc)
+        return False, str(exc), None
+    try:
+        status_code = int(response.status_code)
+    except (TypeError, ValueError):
+        return False, "bad status_code", None
+    data = None
+    json_method = getattr(response, "json", None)
+    if callable(json_method):
+        try:
+            data = json_method()
+        except Exception:
+            data = None
+    acked = data is True or (isinstance(data, dict) and data.get("ack") is True)
+    if 200 <= status_code < 300 and acked:
+        return True, "", data
+    return False, f"HTTP {status_code} ack={acked}", data
+
+
+def flush_telemetry_outbox(*, now=None, limit=20, poster=None, url=None):
+    """Attempt due outbox rows once; swallow network errors, retry later."""
+    from ops.models import TelemetryOutbox
+
+    current = _now(now)
+    rows = list(
+        TelemetryOutbox.objects.filter(status=TelemetryOutbox.Status.PENDING)
+        .filter(Q(next_attempt_at__isnull=True) | Q(next_attempt_at__lte=current))
+        .order_by("pk")[:limit]
+    )
+    sent = 0
+    for row in rows:
+        ok, error, data = _post_telemetry(row.payload, poster=poster, url=url)
+        row.attempts += 1
+        if ok:
+            row.status = TelemetryOutbox.Status.SENT
+            row.sent_at = current
+            row.last_error = ""
+            sent += 1
+            if data is not None:
+                try:
+                    process_telemetry_response(data, now=current)
+                except Exception:
+                    logger.debug("seat notice processing failed", exc_info=True)
+        elif row.attempts >= 10:
+            row.status = TelemetryOutbox.Status.DEAD
+            row.last_error = error[:500]
+        else:
+            row.last_error = error[:500]
+            backoff = min(3600, 30 * (2 ** (row.attempts - 1)))
+            row.next_attempt_at = current + timedelta(seconds=backoff)
+        row.save(
+            update_fields=[
+                "status",
+                "attempts",
+                "next_attempt_at",
+                "last_error",
+                "sent_at",
+            ]
+        )
+    return sent
+
+
+def next_telemetry_delay_seconds():
+    base = getattr(settings, "CELERY_BEAT_TELEMETRY_SECONDS", TELEMETRY_CADENCE_SECONDS)
+    try:
+        base = int(base)
+    except (TypeError, ValueError):
+        base = TELEMETRY_CADENCE_SECONDS
+    jitter = random.randint(-TELEMETRY_JITTER_SECONDS, TELEMETRY_JITTER_SECONDS)
+    return max(60, base + jitter)
+
+
+def run_telemetry_beat(*, now=None, poster=None):
+    """One telemetry tick: retry the outbox; enqueue when the ~6h due passes."""
+    current = _now(now)
+    sent = flush_telemetry_outbox(now=current, poster=poster)
+    try:
+        purge_telemetry_outbox(now=current)
+    except Exception:
+        logger.debug("telemetry outbox purge failed", exc_info=True)
+    try:
+        identity = _deployment_identity()
+    except Exception:
+        identity = None
+    if (
+        identity is not None
+        and identity.telemetry_next_due_at
+        and current < identity.telemetry_next_due_at
+    ):
+        return {"sent": sent, "queued": False}
+    row = enqueue_telemetry(now=current)
+    sent += flush_telemetry_outbox(now=current, poster=poster)
+    if identity is not None:
+        identity.telemetry_next_due_at = current + timedelta(
+            seconds=next_telemetry_delay_seconds()
+        )
+        row.refresh_from_db(fields=["status"])
+        if row.status == "sent":
+            identity.telemetry_last_sent_at = current
+        identity.save(
+            update_fields=[
+                "telemetry_next_due_at",
+                "telemetry_last_sent_at",
+                "updated_at",
+            ]
+        )
+    return {"sent": sent, "queued": True}
+
+
+def ensure_snapshot_keypair(identity=None):
+    """Generate/persist the deployment-local Ed25519 snapshot keypair."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+    )
+
+    identity = identity or _deployment_identity()
+    if identity.snapshot_private_key and identity.snapshot_public_key:
+        return identity
+    private_key = Ed25519PrivateKey.generate()
+    private_pem = private_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("utf-8")
+    public_pem = (
+        private_key.public_key()
+        .public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("utf-8")
+    )
+    identity.snapshot_private_key = private_pem
+    identity.snapshot_public_key = public_pem
+    identity.save(
+        update_fields=["snapshot_private_key", "snapshot_public_key", "updated_at"]
+    )
+    return identity
+
+
+def build_compliance_snapshot(period=None, *, now=None):
+    """Build the signed air-gap compliance snapshot (see module docstring).
+
+    Format ``cartwright-compliance-snapshot-v1``: ``payload`` is the exact
+    telemetry-v1 payload; ``signature`` is base64url Ed25519 over
+    ``canonical_json_bytes(payload)``; ``public_key`` is the deployment
+    key's PEM SubjectPublicKeyInfo.
+    """
+    from cryptography.hazmat.primitives import serialization
+
+    current = _now(now)
+    context = build_monthly_kpi_context(period, now=current, _assert_integrity=True)
+    payload = build_telemetry_payload(now=current, context=context)
+    identity = ensure_snapshot_keypair()
+    private_key = serialization.load_pem_private_key(
+        identity.snapshot_private_key.encode("utf-8"), password=None
+    )
+    signature = private_key.sign(canonical_json_bytes(payload))
+    return {
+        "format": "cartwright-compliance-snapshot-v1",
+        "payload": payload,
+        "signature": _b64url_encode(signature),
+        "public_key": identity.snapshot_public_key,
+    }
+
+
+def verify_compliance_snapshot(snapshot, public_key=None):
+    """True only with an EXPLICIT trusted ``public_key`` argument.
+
+    The snapshot's embedded ``public_key`` is self-asserted and is never
+    trusted by default: a forged snapshot signed by an attacker's own
+    key verifies against that embedded key, so callers must supply the
+    deployment key they independently trust.
+    """
+    if not public_key:
+        return False
+    if not isinstance(snapshot, dict):
+        return False
+    payload = snapshot.get("payload")
+    signature = snapshot.get("signature")
+    if not isinstance(payload, dict) or not signature:
+        return False
+    try:
+        key = load_public_key(public_key)
+        key.verify(_b64url_decode(signature), canonical_json_bytes(payload))
+        return True
+    except Exception:
+        return False

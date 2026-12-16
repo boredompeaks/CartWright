@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://telemetry.cartwright.invalid/contracts/telemetry-v1.json",
+  "title": "Cartwright Telemetry Beat v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_v", "lic_id", "deployment_id", "period", "currency", "metrics", "state"],
+  "properties": {
+    "schema_v": { "const": 1 },
+    "lic_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "deployment_id": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "period": { "type": "string", "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$" },
+    "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["gmv_exact_reported", "orders_exact_reported", "active_nodes"],
+      "properties": {
+        "gmv_exact_reported": { "type": "integer", "minimum": 0 },
+        "orders_exact_reported": { "type": "integer", "minimum": 0 },
+        "active_nodes": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "breaches", "app_version", "uptime_hours"],
+      "properties": {
+        "status": {
+          "enum": ["COMPLIANT", "BREACH_FREE_CAP", "BREACH_SEAT_CAP", "EXPIRED"]
+        },
+        "breaches": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "enum": ["GMV_EXCEEDED", "ORDERS_EXCEEDED", "MULTI_DEPLOYMENT"] }
+        },
+        "app_version": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "uptime_hours": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

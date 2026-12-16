@@ -16,7 +16,12 @@ from common.admin import CONFIRM_FIELD, CONFIRMATION_YES, RoleAwareModelAdmin
 from common.audit import log_mutation
 from common.models import AuditEvent
 from common.permissions import requires_mfa, user_may_assign_role
-from common.roles import ROLE_GRANT_CAPABILITY, ROLE_SUPERADMIN, STAFF_ROLES
+from common.roles import (
+    FEATURE_STAFF_MANAGEMENT,
+    ROLE_GRANT_CAPABILITY,
+    ROLE_SUPERADMIN,
+    STAFF_ROLES,
+)
 from orders.models import Order
 
 from . import mfa_trust
@@ -269,12 +274,39 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
     search_fields = ("username", "email", "first_name", "last_name")
     inlines = (OrderInline,)
 
+    def _entitlement_context(self, request):
+        """Fail-closed cached context: integrity tamper degrades to 0x01
+        (locked) instead of 500ing the user admin changelist/forms."""
+        return self._entitlement_context_safe(request)
+
+    def _staff_management_locked(self, request):
+        """True when entitlement bit 0x04 is cleared (breach/expiry/tamper)."""
+        mask = self._entitlement_mask(self._entitlement_context_safe(request))
+        bit = self._entitlement_bit("STAFF_MANAGEMENT", FEATURE_STAFF_MANAGEMENT)
+        return not mask & bit
+
+    def has_add_permission(self, request):
+        # Adding staff is staff management: locked when 0x04 is cleared,
+        # while existing staff keep logging in (login is never gated).
+        if not super().has_add_permission(request):
+            return False
+        return not self._staff_management_locked(request)
+
+    def has_delete_permission(self, request, obj=None):
+        # Deleting staff (single delete and delete_selected alike) is
+        # staff management: locked when 0x04 is cleared.
+        if not super().has_delete_permission(request, obj):
+            return False
+        return not self._staff_management_locked(request)
+
     def get_fieldsets(self, request, obj=None):
         fieldsets = super().get_fieldsets(request, obj)
         # Least privilege: the roles section exists only for staff.manage holders
         # on staff users; rebuild the tuple, never mutate class state.
-        if obj is not None and not (
-            self._map_grants(request, "change") and obj.is_staff
+        # Entitlement lock (0x04 cleared) hides it even from holders.
+        if obj is not None and (
+            not (self._map_grants(request, "change") and obj.is_staff)
+            or self._staff_management_locked(request)
         ):
             return tuple(
                 (
@@ -307,28 +339,44 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
             )
         return form
 
-    def _assignable_roles(self, request):
+    def _assignable_roles(self, request, entitlement_context=None):
+        if entitlement_context is None:
+            entitlement_context = self._entitlement_context(request)
         return tuple(
-            role for role in STAFF_ROLES if user_may_assign_role(request.user, role)
+            role
+            for role in STAFF_ROLES
+            if user_may_assign_role(
+                request.user, role, entitlement_context=entitlement_context.entitlement
+            )
         )
 
-    def _restricted_roles(self, request, groups):
+    def _restricted_roles(self, request, groups, entitlement_context=None):
+        if entitlement_context is None:
+            entitlement_context = self._entitlement_context(request)
         return sorted(
             group.name
             for group in groups
-            if not user_may_assign_role(request.user, group.name)
+            if not user_may_assign_role(
+                request.user,
+                group.name,
+                entitlement_context=entitlement_context.entitlement,
+            )
         )
 
-    def _refuse_restricted_roles(self, request, groups):
+    def _refuse_restricted_roles(self, request, groups, entitlement_context=None):
         """Refuse a role change the caller has no authority to make.
 
         The check is on the diff in both directions — unminting the top tier is
         an escalation too — and it raises rather than silently dropping the role.
         """
-        for role in self._restricted_roles(request, groups):
+        for role in self._restricted_roles(request, groups, entitlement_context):
+            required = ROLE_GRANT_CAPABILITY.get(role)
+            if required is None:
+                raise PermissionDenied(
+                    "Staff management is locked under the current license."
+                )
             raise PermissionDenied(
-                f'Assigning the "{role}" role requires the '
-                f"{ROLE_GRANT_CAPABILITY[role]} capability."
+                f'Assigning the "{role}" role requires the {required} capability.'
             )
 
     # ``staff.manage`` covers every user row, including the Django superuser
@@ -377,6 +425,17 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
             raise PermissionDenied(
                 "You do not have permission to change this account's password."
             )
+        # Entitlement: resetting ANOTHER staff user's password is staff
+        # management (locked when 0x04 is cleared); changing your own
+        # password stays allowed.
+        if (
+            target is not None
+            and target.pk != request.user.pk
+            and self._staff_management_locked(request)
+        ):
+            raise PermissionDenied(
+                "Changing another user's password is locked under the current license."
+            )
         return super().user_change_password(request, id, form_url)
 
     # Non-superusers may reassign roles but never grant user flags: is_staff
@@ -388,6 +447,10 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         readonly = super().get_readonly_fields(request, obj)
         if obj is not None and not request.user.is_superuser:
             return tuple(readonly) + self.PRIVILEGE_FLAGS
+        if obj is not None and self._staff_management_locked(request):
+            return tuple(readonly) + tuple(
+                flag for flag in self.PRIVILEGE_FLAGS if flag not in readonly
+            )
         return readonly
 
     def save_model(self, request, obj, form, change):
@@ -397,6 +460,27 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
             # Defense in depth: role data reaching here means the caller bypassed
             # the view flow.
             raise PermissionDenied("Role changes require the staff.manage capability.")
+        # Entitlement lock (0x04 cleared): adding staff or changing roles is
+        # refused before anything is written. Profile-only edits (no role
+        # diff, not creating a staff/superuser row) stay available, and
+        # login is never gated.
+        if "staff_roles" in form.cleaned_data:
+            desired = set(form.cleaned_data["staff_roles"] or ())
+            held = (
+                {g for g in obj.groups.all() if g.name in STAFF_ROLES}
+                if change
+                else set()
+            )
+            if held != desired and self._staff_management_locked(request):
+                raise PermissionDenied(
+                    "Staff management is locked under the current license."
+                )
+        if (
+            not change
+            and (obj.is_staff or obj.is_superuser)
+            and self._staff_management_locked(request)
+        ):
+            raise PermissionDenied("Adding staff is locked under the current license.")
         super().save_model(request, obj, form, change)
         self._apply_staff_roles(request, obj, form)
 
@@ -489,7 +573,17 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         removed = sorted(held - desired, key=lambda group: group.name)
         # A change this caller may not commit gets the refusal now, not a
         # confirmation followed by one.
-        self._refuse_restricted_roles(request, set(added) | set(removed))
+        entitlement_context = self._entitlement_context(request)
+        self._refuse_restricted_roles(
+            request, set(added) | set(removed), entitlement_context
+        )
+        if (added or removed) and not (
+            self._entitlement_mask(entitlement_context)
+            & self._entitlement_bit("STAFF_MANAGEMENT", FEATURE_STAFF_MANAGEMENT)
+        ):
+            raise PermissionDenied(
+                "Staff management is locked under the current license."
+            )
         if not (added or removed):
             return None
         return {

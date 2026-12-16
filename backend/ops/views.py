@@ -1,8 +1,10 @@
+import contextlib
 from decimal import Decimal
 
+from django.conf import settings as dj_settings
 from django.contrib.auth.models import User
 from django.core.paginator import Paginator
-from django.http import JsonResponse
+from django.http import HttpResponse, JsonResponse
 from django.shortcuts import render
 from django.utils.dateparse import parse_date
 from drf_spectacular.types import OpenApiTypes
@@ -26,6 +28,49 @@ from .services import (
     get_stats,
     sellable_queryset,
 )
+
+# Entitlement is resolved lazily inside the views below (getattr +
+# literal fallbacks): removing a constant/guard in ops.entitlement must
+# not crash URLconf/admin boot, and integrity tamper degrades the
+# dashboard to an alarm + mask 0x01 instead of a 500.
+FEATURE_EXPORTS = 0x02
+
+
+def _entitlement_module():
+    try:
+        from ops import entitlement
+
+        return entitlement
+    except Exception:
+        return None
+
+
+def _record_serving_heartbeat():
+    module = _entitlement_module()
+    recorder = getattr(module, "record_serving_heartbeat", None)
+    if recorder is not None:
+        with contextlib.suppress(Exception):
+            recorder()
+
+
+def _feature_bit(module, name, fallback):
+    resolver = getattr(module, "resolve_feature_bit", None)
+    if resolver is not None:
+        try:
+            return int(resolver(name))
+        except Exception:
+            pass
+    return fallback
+
+
+def _entitlement_mask(context):
+    entitlement = getattr(context, "entitlement", context)
+    mask = getattr(entitlement, "feature_mask", None)
+    try:
+        return int(mask or 0)
+    except (TypeError, ValueError):
+        return 0
+
 
 # Page size for the audit-log table (presentation constant, not deployment
 # config).
@@ -129,11 +174,94 @@ def api_settings(request):
 
 
 @capability_required("reports.read")
+def compliance_snapshot(request):
+    """GET /admin/compliance-snapshot/ — signed air-gap snapshot (JSON).
+
+    Format ``cartwright-compliance-snapshot-v1`` (see
+    ``ops.entitlement.build_compliance_snapshot``): the exact telemetry-v1
+    payload, an Ed25519 signature over its canonical JSON, and the
+    deployment-local public key. Behind ``reports.read`` like the dashboard.
+    """
+    _record_serving_heartbeat()
+    module = _entitlement_module()
+    builder = getattr(module, "build_compliance_snapshot", None)
+    if builder is None:
+        return HttpResponse("Payment Required", status=402)
+    try:
+        snapshot = builder(period=request.GET.get("period") or None)
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
+    except Exception:
+        # Integrity tamper fails closed (402), never a signed snapshot.
+        return HttpResponse("Payment Required", status=402)
+    return JsonResponse(snapshot)
+
+
+@capability_required("reports.read")
 def dashboard(request):
     """Store dashboard: revenue, order and inventory aggregates, gated by ``reports.read`` (finance, marketing, admin) rather than blanket staff access."""
+    # A dashboard hit is proof this process is a serving app node.
+    _record_serving_heartbeat()
+    # KPI surface: direct helper raises on integrity tamper; the dashboard
+    # itself must not 500 the whole admin — degrade to mask 0x01 + alarm.
+    ent_module = _entitlement_module()
+    try:
+        from .services import get_monthly_kpi_summary
+
+        kpi_context = get_monthly_kpi_summary()
+    except Exception:
+        safe_builder = getattr(ent_module, "build_monthly_kpi_context_safe", None)
+        if safe_builder is None:
+            raise
+        kpi_context = safe_builder()
+    exports_bit = _feature_bit(ent_module, "EXPORTS", FEATURE_EXPORTS)
+    exports_allowed = bool(_entitlement_mask(kpi_context) & exports_bit)
+    # Date-range entitlement: explicit ranges over 7 days need the exports
+    # bit; without it the answer is 402, never a silent truncation.
+    raw_days = request.GET.get("days")
+    requested_days = None
+    if raw_days:
+        try:
+            requested_days = max(1, int(raw_days))
+        except (TypeError, ValueError):
+            requested_days = None
+    raw_start = request.GET.get("start")
+    raw_end = request.GET.get("end")
+    if raw_start and raw_end:
+        try:
+            range_start = parse_date(raw_start)
+            range_end = parse_date(raw_end)
+        except ValueError:
+            range_start = range_end = None
+        range_blocker = getattr(ent_module, "date_range_blocked", None)
+        blocker_says_blocked = False
+        if range_start and range_end and range_blocker is not None:
+            with contextlib.suppress(Exception):
+                blocker_says_blocked = bool(
+                    range_blocker(kpi_context.entitlement, range_start, range_end)
+                )
+        if (
+            range_start
+            and range_end
+            and (
+                blocker_says_blocked or (range_blocker is None and not exports_allowed)
+            )
+            and (range_end - range_start).days >= 7
+        ):
+            return HttpResponse("Payment Required", status=402)
+        if range_start and range_end and requested_days is None:
+            requested_days = max(1, (range_end - range_start).days + 1)
+    if requested_days is not None and requested_days > 7 and not exports_allowed:
+        return HttpResponse("Payment Required", status=402)
+    if requested_days is not None:
+        sales_days = requested_days
+    elif exports_allowed:
+        sales_days = dj_settings.DASHBOARD_SALES_WINDOW_DAYS
+    else:
+        sales_days = 7
     health = get_health()
     stats = get_stats()
-    sales_series = get_sales_series()
+    sales_series = get_sales_series(days=sales_days)
     # The dashboard load is a natural alert poll for stock breaches; log-only
     # and cooldown-deduped, so page views cannot mail-bomb anyone.
     check_stock_alerts()
@@ -186,6 +314,8 @@ def dashboard(request):
             "sales_series": sales_series,
             "sales_max_revenue": sales_max_revenue,
             "sales_summary": sales_summary,
+            "kpi_context": kpi_context,
+            "entitlement": kpi_context.entitlement,
         },
     )
 
