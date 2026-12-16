@@ -1343,6 +1343,27 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
                 "unknown; reconcile it before refunding again",
                 code="conflict",
             )
+        # task: PR299-pair-identity -- an echo that may belong to another live
+        # reservation has no identity: crediting it over-sizes this call (and
+        # the competing attempt is then refused with nothing left to retry),
+        # while ignoring it shrinks this intent for money already counted.
+        # Defer instead of guessing; it is retried once that reservation
+        # settles or this intent lapses (the sweep owns the lapsed case).
+        others, unattributable = _echo_pairing(
+            order,
+            exclude_pks={row.pk},
+            now=now,
+            require_attempt_evidence=True,
+        )
+        if unattributable:
+            logger.info(
+                "Refund %s admission deferred for order %s: a keyless echo "
+                "cannot be attributed to its reservation; retried once the "
+                "reservation settles or this intent lapses.",
+                row.pk,
+                order.pk,
+            )
+            return None
         # PR193-delta3: one lease covering the gateway call, never shortened.
         lease_until = max(
             row.reserved_until or now,
@@ -1353,17 +1374,15 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
         ).update(claim_token=token, reserved_until=lease_until, updated_at=now)
         if claimed != 1:
             return None  # another executor owns the row (live claim)
-        # task: PR299-worker -- pair each PENDING reservation with the echo that
-        # represents it: an echo is already in refunded_total, so subtracting
-        # both the echo and its reservation would resize this call below the
-        # true remaining balance (the residual 300.00 then waits for an
+        # task: PR299-worker -- an echo is already in refunded_total, so
+        # subtracting both the echo and its reservation would resize this call
+        # below the true remaining balance (the residual then waits for an
         # operator). An echo that commits after this admission is not seen:
         # the gateway call runs outside the lock, so the settle recheck
         # (_settle_refund) can still refuse an overdraw but cannot
         # top this attempt back up. An intent reserved while a paired echo was
         # live is still sized by Order.refundable_remaining (models.py:698),
         # which does not pair; this path only clamps down, never grows.
-        others = _unrepresented_reserved_total(order, exclude_pks={row.pk}, now=now)
         available = (
             quantize_money(order.total_amount) - Refund.refunded_total(order) - others
         )
@@ -1419,15 +1438,31 @@ def apply_refund_to_payment(order, *, now=None):
     return ["payment_status", "refunded_at"]
 
 
-def _unrepresented_reserved_total(order, *, exclude_pks=(), now=None):
-    """Active PENDING reservations whose money is not already in refunded_total.
+def _echo_pairing(order, *, exclude_pks=(), now=None, require_attempt_evidence=False):
+    """Pair active PENDING reservations with the keyless echoes of their money.
 
     A webhook echo and the local reservation it echoes are the SAME provider
     money: the echo is a PROCESSED row counted by ``refunded_total`` while the
-    reservation still sits in ``reserved_total``. Pair each reservation with a
-    PROCESSED row carrying its gateway id, else a keyless echo of equal amount
-    created while it was live (the ``_echo_candidate`` lineage window), and
-    count only the unpaired ones - never the same money twice.
+    reservation still sits in ``reserved_total``. Only provider identity may
+    release a reservation:
+
+    * an exact ``gateway_refund_id`` match always pairs;
+    * a reservation carrying a gateway refund id is never paired with a
+      different echo - its identity contradicts it;
+    * with ``require_attempt_evidence`` (worker admission, where a wrong pair
+      over-sizes a call and starves the competing attempt), a reservation that
+      never committed a gateway attempt (``gateway_attempted_at`` NULL) cannot
+      own an echo - the provider has nothing of its to report - so it is never
+      paired and never deferred on; an attempted call with no recorded id and
+      an equal amount booked after it is *possible* but unprovable, so it
+      pairs for accounting while ``unattributable`` says admission must defer.
+
+    Settlement keeps the lenient default: the money already moved there, so
+    an echo of equal amount is the best local attribution and a false
+    overdraw refusal is worse than the guess (the settle recheck is loud).
+
+    Returns ``(unrepresented_total, unattributable)`` where the total sums
+    the reservations no echo represents.
     """
     now = now or timezone.now()
     pending = list(
@@ -1444,37 +1479,43 @@ def _unrepresented_reserved_total(order, *, exclude_pks=(), now=None):
             gateway_refund_id__isnull=False,
         ).order_by("pk")
     )
-    processed_gw = set(
-        Refund.objects.filter(
-            order=order,
-            status=Refund.Status.PROCESSED,
-            gateway_refund_id__isnull=False,
-        ).values_list("gateway_refund_id", flat=True)
-    )
-    # task: PR193-delta4 -- one-to-one pairing: a gateway-id match, else a
-    # keyless echo of equal amount created while the reservation was live.
+    represented_pks: set[int] = set()
     used_echo_pks: set[int] = set()
-    represented_pks = set()
+    # task: PR299-pair-identity -- exact provider id first, before any amount
+    # heuristic can consume the echo it names.
     for reservation in pending:
-        gateway_id = reservation.gateway_refund_id or None
-        if gateway_id is not None and gateway_id in processed_gw:
-            represented_pks.add(reservation.pk)
-            processed_gw.discard(gateway_id)
-            used_echo_pks.update(
-                echo.pk for echo in echoes if echo.gateway_refund_id == gateway_id
-            )
+        if not reservation.gateway_refund_id:
             continue
         for echo in echoes:
             if echo.pk in used_echo_pks:
                 continue
-            if (
-                quantize_money(echo.amount) == quantize_money(reservation.amount)
-                and echo.created_at >= reservation.created_at
-            ):
-                used_echo_pks.add(echo.pk)
+            if echo.gateway_refund_id == reservation.gateway_refund_id:
                 represented_pks.add(reservation.pk)
+                used_echo_pks.add(echo.pk)
                 break
-    return sum(
+    unattributable = False
+    for reservation in pending:
+        if reservation.pk in represented_pks or reservation.gateway_refund_id:
+            continue
+        for echo in echoes:
+            if echo.pk in used_echo_pks:
+                continue
+            if quantize_money(echo.amount) != quantize_money(reservation.amount):
+                continue
+            if echo.created_at < reservation.created_at:
+                continue
+            if require_attempt_evidence:
+                if reservation.gateway_attempted_at is None:
+                    # No provider call was ever committed for this
+                    # reservation: the echo cannot be its money.
+                    continue
+                if echo.created_at < reservation.gateway_attempted_at:
+                    continue
+                unattributable = True
+            represented_pks.add(reservation.pk)
+            used_echo_pks.add(echo.pk)
+            break
+    unrepresented = sum(
         (
             quantize_money(reservation.amount)
             for reservation in pending
@@ -1482,6 +1523,17 @@ def _unrepresented_reserved_total(order, *, exclude_pks=(), now=None):
         ),
         Decimal("0.00"),
     )
+    return unrepresented, unattributable
+
+
+def _unrepresented_reserved_total(order, *, exclude_pks=(), now=None):
+    """Active PENDING reservations whose money is not already in refunded_total.
+
+    Thin reader over :func:`_echo_pairing` for callers that only need the
+    number: an echo and its reservation are one provider money, so only the
+    unpaired reservations deduct.
+    """
+    return _echo_pairing(order, exclude_pks=exclude_pks, now=now)[0]
 
 
 def _settle_refund(

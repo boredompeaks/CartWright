@@ -11,6 +11,7 @@ drives lapsed claimless intents to the sweep/verify path.
 """
 
 import logging
+from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -399,10 +400,30 @@ def _narrow_refused_intent(refund_pk, order_pk, gateway_payment_id):
         ):
             return True
         now = timezone.now()
+        # task: PR299-legacy-null -- a NULL reserved_until row is "held
+        # indefinitely" and the sweep never touches it, so counting it live
+        # would defer every narrowing forever. It stops deferring only when it
+        # is past the longest possible live claim (the claim lease) and has no
+        # gateway attempt evidence: its money still deducts from
+        # refundable_remaining below, so the narrowed retry stays
+        # conservative. Attempt evidence keeps deferring whatever the age --
+        # its provider outcome is unknown until reconciled.
+        claim_horizon = now - timedelta(seconds=2 * settings.RAZORPAY_TIMEOUT + 60)
         competing = (
             Refund.objects.filter(order=order, status=Refund.Status.PENDING)
             .exclude(pk=refund.pk)
-            .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
+            .filter(
+                Q(reserved_until__gt=now)
+                | Q(
+                    reserved_until__isnull=True,
+                    gateway_attempted_at__isnull=False,
+                )
+                | Q(
+                    reserved_until__isnull=True,
+                    gateway_attempted_at__isnull=True,
+                    updated_at__gt=claim_horizon,
+                )
+            )
             .exists()
         )
         if competing:

@@ -916,6 +916,88 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(intent.status, Refund.Status.PROCESSED)
         self.assertEqual(CountingAdapter.create_calls()[0][2], 100050)
 
+    def _legacy_null_reservation(self, order, **overrides):
+        legacy = Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="Legacy attempt",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=None,
+            idempotency_key="legacy-null-reservation",
+            **overrides,
+        )
+        stale = timezone.now() - timedelta(hours=2)
+        Refund.objects.filter(pk=legacy.pk).update(created_at=stale, updated_at=stale)
+        return legacy
+
+    def _refused_held_intent(self, order):
+        return Refund.objects.create(
+            order=order,
+            amount=Decimal("1200.50"),
+            reason="Held capture auto-refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.PROVIDER_REFUSED,
+            idempotency_key=f"held-capture-{order.pk}-pay_TEST9",
+        )
+
+    def test_narrowing_proceeds_past_a_legacy_null_reservation(self):
+        # P3 r4: a PENDING row with reserved_until=NULL is "held indefinitely"
+        # and the sweep never touches it, so treating it as live defers every
+        # drain forever. Past any possible live claim, with no gateway attempt
+        # evidence, it stops deferring: its money still deducts from
+        # refundable_remaining, so the narrowed retry stays conservative.
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        self._legacy_null_reservation(order)
+        intent = self._refused_held_intent(order)
+
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            self._drain(order.pk)
+
+        intent.refresh_from_db()
+        self.assertEqual(intent.amount, Decimal("900.50"))
+        self.assertEqual(CountingAdapter.create_calls()[0][2], 90050)
+
+    def test_narrowing_defers_for_a_recent_null_reservation(self):
+        # The fallback above is bounded: a NULL reservation inside the longest
+        # possible live claim still defers.
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="Recent legacy attempt",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=None,
+            idempotency_key="recent-null-reservation",
+        )
+        intent = self._refused_held_intent(order)
+
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            self._drain(order.pk)
+
+        intent.refresh_from_db()
+        self.assertEqual(intent.amount, Decimal("1200.50"))
+        self.assertEqual(CountingAdapter.create_calls(), [])
+
+    def test_narrowing_defers_for_a_null_reservation_with_attempt_evidence(self):
+        # A NULL row whose gateway outcome may have moved money keeps
+        # deferring whatever its age: only attempt evidence is missing for
+        # legacy rows, and reconcile_required owns its resolution.
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        self._legacy_null_reservation(
+            order, gateway_attempted_at=timezone.now() - timedelta(hours=2)
+        )
+        intent = self._refused_held_intent(order)
+
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            self._drain(order.pk)
+
+        intent.refresh_from_db()
+        self.assertEqual(intent.amount, Decimal("1200.50"))
+        self.assertEqual(CountingAdapter.create_calls(), [])
+
     def test_narrowing_skips_a_failed_row_with_another_failure_code(self):
         # Only a definitive provider refusal is safe to resize.
         from common.models import AuditEvent
@@ -1910,22 +1992,50 @@ class ClampPairingTests(WebhookTestCase):
             execute_reserved_refund(SimpleNamespace(user=None), refund_id=held.pk)
         self.assertEqual(CountingAdapter.create_calls()[0][2], 90050)
 
-    def test_worker_admission_deducts_echo_and_reservation_once(self):
-        # task: PR299-worker -- the held worker re-admits a reservation while
-        # an echo of ANOTHER reservation is present; counting the echo (in
-        # refunded_total) and that reservation again resizes the call below
-        # the true remaining balance and strands the difference.
+    def test_reservation_with_a_gateway_id_is_never_amount_paired(self):
+        # Devin #299 thread 8: a reservation that already knows its provider
+        # refund id is only ever released by THAT echo. A same-amount echo of
+        # a different provider refund must not be credited to it, or its
+        # reservation is dropped from the accounting and the attempt is
+        # refused later with nothing left to retry.
+        from orders.refunds import _unrepresented_reserved_total
+
+        order = self._captured_order()
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="staff attempt with a known provider id",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=timezone.now() + timedelta(hours=1),
+            gateway_refund_id="rfnd_KNOWN",
+        )
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="independent provider refund",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_OTHER",
+        )
+
+        self.assertEqual(_unrepresented_reserved_total(order), Decimal("300.00"))
+
+    def _ambiguous_echo_scene(self):
         order = self._captured_order()
         now = timezone.now()
         live = now + timedelta(hours=1)
-        Refund.objects.create(
+        staff = Refund.objects.create(
             order=order,
             amount=Decimal("300.00"),
             reason="staff partial",
             kind=Refund.Kind.PARTIAL,
             status=Refund.Status.PENDING,
             reserved_until=live,
-            idempotency_key="staff-worker-echo",
+            idempotency_key="staff-ambiguous-echo",
+            # The staff call is in flight; the echo below may be its lost
+            # response or an independent refund.
+            gateway_attempted_at=now,
         )
         held = Refund.objects.create(
             order=order,
@@ -1939,10 +2049,40 @@ class ClampPairingTests(WebhookTestCase):
         Refund.objects.create(
             order=order,
             amount=Decimal("300.00"),
-            reason="provider echo of the staff refund",
+            reason="independent provider refund",
             kind=Refund.Kind.PARTIAL,
             status=Refund.Status.PROCESSED,
-            gateway_refund_id="rfnd_ECHO_WORKER",
+            gateway_refund_id="rfnd_INDEPENDENT",
+        )
+        return order, staff, held
+
+    def test_worker_defers_while_an_echo_cannot_be_attributed(self):
+        # Devin #299 thread 8: crediting an unattributable echo to the live
+        # staff reservation over-sizes the held call (900.50 instead of the
+        # 600.50 unreserved balance); if the gateway accepts the held refund
+        # first the staff attempt is refused with nothing left to retry.
+        # Admission defers instead and the 60s sweep retries once the
+        # competing reservation has settled.
+        order, _staff, held = self._ambiguous_echo_scene()
+
+        CountingAdapter.reset()
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            execute_reserved_refund(SimpleNamespace(user=None), refund_id=held.pk)
+
+        held.refresh_from_db()
+        self.assertEqual(held.status, Refund.Status.PENDING)
+        self.assertIsNone(held.claim_token)
+        self.assertEqual(CountingAdapter.create_calls(), [])
+
+    def test_worker_sends_the_true_balance_once_the_competing_reservation_settles(self):
+        # Liveness for the deferral above: once the staff attempt settles the
+        # echo is no longer ambiguous, and the held call is sized from money
+        # actually returned (echo + staff row), not over- or under-sized.
+        order, staff, held = self._ambiguous_echo_scene()
+        Refund.objects.filter(pk=staff.pk).update(
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_STAFF",
+            reserved_until=None,
         )
 
         CountingAdapter.reset()
@@ -1950,8 +2090,8 @@ class ClampPairingTests(WebhookTestCase):
             execute_reserved_refund(SimpleNamespace(user=None), refund_id=held.pk)
 
         held.refresh_from_db()
-        self.assertEqual(held.amount, Decimal("900.50"))
-        self.assertEqual(CountingAdapter.create_calls()[0][2], 90050)
+        self.assertEqual(held.status, Refund.Status.PROCESSED)
+        self.assertEqual(CountingAdapter.create_calls()[0][2], 60050)
 
 
 @tag("orders")
