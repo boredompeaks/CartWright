@@ -346,7 +346,7 @@ def _normalize_limits(raw):
     currency = raw["currency"]
     if not isinstance(currency, str) or not _CURRENCY_RE.fullmatch(currency):
         return None
-    limits = {"currency": currency}
+    limits: dict[str, object] = {"currency": currency}
     for key in LIMIT_KEYS:
         value = raw[key]
         if value is None:
@@ -1157,7 +1157,7 @@ CONSUMER_GUARD_SENTINELS = {
     "ops/services.py": ("def get_monthly_kpi_summary",),
 }
 
-_CONSUMER_AST_CACHE = {}
+_CONSUMER_AST_CACHE: dict[tuple[str, int, int], bool] = {}
 
 
 def _ast_class(tree, class_name):
