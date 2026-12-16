@@ -605,7 +605,11 @@ class Order(models.Model):
                 type(self)
                 ._default_manager.filter(pk=self.pk)
                 .values_list(
-                    "status", "payment_status", "payment_method", "fulfilment_status"
+                    "status",
+                    "payment_status",
+                    "payment_method",
+                    "fulfilment_status",
+                    "held_for_refund_at",
                 )
                 .first()
             )
@@ -615,6 +619,7 @@ class Order(models.Model):
                     stored_payment,
                     stored_method,
                     stored_fulfilment,
+                    stored_held_for_refund_at,
                 ) = stored_row
                 # F3: a confirmed but still-unpaid COD order (cod_pending)
                 # cancels pre-dispatch; the status table alone cannot say
@@ -691,11 +696,13 @@ class Order(models.Model):
                     effective_fulfilment,
                 ) != (stored_status, stored_payment, stored_fulfilment):
                     # The held-capture exemption is the bind's OWN save: it
-                    # records the capture (payment_status -> captured) and
-                    # the held marker together. A marker an earlier save left
-                    # must never arm a later capture.
+                    # NEWLY sets the held marker while recording the capture
+                    # (payment_status -> captured). A marker an earlier save
+                    # left behind must never arm a later capture, even when
+                    # re-listed in update_fields.
                     late_held_capture = (
                         self.held_for_refund_at is not None
+                        and stored_held_for_refund_at is None
                         and update_fields is not None
                         and "payment_status" in update_fields
                         and "held_for_refund_at" in update_fields
