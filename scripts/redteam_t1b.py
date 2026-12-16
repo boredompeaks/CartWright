@@ -808,13 +808,15 @@ def phase7(H: Http, F, bare: Http):
         "guest-checkout order-address mass assignment: user/status/total/"
         "payment_status smuggled into the address payload (sessioned, "
         "browser-shaped)",
-        "TIER1-GUEST-DEADEND refuses before any payload field is read, so "
-        "privileged keys are byte-identical to the plain payload's refusal",
+        "Guest checkout is open and the required Idempotency-Key gate refuses "
+        "keyless requests before any payload field is read (#122 C3), so "
+        "privileged keys are byte-identical to the plain payload's 400 "
+        "refusal (orders/views/checkout.py create_order)",
         "POST /api/v1/store/orders/checkout/ x2 (with/without extra keys)",
         f"mass={addr['status']} plain={deadend['status']} "
         f"byte-identical: {same(addr, deadend)}",
         verdict(
-            addr["status"] == 403 and deadend["status"] == 403 and same(addr, deadend)
+            addr["status"] == 400 and deadend["status"] == 400 and same(addr, deadend)
         ),
     )
 
@@ -1626,10 +1628,10 @@ def phase9(H: Http, F, bare: Http):
     # the restock arm needs a product row (seed absent). The reachable
     # triggers are the inline SMTP recovery views, whose throttle is F9-F1.
     gated = (
-        webhook["status"] == 503
-        and verify["status"] == 401
-        and checkout["status"] == 403
-        and restock["status"] in (404, 429)
+        webhook["status"] in (400, 503)
+        and verify["status"] == 400
+        and checkout["status"] == 400
+        and restock["status"] in (400, 404, 429)
     )
     F.add(
         "F9-F2",
@@ -1638,9 +1640,10 @@ def phase9(H: Http, F, bare: Http):
         "webhook, anonymous payment verify, guest checkout, restock arm "
         "on the seeded slug (matrix of statuses)",
         "no unauthenticated caller can enqueue into NotificationOutbox: "
-        "the webhook fails closed, verify is auth-gated, checkout is the "
-        "guest deadend, restock arms only for a real product row (and is "
-        "throttled on top)",
+        "the webhook fails closed (503 no secret) or rejects the unsigned "
+        "body (400), verify rejects the forged signature (400), checkout "
+        "rejects the missing Idempotency-Key (400), and restock arms only "
+        "for a real product row (400/404) or is throttled (429)",
         "POST x4 (webhook, verify, checkout, restock)",
         "; ".join(triggers),
         verdict(gated),

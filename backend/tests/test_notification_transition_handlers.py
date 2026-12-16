@@ -166,14 +166,21 @@ class TransitionHandlerCoverageTests(ApiTestCase):
                     self.assertIn(f"{settings.FRONTEND_URL}/track-order", message.body)
                     self.assertIn("guest token", message.body)
 
-    def test_missing_order_context_warns_with_the_event_label(self):
+    def test_missing_order_context_raises_with_the_event_label(self):
+        # S1/R1: dispatch still never raises into the caller, but the missing
+        # order is now an exception (logged ERROR), not a warning-plus-skip.
         for transition, event_type in TRANSITION_EVENTS.items():
             with self.subTest(transition=transition):
-                with self.assertLogs("common.notifications", level="WARNING") as logs:
+                with self.assertLogs("common.notifications", level="ERROR") as logs:
                     notifications.dispatch(event_type, {})
+                output = "\n".join(logs.output)
                 self.assertIn(
-                    f":dispatch {event_type}: missing order in context",
-                    "\n".join(logs.output),
+                    f"Notification dispatch failed for event {event_type}", output
+                )
+                self.assertIn(
+                    f"UnresolvableNotification: dispatch {event_type}: "
+                    "missing order in context",
+                    output,
                 )
                 self.assertEqual(len(mail.outbox), 0)
 

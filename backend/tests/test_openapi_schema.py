@@ -180,6 +180,7 @@ class OpenApiAccessTests(ApiTestCase):
                 res = client.get(url)
                 self.assertEqual(res.status_code, 200, res.content[:200])
                 csp = res.headers["Content-Security-Policy"]
+                self.assertNotIn("Content-Security-Policy-Report-Only", res.headers)
                 match = re.search(r"'nonce-([^']+)'", csp)
                 self.assertIsNotNone(match, csp)
                 response_nonce = match.group(1)

@@ -10,7 +10,7 @@ and views alike."""
 # ``Callable`` is a runtime import, not typing-only: it appears in the
 # module-level annotation below, evaluated at import. ``TYPE_CHECKING`` gates
 # the model reference so this module stays dependency-free.
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -120,6 +120,51 @@ def fulfilment_transition_allowed(old_fulfilment: str, new_fulfilment: str) -> b
     return new_fulfilment == old_fulfilment or new_fulfilment in (
         FULFILMENT_ALLOWED_TRANSITIONS.get(old_fulfilment, set())
     )
+
+
+# The parcel states that mean a parcel has left the store, as the fulfilment
+# aggregate reads them. The shipment vocabulary itself is owned by
+# shipping.models; this is the fulfilment READING of it, and a shipping test
+# pins the two together so a new parcel state cannot silently drop out.
+# ``exception`` is deliberately absent: it can precede dispatch (a label that
+# never left) and is not proof the parcel shipped, so it never counts toward
+# fulfilled on its own.
+PARCEL_DISPATCHED_OR_BEYOND = frozenset({"dispatched", "in_transit", "delivered"})
+
+
+def fulfilment_for_parcels(statuses: Iterable[str]) -> str:
+    """The fulfilment dimension an order's parcels imply, by dispatch count.
+
+    No parcel dispatched-or-beyond -> ``unfulfilled``; some but not all ->
+    ``partially_fulfilled``; every parcel -> ``fulfilled``. A split order is
+    therefore never reported fulfilled on its first dispatched parcel. Pure
+    over the given statuses: callers own the read, this owns the aggregate.
+    """
+    statuses = list(statuses)
+    dispatched = sum(1 for status in statuses if status in PARCEL_DISPATCHED_OR_BEYOND)
+    if not dispatched:
+        return "unfulfilled"
+    if dispatched == len(statuses):
+        return "fulfilled"
+    return "partially_fulfilled"
+
+
+# Rank of the fulfilment dimension, derived from the declared choices so the
+# never-regress merge and the edge table cannot disagree about the order.
+FULFILMENT_RANK = {
+    value: rank for rank, (value, _label) in enumerate(FULFILMENT_STATUS_CHOICES)
+}
+
+
+def max_fulfilment(current: str, proposed: str) -> str:
+    """The further-along of two fulfilment values: the dimension never regresses.
+
+    Parcel events arrive out of order (a returned parcel after a dispatched
+    sibling, a replay, a late label), and the save() edge guard refuses a
+    backwards move, so the aggregate is merged with the stored value by rank
+    rather than written raw.
+    """
+    return max((current, proposed), key=lambda value: FULFILMENT_RANK.get(value, -1))
 
 
 # COD needs a marker on the order so the machine can branch its preconditions;
@@ -305,6 +350,67 @@ STATUS_EVENT_TRIGGERS = [
     (TRIGGER_PAYMENT_FAILED, "Payment verification failed"),
     (TRIGGER_PAYMENT_WEBHOOK, "Payment webhook"),
 ]
+
+# Joint dimension guard: the (status, dimension value) pairs NO writer
+# produces, refused at save() even when each dimension's own edge is legal on
+# its own. Deliberately NOT LEGACY_STATUS_DIMENSIONS: that mapping is the 0012
+# migration's reading, and several real states disagree with it by design - a
+# held capture is pending+captured, a refunded shipment is delivered+refunded,
+# COD runs confirmed+cod_pending, and an RTO lands delivered+cod_refused. Only
+# combos every existing writer already refuses are listed, so the guard can
+# never invent a refusal the writers do not already make.
+JOINT_GUARD_RULES = {
+    "cancelled": (
+        (
+            "payment_status",
+            CAPTURED_MONEY_PAYMENT_STATUSES,
+            "captured money is still held; refund it before cancelling",
+        ),
+        (
+            "fulfilment_status",
+            frozenset({"partially_fulfilled", "fulfilled"}),
+            "a cancelled order cannot be fulfilled",
+        ),
+    ),
+}
+
+
+def joint_guard_failures(status, payment_status, fulfilment_status, stored=None):
+    """Every NEW joint-combination reason for proposing this tuple.
+
+    Each dimension's edge table says a move is legal on its own; this says the
+    resulting tuple is not a state any writer produces. Empty list = clear.
+
+    ``stored`` is the persisted ``(status, payment_status, fulfilment_status)``
+    when there is one: a violation the row ALREADY had is not new, so a legacy
+    row can still take a legal step WITHIN a forbidden combo - a partial refund
+    on a cancelled order moves ``captured`` -> ``partially_refunded``, both
+    "captured money", and must settle because the gateway already moved the
+    money - while every move that ADDS a violation is refused.
+    """
+    proposed = {
+        "payment_status": payment_status,
+        "fulfilment_status": fulfilment_status,
+    }
+    already_violated = set()
+    if stored is not None:
+        stored_status, stored_payment, stored_fulfilment = stored
+        persisted = {
+            "payment_status": stored_payment,
+            "fulfilment_status": stored_fulfilment,
+        }
+        already_violated = {
+            (stored_status, dimension)
+            for dimension, forbidden, _ in JOINT_GUARD_RULES.get(stored_status, ())
+            if persisted[dimension] in forbidden
+        }
+    failures = []
+    for dimension, forbidden, reason in JOINT_GUARD_RULES.get(status, ()):
+        value = proposed[dimension]
+        if value in forbidden and (status, dimension) not in already_violated:
+            failures.append(f"{dimension} is '{value}' ({reason})")
+    return failures
+
 
 # The names the payment gateway sends in its event header. An event outside
 # this vocabulary is still RECORDED (the trail must never discard a delivery the

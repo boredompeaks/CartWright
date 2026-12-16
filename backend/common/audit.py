@@ -64,10 +64,15 @@ def log_api_action(request, obj, action_flag, change_message):
     """Record one privileged staff write performed through the API.
 
     For a deletion, call before the delete: the collector clears the instance pk
-    afterwards. ``request.user`` is always authenticated staff here.
+    afterwards. Staff surfaces pass an authenticated user; actorless system
+    callers (reconcile command, held-capture auto-refund) pass ``user=None`` and
+    are a no-op here - their trail is the call site's AuditEvent mirror.
     """
+    actor = getattr(request, "user", None)
+    if actor is None or actor.pk is None:
+        return None
     return LogEntry.objects.log_actions(
-        request.user.pk,
+        actor.pk,
         [obj],
         action_flag,
         change_message=change_message,
