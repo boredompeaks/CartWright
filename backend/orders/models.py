@@ -1,3 +1,4 @@
+import copy
 import hashlib
 from datetime import timedelta
 from decimal import Decimal
@@ -25,7 +26,9 @@ from .state import (
     STATUS_EVENT_TRIGGERS,
     WEBHOOK_EVENT_CAPTURED,
     fulfilment_transition_allowed,
+    joint_guard_failures,
     payment_transition_allowed,
+    precondition_failures,
     register_transition_preconditions,
     transition_allowed,
 )
@@ -579,7 +582,8 @@ class Order(models.Model):
                     "update_fields including the field(s) to persist them"
                 )
         # Edge guard (#66 slice): only a column this save actually writes is
-        # checked; create/self-transition pass, preconditions stay writer-side.
+        # checked; create/self-transition pass. Preconditions run here too on
+        # a real status change (writers keep their own pre-checks).
         # A full save strips payment_status below, so it counts as written
         # only when explicitly listed in update_fields; status and
         # fulfilment_status are written by a full save, so an absent
@@ -643,6 +647,59 @@ class Order(models.Model):
                         f"Order #{self.pk} cannot move fulfilment_status from "
                         f"'{stored_fulfilment}' to '{self.fulfilment_status}'."
                     )
+                # The EFFECTIVE proposed tuple: a written column reads from
+                # memory, an unwritten one from the stored row (a full save
+                # strips payment_status, so it counts only when listed).
+                effective_status = self.status if _status_written else stored_status
+                effective_payment = (
+                    self.payment_status if _payment_written else stored_payment
+                )
+                effective_fulfilment = (
+                    self.fulfilment_status if _fulfilment_written else stored_fulfilment
+                )
+                # Preconditions run only on a real status change, against the
+                # PROPOSED row: a capture that confirms in the same save is
+                # judged as confirmed, never as the held pending shape it is
+                # leaving. Writers pre-check and keep their own envelopes;
+                # this is the backstop for saves that bypass them.
+                if effective_status != stored_status:
+                    proposed = copy.copy(self)
+                    proposed.status = effective_status
+                    proposed.payment_status = effective_payment
+                    proposed.fulfilment_status = effective_fulfilment
+                    # payment_method is not lifecycle, but the COD branch of
+                    # the shipped checks reads it: trust memory only when the
+                    # save writes it, else the stored row.
+                    if update_fields is None or "payment_method" in update_fields:
+                        proposed.payment_method = self.payment_method
+                    else:
+                        proposed.payment_method = stored_method
+                    failures = precondition_failures(proposed, effective_status)
+                    if failures:
+                        raise ValueError(
+                            f"Order #{self.pk} cannot move status to "
+                            f"'{effective_status}': " + "; ".join(failures) + "."
+                        )
+                # Joint guard on the effective tuple, and only when this save
+                # CHANGES it: an unrelated edit of a legacy row already sitting
+                # in a forbidden combo must keep saving (no new false
+                # rejections), while every move INTO one is refused.
+                if (
+                    effective_status,
+                    effective_payment,
+                    effective_fulfilment,
+                ) != (stored_status, stored_payment, stored_fulfilment):
+                    joint_failures = joint_guard_failures(
+                        effective_status,
+                        effective_payment,
+                        effective_fulfilment,
+                        stored=(stored_status, stored_payment, stored_fulfilment),
+                    )
+                    if joint_failures:
+                        raise ValueError(
+                            f"Order #{self.pk} cannot be "
+                            f"'{effective_status}': " + "; ".join(joint_failures) + "."
+                        )
         status_is_written = update_fields is None or "status" in update_fields
         if self.pk is not None and status_is_written:
             previous_status = (
@@ -871,10 +928,23 @@ def _require_items_to_ship(order):
     return []
 
 
+def _require_no_queued_capture(order):
+    """A recorded-but-unapplied capture is charged money with no refund path
+    yet; cancelling now would strand it (#166). The cancel writers answer 409
+    first - this is the save-level backstop for saves that bypass them."""
+    if order.has_queued_capture():
+        return [
+            "a captured payment is queued against this order and has not "
+            "been applied yet"
+        ]
+    return []
+
+
 register_transition_preconditions("confirmed", _require_not_held_for_refund)
 register_transition_preconditions(
     "shipped", _require_captured_payment, _require_items_to_ship
 )
+register_transition_preconditions("cancelled", _require_no_queued_capture)
 
 
 class OrderStatusEvent(models.Model):
