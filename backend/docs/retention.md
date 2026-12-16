@@ -30,7 +30,10 @@ why:
 
 Not collected: legal name, date of birth, gender, profile photo,
 third-party identifiers, marketing preferences (no marketing surface
-exists), device fingerprints. No analytics beacons run.
+exists), device fingerprints. No marketing/advertising analytics beacons
+run. (The license telemetry beat — aggregate license metrics only, no
+customer data — is a separate mechanism documented in its own subsection
+below and in `docs/telemetry.md`.)
 
 ### saved delivery addresses (`accounts.Address`)
 
@@ -74,6 +77,58 @@ financial record.
 | `LogEntry` (Django admin) | Privileged-action trail (SPEC-7-01): which staff member changed which row. | Append-only. | Staff accounts are not customer erasure subjects; customer users never write LogEntry rows. |
 | App/log output (`common.audit` logger, SPEC-7-02) | Ops observability of the business trail. | Deployment log rotation policy. | See the [R-17.32] decision below. |
 
+### license telemetry beat aggregates (telemetry contract v1)
+
+For versions implementing telemetry v1 (this feature branch's contract;
+see `docs/telemetry.md` and `../../contracts/telemetry-v1.json`), the
+application sends the license telemetry beat described there. The
+receiving Worker is a separate repo/service on a feature branch and is
+**not live until deployed and configured** — the client's default endpoint
+(`https://telemetry.cartwright.invalid/v1/beats`) is a `.invalid`
+placeholder — so receiver-side retention below is the specified design
+once deployed, not current production processing. This is
+**not** stored commerce data and **not** marketing analytics: it is a
+12-leaf-field aggregate JSON object
+(`schema_v`, `lic_id`, `deployment_id`, `period`, `currency`,
+`metrics.gmv_exact_reported` in integer paise,
+`metrics.orders_exact_reported`, `metrics.active_nodes`,
+`state.status`, `state.breaches`, `state.app_version`,
+`state.uptime_hours`) on a 6-hour ±30-minute due cadence checked on a
+≤5-minute tick (settings `CELERY_BEAT_TELEMETRY_SECONDS=21600`,
+`CELERY_BEAT_TELEMETRY_CHECK_SECONDS=300` — so there is no hard ≤6.5h
+absolute bound on an individual send), with a 5s timeout and silent
+offline-first failure.
+
+| Field class | Purpose | Retention | Erasure |
+|---|---|---|---|
+| Local telemetry outbox rows (store database, not the receiver) | Queued beat payloads awaiting send/retry: **one row per deployment/period** (re-enqueue updates the existing row with the freshest payload). Same 12 aggregate fields; no customer data. | Pending rows retained until sent/dead; **terminal (`sent`/`dead`) rows purged after 30 days**. This local 30-day purge is distinct from receiver retention (next rows). | Purged automatically on the 30-day terminal-row sweep; customer erasure neither creates nor deletes outbox rows (no customer data present). |
+| Monthly aggregates (`gmv_exact_reported` paise, `orders_exact_reported`, `active_nodes`) | Free-tier limit verification (INR 2,00,000 / 500 orders / 1 storefront), paid-token entitlement metering, studio billing insight, deployment-seat counting. Under `strict_privacy` (live paid token only; the free fallback **and** an expired token's fallback always report exact figures), GMV/orders are rounded (nearest Rs 10,000 / 100 orders) **before** sending. | Designed to be stored by the receiving Worker (separate repo, not live until deployed) as monthly aggregates for a **24-month product target pending counsel confirmation** from period-month end, then deleted. Not stored in the store database. | No customer data exists in a beat to erase: customer erasure (`erase_account`) neither creates nor deletes beats, and no beat field can be tied to a customer. Deployment-level aggregate deletion follows license termination / a licensor-side request for that `lic_id`/`deployment_id`. |
+| `lic_id` / `deployment_id` | Pseudonymous license/deployment linkage so monthly aggregates can be verified and seats counted. | Same 24-month product target (pending counsel) as the aggregates they key, once the receiver is deployed. | As above — deployment-level, not per-customer (no customer identifier is present). |
+| `state.*` (`status`, `breaches`, `app_version`, `uptime_hours`) | Compliance state and basic liveness for license verification. | Same 24-month product target (pending counsel). | As above. |
+
+Explicitly **not collected or sent** by the beat: customer/staff names,
+usernames, emails, phone numbers, addresses, order/payment identifiers,
+store URLs/hostnames, IP addresses, request/IP headers, user agents, or
+any credential. The receiving Worker (separate repo, not live until
+deployed) is specified not to read or store IP headers for the beat; the
+Cloudflare edge-transient caveat (the network may transiently process the
+connection IP to route TLS, outside the application's control) is
+documented in `docs/telemetry.md`.
+
+**Distinct from Sentry (opt-in error tracking).** Sentry is a separate
+system: it is imported and initialised only when the operator sets
+`SENTRY_DSN` (unset = SDK never imported, nothing sent), reports exception
+events rather than license aggregates, carries its own scrubbing
+(`send_default_pii=False`, `before_send` filtering), and its retention is
+the operator's Sentry project policy. Telemetry-v1 retention above governs
+the Worker-side beat aggregates (24-month product target pending counsel,
+once deployed) and the distinct local outbox purge (30 days, terminal
+rows); neither describes nor alters Sentry retention, and Sentry
+enablement neither enables nor satisfies the telemetry beat. The free-tier telemetry condition is a license term for
+versions distributed under the amended BSL Additional Use Grant (see
+`LICENSE` / `docs/licensing-telemetry-checklist.md`), not an operator
+analytics toggle.
+
 ## Retention & deletion policies (R-17.31)
 
 1. **Authentication state**: verification/reset tokens are purpose-bound
@@ -97,6 +152,16 @@ financial record.
    updates are allowed. Erasure never deletes the account row, so
    `AuditEvent.actor` keeps naming the retained tombstone rather than a
    live person; `SET_NULL` applies only if a user row is finally deleted.
+5. **Telemetry beat aggregates** (telemetry v1, above) are designed to be
+   retained by the receiving Worker (separate repo, not live until
+   deployed/configured) for a **24-month product target pending counsel
+   confirmation** from period-month end and then deleted. The
+   deployment-local outbox is separate: one row per deployment/period,
+   with terminal (`sent`/`dead`) rows **purged after 30 days**. Neither
+   store contains customer personal data, so the account/order erasure
+   paths above neither need nor perform any beat deletion; opt-in Sentry
+   event retention is the operator's Sentry project policy, not these
+   telemetry periods.
 
 ## Deletion-request flow & the SPEC-6-10 boundary (R-17.33)
 
