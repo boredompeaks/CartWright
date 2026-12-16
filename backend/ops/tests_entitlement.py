@@ -9,13 +9,17 @@ wiring-integrity failure side effects.
 
 import base64
 import json
-from datetime import timedelta
+from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import (
     SimpleTestCase,
     TestCase,
@@ -338,6 +342,27 @@ class PureHelperTests(SimpleTestCase):
             with self.assertRaises((ValueError, TypeError)):
                 ent.load_public_key(bad)
 
+    def test_parse_period_variants_and_errors(self):
+        self.assertEqual(ent.parse_period("2026-12")[0], "2026-12")
+        self.assertEqual(ent.parse_period("2026-12")[2].year, 2027)
+        self.assertEqual(ent.parse_period((2026, 3))[0], "2026-03")
+        self.assertEqual(
+            ent.parse_period(
+                datetime(2026, 5, 9, tzinfo=timezone.get_current_timezone())
+            )[0],
+            "2026-05",
+        )
+
+        self.assertEqual(ent.parse_period(date(2026, 6, 1))[0], "2026-06")
+        for bad in ("2026-13", "nope", (2026, 13), 42):
+            with self.assertRaises(ValueError):
+                ent.parse_period(bad)
+
+    def test_decimal_to_minor_units_clamps_and_rounds(self):
+        self.assertEqual(ent.decimal_to_minor_units(Decimal("-5.00")), 0)
+        self.assertEqual(ent.decimal_to_minor_units(Decimal("1.005")), 101)
+        self.assertEqual(ent.decimal_to_minor_units("2.50"), 250)
+
     def test_compute_deployment_id_nonhex_salt_and_bytes_msg(self):
         digest = ent.compute_deployment_id("not-hex-salt", b"\x01\x02")
         self.assertRegex(digest, r"^[0-9a-f]{64}$")
@@ -597,6 +622,133 @@ class RestackS2APolicyTests(LicenseOverrideMixin, TestCase):
         self.assertEqual(proc.stdout.strip().splitlines()[-1], raw)
 
 
+class CurrencyRateCommandTests(TestCase):
+    URL = "https://rates.example/v1/latest"
+
+    def _response(self, payload):
+        body = json.dumps(payload).encode()
+
+        def iter_content(chunk_size=None):
+            return iter([body])
+
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            iter_content=iter_content,
+            close=lambda: None,
+            json=lambda: payload,
+        )
+
+    def _run(self, payload):
+        from ops.management.commands import refresh_currency_rates as refresh
+
+        with mock.patch.object(
+            refresh.requests, "get", return_value=self._response(payload)
+        ) as get:
+            call_command("refresh_currency_rates", url=self.URL)
+        return get
+
+    def test_refresh_writes_rate_with_source_and_timestamp(self):
+        from ops.models import CurrencyRate
+
+        get = self._run(
+            {
+                "base": "INR",
+                "as_of": "2026-12-16T00:00:00Z",
+                "rates": {"INR": 1, "USD": "83.25"},
+            }
+        )
+        get.assert_called_once()
+        row = CurrencyRate.objects.get(currency="USD")
+        self.assertEqual(row.rate_to_inr, Decimal("83.25"))
+        self.assertEqual(row.source, self.URL)
+        self.assertEqual(row.as_of.isoformat(), "2026-12-16T00:00:00+00:00")
+
+    def test_bad_payload_writes_nothing(self):
+        from ops.models import CurrencyRate
+
+        payloads = (
+            {"base": "USD", "as_of": "2026-12-16T00:00:00Z", "rates": {"USD": 83}},
+            {"base": "INR", "rates": {"USD": 83}},
+            {"base": "INR", "as_of": "2026-12-16T00:00:00Z", "rates": {"USD": 0}},
+            {"base": "INR", "as_of": "2026-12-16T00:00:00Z", "rates": {"USD": -1}},
+            {"base": "INR", "as_of": "2026-12-16T00:00:00Z", "rates": {"USD": "abc"}},
+            {"base": "INR", "as_of": "2026-12-16T00:00:00Z", "rates": {}},
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                with self.assertRaises(CommandError):
+                    self._run(payload)
+                self.assertFalse(CurrencyRate.objects.exists())
+
+    def test_oversized_source_body_is_refused_before_parsing(self):
+        # PR332: the source body is streamed with a hard byte cap, never read
+        # whole into memory. A response that has already exceeded the cap is
+        # refused even though its json() would parse.
+        from ops.management.commands import refresh_currency_rates as refresh
+        from ops.models import CurrencyRate
+
+        class HugeResponse:
+            def __init__(self):
+                self.json_called = False
+
+            def raise_for_status(self):
+                pass
+
+            def iter_content(self, chunk_size=8192):
+                # Two megabytes: well past any sane cap for a handful of quotes.
+                remaining = 2 * 1024 * 1024
+                while remaining > 0:
+                    chunk = b"x" * min(chunk_size, remaining)
+                    remaining -= len(chunk)
+                    yield chunk
+
+            def json(self):
+                self.json_called = True
+                return {
+                    "base": "INR",
+                    "as_of": "2026-12-16T00:00:00Z",
+                    "rates": {"USD": 83},
+                }
+
+            def close(self):
+                pass
+
+        huge = HugeResponse()
+        with mock.patch.object(refresh.requests, "get", return_value=huge):
+            with self.assertRaises(CommandError):
+                call_command("refresh_currency_rates", url=self.URL)
+        self.assertFalse(huge.json_called)
+        self.assertFalse(CurrencyRate.objects.exists())
+
+    def test_unstorable_later_rate_leaves_every_row_untouched(self):
+        # PR332: a payload that is valid until one rate overflows the column
+        # must not leave a mix of old and new quotes behind.
+        from ops.models import CurrencyRate
+
+        existing = CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("83.25"),
+            as_of=timezone.now(),
+            source="old",
+        )
+        payload = {
+            "base": "INR",
+            "as_of": "2026-12-16T00:00:00Z",
+            "rates": {"EUR": "90.10", "USD": "10000000000"},
+        }
+        with self.assertRaises(CommandError):
+            self._run(payload)
+        existing.refresh_from_db()
+        self.assertEqual(existing.rate_to_inr, Decimal("83.25"))
+        self.assertEqual(existing.source, "old")
+        self.assertFalse(CurrencyRate.objects.filter(currency="EUR").exists())
+
+    def test_unconfigured_source_is_a_command_error(self):
+        with override_settings(CURRENCY_RATE_SOURCE_URL=""):
+            with self.assertRaises(CommandError):
+                call_command("refresh_currency_rates")
+
+
 class SeatNoticeTests(LicenseOverrideMixin, TestCase):
     def setUp(self):
         SeatOverageNotice.objects.all().delete()
@@ -670,6 +822,7 @@ class SeatNoticeTests(LicenseOverrideMixin, TestCase):
     def test_explicit_empty_seat_key_is_missing_not_licence_fallback(self):
         # Simulate a boot where a seat key WAS configured (baselines),
         # then both seat settings are explicitly emptied at runtime.
+        from unittest import mock
 
         notice = make_notice()
         sig = sign_seat_notice(PRIVATE, notice)

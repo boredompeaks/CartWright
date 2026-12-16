@@ -244,3 +244,27 @@ class SeatOverageNotice(models.Model):
 
     def __str__(self):
         return "Seat overage notice"
+
+
+class CurrencyRate(models.Model):
+    """INR conversion rate for one currency, with its source timestamp.
+
+    Refreshed by ``manage.py refresh_currency_rates`` from the configured
+    live source; entitlement metering refuses to run without a fresh,
+    positive rate (see ``ops.currency``), so a missing row can never meter
+    zero GMV as compliant. Money configuration, never customer data.
+    """
+
+    currency = models.CharField(max_length=3, unique=True)
+    # INR per ONE major unit of `currency` (e.g. 83.25 for USD).
+    rate_to_inr = models.DecimalField(max_digits=20, decimal_places=10)
+    as_of = models.DateTimeField()
+    source = models.CharField(max_length=128, blank=True, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Currency rate"
+        verbose_name_plural = "Currency rates"
+
+    def __str__(self):
+        return f"{self.currency} -> INR {self.rate_to_inr} (as of {self.as_of})"
