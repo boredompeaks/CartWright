@@ -81,8 +81,8 @@ it over the whole corpus and also trends comment/doc volume.
 
 | Workflow | What it runs |
 |---|---|
-| `backend-tests` | Django check, migration drift, OpenAPI drift, the PostgreSQL suite behind coverage 90 and the certified failure set, doc-claims, changelog figures, `scripts/tests`, ruff check + format, pre-commit, scoped mypy, pip-audit (high/critical) |
-| `release-level` | the PR body's `Release-Level:` footer: present, valid, at or above the path floor; `major` needs the owner's `semver:major-approved` label |
+| `backend-tests` | Django check, migration drift, OpenAPI drift, the PostgreSQL suite behind coverage 90 and the certified failure set, doc-claims, changelog figures, `scripts/tests`, ruff check + format, pre-commit, mypy (scope from `backend/pyproject.toml`), pip-audit (high/critical) |
+| `release-level` | the PR body's `Release-Level:` footer: present, one of `none`/`patch`/`minor`/`major`, at or above the path floor; `major` needs the owner's `semver:major-approved` label |
 | `secret-scan` | gitleaks on pushes and pull requests |
 | `ghcr-publish` | backend image build on backend-relevant pushes and PRs to the long-lived branches; publishes only from pushes |
 | `frontend-tests` | vitest and the production build; playwright only when `E2E_ENABLED` is set |
@@ -92,6 +92,20 @@ branch (`spec-comp`, `feat/add-frontend`, `main` by default), a green
 `secret-scan` on the same commit, and `DEPLOY_ENABLED` set. `release` builds
 and publishes the image from a `v*.*.*` tag. The scheduled workflows
 (`doc-claims-nightly`, `sqlite-nightly`, `mutation-weekly`) are never PR gates.
+
+## Type checking (mypy)
+
+The mypy scope is `[tool.mypy]` `files=` in `backend/pyproject.toml`; CI runs
+bare `mypy` from `backend/`, so run the same locally. A path argument on the
+command line is not how you widen it - edit `files=` so the gate and your run
+cannot diverge.
+
+The scope grows through a ratchet: a module enters the `disallow_untyped_defs`
+override list only when it is **fully annotated** and **base-clean** (zero
+errors under the current scope and flags). Adding it then cannot introduce a
+new error - it only locks in annotations the module already has - and entries
+are removed only by an explicit ratchet-release diff. Never pre-populate the
+list; annotate the module first.
 
 ## Changelog
 

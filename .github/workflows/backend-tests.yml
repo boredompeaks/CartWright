@@ -551,19 +551,12 @@ jobs:
       # The step name is QUOTED because it contains a colon; unquoted it becomes
       # a YAML mapping, the file stops parsing, and GitHub rejects the push so
       # every gate silently stops existing.
-      - name: "mypy (scoped: common/ + money-path orders)"
+      # Scope is backend/pyproject.toml [tool.mypy] files= -- bare `mypy` here
+      # is deliberate (#87): a path argument in this step would be a second
+      # source of truth that local runs do not see.
+      - name: "mypy (scope from backend/pyproject.toml)"
         if: steps.changes.outputs.real == 'true'
-        run: |
-          mypy common/ orders/state.py orders/refunds.py orders/webhooks.py \
-            orders/inventory.py orders/provider.py orders/returns.py \
-            orders/lifecycle.py orders/events.py orders/access.py \
-            orders/maintenance.py orders/tasks.py orders/replay.py \
-            orders/held_auto_refund.py orders/checks.py orders/models.py \
-            orders/serializers.py orders/urls.py orders/views/payment.py \
-            orders/views/checkout.py orders/views/refund.py \
-            orders/views/returns.py orders/views/order.py \
-            orders/views/guest_claim.py orders/views/admin.py \
-            shipping/pricing.py
+        run: mypy
 
       # Fails on CRITICAL/HIGH only; moderate/low print and never block.
       # pip-audit carries NO severity in any format, so severity is resolved per
