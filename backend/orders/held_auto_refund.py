@@ -302,12 +302,16 @@ def execute_held_capture_refund(order_pk, gateway_payment_id):
                     # and narrow the row to the proven balance first.
                     from .inventory import with_deadlock_retries
 
-                    with_deadlock_retries(
+                    narrowed = with_deadlock_retries(
                         _narrow_refused_intent,
                         refund.pk,
                         order_pk,
                         gateway_payment_id,
                     )
+                    if not narrowed:
+                        # A competing reservation makes the balance
+                        # unprovable; the sweep re-enqueues this row.
+                        return
                 # #179/#189: verify at the provider, then reopen/settle the
                 # same row — never a blind second attempt.
                 issue_refund(
@@ -371,6 +375,13 @@ def _narrow_refused_intent(refund_pk, order_pk, gateway_payment_id):
     The row-derived provider key is unchanged: it never settled a refund,
     and if the provider did remember the attempt it returns that refund
     instead of paying twice.
+
+    Returns False when another refund reservation is still live: its webhook
+    echo can already sit in ``refunded_total`` while the reservation it
+    echoes still deducts again, so ``refundable_remaining`` would under-size
+    this retry and a settled retry strands the remainder (Devin #299 short
+    refund). The row stays FAILED and the 60s sweep re-runs this once the
+    competing reservation settles.
     """
     # Local import: this module is imported by webhooks' dependency chain.
     from common.models import AuditEvent
@@ -386,10 +397,25 @@ def _narrow_refused_intent(refund_pk, order_pk, gateway_payment_id):
             refund.status != Refund.Status.FAILED
             or refund.failure_code != Refund.FailureCode.PROVIDER_REFUSED
         ):
-            return
+            return True
+        now = timezone.now()
+        competing = (
+            Refund.objects.filter(order=order, status=Refund.Status.PENDING)
+            .exclude(pk=refund.pk)
+            .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
+            .exists()
+        )
+        if competing:
+            logger.info(
+                "Held-capture narrowing deferred for order %s (payment %s): "
+                "another refund reservation is still live; the sweep retries.",
+                order_pk,
+                gateway_payment_id,
+            )
+            return False
         remaining = order.refundable_remaining
         if remaining <= 0 or quantize_money(refund.amount) <= remaining:
-            return
+            return True
         previous = refund.amount
         refund.amount = remaining
         refund.save(update_fields=["amount"])
@@ -404,6 +430,7 @@ def _narrow_refused_intent(refund_pk, order_pk, gateway_payment_id):
                 "reason": "provider_refused_oversized",
             },
         )
+        return True
 
 
 def _heal_missing_held_intents():

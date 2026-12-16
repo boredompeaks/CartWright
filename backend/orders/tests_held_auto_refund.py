@@ -853,6 +853,69 @@ class HeldAutoRefundTests(WebhookTestCase):
         audit = AuditEvent.objects.get(event_type="payment.held_refund_narrowed")
         self.assertEqual(audit.detail["narrowed_amount"], "900.50")
 
+    def test_narrowing_defers_while_another_refund_reservation_is_live(self):
+        # Devin #299 short refund: a staff refund's webhook echo can be booked
+        # while its own reservation is still pending, so the raw remaining
+        # deducts that money twice. The refused held retry must wait for the
+        # reservation to settle instead of sending a short amount.
+        from common.models import AuditEvent
+
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        echo = Refund.objects.create(
+            order=order,
+            amount=Decimal("200.00"),
+            reason="Staff echo",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_STAFFECHO",
+        )
+        staff = Refund.objects.create(
+            order=order,
+            amount=Decimal("200.00"),
+            reason="Staff attempt",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=timezone.now() + timedelta(minutes=5),
+            idempotency_key="staff-live-reservation",
+        )
+        intent = Refund.objects.create(
+            order=order,
+            amount=Decimal("1200.50"),
+            reason="Held capture auto-refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.PROVIDER_REFUSED,
+            idempotency_key=f"held-capture-{order.pk}-pay_TEST9",
+        )
+
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            self._drain(order.pk)
+
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, Refund.Status.FAILED)
+        self.assertEqual(intent.amount, Decimal("1200.50"))
+        self.assertEqual(CountingAdapter.create_calls(), [])
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type="payment.held_refund_narrowed"
+            ).exists()
+        )
+
+        # The staff attempt settles: the echo folds into it (one money), the
+        # reservation is gone. The next drain sizes from the true balance.
+        echo.delete()
+        Refund.objects.filter(pk=staff.pk).update(
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_STAFFECHO",
+            reserved_until=None,
+        )
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            self._drain(order.pk)
+
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, Refund.Status.PROCESSED)
+        self.assertEqual(CountingAdapter.create_calls()[0][2], 100050)
+
     def test_narrowing_skips_a_failed_row_with_another_failure_code(self):
         # Only a definitive provider refusal is safe to resize.
         from common.models import AuditEvent
