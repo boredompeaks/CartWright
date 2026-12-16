@@ -35,9 +35,39 @@ from products.models import Product
 from shipping.pricing import shipping_configured
 
 from .alerts import _recipients, notify_low_stock, notify_out_of_stock
+from .entitlement import (
+    ComplianceIntegrityError,
+    KpiAndEntitlementContext,
+    build_monthly_kpi_context,
+)
 from .models import SiteSettings
 
 logger = logging.getLogger(__name__)
+
+__all__ = [
+    "ComplianceIntegrityError",
+    "KpiAndEntitlementContext",
+    "REVENUE_STATUSES",
+    "check_stock_alerts",
+    "get_health",
+    "get_monthly_kpi_summary",
+    "get_sales_series",
+    "get_stats",
+    "sellable_queryset",
+]
+
+
+def get_monthly_kpi_summary(period=None, *, now=None):
+    """Monthly exact GMV/orders plus the entitlement context for ``period``.
+
+    GMV metering (see ``ops.entitlement.compute_monthly_metered``): paid
+    orders (``REVENUE_STATUSES``) by created_at, net of PROCESSED refunds
+    per :func:`_net_paid_orders`, clamped >= 0, each contribution capped
+    at the effective ``max_order_gmv``; monthly totals are integer minor
+    units. Raises :class:`ComplianceIntegrityError` when the required
+    entitlement wiring was locally removed — this is a non-core KPI flow.
+    """
+    return build_monthly_kpi_context(period, now=now, _assert_integrity=True)
 
 
 def sellable_queryset():

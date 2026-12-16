@@ -42,6 +42,20 @@
     </div>
 
     <div class="module" style="padding: 14px; margin-bottom: 24px;">
+      <h2 style="margin: 0 0 8px 0; font-size: 14px;">License &amp; monthly usage ({{ kpi_context.period }})</h2>
+      {% if entitlement.integrity_failed %}<p style="margin: 4px 0; font-size: 12px; color: #b71c1c;"><strong>Compliance integrity alarm:</strong> entitlement wiring integrity failed — non-core features are locked (mask 0x01) until the wiring is restored.</p>{% endif %}
+      <p style="margin: 4px 0; font-size: 12px;">
+        Tier <strong>{{ entitlement.tier }}</strong> · licence <code>{{ entitlement.lic_id }}</code> ·
+        status <strong>{{ entitlement.status }}</strong> ·
+        metered GMV <strong>{{ kpi_context.exact_gmv }}</strong> minor units ·
+        paid orders <strong>{{ kpi_context.exact_orders }}</strong> ·
+        feature mask <code>{{ entitlement.feature_mask }}</code>
+        {% if entitlement.warning %}· <strong>warning:</strong> {{ entitlement.warnings|join:" " }}{% endif %}
+        {% if entitlement.breach_reasons %}· breaches: {{ entitlement.breach_reasons|join:", " }}{% endif %}
+      </p>
+    </div>
+
+    <div class="module" style="padding: 14px; margin-bottom: 24px;">
       <h2 style="margin: 0 0 8px 0; font-size: 14px;">Sales over time — Last {{ sales_series|length }} days</h2>
       {# Server-side chart: bars are plain divs sized from the real series. #}
       {# No JS, no external assets — the admin must work offline. The figure #}

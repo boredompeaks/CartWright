@@ -10,7 +10,11 @@ from django.core.exceptions import PermissionDenied
 from django.shortcuts import render
 from django.urls import NoReverseMatch, reverse
 
-from .permissions import get_user_roles, user_has_capability
+from .permissions import (
+    entitlement_allows_capability,
+    get_user_roles,
+    user_has_capability,
+)
 from .roles import CAPABILITY_ROLES, STAFF_ROLES
 
 
@@ -126,7 +130,14 @@ def onboarding(request):
     """Render the role-by-role onboarding page.
 
     ``staff_only`` is its only gate: the page contains no customer data or secrets.
+    Threads the fail-closed entitlement context so a breached (or
+    tampered) deployment sees staff management locked (0x04) instead of
+    silently offering it — without 500ing the RBAC page.
     """
+    from ops.entitlement import build_monthly_kpi_context_safe, record_serving_heartbeat
+
+    record_serving_heartbeat()
+    kpi_context = build_monthly_kpi_context_safe()
     surfaces = admin_surfaces()
     user_roles = get_user_roles(request.user)
     roles = [
@@ -146,5 +157,10 @@ def onboarding(request):
             "roles": roles,
             "surface_count": len(surfaces),
             "is_superuser": request.user.is_superuser,
+            "kpi_context": kpi_context,
+            "entitlement": kpi_context.entitlement,
+            "staff_management_locked": not entitlement_allows_capability(
+                "staff.manage", kpi_context.entitlement
+            ),
         },
     )

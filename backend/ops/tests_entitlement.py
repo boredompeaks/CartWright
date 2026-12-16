@@ -1,0 +1,1921 @@
+"""Entitlement + telemetry tests (ops.entitlement, fused into ops).
+
+Covers free/paid/studio/expired licensing, metering boundaries, feature
+mask semantics, deployment identity, serving-node heartbeats, checkout
+remaining untouched under breach, RBAC/export/bulk gating, telemetry
+payload/privacy/outbox behaviour, snapshot signing, seat notices and
+wiring-integrity failure side effects.
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+from datetime import datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+
+import jwt
+import requests
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from django.contrib import admin
+from django.contrib.auth.models import Group, User
+from django.contrib.messages.storage.fallback import FallbackStorage
+from django.core.exceptions import PermissionDenied
+from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
+from django.utils import timezone
+
+from common.permissions import user_may_assign_role
+from common.testing import ApiTestCase
+from ops import entitlement as ent
+from ops.models import (
+    DeploymentIdentity,
+    NodeHeartbeat,
+    SeatOverageNotice,
+    TelemetryOutbox,
+)
+from ops.services import get_monthly_kpi_summary
+from orders.models import Coupon, Order, Refund, RefundRequest
+from products.models import Product
+
+
+def _keypair():
+    private = Ed25519PrivateKey.generate()
+    priv_pem = private.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+    pub_pem = (
+        private.public_key()
+        .public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode()
+    )
+    return private, priv_pem, pub_pem
+
+
+PRIVATE, PRIV_PEM, PUB_PEM = _keypair()
+OTHER_PRIVATE, OTHER_PRIV_PEM, OTHER_PUB_PEM = _keypair()
+
+
+def mint_token(priv_pem=PRIV_PEM, **overrides):
+    now_ts = int(timezone.now().timestamp())
+    payload = {
+        "lic_id": "lic_test_1",
+        "tier": "single_brand",
+        "limits": {
+            "currency": "INR",
+            "max_monthly_gmv": 10**12,
+            "max_monthly_orders": 10**6,
+            "max_deployments": None,
+            "max_order_gmv": None,
+        },
+        "iat": now_ts - 60,
+        "exp": now_ts + 30 * 24 * 3600,
+    }
+    payload.update(overrides)
+    return jwt.encode(payload, priv_pem, algorithm="EdDSA")
+
+
+def b64url(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def sign_seat_notice(private, notice):
+    canonical = {
+        "active": notice["active"],
+        "allowed": notice["allowed"],
+        "deployment_id": notice["deployment_id"],
+        "exp": notice["exp"],
+        "iat": notice["iat"],
+        "lic_id": notice["lic_id"],
+        "over_cap": notice["over_cap"],
+        "v": 1,
+    }
+    text = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+    return b64url(private.sign(text.encode()))
+
+
+def make_notice(**overrides):
+    now_ts = int(timezone.now().timestamp())
+    notice = {
+        "v": 1,
+        "lic_id": "lic_test_1",
+        "deployment_id": ent.get_deployment_id(),
+        "active": 3,
+        "allowed": 1,
+        "over_cap": True,
+        "iat": now_ts - 10,
+        "exp": now_ts + 3600,
+    }
+    notice.update(overrides)
+    return notice
+
+
+class LicenseOverrideMixin:
+    def use_license(self, token, pub=PUB_PEM):
+        ctx = override_settings(
+            LICENSE_KEY=token,
+            LICENSE_PUBLIC_KEY=pub,
+            SEAT_OVERAGE_PUBLIC_KEY=pub,
+            SEAT_NOTICE_PUBLIC_KEY=pub,
+        )
+        ctx.enable()
+        self.addCleanup(ctx.disable)
+        return ctx
+
+
+class LicenseParsingTests(SimpleTestCase, LicenseOverrideMixin):
+    def test_missing_key_falls_back_to_free(self):
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            parsed = ent.parse_license()
+        self.assertEqual(parsed.lic_id, "free_bsl_community")
+        self.assertEqual(parsed.tier, "free")
+        self.assertEqual(
+            parsed.limits,
+            {
+                "currency": "INR",
+                "max_monthly_gmv": 20000000,
+                "max_monthly_orders": 500,
+                "max_deployments": 1,
+                "max_order_gmv": 500000,
+            },
+        )
+        self.assertFalse(parsed.is_paid)
+
+    def test_malformed_and_bad_signature_fall_back_to_free(self):
+        with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
+            self.assertEqual(ent.parse_license("not-a-jwt").tier, "free")
+            forged = mint_token(OTHER_PRIV_PEM)
+            self.assertEqual(ent.parse_license(forged).lic_id, "free_bsl_community")
+
+    def test_valid_paid_token(self):
+        token = mint_token()
+        with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
+            parsed = ent.parse_license(token)
+        self.assertTrue(parsed.is_paid)
+        self.assertEqual(parsed.lic_id, "lic_test_1")
+        self.assertEqual(parsed.tier, "single_brand")
+        self.assertEqual(parsed.limits["max_monthly_gmv"], 10**12)
+        self.assertIsNone(parsed.limits["max_deployments"])
+
+    def test_valid_token_with_raw_b64url_public_key(self):
+        raw = PRIVATE.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
+        token = mint_token()
+        with override_settings(LICENSE_PUBLIC_KEY=b64url(raw)):
+            self.assertTrue(ent.parse_license(token).is_paid)
+
+    def test_invalid_tier_falls_back(self):
+        token = mint_token(tier="platinum")
+        with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
+            self.assertEqual(ent.parse_license(token).tier, "free")
+
+    def test_studio_limits_normalized_to_null(self):
+        token = mint_token(
+            tier="studio",
+            limits={
+                "currency": "INR",
+                "max_monthly_gmv": 5,
+                "max_monthly_orders": 5,
+                "max_deployments": 5,
+                "max_order_gmv": 5,
+            },
+        )
+        with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
+            parsed = ent.parse_license(token)
+        self.assertEqual(parsed.tier, "studio")
+        self.assertIsNone(parsed.limits["max_monthly_gmv"])
+        self.assertIsNone(parsed.limits["max_order_gmv"])
+
+    def test_expired_valid_token_keeps_identity_free_limits(self):
+        past = int((timezone.now() - timedelta(days=1)).timestamp())
+        token = mint_token(iat=past - 3600, exp=past)
+        with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
+            parsed = ent.parse_license(token)
+        self.assertTrue(parsed.is_expired)
+        self.assertEqual(parsed.lic_id, "lic_test_1")
+        self.assertEqual(parsed.limits, ent.FREE_LIMITS)
+
+
+class ParserStrictnessTests(SimpleTestCase):
+    """Audit P0-1/C: fail-safe token shape — invalid NEVER becomes unlimited."""
+
+    def parse(self, token):
+        with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
+            return ent.parse_license(token)
+
+    def limits(self, **overrides):
+        base = {
+            "currency": "INR",
+            "max_monthly_gmv": 1000,
+            "max_monthly_orders": 10,
+            "max_deployments": 1,
+            "max_order_gmv": 500,
+        }
+        base.update(overrides)
+        return base
+
+    def test_limits_exact_shape_required(self):
+        missing = self.limits()
+        del missing["max_deployments"]
+        for bad_limits in (
+            missing,
+            self.limits(extra_cap=1),
+            self.limits(currency="inr"),
+            self.limits(currency="INR "),
+            self.limits(currency=123),
+            self.limits(max_monthly_gmv=True),
+            self.limits(max_monthly_gmv=1.5),
+            self.limits(max_monthly_gmv="1000"),
+            self.limits(max_monthly_gmv=-1),
+            "not-a-dict",
+            None,
+        ):
+            parsed = self.parse(mint_token(limits=bad_limits))
+            self.assertEqual(parsed.tier, "free", bad_limits)
+            self.assertEqual(parsed.limits, ent.FREE_LIMITS)
+
+    def test_explicit_null_is_the_only_unlimited(self):
+        parsed = self.parse(mint_token(limits=self.limits(max_monthly_gmv=None)))
+        self.assertTrue(parsed.is_paid)
+        self.assertIsNone(parsed.limits["max_monthly_gmv"])
+
+    def test_unknown_claims_rejected(self):
+        for extra in (
+            {"deployment_id": "a" * 64},
+            {"v": 1},
+            {"features": 31},
+            {"sub": "someone"},
+        ):
+            parsed = self.parse(mint_token(**extra))
+            self.assertEqual(parsed.tier, "free", extra)
+
+    def test_iat_exp_strictness(self):
+        now_ts = int(timezone.now().timestamp())
+        # Future iat beyond skew -> invalid (free), never paid.
+        self.assertEqual(self.parse(mint_token(iat=now_ts + 3600)).tier, "free")
+        # Within 60s skew -> valid paid.
+        self.assertEqual(self.parse(mint_token(iat=now_ts + 30)).tier, "single_brand")
+        # Correctly-signed expired token (exp > iat) -> EXPIRED path.
+        expired = self.parse(mint_token(iat=now_ts - 100, exp=now_ts - 50))
+        self.assertTrue(expired.is_expired)
+        self.assertEqual(expired.tier, "single_brand")
+        # exp <= iat -> invalid (free), not the expired path.
+        self.assertEqual(
+            self.parse(mint_token(iat=now_ts - 10, exp=now_ts - 20)).tier, "free"
+        )
+        # Bool exp -> invalid.
+        self.assertEqual(self.parse(mint_token(exp=True)).tier, "free")
+
+    def test_missing_iat_rejected(self):
+        now_ts = int(timezone.now().timestamp())
+        payload = {
+            "lic_id": "lic_test_1",
+            "tier": "single_brand",
+            "limits": self.limits(),
+            "exp": now_ts + 3600,
+        }
+        token = jwt.encode(payload, PRIV_PEM, algorithm="EdDSA")
+        self.assertEqual(self.parse(token).tier, "free")
+
+    def test_header_exact_keys_only(self):
+        base_payload = {
+            "lic_id": "lic_test_1",
+            "tier": "single_brand",
+            "limits": self.limits(),
+            "iat": int(timezone.now().timestamp()) - 10,
+            "exp": int(timezone.now().timestamp()) + 3600,
+        }
+        for headers in ({"kid": "abc"}, {"jku": "https://evil.example"}, {"x": "y"}):
+            token = jwt.encode(
+                base_payload, PRIV_PEM, algorithm="EdDSA", headers=headers
+            )
+            self.assertEqual(self.parse(token).tier, "free", headers)
+        good = jwt.encode(base_payload, PRIV_PEM, algorithm="EdDSA")
+        self.assertEqual(self.parse(good).tier, "single_brand")
+
+    def test_header_typ_and_alg_pinned(self):
+        token = jwt.encode(
+            {
+                "lic_id": "lic_test_1",
+                "tier": "single_brand",
+                "limits": self.limits(),
+                "iat": int(timezone.now().timestamp()) - 10,
+                "exp": int(timezone.now().timestamp()) + 3600,
+            },
+            PRIV_PEM,
+            algorithm="EdDSA",
+            headers={"typ": "NOTJWT"},
+        )
+        self.assertEqual(self.parse(token).tier, "free")
+
+    def test_expired_token_strict_privacy_off(self):
+        past = int((timezone.now() - timedelta(days=1)).timestamp())
+        parsed = self.parse(mint_token(iat=past - 3600, exp=past, strict_privacy=True))
+        self.assertTrue(parsed.is_expired)
+        self.assertFalse(parsed.strict_privacy)
+
+    def test_explicit_empty_license_public_key_is_not_embedded_fallback(self):
+        token = mint_token()
+        with override_settings(LICENSE_PUBLIC_KEY=""):
+            parsed = ent.parse_license(token)
+        self.assertEqual(parsed.tier, "free")
+
+
+class PureHelperTests(SimpleTestCase):
+    def test_load_public_key_shapes(self):
+        raw = PRIVATE.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
+        for candidate in (
+            PRIVATE.public_key(),
+            PRIV_PEM,
+            PUB_PEM,
+            PUB_PEM.encode(),
+            raw,
+            raw.hex(),
+            b64url(raw),
+        ):
+            self.assertIsNotNone(ent.load_public_key(candidate))
+        for bad in (None, "", "not-a-key", b"x" * 10, 12345):
+            with self.assertRaises((ValueError, TypeError)):
+                ent.load_public_key(bad)
+
+    def test_parse_period_variants_and_errors(self):
+        self.assertEqual(ent.parse_period("2026-12")[0], "2026-12")
+        self.assertEqual(ent.parse_period("2026-12")[2].year, 2027)
+        self.assertEqual(ent.parse_period((2026, 3))[0], "2026-03")
+        self.assertEqual(
+            ent.parse_period(
+                datetime(2026, 5, 9, tzinfo=timezone.get_current_timezone())
+            )[0],
+            "2026-05",
+        )
+        from datetime import date
+
+        self.assertEqual(ent.parse_period(date(2026, 6, 1))[0], "2026-06")
+        for bad in ("2026-13", "nope", (2026, 13), 42):
+            with self.assertRaises(ValueError):
+                ent.parse_period(bad)
+
+    def test_decimal_to_minor_units_clamps_and_rounds(self):
+        self.assertEqual(ent.decimal_to_minor_units(Decimal("-5.00")), 0)
+        self.assertEqual(ent.decimal_to_minor_units(Decimal("1.005")), 101)
+        self.assertEqual(ent.decimal_to_minor_units("2.50"), 250)
+
+    def test_compute_deployment_id_nonhex_salt_and_bytes_msg(self):
+        digest = ent.compute_deployment_id("not-hex-salt", b"\x01\x02")
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+    def test_feature_helpers(self):
+        compliant = ent.EntitlementContext(
+            lic_id="x", tier="free", status="COMPLIANT", feature_mask=0x1F
+        )
+        breached = ent.EntitlementContext(
+            lic_id="x", tier="free", status="BREACH_FREE_CAP", feature_mask=0x01
+        )
+        self.assertTrue(ent.feature_allowed(compliant, ent.FEATURE_EXPORTS))
+        self.assertFalse(ent.feature_allowed(breached, ent.FEATURE_EXPORTS))
+        self.assertIsNone(ent.bulk_limit(compliant))
+        self.assertEqual(ent.bulk_limit(breached), 1)
+        self.assertEqual(ent.throttle_pks(breached, [1, 2, 3]), ([1], True))
+        self.assertEqual(ent.throttle_pks(compliant, [1, 2]), ([1, 2], False))
+        self.assertTrue(
+            ent.date_range_blocked(
+                breached, datetime(2026, 1, 1), datetime(2026, 1, 20)
+            )
+        )
+        self.assertFalse(
+            ent.date_range_blocked(
+                compliant, datetime(2026, 1, 1), datetime(2026, 1, 20)
+            )
+        )
+        self.assertFalse(ent.date_range_blocked(breached, None, None))
+        with override_settings(
+            TELEMETRY_ENDPOINT_URL="https://telemetry.example.test/v1",
+            TELEMETRY_URL="https://telemetry.example.test/v1",
+        ):
+            self.assertTrue(ent.require_feature(compliant, ent.FEATURE_EXPORTS))
+            with self.assertRaises(ent.EntitlementBlocked):
+                ent.require_feature(breached, ent.FEATURE_EXPORTS)
+        response = ent.payment_required_response()
+        self.assertEqual(response.status_code, 402)
+
+    def test_seat_verify_rejects_bad_shapes(self):
+        self.assertIsNone(ent.verify_seat_overage_notice("nope", "sig"))
+        self.assertIsNone(ent.verify_seat_overage_notice({}, None))
+        self.assertIsNone(ent.verify_seat_overage_notice({"v": 2}, "sig"))
+        self.assertIsNone(
+            ent.verify_seat_overage_notice(make_notice(), "!!!not-b64!!!")
+        )
+        notice = make_notice(lic_id="other")
+        sig = sign_seat_notice(PRIVATE, notice)
+        self.assertIsNone(
+            ent.verify_seat_overage_notice(notice, sig, expected_lic_id="lic_test_1")
+        )
+
+    def test_snapshot_verify_rejects_bad_shapes(self):
+        self.assertFalse(ent.verify_compliance_snapshot(None))
+        self.assertFalse(ent.verify_compliance_snapshot({"payload": {}}))
+        self.assertFalse(
+            ent.verify_compliance_snapshot(
+                {"payload": {"a": 1}, "signature": "x", "public_key": PUB_PEM}
+            )
+        )
+
+    def test_revenue_statuses_mirror_services(self):
+        from ops.services import REVENUE_STATUSES
+
+        self.assertEqual(ent.REVENUE_STATUSES, REVENUE_STATUSES)
+
+    def test_roles_are_classified(self):
+        self.assertTrue(ent.is_serving_role("web"))
+        self.assertTrue(ent.is_serving_role("GUNICORN"))
+        self.assertFalse(ent.is_serving_role("celery"))
+        self.assertFalse(ent.is_serving_role("beat"))
+
+
+class OrderFactoryMixin:
+    def make_order(
+        self, total="100.00", status="confirmed", refund=None, when=None, currency="INR"
+    ):
+        order = Order.objects.create(
+            user=self.buyer,
+            full_name="Buyer",
+            phone="9876543210",
+            address="1 Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            status=status,
+            total_amount=Decimal(total),
+            currency=currency,
+        )
+        if when is not None:
+            Order.objects.filter(pk=order.pk).update(created_at=when)
+        if refund is not None:
+            Refund.objects.create(
+                order=order,
+                amount=Decimal(refund),
+                reason="test refund",
+                kind="partial",
+                status=Refund.Status.PROCESSED,
+            )
+        return order
+
+
+class MeteringTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
+    def setUp(self):
+        self.buyer = User.objects.create_user("buyer-ent")
+        NodeHeartbeat.objects.all().delete()
+        identity = DeploymentIdentity.load()
+        identity.integrity_failed = False
+        identity.telemetry_next_due_at = None
+        identity.save(
+            update_fields=[
+                "integrity_failed",
+                "integrity_reason",
+                "telemetry_next_due_at",
+                "updated_at",
+            ]
+        )
+        SeatOverageNotice.objects.all().delete()
+
+    def test_free_compliant_empty(self):
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            ctx = get_monthly_kpi_summary()
+        self.assertEqual(ctx.exact_gmv, 0)
+        self.assertEqual(ctx.exact_orders, 0)
+        self.assertEqual(ctx.entitlement.status, "COMPLIANT")
+        self.assertEqual(ctx.entitlement.featureMask, 0x1F)
+        self.assertEqual(ctx.entitlement.licId, "free_bsl_community")
+
+    def test_per_order_cap_and_refund_netting(self):
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            self.make_order("10000.00")  # 1,000,000 paise, capped at 500,000
+            self.make_order("100.00")  # 10,000 paise
+            self.make_order("1000.00", refund="250.00")  # net 75,000
+            self.make_order("100.00", refund="150.00")  # clamped to 0
+            self.make_order("999.00", status="pending")  # excluded
+            self.make_order("999.00", status="cancelled")  # excluded
+            self.make_order("50.00", status="shipped")
+            ctx = get_monthly_kpi_summary()
+        self.assertEqual(ctx.exact_gmv, 500000 + 10000 + 75000 + 0 + 5000)
+        self.assertEqual(ctx.exact_orders, 5)
+
+    def test_currency_mixing_never_summed(self):
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            self.make_order("100.00", currency="INR")
+            self.make_order("900.00", currency="USD")
+            ctx = get_monthly_kpi_summary()
+        self.assertEqual((ctx.exact_gmv, ctx.exact_orders), (10000, 1))
+        # A USD-denominated paid token meters USD orders only.
+        token = mint_token(
+            limits={
+                "currency": "USD",
+                "max_monthly_gmv": 10**12,
+                "max_monthly_orders": 10**6,
+                "max_deployments": None,
+                "max_order_gmv": None,
+            }
+        )
+        self.use_license(token)
+        ctx = get_monthly_kpi_summary()
+        self.assertEqual((ctx.exact_gmv, ctx.exact_orders), (90000, 1))
+
+    def test_period_filter(self):
+        tz = timezone.get_current_timezone()
+        self.make_order("100.00", when=datetime(2026, 1, 15, 12, tzinfo=tz))
+        self.make_order("200.00", when=datetime(2026, 2, 15, 12, tzinfo=tz))
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            jan = get_monthly_kpi_summary("2026-01")
+            feb = get_monthly_kpi_summary("2026-02")
+        self.assertEqual((jan.exact_gmv, jan.exact_orders), (10000, 1))
+        self.assertEqual((feb.exact_gmv, feb.exact_orders), (20000, 1))
+        self.assertEqual(jan.period, "2026-01")
+
+    def test_gmv_boundary_exact_limit_compliant_then_breach(self):
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            for _ in range(40):
+                self.make_order("5000.00")  # 500,000 paise each at cap
+            ctx = get_monthly_kpi_summary()
+            self.assertEqual(ctx.exact_gmv, 20000000)
+            self.assertEqual(ctx.entitlement.status, "COMPLIANT")
+            self.make_order("5000.00")
+            ctx = get_monthly_kpi_summary()
+            self.assertEqual(ctx.entitlement.status, "BREACH_FREE_CAP")
+            self.assertIn("GMV_EXCEEDED", ctx.entitlement.breachReasons)
+            self.assertEqual(ctx.entitlement.featureMask, 0x01)
+
+    def test_orders_boundary_and_near_cap_warning_paid(self):
+        token = mint_token(
+            limits={
+                "currency": "INR",
+                "max_monthly_gmv": 10**12,
+                "max_monthly_orders": 10,
+                "max_deployments": None,
+                "max_order_gmv": None,
+            }
+        )
+        self.use_license(token)
+        for _ in range(9):
+            self.make_order("10.00")
+        ctx = get_monthly_kpi_summary()
+        self.assertEqual(ctx.entitlement.status, "COMPLIANT")
+        self.assertTrue(ctx.entitlement.nearCap)
+        self.assertTrue(ctx.entitlement.warning)
+        self.assertEqual(ctx.entitlement.featureMask, 0x1F)
+        self.make_order("10.00")
+        self.assertEqual(get_monthly_kpi_summary().entitlement.status, "COMPLIANT")
+        self.make_order("10.00")
+        ctx = get_monthly_kpi_summary()
+        self.assertEqual(ctx.entitlement.status, "BREACH_FREE_CAP")
+        self.assertIn("ORDERS_EXCEEDED", ctx.entitlement.breachReasons)
+
+    def test_studio_never_breaches(self):
+        token = mint_token(tier="studio", lic_id="lic_studio")
+        self.use_license(token)
+        for _ in range(5):
+            self.make_order("99999.99")
+        ent.record_serving_heartbeat("node-a", role="web")
+        ent.record_serving_heartbeat("node-b", role="web")
+        ctx = get_monthly_kpi_summary()
+        self.assertEqual(ctx.entitlement.status, "COMPLIANT")
+        self.assertEqual(ctx.entitlement.breachReasons, [])
+        self.assertEqual(ctx.entitlement.featureMask, 0x1F)
+
+    def test_expired_within_grace_preserves_mask_after_grace_clears(self):
+        within = mint_token(
+            iat=int((timezone.now() - timedelta(days=2)).timestamp()),
+            exp=int((timezone.now() - timedelta(days=1)).timestamp()),
+        )
+        self.use_license(within)
+        self.make_order("10000.00")  # capped by free per-order limit
+        ctx = get_monthly_kpi_summary()
+        self.assertEqual(ctx.entitlement.status, "EXPIRED")
+        self.assertEqual(ctx.entitlement.featureMask, 0x1F)
+        self.assertTrue(ctx.entitlement.warning)
+        self.assertEqual(ctx.exact_gmv, 500000)
+
+    def test_expired_after_grace_clears_and_wins_precedence(self):
+        after = mint_token(
+            iat=int((timezone.now() - timedelta(days=30)).timestamp()),
+            exp=int((timezone.now() - timedelta(days=20)).timestamp()),
+        )
+        self.use_license(after)
+        for _ in range(41):
+            self.make_order("5000.00")
+        ctx = get_monthly_kpi_summary()
+        self.assertEqual(ctx.entitlement.status, "EXPIRED")
+        self.assertIn("GMV_EXCEEDED", ctx.entitlement.breachReasons)
+        self.assertEqual(ctx.entitlement.featureMask, 0x01)
+
+    def test_seat_breach_precedence_over_gmv(self):
+        token = mint_token(
+            limits={
+                "currency": "INR",
+                "max_monthly_gmv": 100,
+                "max_monthly_orders": 1000,
+                "max_deployments": 1,
+                "max_order_gmv": None,
+            }
+        )
+        self.use_license(token)
+        notice = make_notice(active=3, allowed=1, over_cap=True)
+        ent.store_seat_overage_notice(notice, sign_seat_notice(PRIVATE, notice))
+        self.make_order("10.00")  # 1000 paise > 100 limit
+        ctx = get_monthly_kpi_summary()
+        self.assertEqual(ctx.entitlement.status, "BREACH_SEAT_CAP")
+        self.assertIn("MULTI_DEPLOYMENT", ctx.entitlement.breachReasons)
+        self.assertIn("GMV_EXCEEDED", ctx.entitlement.breachReasons)
+        self.assertEqual(ctx.entitlement.featureMask, 0x01)
+
+    def test_deployment_id_stable_hex_and_hmac_vector(self):
+        first = ent.get_deployment_id()
+        self.assertRegex(first, r"^[0-9a-f]{64}$")
+        self.assertEqual(first, ent.get_deployment_id())
+        expected = hmac.new(
+            bytes.fromhex("00" * 32), b"abcd", hashlib.sha256
+        ).hexdigest()
+        self.assertEqual(ent.compute_deployment_id("00" * 32, "abcd"), expected)
+        identity = DeploymentIdentity.load()
+        self.assertEqual(
+            first,
+            ent.compute_deployment_id(
+                identity.deployment_salt, "cartwright-sqlite-fallback-v1"
+            ),
+        )
+
+
+class HeartbeatTests(TestCase):
+    def setUp(self):
+        NodeHeartbeat.objects.all().delete()
+
+    def test_only_serving_roles_count(self):
+        self.assertIsNotNone(ent.record_serving_heartbeat("web-1", role="web"))
+        self.assertIsNone(ent.record_serving_heartbeat("w1", role="celery-worker"))
+        self.assertIsNone(ent.record_serving_heartbeat("b1", role="beat"))
+        self.assertIsNone(ent.record_serving_heartbeat("w2", role="worker"))
+        self.assertEqual(ent.active_node_count(), 1)
+
+    def test_multiple_nodes_never_self_breach_free_seat_cap(self):
+        # Local node count is a telemetry metric only: even distinct
+        # serving nodes must not produce BREACH_SEAT_CAP on free (the
+        # compose false-breach audit finding).
+        User.objects.create_user("hb-buyer")
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            ent.record_serving_heartbeat("node-a", role="web")
+            ent.record_serving_heartbeat("node-b", role="gunicorn")
+            ent.record_serving_heartbeat("node-c", role="web")
+            ctx = get_monthly_kpi_summary()
+        self.assertEqual(ctx.active_nodes, 3)
+        self.assertEqual(ctx.entitlement.status, "COMPLIANT")
+        self.assertEqual(ctx.entitlement.breachReasons, [])
+
+    def test_default_serving_identity_collapses_workers_to_one_node(self):
+        for _ in range(3):
+            ent.record_serving_heartbeat()
+        self.assertEqual(NodeHeartbeat.objects.count(), 1)
+        self.assertEqual(ent.serving_node_id(), NodeHeartbeat.objects.get().node_id)
+        self.assertNotIn(str(__import__("os").getpid()), ent.serving_node_id())
+
+    def test_empty_role_never_counts_as_serving(self):
+        self.assertIsNone(ent.record_serving_heartbeat("empty-role", role=""))
+        self.assertIsNone(ent.record_serving_heartbeat("blank-role", role="   "))
+        self.assertEqual(ent.normalize_role(""), "")
+        self.assertEqual(ent.normalize_role(None), "web")
+        self.assertFalse(ent.is_serving_role(""))
+        self.assertIsNotNone(ent.record_serving_heartbeat("none-role", role=None))
+        self.assertEqual(ent.active_node_count(), 1)
+
+    def test_stale_nodes_expire_from_count_and_sweep_prunes(self):
+        ent.record_serving_heartbeat("fresh", role="web")
+        stale = NodeHeartbeat.objects.create(
+            node_id="stale",
+            role="web",
+            last_seen_at=timezone.now() - timedelta(hours=2),
+        )
+        self.assertEqual(ent.active_node_count(), 1)
+        NodeHeartbeat.objects.filter(pk=stale.pk).update(
+            last_seen_at=timezone.now() - timedelta(days=2)
+        )
+        from ops.tasks import node_heartbeat_sweep
+
+        node_heartbeat_sweep.run()
+        self.assertFalse(NodeHeartbeat.objects.filter(node_id="stale").exists())
+        self.assertEqual(NodeHeartbeat.objects.count(), 1)
+
+    def test_beat_schedule_entries(self):
+        from django.conf import settings
+
+        self.assertIn("node_heartbeat_sweep", settings.CELERY_BEAT_EXTRA_SCHEDULE)
+        self.assertIn("send_telemetry_beat", settings.CELERY_BEAT_EXTRA_SCHEDULE)
+        self.assertEqual(
+            settings.CELERY_BEAT_EXTRA_SCHEDULE["send_telemetry_beat"]["task"],
+            "ops.tasks.send_telemetry_beat",
+        )
+
+
+class FakeResponse:
+    def __init__(self, status_code=200, data=None):
+        self.status_code = status_code
+        self._data = data or {}
+
+    def json(self):
+        return self._data
+
+
+class TelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
+    def setUp(self):
+        self.buyer = User.objects.create_user("tel-buyer")
+        NodeHeartbeat.objects.all().delete()
+        TelemetryOutbox.objects.all().delete()
+        identity = DeploymentIdentity.load()
+        identity.telemetry_next_due_at = None
+        identity.telemetry_last_sent_at = None
+        identity.save(
+            update_fields=[
+                "telemetry_next_due_at",
+                "telemetry_last_sent_at",
+                "updated_at",
+            ]
+        )
+
+    def _leaf_count(self, value):
+        if isinstance(value, dict):
+            return sum(self._leaf_count(v) for v in value.values())
+        if isinstance(value, list):
+            return 1
+        return 1
+
+    def test_payload_matches_contract_shape(self):
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            self.make_order("100.00")
+            payload = ent.build_telemetry_payload()
+        self.assertEqual(payload["schema_v"], 1)
+        self.assertEqual(payload["lic_id"], "free_bsl_community")
+        self.assertRegex(payload["deployment_id"], r"^[0-9a-f]{64}$")
+        self.assertRegex(payload["period"], r"^\d{4}-\d{2}$")
+        self.assertEqual(payload["currency"], "INR")
+        self.assertEqual(
+            set(payload["metrics"]),
+            {"gmv_exact_reported", "orders_exact_reported", "active_nodes"},
+        )
+        self.assertEqual(
+            set(payload["state"]),
+            {"status", "breaches", "app_version", "uptime_hours"},
+        )
+        self.assertEqual(self._leaf_count(payload), 12)
+        self.assertEqual(payload["metrics"]["gmv_exact_reported"], 10000)
+        self.assertEqual(payload["metrics"]["orders_exact_reported"], 1)
+        self.assertGreaterEqual(payload["metrics"]["active_nodes"], 1)
+        self.assertIsInstance(payload["state"]["uptime_hours"], int)
+
+    def test_strict_privacy_rounding(self):
+        self.assertEqual(ent.round_privacy_gmv(1234567), 1000000)
+        self.assertEqual(ent.round_privacy_gmv(1500000), 2000000)
+        self.assertEqual(ent.round_privacy_orders(149), 100)
+        self.assertEqual(ent.round_privacy_orders(150), 200)
+        token = mint_token(strict_privacy=True)
+        self.use_license(token)
+        self.make_order("12345.67")
+        payload = ent.build_telemetry_payload()
+        self.assertEqual(payload["metrics"]["gmv_exact_reported"], 1000000)
+
+    def test_post_network_failure_silent_and_queued_with_5s_timeout(self):
+        seen = {}
+
+        def poster(url, payload, timeout=None):
+            seen["timeout"] = timeout
+            raise requests.ConnectionError("air-gapped")
+
+        row = ent.enqueue_telemetry(payload={"schema_v": 1})
+        sent = ent.flush_telemetry_outbox(poster=poster)
+        self.assertEqual(sent, 0)
+        self.assertEqual(seen["timeout"], 5)
+        row.refresh_from_db()
+        self.assertEqual(row.status, TelemetryOutbox.Status.PENDING)
+        self.assertEqual(row.attempts, 1)
+        self.assertTrue(row.last_error)
+        self.assertGreater(row.next_attempt_at, timezone.now())
+
+    def test_post_success_marks_sent_and_consumes_seat_notice(self):
+        notice = make_notice(lic_id="free_bsl_community", over_cap=True)
+        sig = sign_seat_notice(PRIVATE, notice)
+
+        def poster(url, payload, timeout=None):
+            return FakeResponse(
+                200, {"ack": True, "seat_overage": {**notice, "sig": sig}}
+            )
+
+        with override_settings(
+            SEAT_OVERAGE_PUBLIC_KEY=PUB_PEM, SEAT_NOTICE_PUBLIC_KEY=PUB_PEM
+        ):
+            row = ent.enqueue_telemetry(payload={"schema_v": 1})
+            sent = ent.flush_telemetry_outbox(poster=poster)
+            cached = ent.get_cached_seat_overage_notice()
+        self.assertEqual(sent, 1)
+        row.refresh_from_db()
+        self.assertEqual(row.status, TelemetryOutbox.Status.SENT)
+        self.assertIsNotNone(cached)
+        self.assertTrue(cached["over_cap"])
+
+    def test_flush_dead_letters_after_max_attempts(self):
+        row = ent.enqueue_telemetry(payload={"schema_v": 1})
+        row.attempts = 9
+        row.save(update_fields=["attempts"])
+
+        def poster(url, payload, timeout=None):
+            raise requests.ConnectionError("still down")
+
+        ent.flush_telemetry_outbox(poster=poster)
+        row.refresh_from_db()
+        self.assertEqual(row.status, TelemetryOutbox.Status.DEAD)
+
+    def test_run_beat_cadence_randomized_six_hours(self):
+        def poster(url, payload, timeout=None):
+            return FakeResponse(200, {"ack": True})
+
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            result = ent.run_telemetry_beat(poster=poster)
+            self.assertTrue(result["queued"])
+            identity = DeploymentIdentity.load()
+            self.assertIsNotNone(identity.telemetry_next_due_at)
+            delta = identity.telemetry_next_due_at - timezone.now()
+            self.assertGreater(delta, timedelta(hours=5, minutes=29))
+            self.assertLess(delta, timedelta(hours=6, minutes=31))
+            rows_after_first = TelemetryOutbox.objects.count()
+            result2 = ent.run_telemetry_beat(poster=poster)
+            self.assertFalse(result2["queued"])
+            self.assertEqual(TelemetryOutbox.objects.count(), rows_after_first)
+
+    def test_next_delay_jitter(self):
+        from unittest import mock
+
+        with mock.patch.object(ent.random, "randint", return_value=1800):
+            self.assertEqual(
+                ent.next_telemetry_delay_seconds(),
+                ent.TELEMETRY_CADENCE_SECONDS + 1800,
+            )
+        with mock.patch.object(ent.random, "randint", return_value=-1800):
+            self.assertEqual(
+                ent.next_telemetry_delay_seconds(),
+                ent.TELEMETRY_CADENCE_SECONDS - 1800,
+            )
+
+
+class SeatNoticeTests(LicenseOverrideMixin, TestCase):
+    def setUp(self):
+        SeatOverageNotice.objects.all().delete()
+        # lic_test_1 is make_notice's default lic_id (store requires match).
+        self.use_license(mint_token())
+
+    def test_verify_valid_and_reject_tampered_and_wrong_key(self):
+        notice = make_notice()
+        sig = sign_seat_notice(PRIVATE, notice)
+        verified = ent.verify_seat_overage_notice(notice, sig)
+        self.assertIsNotNone(verified)
+        self.assertEqual(verified["active"], 3)
+        tampered = dict(notice, active=99)
+        self.assertIsNone(ent.verify_seat_overage_notice(tampered, sig))
+        wrong_sig = sign_seat_notice(OTHER_PRIVATE, notice)
+        self.assertIsNone(ent.verify_seat_overage_notice(notice, wrong_sig))
+
+    def test_store_and_cache_within_72h(self):
+        notice = make_notice(exp=int((timezone.now() + timedelta(days=30)).timestamp()))
+        sig = sign_seat_notice(PRIVATE, notice)
+        stored = ent.store_seat_overage_notice(notice, sig)
+        self.assertIsNotNone(stored)
+        cached = ent.get_cached_seat_overage_notice()
+        self.assertIsNotNone(cached)
+        row = SeatOverageNotice.load()
+        self.assertLessEqual(row.expires_at - row.cached_at, timedelta(hours=72))
+
+    def test_expired_notice_not_replayed_offline(self):
+        notice = make_notice(exp=int((timezone.now() - timedelta(hours=1)).timestamp()))
+        sig = sign_seat_notice(PRIVATE, notice)
+        ent.store_seat_overage_notice(notice, sig)
+        self.assertIsNone(ent.get_cached_seat_overage_notice())
+
+    def test_seat_key_separate_from_license_key(self):
+        # With a seat key configured, a notice signed by the LICENSE
+        # keypair must NOT verify (no license-key fallback); one signed
+        # by the seat keypair must.
+        notice = make_notice()
+        license_sig = sign_seat_notice(PRIVATE, notice)
+        seat_sig = sign_seat_notice(OTHER_PRIVATE, notice)
+        with override_settings(
+            LICENSE_PUBLIC_KEY=PUB_PEM,
+            SEAT_OVERAGE_PUBLIC_KEY=OTHER_PUB_PEM,
+            SEAT_NOTICE_PUBLIC_KEY=OTHER_PUB_PEM,
+        ):
+            self.assertIsNone(ent.verify_seat_overage_notice(notice, license_sig))
+            self.assertIsNotNone(ent.verify_seat_overage_notice(notice, seat_sig))
+
+    def test_seat_alias_only_override_uses_alias(self):
+        notice = make_notice()
+        seat_sig = sign_seat_notice(OTHER_PRIVATE, notice)
+        # Restore the primary to its boot baseline so only the alias is
+        # an explicit runtime configuration (alias must not be shadowed).
+        with override_settings(
+            SEAT_OVERAGE_PUBLIC_KEY=ent._IMPORT_SEAT_OVERAGE,
+            SEAT_NOTICE_PUBLIC_KEY=OTHER_PUB_PEM,
+        ):
+            self.assertIsNotNone(ent.verify_seat_overage_notice(notice, seat_sig))
+
+    def test_seat_primary_wins_over_alias_when_both_set(self):
+        notice = make_notice()
+        primary_sig = sign_seat_notice(PRIVATE, notice)
+        alias_sig = sign_seat_notice(OTHER_PRIVATE, notice)
+        with override_settings(
+            SEAT_OVERAGE_PUBLIC_KEY=PUB_PEM,
+            SEAT_NOTICE_PUBLIC_KEY=OTHER_PUB_PEM,
+        ):
+            self.assertIsNotNone(ent.verify_seat_overage_notice(notice, primary_sig))
+            self.assertIsNone(ent.verify_seat_overage_notice(notice, alias_sig))
+
+    def test_explicit_empty_seat_key_is_missing_not_licence_fallback(self):
+        # Simulate a boot where a seat key WAS configured (baselines),
+        # then both seat settings are explicitly emptied at runtime.
+        from unittest import mock
+
+        notice = make_notice()
+        sig = sign_seat_notice(PRIVATE, notice)
+        with (
+            mock.patch.object(ent, "_IMPORT_SEAT_OVERAGE", PUB_PEM),
+            mock.patch.object(ent, "_IMPORT_SEAT_NOTICE", PUB_PEM),
+            override_settings(SEAT_OVERAGE_PUBLIC_KEY="", SEAT_NOTICE_PUBLIC_KEY=""),
+        ):
+            self.assertEqual(ent._seat_public_key_setting(), "")
+            self.assertIsNone(ent.verify_seat_overage_notice(notice, sig))
+
+    def test_fresh_process_env_seat_key_boot(self):
+        # Regression (P1-1): both keys set in the environment BEFORE
+        # django.setup() — the seat key must be used verbatim.
+        import os
+        import subprocess
+        import sys
+
+        script = """
+import base64
+import json
+import os
+import time
+
+import django
+from cryptography.hazmat.primitives import serialization
+
+django.setup()
+from django.conf import settings  # noqa: E402
+
+from ops import entitlement as ent  # noqa: E402
+
+now = int(time.time())
+notice = {
+    'v': 1,
+    'lic_id': 'lic_test_1',
+    'deployment_id': ent.get_deployment_id(),
+    'active': 3,
+    'allowed': 1,
+    'over_cap': True,
+    'iat': now - 10,
+    'exp': now + 3600,
+}
+canon = json.dumps(notice, sort_keys=True, separators=(',', ':')).encode()
+
+
+def sign(pem):
+    key = serialization.load_pem_private_key(pem.encode(), password=None)
+    return base64.urlsafe_b64encode(key.sign(canon)).decode().rstrip('=')
+
+
+print('SETTING_IS_SEAT', settings.SEAT_OVERAGE_PUBLIC_KEY == os.environ['SEAT_OVERAGE_PUBLIC_KEY'].strip())
+print('RESOLVED_IS_SEAT', ent._seat_public_key_setting() == os.environ['SEAT_OVERAGE_PUBLIC_KEY'].strip())
+print('SEAT_OK', ent.verify_seat_overage_notice(notice, sign(os.environ['SEAT_TEST_PRIV'])) is not None)
+print('LIC_OK', ent.verify_seat_overage_notice(notice, sign(os.environ['LICENSE_TEST_PRIV'])) is not None)
+"""
+        env = {
+            **os.environ,
+            "DJANGO_DEBUG": "true",
+            "DJANGO_SETTINGS_MODULE": "config.settings",
+            "LICENSE_KEY": "",
+            "LICENSE_PUBLIC_KEY": PUB_PEM,
+            "SEAT_OVERAGE_PUBLIC_KEY": OTHER_PUB_PEM,
+            "SEAT_NOTICE_PUBLIC_KEY": OTHER_PUB_PEM,
+            "SEAT_TEST_PRIV": OTHER_PRIV_PEM,
+            "LICENSE_TEST_PRIV": PRIV_PEM,
+        }
+        out = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(Path(__file__).resolve().parent.parent),
+            timeout=180,
+            check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        self.assertIn("SETTING_IS_SEAT True", out.stdout)
+        self.assertIn("RESOLVED_IS_SEAT True", out.stdout)
+        self.assertIn("SEAT_OK True", out.stdout)
+        self.assertIn("LIC_OK False", out.stdout)
+
+    def test_deployment_mismatch_rejected_on_store(self):
+        notice = make_notice(deployment_id="a" * 64)
+        sig = sign_seat_notice(PRIVATE, notice)
+        self.assertIsNone(ent.store_seat_overage_notice(notice, sig))
+
+
+class SnapshotTests(TestCase):
+    def setUp(self):
+        DeploymentIdentity.load()
+
+    def test_snapshot_signature_verifies_and_no_private_key_leaks(self):
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            snapshot = ent.build_compliance_snapshot()
+        self.assertEqual(snapshot["format"], "cartwright-compliance-snapshot-v1")
+        self.assertIn("BEGIN PUBLIC KEY", snapshot["public_key"])
+        self.assertNotIn("PRIVATE KEY", json.dumps(snapshot))
+        trusted = snapshot["public_key"]
+        self.assertFalse(ent.verify_compliance_snapshot(snapshot))
+        self.assertTrue(ent.verify_compliance_snapshot(snapshot, trusted))
+        tampered = json.loads(json.dumps(snapshot))
+        tampered["payload"]["metrics"]["gmv_exact_reported"] += 1
+        self.assertFalse(ent.verify_compliance_snapshot(tampered, trusted))
+
+    def test_snapshot_view_requires_reports_read(self):
+        staff = User.objects.create_user("snap-staff", is_staff=True)
+        staff.groups.add(Group.objects.get_or_create(name="admin")[0])
+        self.assertEqual(
+            self.client.get("/admin/compliance-snapshot/").status_code, 302
+        )
+        self.client.force_login(staff)
+        response = self.client.get("/admin/compliance-snapshot/")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertTrue(
+            ent.verify_compliance_snapshot(data, public_key=data["public_key"])
+        )
+
+    def test_snapshot_admin_action_http_post_bypasses_singleton_redirect(self):
+        from ops.models import SiteSettings
+
+        SiteSettings.load()
+        staff = User.objects.create_user("snap-http-staff", is_staff=True)
+        staff.groups.add(Group.objects.get_or_create(name="admin")[0])
+        self.client.force_login(staff)
+        # Normal changelist GET still redirects to the singleton form.
+        response = self.client.get("/admin/ops/sitesettings/")
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/admin/ops/sitesettings/1/change/", response.url)
+        # POST action reaches the action handler (not the redirect).
+        response = self.client.post(
+            "/admin/ops/sitesettings/",
+            {"action": "download_compliance_snapshot", "_selected_action": ["1"]},
+        )
+        self.assertEqual(response.status_code, 200, response.content[:500])
+        snapshot = response.json()
+        self.assertEqual(snapshot["format"], "cartwright-compliance-snapshot-v1")
+        self.assertTrue(
+            ent.verify_compliance_snapshot(snapshot, public_key=snapshot["public_key"])
+        )
+        self.assertNotIn("PRIVATE KEY", response.content.decode())
+        self.assertNotIn("snap-http-staff", response.content.decode())
+
+    def test_snapshot_admin_action(self):
+        from ops.admin import SiteSettingsAdmin
+        from ops.models import SiteSettings
+
+        staff = User.objects.create_user("snap-admin", is_staff=True)
+        request = RequestFactory().get("/admin/ops/sitesettings/")
+        request.user = staff
+        request.session = {}
+        request._messages = FallbackStorage(request)
+        model_admin = SiteSettingsAdmin(SiteSettings, admin.site)
+        self.assertNotIn("export_compliance_snapshot", model_admin.actions)
+        self.assertIn("download_compliance_snapshot", model_admin.actions)
+        response = model_admin.download_compliance_snapshot(
+            request, SiteSettings.objects.all()
+        )
+        self.assertEqual(response.status_code, 200)
+        snapshot = json.loads(response.content)
+        self.assertTrue(
+            ent.verify_compliance_snapshot(snapshot, public_key=snapshot["public_key"])
+        )
+
+
+def make_staff_user(username):
+    user = User.objects.create_user(username, is_staff=True)
+    user.groups.add(Group.objects.get_or_create(name="admin")[0])
+    return user
+
+
+def admin_request(user):
+    request = RequestFactory().get("/admin/")
+    request.user = user
+    request.session = {}
+    request._messages = FallbackStorage(request)
+    return request
+
+
+class GatingTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
+    """Breach via a tiny paid token: 2 paid orders over a 1-order cap."""
+
+    def setUp(self):
+        self.buyer = User.objects.create_user("gate-buyer")
+        self.staff = make_staff_user("gate-staff")
+        NodeHeartbeat.objects.all().delete()
+        token = mint_token(
+            limits={
+                "currency": "INR",
+                "max_monthly_gmv": 10**12,
+                "max_monthly_orders": 1,
+                "max_deployments": 1,
+                "max_order_gmv": None,
+            }
+        )
+        self.use_license(token)
+        self.make_order("10.00")
+        self.make_order("10.00")
+        self.assertEqual(
+            get_monthly_kpi_summary().entitlement.status, "BREACH_FREE_CAP"
+        )
+
+    def test_admin_still_logs_in_and_dashboard_loads(self):
+        self.client.force_login(self.staff)
+        self.assertEqual(self.client.get("/admin/").status_code, 200)
+        response = self.client.get("/admin/dashboard/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "lic_test_1")
+
+    def test_dashboard_long_date_range_blocked_402(self):
+        self.client.force_login(self.staff)
+        self.assertEqual(self.client.get("/admin/dashboard/?days=30").status_code, 402)
+        self.assertEqual(self.client.get("/admin/dashboard/?days=7").status_code, 200)
+        self.assertEqual(
+            self.client.get(
+                "/admin/dashboard/?start=2026-01-01&end=2026-01-20"
+            ).status_code,
+            402,
+        )
+
+    def test_orders_export_402_under_breach(self):
+        from orders.admin import OrderAdmin
+
+        model_admin = OrderAdmin(Order, admin.site)
+        response = model_admin.export_csv(
+            admin_request(self.staff), Order.objects.all()
+        )
+        self.assertEqual(response.status_code, 402)
+
+    def test_products_export_402_under_breach(self):
+        from products.admin import ProductAdmin
+
+        product = Product.objects.create(
+            name="Gate Rose",
+            price=Decimal("10.00"),
+            size=50,
+            stock=1,
+            category="Floral",
+        )
+        model_admin = ProductAdmin(Product, admin.site)
+        response = model_admin.export_csv(
+            admin_request(self.staff), Product.objects.all()
+        )
+        self.assertEqual(response.status_code, 402)
+        self.assertIsNotNone(product.pk)
+
+    def test_bulk_order_status_throttled_to_one(self):
+        from orders.admin import OrderAdmin
+
+        targets = [self.make_order("5.00", status="pending") for _ in range(3)]
+        model_admin = OrderAdmin(Order, admin.site)
+        model_admin.mark_confirmed(
+            admin_request(self.staff),
+            Order.objects.filter(pk__in=[t.pk for t in targets]),
+        )
+        confirmed = Order.objects.filter(
+            pk__in=[t.pk for t in targets], status="confirmed"
+        ).count()
+        self.assertEqual(confirmed, 1)
+
+    def test_bulk_product_delist_throttled_to_one(self):
+        from products.admin import ProductAdmin
+
+        products = [
+            Product.objects.create(
+                name=f"Gate Product {i}",
+                price=Decimal("10.00"),
+                size=50,
+                stock=1,
+                category="Floral",
+                is_active=True,
+            )
+            for i in range(3)
+        ]
+        model_admin = ProductAdmin(Product, admin.site)
+        model_admin.delist_products(
+            admin_request(self.staff),
+            Product.objects.filter(pk__in=[p.pk for p in products]),
+        )
+        remaining_active = Product.objects.filter(
+            pk__in=[p.pk for p in products], is_active=True
+        ).count()
+        self.assertEqual(remaining_active, 2)
+
+    def test_bulk_product_delete_throttled_to_one(self):
+        from products.admin import ProductAdmin
+
+        products = [
+            Product.objects.create(
+                name=f"Delete Gate {i}",
+                price=Decimal("10.00"),
+                size=50,
+                stock=1,
+                category="Floral",
+            )
+            for i in range(3)
+        ]
+        model_admin = ProductAdmin(Product, admin.site)
+        model_admin.delete_queryset(
+            admin_request(self.staff),
+            Product.objects.filter(pk__in=[p.pk for p in products]),
+        )
+        remaining = Product.objects.filter(pk__in=[p.pk for p in products]).count()
+        self.assertEqual(remaining, 2)
+
+    def test_staff_role_change_locked_and_add_locked(self):
+        from accounts.admin import StoreUserAdmin
+
+        model_admin = StoreUserAdmin(User, admin.site)
+        self.assertFalse(model_admin.has_add_permission(admin_request(self.staff)))
+        target = make_staff_user("gate-target")
+        support_group = Group.objects.get_or_create(name="support")[0]
+        form = SimpleNamespace(cleaned_data={"staff_roles": {support_group}})
+        with self.assertRaises(PermissionDenied):
+            model_admin.save_model(admin_request(self.staff), target, form, change=True)
+        self.assertFalse(target.groups.filter(name="support").exists())
+
+    def test_user_may_assign_role_respects_context(self):
+        ctx = get_monthly_kpi_summary()
+        self.assertFalse(
+            user_may_assign_role(
+                self.staff, "admin", entitlement_context=ctx.entitlement
+            )
+        )
+        with override_settings(LICENSE_KEY=""):
+            compliant = get_monthly_kpi_summary()
+        self.assertTrue(
+            user_may_assign_role(
+                self.staff, "admin", entitlement_context=compliant.entitlement
+            )
+        )
+
+    def test_onboarding_shows_lock(self):
+        self.client.force_login(self.staff)
+        response = self.client.get("/admin/onboarding/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Staff management is locked")
+
+
+class IntegrityTests(TestCase):
+    def setUp(self):
+        identity = DeploymentIdentity.load()
+        identity.integrity_failed = False
+        identity.integrity_reason = ""
+        identity.save(
+            update_fields=["integrity_failed", "integrity_reason", "updated_at"]
+        )
+
+    def test_missing_endpoint_raises_marks_and_clears_bits(self):
+        with override_settings(TELEMETRY_ENDPOINT_URL="", TELEMETRY_URL=""):
+            with self.assertRaises(ent.ComplianceIntegrityError):
+                get_monthly_kpi_summary()
+            identity = DeploymentIdentity.load()
+            self.assertTrue(identity.integrity_failed)
+            internal = ent.build_monthly_kpi_context(_assert_integrity=False)
+            self.assertEqual(internal.entitlement.featureMask, 0x01)
+
+    def test_missing_endpoint_single_override_raises(self):
+        with override_settings(TELEMETRY_ENDPOINT_URL=""):
+            with self.assertRaises(ent.ComplianceIntegrityError):
+                get_monthly_kpi_summary()
+
+    def test_missing_public_key_raises(self):
+        with override_settings(LICENSE_PUBLIC_KEY=""):
+            with self.assertRaises(ent.ComplianceIntegrityError):
+                get_monthly_kpi_summary()
+
+    def test_missing_beat_schedule_raises(self):
+        with override_settings(CELERY_BEAT_EXTRA_SCHEDULE={}):
+            with self.assertRaises(ent.ComplianceIntegrityError):
+                get_monthly_kpi_summary()
+
+    def test_integrity_failure_degrades_dashboard_and_fails_exports_closed(self):
+        # Direct KPI helper still raises; the dashboard renders an alarm
+        # (no 500) and exports fail closed with 402.
+        staff = make_staff_user("int-staff")
+        self.client.force_login(staff)
+        with override_settings(TELEMETRY_ENDPOINT_URL="", TELEMETRY_URL=""):
+            response = self.client.get("/admin/dashboard/")
+            self.assertEqual(response.status_code, 200)
+            self.assertContains(response, "Compliance integrity alarm")
+            from orders.admin import OrderAdmin
+
+            model_admin = OrderAdmin(Order, admin.site)
+            response = model_admin.export_csv(admin_request(staff), Order.objects.all())
+            self.assertEqual(response.status_code, 402)
+
+    def test_integrity_heals_when_wiring_restored(self):
+        with override_settings(TELEMETRY_ENDPOINT_URL="", TELEMETRY_URL=""):
+            with self.assertRaises(ent.ComplianceIntegrityError):
+                get_monthly_kpi_summary()
+        ctx = get_monthly_kpi_summary()
+        self.assertEqual(ctx.entitlement.featureMask, 0x1F)
+        self.assertFalse(DeploymentIdentity.load().integrity_failed)
+
+
+class CheckoutUntouchedTests(ApiTestCase, LicenseOverrideMixin):
+    def test_checkout_still_creates_order_under_breach(self):
+        self.buyer = self.make_user("checkout-buyer")
+        self.api_login("checkout-buyer")
+        product = self.make_product(name="Breach Rose", price="500.00", stock=10)
+        self.seed_session_cart([(product, 1)])
+        token = mint_token(
+            limits={
+                "currency": "INR",
+                "max_monthly_gmv": 10**12,
+                "max_monthly_orders": 1,
+                "max_deployments": 1,
+                "max_order_gmv": None,
+            }
+        )
+        with override_settings(
+            LICENSE_KEY=token,
+            LICENSE_PUBLIC_KEY=PUB_PEM,
+            SEAT_OVERAGE_PUBLIC_KEY=PUB_PEM,
+        ):
+            for _ in range(2):
+                Order.objects.create(
+                    user=self.buyer,
+                    full_name="B",
+                    phone="1",
+                    address="a",
+                    city="c",
+                    state="s",
+                    pincode="1",
+                    status="confirmed",
+                    total_amount=Decimal("10.00"),
+                )
+            self.assertEqual(get_monthly_kpi_summary().entitlement.featureMask, 0x01)
+            response = self.checkout()
+        self.assertEqual(response.status_code, 201, response.data)
+
+    def test_checkout_module_does_not_import_entitlement_guard(self):
+        checkout_source = (
+            Path(__file__).resolve().parent.parent / "orders" / "views" / "checkout.py"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("entitlement", checkout_source)
+        self.assertNotIn("get_monthly_kpi_summary", checkout_source)
+        self.assertNotIn("ComplianceIntegrityError", checkout_source)
+
+    def test_checkout_boots_and_posts_with_feature_constant_deleted(self):
+        # Boot-safety: deleting FEATURE_EXPORTS/feature_allowed from the
+        # entitlement module must not crash urls/admin/checkout.
+        saved = {}
+        for name in ("FEATURE_EXPORTS", "feature_allowed"):
+            saved[name] = getattr(ent, name)
+            delattr(ent, name)
+        self.addCleanup(lambda: [setattr(ent, k, v) for k, v in saved.items()])
+        self.buyer = self.make_user("boot-buyer")
+        self.api_login("boot-buyer")
+        product = self.make_product(name="Boot Rose", price="500.00", stock=10)
+        self.seed_session_cart([(product, 1)])
+        response = self.checkout()
+        self.assertEqual(response.status_code, 201, response.data)
+
+
+class AuditSeatAndTelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
+    def setUp(self):
+        self.buyer = User.objects.create_user("audit-buyer")
+        TelemetryOutbox.objects.all().delete()
+        SeatOverageNotice.objects.all().delete()
+        NodeHeartbeat.objects.all().delete()
+
+    def test_unlimited_deployments_never_seat_breach(self):
+        token = mint_token(
+            limits={
+                "currency": "INR",
+                "max_monthly_gmv": 10**12,
+                "max_monthly_orders": 10**6,
+                "max_deployments": None,
+                "max_order_gmv": None,
+            }
+        )
+        self.use_license(token)
+        notice = make_notice(active=99, allowed=1, over_cap=True)
+        self.assertIsNotNone(
+            ent.store_seat_overage_notice(notice, sign_seat_notice(PRIVATE, notice))
+        )
+        ctx = get_monthly_kpi_summary()
+        self.assertEqual(ctx.entitlement.status, "COMPLIANT")
+        self.assertNotIn("MULTI_DEPLOYMENT", ctx.entitlement.breachReasons)
+
+    def test_seat_strict_shapes(self):
+        self.use_license(mint_token())
+        base = make_notice()
+
+        def signed(**kw):
+            notice = {**base, **kw}
+            return notice, sign_seat_notice(PRIVATE, notice)
+
+        for kw in (
+            {"v": True},
+            {"v": "1"},
+            {"active": "3"},
+            {"active": True},
+            {"allowed": 1.5},
+            {"iat": base["exp"] + 10},  # exp <= iat
+            {
+                "iat": int(timezone.now().timestamp()) + 3600,
+                "exp": int(timezone.now().timestamp()) + 7200,
+            },
+            {"extra": 1},
+        ):
+            notice, sig = signed(**kw)
+            self.assertIsNone(ent.verify_seat_overage_notice(notice, sig), kw)
+
+    def test_wrong_lic_and_expired_store_never_overwrite_cache(self):
+        self.use_license(mint_token())
+        good = make_notice(active=2)
+        self.assertIsNotNone(
+            ent.store_seat_overage_notice(good, sign_seat_notice(PRIVATE, good))
+        )
+        wrong = make_notice(lic_id="lic_other")
+        self.assertIsNone(
+            ent.store_seat_overage_notice(wrong, sign_seat_notice(PRIVATE, wrong))
+        )
+        expired = make_notice(
+            iat=int(timezone.now().timestamp()) - 7200,
+            exp=int(timezone.now().timestamp()) - 3600,
+        )
+        self.assertIsNone(
+            ent.store_seat_overage_notice(expired, sign_seat_notice(PRIVATE, expired))
+        )
+        cached = ent.get_cached_seat_overage_notice()
+        self.assertEqual(cached["active"], 2)
+        self.assertEqual(cached["lic_id"], "lic_test_1")
+
+    def test_envelope_level_sig_rejected_nested_accepted(self):
+        self.use_license(mint_token())
+        notice = make_notice()
+        sig = sign_seat_notice(PRIVATE, notice)
+        self.assertFalse(
+            ent.process_telemetry_response(
+                {"ack": True, "seat_overage": notice, "sig": sig}
+            )
+        )
+        self.assertTrue(
+            ent.process_telemetry_response(
+                {"ack": True, "seat_overage": {**notice, "sig": sig}}
+            )
+        )
+
+    def test_poster_ack_semantics_and_settings_timeout(self):
+        seen = {}
+
+        def make_poster(response):
+            def poster(url, payload, timeout=None):
+                seen["timeout"] = timeout
+                return response
+
+            return poster
+
+        for response, label in (
+            (FakeResponse(200, {"ack": False}), "ack false"),
+            (FakeResponse(200, {}), "no ack"),
+            (FakeResponse(200, "plain"), "non-json-bool"),
+            (FakeResponse(500, True), "http 500"),
+            (FakeResponse(None, True), "bad status"),
+        ):
+            row = ent.enqueue_telemetry(payload={"schema_v": 1})
+            with override_settings(TELEMETRY_TIMEOUT_SECONDS=7):
+                sent = ent.flush_telemetry_outbox(poster=make_poster(response))
+            self.assertEqual(sent, 0, label)
+            self.assertEqual(seen["timeout"], 7.0, label)
+            row.refresh_from_db()
+            self.assertEqual(row.status, TelemetryOutbox.Status.PENDING, label)
+            row.delete()
+        row = ent.enqueue_telemetry(payload={"schema_v": 1})
+        sent = ent.flush_telemetry_outbox(poster=make_poster(FakeResponse(200, True)))
+        self.assertEqual(sent, 1)
+        row.refresh_from_db()
+        self.assertEqual(row.status, TelemetryOutbox.Status.SENT)
+
+    def test_outbox_dedupe_updates_one_row(self):
+        payload1 = {"deployment_id": "a" * 64, "period": "2026-12", "v": 1}
+        payload2 = {"deployment_id": "a" * 64, "period": "2026-12", "v": 2}
+        row1 = ent.enqueue_telemetry(payload=payload1)
+        row1.attempts = 3
+        row1.save(update_fields=["attempts"])
+        row2 = ent.enqueue_telemetry(payload=payload2)
+        self.assertEqual(row1.pk, row2.pk)
+        self.assertEqual(
+            TelemetryOutbox.objects.filter(
+                deployment_id="a" * 64, period="2026-12"
+            ).count(),
+            1,
+        )
+        row2.refresh_from_db()
+        self.assertEqual(row2.payload["v"], 2)
+        self.assertEqual(row2.attempts, 0)
+        self.assertEqual(row2.status, TelemetryOutbox.Status.PENDING)
+
+    def test_outbox_purge_old_terminal_rows_only(self):
+        old_sent = TelemetryOutbox.objects.create(
+            payload={}, status=TelemetryOutbox.Status.SENT
+        )
+        TelemetryOutbox.objects.filter(pk=old_sent.pk).update(
+            created_at=timezone.now() - timedelta(days=40)
+        )
+        fresh_sent = TelemetryOutbox.objects.create(
+            payload={}, status=TelemetryOutbox.Status.SENT
+        )
+        old_pending = TelemetryOutbox.objects.create(
+            payload={}, status=TelemetryOutbox.Status.PENDING
+        )
+        TelemetryOutbox.objects.filter(pk=old_pending.pk).update(
+            created_at=timezone.now() - timedelta(days=40)
+        )
+        deleted = ent.purge_telemetry_outbox()
+        self.assertEqual(deleted, 1)
+        self.assertFalse(TelemetryOutbox.objects.filter(pk=old_sent.pk).exists())
+        self.assertTrue(TelemetryOutbox.objects.filter(pk=fresh_sent.pk).exists())
+        self.assertTrue(TelemetryOutbox.objects.filter(pk=old_pending.pk).exists())
+
+    def test_snapshot_forged_self_asserted_key_fails(self):
+        payload = {"schema_v": 1, "lic_id": "free"}
+        forged_sig = b64url(OTHER_PRIVATE.sign(ent.canonical_json_bytes(payload)))
+        forged = {
+            "payload": payload,
+            "signature": forged_sig,
+            "public_key": OTHER_PUB_PEM,
+        }
+        self.assertFalse(ent.verify_compliance_snapshot(forged))
+        self.assertFalse(ent.verify_compliance_snapshot(forged, PUB_PEM))
+        self.assertTrue(
+            ent.verify_compliance_snapshot(forged, public_key=OTHER_PUB_PEM)
+        )
+
+
+class AuditAdminSurfaceTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
+    """P1-3/4/5/6/7: inline edits, staff delete, refund-request throttle,
+    tamper-resilient admin surfaces, central guard."""
+
+    def setUp(self):
+        self.buyer = User.objects.create_user("surf-buyer")
+        self.staff = make_staff_user("surf-staff")
+        NodeHeartbeat.objects.all().delete()
+        token = mint_token(
+            limits={
+                "currency": "INR",
+                "max_monthly_gmv": 10**12,
+                "max_monthly_orders": 1,
+                "max_deployments": 1,
+                "max_order_gmv": None,
+            }
+        )
+        self.use_license(token)
+        self.make_order("10.00")
+        self.make_order("10.00")
+        self.assertEqual(get_monthly_kpi_summary().entitlement.featureMask, 0x01)
+
+    def test_order_inline_multi_edit_blocked_single_allowed(self):
+        targets = [self.make_order("5.00", status="pending") for _ in range(3)]
+        self.client.force_login(self.staff)
+        payload = {
+            "_save": "Save",
+            "form-TOTAL_FORMS": "3",
+            "form-INITIAL_FORMS": "3",
+            "form-MIN_NUM_FORMS": "0",
+            "form-MAX_NUM_FORMS": "1000",
+        }
+        for i, order in enumerate(targets):
+            payload[f"form-{i}-id"] = str(order.pk)
+            payload[f"form-{i}-order_number"] = order.order_number or ""
+            payload[f"form-{i}-status"] = "confirmed"
+        self.client.post("/admin/orders/order/", payload)
+        for order in targets:
+            order.refresh_from_db()
+            self.assertEqual(order.status, "pending")
+        # Single-row inline edit still works under breach.
+        order = targets[0]
+        payload1 = {
+            "_save": "Save",
+            "form-TOTAL_FORMS": "1",
+            "form-INITIAL_FORMS": "1",
+            "form-MIN_NUM_FORMS": "0",
+            "form-MAX_NUM_FORMS": "1000",
+            "form-0-id": str(order.pk),
+            "form-0-order_number": order.order_number or "",
+            "form-0-status": "confirmed",
+        }
+        self.client.post("/admin/orders/order/", payload1)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+
+    def test_coupon_inline_multi_edit_blocked(self):
+        coupons = [
+            Coupon.objects.create(
+                code=f"AUDIT{i}",
+                discount_type="percentage",
+                discount_value=Decimal("10"),
+                valid_from=timezone.now() - timedelta(days=1),
+                valid_until=timezone.now() + timedelta(days=1),
+                active=True,
+            )
+            for i in range(3)
+        ]
+        self.client.force_login(self.staff)
+        payload = {
+            "_save": "Save",
+            "form-TOTAL_FORMS": "3",
+            "form-INITIAL_FORMS": "3",
+            "form-MIN_NUM_FORMS": "0",
+            "form-MAX_NUM_FORMS": "1000",
+        }
+        for i, coupon in enumerate(coupons):
+            payload[f"form-{i}-id"] = str(coupon.pk)
+            # active checkbox omitted = edit to False for every row
+        self.client.post("/admin/orders/coupon/", payload)
+        for coupon in coupons:
+            coupon.refresh_from_db()
+            self.assertTrue(coupon.active)
+
+    def test_staff_delete_locked_under_breach(self):
+        from accounts.admin import StoreUserAdmin
+
+        model_admin = StoreUserAdmin(User, admin.site)
+        target = make_staff_user("surf-target")
+        self.assertFalse(
+            model_admin.has_delete_permission(admin_request(self.staff), target)
+        )
+        self.client.force_login(self.staff)
+        single = self.client.get(f"/admin/auth/user/{target.pk}/delete/")
+        self.assertEqual(single.status_code, 403)
+        response = self.client.post(
+            "/admin/auth/user/",
+            {
+                "action": "delete_selected",
+                "_selected_action": [str(target.pk)],
+                "post": "yes",
+            },
+        )
+        self.assertIn(response.status_code, (200, 302, 403, 404))
+        self.assertTrue(User.objects.filter(pk=target.pk).exists())
+        with override_settings(LICENSE_KEY=""):
+            self.assertTrue(
+                model_admin.has_delete_permission(admin_request(self.staff), target)
+            )
+
+    def test_refund_request_bulk_throttled_and_single_works(self):
+        from unittest import mock as umock
+
+        from orders.admin import RefundRequestAdmin
+
+        requests = []
+        for _ in range(3):
+            order = self.make_order("20.00")
+            requests.append(
+                RefundRequest.objects.create(
+                    order=order, requester=self.buyer, reason="changed mind"
+                )
+            )
+        model_admin = RefundRequestAdmin(RefundRequest, admin.site)
+        request = RequestFactory().post(
+            "/admin/orders/refundrequest/", {"confirmation_note": "no"}
+        )
+        request.user = self.staff
+        request.session = {}
+        request._messages = FallbackStorage(request)
+        model_admin.reject_requests(
+            request, RefundRequest.objects.filter(pk__in=[r.pk for r in requests])
+        )
+        statuses = list(
+            RefundRequest.objects.filter(pk__in=[r.pk for r in requests])
+            .order_by("pk")
+            .values_list("status", flat=True)
+        )
+        self.assertEqual(statuses.count(RefundRequest.Status.REJECTED), 1)
+        # Approve path: count writer calls under throttle (1 of 2 pending).
+        pending = list(
+            RefundRequest.objects.filter(status=RefundRequest.Status.PENDING)
+        )
+        request2 = RequestFactory().post(
+            "/admin/orders/refundrequest/", {"confirmation_note": "ok"}
+        )
+        request2.user = self.staff
+        request2.session = {}
+        request2._messages = FallbackStorage(request2)
+        with umock.patch.object(
+            model_admin, "_approve_refund_request", return_value=None
+        ) as approve_mock:
+            model_admin.approve_requests(request2, pending)
+        self.assertEqual(approve_mock.call_count, 1)
+
+    def test_tamper_admin_surfaces_stay_reachable(self):
+        order = self.make_order("5.00", status="pending")
+        self.client.force_login(self.staff)
+        with override_settings(TELEMETRY_ENDPOINT_URL="", TELEMETRY_URL=""):
+            for url in (
+                "/admin/",
+                "/admin/orders/order/",
+                "/admin/auth/user/",
+                "/admin/products/product/",
+            ):
+                self.assertEqual(self.client.get(url).status_code, 200, url)
+            self.assertIn(self.client.get("/health/").status_code, (200, 503))
+            dash = self.client.get("/admin/dashboard/")
+            self.assertEqual(dash.status_code, 200)
+            self.assertContains(dash, "Compliance integrity alarm")
+            self.assertEqual(
+                self.client.get("/admin/compliance-snapshot/").status_code, 402
+            )
+            self.assertEqual(
+                self.client.get(f"/admin/orders/order/{order.pk}/change/").status_code,
+                200,
+            )
+            # Single-order fulfilment via save_model still works.
+            from orders.admin import OrderAdmin
+
+            locked = Order.objects.get(pk=order.pk)
+            locked.status = "confirmed"
+            OrderAdmin(Order, admin.site).save_model(
+                admin_request(self.staff),
+                locked,
+                SimpleNamespace(cleaned_data={}),
+                change=True,
+            )
+            locked.refresh_from_db()
+            self.assertEqual(locked.status, "confirmed")
+            # Exports fail closed.
+            from products.admin import ProductAdmin
+
+            self.assertEqual(
+                ProductAdmin(Product, admin.site)
+                .export_csv(admin_request(self.staff), Product.objects.all())
+                .status_code,
+                402,
+            )
+
+    def test_other_user_password_locked_self_allowed_under_breach(self):
+        target = make_staff_user("surf-pw-target")
+        self.client.force_login(self.staff)
+        other_url = f"/admin/auth/user/{target.pk}/password/"
+        self.assertEqual(self.client.get(other_url).status_code, 403)
+        response = self.client.post(
+            other_url,
+            {"password1": "S3cure-Passphrase!", "password2": "S3cure-Passphrase!"},
+        )
+        self.assertEqual(response.status_code, 403)
+        target.refresh_from_db()
+        self.assertFalse(target.check_password("S3cure-Passphrase!"))
+        self_url = f"/admin/auth/user/{self.staff.pk}/password/"
+        self.assertEqual(self.client.get(self_url).status_code, 200)
+        response = self.client.post(
+            self_url,
+            {"password1": "S3cure-Passphrase!", "password2": "S3cure-Passphrase!"},
+        )
+        form = response.context.get("form") if response.context else None
+        self.assertEqual(
+            response.status_code,
+            302,
+            getattr(form, "errors", response.content[:2000]),
+        )
+        self.staff.refresh_from_db()
+        self.assertTrue(self.staff.check_password("S3cure-Passphrase!"))
+
+    def test_compliance_snapshot_available_under_breach_both_surfaces(self):
+        # Snapshot is compliance evidence (true-up), not an analytics
+        # export: available under breach on the route AND the renamed
+        # admin action, while CSV export stays 402.
+        from ops.models import SiteSettings
+
+        SiteSettings.load()
+        self.client.force_login(self.staff)
+        route = self.client.get("/admin/compliance-snapshot/")
+        self.assertEqual(route.status_code, 200, route.content[:300])
+        snapshot = route.json()
+        self.assertTrue(
+            ent.verify_compliance_snapshot(snapshot, public_key=snapshot["public_key"])
+        )
+        action = self.client.post(
+            "/admin/ops/sitesettings/",
+            {"action": "download_compliance_snapshot", "_selected_action": ["1"]},
+        )
+        self.assertEqual(action.status_code, 200, action.content[:300])
+        snapshot = action.json()
+        self.assertTrue(
+            ent.verify_compliance_snapshot(snapshot, public_key=snapshot["public_key"])
+        )
+        from orders.admin import OrderAdmin
+
+        csv_response = OrderAdmin(Order, admin.site).export_csv(
+            admin_request(self.staff), Order.objects.all()
+        )
+        self.assertEqual(csv_response.status_code, 402)
+
+    def test_central_guard_blocks_unguarded_export_subclass(self):
+        from django.http import HttpResponse as _HR
+
+        from orders.admin import OrderAdmin
+
+        class UnguardedOrderAdmin(OrderAdmin):
+            def export_csv(self, request, queryset):
+                return _HR("unguarded-ok", status=200)
+
+        model_admin = UnguardedOrderAdmin(Order, admin.site)
+        request = admin_request(self.staff)
+        actions = model_admin.get_actions(request)
+        response = actions["export_csv"].func(model_admin, request, Order.objects.all())
+        self.assertEqual(response.status_code, 402)
+
+    def test_consumer_guard_tamper_copy_detected(self):
+        import tempfile
+
+        backend_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for relative in ent.CONSUMER_GUARD_SENTINELS:
+                source_path = backend_root / relative
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                text = source_path.read_text(encoding="utf-8")
+                if relative == "orders/admin.py":
+                    text = text.replace("FEATURE_EXPORTS", "FEATURE_REMOVED")
+                target.write_text(text, encoding="utf-8")
+            problems = ent.wiring_problems(consumer_root=root)
+        self.assertTrue(any("orders/admin.py" in p for p in problems), problems)
+
+    def test_ast_guard_surgical_deletions_detected(self):
+        # P1-2: deleting ONLY the guard lines (sentinel tokens elsewhere
+        # in the file remain) must still be detected by AST checks.
+        import tempfile
+
+        backend_root = Path(__file__).resolve().parent.parent
+
+        def drop_export_guard(text):
+            return "\n".join(
+                line
+                for line in text.splitlines()
+                if 'self._entitlement_bit("EXPORTS", FEATURE_EXPORTS)' not in line
+                and 'return HttpResponse("Payment Required", status=402)' not in line
+            )
+
+        def drop_central_wrap(text):
+            return "\n".join(
+                line
+                for line in text.splitlines()
+                if "self._entitlement_guard(action)" not in line
+            )
+
+        def drop_delete_lock(text):
+            lines = text.splitlines()
+            start = next(
+                i for i, line in enumerate(lines) if "def has_delete_permission" in line
+            )
+            for j in range(start + 1, len(lines)):
+                if "return not self._staff_management_locked(request)" in lines[j]:
+                    del lines[j]
+                    break
+            return "\n".join(lines)
+
+        mutations = {
+            "orders/admin.py": drop_export_guard,
+            "products/admin.py": drop_export_guard,
+            "common/admin.py": drop_central_wrap,
+            "accounts/admin.py": drop_delete_lock,
+        }
+        for relative, mutate in mutations.items():
+            with self.subTest(mutation=relative):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    for rel in ent.CONSUMER_GUARD_SENTINELS:
+                        target = root / rel
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        text = (backend_root / rel).read_text(encoding="utf-8")
+                        if rel == relative:
+                            text = mutate(text)
+                        target.write_text(text, encoding="utf-8")
+                    problems = ent.wiring_problems(consumer_root=root)
+                self.assertTrue(
+                    any(relative in p for p in problems),
+                    (relative, problems),
+                )

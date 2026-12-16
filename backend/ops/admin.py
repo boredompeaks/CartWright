@@ -1,4 +1,5 @@
 from django.contrib import admin
+from django.http import JsonResponse
 from django.shortcuts import redirect
 
 from common.admin import RoleAwareModelAdmin
@@ -136,6 +137,32 @@ class SiteSettingsAdmin(RoleAwareModelAdmin):
                 changes=changes,
             )
 
+    actions = ("download_compliance_snapshot",)
+    action_capabilities = {"download_compliance_snapshot": "reports.read"}
+
+    @admin.action(description="Download signed compliance snapshot (JSON)")
+    def download_compliance_snapshot(self, request, queryset):
+        """Air-gap snapshot: exact telemetry payload + Ed25519 signature.
+
+        Format ``cartwright-compliance-snapshot-v1`` — see
+        ``ops.entitlement.build_compliance_snapshot``. This is compliance
+        evidence for true-up, available in every entitlement state
+        (exempt from the 0x02 analytics-export gate); integrity tamper
+        still fails closed with 402.
+        """
+        from django.http import HttpResponse
+
+        from .entitlement import build_compliance_snapshot
+
+        try:
+            snapshot = build_compliance_snapshot()
+        except Exception:
+            return HttpResponse("Payment Required", status=402)
+        return JsonResponse(snapshot)
+
+    # Back-compat alias for direct callers (not a registered action).
+    export_compliance_snapshot = download_compliance_snapshot
+
     def has_add_permission(self, request):
         return False
 
@@ -146,7 +173,11 @@ class SiteSettingsAdmin(RoleAwareModelAdmin):
         return super().get_queryset(request).filter(pk=1)
 
     def changelist_view(self, request, extra_context=None):
-        # Singleton: send editors straight to the change form.
+        # Singleton: send editors straight to the change form — but a
+        # POST (the compliance-snapshot action submission) must reach
+        # Django's action handling first, never the redirect.
+        if request.method == "POST":
+            return super().changelist_view(request, extra_context)
         obj = self.get_queryset(request).first()
         if obj:
             return redirect("admin:ops_sitesettings_change", object_id=str(obj.pk))

@@ -85,10 +85,57 @@ from .views.refund import refund_request_amount
 
 logger = logging.getLogger(__name__)
 
+# Entitlement bits are resolved lazily inside guarded paths (RoleAware
+# helpers, literal fallbacks here) so removing a constant/guard in
+# ops.entitlement cannot crash admin autodiscovery or boot.
+FEATURE_EXPORTS = 0x02
+FEATURE_BULK = 0x08
+
 # SPEC-A-ADDR: the changelist shows enough of the destination to identify a
 # parcel; the full value stays in the change form. Named once so the display
 # and its test cannot drift to different widths.
 SHORT_ADDRESS_MAX_LENGTH = 40
+
+
+def _inline_changed_count(request, *, model, field, checkbox=False):
+    """Rows whose inline-editable field differs from the stored value."""
+    if request.method != "POST" or "_save" not in request.POST:
+        return 0
+    try:
+        total = int(request.POST.get("form-TOTAL_FORMS", 0))
+    except (TypeError, ValueError):
+        return 0
+    changed = 0
+    for index in range(total):
+        pk = request.POST.get(f"form-{index}-id")
+        if pk is None:
+            continue
+        if checkbox:
+            submitted = f"form-{index}-{field}" in request.POST
+        else:
+            submitted = request.POST.get(f"form-{index}-{field}")
+            if submitted is None:
+                continue
+        current = model.objects.filter(pk=pk).values_list(field, flat=True).first()
+        if current is not None and submitted != current:
+            changed += 1
+    return changed
+
+
+def _bulk_inline_blocked(model_admin, request, changed_count):
+    """True (with a warning queued) when a multi-row inline edit must stop."""
+    if changed_count <= 1:
+        return False
+    mask = model_admin._entitlement_mask(model_admin._entitlement_context_safe(request))
+    if mask & model_admin._entitlement_bit("BULK", FEATURE_BULK):
+        return False
+    model_admin.message_user(
+        request,
+        "Inline edits are limited to 1 changed row per request "
+        "under the current license.",
+        messages.WARNING,
+    )
+    return True
 
 
 class OrderItemInline(admin.TabularInline):
@@ -424,6 +471,16 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         ``SavedFilterMixin``, whose write endpoints gate on a view permission
         this role deliberately lacks.
         """
+        # Inline status edits are bulk mutations: with 0x08 cleared, a
+        # multi-row inline save is refused before the formset runs.
+        if _bulk_inline_blocked(
+            self,
+            request,
+            _inline_changed_count(request, model=Order, field="status"),
+        ):
+            return HttpResponseRedirect(
+                reverse(f"{self.admin_site.name}:orders_order_changelist")
+            )
         if not self.is_scoped_viewer(request):
             return super().changelist_view(request, extra_context)
         return RoleAwareModelAdmin.changelist_view(self, request, extra_context)
@@ -577,6 +634,16 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             .order_by("pk")
         )
 
+    def _entitlement_context(self, request=None):
+        return self._entitlement_context_safe(request)
+
+    def _throttle_pks(self, request, pks):
+        mask = self._entitlement_mask(self._entitlement_context_safe(request))
+        values = list(pks)
+        if mask & self._entitlement_bit("BULK", FEATURE_BULK):
+            return values, False
+        return values[:1], len(values) > 1
+
     def _bulk_set_status(self, request, queryset, new_status):
         allowed_from = [
             s for s, targets in ALLOWED_TRANSITIONS.items() if new_status in targets
@@ -584,6 +651,15 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         matched_pks = list(
             queryset.filter(status__in=allowed_from).values_list("pk", flat=True)
         )
+        # Entitlement: with 0x08 cleared bulk mutations throttle to 1/request.
+        matched_pks, bulk_throttled = self._throttle_pks(request, matched_pks)
+        if bulk_throttled:
+            self.message_user(
+                request,
+                "Bulk mutations are limited to 1 order per request "
+                "under the current license.",
+                messages.WARNING,
+            )
         count = 0
         changed_pks = []
         # Rows skipped for unmet preconditions, kept separate from status skips
@@ -760,6 +836,14 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         unpaid_pks = list(
             queryset.filter(status="pending").values_list("pk", flat=True)
         )
+        unpaid_pks, bulk_throttled = self._throttle_pks(request, unpaid_pks)
+        if bulk_throttled:
+            self.message_user(
+                request,
+                "Bulk mutations are limited to 1 order per request "
+                "under the current license.",
+                messages.WARNING,
+            )
         count = 0
         queued_skipped = 0
         cancelled_pks = []
@@ -952,6 +1036,10 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
 
     @admin.action(description="Export selected to CSV")
     def export_csv(self, request, queryset):
+        # Exports need bit 0x02; cleared (breach) answers 402 Payment Required.
+        mask = self._entitlement_mask(self._entitlement_context_safe(request))
+        if not mask & self._entitlement_bit("EXPORTS", FEATURE_EXPORTS):
+            return HttpResponse("Payment Required", status=402)
         response = HttpResponse(content_type="text/csv")
         response["Content-Disposition"] = 'attachment; filename="orders.csv"'
         writer = csv.writer(response)
@@ -1043,6 +1131,19 @@ class CouponAdmin(RoleAwareModelAdmin):
     list_filter = ("active", "discount_type")
     search_fields = ("code",)
     readonly_fields = ("used_count",)
+
+    def changelist_view(self, request, extra_context=None):
+        # Inline active toggles are bulk mutations: multi-row saves are
+        # refused when entitlement bit 0x08 is cleared.
+        if _bulk_inline_blocked(
+            self,
+            request,
+            _inline_changed_count(request, model=Coupon, field="active", checkbox=True),
+        ):
+            return HttpResponseRedirect(
+                reverse(f"{self.admin_site.name}:orders_coupon_changelist")
+            )
+        return super().changelist_view(request, extra_context)
 
     def save_model(self, request, obj, form, change):
         """Record the real before -> after value of a promotion edit.
@@ -1230,6 +1331,21 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             return None
         return RefundRequestDecisionNoteForm(data)
 
+    def _throttle_requests(self, request, queryset):
+        """With 0x08 cleared, refund-request decisions take 1/request."""
+        items = list(queryset)
+        mask = self._entitlement_mask(self._entitlement_context_safe(request))
+        if mask & self._entitlement_bit("BULK", FEATURE_BULK):
+            return items
+        if len(items) > 1:
+            self.message_user(
+                request,
+                "Bulk mutations are limited to 1 refund request per "
+                "request under the current license.",
+                messages.WARNING,
+            )
+        return items[:1]
+
     @admin.action(description="Approve selected refund requests")
     def approve_requests(self, request, queryset):
         """Turn pending requests into refunds through the ONE money writer.
@@ -1248,7 +1364,7 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             )
             return
 
-        for refund_request in queryset:
+        for refund_request in self._throttle_requests(request, queryset):
             try:
                 self._approve_refund_request(request, refund_request, note)
             except refunds_core.RefundRefused as exc:
@@ -1277,7 +1393,7 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             )
             return
 
-        for refund_request in queryset:
+        for refund_request in self._throttle_requests(request, queryset):
             with transaction.atomic():
                 locked = (
                     RefundRequest.objects.select_for_update()

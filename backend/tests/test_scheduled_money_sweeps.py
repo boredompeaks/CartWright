@@ -42,6 +42,8 @@ EXPECTED_EXTRA_KEYS = {
     "reconcile_held_capture_refunds",  # task: PR193-delta2 (was delta1 omission)
     "sweep_refund_reservations",
     "purge_payment_events",
+    "node_heartbeat_sweep",  # entitlement: serving-node heartbeat (~15m)
+    "send_telemetry_beat",  # entitlement: telemetry outbox beat (~6h)
 }
 EXPECTED_EXTRA_TASKS = {
     "drain_recorded_captures": "orders.tasks.drain_recorded_captures",
@@ -49,6 +51,8 @@ EXPECTED_EXTRA_TASKS = {
     "reconcile_held_capture_refunds": "orders.tasks.reconcile_held_capture_refunds",
     "sweep_refund_reservations": "orders.tasks.sweep_refund_reservations",
     "purge_payment_events": "orders.tasks.purge_payment_events",
+    "node_heartbeat_sweep": "ops.tasks.node_heartbeat_sweep",
+    "send_telemetry_beat": "ops.tasks.send_telemetry_beat",
 }
 
 
@@ -68,7 +72,7 @@ class ExtraScheduleShapeTests(SimpleTestCase):
             "common.tasks.purge_notification_outbox",
         )
 
-    def test_extra_schedule_is_exactly_the_five_money_path_entries(self):
+    def test_extra_schedule_is_exactly_the_money_path_entries(self):
         self.assertEqual(set(settings.CELERY_BEAT_EXTRA_SCHEDULE), EXPECTED_EXTRA_KEYS)
         self.assertEqual(
             set(settings.CELERY_BEAT_EXTRA_SCHEDULE) - EXPECTED_BASE_KEYS,
