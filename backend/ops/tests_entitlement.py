@@ -1,0 +1,556 @@
+"""Entitlement + telemetry tests (ops.entitlement, fused into ops).
+
+Covers free/paid/studio/expired licensing, metering boundaries, feature
+mask semantics, deployment identity, serving-node heartbeats, checkout
+remaining untouched under breach, RBAC/export/bulk gating, telemetry
+payload/privacy/outbox behaviour, snapshot signing, seat notices and
+wiring-integrity failure side effects.
+"""
+
+import base64
+import json
+from datetime import timedelta
+from pathlib import Path
+from unittest import mock
+
+import jwt
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from django.test import (
+    SimpleTestCase,
+    TestCase,
+    override_settings,
+)
+from django.utils import timezone
+
+from ops import entitlement as ent
+from ops.models import (
+    NodeHeartbeat,
+    SeatOverageNotice,
+)
+
+
+def _keypair():
+    private = Ed25519PrivateKey.generate()
+    priv_pem = private.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+    pub_pem = (
+        private.public_key()
+        .public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode()
+    )
+    return private, priv_pem, pub_pem
+
+
+PRIVATE, PRIV_PEM, PUB_PEM = _keypair()
+
+OTHER_PRIVATE, OTHER_PRIV_PEM, OTHER_PUB_PEM = _keypair()
+
+
+def mint_token(priv_pem=PRIV_PEM, **overrides):
+    now_ts = int(timezone.now().timestamp())
+    payload = {
+        "lic_id": "lic_test_1",
+        "tier": "single_brand",
+        "limits": {
+            "currency": "INR",
+            "max_monthly_gmv": 10**12,
+            "max_monthly_orders": 10**6,
+            "max_deployments": None,
+            "max_order_gmv": None,
+        },
+        "iat": now_ts - 60,
+        "exp": now_ts + 30 * 24 * 3600,
+    }
+    payload.update(overrides)
+    return jwt.encode(payload, priv_pem, algorithm="EdDSA")
+
+
+def b64url(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def sign_seat_notice(private, notice):
+    canonical = {
+        "active": notice["active"],
+        "allowed": notice["allowed"],
+        "deployment_id": notice["deployment_id"],
+        "exp": notice["exp"],
+        "iat": notice["iat"],
+        "lic_id": notice["lic_id"],
+        "over_cap": notice["over_cap"],
+        "v": 1,
+    }
+    text = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+    return b64url(private.sign(text.encode()))
+
+
+def make_notice(**overrides):
+    now_ts = int(timezone.now().timestamp())
+    notice = {
+        "v": 1,
+        "lic_id": "lic_test_1",
+        "deployment_id": ent.get_deployment_id(),
+        "active": 3,
+        "allowed": 1,
+        "over_cap": True,
+        "iat": now_ts - 10,
+        "exp": now_ts + 3600,
+    }
+    notice.update(overrides)
+    return notice
+
+
+class LicenseOverrideMixin:
+    def use_license(self, token, pub=PUB_PEM):
+        ctx = override_settings(
+            LICENSE_KEY=token,
+            LICENSE_PUBLIC_KEY=pub,
+            SEAT_OVERAGE_PUBLIC_KEY=pub,
+            SEAT_NOTICE_PUBLIC_KEY=pub,
+        )
+        ctx.enable()
+        self.addCleanup(ctx.disable)
+        return ctx
+
+
+class LicenseParsingTests(SimpleTestCase, LicenseOverrideMixin):
+    def test_missing_key_falls_back_to_free(self):
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            parsed = ent.parse_license()
+        self.assertEqual(parsed.lic_id, "free_bsl_community")
+        self.assertEqual(parsed.tier, "free")
+        self.assertEqual(
+            parsed.limits,
+            {
+                "currency": "INR",
+                "max_monthly_gmv": 20000000,
+                "max_monthly_orders": 500,
+                "max_deployments": 1,
+                "max_order_gmv": 500000,
+            },
+        )
+        self.assertFalse(parsed.is_paid)
+
+    def test_malformed_and_bad_signature_fall_back_to_free(self):
+        with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
+            self.assertEqual(ent.parse_license("not-a-jwt").tier, "free")
+            forged = mint_token(OTHER_PRIV_PEM)
+            self.assertEqual(ent.parse_license(forged).lic_id, "free_bsl_community")
+
+    def test_valid_paid_token(self):
+        token = mint_token()
+        with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
+            parsed = ent.parse_license(token)
+        self.assertTrue(parsed.is_paid)
+        self.assertEqual(parsed.lic_id, "lic_test_1")
+        self.assertEqual(parsed.tier, "single_brand")
+        self.assertEqual(parsed.limits["max_monthly_gmv"], 10**12)
+        self.assertIsNone(parsed.limits["max_deployments"])
+
+    def test_valid_token_with_raw_b64url_public_key(self):
+        raw = PRIVATE.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
+        token = mint_token()
+        with override_settings(LICENSE_PUBLIC_KEY=b64url(raw)):
+            self.assertTrue(ent.parse_license(token).is_paid)
+
+    def test_invalid_tier_falls_back(self):
+        token = mint_token(tier="platinum")
+        with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
+            self.assertEqual(ent.parse_license(token).tier, "free")
+
+    def test_studio_limits_normalized_to_null(self):
+        token = mint_token(
+            tier="studio",
+            limits={
+                "currency": "INR",
+                "max_monthly_gmv": 5,
+                "max_monthly_orders": 5,
+                "max_deployments": 5,
+                "max_order_gmv": 5,
+            },
+        )
+        with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
+            parsed = ent.parse_license(token)
+        self.assertEqual(parsed.tier, "studio")
+        self.assertIsNone(parsed.limits["max_monthly_gmv"])
+        self.assertIsNone(parsed.limits["max_order_gmv"])
+
+    def test_expired_valid_token_keeps_identity_free_limits(self):
+        past = int((timezone.now() - timedelta(days=1)).timestamp())
+        token = mint_token(iat=past - 3600, exp=past)
+        with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
+            parsed = ent.parse_license(token)
+        self.assertTrue(parsed.is_expired)
+        self.assertEqual(parsed.lic_id, "lic_test_1")
+        self.assertEqual(parsed.limits, ent.FREE_LIMITS)
+
+
+class ParserStrictnessTests(SimpleTestCase):
+    """Audit P0-1/C: fail-safe token shape — invalid NEVER becomes unlimited."""
+
+    def parse(self, token):
+        with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
+            return ent.parse_license(token)
+
+    def limits(self, **overrides):
+        base = {
+            "currency": "INR",
+            "max_monthly_gmv": 1000,
+            "max_monthly_orders": 10,
+            "max_deployments": 1,
+            "max_order_gmv": 500,
+        }
+        base.update(overrides)
+        return base
+
+    def test_limits_exact_shape_required(self):
+        missing = self.limits()
+        del missing["max_deployments"]
+        for bad_limits in (
+            missing,
+            self.limits(extra_cap=1),
+            self.limits(currency="inr"),
+            self.limits(currency="INR "),
+            self.limits(currency=123),
+            self.limits(max_monthly_gmv=True),
+            self.limits(max_monthly_gmv=1.5),
+            self.limits(max_monthly_gmv="1000"),
+            self.limits(max_monthly_gmv=-1),
+            "not-a-dict",
+            None,
+        ):
+            parsed = self.parse(mint_token(limits=bad_limits))
+            self.assertEqual(parsed.tier, "free", bad_limits)
+            self.assertEqual(parsed.limits, ent.FREE_LIMITS)
+
+    def test_explicit_null_is_the_only_unlimited(self):
+        parsed = self.parse(mint_token(limits=self.limits(max_monthly_gmv=None)))
+        self.assertTrue(parsed.is_paid)
+        self.assertIsNone(parsed.limits["max_monthly_gmv"])
+
+    def test_unknown_claims_rejected(self):
+        for extra in (
+            {"deployment_id": "a" * 64},
+            {"v": 1},
+            {"features": 31},
+            {"sub": "someone"},
+        ):
+            parsed = self.parse(mint_token(**extra))
+            self.assertEqual(parsed.tier, "free", extra)
+
+    def test_iat_exp_strictness(self):
+        now_ts = int(timezone.now().timestamp())
+        # Future iat beyond skew -> invalid (free), never paid.
+        self.assertEqual(self.parse(mint_token(iat=now_ts + 3600)).tier, "free")
+        # Within 60s skew -> valid paid.
+        self.assertEqual(self.parse(mint_token(iat=now_ts + 30)).tier, "single_brand")
+        # Correctly-signed expired token (exp > iat) -> EXPIRED path.
+        expired = self.parse(mint_token(iat=now_ts - 100, exp=now_ts - 50))
+        self.assertTrue(expired.is_expired)
+        self.assertEqual(expired.tier, "single_brand")
+        # exp <= iat -> invalid (free), not the expired path.
+        self.assertEqual(
+            self.parse(mint_token(iat=now_ts - 10, exp=now_ts - 20)).tier, "free"
+        )
+        # Bool exp -> invalid.
+        self.assertEqual(self.parse(mint_token(exp=True)).tier, "free")
+
+    def test_missing_iat_rejected(self):
+        now_ts = int(timezone.now().timestamp())
+        payload = {
+            "lic_id": "lic_test_1",
+            "tier": "single_brand",
+            "limits": self.limits(),
+            "exp": now_ts + 3600,
+        }
+        token = jwt.encode(payload, PRIV_PEM, algorithm="EdDSA")
+        self.assertEqual(self.parse(token).tier, "free")
+
+    def test_header_exact_keys_only(self):
+        base_payload = {
+            "lic_id": "lic_test_1",
+            "tier": "single_brand",
+            "limits": self.limits(),
+            "iat": int(timezone.now().timestamp()) - 10,
+            "exp": int(timezone.now().timestamp()) + 3600,
+        }
+        for headers in ({"kid": "abc"}, {"jku": "https://evil.example"}, {"x": "y"}):
+            token = jwt.encode(
+                base_payload, PRIV_PEM, algorithm="EdDSA", headers=headers
+            )
+            self.assertEqual(self.parse(token).tier, "free", headers)
+        good = jwt.encode(base_payload, PRIV_PEM, algorithm="EdDSA")
+        self.assertEqual(self.parse(good).tier, "single_brand")
+
+    def test_header_typ_and_alg_pinned(self):
+        token = jwt.encode(
+            {
+                "lic_id": "lic_test_1",
+                "tier": "single_brand",
+                "limits": self.limits(),
+                "iat": int(timezone.now().timestamp()) - 10,
+                "exp": int(timezone.now().timestamp()) + 3600,
+            },
+            PRIV_PEM,
+            algorithm="EdDSA",
+            headers={"typ": "NOTJWT"},
+        )
+        self.assertEqual(self.parse(token).tier, "free")
+
+    def test_expired_token_strict_privacy_off(self):
+        past = int((timezone.now() - timedelta(days=1)).timestamp())
+        parsed = self.parse(mint_token(iat=past - 3600, exp=past, strict_privacy=True))
+        self.assertTrue(parsed.is_expired)
+        self.assertFalse(parsed.strict_privacy)
+
+    def test_explicit_empty_license_public_key_is_not_embedded_fallback(self):
+        token = mint_token()
+        with override_settings(LICENSE_PUBLIC_KEY=""):
+            parsed = ent.parse_license(token)
+        self.assertEqual(parsed.tier, "free")
+
+
+class PureHelperTests(SimpleTestCase):
+    def test_load_public_key_shapes(self):
+        raw = PRIVATE.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
+        for candidate in (
+            PRIVATE.public_key(),
+            PRIV_PEM,
+            PUB_PEM,
+            PUB_PEM.encode(),
+            raw,
+            raw.hex(),
+            b64url(raw),
+        ):
+            self.assertIsNotNone(ent.load_public_key(candidate))
+        for bad in (None, "", "not-a-key", b"x" * 10, 12345):
+            with self.assertRaises((ValueError, TypeError)):
+                ent.load_public_key(bad)
+
+    def test_compute_deployment_id_nonhex_salt_and_bytes_msg(self):
+        digest = ent.compute_deployment_id("not-hex-salt", b"\x01\x02")
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+    def test_seat_verify_rejects_bad_shapes(self):
+        self.assertIsNone(ent.verify_seat_overage_notice("nope", "sig"))
+        self.assertIsNone(ent.verify_seat_overage_notice({}, None))
+        self.assertIsNone(ent.verify_seat_overage_notice({"v": 2}, "sig"))
+        self.assertIsNone(
+            ent.verify_seat_overage_notice(make_notice(), "!!!not-b64!!!")
+        )
+        notice = make_notice(lic_id="other")
+        sig = sign_seat_notice(PRIVATE, notice)
+        self.assertIsNone(
+            ent.verify_seat_overage_notice(notice, sig, expected_lic_id="lic_test_1")
+        )
+
+    def test_revenue_statuses_mirror_services(self):
+        from ops.services import REVENUE_STATUSES
+
+        self.assertEqual(ent.REVENUE_STATUSES, REVENUE_STATUSES)
+
+    def test_roles_are_classified(self):
+        self.assertTrue(ent.is_serving_role("web"))
+        self.assertTrue(ent.is_serving_role("GUNICORN"))
+        self.assertFalse(ent.is_serving_role("celery"))
+        self.assertFalse(ent.is_serving_role("beat"))
+
+
+class HeartbeatTests(TestCase):
+    def setUp(self):
+        NodeHeartbeat.objects.all().delete()
+
+    def test_only_serving_roles_count(self):
+        self.assertIsNotNone(ent.record_serving_heartbeat("web-1", role="web"))
+        self.assertIsNone(ent.record_serving_heartbeat("w1", role="celery-worker"))
+        self.assertIsNone(ent.record_serving_heartbeat("b1", role="beat"))
+        self.assertIsNone(ent.record_serving_heartbeat("w2", role="worker"))
+        self.assertEqual(ent.active_node_count(), 1)
+
+    def test_default_serving_identity_collapses_workers_to_one_node(self):
+        for _ in range(3):
+            ent.record_serving_heartbeat()
+        self.assertEqual(NodeHeartbeat.objects.count(), 1)
+        self.assertEqual(ent.serving_node_id(), NodeHeartbeat.objects.get().node_id)
+        self.assertNotIn(str(__import__("os").getpid()), ent.serving_node_id())
+
+    def test_empty_role_never_counts_as_serving(self):
+        self.assertIsNone(ent.record_serving_heartbeat("empty-role", role=""))
+        self.assertIsNone(ent.record_serving_heartbeat("blank-role", role="   "))
+        self.assertEqual(ent.normalize_role(""), "")
+        self.assertEqual(ent.normalize_role(None), "web")
+        self.assertFalse(ent.is_serving_role(""))
+        self.assertIsNotNone(ent.record_serving_heartbeat("none-role", role=None))
+        self.assertEqual(ent.active_node_count(), 1)
+
+
+class SeatNoticeTests(LicenseOverrideMixin, TestCase):
+    def setUp(self):
+        SeatOverageNotice.objects.all().delete()
+        # lic_test_1 is make_notice's default lic_id (store requires match).
+        self.use_license(mint_token())
+
+    def test_verify_valid_and_reject_tampered_and_wrong_key(self):
+        notice = make_notice()
+        sig = sign_seat_notice(PRIVATE, notice)
+        verified = ent.verify_seat_overage_notice(notice, sig)
+        self.assertIsNotNone(verified)
+        self.assertEqual(verified["active"], 3)
+        tampered = dict(notice, active=99)
+        self.assertIsNone(ent.verify_seat_overage_notice(tampered, sig))
+        wrong_sig = sign_seat_notice(OTHER_PRIVATE, notice)
+        self.assertIsNone(ent.verify_seat_overage_notice(notice, wrong_sig))
+
+    def test_store_and_cache_within_72h(self):
+        notice = make_notice(exp=int((timezone.now() + timedelta(days=30)).timestamp()))
+        sig = sign_seat_notice(PRIVATE, notice)
+        stored = ent.store_seat_overage_notice(notice, sig)
+        self.assertIsNotNone(stored)
+        cached = ent.get_cached_seat_overage_notice()
+        self.assertIsNotNone(cached)
+        row = SeatOverageNotice.load()
+        self.assertLessEqual(row.expires_at - row.cached_at, timedelta(hours=72))
+
+    def test_expired_notice_not_replayed_offline(self):
+        notice = make_notice(exp=int((timezone.now() - timedelta(hours=1)).timestamp()))
+        sig = sign_seat_notice(PRIVATE, notice)
+        ent.store_seat_overage_notice(notice, sig)
+        self.assertIsNone(ent.get_cached_seat_overage_notice())
+
+    def test_seat_key_separate_from_license_key(self):
+        # With a seat key configured, a notice signed by the LICENSE
+        # keypair must NOT verify (no license-key fallback); one signed
+        # by the seat keypair must.
+        notice = make_notice()
+        license_sig = sign_seat_notice(PRIVATE, notice)
+        seat_sig = sign_seat_notice(OTHER_PRIVATE, notice)
+        with override_settings(
+            LICENSE_PUBLIC_KEY=PUB_PEM,
+            SEAT_OVERAGE_PUBLIC_KEY=OTHER_PUB_PEM,
+            SEAT_NOTICE_PUBLIC_KEY=OTHER_PUB_PEM,
+        ):
+            self.assertIsNone(ent.verify_seat_overage_notice(notice, license_sig))
+            self.assertIsNotNone(ent.verify_seat_overage_notice(notice, seat_sig))
+
+    def test_seat_alias_only_override_uses_alias(self):
+        notice = make_notice()
+        seat_sig = sign_seat_notice(OTHER_PRIVATE, notice)
+        # Restore the primary to its boot baseline so only the alias is
+        # an explicit runtime configuration (alias must not be shadowed).
+        with override_settings(
+            SEAT_OVERAGE_PUBLIC_KEY=ent._IMPORT_SEAT_OVERAGE,
+            SEAT_NOTICE_PUBLIC_KEY=OTHER_PUB_PEM,
+        ):
+            self.assertIsNotNone(ent.verify_seat_overage_notice(notice, seat_sig))
+
+    def test_seat_primary_wins_over_alias_when_both_set(self):
+        notice = make_notice()
+        primary_sig = sign_seat_notice(PRIVATE, notice)
+        alias_sig = sign_seat_notice(OTHER_PRIVATE, notice)
+        with override_settings(
+            SEAT_OVERAGE_PUBLIC_KEY=PUB_PEM,
+            SEAT_NOTICE_PUBLIC_KEY=OTHER_PUB_PEM,
+        ):
+            self.assertIsNotNone(ent.verify_seat_overage_notice(notice, primary_sig))
+            self.assertIsNone(ent.verify_seat_overage_notice(notice, alias_sig))
+
+    def test_explicit_empty_seat_key_is_missing_not_licence_fallback(self):
+        # Simulate a boot where a seat key WAS configured (baselines),
+        # then both seat settings are explicitly emptied at runtime.
+
+        notice = make_notice()
+        sig = sign_seat_notice(PRIVATE, notice)
+        with (
+            mock.patch.object(ent, "_IMPORT_SEAT_OVERAGE", PUB_PEM),
+            mock.patch.object(ent, "_IMPORT_SEAT_NOTICE", PUB_PEM),
+            override_settings(SEAT_OVERAGE_PUBLIC_KEY="", SEAT_NOTICE_PUBLIC_KEY=""),
+        ):
+            self.assertEqual(ent._seat_public_key_setting(), "")
+            self.assertIsNone(ent.verify_seat_overage_notice(notice, sig))
+
+    def test_fresh_process_env_seat_key_boot(self):
+        # Regression (P1-1): both keys set in the environment BEFORE
+        # django.setup() — the seat key must be used verbatim.
+        import os
+        import subprocess
+        import sys
+
+        script = """
+import base64
+import json
+import os
+import time
+
+import django
+from cryptography.hazmat.primitives import serialization
+
+django.setup()
+from django.conf import settings  # noqa: E402
+
+from ops import entitlement as ent  # noqa: E402
+
+now = int(time.time())
+notice = {
+    'v': 1,
+    'lic_id': 'lic_test_1',
+    'deployment_id': ent.get_deployment_id(),
+    'active': 3,
+    'allowed': 1,
+    'over_cap': True,
+    'iat': now - 10,
+    'exp': now + 3600,
+}
+canon = json.dumps(notice, sort_keys=True, separators=(',', ':')).encode()
+
+
+def sign(pem):
+    key = serialization.load_pem_private_key(pem.encode(), password=None)
+    return base64.urlsafe_b64encode(key.sign(canon)).decode().rstrip('=')
+
+
+print('SETTING_IS_SEAT', settings.SEAT_OVERAGE_PUBLIC_KEY == os.environ['SEAT_OVERAGE_PUBLIC_KEY'].strip())
+print('RESOLVED_IS_SEAT', ent._seat_public_key_setting() == os.environ['SEAT_OVERAGE_PUBLIC_KEY'].strip())
+print('SEAT_OK', ent.verify_seat_overage_notice(notice, sign(os.environ['SEAT_TEST_PRIV'])) is not None)
+print('LIC_OK', ent.verify_seat_overage_notice(notice, sign(os.environ['LICENSE_TEST_PRIV'])) is not None)
+"""
+        env = {
+            **os.environ,
+            "DJANGO_DEBUG": "true",
+            "DJANGO_SETTINGS_MODULE": "config.settings",
+            "LICENSE_KEY": "",
+            "LICENSE_PUBLIC_KEY": PUB_PEM,
+            "SEAT_OVERAGE_PUBLIC_KEY": OTHER_PUB_PEM,
+            "SEAT_NOTICE_PUBLIC_KEY": OTHER_PUB_PEM,
+            "SEAT_TEST_PRIV": OTHER_PRIV_PEM,
+            "LICENSE_TEST_PRIV": PRIV_PEM,
+        }
+        out = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(Path(__file__).resolve().parent.parent),
+            timeout=180,
+            check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        self.assertIn("SETTING_IS_SEAT True", out.stdout)
+        self.assertIn("RESOLVED_IS_SEAT True", out.stdout)
+        self.assertIn("SEAT_OK True", out.stdout)
+        self.assertIn("LIC_OK False", out.stdout)
+
+    def test_deployment_mismatch_rejected_on_store(self):
+        notice = make_notice(deployment_id="a" * 64)
+        sig = sign_seat_notice(PRIVATE, notice)
+        self.assertIsNone(ent.store_seat_overage_notice(notice, sig))

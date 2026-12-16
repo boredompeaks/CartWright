@@ -1,5 +1,8 @@
+import secrets
+
 from django.core.validators import MaxValueValidator
 from django.db import models
+from django.utils import timezone
 
 # The return window published when ``return_window_days`` is unset: a POLICY
 # constant a merchant edits in the admin, not deployment config.
@@ -115,3 +118,123 @@ class SiteSettings(models.Model):
 
     def __str__(self):
         return "Site settings"
+
+
+def _new_deployment_salt():
+    """64 lowercase hex chars (32 random bytes) for HMAC deployment ids."""
+    return secrets.token_hex(32)
+
+
+class DeploymentIdentity(models.Model):
+    """Singleton deployment identity beside ``SiteSettings`` (ops app).
+
+    Holds the persistent random ``deployment_salt`` (never serialised, never
+    leaves the DB), the locally generated Ed25519 keypair used to sign
+    air-gap compliance snapshots, telemetry cadence state, and the
+    compliance-integrity failure flag. The public deployment id is
+    ``HMAC-SHA256(key=salt_bytes, msg=system_identifier_hex)`` — see
+    ``ops.entitlement.get_deployment_id`` — so the raw Postgres system
+    identifier is never stored or exposed.
+    """
+
+    deployment_salt = models.CharField(
+        max_length=128, default=_new_deployment_salt, editable=False
+    )
+    # Local snapshot signing key (PEM). Generated lazily by
+    # ops.entitlement.ensure_snapshot_keypair; blank until first snapshot.
+    snapshot_private_key = models.TextField(blank=True, default="", editable=False)
+    snapshot_public_key = models.TextField(blank=True, default="", editable=False)
+    integrity_failed = models.BooleanField(default=False, editable=False)
+    integrity_reason = models.CharField(
+        max_length=500, blank=True, default="", editable=False
+    )
+    telemetry_next_due_at = models.DateTimeField(null=True, blank=True)
+    telemetry_last_sent_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Deployment identity"
+        verbose_name_plural = "Deployment identity"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1  # singleton, like SiteSettings
+        if not self.deployment_salt:
+            self.deployment_salt = _new_deployment_salt()
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def load(cls):
+        obj, _created = cls.objects.get_or_create(
+            pk=1, defaults={"deployment_salt": _new_deployment_salt()}
+        )
+        return obj
+
+    def mark_integrity_failed(self, reason):
+        self.integrity_failed = True
+        self.integrity_reason = (reason or "")[:500]
+        self.save(update_fields=["integrity_failed", "integrity_reason", "updated_at"])
+
+    def clear_integrity_failure(self):
+        if not self.integrity_failed:
+            return
+        self.integrity_failed = False
+        self.integrity_reason = ""
+        self.save(update_fields=["integrity_failed", "integrity_reason", "updated_at"])
+
+    def __str__(self):
+        return "Deployment identity"
+
+
+class NodeHeartbeat(models.Model):
+    """Liveness row for one SERVING app node (web/gunicorn replica).
+
+    Only serving roles are ever written here (see
+    ``ops.entitlement.record_serving_heartbeat``): Celery workers and beat
+    never record a row, so they can never be counted as extra seats.
+    ``active_nodes`` for telemetry / seat-cap checks counts distinct
+    serving rows seen inside the freshness window.
+    """
+
+    node_id = models.CharField(max_length=200, unique=True)
+    role = models.CharField(max_length=32, default="web")
+    last_seen_at = models.DateTimeField(default=timezone.now)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Node heartbeat"
+        verbose_name_plural = "Node heartbeats"
+
+    def __str__(self):
+        return f"{self.node_id} ({self.role})"
+
+
+class SeatOverageNotice(models.Model):
+    """Singleton cache of the last verified seat-overage notice.
+
+    Cached at most 72 hours: ``expires_at`` is the earlier of the notice's
+    own ``exp`` and ``cached_at + 72h``. Offline deployments replay the
+    last unexpired cached notice (see ``ops.entitlement``).
+    """
+
+    payload = models.JSONField(null=True, blank=True)
+    signature = models.CharField(max_length=512, blank=True, default="")
+    cached_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Seat overage notice"
+        verbose_name_plural = "Seat overage notice"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def load(cls):
+        obj, _created = cls.objects.get_or_create(pk=1)
+        return obj
+
+    def __str__(self):
+        return "Seat overage notice"
