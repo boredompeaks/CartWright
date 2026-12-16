@@ -1040,6 +1040,8 @@ class DurableIntentReplayTests(ApiTestCase):
         )
         data = get_health()
         self.assertEqual(data["checks"]["notification_dead_letters"], 2)
+        self.assertEqual(data["checks"]["notification_dead_letter_outbox"], 1)
+        self.assertEqual(data["checks"]["notification_dead_letter_intents"], 1)
         self.assertEqual(data["checks"]["notification_pending_intents"], 1)
         with mock.patch.object(
             Order.objects, "filter", side_effect=Exception("db gone")
@@ -1047,6 +1049,18 @@ class DurableIntentReplayTests(ApiTestCase):
             down = get_health()
         self.assertEqual(down["checks"]["notification_dead_letters"], 0)
         self.assertEqual(down["checks"]["notification_pending_intents"], 0)
+        # S2: the same key set degrades to zeros/false -- no notification query
+        # runs once the database probe already failed.
+        self.assertFalse(down["checks"]["notification_outbox_healthy"])
+        for key in (
+            "notification_dead_letter_outbox",
+            "notification_dead_letter_intents",
+            "notification_failed_backoff",
+            "notification_expired_undelivered",
+            "notification_oldest_pending_intent_age_seconds",
+        ):
+            with self.subTest(check=key):
+                self.assertEqual(down["checks"][key], 0)
 
     def test_immediate_success_clears_prior_error(self):
         buyer = self.make_user("dur-clear")
@@ -1130,6 +1144,13 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertIn("notification_pending_intents", data["checks"])
         self.assertEqual(data["checks"]["notification_pending_intents"], 2)
         self.assertEqual(data["checks"]["notification_dead_letters"], 1)
+        # S2 split: the one DEAD row is an intent, none is an outbox row, and a
+        # fresh unleased pending intent is reported without gating status.
+        self.assertEqual(data["checks"]["notification_dead_letter_outbox"], 0)
+        self.assertEqual(data["checks"]["notification_dead_letter_intents"], 1)
+        self.assertLess(
+            data["checks"]["notification_oldest_pending_intent_age_seconds"], 300
+        )
         self.assertEqual(data["status"], "ok")
 
 

@@ -4103,9 +4103,13 @@ class ShippedPreconditionTests(OrderTestBase):
 
     def test_change_form_delivers_itemless_order_without_preconditions(self):
         """Only the shipped edge carries preconditions: delivered registers none, so the registry is per-status, never a global gate."""
-        order = self._confirmed_row(paid=True, with_item=False)
+        # Reach shipped through the legal path (captured + items), then strip
+        # the lines: the bare itemless row is the fixture, not a write the
+        # save guard would ever allow.
+        order = self._confirmed_row(paid=True, with_item=True)
         order.status = "shipped"
         order.save(update_fields=["status"])
+        order.items.all().delete()
         order.refresh_from_db()
         self._admin_login()
 
