@@ -442,16 +442,23 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
     # opens the admin door and is_superuser is the trust anchor. Read-only keeps
     # them visible while excluding them from the form, so a crafted POST is ignored.
     PRIVILEGE_FLAGS = ("is_staff", "is_superuser", "user_permissions")
+    # Under the 0x01 lock these restore access to an EXISTING account without
+    # touching roles: is_active reopens an inactive staff row, groups is the
+    # raw M2M the role widget mirrors. (password is a separate, already-locked
+    # view; staff_roles is hidden and refused.)
+    ACCESS_RESTORING_FLAGS = ("is_active", "groups")
 
     def get_readonly_fields(self, request, obj=None):
         readonly = super().get_readonly_fields(request, obj)
-        if obj is not None and not request.user.is_superuser:
-            return tuple(readonly) + self.PRIVILEGE_FLAGS
-        if obj is not None and self._staff_management_locked(request):
-            return tuple(readonly) + tuple(
-                flag for flag in self.PRIVILEGE_FLAGS if flag not in readonly
-            )
-        return readonly
+        if obj is None:
+            return readonly
+        extra = []
+        if not request.user.is_superuser:
+            extra.extend(self.PRIVILEGE_FLAGS)
+        if self._staff_management_locked(request):
+            extra.extend(self.ACCESS_RESTORING_FLAGS)
+            extra.extend(self.PRIVILEGE_FLAGS)
+        return tuple(readonly) + tuple(flag for flag in extra if flag not in readonly)
 
     def _locked_role_write_refused(
         self, request, obj, form, change, role_widget_hidden

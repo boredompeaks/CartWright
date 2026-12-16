@@ -5,6 +5,7 @@ from django import forms
 from django.contrib import admin, messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Count
 from django.http import HttpResponse, HttpResponseRedirect
 from django.shortcuts import render
 from django.urls import reverse
@@ -118,16 +119,29 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             request, self._throttle_queryset(request, queryset)
         )
 
-    # Only a row the flip would change is eligible for the one-item throttle
-    # (owner ruling, PR332): delist targets on-sale rows, relist off-sale.
+    # Only a row the action can really change is eligible for the one-item
+    # throttle (owner ruling, PR332): delist targets on-sale rows, relist
+    # off-sale, and a stock adjustment needs an unambiguous variant target.
     action_eligibility_filters = {
         "delist_products": "_eligible_on_sale_products",
         "relist_products": "_eligible_on_sale_products",
+        "adjust_stock": "_eligible_stock_products",
     }
 
     def _eligible_on_sale_products(self, request, queryset, action_name):
         # Delist flips on-sale rows off; relist flips off-sale rows back on.
         return queryset.filter(is_active=action_name != "relist_products")
+
+    def _eligible_stock_products(self, request, queryset, action_name):
+        """Rows adjust_stock can write without an explicit variant.
+
+        ``Product.adjust_stock`` refuses a multi-variant product (no
+        unambiguous target); letting such a row take the one-item slot made
+        the whole action a no-op with an error message.
+        """
+        return queryset.annotate(_admin_variant_count=Count("variants")).filter(
+            _admin_variant_count__lte=1
+        )
 
     def _throttle_products(self, request, products):
         """With 0x08 cleared, bulk product mutations throttle to 1/request."""

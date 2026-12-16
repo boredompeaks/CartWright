@@ -713,7 +713,13 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         )
 
     def _eligible_status_orders(self, request, queryset, action_name):
-        """Rows whose current status allows the action's target status."""
+        """The first row the action can really move to its target status.
+
+        Status eligibility alone is not enough: a row can pass the state
+        machine and still fail a precondition under the lock (uncaptured
+        payment, no items), and with the one-item throttle it would consume
+        the only slot while a later, fully actionable row is never attempted.
+        """
         new_status = self._BULK_STATUS_TARGETS.get(action_name)
         if new_status is None:
             return queryset
@@ -722,7 +728,11 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             for status, targets in ALLOWED_TRANSITIONS.items()
             if new_status in targets
         ]
-        return queryset.filter(status__in=allowed_from)
+        candidates = queryset.filter(status__in=allowed_from).order_by("pk")
+        for order in candidates.iterator():
+            if not precondition_failures(order, new_status):
+                return queryset.filter(pk=order.pk)
+        return queryset.none()
 
     def _bulk_set_status(self, request, queryset, new_status):
         allowed_from = [
