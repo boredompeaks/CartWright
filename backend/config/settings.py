@@ -572,6 +572,19 @@ SEAT_OVERAGE_PUBLIC_KEY = (
 SEAT_NOTICE_PUBLIC_KEY = (
     os.getenv("SEAT_NOTICE_PUBLIC_KEY") or os.getenv("SEAT_OVERAGE_PUBLIC_KEY") or ""
 ).strip()
+TELEMETRY_ENDPOINT_URL = (
+    os.getenv("TELEMETRY_ENDPOINT_URL") or os.getenv("TELEMETRY_URL") or ""
+).strip() or "https://telemetry.cartwright.invalid/v1/beats"
+TELEMETRY_URL = TELEMETRY_ENDPOINT_URL
+TELEMETRY_TIMEOUT_SECONDS = _env_positive_int("TELEMETRY_TIMEOUT_SECONDS", 5)
+CELERY_BEAT_TELEMETRY_SECONDS = _env_positive_int(
+    "CELERY_BEAT_TELEMETRY_SECONDS", 6 * 60 * 60
+)
+# How often beat wakes the telemetry task to check the randomized ~6h
+# due: 5m ticks bound the send to due + at most one tick.
+CELERY_BEAT_TELEMETRY_CHECK_SECONDS = _env_positive_int(
+    "CELERY_BEAT_TELEMETRY_CHECK_SECONDS", 300
+)
 NODE_HEARTBEAT_FRESH_SECONDS = _env_positive_int("NODE_HEARTBEAT_FRESH_SECONDS", 1800)
 SERVING_NODE_ID = (os.getenv("SERVING_NODE_ID") or "").strip()
 
@@ -798,6 +811,12 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
             day_of_month="*",
             month_of_year="*",
         ),
+    },
+    # Telemetry beat: beat wakes the task on the check cadence; the task
+    # enqueues/sends only when its randomized ~6h +/- 30m due passes.
+    "send_telemetry_beat": {
+        "task": "ops.tasks.send_telemetry_beat",
+        "schedule": _interval_schedule(CELERY_BEAT_TELEMETRY_CHECK_SECONDS),
     },
 }
 
