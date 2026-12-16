@@ -61,6 +61,8 @@ from .recorded_refunds import (
     _bindable_refund,
     _currency_matches,
     _entity,
+    _reconcile_after_commit,
+    _reconcile_bound_refunds,
     _reconcile_recorded_refunds,
     _store_money,
     _upsert_refund,
@@ -769,82 +771,6 @@ def _apply_captured(event, body):
         _reconcile_after_commit(gateway_payment_id)
 
     return PaymentEvent.Outcome.APPLIED
-
-
-def _reconcile_bound_refunds(gateway_payment_id):
-    """Reconcile recorded refunds for a payment in its own transaction.
-
-    Runnable from ``transaction.on_commit``: after a commit there is no
-    surrounding transaction or order lock, so this opens both and reads the
-    committed state the in-transaction reconcile could not see. Returns
-    whether an order is bound to the payment (the drain counts unbound
-    deliveries as waiting, not booked).
-    """
-    if not gateway_payment_id:
-        return False
-    with transaction.atomic():
-        order = (
-            Order.objects.select_for_update()
-            .filter(razorpay_payment_id=gateway_payment_id)
-            .first()
-        )
-        if order is None:
-            return False
-        _reconcile_recorded_refunds(order, gateway_payment_id)
-        return True
-
-
-def _reconcile_bound_refunds_robust(gateway_payment_id):
-    """Post-commit reconcile that cannot drop callbacks registered after it.
-
-    task: PR299-deadlock-fix -- Django runs ``on_commit`` callbacks
-    sequentially and a raising callback discards the rest; the held-capture
-    emit is registered beside this one, and losing it strands captured money.
-    A refund replay locks PaymentEvent then Order, the reverse of this
-    callback, so a deadlock is retried like every other money-path deadlock;
-    whatever still fails is logged, never raised.
-
-    task: PR299-delta4 -- the residual is accepted, not hidden: the refund
-    event row is already committed with its payload, so the next capture
-    delivery for the payment reconciles it through
-    ``_reconcile_recorded_refunds``. task: PR299-worker -- the scheduled
-    ``drain_recorded_refunds`` (config/settings.py:714) now also replays
-    recorded refund events, so a failed callback delays booking instead of
-    losing it. The swallow is what protects later callbacks, and
-    ``_reconcile_after_commit`` also registers ``robust=True`` so that
-    guarantee survives an edit that lets this callback raise.
-    """
-    try:
-        with_deadlock_retries(_reconcile_bound_refunds, gateway_payment_id)
-    except Exception:
-        logger.critical(
-            "Post-commit refund reconcile failed for payment %s; the refund "
-            "event stays recorded for the next capture delivery to reconcile.",
-            gateway_payment_id,
-            exc_info=True,
-        )
-
-
-def _reconcile_after_commit(gateway_payment_id):
-    """Schedule a post-commit reconcile of a payment's recorded refunds.
-
-    The in-transaction reconcile runs under the bind's order lock, but a
-    refund delivery that has looked up its order (not bound yet) keeps its
-    event row uncommitted; if it commits after that reconcile, its refund is
-    left bare and no capture write ever revisits it (Devin #299). The refund
-    delivery schedules this same callback after its own commit, so whichever
-    of the bind and the refund commits last reconciles against the other's
-    committed row -- and a redelivery of either event heals what a crash
-    between commit and callback would leave.
-
-    Registered ``robust``: if this callback ever raises, Django logs it and
-    still runs every callback registered after it.
-    """
-    if not gateway_payment_id:
-        return
-    transaction.on_commit(
-        lambda: _reconcile_bound_refunds_robust(gateway_payment_id), robust=True
-    )
 
 
 def _apply_refunded(event, body):

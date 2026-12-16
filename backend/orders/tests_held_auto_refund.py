@@ -2093,6 +2093,121 @@ class ClampPairingTests(WebhookTestCase):
         self.assertEqual(held.status, Refund.Status.PROCESSED)
         self.assertEqual(CountingAdapter.create_calls()[0][2], 60050)
 
+    def _lapsed_held_and_staff_with_echo(self):
+        order = self._captured_order()
+        now = timezone.now()
+        live = now + timedelta(hours=1)
+        held = Refund.objects.create(
+            order=order,
+            amount=Decimal("600.25"),
+            reason="Held capture auto-refund",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.PENDING,
+            reserved_until=live,
+            idempotency_key=f"held-capture-{order.pk}-pay_TEST9",
+        )
+        staff = Refund.objects.create(
+            order=order,
+            amount=Decimal("600.25"),
+            reason="staff partial, response lost",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=live,
+            idempotency_key="staff-lost-response",
+            gateway_attempted_at=now,
+        )
+        echo = Refund.objects.create(
+            order=order,
+            amount=Decimal("600.25"),
+            reason="provider echo of the staff refund",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_STAFF",
+        )
+        return order, held, staff, echo
+
+    def _expire_and_drain(self, order, held, staff, fetch_record):
+        # Both reservations lapse; the staff response never arrived, so its
+        # row is unresolved with attempt evidence.
+        from orders import held_auto_refund as held_module
+
+        Refund.objects.filter(pk__in=[held.pk, staff.pk]).update(
+            reserved_until=timezone.now() - timedelta(seconds=1)
+        )
+        CountingAdapter.reset()
+        CountingAdapter.fetch_record = fetch_record
+        with override_settings(
+            PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER,
+            PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
+        ):
+            with patch.object(held_module, "_enqueue"):
+                reconcile_held_capture_refunds()
+            execute_held_capture_refund(order.pk, "pay_TEST9")
+
+    def test_expired_held_intent_does_not_adopt_a_staff_echo(self):
+        # r5 finding A: admission defers on the unattributable echo, the held
+        # intent lapses and is swept reservation_expired, and verify-then-
+        # reopen adopted the staff echo by amount+window: the held intent
+        # became PROCESSED under the STAFF gateway id with zero create calls,
+        # so its own 600.25 was never sent and the sweep never re-issues it.
+        # The echo stays the staff attempt's; this row stays unresolved.
+        order, held, staff, echo = self._lapsed_held_and_staff_with_echo()
+
+        CountingAdapter.reset()
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            execute_reserved_refund(SimpleNamespace(user=None), refund_id=held.pk)
+        held.refresh_from_db()
+        self.assertEqual(held.status, Refund.Status.PENDING)  # deferred
+        self.assertEqual(CountingAdapter.create_calls(), [])
+
+        self._expire_and_drain(
+            order,
+            held,
+            staff,
+            RefundRecord(
+                id="rfnd_STAFF",
+                payment_id="pay_TEST9",
+                amount_minor=60025,
+                currency="INR",
+                status="processed",
+                raw={},
+            ),
+        )
+
+        held.refresh_from_db()
+        self.assertEqual(held.status, Refund.Status.FAILED)
+        self.assertIsNone(held.gateway_refund_id)
+        self.assertTrue(Refund.objects.filter(pk=echo.pk).exists())
+        self.assertEqual(CountingAdapter.create_calls(), [])
+
+    def test_expired_held_intent_adopts_its_own_echo_by_attempt_note(self):
+        # Control: the ownership rule still adopts an echo the provider record
+        # proves is this attempt's (its row-derived note), with no second call.
+        order, held, staff, echo = self._lapsed_held_and_staff_with_echo()
+        self._expire_and_drain(
+            order,
+            held,
+            staff,
+            RefundRecord(
+                id="rfnd_OWN",
+                payment_id="pay_TEST9",
+                amount_minor=60025,
+                currency="INR",
+                status="processed",
+                raw={
+                    "notes": {
+                        "refund_attempt": f"refund-{held.pk}-order-{order.pk}",
+                    }
+                },
+            ),
+        )
+
+        held.refresh_from_db()
+        self.assertEqual(held.status, Refund.Status.PROCESSED)
+        self.assertEqual(held.gateway_refund_id, "rfnd_OWN")
+        self.assertEqual(CountingAdapter.create_calls(), [])
+        self.assertFalse(Refund.objects.filter(pk=echo.pk).exists())
+
 
 @tag("orders")
 @override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)

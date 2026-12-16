@@ -4655,9 +4655,9 @@ class BareRefundHealingTests(WebhookTestCase):
                 outcome=PaymentEvent.Outcome.RECORDED,
                 payload={},
             )
-        from orders import webhooks as webhook_module
+        from orders import recorded_refunds as recorded_module
 
-        real = webhook_module._reconcile_bound_refunds
+        real = recorded_module._reconcile_bound_refunds
 
         def flaky(payment_id):
             if payment_id in ("pay_FAIL", "pay_FAIL2"):
@@ -4666,7 +4666,7 @@ class BareRefundHealingTests(WebhookTestCase):
 
         out = StringIO()
         with patch.object(
-            webhook_module, "_reconcile_bound_refunds", side_effect=flaky
+            recorded_module, "_reconcile_bound_refunds", side_effect=flaky
         ):
             with self.assertLogs("orders.replay", level="ERROR") as logs:
                 call_command("drain_recorded_refunds", stdout=out)

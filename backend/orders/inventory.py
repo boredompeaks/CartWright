@@ -39,7 +39,7 @@ from .lifecycle import (
     emit,
 )
 from .models import Coupon, Order
-from .recorded_refunds import _reconcile_recorded_refunds
+from .recorded_refunds import _reconcile_after_commit, _reconcile_recorded_refunds
 from .state import (
     CAPTURED_SALE_PAYMENT_STATUSES,
     COD_SETTLED_PAYMENT_STATUSES,
@@ -564,7 +564,6 @@ def bind_held_capture(order, *, gateway_payment_id, amount_minor, source):
         source,
         gateway_payment_id,
     )
-    from .webhooks import _reconcile_after_commit
 
     _reconcile_recorded_refunds(order, gateway_payment_id)
     # task: PR299-deadlock-fix -- on_commit callbacks run in registration

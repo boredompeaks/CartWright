@@ -81,6 +81,7 @@ from ._deadlock import with_deadlock_retries
 from .lifecycle import REFUND_SETTLED, LifecycleEvent, emit
 from .models import REFUND_ALLOWED_TRANSITIONS, Order, Refund
 from .provider import (
+    REFUND_ATTEMPT_NOTE,
     ProviderRefundNotFound,
     ProviderRefundRefused,
     ProviderUnavailable,
@@ -857,7 +858,12 @@ def _verify_expired_reopen(
     FAILED with the gateway id attached where possible, and an unavailable
     lookup leaves the row expired. (No gateway id recorded answers
     NotFound — nothing to find — and the reopen rides the row-derived
-    provider idempotency key, the pre-existing dedupe for that shape.)
+    provider idempotency key, the pre-existing dedupe for that shape.) An
+    echo candidate whose provider record is not attributable to this row
+    (its attempt note names another attempt or is absent) is ignored the same
+    way: ``(None, True)``, because the row-derived key makes the reopen
+    idempotent if this attempt already paid, while adopting the echo would
+    settle this row with another attempt's money.
     """
     order = Order.objects.filter(pk=order_id).first()
     if order is None:
@@ -925,6 +931,28 @@ def _verify_expired_reopen(
         raise RefundGatewayError(f"{type(exc).__name__}: {exc}") from exc
 
     gateway_refund_id = record.id or expired.gateway_refund_id or echo_gateway_id
+    if echo_gateway_id is not None and not _record_is_owned_by(record, expired):
+        # task: PR299-r5-ownership -- the echo candidate was matched on amount
+        # and window only. The provider record's attempt note is the exact
+        # ownership proof; without it, an echo another attempt could have
+        # produced must not be adopted: this row would settle with that
+        # attempt's money and the held intent would read PROCESSED without
+        # ever paying its own remainder. Ignore the echo; the reopen rides
+        # the row-derived idempotency key, which the provider dedupes if this
+        # attempt already paid.
+        echo = Refund.objects.filter(pk=echo_pk).first()
+        if echo is not None and _echo_may_belong_to_another(
+            order, echo, exclude_pk=expired.pk
+        ):
+            logger.info(
+                "Refund %s (order %s): echo %s cannot be attributed to this "
+                "attempt (note %r); reopening under the row-derived key.",
+                expired.pk,
+                order.pk,
+                echo_gateway_id,
+                _record_attempt_note(record),
+            )
+            return None, True
     try:
         clean = (
             bool(gateway_refund_id)
@@ -1001,6 +1029,51 @@ def _gateway_refund_key(refund):
     alphabet floor (>=10 chars of [A-Za-z0-9_-]) for low row numbers.
     """
     return f"refund-{refund.pk}-order-{refund.order_id}"
+
+
+def _record_attempt_note(record):
+    """The attempt note the provider stored on a refund record, if any."""
+    raw = getattr(record, "raw", None)
+    notes = raw.get("notes") if isinstance(raw, dict) else None
+    note = notes.get(REFUND_ATTEMPT_NOTE) if isinstance(notes, dict) else None
+    return note if isinstance(note, str) else None
+
+
+def _record_is_owned_by(record, refund):
+    """True only when the provider record's attempt note names ``refund``.
+
+    The note is the row-derived key sent with the refund call; it is the one
+    provider-side identity that tells two same-amount attempts apart, so an
+    absent or different note means the record cannot be attributed here.
+    """
+    return _record_attempt_note(record) == _gateway_refund_key(refund)
+
+
+def _echo_may_belong_to_another(order, echo, *, exclude_pk):
+    """True when another attempt on ``order`` could be the refund ``echo`` names.
+
+    Without the provider's attempt note the echo is only a candidate; a
+    PENDING row that committed a gateway call of the same amount before the
+    echo landed is a plausible owner, so the echo must not be attributed to
+    the expired row.
+    """
+    others = (
+        Refund.objects.filter(order=order, status=Refund.Status.PENDING)
+        .exclude(pk=exclude_pk)
+        .order_by("pk")
+    )
+    for other in others:
+        if other.gateway_refund_id:
+            if other.gateway_refund_id == echo.gateway_refund_id:
+                return True
+            continue
+        if other.gateway_attempted_at is None:
+            continue
+        if quantize_money(other.amount) != quantize_money(echo.amount):
+            continue
+        if echo.created_at >= other.gateway_attempted_at:
+            return True
+    return False
 
 
 def _execute_reservation(reservation, request, *, source, on_settled):

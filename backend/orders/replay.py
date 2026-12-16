@@ -84,7 +84,7 @@ def replay_recorded_refunds():
     strand the rest -- and booking is idempotent (provider refund id
     upsert under the order lock), so overlapping passes collapse.
     """
-    from .webhooks import _reconcile_bound_refunds
+    from .recorded_refunds import _reconcile_bound_refunds
 
     counts = {"examined": 0, "booked": 0, "unbound": 0, "failed": 0}
     for event in recorded_refund_events().iterator():

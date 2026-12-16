@@ -107,7 +107,7 @@ def _reserve_held_intent(order_pk, gateway_payment_id):
         # The reconcile rode the refused reservation's transaction and rolled
         # back with it; commit it alone so a booked refund (and the clamp it
         # drives) is not invisible to the next balance read.
-        from .webhooks import _reconcile_bound_refunds
+        from .recorded_refunds import _reconcile_bound_refunds
 
         try:
             with_deadlock_retries(_reconcile_bound_refunds, gateway_payment_id)
