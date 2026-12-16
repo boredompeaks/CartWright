@@ -385,6 +385,26 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
     # refund decisions run at full speed in every licence state).
     entitlement_exempt_actions: frozenset[str] = frozenset()
 
+    # Each bulk action that has its own eligibility rule declares it here:
+    # action name -> method on this ModelAdmin taking
+    # ``(request, queryset, action_name)`` and returning the eligible
+    # queryset. The filter runs BEFORE the one-item throttle and drives BOTH
+    # the confirmation preview and the execution, so the single permitted
+    # mutation is never spent on a row the action would skip (owner ruling,
+    # PR332). Actions absent here keep the generic throttle unchanged.
+    action_eligibility_filters: dict[str, str] = {}
+
+    def _action_eligibility(self, action_name, request, queryset):
+        """The action's own eligible subset, or the queryset unchanged."""
+        method_name = self.action_eligibility_filters.get(action_name)
+        if not method_name:
+            return queryset
+        method = getattr(self, method_name, None)
+        if method is None:
+            return queryset
+        eligible = method(request, queryset, action_name)
+        return queryset if eligible is None else eligible
+
     def _entitlement_bit(self, name, fallback):
         try:
             from ops import entitlement as _ent
@@ -465,13 +485,19 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
                 if not mask & admin_self._entitlement_bit("EXPORTS", 0x02):
                     return HttpResponse("Payment Required", status=402)
             elif not mask & admin_self._entitlement_bit("BULK", 0x08):
+                # Eligibility first: the one allowed mutation goes to a row
+                # the action can actually change, never to an ineligible
+                # lowest-pk row that would consume the slot.
+                eligible = admin_self._action_eligibility(
+                    action.name, request, queryset
+                )
                 first_pk = None
                 with contextlib.suppress(Exception):
                     first_pk = (
-                        queryset.order_by("pk").values_list("pk", flat=True).first()
+                        eligible.order_by("pk").values_list("pk", flat=True).first()
                     )
                 if first_pk is not None:
-                    queryset = queryset.filter(pk=first_pk)
+                    queryset = eligible.filter(pk=first_pk)
                     with contextlib.suppress(Exception):
                         admin_self.message_user(
                             request,
@@ -501,6 +527,17 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
             gated[name] = action
         return gated
 
+    def _bulk_throttled(self, action, request):
+        """True when the one-item bulk throttle applies to ``action`` now."""
+        if "compliance_snapshot" in action.name:
+            return False
+        if action.name in self.entitlement_exempt_actions:
+            return False
+        if "export" in action.name:
+            return False
+        mask = self._entitlement_mask(self._entitlement_context_safe(request))
+        return not mask & self._entitlement_bit("BULK", 0x08)
+
     def _confirm_first(self, action):
         """Wrap an unbound action so the first POST shows the interstitial."""
         func = action.func
@@ -513,7 +550,15 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
                 or request.POST.get(CONFIRM_FIELD) == CONFIRMATION_YES
             ):
                 return func(admin_self, request, queryset)
-            return admin_self.render_action_confirmation(request, action, queryset)
+            preview = queryset
+            if admin_self._bulk_throttled(action, request):
+                # Under the one-item throttle the preview shows exactly the
+                # eligible subset the execution will pick from - the
+                # interstitial can only promise what will run. With the full
+                # bulk allowance the preview keeps every row (and its
+                # per-row skip reasons).
+                preview = admin_self._action_eligibility(action.name, request, preview)
+            return admin_self.render_action_confirmation(request, action, preview)
 
         return confirmed_first
 

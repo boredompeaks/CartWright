@@ -1,4 +1,5 @@
 import secrets
+import uuid
 
 from django.core.validators import MaxValueValidator
 from django.db import models
@@ -233,6 +234,10 @@ class TelemetryOutbox(models.Model):
     )
     period = models.CharField(max_length=7, blank=True, default="", db_index=True)
     payload = models.JSONField()
+    # Payload generation: replaced every time enqueue_telemetry refreshes this
+    # row. A flusher conditions its acknowledgement on the generation it
+    # POSTed, so an old ack can never mark a newer payload sent.
+    generation = models.UUIDField(default=uuid.uuid4, editable=False)
     status = models.CharField(
         max_length=16, choices=Status.choices, default=Status.PENDING
     )

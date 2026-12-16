@@ -91,7 +91,7 @@ minor units** for INR (paise), or `null` for unlimited:
 | `max_monthly_gmv` | integer or `null` | Monthly GMV cap in minor units (paise for INR). `null` = unlimited. Free fallback: `20000000` (INR 2,00,000). |
 | `max_monthly_orders` | integer or `null` | Monthly completed-orders cap. `null` = unlimited. Free fallback: `500`. |
 | `max_deployments` | integer or `null` | Licensed live deployments (deployment **seats**, counted via telemetry `active_nodes`; instances, not human team users). `null` = unlimited deployments. Free fallback: `1`. |
-| `max_order_gmv` | integer or `null` | Per-order GMV cap in minor units, applied per order in the metered-GMV calculation. `null` = unlimited. Free fallback: `500000` (INR 5,000). |
+| `max_order_gmv` | integer or `null` | Per-order GMV value in minor units. Accepted and preserved for contract compatibility, but **not enforced**: the metered-GMV calculation reports each order's full net value (uncapped) against `max_monthly_gmv`. `null` = unlimited. Free fallback: `500000` (INR 5,000). |
 
 **Fail-safe rule (now enforced by the parser):** the parser enforces the exact five limit keys — a token whose `limits` is not exactly
 `{currency, max_monthly_gmv, max_monthly_orders, max_deployments,

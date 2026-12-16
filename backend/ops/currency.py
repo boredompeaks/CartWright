@@ -18,6 +18,9 @@ from django.utils import timezone
 
 INR = "INR"
 DEFAULT_RATE_MAX_AGE_SECONDS = 24 * 60 * 60
+# A quote stamped slightly ahead of us is clock skew, not staleness; anything
+# further in the future is a bad timestamp and must not count as fresh.
+DEFAULT_FUTURE_SKEW_SECONDS = 5 * 60
 
 
 class MeteringRateUnavailable(Exception):
@@ -35,6 +38,17 @@ def _max_age_seconds():
     return value if value > 0 else DEFAULT_RATE_MAX_AGE_SECONDS
 
 
+def _future_skew_seconds():
+    raw = getattr(
+        settings, "CURRENCY_RATE_FUTURE_SKEW_SECONDS", DEFAULT_FUTURE_SKEW_SECONDS
+    )
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_FUTURE_SKEW_SECONDS
+    return value if value >= 0 else DEFAULT_FUTURE_SKEW_SECONDS
+
+
 def rate_to_inr(currency, *, now=None):
     """INR per one major unit of ``currency``; raises when unusable."""
     code = str(currency or INR).strip().upper() or INR
@@ -49,8 +63,17 @@ def rate_to_inr(currency, *, now=None):
     rate = Decimal(row.rate_to_inr)
     if rate <= 0:
         raise MeteringRateUnavailable(f"non-positive INR rate for {code}: {rate}")
-    if row.as_of is None or (current - row.as_of).total_seconds() > _max_age_seconds():
+    if row.as_of is None:
+        raise MeteringRateUnavailable(f"stale INR rate for {code}: as_of=None")
+    age = (current - row.as_of).total_seconds()
+    if age > _max_age_seconds():
         raise MeteringRateUnavailable(f"stale INR rate for {code}: as_of={row.as_of}")
+    if -age > _future_skew_seconds():
+        # One-sided staleness would accept a far-future timestamp as fresh
+        # forever; beyond clock skew it is rejected.
+        raise MeteringRateUnavailable(
+            f"INR rate for {code} is timestamped in the future: as_of={row.as_of}"
+        )
     return rate
 
 
@@ -69,9 +92,26 @@ def to_inr_minor(amount_major, currency, *, now=None):
 
 
 def minor_to_inr_minor(amount_minor, currency, *, now=None):
-    """Minor units of ``currency`` -> integer INR minor units (paise)."""
+    """Minor units of ``currency`` -> integer INR minor units (paise).
+
+    The amount is scaled to MAJOR units by the currency's own ISO 4217
+    exponent before the rate applies: a JPY amount has no hundredths and a
+    KWD amount has thousandths, so treating every minor unit as paise would
+    misprice both monthly and per-order caps by two orders of magnitude.
+    """
+    from common.money import UnsupportedCurrencyError, currency_exponent
+
     value = int(amount_minor)
     if value == 0:
         return 0
-    inr = Decimal(value) * rate_to_inr(currency, now=now)
+    code = str(currency or INR).strip().upper() or INR
+    exponent = currency_exponent(code)
+    if exponent is None:
+        raise UnsupportedCurrencyError(f"{code} has no minor unit")
+    inr = (
+        Decimal(value)
+        * rate_to_inr(code, now=now)
+        * Decimal(100)
+        / (Decimal(10) ** exponent)
+    )
     return int(inr.to_integral_value(rounding=ROUND_HALF_UP))

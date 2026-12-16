@@ -508,9 +508,11 @@ class MeteringTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
         self.assertEqual(ctx.entitlement.featureMask, 0x1F)
         self.assertEqual(ctx.entitlement.licId, "free_bsl_community")
 
-    def test_per_order_cap_and_refund_netting(self):
+    def test_refund_netting_and_uncapped_gmv(self):
+        # PR332 owner ruling: the per-order GMV cap is NOT applied when
+        # metering; a single order meters its full net value.
         with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
-            self.make_order("10000.00")  # 1,000,000 paise, capped at 500,000
+            self.make_order("10000.00")  # 1,000,000 paise, uncapped
             self.make_order("100.00")  # 10,000 paise
             self.make_order("1000.00", refund="250.00")  # net 75,000
             self.make_order("100.00", refund="150.00")  # clamped to 0
@@ -518,7 +520,7 @@ class MeteringTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
             self.make_order("999.00", status="cancelled")  # excluded
             self.make_order("50.00", status="shipped")
             ctx = get_monthly_kpi_summary()
-        self.assertEqual(ctx.exact_gmv, 500000 + 10000 + 75000 + 0 + 5000)
+        self.assertEqual(ctx.exact_gmv, 1000000 + 10000 + 75000 + 0 + 5000)
         self.assertEqual(ctx.exact_orders, 5)
 
     def test_currency_mixing_converts_to_one_inr_total(self):
@@ -553,6 +555,7 @@ class MeteringTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
         cases = {
             "missing": (None, None),
             "stale": (Decimal("83.00"), timezone.now() - timedelta(days=2)),
+            "future": (Decimal("83.00"), timezone.now() + timedelta(days=365)),
             "zero": (Decimal("0"), timezone.now()),
         }
         for label, (rate, as_of) in cases.items():
@@ -576,7 +579,9 @@ class MeteringTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
                 self.assertTrue(safe.entitlement.integrity_failed)
                 Order.objects.filter(currency="USD").delete()
 
-    def test_per_order_cap_converted_from_licence_currency(self):
+    def test_order_gmv_is_not_capped_by_licence_currency_limit(self):
+        # PR332 owner ruling: max_order_gmv stays in the claim contract but
+        # never clamps metered GMV, whatever currency the licence names.
         from ops.models import CurrencyRate
 
         CurrencyRate.objects.create(
@@ -591,13 +596,38 @@ class MeteringTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
                 "max_monthly_gmv": 10**12,
                 "max_monthly_orders": 10**6,
                 "max_deployments": None,
-                "max_order_gmv": 10000,  # USD 100.00 -> INR 8,300.00
+                "max_order_gmv": 10000,  # USD 100.00 - deliberately small
             }
         )
         self.use_license(token)
-        self.make_order("200.00", currency="USD")  # USD 200 -> capped
+        self.make_order("200.00", currency="USD")  # USD 200 meters in full
         ctx = get_monthly_kpi_summary()
-        self.assertEqual(ctx.exact_gmv, 830000)
+        self.assertEqual(ctx.exact_gmv, 1660000)
+
+    def test_minor_unit_conversion_uses_iso_exponent(self):
+        # PR332: a license cap quoted in a non-two-decimal currency must be
+        # scaled by that currency's minor-unit exponent, not assumed /100.
+        from ops import currency as fx
+        from ops.models import CurrencyRate
+
+        CurrencyRate.objects.create(
+            currency="JPY",
+            rate_to_inr=Decimal("0.55"),
+            as_of=timezone.now(),
+            source="test",
+        )
+        CurrencyRate.objects.create(
+            currency="KWD",
+            rate_to_inr=Decimal("270"),
+            as_of=timezone.now(),
+            source="test",
+        )
+        # 100000 JPY minor = 100000 yen (0 dp) = INR 55,000 = 5,500,000 paise.
+        self.assertEqual(fx.minor_to_inr_minor(100000, "JPY"), 5500000)
+        # 1000 KWD minor = 1 KWD (3 dp) = INR 270 = 27,000 paise.
+        self.assertEqual(fx.minor_to_inr_minor(1000, "KWD"), 27000)
+        # INR is the identity: minor in, minor out.
+        self.assertEqual(fx.minor_to_inr_minor(500000, "INR"), 500000)
 
     def test_period_filter(self):
         tz = timezone.get_current_timezone()
@@ -666,12 +696,12 @@ class MeteringTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
             exp=int((timezone.now() - timedelta(days=1)).timestamp()),
         )
         self.use_license(within)
-        self.make_order("10000.00")  # capped by free per-order limit
+        self.make_order("10000.00")  # metered in full; no per-order cap
         ctx = get_monthly_kpi_summary()
         self.assertEqual(ctx.entitlement.status, "EXPIRED")
         self.assertEqual(ctx.entitlement.featureMask, 0x1F)
         self.assertTrue(ctx.entitlement.warning)
-        self.assertEqual(ctx.exact_gmv, 500000)
+        self.assertEqual(ctx.exact_gmv, 1000000)
 
     def test_expired_after_grace_clears_and_wins_precedence(self):
         after = mint_token(
@@ -971,6 +1001,101 @@ class TelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
         november.refresh_from_db()
         self.assertEqual(november.status, TelemetryOutbox.Status.SENT)
 
+    def test_closed_period_rate_failure_does_not_stall_current_beat(self):
+        # PR332: a closed month whose rate vanished must not raise out of the
+        # beat (which would leave the period marker stuck forever); the
+        # current month is still queued and the closed month is retried.
+        from ops.models import CurrencyRate
+
+        def aware(*args):
+            return timezone.make_aware(datetime(*args))
+
+        def poster(url, payload, timeout=None):
+            return FakeResponse(200, {"ack": True})
+
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            ent.run_telemetry_beat(now=aware(2026, 11, 30, 21, 0), poster=poster)
+        CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("83.00"),
+            as_of=timezone.now(),
+            source="test",
+        )
+        self.make_order("100.00", currency="USD", when=aware(2026, 11, 30, 23, 0))
+        CurrencyRate.objects.filter(currency="USD").delete()
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            result = ent.run_telemetry_beat(now=aware(2026, 12, 1, 4, 0), poster=poster)
+        self.assertTrue(result["queued"])
+        identity = DeploymentIdentity.load()
+        # The failed closed period was NOT marked done: a later tick retries.
+        self.assertEqual(identity.telemetry_enqueued_period, "2026-11")
+        self.assertTrue(TelemetryOutbox.objects.filter(period="2026-12").exists())
+        # Once the rate is back, the retry finalises November and advances.
+        CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("83.00"),
+            as_of=timezone.now(),
+            source="test",
+        )
+        identity.telemetry_next_due_at = None
+        identity.save(update_fields=["telemetry_next_due_at", "updated_at"])
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            ent.run_telemetry_beat(now=aware(2026, 12, 1, 7, 0), poster=poster)
+        identity.refresh_from_db()
+        self.assertEqual(identity.telemetry_enqueued_period, "2026-12")
+        november = TelemetryOutbox.objects.get(period="2026-11")
+        self.assertEqual(november.payload["metrics"]["gmv_exact_reported"], 830000)
+
+    def test_closed_period_reports_under_the_license_of_that_period(self):
+        # PR332: the final beat of a closed month is rebuilt at rollover; it
+        # must use the license in force for THAT month (here: a paid token
+        # that expires at midnight), not the expired/new one installed now.
+        def aware(*args):
+            return timezone.make_aware(datetime(*args))
+
+        def poster(url, payload, timeout=None):
+            return FakeResponse(200, {"ack": True})
+
+        token = mint_token(
+            strict_privacy=True,
+            iat=int(aware(2026, 11, 1).timestamp()),
+            exp=int(aware(2026, 12, 1).timestamp()),
+        )
+        self.use_license(token)
+        ent.run_telemetry_beat(now=aware(2026, 11, 30, 21, 0), poster=poster)
+        self.make_order("25000.00", when=aware(2026, 11, 30, 23, 0))
+        # The rollover beat runs after expiry: on head the rebuild falls back
+        # to the free limits (lic_id free, privacy off, exact GMV reported).
+        ent.run_telemetry_beat(now=aware(2026, 12, 1, 4, 0), poster=poster)
+        november = TelemetryOutbox.objects.get(period="2026-11")
+        self.assertEqual(november.payload["lic_id"], "lic_test_1")
+        self.assertEqual(
+            november.payload["metrics"]["gmv_exact_reported"],
+            ent.round_privacy_gmv(2500000),
+        )
+
+    def test_closed_period_never_falls_back_to_free_on_renewal(self):
+        # PR332: a token ISSUED after the closed period is invisible when the
+        # final report is evaluated at that period's end; the terms in force
+        # now must win over a free fallback.
+        def aware(*args):
+            return timezone.make_aware(datetime(*args))
+
+        def poster(url, payload, timeout=None):
+            return FakeResponse(200, {"ack": True})
+
+        token = mint_token(
+            iat=int(aware(2026, 12, 1).timestamp()),
+            exp=int(aware(2027, 1, 1).timestamp()),
+        )
+        self.use_license(token)
+        ent.run_telemetry_beat(now=aware(2026, 11, 30, 21, 0), poster=poster)
+        self.make_order("100.00", when=aware(2026, 11, 30, 23, 0))
+        ent.run_telemetry_beat(now=aware(2026, 12, 1, 4, 0), poster=poster)
+        november = TelemetryOutbox.objects.get(period="2026-11")
+        self.assertEqual(november.payload["lic_id"], "lic_test_1")
+        self.assertEqual(november.payload["state"]["status"], "COMPLIANT")
+
     def test_next_delay_jitter(self):
         from unittest import mock
 
@@ -1042,12 +1167,80 @@ class OutboxConcurrencyTests(TransactionTestCase):
         self.assertEqual(row.status, TelemetryOutbox.Status.SENT)
         self.assertEqual(row.attempts, 1, "attempt accounting was lost")
 
+    def test_replaced_payload_is_not_marked_sent_by_the_old_ack(self):
+        # PR332: the acknowledgement of a leased payload must never write
+        # delivery state onto the generation that replaced it.
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL row locking")
+        import threading
+
+        TelemetryOutbox.objects.all().delete()
+        row = TelemetryOutbox.objects.create(
+            deployment_id="dep-gen",
+            period="2026-11",
+            payload={"schema_v": 1, "marker": "old"},
+            status=TelemetryOutbox.Status.PENDING,
+            next_attempt_at=timezone.now(),
+        )
+        started = threading.Event()
+        release = threading.Event()
+
+        def poster(url, payload, timeout=None):
+            started.set()
+            release.wait(timeout=10)
+            return FakeResponse(200, {"ack": True})
+
+        errors = []
+
+        def worker():
+            try:
+                ent.flush_telemetry_outbox(poster=poster)
+            except Exception as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        self.assertTrue(started.wait(timeout=10), "POST never started")
+        # Rollover replaces the payload while the POST is outstanding.
+        ent.enqueue_telemetry(
+            payload={
+                "schema_v": 1,
+                "marker": "new",
+                "deployment_id": "dep-gen",
+                "period": "2026-11",
+            }
+        )
+        release.set()
+        thread.join(timeout=30)
+        self.assertFalse(thread.is_alive(), "flush thread hung")
+        self.assertEqual(errors, [])
+        row.refresh_from_db()
+        self.assertEqual(row.payload["marker"], "new")
+        self.assertEqual(
+            row.status,
+            TelemetryOutbox.Status.PENDING,
+            "the stale acknowledgement marked the replacement sent",
+        )
+        self.assertEqual(row.attempts, 0, "the replacement's retries were consumed")
+
 
 class CurrencyRateCommandTests(TestCase):
     URL = "https://rates.example/v1/latest"
 
     def _response(self, payload):
-        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+        body = json.dumps(payload).encode()
+
+        def iter_content(chunk_size=None):
+            return iter([body])
+
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            iter_content=iter_content,
+            close=lambda: None,
+            json=lambda: payload,
+        )
 
     def _run(self, payload):
         from ops.management.commands import refresh_currency_rates as refresh
@@ -1090,6 +1283,69 @@ class CurrencyRateCommandTests(TestCase):
                 with self.assertRaises(CommandError):
                     self._run(payload)
                 self.assertFalse(CurrencyRate.objects.exists())
+
+    def test_oversized_source_body_is_refused_before_parsing(self):
+        # PR332: the source body is streamed with a hard byte cap, never read
+        # whole into memory. A response that has already exceeded the cap is
+        # refused even though its json() would parse.
+        from ops.management.commands import refresh_currency_rates as refresh
+        from ops.models import CurrencyRate
+
+        class HugeResponse:
+            def __init__(self):
+                self.json_called = False
+
+            def raise_for_status(self):
+                pass
+
+            def iter_content(self, chunk_size=8192):
+                # Two megabytes: well past any sane cap for a handful of quotes.
+                remaining = 2 * 1024 * 1024
+                while remaining > 0:
+                    chunk = b"x" * min(chunk_size, remaining)
+                    remaining -= len(chunk)
+                    yield chunk
+
+            def json(self):
+                self.json_called = True
+                return {
+                    "base": "INR",
+                    "as_of": "2026-12-16T00:00:00Z",
+                    "rates": {"USD": 83},
+                }
+
+            def close(self):
+                pass
+
+        huge = HugeResponse()
+        with mock.patch.object(refresh.requests, "get", return_value=huge):
+            with self.assertRaises(CommandError):
+                call_command("refresh_currency_rates", url=self.URL)
+        self.assertFalse(huge.json_called)
+        self.assertFalse(CurrencyRate.objects.exists())
+
+    def test_unstorable_later_rate_leaves_every_row_untouched(self):
+        # PR332: a payload that is valid until one rate overflows the column
+        # must not leave a mix of old and new quotes behind.
+        from ops.models import CurrencyRate
+
+        existing = CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("83.25"),
+            as_of=timezone.now(),
+            source="old",
+        )
+        payload = {
+            "base": "INR",
+            "as_of": "2026-12-16T00:00:00Z",
+            "rates": {"EUR": "90.10", "USD": "10000000000"},
+        }
+        with self.assertRaises(CommandError):
+            self._run(payload)
+        existing.refresh_from_db()
+        self.assertEqual(existing.rate_to_inr, Decimal("83.25"))
+        self.assertEqual(existing.source, "old")
+        self.assertFalse(CurrencyRate.objects.filter(currency="EUR").exists())
 
     def test_unconfigured_source_is_a_command_error(self):
         with override_settings(CURRENCY_RATE_SOURCE_URL=""):
@@ -1408,6 +1664,35 @@ class GatingTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
         response = self.client.get("/admin/dashboard/")
         self.assertEqual(len(response.context["sales_series"]), 7)
 
+    def test_dashboard_eight_day_range_blocked_without_exports(self):
+        # PR332: the chart includes BOTH endpoints, so Nov 1..Nov 8 is eight
+        # days; ?days=7 must not shrink what the explicit range renders.
+        self.client.force_login(self.staff)
+        response = self.client.get(
+            "/admin/dashboard/?days=7&start=2026-11-01&end=2026-11-08"
+        )
+        self.assertEqual(response.status_code, 402)
+
+    def test_dashboard_days_clamped_to_window_setting(self):
+        # PR332 owner ruling: a staff-supplied ?days never exceeds the
+        # configured sales window, even with the exports bit set.
+        self.client.force_login(self.staff)
+        with override_settings(LICENSE_KEY="", DASHBOARD_SALES_WINDOW_DAYS=7):
+            response = self.client.get("/admin/dashboard/?days=1000")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.context["sales_series"]), 7)
+
+    def test_dashboard_explicit_range_clamped_to_window_setting(self):
+        self.client.force_login(self.staff)
+        with override_settings(LICENSE_KEY="", DASHBOARD_SALES_WINDOW_DAYS=7):
+            response = self.client.get(
+                "/admin/dashboard/?start=2026-11-01&end=2026-11-20"
+            )
+        self.assertEqual(response.status_code, 200)
+        series = response.context["sales_series"]
+        self.assertEqual(len(series), 7)
+        self.assertEqual(series[-1]["date"], date(2026, 11, 20))
+
     def test_dashboard_exports_holder_gets_the_full_explicit_range(self):
         self.client.force_login(self.staff)
         with override_settings(LICENSE_KEY=""):
@@ -1675,6 +1960,178 @@ class CheckoutUntouchedTests(ApiTestCase, LicenseOverrideMixin):
         self.seed_session_cart([(product, 1)])
         response = self.checkout()
         self.assertEqual(response.status_code, 201, response.data)
+
+
+class MoneyPathMatrixTests(OrderFactoryMixin, ApiTestCase, LicenseOverrideMixin):
+    """Owner constraint (PR332): the entitlement gate is UX/admin-only.
+
+    Checkout, cart, payment webhooks, returns and refund decisions stay fully
+    operational in EVERY licence state: valid, expired-in-grace, expired,
+    integrity-failed and missing. A cleared feature mask may slow the admin,
+    never the money.
+    """
+
+    WEBHOOK_SECRET = "whsec_matrix_secret"
+
+    def setUp(self):
+        super().setUp()
+        self.buyer = self.make_user("matrix-buyer")
+
+    def _states(self):
+        now = timezone.now()
+        return {
+            "valid": {"LICENSE_KEY": mint_token(), "LICENSE_PUBLIC_KEY": PUB_PEM},
+            "grace": {
+                "LICENSE_KEY": mint_token(
+                    iat=int((now - timedelta(days=2)).timestamp()),
+                    exp=int((now - timedelta(days=1)).timestamp()),
+                ),
+                "LICENSE_PUBLIC_KEY": PUB_PEM,
+            },
+            "expired": {
+                "LICENSE_KEY": mint_token(
+                    iat=int((now - timedelta(days=30)).timestamp()),
+                    exp=int((now - timedelta(days=20)).timestamp()),
+                ),
+                "LICENSE_PUBLIC_KEY": PUB_PEM,
+            },
+            "missing": {"LICENSE_KEY": ""},
+            # Wiring removed: the admin context degrades to integrity_failed.
+            "integrity": {
+                "TELEMETRY_ENDPOINT_URL": "",
+                "TELEMETRY_URL": "",
+            },
+        }
+
+    def _cart_checkout_and_return(self, state):
+        buyer = self.make_user(f"m-buyer-{state}")
+        self.api_login(buyer.username)
+        product = self.make_product(
+            name=f"Matrix Rose {state}", price="500.00", stock=10
+        )
+        self.seed_session_cart([(product, 1)])
+        response = self.checkout()
+        self.assertEqual(response.status_code, 201, response.data)
+        # A delivered order is the returnable one; the return request is filed
+        # by the same buyer session that checked out.
+        delivered = Order.objects.create(
+            user=buyer,
+            order_number=f"RET-M-{state}",
+            full_name="Matrix Buyer",
+            phone="9876500000",
+            address="1 Return Lane",
+            city="Indore",
+            state="MP",
+            pincode="452001",
+            status="delivered",
+            total_amount=Decimal("500.00"),
+            payment_status="captured",
+            fulfilment_status="fulfilled",
+        )
+        return_response = self.client.post(
+            "/api/v1/store/orders/returns/",
+            {
+                "order_number": delivered.order_number,
+                "reason_code": "damaged",
+                "reason_note": "The seal was already broken.",
+            },
+            format="json",
+        )
+        self.assertEqual(return_response.status_code, 201, return_response.data)
+
+    def _webhook_capture(self, state):
+        from cart.models import Cart, CartItem
+        from orders.models import OrderItem
+
+        product = self.make_product(
+            name=f"Matrix Webhook {state}", price="500.00", stock=10
+        )
+        order = Order.objects.create(
+            user=self.buyer,
+            full_name="Matrix Buyer",
+            phone="9876500000",
+            address="9 Gateway Road",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("1000.00"),
+            razorpay_order_id=f"order_M_{state.upper()}",
+        )
+        OrderItem.objects.create(
+            order=order,
+            product=product,
+            product_name=product.name,
+            price=product.price,
+            quantity=2,
+            subtotal=Decimal("1000.00"),
+        )
+        cart = Cart.objects.create(session_id=f"m-session-{state}")
+        CartItem.objects.create(cart=cart, product=product, quantity=2)
+        cart.order = order
+        cart.save(update_fields=["order"])
+        body = {
+            "entity": "event",
+            "account_id": "acc_TEST",
+            "event": "payment.captured",
+            "contains": ["payment"],
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "entity": "payment",
+                        "id": f"pay_M_{state.upper()}",
+                        "amount": 100000,
+                        "currency": "INR",
+                        "order_id": order.razorpay_order_id,
+                        "captured": True,
+                        "status": "captured",
+                    }
+                }
+            },
+        }
+        payload = json.dumps(body).encode("utf-8")
+        signature = hmac.new(
+            self.WEBHOOK_SECRET.encode("utf-8"), payload, hashlib.sha256
+        ).hexdigest()
+        with override_settings(RAZORPAY_WEBHOOK_SECRET=self.WEBHOOK_SECRET):
+            response = self.client.post(
+                "/api/v1/webhooks/razorpay/",
+                data=payload,
+                content_type="application/json",
+                HTTP_X_RAZORPAY_EVENT_ID=f"evt_M_{state.upper()}",
+                HTTP_X_RAZORPAY_SIGNATURE=signature,
+            )
+        self.assertEqual(response.status_code, 200, response.data)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        cart.refresh_from_db()
+        self.assertEqual(cart.items.count(), 0)
+
+    def _refund_decision(self, state):
+        from orders.admin import RefundRequestAdmin
+
+        order = self.make_order("20.00")
+        request_row = RefundRequest.objects.create(
+            order=order, requester=self.buyer, reason="matrix"
+        )
+        staff = self.make_staff(f"m-staff-{state}")
+        request = RequestFactory().post(
+            "/admin/orders/refundrequest/", {"confirmation_note": "matrix"}
+        )
+        request.user = staff
+        request.session = {}
+        request._messages = FallbackStorage(request)
+        RefundRequestAdmin(RefundRequest, admin.site).reject_requests(
+            request, RefundRequest.objects.filter(pk=request_row.pk)
+        )
+        request_row.refresh_from_db()
+        self.assertEqual(request_row.status, RefundRequest.Status.REJECTED)
+
+    def test_money_paths_run_in_every_license_state(self):
+        for state, overrides in self._states().items():
+            with self.subTest(state=state), override_settings(**overrides):
+                self._cart_checkout_and_return(state)
+                self._webhook_capture(state)
+                self._refund_decision(state)
 
 
 class AuditSeatAndTelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
@@ -2076,6 +2533,87 @@ class AuditAdminSurfaceTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
                     RefundRequest.objects.filter(pk__in=[r.pk for r in approved]),
                 )
             self.assertEqual(approve_mock.call_count, 2)
+
+    def test_bulk_eligibility_drives_cancel_preview_and_execution(self):
+        # PR332 owner ruling: the action's eligibility filter runs BEFORE the
+        # one-item throttle and drives the preview and the execution, so the
+        # single slot is not consumed by an ineligible lowest-pk row.
+        paid = self.make_order("10.00", status="confirmed")
+        unpaid = self.make_order("10.00", status="pending")
+        self.assertLess(paid.pk, unpaid.pk)
+        self.client.force_login(self.staff)
+        selection = {
+            "action": "cancel_pending",
+            "_selected_action": [str(paid.pk), str(unpaid.pk)],
+        }
+        preview = self.client.post("/admin/orders/order/", selection)
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(
+            [order.pk for order in preview.context["objects"]], [unpaid.pk]
+        )
+        response = self.client.post(
+            "/admin/orders/order/",
+            {**selection, "confirm": "yes", "confirmation_note": "test cancel"},
+            follow=True,
+        )
+        self.assertEqual(response.status_code, 200)
+        unpaid.refresh_from_db()
+        paid.refresh_from_db()
+        self.assertEqual(unpaid.status, "cancelled")
+        self.assertEqual(paid.status, "confirmed")
+
+    def test_bulk_eligibility_drives_status_action(self):
+        confirmed = self.make_order("10.00", status="confirmed")
+        pending = self.make_order("10.00", status="pending")
+        self.assertLess(confirmed.pk, pending.pk)
+        self.client.force_login(self.staff)
+        self.client.post(
+            "/admin/orders/order/",
+            {
+                "action": "mark_confirmed",
+                "_selected_action": [str(confirmed.pk), str(pending.pk)],
+            },
+            follow=True,
+        )
+        pending.refresh_from_db()
+        self.assertEqual(pending.status, "confirmed")
+
+    def test_bulk_eligibility_drives_product_relist(self):
+        products = [
+            Product.objects.create(
+                name=f"Eligible Product {i}",
+                price=Decimal("10.00"),
+                size=50,
+                stock=1,
+                category="Floral",
+                is_active=active,
+            )
+            for i, active in enumerate((True, False))
+        ]
+        on_sale, off_sale = products
+        self.assertLess(on_sale.pk, off_sale.pk)
+        self.client.force_login(self.staff)
+        self.client.post(
+            "/admin/products/product/",
+            {
+                "action": "relist_products",
+                "_selected_action": [str(on_sale.pk), str(off_sale.pk)],
+                "confirm": "yes",
+            },
+            follow=True,
+        )
+        off_sale.refresh_from_db()
+        self.assertTrue(off_sale.is_active)
+
+    def test_bulk_eligibility_leaves_money_actions_unthrottled(self):
+        # Refund decisions are exempt from the throttle, so the eligibility
+        # mechanism never narrows them: every selected request stays in the
+        # preview and the action (owner ruling: money ops run at full speed).
+        from orders.admin import RefundRequestAdmin
+
+        model_admin = RefundRequestAdmin(RefundRequest, admin.site)
+        action = SimpleNamespace(name="reject_requests")
+        self.assertFalse(model_admin._bulk_throttled(action, admin_request(self.staff)))
 
     def test_tamper_admin_surfaces_stay_reachable(self):
         order = self.make_order("5.00", status="pending")

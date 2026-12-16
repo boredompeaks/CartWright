@@ -62,9 +62,9 @@ def get_monthly_kpi_summary(period=None, *, now=None):
 
     GMV metering (see ``ops.entitlement.compute_monthly_metered``): paid
     orders (``REVENUE_STATUSES``) by created_at, net of PROCESSED refunds
-    per :func:`_net_paid_orders`, clamped >= 0, each contribution capped
-    at the effective ``max_order_gmv`` (both converted to INR); monthly
-    totals are integer INR minor units. Raises
+    per :func:`_net_paid_orders`, clamped >= 0, each order metered at its
+    full value in INR (``max_order_gmv`` is not applied); monthly totals
+    are integer INR minor units. Raises
     :class:`ComplianceIntegrityError` when the required
     entitlement wiring was locally removed — this is a non-core KPI flow.
     """

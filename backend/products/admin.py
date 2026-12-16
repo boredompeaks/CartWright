@@ -118,6 +118,17 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             request, self._throttle_queryset(request, queryset)
         )
 
+    # Only a row the flip would change is eligible for the one-item throttle
+    # (owner ruling, PR332): delist targets on-sale rows, relist off-sale.
+    action_eligibility_filters = {
+        "delist_products": "_eligible_on_sale_products",
+        "relist_products": "_eligible_on_sale_products",
+    }
+
+    def _eligible_on_sale_products(self, request, queryset, action_name):
+        # Delist flips on-sale rows off; relist flips off-sale rows back on.
+        return queryset.filter(is_active=action_name != "relist_products")
+
     def _throttle_products(self, request, products):
         """With 0x08 cleared, bulk product mutations throttle to 1/request."""
         items = list(products)

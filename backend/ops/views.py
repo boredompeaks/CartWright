@@ -1,4 +1,5 @@
 import contextlib
+from datetime import timedelta
 from decimal import Decimal
 
 from django.conf import settings as dj_settings
@@ -240,26 +241,37 @@ def _dashboard_sales_window(request, kpi_context, ent_module, exports_allowed):
     """(sales_days, range_start, range_end, blocked) for the sales series.
 
     Explicit ?start/?end are kept as a real inclusive range (the series and
-    its label use them); ?days stays a trailing window. The licence check is
-    unchanged: ranges over 7 days need the exports bit, never a silent
-    truncation.
+    its label use them); ?days stays a trailing window. Ranges over 7 days
+    need the exports bit, never a silent truncation. Whatever the licence
+    allows, the rendered window is clamped to DASHBOARD_SALES_WINDOW_DAYS:
+    the setting - not a staff-supplied number - bounds the chart allocation
+    (#PR332; the chart includes BOTH endpoints, so a Nov 1..Nov 8 range is
+    eight days even when ?days says seven).
     """
     requested_days = _requested_days(request)
     range_start, range_end = _parse_dashboard_range(request)
+    window_days = max(1, int(dj_settings.DASHBOARD_SALES_WINDOW_DAYS))
     if range_start is not None:
         if _range_blocked(
             kpi_context, ent_module, range_start, range_end, exports_allowed
         ):
             return None, None, None, True
-        if requested_days is None:
-            requested_days = max(1, (range_end - range_start).days + 1)
-    if requested_days is not None and requested_days > 7 and not exports_allowed:
-        return None, None, None, True
+        # The series renders the range whenever one is valid, so the range's
+        # inclusive length - not the submitted ?days - is the real window.
+        range_days = (range_end - range_start).days + 1
+        if range_days > window_days:
+            range_start = range_end - timedelta(days=window_days - 1)
+            range_days = window_days
+        requested_days = range_days
+    elif requested_days is not None:
+        if requested_days > 7 and not exports_allowed:
+            return None, None, None, True
+        requested_days = min(requested_days, window_days)
     if requested_days is not None:
         return requested_days, range_start, range_end, False
     if exports_allowed:
         return (
-            dj_settings.DASHBOARD_SALES_WINDOW_DAYS,
+            window_days,
             range_start,
             range_end,
             False,

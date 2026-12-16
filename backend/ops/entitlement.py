@@ -6,8 +6,8 @@ The commercial contract implemented here:
   ``lic_id="free_bsl_community"``, ``tier="free"``, currency INR, limits in
   integer minor units (paise): ``max_monthly_gmv=20000000`` (Rs 2,00,000),
   ``max_monthly_orders=500``, ``max_deployments=1``,
-  ``max_order_gmv=500000`` (Rs 5,000). Whichever of GMV / orders hits first
-  breaches.
+  ``max_order_gmv=500000`` (Rs 5,000; carried in the claim but never applied
+  to metering). Whichever of monthly GMV / orders hits first breaches.
 * Paid token: a compact EdDSA (Ed25519) JWT verified locally against the
   configured/embedded public key — no network. Payload:
   ``{lic_id, tier ("single_brand"|"studio"|"enterprise"),
@@ -64,6 +64,7 @@ import random
 import re
 import socket
 import sys
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -714,23 +715,21 @@ def _net_paid_orders(queryset):
     )
 
 
-def compute_monthly_metered(start, end, max_order_gmv, currency=None, *, now=None):
+def compute_monthly_metered(start, end, *, now=None):
     """Metered monthly GMV (INR minor units) + paid-order count for a window.
 
     Every paid order in the window counts exactly once, converted from its own
     currency to the ONE canonical unit (INR paise) at a live rate
     (:mod:`ops.currency`); a missing/stale/non-positive rate raises instead of
-    metering zero. Each order contributes ``min(net_in_inr, cap_in_inr)``
-    where net is the existing ``_net_paid_orders`` convention (total minus
-    PROCESSED refunds, clamped >= 0) and the per-order cap is converted from
-    the licence currency with the same live rate.
+    metering zero. Each order contributes its FULL net value under the
+    existing ``_net_paid_orders`` convention (total minus PROCESSED refunds,
+    clamped >= 0): ``max_order_gmv`` stays in the licence claim contract but
+    never clamps what is metered (owner ruling, PR332) - a per-order cap hid
+    real monthly GMV from the monthly cap.
     """
     from orders.models import Order
 
-    cap_currency = currency or getattr(settings, "DEFAULT_CURRENCY", "INR")
-    cap_inr_minor = None
-    if max_order_gmv is not None:
-        cap_inr_minor = fx.minor_to_inr_minor(max_order_gmv, cap_currency, now=now)
+    default_currency = getattr(settings, "DEFAULT_CURRENCY", "INR")
     queryset = _net_paid_orders(
         Order.objects.filter(
             status__in=REVENUE_STATUSES,
@@ -742,12 +741,9 @@ def compute_monthly_metered(start, end, max_order_gmv, currency=None, *, now=Non
     orders = 0
     for order_currency, value in queryset.values_list("currency", "_net_revenue"):
         orders += 1
-        minor = fx.to_inr_minor(
-            value or Decimal("0.00"), order_currency or cap_currency, now=now
+        total += fx.to_inr_minor(
+            value or Decimal("0.00"), order_currency or default_currency, now=now
         )
-        if cap_inr_minor is not None:
-            minor = min(minor, cap_inr_minor)
-        total += minor
     return total, orders
 
 
@@ -1557,6 +1553,12 @@ def require_feature(context_or_mask, bit, *, assert_integrity=True):
 
 
 def date_range_exceeds_limit(start, end, limit_days=7):
+    """True when the INCLUSIVE range start..end is longer than ``limit_days``.
+
+    Both endpoints render (the chart has a bar per day), so a span of exactly
+    ``limit_days`` is ``limit_days + 1`` days of data and exceeds the limit.
+    """
+
     def _as_datetime(value):
         if isinstance(value, datetime):
             return value
@@ -1566,7 +1568,7 @@ def date_range_exceeds_limit(start, end, limit_days=7):
         span = _as_datetime(end) - _as_datetime(start)
     except TypeError:
         return False
-    return span > timedelta(days=limit_days)
+    return span >= timedelta(days=limit_days)
 
 
 def date_range_blocked(context_or_mask, start, end):
@@ -1595,19 +1597,23 @@ def payment_required_response(message="Payment Required"):
     return HttpResponse(message, status=402)
 
 
-def build_monthly_kpi_context(period=None, *, now=None, _assert_integrity=True):
-    """Build the KPI + entitlement context for a monthly period."""
+def build_monthly_kpi_context(
+    period=None, *, now=None, _assert_integrity=True, parsed_license=None
+):
+    """Build the KPI + entitlement context for a monthly period.
+
+    ``parsed_license`` overrides the live ``LICENSE_KEY`` parse; the closed
+    period finalizer uses it to report a month under the terms that applied
+    to that month.
+    """
     if _assert_integrity:
         assert_wiring_integrity()
     current = _now(now)
-    parsed = parse_license(now=current)
-    period_str, start, end = parse_period(period, current)
-    exact_gmv, exact_orders = compute_monthly_metered(
-        start,
-        end,
-        parsed.limits.get("max_order_gmv"),
-        currency=parsed.limits.get("currency"),
+    parsed = (
+        parsed_license if parsed_license is not None else parse_license(now=current)
     )
+    period_str, start, end = parse_period(period, current)
+    exact_gmv, exact_orders = compute_monthly_metered(start, end)
     deployment_id = get_deployment_id()
     seat_notice = get_cached_seat_overage_notice(current)
     active = active_node_count(current)
@@ -1784,6 +1790,9 @@ def enqueue_telemetry(period=None, *, now=None, payload=None):
             period=row_period,
             defaults={
                 "payload": built,
+                # A fresh generation invalidates an acknowledgement still in
+                # flight for the payload being replaced.
+                "generation": uuid.uuid4(),
                 "status": TelemetryOutbox.Status.PENDING,
                 "attempts": 0,
                 "next_attempt_at": _now(now),
@@ -1884,6 +1893,11 @@ def flush_telemetry_outbox(*, now=None, limit=20, poster=None, url=None):
     on exactly one row copy). A crashed flusher's row becomes due again
     when the lease expires - at-least-once delivery, never a duplicate
     from concurrency.
+
+    The result is written by ANOTHER conditional UPDATE keyed on the row's
+    ``generation``: re-enqueueing a row while its POST is outstanding
+    replaces the generation, so the old acknowledgement is dropped instead
+    of marking the replacement sent.
     """
     from ops.models import TelemetryOutbox
 
@@ -1897,35 +1911,49 @@ def flush_telemetry_outbox(*, now=None, limit=20, poster=None, url=None):
     for row in rows:
         if not _claim_outbox_row(row.pk, current):
             continue  # another flusher owns it
+        generation = row.generation
         ok, error, data = _post_telemetry(row.payload, poster=poster, url=url)
-        row.refresh_from_db(fields=["attempts", "status", "next_attempt_at"])
-        row.attempts += 1
+        # attempts is read fresh: a re-enqueue during the POST resets it, and
+        # that replacement is not ours to account for (generation guard).
+        attempts = (
+            TelemetryOutbox.objects.filter(pk=row.pk)
+            .values_list("attempts", flat=True)
+            .first()
+        )
+        if attempts is None:
+            continue  # purged while the POST was outstanding
+        attempts += 1
         if ok:
-            row.status = TelemetryOutbox.Status.SENT
-            row.sent_at = current
-            row.last_error = ""
+            outcome = {
+                "status": TelemetryOutbox.Status.SENT,
+                "sent_at": current,
+                "last_error": "",
+            }
+        elif attempts >= 10:
+            outcome = {
+                "status": TelemetryOutbox.Status.DEAD,
+                "last_error": error[:500],
+            }
+        else:
+            backoff = min(3600, 30 * (2 ** (attempts - 1)))
+            outcome = {
+                "last_error": error[:500],
+                "next_attempt_at": current + timedelta(seconds=backoff),
+            }
+        updated = TelemetryOutbox.objects.filter(
+            pk=row.pk,
+            generation=generation,
+            status=TelemetryOutbox.Status.PENDING,
+        ).update(attempts=attempts, **outcome)
+        if not updated:
+            continue  # the payload was replaced; its own flush will deliver it
+        if ok:
             sent += 1
             if data is not None:
                 try:
                     process_telemetry_response(data, now=current)
                 except Exception:
                     logger.debug("seat notice processing failed", exc_info=True)
-        elif row.attempts >= 10:
-            row.status = TelemetryOutbox.Status.DEAD
-            row.last_error = error[:500]
-        else:
-            row.last_error = error[:500]
-            backoff = min(3600, 30 * (2 ** (row.attempts - 1)))
-            row.next_attempt_at = current + timedelta(seconds=backoff)
-        row.save(
-            update_fields=[
-                "status",
-                "attempts",
-                "next_attempt_at",
-                "last_error",
-                "sent_at",
-            ]
-        )
     return sent
 
 
@@ -1946,14 +1974,47 @@ def _finalize_closed_period(identity, current):
     the closed period again at rollover captures them. The persisted
     ``telemetry_enqueued_period`` makes this exactly-once per rollover
     (idempotent across restarts) instead of re-sending every beat.
-    Returns the current period.
+
+    The final report describes the CLOSED month, so it is built as of that
+    month's last second: an expiring license, its limits and its
+    ``strict_privacy`` are the ones that applied while the period was open,
+    not the free fallback installed after midnight.
+
+    Returns the period the marker may advance to. A failed finalize (e.g. an
+    unavailable rate) returns the still-closed period: the current beat is
+    unaffected and a later tick retries instead of stalling forever.
     """
     current_period = parse_period(None, current)[0]
     if identity is None:
         return current_period
     previous = identity.telemetry_enqueued_period
     if previous and previous < current_period:
-        enqueue_telemetry(period=previous, now=current)
+        try:
+            _, _, closed_end = parse_period(previous)
+            closed_at = closed_end - timedelta(seconds=1)
+            closed_license = parse_license(now=closed_at)
+            if closed_license.lic_id == FREE_LIC_ID:
+                # A token ISSUED after the closed period (renewal) is
+                # invisible when evaluated at its end; the terms in force now
+                # are the only ones left. A token that merely EXPIRED is
+                # still seen at closed_at, so an expiry-at-rollover keeps the
+                # paid month's limits.
+                current_license = parse_license(now=current)
+                if current_license.lic_id != FREE_LIC_ID:
+                    closed_license = current_license
+            context = build_monthly_kpi_context(
+                previous,
+                now=closed_at,
+                _assert_integrity=False,
+                parsed_license=closed_license,
+            )
+            payload = build_telemetry_payload(now=closed_at, context=context)
+            enqueue_telemetry(period=previous, now=current, payload=payload)
+        except Exception:
+            logger.warning(
+                "closed-period telemetry finalize failed; will retry", exc_info=True
+            )
+            return previous
     return current_period
 
 

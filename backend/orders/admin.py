@@ -47,6 +47,7 @@ from .models import (
     Order,
     OrderItem,
     OrderStatusEvent,
+    PaymentEvent,
     Refund,
     RefundRequest,
     ReturnRequest,
@@ -73,6 +74,7 @@ from .state import (
     FULFILMENT_QUEUE_STATUSES,
     TRIGGER_ADMIN_BULK_ACTION,
     TRIGGER_ADMIN_CHANGE_FORM,
+    WEBHOOK_EVENT_CAPTURED,
     fulfilment_for_status,
     precondition_failures,
     transition_allowed,
@@ -325,6 +327,21 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
     # The only confirmed action that asks why, mirroring AdjustStockForm's
     # reason capture so a cancellation is audited with the operator's words.
     confirmation_reason_actions = frozenset({"cancel_pending"})
+    # What each bulk action can actually change, applied BEFORE the one-item
+    # licence throttle and to the confirmation preview too (owner ruling,
+    # PR332): the single permitted mutation never lands on a row the action
+    # would skip.
+    _BULK_STATUS_TARGETS = {
+        "mark_confirmed": "confirmed",
+        "mark_shipped": "shipped",
+        "mark_delivered": "delivered",
+    }
+    action_eligibility_filters = {
+        "cancel_pending": "_eligible_cancel_orders",
+        "mark_confirmed": "_eligible_status_orders",
+        "mark_shipped": "_eligible_status_orders",
+        "mark_delivered": "_eligible_status_orders",
+    }
     list_display = (
         "id",
         "order_number",
@@ -682,6 +699,30 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         if throttled:
             self.message_user(request, message, messages.WARNING)
         return values
+
+    def _eligible_cancel_orders(self, request, queryset, action_name):
+        """Rows ``cancel_pending`` can really cancel: unpaid, no held/queued money."""
+        queued_capture = PaymentEvent.objects.filter(
+            event_type=WEBHOOK_EVENT_CAPTURED,
+            outcome=PaymentEvent.Outcome.RECORDED,
+        ).values("order_id")
+        return (
+            queryset.filter(status="pending")
+            .exclude(payment_status__in=CAPTURED_MONEY_PAYMENT_STATUSES)
+            .exclude(pk__in=queued_capture)
+        )
+
+    def _eligible_status_orders(self, request, queryset, action_name):
+        """Rows whose current status allows the action's target status."""
+        new_status = self._BULK_STATUS_TARGETS.get(action_name)
+        if new_status is None:
+            return queryset
+        allowed_from = [
+            status
+            for status, targets in ALLOWED_TRANSITIONS.items()
+            if new_status in targets
+        ]
+        return queryset.filter(status__in=allowed_from)
 
     def _bulk_set_status(self, request, queryset, new_status):
         allowed_from = [
