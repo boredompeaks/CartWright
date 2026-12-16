@@ -150,6 +150,10 @@ class DeploymentIdentity(models.Model):
     )
     telemetry_next_due_at = models.DateTimeField(null=True, blank=True)
     telemetry_last_sent_at = models.DateTimeField(null=True, blank=True)
+    # Last period the beat queued. At rollover the closed period's final
+    # payload is refreshed once (its last beat was partial); persisted so a
+    # restart does not re-finalise or lose the finalisation.
+    telemetry_enqueued_period = models.CharField(max_length=7, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -252,6 +256,30 @@ class TelemetryOutbox(models.Model):
 
     def __str__(self):
         return f"TelemetryOutbox #{self.pk} ({self.status})"
+
+
+class CurrencyRate(models.Model):
+    """INR conversion rate for one currency, with its source timestamp.
+
+    Refreshed by ``manage.py refresh_currency_rates`` from the configured
+    live source; entitlement metering refuses to run without a fresh,
+    positive rate (see ``ops.currency``), so a missing row can never meter
+    zero GMV as compliant. Money configuration, never customer data.
+    """
+
+    currency = models.CharField(max_length=3, unique=True)
+    # INR per ONE major unit of `currency` (e.g. 83.25 for USD).
+    rate_to_inr = models.DecimalField(max_digits=20, decimal_places=10)
+    as_of = models.DateTimeField()
+    source = models.CharField(max_length=128, blank=True, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Currency rate"
+        verbose_name_plural = "Currency rates"
+
+    def __str__(self):
+        return f"{self.currency} -> INR {self.rate_to_inr} (as of {self.as_of})"
 
 
 class SeatOverageNotice(models.Model):

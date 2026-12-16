@@ -379,6 +379,11 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
     # or guard in ops.entitlement must never crash admin autodiscovery or
     # boot, and a missing guard degrades to mask 0x01 (exports 402, bulk
     # throttled to 1) instead of opening the operation.
+    #
+    # Actions listed here are NEVER entitlement-throttled: the licence gate
+    # is UX/admin-only and must never slow a money writer (owner ruling:
+    # refund decisions run at full speed in every licence state).
+    entitlement_exempt_actions: frozenset[str] = frozenset()
 
     def _entitlement_bit(self, name, fallback):
         try:
@@ -447,6 +452,8 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
         """
         if "compliance_snapshot" in action.name:
             return action.func
+        if action.name in self.entitlement_exempt_actions:
+            return action.func
         func = action.func
 
         @wraps(func)
@@ -487,7 +494,7 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
                 request, capability
             ):
                 continue
-            if name != "issue_refund" and "compliance_snapshot" not in name:
+            if name != "issue_refund":
                 action = replace(action, func=self._entitlement_guard(action))
             if name in self.confirmation_required_actions:
                 action = replace(action, func=self._confirm_first(action))

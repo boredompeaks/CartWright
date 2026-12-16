@@ -63,8 +63,9 @@ def get_monthly_kpi_summary(period=None, *, now=None):
     GMV metering (see ``ops.entitlement.compute_monthly_metered``): paid
     orders (``REVENUE_STATUSES``) by created_at, net of PROCESSED refunds
     per :func:`_net_paid_orders`, clamped >= 0, each contribution capped
-    at the effective ``max_order_gmv``; monthly totals are integer minor
-    units. Raises :class:`ComplianceIntegrityError` when the required
+    at the effective ``max_order_gmv`` (both converted to INR); monthly
+    totals are integer INR minor units. Raises
+    :class:`ComplianceIntegrityError` when the required
     entitlement wiring was locally removed — this is a non-core KPI flow.
     """
     return build_monthly_kpi_context(period, now=now, _assert_integrity=True)
@@ -142,26 +143,34 @@ def _log_refund_over_capture(annotated_qs):
         )
 
 
-def get_sales_series(days=None):
-    """Daily revenue + order counts over a trailing window of paid orders, zero-filling every day so the chart has no gaps.
+def get_sales_series(days=None, start=None, end=None):
+    """Daily revenue + order counts over a window of paid orders, zero-filled.
+
+    An explicit inclusive ``start``/``end`` date pair wins over ``days`` (the
+    dashboard's historical range); otherwise the trailing ``days`` window
+    ending today is used.
 
     Uses the same REVENUE_STATUSES set as the gross-sales KPI; revenue is NET
     of PROCESSED refunds attributed to the order's day (see
     :func:`_net_paid_orders`), stays Decimal and is quantized to the paisa.
     """
-    if days is None:
-        # Read at call time, not import time: env-driven and test-overridable.
-        days = settings.DASHBOARD_SALES_WINDOW_DAYS
-    # A malformed env window must not produce an empty or reversed range.
-    days = max(1, int(days))
+    if start is not None and end is not None and end >= start:
+        window_start, window_end = start, end
+        days = (end - start).days + 1
+    else:
+        if days is None:
+            # Read at call time, not import time: env-driven and test-overridable.
+            days = settings.DASHBOARD_SALES_WINDOW_DAYS
+        # A malformed env window must not produce an empty or reversed range.
+        days = max(1, int(days))
+        window_end = timezone.localdate()
+        window_start = window_end - timedelta(days=days - 1)
 
-    today = timezone.localdate()
-    start = today - timedelta(days=days - 1)
     paid_in_window = _net_paid_orders(
         Order.objects.filter(
             status__in=REVENUE_STATUSES,
-            created_at__date__gte=start,
-            created_at__date__lte=today,
+            created_at__date__gte=window_start,
+            created_at__date__lte=window_end,
         )
     )
     _log_refund_over_capture(paid_in_window)
@@ -174,7 +183,7 @@ def get_sales_series(days=None):
     by_day = {row["day"]: row for row in rows}
     series = []
     for offset in range(days):
-        day = start + timedelta(days=offset)
+        day = window_start + timedelta(days=offset)
         row = by_day.get(day)
         series.append(
             {

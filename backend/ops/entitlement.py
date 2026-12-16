@@ -78,6 +78,8 @@ from django.db.models.functions import Coalesce, Greatest
 from django.http import HttpResponse
 from django.utils import timezone
 
+from . import currency as fx
+
 logger = logging.getLogger(__name__)
 
 # Mirror of ops.services.REVENUE_STATUSES (pinned equal by test): kept
@@ -147,6 +149,9 @@ HEARTBEAT_FRESH_SECONDS = 1800
 TELEMETRY_CADENCE_SECONDS = 6 * 60 * 60
 TELEMETRY_JITTER_SECONDS = 30 * 60
 TELEMETRY_TIMEOUT_SECONDS = 5
+# How long a claimed outbox row is invisible to other flushers. Must exceed
+# the POST timeout (5s) by a wide margin so a slow send is never re-claimed.
+TELEMETRY_CLAIM_LEASE_SECONDS = 300
 
 SERVING_ROLES = frozenset({"web", "app", "serving", "gunicorn", "uwsgi"})
 NON_SERVING_ROLES = frozenset(
@@ -196,6 +201,50 @@ def _b64url_encode(raw):
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
+def _public_key_from_bytes(value):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
+
+    try:
+        loaded = serialization.load_pem_public_key(value)
+        if isinstance(loaded, Ed25519PublicKey):
+            return loaded
+    except Exception:
+        pass
+    try:
+        loaded_priv = serialization.load_pem_private_key(value, password=None)
+        if isinstance(loaded_priv, Ed25519PrivateKey):
+            return loaded_priv.public_key()
+    except Exception:
+        pass
+    if len(value) == 32:
+        return Ed25519PublicKey.from_public_bytes(value)
+    raise ValueError("unrecognised public key bytes")
+
+
+def _public_key_from_pem(text):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
+
+    pem = text.encode("utf-8")
+    try:
+        loaded = serialization.load_pem_public_key(pem)
+        if isinstance(loaded, Ed25519PublicKey):
+            return loaded
+        raise ValueError("public key is not Ed25519")
+    except ValueError:
+        priv = serialization.load_pem_private_key(pem, password=None)
+        if isinstance(priv, Ed25519PrivateKey):
+            return priv.public_key()
+        raise ValueError("private key is not Ed25519") from None
+
+
 def load_public_key(value):
     """Resolve a configured Ed25519 public key in any accepted shape.
 
@@ -203,7 +252,6 @@ def load_public_key(value):
     or private), base64url/base64 raw 32-byte keys, or 64-char hex.
     Raises ``ValueError`` for anything else.
     """
-    from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import (
         Ed25519PrivateKey,
         Ed25519PublicKey,
@@ -216,36 +264,12 @@ def load_public_key(value):
     if isinstance(value, Ed25519PrivateKey):
         return value.public_key()
     if isinstance(value, bytes):
-        try:
-            loaded = serialization.load_pem_public_key(value)
-            if isinstance(loaded, Ed25519PublicKey):
-                return loaded
-        except Exception:
-            pass
-        try:
-            loaded_priv = serialization.load_pem_private_key(value, password=None)
-            if isinstance(loaded_priv, Ed25519PrivateKey):
-                return loaded_priv.public_key()
-        except Exception:
-            pass
-        if len(value) == 32:
-            return Ed25519PublicKey.from_public_bytes(value)
-        raise ValueError("unrecognised public key bytes")
+        return _public_key_from_bytes(value)
     text = str(value).strip()
     if not text:
         raise ValueError("empty public key")
     if "BEGIN" in text:
-        pem = text.encode("utf-8")
-        try:
-            loaded = serialization.load_pem_public_key(pem)
-            if isinstance(loaded, Ed25519PublicKey):
-                return loaded
-            raise ValueError("public key is not Ed25519")
-        except ValueError:
-            priv = serialization.load_pem_private_key(pem, password=None)
-            if isinstance(priv, Ed25519PrivateKey):
-                return priv.public_key()
-            raise ValueError("private key is not Ed25519") from None
+        return _public_key_from_pem(text)
     if _HEX64_RE.fullmatch(text):
         return Ed25519PublicKey.from_public_bytes(bytes.fromhex(text))
     raw = _b64url_decode(text)
@@ -358,74 +382,70 @@ def _normalize_limits(raw):
     return limits
 
 
-def parse_license(token=None, *, now=None):
-    """Parse ``LICENSE_KEY``; free fallback on any missing/malformed/bad sig.
+def _license_token_setting():
+    for name in ("LICENSE_KEY", "ENTITLEMENT_LICENSE_KEY", "LICENSE_TOKEN"):
+        if hasattr(settings, name) and getattr(settings, name):
+            return getattr(settings, name)
+    return ""
 
-    A correctly-signed but expired token returns ``is_expired=True`` with
-    the paid ``lic_id``/``tier`` preserved and free limits applied.
-    Never raises: entitlement fails open to the free tier, never errors.
-    """
-    current = _now(now)
-    if token is None:
-        token = ""
-        for name in ("LICENSE_KEY", "ENTITLEMENT_LICENSE_KEY", "LICENSE_TOKEN"):
-            if hasattr(settings, name) and getattr(settings, name):
-                token = getattr(settings, name)
-                break
-    if not isinstance(token, str) or not token.strip():
-        return _free_license()
-    token = token.strip()
-    try:
-        # Header pin: alg must be EdDSA and typ JWT, whatever PyJWT's
-        # decode-time defaults would tolerate.
-        header = jwt.get_unverified_header(token)
-        if (
-            set(header) != {"alg", "typ"}
-            or header.get("alg") != "EdDSA"
-            or header.get("typ") != "JWT"
-        ):
-            return _free_license()
-        key = load_public_key(_license_public_key_setting())
-        payload = jwt.decode(
-            token,
-            key=key,
-            algorithms=["EdDSA"],
-            options={
-                "verify_exp": False,
-                "verify_iat": False,
-                "verify_aud": False,
-            },
-        )
-    except Exception:
-        return _free_license()
+
+def _decode_license_claims(token):
+    """Verified claims, or None for a bad header/alg/signature."""
+    # Header pin: alg must be EdDSA and typ JWT, whatever PyJWT's
+    # decode-time defaults would tolerate.
+    header = jwt.get_unverified_header(token)
+    if (
+        set(header) != {"alg", "typ"}
+        or header.get("alg") != "EdDSA"
+        or header.get("typ") != "JWT"
+    ):
+        return None
+    key = load_public_key(_license_public_key_setting())
+    return jwt.decode(
+        token,
+        key=key,
+        algorithms=["EdDSA"],
+        options={
+            "verify_exp": False,
+            "verify_iat": False,
+            "verify_aud": False,
+        },
+    )
+
+
+def _claim_shape_ok(lic_id, tier, exp, iat, strict, now_ts):
+    return (
+        isinstance(lic_id, str)
+        and bool(lic_id)
+        and len(lic_id) <= 128
+        and tier in PAID_TIERS
+        and type(exp) is int
+        and type(iat) is int
+        and iat <= now_ts + TOKEN_IAT_SKEW_SECONDS
+        and exp > iat
+        and type(strict) is bool
+    )
+
+
+def _validated_license_claims(payload, now_ts):
+    """(lic_id, tier, exp, iat, strict, limits) or None when invalid."""
     # Exact claim set: required claims present, no unknown claims
     # (deployment_id/v/features or anything else invalidates the token).
     claims = set(payload)
     if not TOKEN_REQUIRED_CLAIMS.issubset(claims) or not claims.issubset(
         TOKEN_REQUIRED_CLAIMS | TOKEN_OPTIONAL_CLAIMS
     ):
-        return _free_license()
+        return None
     lic_id = payload.get("lic_id")
     tier = payload.get("tier")
     exp = payload.get("exp")
     iat = payload.get("iat")
     strict = payload.get("strict_privacy", False)
-    now_ts = int(current.timestamp())
-    if (
-        not isinstance(lic_id, str)
-        or not lic_id
-        or len(lic_id) > 128
-        or tier not in PAID_TIERS
-        or type(exp) is not int
-        or type(iat) is not int
-        or iat > now_ts + TOKEN_IAT_SKEW_SECONDS
-        or exp <= iat
-        or type(strict) is not bool
-    ):
-        return _free_license()
+    if not _claim_shape_ok(lic_id, tier, exp, iat, strict, now_ts):
+        return None
     limits = _normalize_limits(payload.get("limits"))
     if limits is None:
-        return _free_license()
+        return None
     if tier == "studio":
         # Studio contract: null caps, never breaches caps/seats.
         limits = {
@@ -435,6 +455,33 @@ def parse_license(token=None, *, now=None):
             "max_deployments": None,
             "max_order_gmv": None,
         }
+    return lic_id, tier, exp, iat, strict, limits
+
+
+def parse_license(token=None, *, now=None):
+    """Parse ``LICENSE_KEY``; free fallback on any missing/malformed/bad sig.
+
+    A correctly-signed but expired token returns ``is_expired=True`` with
+    the paid ``lic_id``/``tier`` preserved and free limits applied.
+    Never raises: entitlement fails open to the free tier, never errors.
+    """
+    current = _now(now)
+    if token is None:
+        token = _license_token_setting()
+    if not isinstance(token, str) or not token.strip():
+        return _free_license()
+    token = token.strip()
+    try:
+        payload = _decode_license_claims(token)
+    except Exception:
+        return _free_license()
+    if payload is None:
+        return _free_license()
+    now_ts = int(current.timestamp())
+    validated = _validated_license_claims(payload, now_ts)
+    if validated is None:
+        return _free_license()
+    lic_id, tier, exp, iat, strict, limits = validated
     paid_limits = dict(limits)
     if exp <= now_ts:
         # Expired valid token: free limits apply and privacy rounding is
@@ -600,27 +647,38 @@ def decimal_to_minor_units(value):
     return int((amount * 100).to_integral_value(rounding=ROUND_HALF_UP))
 
 
+def _period_from_str(period):
+    match = _PERIOD_RE.fullmatch(period.strip())
+    if not match:
+        raise ValueError(f"period must be YYYY-MM, got {period!r}")
+    return int(match.group(1)), int(match.group(2))
+
+
+def _period_from_datetime(value):
+    local = value.astimezone(timezone.get_current_timezone())
+    return local.year, local.month
+
+
+def _period_from_pair(period):
+    year, month = int(period[0]), int(period[1])
+    if not 1 <= month <= 12:
+        raise ValueError(f"period month out of range: {period!r}")
+    return year, month
+
+
 def parse_period(period, now=None):
     """Return ``(period_str, start_dt, end_dt)`` for a monthly period."""
     current = _now(now)
-    year = month = None
     if period is None:
-        local = current.astimezone(timezone.get_current_timezone())
-        year, month = local.year, local.month
+        year, month = _period_from_datetime(current)
     elif isinstance(period, str):
-        match = _PERIOD_RE.fullmatch(period.strip())
-        if not match:
-            raise ValueError(f"period must be YYYY-MM, got {period!r}")
-        year, month = int(match.group(1)), int(match.group(2))
-    elif isinstance(period, (datetime,)):
-        local = period.astimezone(timezone.get_current_timezone())
-        year, month = local.year, local.month
+        year, month = _period_from_str(period)
+    elif isinstance(period, datetime):
+        year, month = _period_from_datetime(period)
     elif hasattr(period, "year") and hasattr(period, "month"):
         year, month = int(period.year), int(period.month)
     elif isinstance(period, (tuple, list)) and len(period) == 2:
-        year, month = int(period[0]), int(period[1])
-        if not 1 <= month <= 12:
-            raise ValueError(f"period month out of range: {period!r}")
+        year, month = _period_from_pair(period)
     else:
         raise ValueError(f"unsupported period: {period!r}")
     tz = timezone.get_current_timezone()
@@ -656,33 +714,39 @@ def _net_paid_orders(queryset):
     )
 
 
-def compute_monthly_metered(start, end, max_order_gmv, currency=None):
-    """Metered monthly GMV (minor units) + paid-order count for a window.
+def compute_monthly_metered(start, end, max_order_gmv, currency=None, *, now=None):
+    """Metered monthly GMV (INR minor units) + paid-order count for a window.
 
-    Paid orders are ``REVENUE_STATUSES`` rows in the effective license
-    currency only (mixed-currency rows are never summed together); each
-    contributes ``min(net_paid_value, max_order_gmv)`` where net is the
-    existing ``_net_paid_orders`` convention (total minus PROCESSED
-    refunds, clamped >= 0).
+    Every paid order in the window counts exactly once, converted from its own
+    currency to the ONE canonical unit (INR paise) at a live rate
+    (:mod:`ops.currency`); a missing/stale/non-positive rate raises instead of
+    metering zero. Each order contributes ``min(net_in_inr, cap_in_inr)``
+    where net is the existing ``_net_paid_orders`` convention (total minus
+    PROCESSED refunds, clamped >= 0) and the per-order cap is converted from
+    the licence currency with the same live rate.
     """
     from orders.models import Order
 
-    effective_currency = currency or getattr(settings, "DEFAULT_CURRENCY", "INR")
+    cap_currency = currency or getattr(settings, "DEFAULT_CURRENCY", "INR")
+    cap_inr_minor = None
+    if max_order_gmv is not None:
+        cap_inr_minor = fx.minor_to_inr_minor(max_order_gmv, cap_currency, now=now)
     queryset = _net_paid_orders(
         Order.objects.filter(
             status__in=REVENUE_STATUSES,
-            currency=effective_currency,
             created_at__gte=start,
             created_at__lt=end,
         )
     )
     total = 0
     orders = 0
-    for value in queryset.values_list("_net_revenue", flat=True):
+    for order_currency, value in queryset.values_list("currency", "_net_revenue"):
         orders += 1
-        minor = decimal_to_minor_units(value or Decimal("0.00"))
-        if max_order_gmv is not None:
-            minor = min(minor, max_order_gmv)
+        minor = fx.to_inr_minor(
+            value or Decimal("0.00"), order_currency or cap_currency, now=now
+        )
+        if cap_inr_minor is not None:
+            minor = min(minor, cap_inr_minor)
         total += minor
     return total, orders
 
@@ -867,6 +931,84 @@ SEAT_NOTICE_KEYS = frozenset(
 SEAT_NOTICE_SKEW_SECONDS = 60
 
 
+def _seat_notice_count_ok(value):
+    return type(value) is int and value >= 0
+
+
+def _seat_notice_values_ok(active, allowed):
+    return _seat_notice_count_ok(active) and _seat_notice_count_ok(allowed)
+
+
+def _seat_notice_window_ok(iat, exp):
+    return type(iat) is int and type(exp) is int and exp > iat
+
+
+def _seat_notice_ids_ok(lic_id, deployment_id):
+    return (
+        isinstance(lic_id, str)
+        and bool(lic_id)
+        and isinstance(deployment_id, str)
+        and _HEX64_RE.fullmatch(deployment_id) is not None
+    )
+
+
+def _normalized_seat_notice(payload):
+    """Type/range-checked notice dict (no freshness, no signature), or None."""
+    v = payload["v"]
+    active = payload["active"]
+    allowed = payload["allowed"]
+    iat = payload["iat"]
+    exp = payload["exp"]
+    lic_id = payload["lic_id"]
+    deployment_id = payload["deployment_id"]
+    over_cap = payload["over_cap"]
+    if type(v) is not int or v != 1 or type(over_cap) is not bool:
+        return None
+    if not _seat_notice_values_ok(active, allowed):
+        return None
+    if not _seat_notice_window_ok(iat, exp):
+        return None
+    if not _seat_notice_ids_ok(lic_id, deployment_id):
+        return None
+    return {
+        "v": 1,
+        "lic_id": lic_id,
+        "deployment_id": deployment_id,
+        "active": active,
+        "allowed": allowed,
+        "over_cap": over_cap,
+        "iat": iat,
+        "exp": exp,
+    }
+
+
+def _seat_notice_fresh(iat, exp, now_ts):
+    return iat <= now_ts + SEAT_NOTICE_SKEW_SECONDS and exp > now_ts
+
+
+def _seat_notice_matches(normalized, expected_deployment_id, expected_lic_id):
+    if (
+        expected_deployment_id is not None
+        and normalized["deployment_id"] != expected_deployment_id
+    ):
+        return False
+    return not (expected_lic_id is not None and normalized["lic_id"] != expected_lic_id)
+
+
+def _seat_notice_signature_ok(normalized, sig, public_key):
+    candidate = public_key if public_key is not None else _seat_public_key_setting()
+    if not candidate:
+        return False
+    try:
+        signature_bytes = _b64url_decode(sig)
+        load_public_key(candidate).verify(
+            signature_bytes, canonical_seat_overage_bytes(normalized)
+        )
+    except Exception:
+        return False
+    return True
+
+
 def verify_seat_overage_notice(
     payload,
     signature=None,
@@ -891,61 +1033,17 @@ def verify_seat_overage_notice(
     sig = signature or payload.get("sig")
     if not sig or not isinstance(sig, str):
         return None
-    fields = set(payload) - {"sig"}
-    if fields != SEAT_NOTICE_KEYS:
+    if set(payload) - {"sig"} != SEAT_NOTICE_KEYS:
         return None
-    v = payload["v"]
-    active = payload["active"]
-    allowed = payload["allowed"]
-    iat = payload["iat"]
-    exp = payload["exp"]
-    lic_id = payload["lic_id"]
-    deployment_id = payload["deployment_id"]
-    over_cap = payload["over_cap"]
-    if (
-        type(v) is not int
-        or v != 1
-        or type(active) is not int
-        or active < 0
-        or type(allowed) is not int
-        or allowed < 0
-        or type(iat) is not int
-        or type(exp) is not int
-        or exp <= iat
-        or type(over_cap) is not bool
-        or not isinstance(lic_id, str)
-        or not lic_id
-        or not isinstance(deployment_id, str)
-        or not _HEX64_RE.fullmatch(deployment_id)
-    ):
+    normalized = _normalized_seat_notice(payload)
+    if normalized is None:
         return None
-    current = _now(now)
-    now_ts = int(current.timestamp())
-    if iat > now_ts + SEAT_NOTICE_SKEW_SECONDS or exp <= now_ts:
+    now_ts = int(_now(now).timestamp())
+    if not _seat_notice_fresh(normalized["iat"], normalized["exp"], now_ts):
         return None
-    if expected_deployment_id is not None and deployment_id != expected_deployment_id:
+    if not _seat_notice_matches(normalized, expected_deployment_id, expected_lic_id):
         return None
-    if expected_lic_id is not None and lic_id != expected_lic_id:
-        return None
-    normalized = {
-        "v": 1,
-        "lic_id": lic_id,
-        "deployment_id": deployment_id,
-        "active": active,
-        "allowed": allowed,
-        "over_cap": over_cap,
-        "iat": iat,
-        "exp": exp,
-    }
-    candidate = public_key if public_key is not None else _seat_public_key_setting()
-    if not candidate:
-        return None
-    try:
-        signature_bytes = _b64url_decode(sig)
-        load_public_key(candidate).verify(
-            signature_bytes, canonical_seat_overage_bytes(normalized)
-        )
-    except Exception:
+    if not _seat_notice_signature_ok(normalized, sig, public_key):
         return None
     return normalized
 
@@ -1028,6 +1126,83 @@ def process_telemetry_response(data, *, now=None):
     return store_seat_overage_notice(notice, now=now) is not None
 
 
+def _near_limit(value, limit):
+    return limit is not None and limit > 0 and value * 10 >= limit * 9
+
+
+def _meter_problems(limits, exact_gmv, exact_orders, now):
+    """(breaches, warnings, near_cap) in canonical INR minor units."""
+    breaches = []
+    warnings = []
+    near_cap = False
+    gmv_limit = limits.get("max_monthly_gmv")
+    if gmv_limit is not None:
+        # Metered GMV is canonical INR minor units; a cap quoted in the
+        # licence currency is converted at the same live rate.
+        gmv_limit = fx.minor_to_inr_minor(
+            gmv_limit, limits.get("currency") or fx.INR, now=now
+        )
+    if gmv_limit is not None and exact_gmv > gmv_limit:
+        breaches.append(BREACH_GMV)
+    elif _near_limit(exact_gmv, gmv_limit):
+        near_cap = True
+        warnings.append("Monthly GMV is at or above 90% of the cap.")
+
+    orders_limit = limits.get("max_monthly_orders")
+    if orders_limit is not None and exact_orders > orders_limit:
+        breaches.append(BREACH_ORDERS)
+    elif _near_limit(exact_orders, orders_limit):
+        near_cap = True
+        warnings.append("Monthly orders are at or above 90% of the cap.")
+    return breaches, warnings, near_cap
+
+
+def _seat_over(seat_notice, parsed, deployments_limit):
+    """Seat breach ONLY from a verified signed notice against a finite cap."""
+    return bool(
+        seat_notice
+        and seat_notice.get("over_cap") is True
+        and seat_notice.get("lic_id") == parsed.lic_id
+        and parsed.tier != "studio"
+        and deployments_limit is not None
+    )
+
+
+def _entitlement_status(parsed, breaches):
+    if parsed.is_expired:
+        return STATUS_EXPIRED
+    if BREACH_MULTI_DEPLOYMENT in breaches:
+        return STATUS_BREACH_SEAT_CAP
+    if breaches:
+        return STATUS_BREACH_FREE_CAP
+    return STATUS_COMPLIANT
+
+
+def _renewal_grace(parsed, current):
+    """(in_grace, warning) for an expired token; (False, "") otherwise."""
+    if not parsed.is_expired:
+        return False, ""
+    in_grace = False
+    if parsed.exp is not None:
+        grace_end = datetime.fromtimestamp(parsed.exp, tz=current.tzinfo) + timedelta(
+            days=RENEWAL_GRACE_DAYS
+        )
+        in_grace = current <= grace_end
+    if in_grace:
+        return True, "License expired; renewal grace preserves paid features."
+    return False, "License expired; renew to restore paid features."
+
+
+def _mask_for(status, in_grace, integrity_failed):
+    if integrity_failed:
+        return FEATURE_CORE
+    if status == STATUS_EXPIRED and in_grace:
+        return FEATURE_ALL
+    if status != STATUS_COMPLIANT:
+        return FEATURE_CORE
+    return FEATURE_ALL
+
+
 def evaluate_entitlement(
     *,
     parsed,
@@ -1040,80 +1215,27 @@ def evaluate_entitlement(
 ):
     current = _now(now)
     limits = dict(parsed.limits)
-    breaches = []
-    warnings = []
-    near_cap = False
-
-    def _near(value, limit):
-        return limit is not None and limit > 0 and value * 10 >= limit * 9
-
-    gmv_limit = limits.get("max_monthly_gmv")
-    if gmv_limit is not None and exact_gmv > gmv_limit:
-        breaches.append(BREACH_GMV)
-    elif _near(exact_gmv, gmv_limit):
-        near_cap = True
-        warnings.append("Monthly GMV is at or above 90% of the cap.")
-
-    orders_limit = limits.get("max_monthly_orders")
-    if orders_limit is not None and exact_orders > orders_limit:
-        breaches.append(BREACH_ORDERS)
-    elif _near(exact_orders, orders_limit):
-        near_cap = True
-        warnings.append("Monthly orders are at or above 90% of the cap.")
-
-    # Seat breach comes ONLY from a verified signed seat-overage notice
-    # (``seat_notice`` here is the re-verified cached notice) against a
-    # FINITE deployment cap. The local serving-node count is a telemetry
-    # metric only — a single stack's workers/restarts must never
-    # self-breach, and unlimited (null-cap) tiers never seat-breach.
-    deployments_limit = limits.get("max_deployments")
-    seat_over = bool(
-        seat_notice
-        and seat_notice.get("over_cap") is True
-        and seat_notice.get("lic_id") == parsed.lic_id
-        and parsed.tier != "studio"
-        and deployments_limit is not None
+    breaches, warnings, near_cap = _meter_problems(
+        limits, exact_gmv, exact_orders, current
     )
-    if seat_over and BREACH_MULTI_DEPLOYMENT not in breaches:
+    # The local serving-node count is a telemetry metric only — a single
+    # stack's workers/restarts must never self-breach, and unlimited
+    # (null-cap) tiers never seat-breach.
+    if (
+        _seat_over(seat_notice, parsed, limits.get("max_deployments"))
+        and BREACH_MULTI_DEPLOYMENT not in breaches
+    ):
         breaches.append(BREACH_MULTI_DEPLOYMENT)
-
-    if parsed.is_expired:
-        status = STATUS_EXPIRED
-    elif BREACH_MULTI_DEPLOYMENT in breaches:
-        status = STATUS_BREACH_SEAT_CAP
-    elif breaches:
-        status = STATUS_BREACH_FREE_CAP
-    else:
-        status = STATUS_COMPLIANT
-
-    in_grace = False
-    if parsed.is_expired:
-        if parsed.exp is not None:
-            grace_end = datetime.fromtimestamp(
-                parsed.exp, tz=current.tzinfo
-            ) + timedelta(days=RENEWAL_GRACE_DAYS)
-            in_grace = current <= grace_end
-        warnings.append(
-            "License expired; renewal grace preserves paid features."
-            if in_grace
-            else "License expired; renew to restore paid features."
-        )
-
-    if integrity_failed:
-        feature_mask = FEATURE_CORE
-    elif status == STATUS_EXPIRED and in_grace:
-        feature_mask = FEATURE_ALL
-    elif status != STATUS_COMPLIANT:
-        feature_mask = FEATURE_CORE
-    else:
-        feature_mask = FEATURE_ALL
-
+    status = _entitlement_status(parsed, breaches)
+    in_grace, grace_warning = _renewal_grace(parsed, current)
+    if grace_warning:
+        warnings.append(grace_warning)
     return EntitlementContext(
         lic_id=parsed.lic_id,
         tier=parsed.tier,
         status=status,
         breach_reasons=breaches,
-        feature_mask=feature_mask,
+        feature_mask=_mask_for(status, in_grace, integrity_failed),
         warning=bool(near_cap or warnings),
         near_cap=near_cap,
         limits=limits,
@@ -1212,50 +1334,55 @@ def _ast_export_guard_ok(method):
     return False
 
 
+def _guard_orders_admin(tree):
+    return _ast_export_guard_ok(
+        _ast_method(_ast_class(tree, "OrderAdmin"), "export_csv")
+    )
+
+
+def _guard_products_admin(tree):
+    return _ast_export_guard_ok(
+        _ast_method(_ast_class(tree, "ProductAdmin"), "export_csv")
+    )
+
+
+def _guard_accounts_admin(tree):
+    method = _ast_method(_ast_class(tree, "StoreUserAdmin"), "has_delete_permission")
+    return bool(method) and _ast_has_call(method, "_staff_management_locked")
+
+
+def _guard_common_admin(tree):
+    method = _ast_method(_ast_class(tree, "RoleAwareModelAdmin"), "get_actions")
+    return bool(method) and _ast_has_call(method, "_entitlement_guard")
+
+
+def _guard_ops_views(tree):
+    has_snapshot = any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "compliance_snapshot"
+        for node in ast.walk(tree)
+    )
+    return has_snapshot and _ast_has_name(tree, "get_monthly_kpi_summary")
+
+
+def _guard_ops_services(tree):
+    return any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "get_monthly_kpi_summary"
+        for node in ast.walk(tree)
+    )
+
+
 def _consumer_guard_problems(root):
     problems = []
     root = Path(root)
     checks = {
-        "orders/admin.py": lambda tree: _ast_export_guard_ok(
-            _ast_method(_ast_class(tree, "OrderAdmin"), "export_csv")
-        ),
-        "products/admin.py": lambda tree: _ast_export_guard_ok(
-            _ast_method(_ast_class(tree, "ProductAdmin"), "export_csv")
-        ),
-        "accounts/admin.py": lambda tree: (
-            _ast_has_call(
-                _ast_method(
-                    _ast_class(tree, "StoreUserAdmin"), "has_delete_permission"
-                ),
-                "_staff_management_locked",
-            )
-            if _ast_method(_ast_class(tree, "StoreUserAdmin"), "has_delete_permission")
-            else False
-        ),
-        "common/admin.py": lambda tree: (
-            _ast_has_call(
-                _ast_method(_ast_class(tree, "RoleAwareModelAdmin"), "get_actions"),
-                "_entitlement_guard",
-            )
-            if _ast_method(_ast_class(tree, "RoleAwareModelAdmin"), "get_actions")
-            else False
-        ),
-        "ops/views.py": lambda tree: (
-            (
-                _ast_method(None, "compliance_snapshot") is not None
-                or any(
-                    isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    and n.name == "compliance_snapshot"
-                    for n in ast.walk(tree)
-                )
-            )
-            and _ast_has_name(tree, "get_monthly_kpi_summary")
-        ),
-        "ops/services.py": lambda tree: any(
-            isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and n.name == "get_monthly_kpi_summary"
-            for n in ast.walk(tree)
-        ),
+        "orders/admin.py": _guard_orders_admin,
+        "products/admin.py": _guard_products_admin,
+        "accounts/admin.py": _guard_accounts_admin,
+        "common/admin.py": _guard_common_admin,
+        "ops/views.py": _guard_ops_views,
+        "ops/services.py": _guard_ops_services,
     }
     for relative, check in checks.items():
         path = root / relative
@@ -1279,16 +1406,8 @@ def _consumer_guard_problems(root):
     return problems
 
 
-def wiring_problems(consumer_root=None):
-    """List missing/altered entitlement wiring (empty list = intact).
-
-    ``consumer_root`` overrides the backend root for the static
-    consumer-guard source checks (used by tamper-copy tests).
-    """
-    from django.urls import reverse
-
+def _wiring_key_problems():
     problems = []
-
     if not hasattr(settings, "LICENSE_KEY"):
         problems.append("LICENSE_KEY setting is missing")
     public_key_value = getattr(settings, "LICENSE_PUBLIC_KEY", None)
@@ -1299,42 +1418,60 @@ def wiring_problems(consumer_root=None):
             load_public_key(public_key_value)
         except Exception:
             problems.append("license public key is unusable")
+    return problems
 
+
+def _wiring_endpoint_problems():
     endpoint = _telemetry_url()
+    configured = hasattr(settings, "TELEMETRY_ENDPOINT_URL") or hasattr(
+        settings, "TELEMETRY_URL"
+    )
     if (
-        (
-            not hasattr(settings, "TELEMETRY_ENDPOINT_URL")
-            and not hasattr(settings, "TELEMETRY_URL")
-        )
+        not configured
         or not endpoint
         or not str(endpoint).startswith(("http://", "https://"))
     ):
-        problems.append("telemetry endpoint setting is missing")
+        return ["telemetry endpoint setting is missing"]
+    return []
 
-    seat_value = _seat_public_key_setting()
+
+def _wiring_seat_key_problems():
     try:
-        load_public_key(seat_value)
+        load_public_key(_seat_public_key_setting())
     except Exception:
-        problems.append("seat notice public key is unusable")
+        return ["seat notice public key is unusable"]
+    return []
 
+
+def _wiring_model_problems():
     try:
         from ops.models import TelemetryOutbox  # noqa: F401
     except Exception:
-        problems.append("telemetry outbox model is missing")
+        return ["telemetry outbox model is missing"]
+    return []
 
+
+def _wiring_task_problems():
     try:
         # Registered-task check via the Celery app registry (no direct
         # ops.tasks import: that edge would cycle entitlement <-> tasks).
         from config.celery import app as celery_app
 
         celery_app.loader.import_default_modules()
-        if "ops.tasks.send_telemetry_beat" not in celery_app.tasks:
-            problems.append("telemetry task is not registered")
-        if "ops.tasks.node_heartbeat_sweep" not in celery_app.tasks:
-            problems.append("node heartbeat task is not registered")
     except Exception:
-        problems.append("telemetry/heartbeat tasks are missing")
+        return ["telemetry/heartbeat tasks are missing"]
+    problems = []
+    if "ops.tasks.send_telemetry_beat" not in celery_app.tasks:
+        problems.append("telemetry task is not registered")
+    if "ops.tasks.node_heartbeat_sweep" not in celery_app.tasks:
+        problems.append("node heartbeat task is not registered")
+    return problems
 
+
+def _wiring_service_problems():
+    from django.urls import reverse
+
+    problems = []
     # Feature-guard integration: this module's guard plus the loaded
     # services entrypoint. sys.modules lookup avoids importing
     # ops.services back (cycle); every real caller loads services first.
@@ -1345,23 +1482,41 @@ def wiring_problems(consumer_root=None):
         services_module, "get_monthly_kpi_summary"
     ):
         problems.append("monthly KPI service is missing")
-
     try:
         reverse("compliance-snapshot")
     except Exception:
         problems.append("compliance snapshot route is missing")
+    return problems
 
+
+def _wiring_schedule_problems():
     extra_schedule = getattr(settings, "CELERY_BEAT_EXTRA_SCHEDULE", None) or {}
+    problems = []
     if "send_telemetry_beat" not in extra_schedule:
         problems.append("telemetry beat entry is missing")
     if "node_heartbeat_sweep" not in extra_schedule:
         problems.append("node heartbeat beat entry is missing")
+    return problems
 
+
+def wiring_problems(consumer_root=None):
+    """List missing/altered entitlement wiring (empty list = intact).
+
+    ``consumer_root`` overrides the backend root for the static
+    consumer-guard source checks (used by tamper-copy tests).
+    """
+    problems = []
+    problems.extend(_wiring_key_problems())
+    problems.extend(_wiring_endpoint_problems())
+    problems.extend(_wiring_seat_key_problems())
+    problems.extend(_wiring_model_problems())
+    problems.extend(_wiring_task_problems())
+    problems.extend(_wiring_service_problems())
+    problems.extend(_wiring_schedule_problems())
     root = (
         Path(consumer_root) if consumer_root else Path(__file__).resolve().parent.parent
     )
     problems.extend(_consumer_guard_problems(root))
-
     return problems
 
 
@@ -1573,7 +1728,9 @@ def build_telemetry_payload(period=None, *, now=None, context=None):
         "lic_id": entitlement.lic_id,
         "deployment_id": ctx.deployment_id,
         "period": ctx.period,
-        "currency": entitlement.limits.get("currency", "INR"),
+        # The metered GMV is canonical INR minor units (converted at a live
+        # rate), so the payload states INR whatever the licence currency is.
+        "currency": fx.INR,
         "metrics": {
             "gmv_exact_reported": reported_gmv,
             "orders_exact_reported": reported_orders,
@@ -1698,8 +1855,36 @@ def _post_telemetry(payload, *, poster=None, url=None):
     return False, f"HTTP {status_code} ack={acked}", data
 
 
+def _claim_outbox_row(row_pk, current):
+    """Atomically lease one due PENDING row; True only for the winner.
+
+    The conditional UPDATE is the claim: it matches only while the row is
+    still PENDING and due, and moves ``next_attempt_at`` forward inside the
+    same statement, so a concurrent flusher's identical UPDATE matches zero
+    rows after this one commits (PostgreSQL re-checks the predicate under
+    the row lock).
+    """
+    from ops.models import TelemetryOutbox
+
+    lease_until = current + timedelta(seconds=TELEMETRY_CLAIM_LEASE_SECONDS)
+    claimed = (
+        TelemetryOutbox.objects.filter(pk=row_pk, status=TelemetryOutbox.Status.PENDING)
+        .filter(Q(next_attempt_at__isnull=True) | Q(next_attempt_at__lte=current))
+        .update(next_attempt_at=lease_until)
+    )
+    return claimed == 1
+
+
 def flush_telemetry_outbox(*, now=None, limit=20, poster=None, url=None):
-    """Attempt due outbox rows once; swallow network errors, retry later."""
+    """Attempt due outbox rows once; swallow network errors, retry later.
+
+    Each row is atomically CLAIMED before the POST: a conditional UPDATE
+    moves ``next_attempt_at`` past the lease window, so two concurrent
+    flushes can never POST the same row (and each attempt increment lands
+    on exactly one row copy). A crashed flusher's row becomes due again
+    when the lease expires - at-least-once delivery, never a duplicate
+    from concurrency.
+    """
     from ops.models import TelemetryOutbox
 
     current = _now(now)
@@ -1710,7 +1895,10 @@ def flush_telemetry_outbox(*, now=None, limit=20, poster=None, url=None):
     )
     sent = 0
     for row in rows:
+        if not _claim_outbox_row(row.pk, current):
+            continue  # another flusher owns it
         ok, error, data = _post_telemetry(row.payload, poster=poster, url=url)
+        row.refresh_from_db(fields=["attempts", "status", "next_attempt_at"])
         row.attempts += 1
         if ok:
             row.status = TelemetryOutbox.Status.SENT
@@ -1751,6 +1939,24 @@ def next_telemetry_delay_seconds():
     return max(60, base + jitter)
 
 
+def _finalize_closed_period(identity, current):
+    """At a month rollover, refresh the closed month's payload ONCE.
+
+    The last beat of a month can miss sales made before midnight; queueing
+    the closed period again at rollover captures them. The persisted
+    ``telemetry_enqueued_period`` makes this exactly-once per rollover
+    (idempotent across restarts) instead of re-sending every beat.
+    Returns the current period.
+    """
+    current_period = parse_period(None, current)[0]
+    if identity is None:
+        return current_period
+    previous = identity.telemetry_enqueued_period
+    if previous and previous < current_period:
+        enqueue_telemetry(period=previous, now=current)
+    return current_period
+
+
 def run_telemetry_beat(*, now=None, poster=None):
     """One telemetry tick: retry the outbox; enqueue when the ~6h due passes."""
     current = _now(now)
@@ -1769,6 +1975,7 @@ def run_telemetry_beat(*, now=None, poster=None):
         and current < identity.telemetry_next_due_at
     ):
         return {"sent": sent, "queued": False}
+    current_period = _finalize_closed_period(identity, current)
     row = enqueue_telemetry(now=current)
     sent += flush_telemetry_outbox(now=current, poster=poster)
     if identity is not None:
@@ -1778,10 +1985,12 @@ def run_telemetry_beat(*, now=None, poster=None):
         row.refresh_from_db(fields=["status"])
         if row.status == "sent":
             identity.telemetry_last_sent_at = current
+        identity.telemetry_enqueued_period = current_period
         identity.save(
             update_fields=[
                 "telemetry_next_due_at",
                 "telemetry_last_sent_at",
+                "telemetry_enqueued_period",
                 "updated_at",
             ]
         )
@@ -1829,6 +2038,7 @@ def build_compliance_snapshot(period=None, *, now=None):
     key's PEM SubjectPublicKeyInfo.
     """
     from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     current = _now(now)
     context = build_monthly_kpi_context(period, now=current, _assert_integrity=True)
@@ -1837,6 +2047,10 @@ def build_compliance_snapshot(period=None, *, now=None):
     private_key = serialization.load_pem_private_key(
         identity.snapshot_private_key.encode("utf-8"), password=None
     )
+    # The stored key is generated as Ed25519 (ensure_snapshot_keypair); a
+    # foreign PEM in the column is refused rather than signed with.
+    if not isinstance(private_key, Ed25519PrivateKey):
+        raise ValueError("snapshot signing key is not Ed25519")
     signature = private_key.sign(canonical_json_bytes(payload))
     return {
         "format": "cartwright-compliance-snapshot-v1",

@@ -19,6 +19,19 @@ admin.site.index_title = "Store operations"
 
 @admin.register(SiteSettings)
 class SiteSettingsAdmin(RoleAwareModelAdmin):
+    change_form_template = "admin/ops/sitesettings/change_form.html"
+
+    def render_change_form(
+        self, request, context, add=False, change=False, form_url="", obj=None
+    ):
+        # The changelist (the snapshot action's only rendered entry point)
+        # redirects to this form for the singleton, so the signed snapshot
+        # download is offered here to the same reports.read holders.
+        context["can_download_snapshot"] = self._holds_capability(
+            request, "reports.read"
+        )
+        return super().render_change_form(request, context, add, change, form_url, obj)
+
     """Singleton settings row — no add/delete, only edit."""
 
     # Settings are the sensitive surface ``settings.manage`` guards:

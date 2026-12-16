@@ -97,8 +97,38 @@ FEATURE_BULK = 0x08
 SHORT_ADDRESS_MAX_LENGTH = 40
 
 
+# The formset's own max_num ceiling: Django discards posted rows beyond it,
+# so scanning further only burns queries on attacker-supplied input.
+INLINE_CHANGED_SCAN_LIMIT = 1000
+
+
+def _inline_submitted_value(request, index, field, checkbox):
+    if checkbox:
+        return f"form-{index}-{field}" in request.POST
+    return request.POST.get(f"form-{index}-{field}")
+
+
+def _inline_row_changed(request, index, *, model, field, checkbox):
+    """Whether one posted inline row's field differs from the stored value."""
+    try:
+        pk = int(request.POST.get(f"form-{index}-id") or "")
+    except (TypeError, ValueError):
+        return False
+    submitted = _inline_submitted_value(request, index, field, checkbox)
+    if submitted is None:
+        return False
+    current = model.objects.filter(pk=pk).values_list(field, flat=True).first()
+    return current is not None and submitted != current
+
+
 def _inline_changed_count(request, *, model, field, checkbox=False):
-    """Rows whose inline-editable field differs from the stored value."""
+    """Rows whose inline-editable field differs from the stored value.
+
+    The caller checks permission FIRST: on an unauthorized POST this never
+    runs. The scan is bounded by the formset ceiling and stops at the second
+    changed row (callers only distinguish 0/1/many), so a crafted
+    ``form-TOTAL_FORMS`` cannot drive unbounded per-row SELECTs.
+    """
     if request.method != "POST" or "_save" not in request.POST:
         return 0
     try:
@@ -106,24 +136,25 @@ def _inline_changed_count(request, *, model, field, checkbox=False):
     except (TypeError, ValueError):
         return 0
     changed = 0
-    for index in range(total):
-        pk = request.POST.get(f"form-{index}-id")
-        if pk is None:
-            continue
-        if checkbox:
-            submitted = f"form-{index}-{field}" in request.POST
-        else:
-            submitted = request.POST.get(f"form-{index}-{field}")
-            if submitted is None:
-                continue
-        current = model.objects.filter(pk=pk).values_list(field, flat=True).first()
-        if current is not None and submitted != current:
+    for index in range(min(max(total, 0), INLINE_CHANGED_SCAN_LIMIT)):
+        if _inline_row_changed(
+            request, index, model=model, field=field, checkbox=checkbox
+        ):
             changed += 1
+            if changed > 1:
+                break
     return changed
 
 
-def _bulk_inline_blocked(model_admin, request, changed_count):
+def _bulk_inline_blocked(model_admin, request, *, model, field, checkbox=False):
     """True (with a warning queued) when a multi-row inline edit must stop."""
+    if not model_admin.has_change_permission(request):
+        # An unauthorized POST is refused by the view; doing its form work
+        # first is exactly the pre-permission cost this bounds.
+        return False
+    changed_count = _inline_changed_count(
+        request, model=model, field=field, checkbox=checkbox
+    )
     if changed_count <= 1:
         return False
     mask = model_admin._entitlement_mask(model_admin._entitlement_context_safe(request))
@@ -476,7 +507,8 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         if _bulk_inline_blocked(
             self,
             request,
-            _inline_changed_count(request, model=Order, field="status"),
+            model=Order,
+            field="status",
         ):
             return HttpResponseRedirect(
                 reverse(f"{self.admin_site.name}:orders_order_changelist")
@@ -644,6 +676,13 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             return values, False
         return values[:1], len(values) > 1
 
+    def _throttled_bulk_pks(self, request, pks, message):
+        """Bulk allowance over ``pks``, one warning when truncated."""
+        values, throttled = self._throttle_pks(request, pks)
+        if throttled:
+            self.message_user(request, message, messages.WARNING)
+        return values
+
     def _bulk_set_status(self, request, queryset, new_status):
         allowed_from = [
             s for s, targets in ALLOWED_TRANSITIONS.items() if new_status in targets
@@ -652,14 +691,12 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             queryset.filter(status__in=allowed_from).values_list("pk", flat=True)
         )
         # Entitlement: with 0x08 cleared bulk mutations throttle to 1/request.
-        matched_pks, bulk_throttled = self._throttle_pks(request, matched_pks)
-        if bulk_throttled:
-            self.message_user(
-                request,
-                "Bulk mutations are limited to 1 order per request "
-                "under the current license.",
-                messages.WARNING,
-            )
+        matched_pks = self._throttled_bulk_pks(
+            request,
+            matched_pks,
+            "Bulk mutations are limited to 1 order per request "
+            "under the current license.",
+        )
         count = 0
         changed_pks = []
         # Rows skipped for unmet preconditions, kept separate from status skips
@@ -836,14 +873,12 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         unpaid_pks = list(
             queryset.filter(status="pending").values_list("pk", flat=True)
         )
-        unpaid_pks, bulk_throttled = self._throttle_pks(request, unpaid_pks)
-        if bulk_throttled:
-            self.message_user(
-                request,
-                "Bulk mutations are limited to 1 order per request "
-                "under the current license.",
-                messages.WARNING,
-            )
+        unpaid_pks = self._throttled_bulk_pks(
+            request,
+            unpaid_pks,
+            "Bulk mutations are limited to 1 order per request "
+            "under the current license.",
+        )
         count = 0
         queued_skipped = 0
         cancelled_pks = []
@@ -1138,7 +1173,9 @@ class CouponAdmin(RoleAwareModelAdmin):
         if _bulk_inline_blocked(
             self,
             request,
-            _inline_changed_count(request, model=Coupon, field="active", checkbox=True),
+            model=Coupon,
+            field="active",
+            checkbox=True,
         ):
             return HttpResponseRedirect(
                 reverse(f"{self.admin_site.name}:orders_coupon_changelist")
@@ -1286,6 +1323,9 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
         "approve_requests": "refunds.create",
         "reject_requests": "refunds.create",
     }
+    # Owner ruling: refund decisions are money ops and are never
+    # entitlement-throttled, in any licence state (the gate is UX-only).
+    entitlement_exempt_actions = frozenset(actions)
     confirmation_required_actions = frozenset(actions)
     confirmation_reason_actions = frozenset(actions)
     list_display = (
@@ -1331,21 +1371,6 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             return None
         return RefundRequestDecisionNoteForm(data)
 
-    def _throttle_requests(self, request, queryset):
-        """With 0x08 cleared, refund-request decisions take 1/request."""
-        items = list(queryset)
-        mask = self._entitlement_mask(self._entitlement_context_safe(request))
-        if mask & self._entitlement_bit("BULK", FEATURE_BULK):
-            return items
-        if len(items) > 1:
-            self.message_user(
-                request,
-                "Bulk mutations are limited to 1 refund request per "
-                "request under the current license.",
-                messages.WARNING,
-            )
-        return items[:1]
-
     @admin.action(description="Approve selected refund requests")
     def approve_requests(self, request, queryset):
         """Turn pending requests into refunds through the ONE money writer.
@@ -1364,7 +1389,7 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             )
             return
 
-        for refund_request in self._throttle_requests(request, queryset):
+        for refund_request in queryset:
             try:
                 self._approve_refund_request(request, refund_request, note)
             except refunds_core.RefundRefused as exc:
@@ -1393,7 +1418,7 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             )
             return
 
-        for refund_request in self._throttle_requests(request, queryset):
+        for refund_request in queryset:
             with transaction.atomic():
                 locked = (
                     RefundRequest.objects.select_for_update()

@@ -8,13 +8,15 @@ wiring-integrity failure side effects.
 """
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import jwt
 import requests
@@ -24,7 +26,16 @@ from django.contrib import admin
 from django.contrib.auth.models import Group, User
 from django.contrib.messages.storage.fallback import FallbackStorage
 from django.core.exceptions import PermissionDenied
-from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.db import connection
+from django.test import (
+    RequestFactory,
+    SimpleTestCase,
+    TestCase,
+    TransactionTestCase,
+    override_settings,
+)
 from django.utils import timezone
 
 from common.permissions import user_may_assign_role
@@ -510,16 +521,18 @@ class MeteringTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
         self.assertEqual(ctx.exact_gmv, 500000 + 10000 + 75000 + 0 + 5000)
         self.assertEqual(ctx.exact_orders, 5)
 
-    def test_currency_mixing_never_summed(self):
-        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
-            self.make_order("100.00", currency="INR")
-            self.make_order("900.00", currency="USD")
-            ctx = get_monthly_kpi_summary()
-        self.assertEqual((ctx.exact_gmv, ctx.exact_orders), (10000, 1))
-        # A USD-denominated paid token meters USD orders only.
+    def test_currency_mixing_converts_to_one_inr_total(self):
+        from ops.models import CurrencyRate
+
+        CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("83.00"),
+            as_of=timezone.now(),
+            source="test",
+        )
         token = mint_token(
             limits={
-                "currency": "USD",
+                "currency": "INR",
                 "max_monthly_gmv": 10**12,
                 "max_monthly_orders": 10**6,
                 "max_deployments": None,
@@ -527,8 +540,64 @@ class MeteringTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
             }
         )
         self.use_license(token)
+        self.make_order("100.00", currency="INR")
+        self.make_order("900.00", currency="USD")
         ctx = get_monthly_kpi_summary()
-        self.assertEqual((ctx.exact_gmv, ctx.exact_orders), (90000, 1))
+        # 100 INR + 900 USD * 83 = 74,800 INR -> 7,480,000 paise, both orders.
+        self.assertEqual((ctx.exact_gmv, ctx.exact_orders), (10000 + 7470000, 2))
+
+    def test_missing_stale_or_zero_rate_fails_loudly(self):
+        from ops.currency import MeteringRateUnavailable
+        from ops.models import CurrencyRate
+
+        cases = {
+            "missing": (None, None),
+            "stale": (Decimal("83.00"), timezone.now() - timedelta(days=2)),
+            "zero": (Decimal("0"), timezone.now()),
+        }
+        for label, (rate, as_of) in cases.items():
+            with self.subTest(label=label):
+                CurrencyRate.objects.all().delete()
+                if rate is not None:
+                    CurrencyRate.objects.create(
+                        currency="USD",
+                        rate_to_inr=rate,
+                        as_of=as_of,
+                        source="test",
+                    )
+                with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+                    self.make_order("900.00", currency="USD")
+                    with self.assertRaises(MeteringRateUnavailable):
+                        get_monthly_kpi_summary()
+                    # The admin surface degrades LOCKED with an alarm, never
+                    # a COMPLIANT zero.
+                    safe = ent.build_monthly_kpi_context_safe()
+                self.assertEqual(safe.entitlement.feature_mask, 0x01)
+                self.assertTrue(safe.entitlement.integrity_failed)
+                Order.objects.filter(currency="USD").delete()
+
+    def test_per_order_cap_converted_from_licence_currency(self):
+        from ops.models import CurrencyRate
+
+        CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("83.00"),
+            as_of=timezone.now(),
+            source="test",
+        )
+        token = mint_token(
+            limits={
+                "currency": "USD",
+                "max_monthly_gmv": 10**12,
+                "max_monthly_orders": 10**6,
+                "max_deployments": None,
+                "max_order_gmv": 10000,  # USD 100.00 -> INR 8,300.00
+            }
+        )
+        self.use_license(token)
+        self.make_order("200.00", currency="USD")  # USD 200 -> capped
+        ctx = get_monthly_kpi_summary()
+        self.assertEqual(ctx.exact_gmv, 830000)
 
     def test_period_filter(self):
         tz = timezone.get_current_timezone()
@@ -646,11 +715,26 @@ class MeteringTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
         ).hexdigest()
         self.assertEqual(ent.compute_deployment_id("00" * 32, "abcd"), expected)
         identity = DeploymentIdentity.load()
+        # get_deployment_id binds the persisted salt to the platform system
+        # identifier: the PostgreSQL cluster id when available, else the
+        # sqlite/permission fallback string. Read the platform value here
+        # independently of the helper so the expectation is not the code.
+        system_hex = "cartwright-sqlite-fallback-v1"
+        if connection.vendor == "postgresql":
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT to_hex(system_identifier) FROM pg_control_system()"
+                )
+                system_hex = cursor.fetchone()[0].lower()
+            self.assertNotEqual(
+                first,
+                ent.compute_deployment_id(
+                    identity.deployment_salt, "cartwright-sqlite-fallback-v1"
+                ),
+            )
         self.assertEqual(
             first,
-            ent.compute_deployment_id(
-                identity.deployment_salt, "cartwright-sqlite-fallback-v1"
-            ),
+            ent.compute_deployment_id(identity.deployment_salt, system_hex),
         )
 
 
@@ -856,6 +940,37 @@ class TelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
             self.assertFalse(result2["queued"])
             self.assertEqual(TelemetryOutbox.objects.count(), rows_after_first)
 
+    def test_month_rollover_finalizes_closed_period_once(self):
+        def aware(*args):
+            return timezone.make_aware(datetime(*args))
+
+        def poster(url, payload, timeout=None):
+            return FakeResponse(200, {"ack": True})
+
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            # November's last beat queues + sends November's partial payload.
+            ent.run_telemetry_beat(now=aware(2026, 11, 30, 21, 0), poster=poster)
+            november = TelemetryOutbox.objects.get(period="2026-11")
+            self.assertEqual(november.payload["metrics"]["gmv_exact_reported"], 0)
+            # A sale after that beat, still inside November.
+            self.make_order(
+                "1234.00", when=timezone.make_aware(datetime(2026, 11, 30, 23, 59))
+            )
+            # First December beat: the closed month is finalised, then
+            # December is queued.
+            ent.run_telemetry_beat(now=aware(2026, 12, 1, 4, 0), poster=poster)
+        november.refresh_from_db()
+        self.assertEqual(november.payload["metrics"]["gmv_exact_reported"], 123400)
+        self.assertEqual(november.status, TelemetryOutbox.Status.SENT)
+        # A later December beat does not re-finalise November.
+        identity = DeploymentIdentity.load()
+        identity.telemetry_next_due_at = None
+        identity.save(update_fields=["telemetry_next_due_at", "updated_at"])
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            ent.run_telemetry_beat(now=aware(2026, 12, 1, 7, 5), poster=poster)
+        november.refresh_from_db()
+        self.assertEqual(november.status, TelemetryOutbox.Status.SENT)
+
     def test_next_delay_jitter(self):
         from unittest import mock
 
@@ -869,6 +984,117 @@ class TelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
                 ent.next_telemetry_delay_seconds(),
                 ent.TELEMETRY_CADENCE_SECONDS - 1800,
             )
+
+
+class OutboxConcurrencyTests(TransactionTestCase):
+    """Real-PostgreSQL contention proof for the outbox flush claim.
+
+    ``TransactionTestCase`` is required: a ``TestCase`` wraps the test in a
+    transaction the worker threads cannot see, so there would be no shared
+    row to race on.
+    """
+
+    def test_concurrent_flush_posts_each_row_once(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL row locking")
+        import threading
+
+        TelemetryOutbox.objects.all().delete()
+        row = TelemetryOutbox.objects.create(
+            payload={"schema_v": 1, "period": "2026-12"},
+            status=TelemetryOutbox.Status.PENDING,
+            next_attempt_at=timezone.now(),
+        )
+        barrier = threading.Barrier(2)
+        posts = []
+        posts_lock = threading.Lock()
+
+        def poster(url, payload, timeout=None):
+            with posts_lock:
+                posts.append(payload)
+            with contextlib.suppress(threading.BrokenBarrierError):
+                # Hold both posters until either both threads read the same
+                # row (pristine head: duplicate POST) or the claim keeps the
+                # second thread away and the barrier times out (fixed).
+                barrier.wait(timeout=2)
+            return FakeResponse(200, {"ack": True})
+
+        errors = []
+
+        def worker():
+            try:
+                ent.flush_telemetry_outbox(poster=poster)
+            except Exception as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        for thread in threads:
+            self.assertFalse(thread.is_alive(), "flush thread hung")
+        self.assertEqual(errors, [])
+        self.assertEqual(len(posts), 1, "the same outbox row was POSTed twice")
+        row.refresh_from_db()
+        self.assertEqual(row.status, TelemetryOutbox.Status.SENT)
+        self.assertEqual(row.attempts, 1, "attempt accounting was lost")
+
+
+class CurrencyRateCommandTests(TestCase):
+    URL = "https://rates.example/v1/latest"
+
+    def _response(self, payload):
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+
+    def _run(self, payload):
+        from ops.management.commands import refresh_currency_rates as refresh
+
+        with mock.patch.object(
+            refresh.requests, "get", return_value=self._response(payload)
+        ) as get:
+            call_command("refresh_currency_rates", url=self.URL)
+        return get
+
+    def test_refresh_writes_rate_with_source_and_timestamp(self):
+        from ops.models import CurrencyRate
+
+        get = self._run(
+            {
+                "base": "INR",
+                "as_of": "2026-12-16T00:00:00Z",
+                "rates": {"INR": 1, "USD": "83.25"},
+            }
+        )
+        get.assert_called_once()
+        row = CurrencyRate.objects.get(currency="USD")
+        self.assertEqual(row.rate_to_inr, Decimal("83.25"))
+        self.assertEqual(row.source, self.URL)
+        self.assertEqual(row.as_of.isoformat(), "2026-12-16T00:00:00+00:00")
+
+    def test_bad_payload_writes_nothing(self):
+        from ops.models import CurrencyRate
+
+        payloads = (
+            {"base": "USD", "as_of": "2026-12-16T00:00:00Z", "rates": {"USD": 83}},
+            {"base": "INR", "rates": {"USD": 83}},
+            {"base": "INR", "as_of": "2026-12-16T00:00:00Z", "rates": {"USD": 0}},
+            {"base": "INR", "as_of": "2026-12-16T00:00:00Z", "rates": {"USD": -1}},
+            {"base": "INR", "as_of": "2026-12-16T00:00:00Z", "rates": {"USD": "abc"}},
+            {"base": "INR", "as_of": "2026-12-16T00:00:00Z", "rates": {}},
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                with self.assertRaises(CommandError):
+                    self._run(payload)
+                self.assertFalse(CurrencyRate.objects.exists())
+
+    def test_unconfigured_source_is_a_command_error(self):
+        with override_settings(CURRENCY_RATE_SOURCE_URL=""):
+            with self.assertRaises(CommandError):
+                call_command("refresh_currency_rates")
 
 
 class SeatNoticeTests(LicenseOverrideMixin, TestCase):
@@ -1166,6 +1392,34 @@ class GatingTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
             402,
         )
 
+    def test_dashboard_explicit_range_drives_the_series(self):
+        self.client.force_login(self.staff)
+        with override_settings(DASHBOARD_SALES_WINDOW_DAYS=30):
+            response = self.client.get(
+                "/admin/dashboard/?start=2026-11-01&end=2026-11-07"
+            )
+        self.assertEqual(response.status_code, 200)
+        series = response.context["sales_series"]
+        self.assertEqual(len(series), 7)
+        self.assertEqual(series[0]["date"], date(2026, 11, 1))
+        self.assertEqual(series[-1]["date"], date(2026, 11, 7))
+        self.assertContains(response, "2026-11-01 to 2026-11-07")
+        # The trailing-window default is unchanged without an explicit range.
+        response = self.client.get("/admin/dashboard/")
+        self.assertEqual(len(response.context["sales_series"]), 7)
+
+    def test_dashboard_exports_holder_gets_the_full_explicit_range(self):
+        self.client.force_login(self.staff)
+        with override_settings(LICENSE_KEY=""):
+            response = self.client.get(
+                "/admin/dashboard/?start=2026-11-01&end=2026-11-20"
+            )
+        self.assertEqual(response.status_code, 200)
+        series = response.context["sales_series"]
+        self.assertEqual(len(series), 20)
+        self.assertEqual(series[0]["date"], date(2026, 11, 1))
+        self.assertEqual(series[-1]["date"], date(2026, 11, 20))
+
     def test_orders_export_402_under_breach(self):
         from orders.admin import OrderAdmin
 
@@ -1250,6 +1504,27 @@ class GatingTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
         )
         remaining = Product.objects.filter(pk__in=[p.pk for p in products]).count()
         self.assertEqual(remaining, 2)
+
+    def test_locked_profile_edit_saves_and_keeps_roles(self):
+        target = make_staff_user("lock-target")
+        target.groups.add(Group.objects.get_or_create(name="support")[0])
+        self.client.force_login(self.staff)
+        response = self.client.post(
+            f"/admin/auth/user/{target.pk}/change/",
+            {
+                "username": target.username,
+                "first_name": "Renamed",
+                "last_name": "Under Lock",
+                "email": "lock@example.com",
+                "is_active": "on",
+                "date_joined_0": "2026-01-01",
+                "date_joined_1": "00:00:00",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+        target.refresh_from_db()
+        self.assertEqual(target.first_name, "Renamed")
+        self.assertTrue(target.groups.filter(name="support").exists())
 
     def test_staff_role_change_locked_and_add_locked(self):
         from accounts.admin import StoreUserAdmin
@@ -1597,6 +1872,32 @@ class AuditAdminSurfaceTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
         self.make_order("10.00")
         self.assertEqual(get_monthly_kpi_summary().entitlement.featureMask, 0x01)
 
+    def test_inline_changed_count_never_queries_before_permission_check(self):
+        from django.test.utils import CaptureQueriesContext
+
+        no_perm = User.objects.create_user("surf-no-perm", is_staff=True)
+        self.client.force_login(no_perm)
+        payload = {
+            "_save": "Save",
+            "form-TOTAL_FORMS": "5",
+            "form-INITIAL_FORMS": "5",
+            "form-MIN_NUM_FORMS": "0",
+            "form-MAX_NUM_FORMS": "1000",
+        }
+        for index in range(5):
+            order = self.make_order("1.00", status="pending")
+            payload[f"form-{index}-id"] = str(order.pk)
+            payload[f"form-{index}-status"] = "confirmed"
+        with CaptureQueriesContext(connection) as captured:
+            response = self.client.post("/admin/orders/order/", payload)
+        self.assertIn(response.status_code, (302, 403))
+        order_selects = [
+            query["sql"]
+            for query in captured.captured_queries
+            if 'FROM "orders_order"' in query["sql"]
+        ]
+        self.assertEqual(order_selects, [])
+
     def test_order_inline_multi_edit_blocked_single_allowed(self):
         targets = [self.make_order("5.00", status="pending") for _ in range(3)]
         self.client.force_login(self.staff)
@@ -1685,50 +1986,96 @@ class AuditAdminSurfaceTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
                 model_admin.has_delete_permission(admin_request(self.staff), target)
             )
 
-    def test_refund_request_bulk_throttled_and_single_works(self):
+    def test_refund_decisions_exempt_from_entitlement_wrapper(self):
+        from orders.admin import RefundRequestAdmin
+
+        model_admin = RefundRequestAdmin(RefundRequest, admin.site)
+
+        # Owner ruling: refund decisions are money ops, never throttled.
+        probe = lambda admin_self, request, queryset: None  # noqa: E731
+        for money_action in ("approve_requests", "reject_requests"):
+            self.assertIs(
+                model_admin._entitlement_guard(
+                    SimpleNamespace(name=money_action, func=probe)
+                ),
+                probe,
+            )
+
+    def test_refund_decisions_never_throttled_in_any_license_state(self):
         from unittest import mock as umock
 
         from orders.admin import RefundRequestAdmin
 
-        requests = []
-        for _ in range(3):
-            order = self.make_order("20.00")
-            requests.append(
-                RefundRequest.objects.create(
-                    order=order, requester=self.buyer, reason="changed mind"
-                )
-            )
         model_admin = RefundRequestAdmin(RefundRequest, admin.site)
-        request = RequestFactory().post(
-            "/admin/orders/refundrequest/", {"confirmation_note": "no"}
-        )
-        request.user = self.staff
-        request.session = {}
-        request._messages = FallbackStorage(request)
+
+        def decision_request():
+            req = RequestFactory().post(
+                "/admin/orders/refundrequest/", {"confirmation_note": "no"}
+            )
+            req.user = self.staff
+            req.session = {}
+            req._messages = FallbackStorage(req)
+            return req
+
+        def pending(count):
+            rows = []
+            for _ in range(count):
+                order = self.make_order("20.00")
+                rows.append(
+                    RefundRequest.objects.create(
+                        order=order, requester=self.buyer, reason="changed mind"
+                    )
+                )
+            return rows
+
+        # setUp's licence already breaches (2 orders over a 1-order cap).
+        self.assertEqual(get_monthly_kpi_summary().entitlement.featureMask, 0x01)
+        rejected = pending(3)
         model_admin.reject_requests(
-            request, RefundRequest.objects.filter(pk__in=[r.pk for r in requests])
+            decision_request(),
+            RefundRequest.objects.filter(pk__in=[r.pk for r in rejected]),
         )
-        statuses = list(
-            RefundRequest.objects.filter(pk__in=[r.pk for r in requests])
-            .order_by("pk")
-            .values_list("status", flat=True)
+        self.assertEqual(
+            RefundRequest.objects.filter(
+                pk__in=[r.pk for r in rejected],
+                status=RefundRequest.Status.REJECTED,
+            ).count(),
+            3,
         )
-        self.assertEqual(statuses.count(RefundRequest.Status.REJECTED), 1)
-        # Approve path: count writer calls under throttle (1 of 2 pending).
-        pending = list(
-            RefundRequest.objects.filter(status=RefundRequest.Status.PENDING)
+
+        # EXPIRED state: every pending request is still decided.
+        expired = mint_token(
+            iat=int((timezone.now() - timedelta(days=30)).timestamp()),
+            exp=int((timezone.now() - timedelta(days=20)).timestamp()),
         )
-        request2 = RequestFactory().post(
-            "/admin/orders/refundrequest/", {"confirmation_note": "ok"}
-        )
-        request2.user = self.staff
-        request2.session = {}
-        request2._messages = FallbackStorage(request2)
-        with umock.patch.object(
-            model_admin, "_approve_refund_request", return_value=None
-        ) as approve_mock:
-            model_admin.approve_requests(request2, pending)
-        self.assertEqual(approve_mock.call_count, 1)
+        with override_settings(LICENSE_KEY=expired):
+            self.assertEqual(
+                get_monthly_kpi_summary().entitlement.status, ent.STATUS_EXPIRED
+            )
+            approved = pending(2)
+            with umock.patch.object(
+                model_admin, "_approve_refund_request", return_value=None
+            ) as approve_mock:
+                model_admin.approve_requests(
+                    decision_request(),
+                    RefundRequest.objects.filter(pk__in=[r.pk for r in approved]),
+                )
+            self.assertEqual(approve_mock.call_count, 2)
+
+        # INTEGRITY-FAILED state: wiring removed -> safe context is mask 0x01.
+        with override_settings(TELEMETRY_ENDPOINT_URL="", TELEMETRY_URL=""):
+            context = ent.build_monthly_kpi_context_safe()
+            self.assertTrue(context.entitlement.integrity_failed)
+            self.assertEqual(context.entitlement.feature_mask, 0x01)
+            approved = pending(2)
+            with umock.patch.object(
+                model_admin, "_approve_refund_request", return_value=None
+            ) as approve_mock:
+                model_admin.approve_requests(
+                    decision_request(),
+                    RefundRequest.objects.filter(pk__in=[r.pk for r in approved]),
+                )
+            self.assertEqual(approve_mock.call_count, 2)
 
     def test_tamper_admin_surfaces_stay_reachable(self):
         order = self.make_order("5.00", status="pending")

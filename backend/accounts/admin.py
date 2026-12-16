@@ -453,6 +453,27 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
             )
         return readonly
 
+    def _locked_role_write_refused(
+        self, request, obj, form, change, role_widget_hidden
+    ):
+        """Whether the licence lock must refuse this role write.
+
+        A hidden widget cannot express a removal (an omitted key is not a
+        request to clear every role); a non-empty submitted value while
+        hidden is a bypass and is still refused.
+        """
+        if "staff_roles" not in form.cleaned_data:
+            return False
+        if not self._staff_management_locked(request):
+            return False
+        desired = set(form.cleaned_data["staff_roles"] or ())
+        held = (
+            {g for g in obj.groups.all() if g.name in STAFF_ROLES} if change else set()
+        )
+        if held == desired:
+            return False
+        return not role_widget_hidden or bool(desired)
+
     def save_model(self, request, obj, form, change):
         if "staff_roles" in form.cleaned_data and not self._map_grants(
             request, "change"
@@ -464,17 +485,13 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         # refused before anything is written. Profile-only edits (no role
         # diff, not creating a staff/superuser row) stay available, and
         # login is never gated.
-        if "staff_roles" in form.cleaned_data:
-            desired = set(form.cleaned_data["staff_roles"] or ())
-            held = (
-                {g for g in obj.groups.all() if g.name in STAFF_ROLES}
-                if change
-                else set()
+        role_widget_hidden = self._role_widget_hidden(request)
+        if self._locked_role_write_refused(
+            request, obj, form, change, role_widget_hidden
+        ):
+            raise PermissionDenied(
+                "Staff management is locked under the current license."
             )
-            if held != desired and self._staff_management_locked(request):
-                raise PermissionDenied(
-                    "Staff management is locked under the current license."
-                )
         if (
             not change
             and (obj.is_staff or obj.is_superuser)
@@ -482,7 +499,8 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         ):
             raise PermissionDenied("Adding staff is locked under the current license.")
         super().save_model(request, obj, form, change)
-        self._apply_staff_roles(request, obj, form)
+        if not role_widget_hidden:
+            self._apply_staff_roles(request, obj, form)
 
     def _apply_staff_roles(self, request, obj, form):
         """Sync the staff role groups, auditing each add/remove.
@@ -547,6 +565,16 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
             f"admin:{meta.app_label}_{meta.model_name}_change", args=[obj.pk]
         )
 
+    def _role_widget_hidden(self, request):
+        """True when the licence lock kept the roles widget off the form.
+
+        A hidden multi-select posts no key at all, which must never be read
+        as "clear every role": only an explicit submission is role intent.
+        """
+        return (
+            self._staff_management_locked(request) and "staff_roles" not in request.POST
+        )
+
     def _pending_role_change(self, request, object_id):
         """The role add/remove this POST would commit, as a detail payload, or None.
 
@@ -563,6 +591,10 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
             return None
         target = self.get_object(request, object_id)
         if target is None or not target.is_staff:
+            return None
+        if self._role_widget_hidden(request):
+            # Profile-only edit: the locked form never rendered the roles
+            # widget, so an omitted key is not a removal request.
             return None
         held = set(target.groups.filter(name__in=STAFF_ROLES))
         # The interstitial reports the diff, it does not validate it: the form's

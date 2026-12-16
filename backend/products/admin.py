@@ -426,22 +426,24 @@ class ProductVariantAdmin(RoleAwareModelAdmin):
         self._guard_not_last_variant(obj)
         return super().delete_model(request, obj)
 
-    def delete_queryset(self, request, queryset):
-        # Entitlement: with 0x08 cleared, bulk deletes take 1/request.
+    def _throttle_variant_queryset(self, request, queryset):
+        """With 0x08 cleared, a bulk variant delete keeps only one row."""
         mask = self._entitlement_mask(self._entitlement_context_safe(request))
-        if not mask & self._entitlement_bit("BULK", FEATURE_BULK):
-            first_pk = queryset.order_by("pk").values_list("pk", flat=True).first()
-            self.message_user(
-                request,
-                "Bulk mutations are limited to 1 variant per request "
-                "under the current license.",
-                messages.WARNING,
-            )
-            queryset = (
-                queryset.filter(pk=first_pk)
-                if first_pk is not None
-                else queryset.none()
-            )
+        if mask & self._entitlement_bit("BULK", FEATURE_BULK):
+            return queryset
+        first_pk = queryset.order_by("pk").values_list("pk", flat=True).first()
+        self.message_user(
+            request,
+            "Bulk mutations are limited to 1 variant per request "
+            "under the current license.",
+            messages.WARNING,
+        )
+        if first_pk is None:
+            return queryset.none()
+        return queryset.filter(pk=first_pk)
+
+    def delete_queryset(self, request, queryset):
+        queryset = self._throttle_variant_queryset(request, queryset)
         by_product = {}
         for variant in queryset:
             by_product.setdefault(variant.product_id, []).append(variant.id)
