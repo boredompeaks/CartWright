@@ -19,6 +19,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from packaging.version import Version
 
@@ -551,6 +552,37 @@ class BumpVersionTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), f"{OLD}\r\n".encode())
         self.assertEqual((self.root / "VERSION").read_bytes(), f"{OLD}\n".encode())
 
+    def test_atomic_writes_are_lf_only_under_windows_newline_translation(self):
+        # PR284-delta6: text-mode writes with newline=None translate "\n" to
+        # os.linesep on Windows, so the writer produced CRLF stamps the strict
+        # readers reject. Simulate that translation and require the applied
+        # tree to stay byte-canonical and re-readable.
+        real_named_temporary_file = tempfile.NamedTemporaryFile
+        opened_newlines = []
+
+        def windows_like_named_temporary_file(*args, **kwargs):
+            opened_newlines.append(kwargs.get("newline"))
+            if kwargs.get("newline") is None:
+                # what Windows text mode does to "\n" when newline is None
+                kwargs["newline"] = "\r\n"
+            return real_named_temporary_file(*args, **kwargs)
+
+        with mock.patch.object(
+            tempfile, "NamedTemporaryFile", windows_like_named_temporary_file
+        ):
+            bump_version.apply_version(
+                self.root, version=NEW, runner=fake_spectacular(self.root, [])
+            )
+
+        self.assertTrue(opened_newlines)
+        self.assertEqual(set(opened_newlines), {"\n"}, opened_newlines)
+        for relative in ["VERSION", "backend/VERSION"]:
+            self.assertEqual(
+                (self.root / relative).read_bytes(), f"{NEW}\n".encode(), relative
+            )
+        self.assertEqual(bump_version.read_root_version(self.root), NEW)
+        self.assertEqual(bump_version.find_problems(self.root), [])
+
     def test_padded_mirror_version_is_named_by_check(self):
         # PR284-delta4: the same padding in a mirror is a named problem.
         target = self.root / "backend" / "VERSION"
@@ -561,6 +593,37 @@ class BumpVersionTests(unittest.TestCase):
         with self.assertRaises(bump_version.BumpError):
             bump_version.apply_version(self.root, version=NEW, skip_openapi=True)
         self.assertEqual(target.read_text(encoding="utf-8"), f"{OLD}  \n")
+
+    def test_invalid_utf8_in_a_structured_mirror_is_a_named_problem(self):
+        # PR284-delta6: find_problems only catches BumpError/OSError, so a
+        # raw UnicodeDecodeError from a structured mirror crashed check
+        # instead of naming the file.
+        target = self.root / "frontend" / "package.json"
+        target.write_bytes(b'{"name": "x", "version": "0.1.0"}\xff\n')
+        try:
+            problems = bump_version.find_problems(self.root)
+        except UnicodeDecodeError as error:
+            self.fail(f"find_problems leaked a raw UnicodeDecodeError: {error}")
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("frontend/package.json", problems[0])
+        with self.assertRaises(bump_version.BumpError):
+            bump_version.apply_version(self.root, version=NEW, skip_openapi=True)
+        self.assertEqual(
+            target.read_bytes(), b'{"name": "x", "version": "0.1.0"}\xff\n'
+        )
+
+    def test_nul_byte_in_the_python_mirror_is_rejected(self):
+        # PR284-delta6: a NUL after __version__ kept check green although
+        # Python refuses to import the file.
+        target = self.root / "cli" / "cartwright" / "__init__.py"
+        original = f'__version__ = "{OLD}"\x00\n'.encode()
+        target.write_bytes(original)
+        problems = bump_version.find_problems(self.root)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("cli/cartwright/__init__.py", problems[0])
+        with self.assertRaises(bump_version.BumpError):
+            bump_version.apply_version(self.root, version=NEW, skip_openapi=True)
+        self.assertEqual(target.read_bytes(), original)
 
     def test_triple_quoted_pyproject_version_is_rewritten_cleanly(self):
         # PR284-delta4: Devin #3 - apply wrote version = "1.2.3""0.1.0"""

@@ -154,7 +154,17 @@ def _read_mirror_source(path, kind, relative):
     # mirrors keep universal newlines (their parsers already accept CRLF).
     if kind == "plain":
         return _read_exact(path, relative)
-    return path.read_text(encoding="utf-8")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        # PR284-delta6: find_problems catches only BumpError/OSError, so a raw
+        # UnicodeDecodeError crashed check instead of naming the mirror.
+        raise BumpError(f"{relative}: not UTF-8 text ({error})") from error
+    if kind == "python" and "\x00" in text:
+        # PR284-delta6: a NUL after __version__ kept check green although
+        # Python refuses to import the file.
+        raise BumpError(f"{relative}: NUL byte in source, Python cannot import it")
+    return text
 
 
 # PR284-delta4: the only characters a version line may carry. Anything else
@@ -423,11 +433,14 @@ def regen_openapi(root, runner=None):
 def _write_atomic(path, text):
     # PR284-delta4: write-then-replace, so a crash never leaves a truncated
     # manifest behind where the old one parsed.
+    # PR284-delta6: newline="\n" is explicit - with the default (None) Windows
+    # text mode turns every "\n" into CRLF, which _read_plain then rejects.
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(
             "w",
             encoding="utf-8",
+            newline="\n",
             dir=path.parent,
             prefix=f".{path.name}.",
             suffix=".tmp",
