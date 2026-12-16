@@ -4,7 +4,6 @@ import textwrap
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from importlib import import_module
 from unittest.mock import patch
 
 import razorpay
@@ -65,8 +64,7 @@ from orders.state import (
     payment_for_status,
 )
 from orders.views import refund as refund_views
-
-return_views = import_module("orders.views.return")
+from orders.views import returns as return_views
 
 RETURN_REFUSAL_BODY_KEY = return_views.RETURN_REFUSAL_BODY_KEY
 RETURN_REFUSAL_ERRORS = return_views.RETURN_REFUSAL_ERRORS

@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 from unittest.mock import MagicMock, patch
 
+from django import db
 from django.core.management import CommandError, call_command
 from django.test import SimpleTestCase, tag
 
@@ -1366,8 +1367,8 @@ class HelperTests(SimpleTestCase):
         atomic.__exit__.return_value = False
 
         with (
-            patch("django.db.connections", {"default": connection}),
-            patch("django.db.transaction.atomic", return_value=atomic),
+            patch.object(db, "connections", {"default": connection}),
+            patch.object(db.transaction, "atomic", return_value=atomic),
         ):
             with backup_module.artifact.pg_snapshot("default") as (snapshot, used):
                 self.assertEqual(snapshot, "00000003-0000001B-1")

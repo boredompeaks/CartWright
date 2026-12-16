@@ -138,7 +138,7 @@ files = [
     "orders/views/order.py",
     "orders/views/payment.py",
     "orders/views/refund.py",
-    "orders/views/return.py",
+    "orders/views/returns.py",
     "orders/webhooks.py",
     "shipping/pricing.py",
 ]

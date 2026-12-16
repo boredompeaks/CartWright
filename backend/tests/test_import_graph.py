@@ -16,6 +16,9 @@ cycle, plan §4.1) breaks the 7-module SCC A down to the products pair
 (plan §4.3) breaks that pair. Slice 4 (products restock) removes the last
 SCC A edges, leaving only SCCs B, C and D (orders inventory/webhooks/refunds,
 shipping lifecycle/tasks, held-auto-refund/tasks): the count falls to 3.
+Slice 5 (orders recorded-refunds, plan §4.2) breaks SCC B: the deadlock retry
+moves to the ``orders._deadlock`` leaf and the recorded-refund reconciler to
+``orders.recorded_refunds``, so the count falls to 2.
 """
 
 import ast
@@ -176,6 +179,6 @@ class ImportGraphTests(SimpleTestCase):
         )
         self.assertEqual(
             _scc_count(universe, top_plus_func),
-            3,
+            2,
             "update only in a #70 slice PR that breaks a cycle",
         )

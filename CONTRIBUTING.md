@@ -1,78 +1,97 @@
 # Contributing
 
 This describes the flow this repository actually runs, not generic advice.
-Read `backend/docs/conventions.md` **before** any change — it is the single
-source of truth for the coding rules (DRF class-based views, `permission_classes`
-never inline staff checks, Decimal-only money, `transaction.atomic()` +
-`select_for_update()` on side-effectful flows, IntegrityError-retry for unique
-generation, explicit serializer `fields`, `validate_password` everywhere,
-throttled public endpoints, Black 88 columns, conventional commit prefixes).
+Read `backend/docs/conventions.md` **before** any change - it is the single
+source of truth for the code rules (money, imports, monkey patching, naming,
+comments). Release promotion lives in `RELEASING.md`; this file is how to
+work and submit.
 
-## Branch model: two permanent lanes, one integration branch
+## Setup
 
-- **`lane/a`** and **`lane/b`** are the two permanent lane branches. Lane A
-  is checked out in the `spec-comp-wt` worktree, lane B in the `wt-async`
-  worktree. The lanes are generic and permanent: **never cut a new branch per
-  task** — each task commits onto its lane branch.
-- Every task ships **builder → auditor → gate**: the builder implements and
-  proves it, the auditor re-verifies against the spec and pushes the audited
-  tip, the gate is CI. No builder pushes; the auditor's push duty is what
-  advances the lane branch and the integration PR head.
-- **`spec-comp` is the integration branch** (future name: `integration`;
-  dual-named until the branch cutover, after which the old name drops). The
-  release-engineer reconciles the lanes' work into it at section boundaries,
-  and pushes to `spec-comp`/`integration` run the full backend gates.
-- The **promotion pull request is `spec-comp`/`integration` →
-  `feat/add-frontend`/`main`** (dual names until the cutover), opened
-  and merged **only by the release-engineer, and only on an all-green gate**
-  — backend suite and coverage, lint, doc gates, and secret scan all green on
-  the PR head. Nobody else opens or merges it. Merges landing on
-  `feat/add-frontend`/`main` are what trigger the storefront deploy.
-- **`master` is legacy and frozen.** Never target it, merge into it, or
-  deploy from it: the deploy workflow's default release branches are
-  `spec-comp`, `feat/add-frontend` and `main` (future name `integration`
-  for `spec-comp`), with `master` deliberately absent.
+From `backend/` (Python 3.12+ per `pyproject.toml`; CI runs 3.14):
+
+```bash
+python -m venv venv
+source venv/bin/activate          # Windows: venv\Scripts\activate
+pip install -r requirements.txt   # pointer to the hash-pinned requirements.lock
+cp .env.example .env              # then fill in values
+```
+
+PostgreSQL is the engine CI certifies. With `DATABASE_URL` unset the settings
+fall back to SQLite only in development (`DJANGO_DEBUG=true`; `.env.example`
+ships `false`, which refuses the boot instead); an explicit `sqlite://` URL is
+honoured in any environment. Never for evidence about locking, constraints or
+concurrency.
 
 ## Test commands
 
-Backend, from `backend/` (PostgreSQL is the engine CI certifies; with
-`DATABASE_URL` unset, settings falls back to SQLite for a quick smoke run):
+Backend, from `backend/`:
 
-```powershell
-venv\Scripts\python -m coverage run manage.py test
-venv\Scripts\python -m coverage report            # gate: fail_under = 90 (backend/.coveragerc)
-venv\Scripts\python manage.py makemigrations --check --dry-run   # zero migration drift
+```bash
+python manage.py check
+python manage.py makemigrations --check --dry-run   # zero migration drift
+python -m coverage run manage.py test
+python -m coverage report                          # gate: fail_under = 90 (.coveragerc)
 ```
+
+For the PostgreSQL run, start a server and export `DATABASE_URL` (plus
+`REDIS_URL` to execute the live-Redis throttle pins) before the two coverage
+commands. `manage.py test` also accepts a label, e.g.
+`python manage.py test orders.tests_returns`.
 
 Frontend, from `frontend/`:
 
-```powershell
-npm run test          # vitest unit tests
-npm run test:e2e      # playwright e2e (CI self-skips it until it is hermetic)
-npm run build         # next build
+```bash
+npm ci
+npm run test       # vitest unit tests
+npm run test:e2e   # playwright e2e (CI runs it only when E2E_ENABLED is set)
+npm run build      # next build
 ```
 
-Documentation gates, from the repo root — CI runs both on every backend
-change, so run them before you push (both take a base SHA: the branch point
-your change is measured against):
+## Documentation gates
 
-```powershell
-backend\venv\Scripts\python.exe scripts\doc_claims.py --base <base-sha>
-backend\venv\Scripts\python.exe scripts\changelog_figures.py check --base <base-sha>
+From the repo root, both take the base SHA your change is measured against
+(CI runs them on every backend change):
+
+```bash
+python scripts/doc_claims.py --base <base-sha>
+python scripts/changelog_figures.py check --base <base-sha>
 ```
+
+`doc_claims` is stdlib-only. The nightly `doc-claims-nightly` workflow repeats
+it over the whole corpus and also trends comment/doc volume.
+
+## Branches and pull requests
+
+- `main` is the GitHub default branch and where ordinary changes land: cut
+  from `origin/main` and open the pull request against it.
+- `feat/add-frontend` is the other promotion target, `spec-comp`/`integration`
+  are the dual-named integration pair, and `lane/a`/`lane/b` are the factory's
+  permanent builder lanes. `RELEASING.md` owns how a release moves between
+  them; an ordinary change does not touch them. The promotion PR is opened and
+  merged only by the release-engineer, and only on an all-green gate.
+- `master` is frozen legacy: never target it, merge into it, or deploy from it.
+- One task per branch: a factory task commits on a lane branch
+  (`lane/a`/`lane/b`), and the pull request that ships it is opened from a
+  per-PR `agent/<slug>` branch; ordinary changes use a `fix/`, `feat/` or
+  `docs/` prefix. One task per commit; fix cycles add commits rather than
+  rewriting the branch.
 
 ## What CI checks
 
-| Check | What it runs |
+| Workflow | What it runs |
 |---|---|
-| `backend-tests` | Django system check, migration-drift check, PostgreSQL suite behind the coverage gate, the certified failure-set gate, the doc-claims and changelog-figure gates, the scripts' own tests — then lint: ruff check, ruff format, pre-commit, mypy (scope from `backend/pyproject.toml`) |
-| `release-level` | the PR body's `Release-Level:` footer: present, one of `none`/`patch`/`minor`/`major`, at or above the path floor, and `major` only with the owner's `semver:major-approved` label |
+| `backend-tests` | Django check, migration drift, OpenAPI drift, the PostgreSQL suite behind coverage 90 and the certified failure set, doc-claims, changelog figures, `scripts/tests`, ruff check + format, pre-commit, mypy (scope from `backend/pyproject.toml`), pip-audit (high/critical) |
+| `release-level` | the PR body's `Release-Level:` footer: present, one of `none`/`patch`/`minor`/`major`, at or above the path floor; `major` needs the owner's `semver:major-approved` label |
 | `secret-scan` | gitleaks on pushes and pull requests |
-| `ghcr-publish` | runs on pushes **and** pull requests to `spec-comp`/`integration`/`feat/add-frontend`/`main` when they touch `backend/**` (which includes `backend/docs/**`, so a backend docs-only change triggers it too), `docker-compose.yml`, `Procfile`, `scripts/**`, or the workflow file itself; every trigger builds the backend image, but the image is published only from push events (`push: ${{ github.event_name != 'pull_request' }}` — a pull request builds without publishing), and a change matching none of those paths (e.g. a frontend-only change or an edit to a root-level doc like this one) skips the run |
-| `frontend-tests` | vitest and the production build; the playwright e2e job self-skips unless explicitly armed |
+| `ghcr-publish` | backend image build on backend-relevant pushes and PRs to the long-lived branches; publishes only from pushes |
+| `frontend-tests` | vitest and the production build; playwright only when `E2E_ENABLED` is set |
 
-Deploys are separate: gated on green `backend-tests` and green `secret-scan`
-on the same commit, opt-in via a repository variable.
+`deploy` is separate: it requires a green `backend-tests` push run on a release
+branch (`spec-comp`, `feat/add-frontend`, `main` by default), a green
+`secret-scan` on the same commit, and `DEPLOY_ENABLED` set. `release` builds
+and publishes the image from a `v*.*.*` tag. The scheduled workflows
+(`doc-claims-nightly`, `sqlite-nightly`, `mutation-weekly`) are never PR gates.
 
 ## Type checking (mypy)
 
@@ -90,28 +109,30 @@ list; annotate the module first.
 
 ## Changelog
 
-Append exactly one row per task to the agent-run table in
-`backend/docs/changes.md` — append-only, never rewrite rows above yours.
-Figures in that row are **printed, not typed**: run
-`python scripts/changelog_figures.py floor --task <id>` (it executes the
-suite with coverage and saves the artifact the changelog gate requires).
+Append exactly one row per task to the entries table in
+`backend/docs/changes.md` - append-only below the cutover notice, never
+rewrite rows above yours. Figures are printed, not typed:
+`python scripts/changelog_figures.py floor --task <id>` runs the suite with
+coverage and saves the artifact the changelog gate requires (`--pg-url` adds
+the PostgreSQL leg; without it the floor is labelled `SINGLE-ENGINE`);
+`mutation --task <id>` prints a mutation's verdict.
 
 ## Release level
 
 Every PR body states one `Release-Level:` line (`none`, `patch`, `minor` or
 `major`) - the PR template has the field. The author proposes, the auditor
 verifies, the merger ratifies. `scripts/pr_release_level.py` (run by the
-`release-level` workflow) enforces presence and the path floor: docs-,
-test- and CI-only changes may be `none`, while `backend/` code, `cli/`,
-`frontend/src/` and `scripts/release*` may not; `major` also needs the owner's
-`semver:major-approved` label. See `RELEASING.md`.
+`release-level` workflow) enforces presence and the path floor: docs-, test-
+and CI-only changes may be `none`; `backend/` code (excluding tests and docs),
+`cli/`, `frontend/src/` and `scripts/release*` may not. `major` also needs the
+owner's `semver:major-approved` label. See `RELEASING.md`.
 
 ## Commits
 
-- Conventional prefixes: `feat:`, `fix:`, `docs:`, `chore:`, `test:`,
-  `refactor:` — one task, one commit (fix cycles add further commits).
-- Never commit `.env`, `db.sqlite3`, `media/`, or `venv/` (all git-ignored;
-  CI also scans for secrets).
+- Conventional prefixes (`feat:`, `fix:`, `docs:`, `chore:`, `test:`,
+  `refactor:`, `style:`), with a scope when it helps: `fix(orders): ...`.
+- Never commit `.env`, `db.sqlite3`, `media/`, or `venv/` (all git-ignored; CI
+  also scans for secrets).
 
 ## Licensing
 
