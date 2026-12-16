@@ -812,6 +812,40 @@ class OrderHardeningTests(RefundFSMBase):
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
 
+    def test_joint_guard_held_marker_does_not_exempt_fulfilment(self):
+        # The held-capture exemption is payment-only: a cancelled row that
+        # carries the marker must still refuse a fulfilment move.
+        order = self._lifecycle_order(status="cancelled", payment="pending", held=True)
+        order.fulfilment_status = "fulfilled"
+        with self.assertRaises(ValueError) as caught:
+            order.save(update_fields=["fulfilment_status"])
+        self.assertEqual(
+            str(caught.exception),
+            f"Order #{order.pk} cannot be 'cancelled': fulfilment_status is "
+            "'fulfilled' (a cancelled order cannot be fulfilled).",
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.fulfilment_status, "unfulfilled")
+
+    def test_joint_guard_marker_only_save_does_not_arm_a_capture(self):
+        # The exemption must come from the save that records the capture
+        # (payment_status and the marker together), never from a marker an
+        # earlier save left behind.
+        order = self._lifecycle_order(status="cancelled", payment="pending")
+        order.held_for_refund_at = timezone.now()
+        order.save(update_fields=["held_for_refund_at"])
+        order.payment_status = "captured"
+        with self.assertRaises(ValueError) as caught:
+            order.save(update_fields=["payment_status"])
+        self.assertEqual(
+            str(caught.exception),
+            f"Order #{order.pk} cannot be 'cancelled': payment_status is "
+            "'captured' (captured money is still held; refund it before "
+            "cancelling).",
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+
     def test_shipped_without_items_refused_in_save(self):
         order = self._lifecycle_order(status="confirmed", payment="captured")
         order.status = "shipped"

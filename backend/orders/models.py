@@ -18,6 +18,7 @@ from products.models import Product, ProductVariant, StockMovement, StockReserva
 from .state import (
     CAPTURED_MONEY_PAYMENT_STATUSES,
     FULFILMENT_STATUS_CHOICES,
+    PAYMENT_CAPTURED,
     PAYMENT_METHOD_CHOICES,
     PAYMENT_METHOD_COD,
     PAYMENT_METHOD_PREPAID,
@@ -689,12 +690,24 @@ class Order(models.Model):
                     effective_payment,
                     effective_fulfilment,
                 ) != (stored_status, stored_payment, stored_fulfilment):
+                    # The held-capture exemption is the bind's OWN save: it
+                    # records the capture (payment_status -> captured) and
+                    # the held marker together. A marker an earlier save left
+                    # must never arm a later capture.
+                    late_held_capture = (
+                        self.held_for_refund_at is not None
+                        and update_fields is not None
+                        and "payment_status" in update_fields
+                        and "held_for_refund_at" in update_fields
+                        and self.payment_status == PAYMENT_CAPTURED
+                        and stored_payment not in CAPTURED_MONEY_PAYMENT_STATUSES
+                    )
                     joint_failures = joint_guard_failures(
                         effective_status,
                         effective_payment,
                         effective_fulfilment,
                         stored=(stored_status, stored_payment, stored_fulfilment),
-                        held_for_refund=self.held_for_refund_at is not None,
+                        held_for_refund=late_held_capture,
                     )
                     if joint_failures:
                         raise ValueError(
