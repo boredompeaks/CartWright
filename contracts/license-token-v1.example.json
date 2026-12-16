@@ -1,0 +1,23 @@
+{
+  "note": "EXAMPLE ONLY — decoded form of a v1 paid license token (compact JWT, Ed25519/EdDSA, header exactly alg=EdDSA/typ=JWT). This is NOT a usable token: the signature is a placeholder; there is no private/signing key or usable example token in this repo (the embedded license public key shipped in the client is public). Do not deploy, trust, or copy the signature. Payload claims match the actual client schema in contracts/README.md: exactly {lic_id, tier, limits:{currency, max_monthly_gmv, max_monthly_orders, max_deployments, max_order_gmv}, strict_privacy? (optional), iat (required), exp (required)} — there is no v claim, no token-bound deployment_id, and no features/featureMask claim (the feature mask is computed client-side).",
+  "compact_form": "base64url(header).base64url(payload).base64url(signature)",
+  "header": {
+    "alg": "EdDSA",
+    "typ": "JWT"
+  },
+  "payload": {
+    "lic_id": "lic_studio_example_001",
+    "tier": "studio",
+    "limits": {
+      "currency": "INR",
+      "max_monthly_gmv": null,
+      "max_monthly_orders": null,
+      "max_deployments": null,
+      "max_order_gmv": null
+    },
+    "strict_privacy": false,
+    "iat": 1789740800,
+    "exp": 1810940800
+  },
+  "signature_b64url": "EXAMPLE_ONLY_NOT_A_VALID_ED25519_SIGNATURE_DO_NOT_USE"
+}
