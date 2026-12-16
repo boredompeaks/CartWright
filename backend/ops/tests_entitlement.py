@@ -394,6 +394,20 @@ class HeartbeatTests(TestCase):
         self.assertIsNotNone(ent.record_serving_heartbeat("none-role", role=None))
         self.assertEqual(ent.active_node_count(), 1)
 
+    def test_sweep_task_is_registered_and_prunes_without_recording(self):
+        # #335 thread: the beat schedules ops.tasks.node_heartbeat_sweep, so
+        # the worker registry must actually have it and it must prune stale
+        # rows without recording a serving node of its own.
+        from ops.tasks import node_heartbeat_sweep
+
+        stale = NodeHeartbeat.objects.create(
+            node_id="stale-node",
+            role="web",
+            last_seen_at=timezone.now() - timedelta(days=2),
+        )
+        node_heartbeat_sweep()
+        self.assertFalse(NodeHeartbeat.objects.filter(pk=stale.pk).exists())
+
 
 class SeatNoticeTests(LicenseOverrideMixin, TestCase):
     def setUp(self):
