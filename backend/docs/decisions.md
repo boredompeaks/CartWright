@@ -158,12 +158,12 @@ rows, reservation holds, webhook reconciliation/signatures), coupon
 idempotency + over-limit audit, guest-checkout refusal, cart/session model,
 RBAC matrix, error envelope, throttles, notifications outbox, media upload
 validation — plus regression checks for F1-F8. Full attack catalog lives in
-`backend/docs/run/BUILD-QUEUE.md` Phase T.
+`~/archive/cartwright-docs-2026-12-13/backend/docs/run/BUILD-QUEUE.md` Phase T.
 
 ## 2026-10-15 — Queue approvals (owner)
 
 - Phased build queue: **APPROVED ("lgtm")** with the load-target override
-  above. Written to `backend/docs/run/BUILD-QUEUE.md`.
+  above. Written to `~/archive/cartwright-docs-2026-12-13/backend/docs/run/BUILD-QUEUE.md`.
 - Docs plan: (a) slim spec-run-state, (c) freshness pass, (b) changes.md
   rotation at the next promotion boundary, (d) opportunistic comment trim +
   conventions rule: **APPROVED**.
@@ -190,3 +190,97 @@ movements in `backend/orders/inventory.py` with OrderItem snapshots — is a
 product feature and is deliberately not invented here; SPEC-6-13 remains its
 owner. Reversing the decision is one line in the admin (delete the `exclude`)
 once variant stock becomes enforceable end to end.
+
+---
+
+## 2026-12-12 — License decided: Business Source License 1.1 → Apache 2.0
+
+- **Decision (owner):** license the work under **BSL 1.1** with **Apache 2.0**
+  as the Change License, superseding the deferred license decision of
+  2026-10-15. Owner rationale: an OSI license at launch gives away the
+  revenue surface, since agencies can clone and redeploy the work; BSL keeps
+  the code source-available while charging for the uses that build a business
+  on it.
+- **Files:** root `LICENSE` (the BSL text with the owner's parameters) and
+  `LICENSING.md` (plain-language summary). Licensed Work is named
+  **Cartwright** in the license parameters; the repository/product rename is a
+  separate, still-pending gate.
+- **Additional Use Grant:** non-production use free; one live storefront for
+  an individual/single-brand merchant free up to INR 2,00,000 (or USD 2,500)
+  GMV and 100 orders per calendar month; agency/client deployment, hosted or
+  multi-tenant SaaS, and production above those limits require a commercial
+  license (contact in `LICENSE`).
+- **Change Date:** four years from each version's first public availability
+  under BSL, after which that version is Apache 2.0.
+- **Not OSI open source** until the Change Date. Public messaging must say
+  "source-available", never "open source".
+
+---
+
+## 2026-12-13 - Packaging, versioning and release automation
+
+- **Distribution:** the container image is the product; `cartwright-cli` is a
+  thin, dependency-free PyPI launcher (`pip install cartwright-cli`; the PyPI
+  name `cartwright` is occupied). No SDK is published - the REST contract is
+  the interface.
+- **SemVer:** `VERSION` is canonical; `0.y.z` allows breaking minors, `1.0.0`
+  means the v1 contract is stable. First tag is `v0.1.0`; `0.2.0` is reserved
+  for the breaking rename train.
+- **Tagging:** annotated `vX.Y.Z` tags on promoted commits. `release.yml`
+  publishes `vX.Y.Z`, `vX.Y`, `sha-<full>` and `latest` (stable only, newest) and
+  creates the GitHub Release from the tag message.
+- **Compose:** `CARTWRIGHT_IMAGE` overrides the image; the default stays the
+  locally built legacy tag until the infrastructure rename.
+- **Ledger cutover:** `changes.md` was closed at 2,184 lines and restarted;
+  the old ledger is recoverable at `04a8bce` and in the local archive. The
+  byte baseline was re-recorded with the gate's `--update-baseline`.
+
+---
+
+## 2026-12-14 — Rebrand cutover: repo `cartwright`, branch names, behavior-neutral rule (owner)
+
+- **Project/repo name:** `cartwright` (not `cartwright-backend` — Cartwright
+  already denotes the backend itself). This supersedes the still-pending
+  rename gate recorded above: documentation prose already uses Cartwright;
+  infrastructure identifiers follow in later slices under the rule below.
+- **Branch cutover:** `feat/add-frontend` -> `main`; `spec-comp` ->
+  `integration`. **Deferred until the open PRs drain** — no branch rename
+  lands while PRs still target `feat/add-frontend`. When the window opens,
+  branch rulesets (which match literal refs and do not follow renames), the
+  default branch, and deploy-branch configuration move in the same window.
+- **Behavior-neutral rebase-only rule:** the rebrand train is strictly
+  rebase + rename only, with zero behavior changes. Any rename that would
+  change behavior — package/module names, import paths, settings keys,
+  docker service/db names, image names — is not made in the rebase train; it
+  is either given a neutral strategy or marked for a later,
+  separately-approved slice.
+- **Behavior-affecting register kept/marked later:** the rebrand recon's
+  §2.1 register stays the authority for those sites. In particular the
+  `_TOTP_KEY_LABEL` value is kept exact (renaming it breaks derived-key
+  decryption); email-subject/OTP-issuer wording is a separate wording slice;
+  the Celery default queue, Postgres user/db defaults, compose project
+  name, host network/container/path objects, GHCR image path, and Wrangler
+  worker name are later host/coupled slices, each with its own neutral
+  strategy or host steps. Nothing in that register rides the rebase train.
+- **Historical exclusion — never rewritten:** `scripts/figures/*.json` and
+  the ledger rows in `backend/docs/spec-run-state.md`,
+  `backend/docs/changes.md`, `backend/docs/decisions.md` (earlier entries in
+  this file), and `CHANGELOG.md` are historical evidence. They are excluded
+  from rename greps by allowlist and superseded only by appending a new
+  entry; history itself is not edited.
+
+## 2026-12-14 — TOTP label transition is a one-time deploy step (#263)
+
+- The history rewrite changed the derived TOTP key label from
+  `perfume-store/totp-encryption-key/v1:` to
+  `cartwright-store/totp-encryption-key/v1:`, superseding the "kept exact"
+  line above for the derived key only: live rows under the old derived key
+  would raise `FieldDecryptionError` after deploy.
+- `transition_totp_key_label` (dry-run default) tries the configured new key
+  first, then the old-label key derived from the unchanged `SECRET_KEY`,
+  re-encrypts per row, audits `auth.totp_label_transitioned` per `--apply`,
+  and exits non-zero on any undecryptable row. Verification semantics and
+  the field are unchanged; no schema migration.
+- The old label survives only as the TRANSITION-ONLY `_OLD_LABEL` constant
+  in that command, marked for deletion with the command in a follow-up
+  once the production transition is verified (runbook §3d).

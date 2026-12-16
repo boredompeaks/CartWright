@@ -12,11 +12,11 @@ from common.admin import RoleAwareModelAdmin
 from common.testing import ApiTestCase
 from orders.models import OrderItem
 from products.models import (
+    Product,
     ProductVariant,
     RestockNotification,
     StockMovement,
     StockReservation,
-    products,
 )
 
 
@@ -32,13 +32,13 @@ class ProductVariantSchemaTests(ApiTestCase):
         self.other_product = self.make_product(name="Oud Royale")
 
     def make_variant(self, product=None, sku="RA-STD-001", **overrides):
-        fields = dict(
-            product=product or self.product,
-            name="Standard 50ml",
-            sku=sku,
-            price=Decimal("449.00"),
-            stock=7,
-        )
+        fields = {
+            "product": product or self.product,
+            "name": "Standard 50ml",
+            "sku": sku,
+            "price": Decimal("449.00"),
+            "stock": 7,
+        }
         fields.update(overrides)
         return ProductVariant.objects.create(**fields)
 
@@ -57,6 +57,7 @@ class ProductVariantSchemaTests(ApiTestCase):
                 "position",
                 "size_value",
                 "size_unit",
+                "weight_grams",
                 "created_at",
                 "updated_at",
             },
@@ -64,7 +65,7 @@ class ProductVariantSchemaTests(ApiTestCase):
 
     def test_fk_targets_product_with_cascade_and_reverse_accessor(self):
         field = ProductVariant._meta.get_field("product")
-        self.assertIs(field.related_model, products)
+        self.assertIs(field.related_model, Product)
         self.assertIs(field.remote_field.on_delete, models.CASCADE)
 
         variant = self.make_variant()
@@ -115,11 +116,11 @@ class ProductVariantSkuUniquenessTests(ApiTestCase):
         self.other_product = self.make_product(name="Oud Royale")
 
     def make_variant(self, product=None, sku="RA-STD-001", **overrides):
-        fields = dict(
-            product=product or self.product,
-            name="Standard 50ml",
-            sku=sku,
-        )
+        fields = {
+            "product": product or self.product,
+            "name": "Standard 50ml",
+            "sku": sku,
+        }
         fields.update(overrides)
         return ProductVariant.objects.create(**fields)
 
@@ -394,8 +395,9 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         # Finite side effects: the mutant that flips the retry guard would
         # otherwise loop forever on a always-raising mock and time out
         # instead of failing the assertion.
-        with patch(
-            "django.db.models.Model.save",
+        with patch.object(
+            models.Model,
+            "save",
             side_effect=[IntegrityError("some other constraint"), None],
         ) as save_mock:
             with self.assertRaises(IntegrityError):
@@ -409,8 +411,9 @@ class ProductVariantSkuGenerationTests(ApiTestCase):
         # advances to the next candidate. Finite side effects keep the mutant
         # that flips this branch from looping forever on the mock.
         self.assertTrue(ProductVariant._meta.get_field("sku").blank)
-        with patch(
-            "django.db.models.Model.save",
+        with patch.object(
+            models.Model,
+            "save",
             side_effect=[
                 IntegrityError("UNIQUE constraint failed: products_productvariant.sku"),
                 None,
@@ -432,7 +435,7 @@ class ProductVariantSkuGenerationRaceTests(TransactionTestCase):
 
         from django.db import OperationalError, close_old_connections
 
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Contended Variant Product",
             description="d",
             price=Decimal("10.00"),
@@ -476,7 +479,9 @@ class ProductVariantSkuGenerationRaceTests(TransactionTestCase):
 
 @tag("products")
 class ProductVariantStockBoundaryTests(ApiTestCase):
-    """products.stock stays the ONLY order-time authority: checkout and verify_payment never read ProductVariant.stock, so variant rows cannot change order behaviour."""
+    """#108/#130 slice E inverted the boundary: the bought variant's stock
+    is the order-time authority, a zero-stock sibling variant neither
+    blocks nor is consumed by a checkout naming the stocked variant."""
 
     def test_stock_defaults_to_zero(self):
         product = self.make_product(name="Rose Aurum")
@@ -490,11 +495,18 @@ class ProductVariantStockBoundaryTests(ApiTestCase):
         variant = ProductVariant.objects.create(
             product=product, name="Standard", sku="IR-STD-001", stock=0
         )
+        default_variant = product.variants.get(name="Default")
 
         self.make_user("buyer")
         self.api_login("buyer")
         self.razorpay_mock()
-        self.seed_session_cart([(product, 1)])
+        self.client.get("/api/cart/")
+        res = self.client.post(
+            "/api/cart/",
+            {"product_id": product.id, "variant_id": default_variant.id, "quantity": 1},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201, res.data)
         res = self.checkout()
         self.assertEqual(res.status_code, 201, res.data)
 
@@ -516,8 +528,12 @@ class ProductVariantStockBoundaryTests(ApiTestCase):
 
         product.refresh_from_db()
         variant.refresh_from_db()
-        self.assertEqual(product.stock, 9)
+        default_variant.refresh_from_db()
+        # The sale decrements the bought variant only; the zero-stock
+        # sibling and the frozen legacy column are untouched.
+        self.assertEqual(default_variant.stock, 9)
         self.assertEqual(variant.stock, 0)
+        self.assertEqual(product.stock, 10)
 
 
 @tag("products")

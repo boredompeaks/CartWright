@@ -1,11 +1,19 @@
+[project]
+name = "cartwright-backend"
+version = "0.1.0"
+description = "Cartwright headless commerce core - Django/DRF backend"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Business Source License 1.1 (see LICENSE at the repository root)" }
+
 # Ruff configuration -- lint AND format, one file (GATE-1, owner directive
 # 2026-10-04). `ruff format` is the formatter of record for this tree from this
 # commit on: Black's opinion is still measured (see the GATE-1 row in
 # docs/changes.md) but no longer decides anything. Both halves run in
 # .github/workflows/backend-tests.yml and both must exit 0.
 #
-# Every ruff figure below was measured with ruff 0.16.10, run from backend/ on
-# the tree as it stood BEFORE this file, so no config was in play; they were
+# The original ruff figures below were measured with ruff 0.16.10, run from
+# backend/ on the tree as it stood BEFORE this file, so no config was in play; they were
 # re-derived from that same tree in the GATE-1 fix cycle, and the formatter
 # figure is given both ways because this file's own exclude changes it:
 #   ruff check .           -> exit 1, 362 errors across 24 distinct rules
@@ -25,7 +33,7 @@ line-length = 88
 # cannot even read one of the docs --
 #   ruff format --check .  -> exit 2
 #   io: stream did not contain valid UTF-8
-#   --> docs/run/section-22.md:1:1        (byte 0x97 at offset 5618)
+#   --> ~/archive/cartwright-docs-2026-12-13/backend/docs/run/section-22.md        (byte 0x97 at offset 5618)
 # A gate that dies on an invalid-UTF-8 blob can never be green, and rewriting
 # prose is outside this commit's declared scope: docs/ byte integrity is a
 # separate gate (scripts/doc_claims.py, whose baseline covers
@@ -34,25 +42,29 @@ line-length = 88
 extend-exclude = ["*.md"]
 
 [tool.ruff.lint]
-# Explicit, and narrower than ruff 0.16.10's out-of-the-box default. The four
-# families taken are the ones a Black-compatible Python gate is built from:
-# pycodestyle (E, W), pyflakes (F), import sorting (I). Every family NOT taken
-# is named here with its measured count -- deliberately unselected, never
-# silently dropped:
-#   RUF  167 (RUF012 151, RUF059 16): RUF012 wants ClassVar annotations on
-#        mutable class defaults, and those sites are Django models,
-#        serializers and test class bodies -- per-site review, not a pass a
-#        formatter can stand behind.
-#   SIM  57, BLE 10, C4 9, FURB 14, PLW 5, DTZ 2, UP 3, RET 2, ISC 2, B 2,
-#        TRY 1, PIE 1 -- 275 of the 362 above, summed from the same
-#        `--statistics` output: opinionated rewrites (merge nested `with`,
-#        narrow a blind `except`, dict() -> {} literal, regex flag aliases,
-#        ...) where on this codebase "fix" and "behaviour change" are the same
-#        move.
-# Each is one config line plus its own fix commit whenever someone wants it;
-# enabling them today and ignoring them one at a time would be this same
-# exclusion written out in a longer file.
-select = ["E", "F", "W", "I"]
+# #75 widening, measured with ruff 0.17.7 (`--select <family> --statistics`
+# on this tree before enabling): the original E, F, W, I stay, joined by
+# B (46), C4 (24), DJ (36), UP (18) and SIM (270). Every violation in those
+# families is fixed in-tree except three measured carve-outs whose "fix" is
+# not lint-only, carved out in `ignore` below with their counts:
+#   DJ001 (11): dropping `null=True` from string fields is a schema change.
+#     The NULLs are deliberate and documented at the sites -- e.g. the
+#     orders/models.py mint/idempotency tokens must stay NULL-distinct.
+#   DJ012 (24): pure model-body ordering. Satisfying it moves whole methods
+#     (orders/models.py `save()` alone is ~110 lines) and detaches the
+#     rationale comments sitting beside them, for no bug signal.
+#   SIM117 (259): merging nested `with` statements (overwhelmingly tests
+#     pairing assertRaises/atomic/subTest) measured as a 1795-line churn
+#     diff -- the nesting documents which context owns the rollback.
+# Still deliberately unselected, with measured counts, never silently
+# dropped: S 271 (~250 in tests: credential-shaped test fixtures; the prod
+# sites are quoted-identifier SQL, list-argv subprocess and backoff jitter,
+# each a per-site security review rather than a lint pass), C90 35
+# (complexity refactors of the money paths are behaviour-risky work, not
+# lint), PLC0415 716 (imports inside functions are this tree's
+# test-isolation idiom), and BLE/TRY/RUF/FURB (churn- or behaviour-led).
+# Each is one config line plus its own fix pass whenever someone wants it.
+select = ["E", "F", "W", "I", "B", "C4", "DJ", "UP", "SIM"]
 
 # E501 only -- every other selected rule stays live. Line length belongs to
 # the FORMATTER: it took this tree from 330 lines over 88 down to 49
@@ -63,7 +75,8 @@ select = ["E", "F", "W", "I"]
 # accounts/views.py response payloads, ops/migrations/0002_*.py. Splitting
 # those changes user-visible strings or authored prose; that is an edit, not
 # a reformat, and it is out of this gate.
-ignore = ["E501"]
+# DJ001/DJ012/SIM117 are the #75 carve-outs measured and explained above.
+ignore = ["E501", "DJ001", "DJ012", "SIM117"]
 
 [tool.ruff.lint.per-file-ignores]
 # F841 fires exactly once here, on `candidate = int(normalized)` in
@@ -79,12 +92,18 @@ ignore = ["E501"]
 [tool.mypy]
 # mypy, scoped and incremental (TIER-2, item 4).
 #
-# SCOPE, and it is deliberate: `common/` plus `orders/state.py` only. Two files
-# carry the RBAC capability maps and the order lifecycle machine -- the two
+# SCOPE, and it is deliberate: `common/` plus `orders/state.py` and the
+# money-path order modules enumerated in backend-tests.yml (#87; the list
+# lives only there, so CI and local runs cannot diverge). Two files carry
+# the RBAC capability maps and the order lifecycle machine -- the two
 # places where a wrong value is a security or money defect rather than a
 # cosmetic one -- and `orders/state.py` is additionally the file the weekly
-# mutation job targets (`paths_to_mutate` above), so a type error there is an
+# mutation job targets (`paths_to_mutate` below), so a type error there is an
 # error in the code the mutation gate is already reasoning about.
+# `orders/admin.py` is the one orders module still excluded: its
+# capability_map override conflicts with the frozenset-typed base attribute
+# in common/permissions.py (30 errors at #87 baseline), a type-design fix
+# for a follow-up, not a typing-slice annotation.
 #
 # This is a SCOPE, not a claim that the rest of the tree is typed. Turning
 # mypy loose on all of backend/ is a different and much larger piece of work;
@@ -144,9 +163,9 @@ warn_unused_configs = true
 # values are sets of two-tuples elsewhere in the file, while this call site
 # passes a bare `set()` default and joins the result with ", " -- so the
 # annotation is a stale inference from a DIFFERENT use of the same constant,
-# not a runtime fault. `orders/models.py` is also outside this task's declared
-# scope; correcting an unrelated module's inference is the follow-up that
-# `django-stubs` would settle properly.
+# not a runtime fault. `orders/models.py` is in the #87 scope now, but
+# correcting this unrelated module's stale inference is the follow-up that
+# `django-stubs` would settle properly, so the suppression stays.
 [[tool.mypy.overrides]]
 module = ["common.saved_filters", "orders.models"]
 # `attr-defined` = the missing-superclass-member report above. `misc` =

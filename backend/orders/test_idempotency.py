@@ -27,6 +27,25 @@ class IdempotencyTestBase(ApiTestCase):
             **extra,
         )
 
+    def direct_keyless_checkout(self, **overrides):
+        """Mint a legacy keyless candidate via the internal entry point.
+
+        The HTTP entry refuses keyless requests (#122 C3), but the internal
+        placement helpers keep their None branches for direct callers; this
+        drives ``_place_order(request, None)`` the way such a caller would.
+        """
+        from types import SimpleNamespace
+
+        from orders.views.checkout import _place_order
+
+        request = SimpleNamespace(
+            user=self.buyer,
+            data=self.checkout_payload(**overrides),
+            headers={},
+            session={},
+        )
+        return _place_order(request, None)
+
     def second_session(self):
         client = self.fresh_client()
         self.api_login("buyer", client=client)
@@ -57,19 +76,27 @@ class IdempotencyBindingTests(IdempotencyTestBase):
         self.assertEqual(order.idempotency_key, "checkout-retry-001")
         self.assertEqual(res.data["order_number"], order.order_number)
 
-    def test_absent_header_creates_order_without_key(self):
-        res = self.checkout()
+    def test_missing_header_is_refused_400_and_creates_no_order(self):
+        # #122 C3: no key, no payable order. Posted raw because the shared
+        # checkout() helper now always mints a key.
+        res = self.keyed_checkout()
 
-        self.assertEqual(res.status_code, 201, res.data)
-        order = Order.objects.get(id=res.data["id"])
-        self.assertIsNone(order.idempotency_key)
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(res.data["error"], "Idempotency-Key header is required")
+        self.assertEqual(Order.objects.count(), 0)
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.ORDER_CREATED
+            ).count(),
+            0,
+        )
 
-    def test_blank_header_is_treated_as_no_key(self):
+    def test_blank_header_is_refused_400_and_creates_no_order(self):
         res = self.keyed_checkout(key="   ")
 
-        self.assertEqual(res.status_code, 201, res.data)
-        order = Order.objects.get(id=res.data["id"])
-        self.assertIsNone(order.idempotency_key)
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(res.data["error"], "Idempotency-Key header is required")
+        self.assertEqual(Order.objects.count(), 0)
 
     def test_max_length_key_is_accepted(self):
         res = self.keyed_checkout(key="k" * 128)
@@ -153,9 +180,10 @@ class IdempotencyReplayTests(IdempotencyTestBase):
     def test_keyed_replay_after_settlement_returns_original_order(self):
         first = self.keyed_checkout(key="checkout-retry-001")
         self.assertEqual(first.status_code, 201, first.data)
-        Order.objects.filter(pk=first.data["id"]).update(
-            status="confirmed", razorpay_payment_id="pay_SETTLED"
-        )
+        settled = Order.objects.get(pk=first.data["id"])
+        settled.status = "confirmed"
+        settled.razorpay_payment_id = "pay_SETTLED"
+        settled.save(update_fields=["status", "razorpay_payment_id"])
 
         replay = self.keyed_checkout(key="checkout-retry-001")
 
@@ -192,8 +220,9 @@ class IdempotencyDedupCollapseTests(IdempotencyTestBase):
     order across payload drift, so that key can never mint a second one."""
 
     def test_keyed_collapse_through_keyless_dedup_adopts_the_key(self):
-        keyless = self.checkout()
+        keyless = self.direct_keyless_checkout()
         self.assertEqual(keyless.status_code, 201, keyless.data)
+        self.assertIsNone(Order.objects.get(id=keyless.data["id"]).idempotency_key)
 
         # the same purchase retried with a key is still the keyless order
         keyed = self.keyed_checkout(key="checkout-retry-001")
@@ -247,8 +276,9 @@ class IdempotencyDedupCollapseTests(IdempotencyTestBase):
         first = self.keyed_checkout(key="checkout-retry-001")
         self.assertEqual(first.status_code, 201, first.data)
 
-        keyless = self.checkout(city="Pune")
+        keyless = self.direct_keyless_checkout(city="Pune")
         self.assertEqual(keyless.status_code, 201, keyless.data)
+        self.assertIsNone(Order.objects.get(id=keyless.data["id"]).idempotency_key)
 
         replay = self.keyed_checkout(key="checkout-retry-001", city="Pune")
 
@@ -311,16 +341,19 @@ class GuestIdempotencyTestBase(ApiTestCase):
 
 @tag("orders")
 class GuestIdempotencyReplayTests(GuestIdempotencyTestBase):
-    def test_keyless_duplicate_submit_returns_the_same_order(self):
+    def test_keyless_guest_checkout_is_refused_400_and_creates_no_order(self):
+        # #122 C3: the refusal is at the HTTP entry, before any order work,
+        # so a keyless resubmit can never collapse onto or mint an order.
         first = self.guest_post()
-        self.assertEqual(first.status_code, 201, first.data)
+
+        self.assertEqual(first.status_code, 400, first.data)
+        self.assertEqual(first.data["error"], "Idempotency-Key header is required")
+        self.assertEqual(Order.objects.count(), 0)
 
         duplicate = self.guest_post()
 
-        self.assertEqual(duplicate.status_code, 200, duplicate.data)
-        self.assertEqual(duplicate.data["id"], first.data["id"])
-        self.assertEqual(duplicate.data["order_number"], first.data["order_number"])
-        self.assert_single_order()
+        self.assertEqual(duplicate.status_code, 400, duplicate.data)
+        self.assertEqual(Order.objects.count(), 0)
 
     def test_keyed_replay_returns_the_same_order(self):
         first = self.guest_post(key="guest-key-001")
@@ -385,11 +418,11 @@ class GuestIdempotencyReplayTests(GuestIdempotencyTestBase):
         self.assertEqual(first.status_code, 201, first.data)
         self.assertIn("guest_token", first.data)
         token = first.data["guest_token"]
-        Order.objects.filter(pk=first.data["id"]).update(
-            status="confirmed",
-            payment_status="captured",
-            razorpay_payment_id="pay_SETTLED",
-        )
+        settled = Order.objects.get(pk=first.data["id"])
+        settled.status = "confirmed"
+        settled.payment_status = "captured"
+        settled.razorpay_payment_id = "pay_SETTLED"
+        settled.save(update_fields=["status", "payment_status", "razorpay_payment_id"])
 
         replay = self.guest_post(key="guest-key-001")
 
@@ -421,11 +454,44 @@ class GuestIdempotencyReplayTests(GuestIdempotencyTestBase):
 
 @tag("orders")
 class GuestKeyAdoptionTests(GuestIdempotencyTestBase):
+    def _seed_keyless_guest_candidate(self):
+        """A legacy (pre-#122 C3) keyless pending guest order, seeded directly.
+
+        The HTTP entry now refuses keyless checkouts, so the candidate is
+        built as a direct ORM caller would, with the cart linked as proof
+        of placement for the adopting replay.
+        """
+        from products.models import ProductVariant
+
+        candidate = Order.objects.create(
+            user=None,
+            guest_email="guest@example.com",
+            guest_token=f"legacy-keyless-token-{Order.objects.count()}",
+            full_name="Buyer Person",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("1000.00"),
+        )
+        OrderItem.objects.create(
+            order=candidate,
+            product=self.product,
+            product_name=self.product.name,
+            variant=ProductVariant.objects.get(product=self.product),
+            price=Decimal("500.00"),
+            quantity=2,
+            subtotal=Decimal("1000.00"),
+        )
+        cart = self.current_cart(self.guest)
+        cart.order = candidate
+        cart.save(update_fields=["order"])
+        return candidate
+
     def test_a_keyless_guest_order_adopts_a_key_and_keeps_it(self):
         # task: T-20261120-006
-        first = self.guest_post()
-        self.assertEqual(first.status_code, 201, first.data)
-        order = Order.objects.get()
+        order = self._seed_keyless_guest_candidate()
         self.assertIsNone(order.idempotency_key)
 
         # The keyless order is the pending duplicate this key adopts. The guest
@@ -452,11 +518,25 @@ class GuestKeyAdoptionTests(GuestIdempotencyTestBase):
         # Settle both keyed orders so the dedup window leaves a fresh keyless
         # candidate. Replaying the first key must resolve to its own order,
         # not adopt the candidate (the existing-key probe).
-        Order.objects.filter(pk__in=[order.pk, other.pk]).update(status="confirmed")
-        candidate = self.guest_post()
-        self.assertEqual(candidate.status_code, 201, candidate.data)
-        candidate_order = Order.objects.get(id=candidate.data["id"])
+        for settle_me in (order, other):
+            settle_me.status = "confirmed"
+            settle_me.save(update_fields=["status"])
+        candidate_order = self._seed_keyless_guest_candidate()
         self.assertIsNone(candidate_order.idempotency_key)
+
+        # The placing-session proof HTTP minting would have recorded for
+        # these orders (the ORM seeds bypass it): ids the guest browser
+        # placed, so both the candidate collapse and the K1 replay are
+        # disclosed to this session only.
+        from orders.views.checkout import GUEST_ORDER_SESSION_KEY
+
+        placed_session = self.guest.session
+        placed_session[GUEST_ORDER_SESSION_KEY] = [
+            order.id,
+            other.id,
+            candidate_order.id,
+        ]
+        placed_session.save()
 
         replay = self.guest_post(key="guest-key-001")
         self.assertEqual(replay.status_code, 200, replay.data)

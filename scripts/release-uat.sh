@@ -24,12 +24,20 @@ run_manage() {
     -e DJANGO_ENV \
     -e DJANGO_ALLOWED_HOSTS \
     -e CSRF_TRUSTED_ORIGINS \
-    cartwright-backend:latest \
+    "${CARTWRIGHT_IMAGE:-cartwright-backend:latest}" \
     python manage.py "$@"
 }
 
 echo "==> migrate"
+# task: #121 delta3 - same emitted pause-writes warning as release.sh; this script also migrates live catalogue data.
+echo "WARNING (#121): PAUSE catalogue/variant-admin writes NOW - migrate is about to run. Rerun-safe/idempotent."
+echo "WARNING (#121): a variant created mid-run can leave an extra Default variant - delete the unintended Default afterwards."
 run_manage migrate --noinput
+# #122 C2 (S1): same fail-loud TOTP backfill as release.sh - plain call under
+# `set -euo pipefail`, no swallowing, idempotent; a failure stops the release
+# before collectstatic instead of leaving legacy plaintext secrets at rest.
+echo "==> backfill_totp_encryption"
+run_manage backfill_totp_encryption
 echo "==> collectstatic"
 run_manage collectstatic --noinput
 # Worker+beat BEFORE the backend --wait: that wait gates on /health/, which

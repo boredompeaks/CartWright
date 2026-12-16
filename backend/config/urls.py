@@ -4,6 +4,11 @@ from django.conf import settings
 from django.contrib import admin
 from django.urls import include, path, re_path
 from django.views.static import serve as serve_media
+from drf_spectacular.views import (
+    SpectacularAPIView,
+    SpectacularRedocView,
+    SpectacularSwaggerView,
+)
 
 from common.admin_search import global_search
 from common.onboarding import onboarding
@@ -24,6 +29,16 @@ from products.views import inventory_adjust
 
 # The v1 mounts reuse the legacy urlconf objects (no view duplication); legacy
 # /api/ paths stay as aliases until the frontend base-URL cutover.
+#
+# REMOVE_BY 2027-06-30 (API 0.2.0; issue #79 cutover PR1): legacy /api/
+# responses carry Deprecation/Sunset headers and every legacy hit is logged
+# for the migration census (common.middleware.LegacyAPIDeprecationMiddleware).
+# The removal PR deletes the legacy mounts below (staff seam + settings/
+# store/account includes) and inverts the dual-mount pins to legacy-404 pins.
+# Sole accepted residual kept mounted after removal: the already-emailed
+# /api/products/restock-unsubscribe/ alias (exempt from the headers).
+# Carrier-webhook legacy spellings stay deprecated-but-serving during the
+# window so the census reveals any externally configured legacy URL.
 
 v1_store_patterns = [
     path("products/", include("products.urls")),
@@ -121,6 +136,21 @@ urlpatterns = [
     path("api/orders/", include("orders.urls")),
     path("api/shipping/", include("shipping.urls")),
     path("api/accounts/", include("accounts.urls")),
+    # S10: the OpenAPI contract and its UIs, v1-only and staff-only
+    # (SPECTACULAR_SETTINGS["SERVE_PERMISSIONS"]). Before the v1 include so
+    # "schema/" is never offered to the store/account/admin/webhooks
+    # families. url_name="schema" names the top-level route above.
+    path("api/v1/schema/", SpectacularAPIView.as_view(), name="schema"),
+    path(
+        "api/v1/schema/swagger-ui/",
+        SpectacularSwaggerView.as_view(url_name="schema"),
+        name="swagger-ui",
+    ),
+    path(
+        "api/v1/schema/redoc/",
+        SpectacularRedocView.as_view(url_name="schema"),
+        name="redoc",
+    ),
     path("api/v1/", include((v1_urlpatterns, "v1"), namespace="v1")),
 ]
 

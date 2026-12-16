@@ -125,7 +125,7 @@ class CartPersistenceTests(ApiTestCase):
         self.assertEqual(res.data["id"], cart_id)
         self.assertEqual(res.data["items"], [])
         product.refresh_from_db()
-        self.assertEqual(product.stock, 2)
+        self.assertEqual(product.variants.get().stock, 2)
 
 
 @tag("e2e")
@@ -151,7 +151,10 @@ class UnverifiedUserChainTests(ApiTestCase):
         self.seed_session_cart([(product, 1)], client=guest)
 
         res = guest.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="ghost-guest-checkout",
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(Order.objects.count(), 0)
@@ -160,6 +163,7 @@ class UnverifiedUserChainTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(guest_email="ghost@example.com"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="ghost-guest-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
         self.assertIn("guest_token", res.data)
@@ -195,7 +199,10 @@ class HybridAuthContractTests(ApiTestCase):
         jwt_client = self.fresh_client()
         self.api_login("buyer", client=jwt_client)
         res = jwt_client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="hybrid-jwt-checkout",
         )
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Cart not found")

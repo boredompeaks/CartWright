@@ -41,7 +41,7 @@ from common.testing import (
 from config.settings import _env_int
 from orders.models import Order
 from products.admin import ProductAdmin
-from products.models import StockMovement, StockReservation, products
+from products.models import Product, StockMovement, StockReservation
 from products.serializers import ProductSerializer
 
 # 1x1 transparent PNG so ImageField can hold a real thumbnail
@@ -235,7 +235,7 @@ class ProductListFilterTests(ApiTestCase):
         from django.utils import timezone
 
         fixed = timezone.make_aware(timezone.datetime(2026, 1, 1, 12, 0, 0))
-        products.objects.update(
+        Product.objects.update(
             created_at=fixed
         )  # identical timestamps -> id must break ties
         res = self.client.get("/api/products/")
@@ -243,6 +243,51 @@ class ProductListFilterTests(ApiTestCase):
             [row["id"] for row in res.data["results"]],
             sorted([row["id"] for row in res.data["results"]], reverse=True),
         )
+
+
+@tag("products")
+class CatalogueExplicitOrderingTieTests(ApiTestCase):
+    """#118: explicit ordering ties must resolve by a direction-matched pk."""
+
+    def setUp(self):
+        self.staff = self.make_staff()
+        self.p1 = self.make_product(name="Tie Product", price="100.00")
+        self.p2 = self.make_product(name="Tie Product", price="100.00")
+        self.p3 = self.make_product(name="Tie Product", price="100.00")
+        self.p4 = self.make_product(name="Tie Product", price="100.00")
+        self.p5 = self.make_product(name="Tie Product", price="100.00")
+        fixed = timezone.make_aware(timezone.datetime(2026, 1, 1, 12, 0, 0))
+        Product.objects.update(created_at=fixed)
+        self.asc_ids = [self.p1.id, self.p2.id, self.p3.id, self.p4.id, self.p5.id]
+        self.desc_ids = [self.p5.id, self.p4.id, self.p3.id, self.p2.id, self.p1.id]
+
+    def _paged_ids(self, ordering):
+        ids, page = [], 1
+        while True:
+            params = {"page": page}
+            if ordering is not None:
+                params["ordering"] = ordering
+            res = self.client.get("/api/products/", params)
+            self.assertEqual(res.status_code, 200, res.data)
+            ids.extend(row["id"] for row in res.data["results"])
+            if not res.data["next_page"]:
+                return ids
+            page += 1
+
+    @override_settings(PRODUCTS_PAGE_SIZE=2)
+    def test_pages_partition_tied_rows_by_direction_matched_pk(self):
+        cases = {
+            "price": self.asc_ids,
+            "-price": self.desc_ids,
+            "name": self.asc_ids,
+            "-name": self.desc_ids,
+            "created_at": self.asc_ids,
+            "-created_at": self.desc_ids,
+            None: self.desc_ids,
+        }
+        for ordering, expected in cases.items():
+            with self.subTest(ordering=ordering):
+                self.assertEqual(self._paged_ids(ordering), expected)
 
 
 @tag("products")
@@ -275,13 +320,13 @@ class SlugGenerationTests(ApiTestCase):
 
     def test_over_long_name_collision_against_a_stored_row(self):
         self.make_product(name="x" * 100)
-        candidate = products(name="x" * 150)
+        candidate = Product(name="x" * 150)
         candidates = candidate._slug_candidates()
         next(candidates)
         self.assertEqual(next(candidates), "x" * 98 + "-2")
 
     def test_long_name_without_collision_truncated_to_slug_max_length(self):
-        candidate = products(name="x" * 150)
+        candidate = Product(name="x" * 150)
         generated = next(candidate._slug_candidates())
         self.assertEqual(generated, "x" * 100)
         self.assertEqual(len(generated), 100)
@@ -296,7 +341,7 @@ class SlugGenerationTests(ApiTestCase):
         self.assertEqual(len(product.slug), 100)
         # Re-read through the database: the risk this guards is a value the COLUMN rejects, so the
         # pin has to be about what the column accepted.
-        stored = products.objects.get(pk=product.pk).slug
+        stored = Product.objects.get(pk=product.pk).slug
         self.assertEqual(stored, "12" * 50)
 
     def test_storable_widening_name_collision_lands_inside_the_slug_column(self):
@@ -307,11 +352,11 @@ class SlugGenerationTests(ApiTestCase):
         self.assertNotEqual(second.slug, "12" * 50)
 
     def test_one_over_the_bound_generation_loses_exactly_one_character(self):
-        candidate = products(name="z" * 101)
+        candidate = Product(name="z" * 101)
         self.assertEqual(next(candidate._slug_candidates()), "z" * 100)
 
     def test_slug_max_length_declaration_is_pinned(self):
-        self.assertEqual(products._meta.get_field("slug").max_length, 100)
+        self.assertEqual(Product._meta.get_field("slug").max_length, 100)
 
     def test_slug_at_the_bound_is_left_whole(self):
         self.assertEqual(self.make_product(name="y" * 99).slug, "y" * 99)
@@ -324,7 +369,7 @@ class SlugGenerationTests(ApiTestCase):
         self.assertEqual(first.slug, "o" * 100)
         self.assertEqual(second.slug, "o" * 98 + "-2")
         self.assertNotEqual(first.slug, second.slug)
-        third = products(name="o" * 120 + "cc")
+        third = Product(name="o" * 120 + "cc")
         candidates = third._slug_candidates()
         next(candidates)
         next(candidates)
@@ -343,18 +388,18 @@ class SlugGenerationTests(ApiTestCase):
         self.assertEqual(len(slugs[-1]), 100)
         for slug in slugs:
             self.assertLessEqual(len(slug), 100)
-        self.assertEqual(products.objects.filter(slug__in=slugs).count(), 12)
+        self.assertEqual(Product.objects.filter(slug__in=slugs).count(), 12)
 
     def test_empty_and_punctuation_names_use_the_fallback(self):
         self.assertEqual(self.make_product(name="").slug, "product")
         self.assertEqual(self.make_product(name="###").slug, "product-2")
-        candidates = products(name="!" * 150)._slug_candidates()
+        candidates = Product(name="!" * 150)._slug_candidates()
         next(candidates)
         next(candidates)
         self.assertEqual(next(candidates), "product-3")
 
     def test_non_slug_integrity_error_propagates(self):
-        candidate = products(
+        candidate = Product(
             name="Rose Water",
             description="d",
             price="10.00",
@@ -362,8 +407,9 @@ class SlugGenerationTests(ApiTestCase):
             stock=1,
             category="Floral",
         )
-        with patch(
-            "django.db.models.Model.save",
+        with patch.object(
+            models.Model,
+            "save",
             side_effect=IntegrityError("some other constraint"),
         ):
             with self.assertRaises(IntegrityError):
@@ -371,8 +417,9 @@ class SlugGenerationTests(ApiTestCase):
 
     def test_explicit_slug_preserved_on_resave(self):
         product = self.make_product(name="Rose Water", slug="custom-slug")
-        product.stock = 5
-        product.save()
+        variant = product.variants.get()
+        variant.stock = 5
+        variant.save(update_fields=["stock"])
         product.refresh_from_db()
         self.assertEqual(product.slug, "custom-slug")
         product.name = "Renamed Product"
@@ -398,7 +445,7 @@ class SlugGenerationRaceTests(TransactionTestCase):
             close_old_connections()
             try:
                 barrier.wait()
-                products.objects.create(
+                Product.objects.create(
                     name=name,
                     description="d",
                     price="10.00",
@@ -419,8 +466,8 @@ class SlugGenerationRaceTests(TransactionTestCase):
 
         if connection.vendor == "postgresql":
             self.assertEqual(errors, [])
-            self.assertEqual(products.objects.count(), 2)
-            slugs = set(products.objects.values_list("slug", flat=True))
+            self.assertEqual(Product.objects.count(), 2)
+            slugs = set(Product.objects.values_list("slug", flat=True))
             self.assertEqual(len(slugs), 2)
         else:
             # SQLite serialises writes: a genuinely concurrent insert is refused with OperationalError, the
@@ -498,7 +545,10 @@ class ProductWritePermissionTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.product.refresh_from_db()
-        self.assertEqual(self.product.price, Decimal("111.00"))
+        # Post-flip: the submitted price lands on the sole variant row;
+        # the legacy column is frozen at its creation value.
+        self.assertEqual(self.product.variants.get().price, Decimal("111.00"))
+        self.assertEqual(self.product.price, Decimal("499.99"))
 
     def test_delete_requires_staff(self):
         self._forbidden_for_anon_and_customer("DELETE")
@@ -534,6 +584,117 @@ class ProductWritePermissionTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("price", res.data["details"])
+
+
+@tag("products")
+class ProductPricePatchAmbiguityTests(ApiTestCase):
+    """#187 F3: a product-level price routes to the sole active variant
+    only; when that resolution is ambiguous/absent it must refuse 400
+    instead of silently returning 200 with the price unchanged."""
+
+    def setUp(self):
+        self.staff = self.make_staff()
+        self.api_login("staff")
+
+    def _variant_prices(self, product):
+        return {
+            variant.name: variant.price for variant in product.variants.order_by("name")
+        }
+
+    def test_multi_active_price_patch_is_400_and_writes_nothing(self):
+        product = self.make_product(name="Ambiguous Rose", price="30.00", stock=10)
+        self.make_variant(product=product, name="Second", price="20.00", stock=5)
+        res = self.client.patch(
+            f"/api/products/{product.slug}/",
+            {"name": "Should Not Apply", "price": "111.00"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("price", res.data["details"])
+        product.refresh_from_db()
+        self.assertEqual(product.name, "Ambiguous Rose")
+        self.assertEqual(product.price, Decimal("30.00"))
+        self.assertEqual(
+            self._variant_prices(product),
+            {"Default": Decimal("30.00"), "Second": Decimal("20.00")},
+        )
+
+    def test_zero_active_price_patch_is_400_and_writes_nothing(self):
+        product = self.make_product(name="Retired Rose", price="30.00", stock=10)
+        product.variants.update(is_active=False)
+        res = self.client.patch(
+            f"/api/products/{product.slug}/",
+            {"name": "Should Not Apply", "price": "111.00"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("price", res.data["details"])
+        product.refresh_from_db()
+        self.assertEqual(product.name, "Retired Rose")
+        self.assertEqual(product.price, Decimal("30.00"))
+        self.assertEqual(self._variant_prices(product), {"Default": Decimal("30.00")})
+
+    def test_exactly_one_active_price_patch_applies_and_retired_is_untouched(self):
+        product = self.make_product(name="Sole Rose", price="30.00", stock=10)
+        self.make_variant(
+            product=product,
+            name="Retired",
+            price="20.00",
+            stock=5,
+            is_active=False,
+        )
+        res = self.client.patch(
+            f"/api/products/{product.slug}/", {"price": "111.00"}, format="json"
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["price"], "111.00")
+        product.refresh_from_db()
+        self.assertEqual(product.price, Decimal("30.00"))
+        self.assertEqual(
+            self._variant_prices(product),
+            {"Default": Decimal("111.00"), "Retired": Decimal("20.00")},
+        )
+
+    def test_variants_payload_wins_over_product_price(self):
+        # Preserved pre-#187 behaviour: a submitted variants set carries
+        # its own prices and wins over the product-level price field.
+        product = self.make_product(name="Both Rose", price="30.00", stock=10)
+        self.make_variant(product=product, name="Second", price="20.00", stock=5)
+        res = self.client.patch(
+            f"/api/products/{product.slug}/",
+            {
+                "price": "111.00",
+                "variants": [
+                    {"name": "Default", "price": "30.00", "stock": 10},
+                    {"name": "Second", "price": "20.00", "stock": 5},
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        product.refresh_from_db()
+        self.assertEqual(product.price, Decimal("30.00"))
+        self.assertEqual(
+            self._variant_prices(product),
+            {"Default": Decimal("30.00"), "Second": Decimal("20.00")},
+        )
+
+    def test_no_price_patch_on_multi_active_product_still_applies(self):
+        product = self.make_product(name="Multi Rose", price="30.00", stock=10)
+        self.make_variant(product=product, name="Second", price="20.00", stock=5)
+        res = self.client.patch(
+            f"/api/products/{product.slug}/",
+            {"description": "Edited without a price."},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        product.refresh_from_db()
+        self.assertEqual(product.description, "Edited without a price.")
+        self.assertEqual(product.price, Decimal("30.00"))
+        self.assertEqual(
+            self._variant_prices(product),
+            {"Default": Decimal("30.00"), "Second": Decimal("20.00")},
+        )
 
 
 @tag("products")
@@ -580,7 +741,7 @@ class AdjustStockTests(ApiTestCase):
         self.admin = User.objects.create_superuser(
             "invadmin", "inv@example.com", "inv-pass-123"
         )
-        self.product = products.objects.create(
+        self.product = Product.objects.create(
             name="Test oudh",
             description="test",
             price="1000.00",
@@ -614,7 +775,7 @@ class AdjustStockTests(ApiTestCase):
 
     def test_adjust_stock_re_reads_the_locked_row(self):
         """adjust_stock runs under atomic + select_for_update, so it must gate on the row's current value, not the instance's stale snapshot."""
-        products.objects.filter(pk=self.product.pk).update(stock=50)
+        Product.objects.filter(pk=self.product.pk).update(stock=50)
         self.product.adjust_stock(self.admin, -5, StockMovement.Reason.CORRECTION)
         self.product.refresh_from_db()
         self.assertEqual(self.product.stock, 45)
@@ -645,7 +806,7 @@ class InventoryAdjustApiTests(ApiTestCase):
     URL = "/api/products/inventory/adjustments/"
 
     def setUp(self):
-        self.product = products.objects.create(
+        self.product = Product.objects.create(
             name="Test oudh",
             description="test",
             price="1000.00",
@@ -863,7 +1024,7 @@ class ProductAdminTests(ApiTestCase):
         self.assertTrue(
             self.client.login(username="padmin", password="S3cure-Passphrase!")
         )
-        self.with_image = products.objects.create(
+        self.with_image = Product.objects.create(
             name="Imaged Rose",
             description="d",
             price="50.00",
@@ -872,7 +1033,7 @@ class ProductAdminTests(ApiTestCase):
             category="Floral",
             image=SimpleUploadedFile("rose.png", TINY_PNG, content_type="image/png"),
         )
-        self.plain = products.objects.create(
+        self.plain = Product.objects.create(
             name="Plain Oud",
             description="d",
             price="60.00",
@@ -888,10 +1049,10 @@ class ProductAdminTests(ApiTestCase):
             "select_across": "0",
         }
         payload.update(extra or {})
-        return self.client.post("/admin/products/products/", payload, follow=True)
+        return self.client.post("/admin/products/product/", payload, follow=True)
 
     def test_changelist_renders_thumb_and_stock_flag_branches(self):
-        res = self.client.get("/admin/products/products/")
+        res = self.client.get("/admin/products/product/")
         self.assertEqual(res.status_code, 200)
         self.assertContains(res, self.with_image.name)
         self.assertContains(res, "out of stock")
@@ -899,21 +1060,25 @@ class ProductAdminTests(ApiTestCase):
         self.assertContains(res, "rose_")
 
     def test_changelist_renders_inline_stock_next_to_price(self):
-        self.assertIn("stock", ProductAdmin.list_editable)
-        res = self.client.get("/admin/products/products/")
+        # Post-flip: neither legacy column is inline-editable any more —
+        # stock rides adjust_stock, price the variant rows.
+        self.assertEqual(ProductAdmin.list_editable, ())
+        res = self.client.get("/admin/products/product/")
         self.assertEqual(res.status_code, 200)
-        self.assertContains(res, 'name="form-0-price"')
-        self.assertContains(res, 'name="form-0-stock"')
-        self.assertContains(res, 'class="field-stock"')
+        self.assertNotContains(res, 'name="form-0-price"')
+        self.assertNotContains(res, 'name="form-0-stock"')
 
     def test_changelist_bulk_save_of_price_leaves_stock_ledger_free(self):
-        res = self.client.get("/admin/products/products/")
+        # Post-flip there is no inline price/stock surface to tamper with:
+        # a bulk POST naming the legacy columns changes neither, and
+        # writes no ledger row.
+        res = self.client.get("/admin/products/product/")
         management = dict(
             re.findall(r'name="(form-[A-Z_]+)" value="([^"]*)"', res.content.decode())
         )
 
         res = self.client.post(
-            "/admin/products/products/",
+            "/admin/products/product/",
             {
                 **management,
                 "form-TOTAL_FORMS": "1",
@@ -927,22 +1092,22 @@ class ProductAdminTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 200)
         self.plain.refresh_from_db()
-        self.assertEqual(self.plain.price, Decimal("77.00"))
+        self.assertEqual(self.plain.price, Decimal("60.00"))
         self.assertEqual(self.plain.stock, 3)
         self.assertEqual(StockMovement.objects.count(), 0)
 
     def test_change_page_stock_is_display_only_add_page_keeps_input(self):
         """The change page's stock input was a live ledger-free mutation path; it is read-only once the row exists, while the add page keeps the input for the opening balance."""
-        res = self.client.get(f"/admin/products/products/{self.plain.id}/change/")
+        res = self.client.get(f"/admin/products/product/{self.plain.id}/change/")
         self.assertEqual(res.status_code, 200)
         self.assertNotContains(res, 'name="stock"')
-        res = self.client.get("/admin/products/products/add/")
+        res = self.client.get("/admin/products/product/add/")
         self.assertEqual(res.status_code, 200)
         self.assertContains(res, 'name="stock"')
 
     def test_change_form_save_ignores_tampered_stock(self):
         res = self.client.post(
-            f"/admin/products/products/{self.plain.id}/change/",
+            f"/admin/products/product/{self.plain.id}/change/",
             {
                 "name": "Plain Oud",
                 "category": "Oriental",
@@ -966,7 +1131,7 @@ class ProductAdminTests(ApiTestCase):
             None, 7, StockMovement.Reason.RESTOCK, "initial fill"
         )
 
-        res = self.client.get(f"/admin/products/products/{self.with_image.id}/change/")
+        res = self.client.get(f"/admin/products/product/{self.with_image.id}/change/")
         self.assertEqual(res.status_code, 200)
         self.assertContains(res, "Inventory history (all mutations)")
         self.assertContains(res, "rose_")
@@ -974,7 +1139,7 @@ class ProductAdminTests(ApiTestCase):
             res, "Imaged Rose: +7 (restock)"
         )  # movement __str__ in the inline
 
-        res = self.client.get(f"/admin/products/products/{self.plain.id}/change/")
+        res = self.client.get(f"/admin/products/product/{self.plain.id}/change/")
         self.assertEqual(res.status_code, 200)
         self.assertContains(res, "No image uploaded.")
 
@@ -1087,7 +1252,7 @@ class ProductFreeShippingFlagTests(ApiTestCase):
         client = self._staff_client("flag-editor", ROLE_CATALOGUE)
 
         res = client.post(
-            f"/admin/products/products/{self.product.id}/change/",
+            f"/admin/products/product/{self.product.id}/change/",
             self._change_payload(free_shipping="on"),
             follow=True,
         )
@@ -1099,12 +1264,12 @@ class ProductFreeShippingFlagTests(ApiTestCase):
     def test_role_without_products_write_cannot_edit_the_flag(self):
         client = self._staff_client("flag-viewer", ROLE_SUPPORT)
 
-        res = client.get(f"/admin/products/products/{self.product.id}/change/")
+        res = client.get(f"/admin/products/product/{self.product.id}/change/")
         self.assertEqual(res.status_code, 200)
         self.assertNotContains(res, 'name="free_shipping"')
 
         res = client.post(
-            f"/admin/products/products/{self.product.id}/change/",
+            f"/admin/products/product/{self.product.id}/change/",
             self._change_payload(free_shipping="on"),
         )
         self.assertEqual(res.status_code, 403)
@@ -1132,8 +1297,16 @@ EXPECTED_PRODUCT_FIELDS = [
 # public payload: is_active is delist state (a bare flag would leak existence),
 # no storefront badge consumes free_shipping, and safety stock is internal
 # inventory policy.
-SERIALIZER_EXCLUDED_FIELDS = {"is_active", "free_shipping", "safety_stock"}
-# task: T-20261120-009 — fields derived from ProductVariant, not columns on products.
+SERIALIZER_EXCLUDED_FIELDS = {
+    "is_active",
+    "free_shipping",
+    "safety_stock",
+    # Parcel-booking weight (shipping seam): warehouse data, not catalogue copy.
+    "weight_grams",
+    # Back-in-stock episode counter (#241): internal notification state.
+    "restock_cycle",
+}
+# task: T-20261120-009 — fields derived from ProductVariant, not columns on Product.
 SERIALIZER_DERIVED_FIELDS = {"price", "stock", "in_stock", "variant_count", "variants"}
 
 
@@ -1257,7 +1430,7 @@ class ProductCapabilityGateRoleTests(ApiTestCase):
         res = client.post("/api/products/", self._write_payload("Sneak"), format="json")
         self.assertEqual(res.status_code, 403, res.data)
         self.assertEqual(res.data["error"], "Administrator access is required.")
-        self.assertFalse(products.objects.filter(name="Sneak").exists())
+        self.assertFalse(Product.objects.filter(name="Sneak").exists())
 
     def test_customer_write_is_denied(self):
         client = self._writer_client(self.customer)
@@ -1273,7 +1446,7 @@ class ProductCapabilityGateRoleTests(ApiTestCase):
             "/api/products/", self._write_payload("Blocked"), format="json"
         )
         self.assertEqual(res.status_code, 403, res.data)
-        self.assertFalse(products.objects.filter(name="Blocked").exists())
+        self.assertFalse(Product.objects.filter(name="Blocked").exists())
 
     def test_writes_follow_the_role_map(self):
         for role, user in self.role_users.items():
@@ -1287,11 +1460,11 @@ class ProductCapabilityGateRoleTests(ApiTestCase):
                 if role in (ROLE_CATALOGUE, ROLE_ADMIN):
                     self.assertEqual(res.status_code, 201, res.data)
                     self.assertTrue(
-                        products.objects.filter(name="Role Gate Rose").exists()
+                        Product.objects.filter(name="Role Gate Rose").exists()
                     )
                 else:
                     self.assertEqual(res.status_code, 403, res.data)
-                products.objects.filter(name="Role Gate Rose").delete()
+                Product.objects.filter(name="Role Gate Rose").delete()
 
     def test_catalogue_role_full_write_lifecycle_on_detail(self):
         client = self._writer_client(self.role_users[ROLE_CATALOGUE])
@@ -1305,7 +1478,7 @@ class ProductCapabilityGateRoleTests(ApiTestCase):
         self.assertEqual(self.product.description, "Catalogue-edited.")
         res = client.delete(f"/api/products/{self.product.slug}/")
         self.assertEqual(res.status_code, 204)
-        self.assertFalse(products.objects.filter(pk=self.product.pk).exists())
+        self.assertFalse(Product.objects.filter(pk=self.product.pk).exists())
 
     def test_non_granting_role_cannot_edit_or_delete(self):
         client = self._writer_client(self.role_users[ROLE_SUPPORT])
@@ -1315,7 +1488,7 @@ class ProductCapabilityGateRoleTests(ApiTestCase):
         self.assertEqual(res.status_code, 403, res.data)
         res = client.delete(f"/api/products/{self.product.slug}/")
         self.assertEqual(res.status_code, 403, res.data)
-        self.assertTrue(products.objects.filter(pk=self.product.pk).exists())
+        self.assertTrue(Product.objects.filter(pk=self.product.pk).exists())
 
 
 @tag("products")
@@ -1327,7 +1500,7 @@ class ProductSerializerFieldsTests(ApiTestCase):
 
     def test_whitelist_covers_every_field_or_declares_its_exclusion(self):
         """The explicit list must equal what __all__ exposed minus the columns a written decision excludes; a new model column must force a conscious decision, never auto-leak."""
-        concrete = {field.name for field in products._meta.concrete_fields}
+        concrete = {field.name for field in Product._meta.concrete_fields}
         expected = concrete.difference(SERIALIZER_EXCLUDED_FIELDS)
         self.assertEqual(
             set(ProductSerializer.Meta.fields),
@@ -1377,7 +1550,7 @@ class ProductVariantDerivedReadTests(ApiTestCase):
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(res.data.get("stock"), 4)
         self.assertEqual(res.data.get("price"), "12.34")
-        product = products.objects.get(name="Legacy Rose")
+        product = Product.objects.get(name="Legacy Rose")
         self.assertEqual(product.variants.count(), 1)
         variant = product.variants.get()
         self.assertEqual(variant.name, "Default")
@@ -1385,24 +1558,34 @@ class ProductVariantDerivedReadTests(ApiTestCase):
         self.assertEqual(variant.stock, 4)
         self.assertTrue(variant.sku)
 
-    def test_a_single_variant_takes_the_legacy_price_and_stock_on_save(self):
+    def test_a_single_variant_ignores_legacy_writes_post_flip(self):
+        # #108/#130 slice E: the legacy columns are frozen once variants
+        # exist — no write-back sync, and a direct mutation is refused.
         product = self.make_product(name="Bridge Rose", price="10.00", stock=10)
 
         product.price = Decimal("7.00")
         product.stock = 4
-        product.save()
+        with self.assertRaises(ValueError):
+            product.save()
+        product.refresh_from_db()
         variant = product.variants.get()
-        self.assertEqual(variant.price, Decimal("7.00"))
-        self.assertEqual(variant.stock, 4)
+        self.assertEqual(variant.price, Decimal("10.00"))
+        self.assertEqual(variant.stock, 10)
+        self.assertEqual(product.price, Decimal("10.00"))
+        self.assertEqual(product.stock, 10)
 
-        product.stock = 2
-        product.save(update_fields=["stock"])
+        with self.assertRaises(ValueError):
+            product.stock = 2
+            product.save(update_fields=["stock"])
         variant.refresh_from_db()
-        self.assertEqual(variant.stock, 2)
+        self.assertEqual(variant.stock, 10)
 
+        # Variant writes are the live path and still work.
+        variant.stock = 2
+        variant.save(update_fields=["stock"])
         res = self.client.get(f"/api/products/{product.slug}/")
         self.assertEqual(res.status_code, 200, res.data)
-        self.assertEqual(res.data.get("price"), "7.00")
+        self.assertEqual(res.data.get("price"), "10.00")
         self.assertEqual(res.data.get("stock"), 2)
 
     def test_a_multi_variant_product_save_leaves_the_variant_rows_alone(self):
@@ -1413,7 +1596,8 @@ class ProductVariantDerivedReadTests(ApiTestCase):
 
         product.price = Decimal("99.00")
         product.stock = 3
-        product.save()
+        with self.assertRaises(ValueError):
+            product.save()
 
         first = product.variants.get(name="Default")
         self.assertEqual(first.price, Decimal("10.00"))
@@ -1486,7 +1670,7 @@ class ProductStockEditLedgerGuardTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(res.data["stock"], 42)
-        created = products.objects.get(slug="opening-balance")
+        created = Product.objects.get(slug="opening-balance")
         self.assertEqual(created.stock, 42)
         self.assertEqual(StockMovement.objects.count(), 0)
 
@@ -1499,7 +1683,10 @@ class ProductStockEditLedgerGuardTests(ApiTestCase):
             self.staff, 5, StockMovement.Reason.RESTOCK, "sanctioned path"
         )
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 15)
+        # Post-flip the adjustment lands on the sole variant; the legacy
+        # column stays frozen at its creation value.
+        self.assertEqual(self.product.variants.get().stock, 15)
+        self.assertEqual(self.product.stock, 10)
         movement = StockMovement.objects.get()
         self.assertEqual(movement.delta, 5)
         self.assertEqual(movement.stock_after, 15)
@@ -1518,28 +1705,28 @@ class ProductCatalogIndexSchemaTests(ApiTestCase):
 
     def test_meta_declares_the_category_index(self):
         self.assertEqual(
-            {tuple(index.fields) for index in products._meta.indexes},
+            {tuple(index.fields) for index in Product._meta.indexes},
             {("category",)},
         )
 
     def test_category_index_exists_at_db_level(self):
         covering = [
             info
-            for info in self._table_constraints(products).values()
+            for info in self._table_constraints(Product).values()
             if info["index"] and info["columns"] == ["category"]
         ]
-        self.assertTrue(covering, "no index on products.category")
+        self.assertTrue(covering, "no index on Product.category")
 
     def test_slug_stays_satisfied_by_its_unique_constraint(self):
         """unique=True on slug already implies the lookup index the spec asks for; the one non-unique covering index a correct schema may carry is the engine's varchar_pattern_ops LIKE index."""
-        covering = covering_indexes(products, "slug")
+        covering = covering_indexes(Product, "slug")
         self.assertTrue(covering, "no constraint on slug at all")
         self.assertTrue(
             any(info["unique"] for info in covering.values()),
             f"slug has no unique covering constraint: {covering}",
         )
         self.assertEqual(
-            redundant_covering_indexes(products, "slug"),
+            redundant_covering_indexes(Product, "slug"),
             {},
             "slug grew a non-unique duplicate index",
         )
@@ -1547,7 +1734,7 @@ class ProductCatalogIndexSchemaTests(ApiTestCase):
 
 @tag("products")
 class StockReservationModelTests(ApiTestCase):
-    """Schema core only: the lifecycle writers arrive later; on-hand inventory stays products.stock, while reservations track the checkout-time claims."""
+    """Schema core only: the lifecycle writers arrive later; on-hand inventory stays Product.stock, while reservations track the checkout-time claims."""
 
     def setUp(self):
         self.owner = self.make_user(username="reserver")
@@ -1566,13 +1753,13 @@ class StockReservationModelTests(ApiTestCase):
         )
 
     def make_reservation(self, order=None, product=None, **overrides):
-        fields = dict(
-            product=product or self.product,
-            order=order or self.make_order(),
-            owner=self.owner,
-            quantity=1,
-            expires_at=timezone.now() + timedelta(seconds=900),
-        )
+        fields = {
+            "product": product or self.product,
+            "order": order or self.make_order(),
+            "owner": self.owner,
+            "quantity": 1,
+            "expires_at": timezone.now() + timedelta(seconds=900),
+        }
         fields.update(overrides)
         return StockReservation.objects.create(**fields)
 
@@ -1635,7 +1822,7 @@ class StockReservationModelTests(ApiTestCase):
         product_field = StockReservation._meta.get_field("product")
         order_field = StockReservation._meta.get_field("order")
         owner_field = StockReservation._meta.get_field("owner")
-        self.assertIs(product_field.related_model, products)
+        self.assertIs(product_field.related_model, Product)
         self.assertIs(order_field.related_model, Order)
         self.assertIs(owner_field.related_model, User)
         for field in (product_field, order_field, owner_field):
@@ -1674,6 +1861,29 @@ class StockReservationModelTests(ApiTestCase):
             f"no unique constraint on (order, product): {pair_constraints}",
         )
 
+    def test_two_variants_hold_independent_reservations_on_one_order(self):
+        order = self.make_order()
+        variant_a = self.product.variants.get()
+        variant_b = self.make_variant(
+            product=self.product,
+            name="Large",
+            sku="SR-LARGE",
+            price="20.00",
+            stock=5,
+        )
+        self.make_reservation(order=order, variant=variant_a, quantity=2)
+        self.make_reservation(order=order, variant=variant_b, quantity=1)
+        self.assertEqual(
+            sorted(
+                (hold.variant_id, hold.quantity)
+                for hold in order.stock_reservations.all()
+            ),
+            [(variant_a.id, 2), (variant_b.id, 1)],
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                self.make_reservation(order=order, variant=variant_b, quantity=1)
+
     def test_different_orders_hold_independent_reservations_on_one_product(self):
         first = self.make_reservation(quantity=1)
         second = self.make_reservation(quantity=3)
@@ -1707,15 +1917,18 @@ class StockReservationModelTests(ApiTestCase):
 
     def test_quantity_shares_the_stock_column_type(self):
         field = StockReservation._meta.get_field("quantity")
-        self.assertIs(type(field), type(products._meta.get_field("stock")))
+        self.assertIs(type(field), type(Product._meta.get_field("stock")))
         reservation = self.make_reservation(quantity=999_999)
         reservation.refresh_from_db()
         self.assertEqual(reservation.quantity, 999_999)
 
     def test_meta_pins_the_unique_constraint_and_expiry_index(self):
-        self.assertIn(
-            "uniq_order_product_reservation",
+        self.assertEqual(
             {constraint.name for constraint in StockReservation._meta.constraints},
+            {
+                "uniq_order_product_reservation_legacy",
+                "uniq_order_product_reservation_variant",
+            },
         )
         self.assertEqual(
             {tuple(index.fields) for index in StockReservation._meta.indexes},
@@ -1777,7 +1990,7 @@ class ImageUploadSizeCapTests(ApiTestCase):
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("image", res.data["details"])
         self.assertIn("maximum upload size", res.data["details"]["image"][0])
-        self.assertFalse(products.objects.filter(name="Too Big").exists())
+        self.assertFalse(Product.objects.filter(name="Too Big").exists())
 
     def test_boundary_api_upload_passes(self):
         payload = {
@@ -1793,7 +2006,7 @@ class ImageUploadSizeCapTests(ApiTestCase):
         }
         res = self.client.post("/api/products/", payload, format="multipart")
         self.assertEqual(res.status_code, 201, res.data)
-        self.assertTrue(products.objects.filter(name="Exactly At Cap").exists())
+        self.assertTrue(Product.objects.filter(name="Exactly At Cap").exists())
 
     def test_no_image_payload_still_passes(self):
         payload = {
@@ -1833,7 +2046,7 @@ class ImageUploadSizeCapTests(ApiTestCase):
         admin_client = self.client_class()
         admin_client.force_login(self.staff)
         res = admin_client.post(
-            f"/admin/products/products/{product.id}/change/",
+            f"/admin/products/product/{product.id}/change/",
             {
                 "name": "Admin Rose",
                 "description": "d",

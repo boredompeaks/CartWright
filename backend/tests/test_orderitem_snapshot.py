@@ -81,16 +81,18 @@ class OrderItemSnapshotTests(ApiTestCase):
 
         staff = self._staff_client()
         res = staff.delete(f"/api/products/{self.product.slug}/")
-        self.assertEqual(res.status_code, 204, res.data)
+        # Post-flip the line's variant FK is PROTECT, so the delete is
+        # refused (delist instead) and the snapshot survives untouched.
+        self.assertEqual(res.status_code, 409, res.data)
 
         item.refresh_from_db()
-        self.assertIsNone(item.product)
+        self.assertEqual(item.product_id, self.product.id)
         self.assertEqual(item.sku, "")
         self.assertEqual(item.variant_name, "Oud Royale")
 
         res = self.client.get("/api/orders/")
         row = res.data["results"][0]["items"][0]
-        self.assertEqual(row["product"], None)
+        self.assertEqual(row["product"], self.product.id)
         self.assertEqual(row["sku"], "")
         self.assertEqual(row["variant_name"], "Oud Royale")
 

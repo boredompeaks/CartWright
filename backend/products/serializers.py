@@ -1,10 +1,13 @@
+from django.db.models import F
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
 from common.money import quantize_money
 from common.permissions import user_has_capability
 
-from .models import ProductVariant, StockMovement, products
+from .models import Product, ProductVariant, StockMovement
 
 
 # task: T-20261120-009 — products may not import orders.serializers.MoneyField
@@ -54,7 +57,7 @@ class ProductSerializer(serializers.ModelSerializer):
     variants = serializers.SerializerMethodField()
 
     class Meta:
-        model = products
+        model = Product
         fields = [
             "id",
             "name",
@@ -85,6 +88,7 @@ class ProductSerializer(serializers.ModelSerializer):
             return variants
         return [variant for variant in variants if variant.is_active]
 
+    @extend_schema_field({"type": "string", "nullable": True})
     def get_price(self, obj):
         if not self._has_variant_rows(obj):
             return _money_string(obj.price)
@@ -92,17 +96,21 @@ class ProductSerializer(serializers.ModelSerializer):
         prices = [price for price in prices if price is not None]
         return _money_string(min(prices)) if prices else None
 
+    @extend_schema_field(OpenApiTypes.INT)
     def get_stock(self, obj):
         if not self._has_variant_rows(obj):
             return obj.stock
         return sum(variant.stock for variant in self._active_variants(obj))
 
+    @extend_schema_field(OpenApiTypes.BOOL)
     def get_in_stock(self, obj):
         return self.get_stock(obj) > 0
 
+    @extend_schema_field(OpenApiTypes.INT)
     def get_variant_count(self, obj):
         return len(self._visible_variants(obj))
 
+    @extend_schema_field(_ProductVariantSerializer(many=True))
     def get_variants(self, obj):
         return _ProductVariantSerializer(self._visible_variants(obj), many=True).data
 
@@ -119,7 +127,7 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
     variants = _ProductVariantSerializer(many=True, required=False, allow_empty=False)
 
     class Meta:
-        model = products
+        model = Product
         fields = [
             "id",
             "name",
@@ -136,8 +144,12 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # A REST write of `stock` on an existing row would bypass the ledger, so
-        # updates expose it read-only; creation's opening balance stays writable.
+        # Post-flip (#108/#130) the legacy stock column is frozen on
+        # existing rows: a REST write of it would bypass the ledger, so
+        # updates expose it read-only (stock changes ride ``variants`` or
+        # the adjust endpoint). ``price`` stays writable but is routed to
+        # the sole variant in ``update`` — the frozen column never moves.
+        # Creation's opening balance stays writable for both.
         if self.instance is not None:
             self.fields["stock"].read_only = True
 
@@ -161,21 +173,95 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         return variants
 
     @staticmethod
-    def _requested_active_stock(variants):
+    def _requested_active_stock(variants, existing_by_name=None):
+        # An omitted ``stock`` on a name-matched existing variant means
+        # "unchanged" (a price-only edit), never zero: counting it as
+        # zero would ledger a phantom sellout in _replace_variants.
+        existing_by_name = existing_by_name or {}
+
+        def effective(payload):
+            if "stock" in payload:
+                return payload["stock"]
+            matched = existing_by_name.get(payload.get("name", "").strip().lower())
+            return matched.stock if matched is not None else 0
+
+        def effective_active(payload):
+            # An omitted ``is_active`` on a name-matched existing variant
+            # means "unchanged" too: the reconcile only assigns submitted
+            # fields, so a retained retired row stays retired. Defaulting
+            # it to active would count its stock as sellable here while
+            # the row never actually contributes.
+            if "is_active" in payload:
+                return payload["is_active"]
+            matched = existing_by_name.get(payload.get("name", "").strip().lower())
+            return matched.is_active if matched is not None else True
+
         return sum(
-            variant.get("stock", 0)
-            for variant in variants
-            if variant.get("is_active", True)
+            effective(variant) for variant in variants if effective_active(variant)
         )
 
     def validate(self, attrs):
         # task: T-20261206-001 — aggregate variant stock is the sellable
         # quantity, so changing it is an inventory adjustment, not a
-        # catalogue-metadata edit.
+        # catalogue-metadata edit. Post-flip the gate is PER VARIANT: a
+        # redistribution between variants at constant total still moves
+        # checkout sellable stock, so any active per-name stock change
+        # (add/remove/retire included) requires inventory.adjust.
         variants = attrs.get("variants")
+        # #187 F3: a submitted product-level price routes to the sole
+        # ACTIVE variant in update() (retired rows do not count; a
+        # variant-less product keeps the legacy column). When variant
+        # rows exist but the active count is not exactly one there is
+        # no unambiguous destination, so refuse here — before any
+        # write — instead of returning 200 with the price unchanged.
+        # A submitted ``variants`` set carries its own prices and wins.
+        if (
+            self.instance is not None
+            and variants is None
+            and "price" in attrs
+            and self.instance.variants.filter(is_active=True).count() != 1
+            and self.instance.variants.exists()
+        ):
+            raise serializers.ValidationError(
+                {
+                    "price": (
+                        "Price can only be set directly when the product "
+                        "has exactly one active variant; set variant "
+                        "prices instead."
+                    )
+                }
+            )
         if self.instance is not None and variants is not None:
-            requested_stock = self._requested_active_stock(variants)
-            if requested_stock != self.instance.stock:
+            existing = {
+                variant.name.strip().lower(): variant
+                for variant in self.instance.variants.all()
+            }
+            current = {
+                name: variant.stock
+                for name, variant in existing.items()
+                if variant.is_active
+            }
+
+            def effective_stock(payload):
+                if "stock" in payload:
+                    return payload["stock"]
+                matched = existing.get(payload.get("name", "").strip().lower())
+                return matched.stock if matched is not None else 0
+
+            def effective_active(payload):
+                # Same resolution as _requested_active_stock: an omitted
+                # flag on a retained row preserves its current activation.
+                if "is_active" in payload:
+                    return payload["is_active"]
+                matched = existing.get(payload.get("name", "").strip().lower())
+                return matched.is_active if matched is not None else True
+
+            requested = {
+                variant.get("name", "").strip().lower(): effective_stock(variant)
+                for variant in variants
+                if effective_active(variant)
+            }
+            if requested != current:
                 request = self.context.get("request")
                 user = getattr(request, "user", None)
                 if not user_has_capability(user, "inventory.adjust"):
@@ -200,49 +286,198 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         variants = validated_data.pop("variants", None)
+        # Post-flip the legacy price column is frozen (the model guard
+        # refuses moving it on a variant product), so a submitted price
+        # is routed to the sole variant row instead of the column. A
+        # variant-less product keeps the legacy column write, and a
+        # submitted ``variants`` set (its own prices) wins over both.
+        price = validated_data.pop("price", None)
+        has_variants = instance.variants.exists()
+        if price is not None and not has_variants:
+            validated_data["price"] = price
         instance = super().update(instance, validated_data)
         if variants is not None:
             self._replace_variants(instance, variants)
+        elif has_variants and price is not None:
+            # Sole ACTIVE variant (retired rows may still exist and must
+            # not block the price write).
+            active = instance.variants.filter(is_active=True)
+            if active.count() == 1:
+                sole = active.get()
+                sole.price = price
+                sole.save(update_fields=["price"])
         return instance
 
-    def _replace_variants(self, product, variants, *, opening=False):
-        """Replace the set, then refresh the legacy columns as a write-through
-        cache so a later product-level save cannot resurrect a stale value.
+    def _mint_movement(self, product, *, variant, delta, stock_after):
+        request = self.context.get("request")
+        actor = getattr(request, "user", None)
+        StockMovement.objects.create(
+            product=product,
+            variant=variant,
+            delta=delta,
+            reason=StockMovement.Reason.CORRECTION,
+            note="catalogue variant replacement",
+            stock_after=stock_after,
+            created_by=actor if getattr(actor, "is_authenticated", False) else None,
+        )
 
-        An update's aggregate stock delta goes through ``adjust_stock`` so the
-        ledger and the inventory capability stay authoritative; creation is
-        the opening balance and stays ledger-exempt.
+    @staticmethod
+    def _active_contribution(stock, is_active):
+        return stock if is_active else 0
+
+    def _redistribution_plan(self, variants, existing, by_name):
+        """Per-variant active-contribution deltas for a constant-total edit.
+
+        Returns ``(ready, pending_new)``: ready rows are existing variants
+        (retained or dropped) whose contribution moved, mintable now;
+        ``pending_new`` maps a payload index to ``(delta, stock_after)``
+        for a variant the reconcile loop is about to create. A dropped
+        variant's ready movement references its row, so the reconcile
+        retires it instead of deleting it under the ledger.
         """
-        target_stock = self._requested_active_stock(variants)
+        ready = []
+        pending_new = {}
+        claimed_ids = set()
+        for index, payload in enumerate(variants):
+            key = (payload.get("name") or "").strip().lower()
+            target = by_name.get(key)
+            if target is not None and target.id not in claimed_ids:
+                claimed_ids.add(target.id)
+                new_stock = payload.get("stock", target.stock)
+                new_active = payload.get("is_active", target.is_active)
+                new_contrib = self._active_contribution(new_stock, new_active)
+                old_contrib = self._active_contribution(target.stock, target.is_active)
+                if new_contrib != old_contrib:
+                    ready.append((target, new_contrib - old_contrib, new_contrib))
+            else:
+                new_contrib = self._active_contribution(
+                    payload.get("stock", 0), payload.get("is_active", True)
+                )
+                if new_contrib:
+                    pending_new[index] = (new_contrib, new_contrib)
+        for old in existing:
+            if old.id in claimed_ids:
+                continue
+            old_contrib = self._active_contribution(old.stock, old.is_active)
+            if old_contrib:
+                ready.append((old, -old_contrib, 0))
+        return ready, pending_new
+
+    def _replace_variants(self, product, variants, *, opening=False):
+        """Replace the variant set. The legacy price/stock columns are NOT
+        refreshed (post-flip they are frozen; the replaced rows are the
+        authority), so no write-through cache remains.
+
+        An update whose aggregate stock moves lands one product-level
+        StockMovement (``variant`` NULL: the replacement churns variant
+        identities, and a movement must never point at a row about to be
+        deleted) with ``stock_after`` the new aggregate. A constant-total
+        redistribution instead lands one variant-keyed movement per
+        variant whose active contribution changed (#187-F4), so per-variant
+        sellable stock never moves silently; the capability gate in
+        ``validate`` already ran. Creation is the opening balance and
+        stays ledger-exempt.
+        """
+        # Lock the product row first (adjust_stock's product->variant
+        # order), then the existing variant rows (id order): the reconcile
+        # below writes absolute stocks for rows the payload names, and
+        # an unlocked read-modify-write could resurrect units a sale
+        # committed between the view's prefetch and this save. Omitted
+        # stocks resolve against these locked rows ("unchanged"). The
+        # product lock also serializes the variant-less legacy balance
+        # below, which no variant lock covers (#241 gate).
+        locked_product = None
+        if not opening:
+            locked_product = Product.objects.select_for_update().get(pk=product.pk)
+        existing = (
+            list(product.variants.select_for_update().order_by("id"))
+            if not opening
+            else list(product.variants.all())
+        )
+        by_name = {row.name.strip().lower(): row for row in existing}
+        target_stock = self._requested_active_stock(variants, by_name)
+        pending_new = {}
 
         if not opening:
-            delta = target_stock - product.stock
-            if delta:
-                # task: T-20261206-001 — never mutate sellable stock without
-                # the same capability and StockMovement row as the adjust
-                # endpoint. Run before replacing rows so the model's
-                # single-variant sync only touches rows about to be deleted.
-                request = self.context.get("request")
-                actor = getattr(request, "user", None)
-                product.adjust_stock(
-                    actor,
-                    delta,
-                    StockMovement.Reason.CORRECTION,
-                    "catalogue variant replacement",
-                )
-
-        product.variants.all().delete()
-        for payload in variants:
-            ProductVariant.objects.create(product=product, **payload)
-        active = [variant for variant in product.variants.all() if variant.is_active]
-        product.price = min(
-            (variant.price for variant in active if variant.price is not None),
-            default=product.price,
-        )
-        product.stock = target_stock
-        if opening:
-            products.objects.filter(pk=product.pk).update(
-                price=product.price, stock=product.stock
+            # A variant-less product's sellable balance is its legacy
+            # column; adding its first variant at the same quantity is
+            # not a restock and must not ledger a phantom delta.
+            current_stock = (
+                sum(row.stock for row in existing if row.is_active)
+                if existing
+                else locked_product.stock
             )
-        else:
-            products.objects.filter(pk=product.pk).update(price=product.price)
+            delta = target_stock - current_stock
+            if delta:
+                self._mint_movement(
+                    product, variant=None, delta=delta, stock_after=target_stock
+                )
+                if target_stock > 0 and current_stock <= 0:
+                    # New back-in-stock episode (#241): bump the cycle the
+                    # durable enqueue keys on, atomically (a variant-less
+                    # product holds no variant locks to serialize this).
+                    Product.objects.filter(pk=product.pk).update(
+                        restock_cycle=F("restock_cycle") + 1
+                    )
+                    product.refresh_from_db(fields=["restock_cycle"])
+                    Product.register_back_in_stock_release(product)
+                elif target_stock == 0 and current_stock > 0:
+                    Product._rearm_restock_notifications(product)
+            elif existing:
+                # Constant total: no product-level row (its delta would be
+                # zero), but every variant whose active contribution moved
+                # still ledgers its own signed delta. A variant-less
+                # product's first variant at the legacy quantity is a
+                # migration, not a redistribution, and ledgers nothing.
+                ready, pending_new = self._redistribution_plan(
+                    variants, existing, by_name
+                )
+                for row, move_delta, stock_after in ready:
+                    self._mint_movement(
+                        product,
+                        variant=row,
+                        delta=move_delta,
+                        stock_after=stock_after,
+                    )
+
+        # Reconcile by case-insensitive name IN PLACE: retained rows keep
+        # their identity, so cart lines (CASCADE) and order/movement
+        # references stay valid across a catalogue edit. Rows the
+        # submitted set drops are retired (is_active=False) when still
+        # referenced, deleted only when nothing points at them.
+        claimed_ids = set()
+        for index, payload in enumerate(variants):
+            fields = {key: value for key, value in payload.items() if key != "id"}
+            key = fields.get("name", "").strip().lower()
+            target = by_name.get(key)
+            if target is not None and target.id not in claimed_ids:
+                claimed_ids.add(target.id)
+                for field_name, value in fields.items():
+                    setattr(target, field_name, value)
+                target.save()
+            else:
+                created = ProductVariant.objects.create(product=product, **fields)
+                claimed_ids.add(created.id)
+                pending = pending_new.pop(index, None)
+                if pending is not None:
+                    move_delta, stock_after = pending
+                    self._mint_movement(
+                        product,
+                        variant=created,
+                        delta=move_delta,
+                        stock_after=stock_after,
+                    )
+        for old in existing:
+            if old.id in claimed_ids:
+                continue
+            referenced = (
+                old.cart_items.exists()
+                or old.order_items.exists()
+                or old.stock_movements.exists()
+                or old.stock_reservations.exists()
+            )
+            if referenced:
+                old.is_active = False
+                old.save(update_fields=["is_active"])
+            else:
+                old.delete()

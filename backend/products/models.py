@@ -1,7 +1,6 @@
 import logging
 import os
 from datetime import timedelta
-from functools import partial
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -10,9 +9,9 @@ from django.db.models.functions import Lower
 from django.utils import timezone
 from django.utils.text import slugify
 
-# Dedicated channel (mirrors common.notifications/ops.alerts) so restock
-# failures route independently in log tooling.
-logger = logging.getLogger("products.restock")
+from common import notifications
+
+logger = logging.getLogger("products.models")
 
 
 # The type half is ImageField's Pillow check; this ceiling is the size half,
@@ -38,11 +37,11 @@ def validate_image_size(image):
         handle.seek(position)
     if size > _max_upload_bytes():
         raise ValidationError(
-            "Image exceeds the maximum upload size of %d MB." % settings.MAX_UPLOAD_MB
+            f"Image exceeds the maximum upload size of {settings.MAX_UPLOAD_MB} MB."
         )
 
 
-class products(models.Model):
+class Product(models.Model):
     name = models.CharField(max_length=100)
 
     slug = models.SlugField(max_length=100, unique=True, null=True, blank=True)
@@ -50,7 +49,14 @@ class products(models.Model):
     description = models.TextField()
     price = models.DecimalField(max_digits=10, decimal_places=2)
     size = models.PositiveBigIntegerField()
+    # Parcel weight (grams); NULL defers to the shipping fallback chain
+    # (variant override, then SHIPPING_DEFAULT_WEIGHT_GRAMS).
+    weight_grams = models.PositiveIntegerField(null=True, blank=True)
     stock = models.PositiveBigIntegerField(default=0)
+    # Back-in-stock episode counter (#241): bumped on every 0->positive
+    # sellable crossing; a relist mints no StockMovement to key on, so the
+    # episode identity needs this stored column.
+    restock_cycle = models.PositiveIntegerField(default=0)
     # Units withheld from available-to-sell; on-hand stock stays the ledger
     # authority, safety stock only narrows what may be promised.
     safety_stock = models.PositiveBigIntegerField(default=0)
@@ -72,6 +78,7 @@ class products(models.Model):
     class Meta:
         # ``category`` is the public listing/filter key. ``slug`` and
         # ``ProductVariant.sku`` already have unique indexes; no status column.
+        db_table = "products_products"
         indexes = [
             models.Index(fields=["category"], name="products_category_idx"),
         ]
@@ -97,22 +104,96 @@ class products(models.Model):
             yield f"{base_slug[: max_length - len(marker)]}{marker}"
             suffix += 1
 
-    def save(self, *args, **kwargs):
+    # #108/#130 slice E — the flip: once variant rows exist they are the
+    # price/stock authority, so the legacy columns are frozen. Creation
+    # (no persisted row yet) still writes the opening balance; a product
+    # with no variant rows keeps the pre-variant legacy behaviour.
+    _LEGACY_FROZEN_FIELDS = ("price", "stock")
 
+    def _guard_legacy_frozen(self, update_fields, persisted=None):
+        """Reject a direct legacy price/stock mutation on a variant product.
+
+        Post-flip a ``save()`` (full or ``update_fields``) that moves
+        ``price``/``stock`` away from the persisted row is refused: the
+        variant rows carry the live values and every stock mutation must
+        land a variant-keyed StockMovement. Releasing this guard is the
+        code-only rollback path before soak completes. Queryset
+        ``update()`` bypasses ``save()`` by design (Django semantics);
+        writers in this codebase go through save/adjust_stock.
+
+        Variant existence is read with a fresh FK query, never
+        ``self.variants``: a prefetched related manager answers
+        ``exists()`` from its (possibly stale) ``_prefetched_objects_cache``
+        (#187 F5). When called from ``save()`` the persisted row passed in
+        is the ``select_for_update()`` re-read taken in the same
+        transaction as the write.
+        """
+        if self.pk is None:
+            return
+        fields = (
+            set(update_fields)
+            if update_fields is not None
+            else set(self._LEGACY_FROZEN_FIELDS)
+        )
+        if not fields.intersection(self._LEGACY_FROZEN_FIELDS):
+            return
+        if persisted is None:
+            persisted = (
+                Product.objects.filter(pk=self.pk).values("price", "stock").first()
+            )
+        if persisted is None:
+            return
+        if not ProductVariant.objects.filter(product_id=self.pk).exists():
+            return
+        for field in self._LEGACY_FROZEN_FIELDS:
+            persisted_value = (
+                persisted[field]
+                if isinstance(persisted, dict)
+                else getattr(persisted, field)
+            )
+            if field in fields and getattr(self, field) != persisted_value:
+                raise ValueError(
+                    f"products.{field} is frozen once variants exist "
+                    f"(#108/#130 variant authority); write the variant row "
+                    f"instead (field: {field})"
+                )
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None:
+            # Materialize once: the guard and the write both consume it.
+            update_fields = list(update_fields)
+            kwargs["update_fields"] = update_fields
+        frozen_at_stake = self.pk is not None and (
+            update_fields is None
+            or bool(set(update_fields).intersection(self._LEGACY_FROZEN_FIELDS))
+        )
+        if not frozen_at_stake:
+            # Creation, or a partial save that cannot move a frozen column:
+            # no guard, no lock (the pre-#187 fast path).
+            self._save_with_generated_slug(*args, **kwargs)
+            return
+        # Guard and write run in one transaction under the product row
+        # lock — adjust_stock's order (product first; this path locks no
+        # variant rows) — so a variant committed mid-save is seen by the
+        # guard instead of raced past it. The comparison runs BEFORE the
+        # #241 preservation copy below: a full save of a stale instance
+        # must not roll the episode counter or the legacy stock column
+        # back (both move only via ledger writers — adjust_stock, F()
+        # updates — never via a catalogue save; forms expose neither on
+        # update), but on a variant product a disagreeing stale stock is
+        # refused rather than silently overwritten.
+        with transaction.atomic():
+            persisted = Product.objects.select_for_update().filter(pk=self.pk).first()
+            self._guard_legacy_frozen(update_fields, persisted=persisted)
+            if update_fields is None and persisted is not None:
+                self.restock_cycle = persisted.restock_cycle
+                self.stock = persisted.stock
+            self._save_with_generated_slug(*args, **kwargs)
+
+    def _save_with_generated_slug(self, *args, **kwargs):
         if self.slug:
-            # task: T-20261210-003 (#131) — capture price change before the
-            # write, so a stock-only save cannot materialise an unset
-            # (NULL = inherit) sole-variant price.
-            persisted_price = (
-                products.objects.filter(pk=self.pk)
-                .values_list("price", flat=True)
-                .first()
-            )
-            price_changed = (
-                persisted_price is not None and persisted_price != self.price
-            )
             super().save(*args, **kwargs)
-            self._sync_single_variant(price_changed=price_changed)
             return
 
         for candidate in self._slug_candidates():
@@ -132,66 +213,119 @@ class products(models.Model):
 
         raise AssertionError("slug candidate walk exhausted")  # pragma: no cover
 
-    # task: T-20261120-009
-    def _sync_single_variant(self, price_changed=True):
-        """Carry the legacy price/stock columns into a sole variant.
+    def sellable_stock(self):
+        """On-hand sellable units: active variants summed, or the legacy
+        column for a product with no variant rows (pre-variant shape)."""
+        variants = list(self.variants.all())
+        if not variants:
+            return self.stock
+        return sum(variant.stock for variant in variants if variant.is_active)
 
-        Until V8 moves the cart, checkout and admin stock writers onto
-        variants, ``products.stock`` is still written directly; a
-        single-variant product must take that value into its variant or the
-        variant-derived read model would go stale. Multi-variant products have
-        no unambiguous target and stay variant-authoritative.
-
-        The price half only runs when the product price actually changed
-        (task: T-20261210-003, #131): a stock-only save must not copy
-        ``products.price`` into a variant whose NULL price means "inherit
-        the product price", or the unset price becomes materialised.
-        """
-        if self.variants.count() != 1:
-            return
-        variant = self.variants.get()
-        variant.stock = self.stock
-        if price_changed:
-            variant.price = self.price
-            variant.save(update_fields=["price", "stock"])
-        else:
-            variant.save(update_fields=["stock"])
-
-    def adjust_stock(self, user, delta: int, reason: str, note: str = "") -> None:
+    def adjust_stock(
+        self, user, delta: int, reason: str, note: str = "", *, variant=None, order=None
+    ) -> None:
         """Admin-side manual inventory adjustment; raises ValueError below zero.
 
         Every stock mutation lands a StockMovement row — no silent inventory
-        edits.
+        edits. Post-flip (#108/#130) the movement is variant-keyed: an
+        explicit ``variant`` wins, else the product's sole variant row is
+        resolved; a multi-variant product without one is refused (no
+        unambiguous target), and a product with no variant rows keeps the
+        legacy column path.
         """
         with transaction.atomic():
-            # ``self.stock`` is stale once read (payment decrements under a
-            # lock): re-read locked so the guard and ledger see the real value.
-            locked = products.objects.select_for_update().get(pk=self.pk)
-            new_stock = locked.stock + delta
-            if new_stock < 0:
+            # Locked re-reads: the instance snapshot is stale once payment
+            # decrements under a lock, so guard and ledger see real values.
+            # Lock order product -> variants id ASC matches the sale writer.
+            locked = Product.objects.select_for_update().get(pk=self.pk)
+            variants = list(locked.variants.select_for_update().order_by("id"))
+            if variant is not None:
+                target = next((row for row in variants if row.pk == variant.pk), None)
+                if target is None:
+                    raise ValueError(
+                        f"{locked.name}: variant {variant.pk} does not belong "
+                        f"to this product."
+                    )
+            elif len(variants) == 1:
+                target = variants[0]
+            elif len(variants) > 1:
                 raise ValueError(
-                    f"{locked.name}: adjustment of {delta:+d} would push stock "
-                    f"below zero (current: {locked.stock})."
+                    f"{locked.name}: adjustment requires an explicit variant; "
+                    f"the product has {len(variants)} variants."
                 )
-            locked.stock = new_stock
-            locked.save(update_fields=["stock"])
-            self.stock = locked.stock
-            StockMovement.objects.create(
-                product=locked,
-                delta=delta,
-                reason=reason,
-                note=note,
-                stock_after=locked.stock,
-                created_by=user if getattr(user, "is_authenticated", False) else None,
+            else:
+                target = None
+
+            if target is not None:
+                new_stock = target.stock + delta
+                if new_stock < 0:
+                    raise ValueError(
+                        f"{locked.name} ({target.name}): adjustment of "
+                        f"{delta:+d} would push stock below zero "
+                        f"(current: {target.stock})."
+                    )
+                target.stock = new_stock
+                target.save(update_fields=["stock"])
+                StockMovement.objects.create(
+                    product=locked,
+                    variant=target,
+                    order=order,
+                    delta=delta,
+                    reason=reason,
+                    note=note,
+                    stock_after=target.stock,
+                    created_by=user
+                    if getattr(user, "is_authenticated", False)
+                    else None,
+                )
+                current_stock = target.stock
+            else:
+                new_stock = locked.stock + delta
+                if new_stock < 0:
+                    raise ValueError(
+                        f"{locked.name}: adjustment of {delta:+d} would push stock "
+                        f"below zero (current: {locked.stock})."
+                    )
+                locked.stock = new_stock
+                locked.save(update_fields=["stock"])
+                self.stock = locked.stock
+                StockMovement.objects.create(
+                    product=locked,
+                    order=order,
+                    delta=delta,
+                    reason=reason,
+                    note=note,
+                    stock_after=locked.stock,
+                    created_by=user
+                    if getattr(user, "is_authenticated", False)
+                    else None,
+                )
+                current_stock = locked.stock
+            # Product-wide notification crossing (restock opt-ins are
+            # product-scoped): compare the AGGREGATE sellable stock
+            # before/after, not the touched variant alone — a sibling
+            # still stocked means the product never sold out, and an
+            # inactive target changes no sellable stock at all.
+            if variants:
+                previous_stock = sum(row.stock for row in variants if row.is_active)
+                if target is not None and target.is_active:
+                    previous_stock -= delta
+            else:
+                previous_stock = current_stock - delta
+            aggregate_after = (
+                sum(row.stock for row in variants if row.is_active)
+                if variants
+                else current_stock
             )
-            # Fires on the 0 -> positive crossing (inverse re-arms spent rows)
-            # and never raises: mail must not fail the write.
-            previous_stock = locked.stock - delta
-            if locked.stock > 0 and previous_stock <= 0:
-                # Register on commit, don't send here: N SMTP round trips while
-                # the row lock verify_payment shares is held; rollback drops it.
-                transaction.on_commit(partial(self._notify_back_in_stock, locked))
-            elif locked.stock == 0 and previous_stock > 0:
+            # Fires on the aggregate 0 -> positive crossing (inverse
+            # re-arms spent rows). The episode counter bump and the durable
+            # enqueue land in this transaction (DB rows only, no SMTP under
+            # the lock verify_payment shares); rollback drops both.
+            if aggregate_after > 0 and previous_stock <= 0:
+                locked.restock_cycle += 1
+                locked.save(update_fields=["restock_cycle"])
+                self._enqueue_back_in_stock_notifications(locked)
+            elif aggregate_after == 0 and previous_stock > 0:
                 self._rearm_restock_notifications(locked)
 
     @staticmethod
@@ -209,23 +343,29 @@ class products(models.Model):
 
         A restock landing while delisted is suppressed rather than silently
         dropped: nothing is claimed, and the relist registers the same fan-out
-        so waiting opt-ins are released once the product is buyable.
+        (keyed on the cycle that restock already bumped) so waiting opt-ins
+        are released once the product is buyable.
         """
-        transaction.on_commit(partial(cls._notify_back_in_stock, product))
+        cls._enqueue_back_in_stock_notifications(product)
 
-    @staticmethod
-    def _notify_back_in_stock(product):
-        """Email every armed opt-in for ``product`` via the single send path.
+    @classmethod
+    def _enqueue_back_in_stock_notifications(cls, product):
+        """Claim every armed opt-in and enqueue its mail durably (#241).
 
-        Runs on ``transaction.on_commit`` so no row lock is held across SMTP;
-        each row is claimed by a conditional UPDATE before sending (the claim
-        is both the mutual exclusion and the spent stamp, released if the send
-        fails), and an inactive product claims nothing so the relist's fan-out
-        can deliver later.
+        Runs inside the caller's transaction: the conditional claim
+        (``notified_at`` stamp) and the ``enqueue_durable`` intent+outbox
+        rows commit or roll back together, and no SMTP round trip happens
+        here — the drain loop delivers, retries, or dead-letters. An
+        inactive product claims nothing so the relist can deliver later.
         """
-        from common import notifications
-
-        if not products.objects.filter(pk=product.pk, is_active=True).exists():
+        if not Product.objects.filter(pk=product.pk, is_active=True).exists():
+            return
+        cycle = (
+            Product.objects.filter(pk=product.pk)
+            .values_list("restock_cycle", flat=True)
+            .first()
+        )
+        if cycle is None:
             return
 
         armed = RestockNotification.objects.filter(
@@ -234,71 +374,67 @@ class products(models.Model):
             notified_at__isnull=True,
         ).select_related("user")
         for preference in armed:
-            claimed_at = timezone.now()
-            # The captured list predates this post-commit claim, so re-check
-            # the whole arming predicate: an opt-out in between must not mail.
+            # Re-check the whole arming predicate at claim time: an opt-out
+            # or a competing cycle that landed first must not be enqueued.
             claimed = RestockNotification.objects.filter(
                 pk=preference.pk, active=True, notified_at__isnull=True
-            ).update(notified_at=claimed_at)
+            ).update(notified_at=timezone.now())
             if not claimed:
-                # Already claimed or disarmed: its email for this cycle is
-                # accounted for.
                 continue
-            try:
-                # Owner-shaped address: accounts mail user.email (a body email
-                # never redirects it); guests mail the stored email column.
-                recipient = (
-                    preference.email
-                    if preference.user_id is None
-                    else preference.user.email
+            intent = notifications.enqueue_durable(
+                BACK_IN_STOCK_EVENT,
+                {"preference": preference, "restock_cycle": cycle},
+                occurrence=f"restock:{product.pk}:{cycle}:{preference.pk}",
+            )
+            if intent is None:
+                # task: PR250-delta1 — a failed notification write must
+                # never roll back stock truth; release the claim to re-arm.
+                RestockNotification.objects.filter(pk=preference.pk).update(
+                    notified_at=None
                 )
-                notifications.send_email(
-                    "back_in_stock",
-                    {"product": product, "frontend_url": settings.FRONTEND_URL},
-                    f"Back in stock: {product.name}",
-                    recipient,
-                )
-            except Exception:
-                # Log-only: one SMTP failure must not abort the remaining
-                # opt-ins; release the claim so the next crossing retries.
-                logger.exception(
-                    "Back-in-stock email failed: %s, product %s",
-                    (
-                        f"guest {preference.email}"
-                        if preference.user_id is None
-                        else f"user {preference.user_id}"
-                    ),
+                logger.error(
+                    "back-in-stock intent could not be persisted "
+                    "product=%s preference=%s",
                     product.pk,
+                    preference.pk,
                 )
-                RestockNotification.objects.filter(
-                    pk=preference.pk, notified_at=claimed_at
-                ).update(notified_at=None)
 
     @property
     def stock_health(self) -> str:
-        if self.stock == 0:
+        stock = self.sellable_stock()
+        if stock == 0:
             return "out"
-        if self.stock <= 5:
+        if stock <= 5:
             return "low"
         return "ok"
 
     def available_to_sell(self, *, at=None, exclude_order=None):
-        """The canonical ATS figure: on-hand minus safety stock and live holds.
+        """The canonical aggregate ATS: on-hand minus safety stock and holds.
 
-        A hold counts only while ACTIVE and unexpired; the expiry sweep owns
-        terminal status, so a lapsed hold stops narrowing ATS immediately.
-        ``exclude_order`` is the capture-time view: the order's own holds are
-        already its reservation, not competition for the units.
+        Post-flip on-hand is the active-variant sum (legacy column only for
+        a variant-less product). ``safety_stock`` stays product-level: it is
+        subtracted once from the aggregate, never per variant (#108/#130
+        slice E assumption, flagged in the PR). A hold counts only while
+        ACTIVE and unexpired; the expiry sweep owns terminal status, so a
+        lapsed hold stops narrowing ATS immediately. ``exclude_order`` is
+        the capture-time view: the order's own holds are already its
+        reservation, not competition for the units.
         """
         now = at if at is not None else timezone.now()
         holds = self.stock_reservations.filter(
             status=StockReservation.Status.ACTIVE,
             expires_at__gt=now,
         )
+        # task: PR174-delta1
+        # A retired variant's stock is outside the active sum, so its hold
+        # must not narrow it too; NULL holds stay aggregate-attributed.
+        holds = holds.filter(
+            models.Q(variant__isnull=True) | models.Q(variant__is_active=True)
+        )
         if exclude_order is not None:
             holds = holds.exclude(order=exclude_order)
         reserved = holds.aggregate(total=models.Sum("quantity"))["total"] or 0
-        return self.stock - self.safety_stock - reserved
+        return self.sellable_stock() - self.safety_stock - reserved
 
     def __str__(self):
         return self.name
@@ -307,15 +443,16 @@ class products(models.Model):
 class ProductVariant(models.Model):
     """A sellable variant of a product.
 
-    ``price`` NULL means the product's own price applies; ``stock`` is
-    deliberately inert — ``products.stock`` stays the only order-time
-    authority. A blank SKU is generated on save; the unique constraint is
-    still the concurrency authority.
+    ``price`` NULL means no variant price is exposed. Post-flip (#108/#130
+    slice E) ``stock`` is the order-time authority: sales decrement the
+    bought variant and ledger a variant-keyed movement. A blank SKU is
+    generated on save; the unique constraint is still the concurrency
+    authority.
     """
 
     # task: T-20261120-003
     product = models.ForeignKey(
-        products,
+        Product,
         on_delete=models.CASCADE,
         related_name="variants",
     )
@@ -343,6 +480,9 @@ class ProductVariant(models.Model):
         blank=True,
     )
     size_unit = models.CharField(max_length=8, blank=True)
+    # Per-variant parcel-weight override (grams); NULL falls back to the
+    # product's weight, then the shipping default setting.
+    weight_grams = models.PositiveIntegerField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -364,7 +504,7 @@ class ProductVariant(models.Model):
     def _sku_candidates(self):
         """Yield SKU candidates for a row that arrived without one.
 
-        Mirrors ``products.save``: the DB unique constraint is the concurrency
+        Mirrors ``Product.save``: the DB unique constraint is the concurrency
         authority, so the save retries on IntegrityError instead of probing
         first. Candidates stay inside the column bound so PostgreSQL accepts
         what SQLite already did.
@@ -381,6 +521,52 @@ class ProductVariant(models.Model):
             suffix += 1
 
     def save(self, *args, **kwargs):
+        # Retiring the last stocked variant is a product-wide sellout:
+        # re-arm back-in-stock opt-ins like every other sellout path, or a
+        # claimed row strands the next episode (#241 Devin). The parent
+        # product row is locked first (adjust_stock's lock order) so two
+        # concurrent retirements serialize: the second reads its aggregate
+        # after the first commits. Queryset update() bypasses this, as
+        # everywhere else in Django.
+        if self.pk is not None and not self.is_active:
+            persisted = (
+                ProductVariant.objects.filter(pk=self.pk)
+                .values_list("is_active", flat=True)
+                .first()
+            )
+        else:
+            persisted = None
+        if self.pk is None and self.product_id is not None:
+            # Creation flips the product to variant authority, so it takes
+            # the product row lock first (adjust_stock's order, as retire
+            # and delete already do) inside one transaction: a concurrent
+            # Product.save() freeze guard either runs before this lock
+            # (no variant existed at its write) or after this commit (and
+            # sees the variant) — never in between (#187 F5).
+            with transaction.atomic():
+                Product.objects.select_for_update().filter(pk=self.product_id).first()
+                self._save_with_generated_sku(*args, **kwargs)
+            return
+        if not persisted:
+            self._save_with_generated_sku(*args, **kwargs)
+            return
+        with transaction.atomic():
+            Product.objects.select_for_update().filter(pk=self.product_id).first()
+
+            def _aggregate():
+                return (
+                    ProductVariant.objects.filter(
+                        product_id=self.product_id, is_active=True
+                    ).aggregate(total=models.Sum("stock"))["total"]
+                    or 0
+                )
+
+            aggregate_before = _aggregate()
+            self._save_with_generated_sku(*args, **kwargs)
+            if aggregate_before and _aggregate() == 0:
+                Product._rearm_restock_notifications(self.product)
+
+    def _save_with_generated_sku(self, *args, **kwargs):
         # task: T-20261120-003
         if self.sku:
             super().save(*args, **kwargs)
@@ -389,7 +575,7 @@ class ProductVariant(models.Model):
         for candidate in self._sku_candidates():
             self.sku = candidate
             try:
-                # Same savepoint pattern as products.save: a rejected insert
+                # Same savepoint pattern as Product.save: a rejected insert
                 # must leave the outer transaction usable for the retry.
                 with transaction.atomic():
                     super().save(*args, **kwargs)
@@ -402,6 +588,62 @@ class ProductVariant(models.Model):
                 continue
 
         raise AssertionError("sku candidate walk exhausted")  # pragma: no cover
+
+    def delete(self, *args, **kwargs):
+        # Deleting the last stocked variant is a sellout too: under the
+        # parent product lock (the retirement order above), re-arm opt-ins
+        # when the aggregate reaches zero (#241 gate). Queryset deletes
+        # bypass this; the admin bulk-delete path re-arms explicitly.
+        if self.pk is None:
+            return super().delete(*args, **kwargs)
+        with transaction.atomic():
+            Product.objects.select_for_update().filter(pk=self.product_id).first()
+            aggregate_before = (
+                ProductVariant.objects.filter(
+                    product_id=self.product_id, is_active=True
+                ).aggregate(total=models.Sum("stock"))["total"]
+                or 0
+            )
+            result = super().delete(*args, **kwargs)
+            aggregate_after = (
+                ProductVariant.objects.filter(
+                    product_id=self.product_id, is_active=True
+                ).aggregate(total=models.Sum("stock"))["total"]
+                or 0
+            )
+            if aggregate_before and aggregate_after == 0:
+                Product._rearm_restock_notifications(self.product)
+            return result
+
+    def available_to_sell(self, *, at=None, exclude_order=None):
+        """Per-variant ATS: this variant's stock minus its live holds.
+
+        ``safety_stock`` is deliberately not subtracted here — it stays a
+        product-level aggregate (see ``Product.available_to_sell``).
+        Pre-flip legacy holds (``variant`` NULL) are attributed to the sole
+        ACTIVE variant, since they reserved its units before holds were
+        variant-keyed; with no or several active variants a legacy hold
+        belongs to no variant and only narrows the aggregate.
+        """
+        now = at if at is not None else timezone.now()
+        live = StockReservation.objects.filter(
+            status=StockReservation.Status.ACTIVE,
+            expires_at__gt=now,
+        )
+        # task: PR174-delta1
+        # Keys on the active count, the same rule the sale's lock check uses;
+        # a retired row never inherits a NULL hold.
+        if self.is_active and self.product.variants.filter(is_active=True).count() == 1:
+            holds = live.filter(
+                models.Q(variant=self)
+                | models.Q(variant__isnull=True, product=self.product)
+            )
+        else:
+            holds = live.filter(variant=self)
+        if exclude_order is not None:
+            holds = holds.exclude(order=exclude_order)
+        reserved = holds.aggregate(total=models.Sum("quantity"))["total"] or 0
+        return self.stock - reserved
 
     def __str__(self):
         return f"{self.product.name} - {self.name} ({self.sku})"
@@ -424,7 +666,7 @@ class StockMovement(models.Model):
     # so a product with movements cannot be hard-deleted out from under it —
     # delist (is_active=False) removes it from sale without erasing history.
     product = models.ForeignKey(
-        products,
+        Product,
         on_delete=models.PROTECT,
         related_name="stock_movements",
     )
@@ -437,6 +679,15 @@ class StockMovement(models.Model):
         related_name="stock_movements",
         null=True,
         blank=True,
+    )
+    # Relational sale evidence (#66 slice): the sale writer stamps the order
+    # it sold for; SET_NULL keeps the ledger if an order row is ever removed.
+    order = models.ForeignKey(
+        "orders.Order",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="stock_movements",
     )
     delta = models.IntegerField()
     stock_after = models.PositiveBigIntegerField()
@@ -458,6 +709,9 @@ class StockMovement(models.Model):
 
     def __str__(self):
         return f"{self.product.name}: {self.delta:+d} ({self.reason})"
+
+
+BACK_IN_STOCK_EVENT = "product.back_in_stock"
 
 
 class RestockNotification(models.Model):
@@ -482,7 +736,7 @@ class RestockNotification(models.Model):
     # and never NULL — the XOR constraint reads the empty/non-empty split.
     email = models.EmailField(max_length=254, blank=True, default="")
     product = models.ForeignKey(
-        products,
+        Product,
         on_delete=models.CASCADE,
         related_name="restock_notifications",
     )
@@ -553,7 +807,7 @@ class StockReservation(models.Model):
         EXPIRED = "expired", "Expired"
 
     product = models.ForeignKey(
-        products,
+        Product,
         on_delete=models.CASCADE,
         related_name="stock_reservations",
     )
@@ -593,12 +847,18 @@ class StockReservation(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        # One hold per (order, product): a duplicate would double-count reserved
-        # stock, and this constraint is the race authority for retried checkouts.
+        # One hold per (order, product, bought variant); NULL-variant holds
+        # key on (order, product) alone, since NULLs never collide.
         constraints = [
             models.UniqueConstraint(
                 fields=["order", "product"],
-                name="uniq_order_product_reservation",
+                condition=models.Q(variant__isnull=True),
+                name="uniq_order_product_reservation_legacy",
+            ),
+            models.UniqueConstraint(
+                fields=["order", "product", "variant"],
+                condition=models.Q(variant__isnull=False),
+                name="uniq_order_product_reservation_variant",
             ),
         ]
         # Serves the reconciler's sweep (status=active AND expires_at<=now).

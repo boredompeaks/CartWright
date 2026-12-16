@@ -18,11 +18,14 @@ class CheckoutRefreshSafetyTests(ApiTestCase):
     def cart_row(self):
         return self.current_cart()
 
-    def submit(self, **overrides):
+    def submit(self, idempotency_key="checkout-refresh-submit", **overrides):
+        # A refresh resubmits the SAME submission, so the default key is
+        # stable; tests for a genuinely new purchase pin a fresh key.
         return self.client.post(
             "/api/orders/checkout/",
             self.checkout_payload(**overrides),
             format="json",
+            HTTP_IDEMPOTENCY_KEY=idempotency_key,
         )
 
     def test_refresh_while_pending_collapses_onto_the_same_order(self):
@@ -122,11 +125,12 @@ class CheckoutRefreshSafetyTests(ApiTestCase):
     def test_refresh_after_settlement_does_not_block_a_new_distinct_order(self):
         first = self.submit()
         self.assertEqual(first.status_code, 201, first.data)
-        Order.objects.filter(pk=first.data["id"]).update(
-            status="confirmed", razorpay_payment_id="pay_SETTLED"
-        )
+        settled = Order.objects.get(pk=first.data["id"])
+        settled.status = "confirmed"
+        settled.razorpay_payment_id = "pay_SETTLED"
+        settled.save(update_fields=["status", "razorpay_payment_id"])
 
-        refreshed = self.submit()
+        refreshed = self.submit(idempotency_key="post-settlement-new-purchase")
         self.assertEqual(refreshed.status_code, 201, refreshed.data)
         self.assertNotEqual(refreshed.data["id"], first.data["id"])
         self.assertEqual(Order.objects.count(), 2)
@@ -135,13 +139,14 @@ class CheckoutRefreshSafetyTests(ApiTestCase):
         self,
     ):
         first = self.submit()
-        Order.objects.filter(pk=first.data["id"]).update(
-            status="confirmed", razorpay_payment_id="pay_SETTLED"
-        )
-        second = self.submit()
+        settled = Order.objects.get(pk=first.data["id"])
+        settled.status = "confirmed"
+        settled.razorpay_payment_id = "pay_SETTLED"
+        settled.save(update_fields=["status", "razorpay_payment_id"])
+        second = self.submit(idempotency_key="after-settlement-submit")
         self.assertEqual(second.status_code, 201, second.data)
 
-        again = self.submit()
+        again = self.submit(idempotency_key="after-settlement-submit")
 
         self.assertEqual(again.status_code, 200, again.data)
         self.assertEqual(again.data["id"], second.data["id"])
@@ -152,7 +157,9 @@ class CheckoutRefreshSafetyTests(ApiTestCase):
         first = self.submit()
         self.assertEqual(first.status_code, 201, first.data)
 
-        recouponed = self.submit(coupon_code="SAVE10")
+        recouponed = self.submit(
+            idempotency_key="recouponed-purchase", coupon_code="SAVE10"
+        )
 
         self.assertEqual(recouponed.status_code, 201, recouponed.data)
         self.assertNotEqual(recouponed.data["id"], first.data["id"])
@@ -171,7 +178,10 @@ class CheckoutRefreshSafetyTests(ApiTestCase):
         self.seed_session_cart([(self.product, 2)], client=other_client)
 
         theirs = other_client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="checkout-refresh-submit",
         )
 
         self.assertEqual(theirs.status_code, 201, theirs.data)

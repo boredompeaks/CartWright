@@ -5,7 +5,7 @@ from django.test import tag
 from cart.models import CartItem
 from common.testing import ApiTestCase
 from orders.models import Order
-from products.models import products as Product
+from products.models import Product
 
 
 @tag("e2e")
@@ -23,7 +23,10 @@ class MultiUserIsolationTests(ApiTestCase):
 
         self.seed_session_cart([(product, 2)], client=self.client_a)
         res = self.client_a.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="isolation-alice-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
         alice_order_id = res.data["id"]
@@ -61,7 +64,10 @@ class MultiUserIsolationTests(ApiTestCase):
         res = self.client_b.get("/api/cart/")
         self.assertEqual(res.data["items"], [])
         res = self.client_b.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="isolation-bob-checkout",
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["error"], "Cart is empty")
@@ -112,16 +118,18 @@ class ProductLifecycleTests(ApiTestCase):
         res = self.client.get("/api/orders/")
         self.assertEqual(res.data["results"][0]["items"][0]["price"], "99.00")
 
+        # Post-flip the sold line's variant FK is PROTECT: the delete is
+        # refused, the product survives, and the snapshot is intact.
         res = staff_client.delete(f"/api/products/{slug}/")
-        self.assertEqual(res.status_code, 204)
+        self.assertEqual(res.status_code, 409)
         res = self.client.get(f"/api/products/{slug}/")
-        self.assertEqual(res.status_code, 404)
+        self.assertEqual(res.status_code, 200)
 
         res = self.client.get("/api/orders/")
         row = res.data["results"][0]["items"][0]
         self.assertEqual(row["product_name"], "Limited Edition")
         self.assertEqual(row["price"], "99.00")
         self.assertEqual(row["quantity"], 2)
-        self.assertIsNone(row["product"])
+        self.assertEqual(row["product"], product.id)
         order = Order.objects.get(id=order_id)
         self.assertEqual(order.total_amount, Decimal("198.00"))

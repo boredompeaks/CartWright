@@ -2,21 +2,32 @@ from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.contrib.admin.models import ADDITION, CHANGE, DELETION
+from django.contrib.postgres.search import TrigramSimilarity
 from django.core.paginator import Paginator
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import (
     Case,
+    Count,
     Exists,
     F,
+    Max,
     Min,
     OuterRef,
     Prefetch,
     ProtectedError,
     Q,
+    Sum,
     When,
 )
-from rest_framework import status
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    extend_schema,
+    extend_schema_view,
+    inline_serializer,
+)
+from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
 
 from common.audit import (
@@ -25,13 +36,15 @@ from common.audit import (
     model_field_changes,
 )
 from common.models import AuditEvent
+from common.money import quantize_money
 from common.permissions import (
     HasInventoryAdjust,
     HasProductsWriteOrReadOnly,
     user_has_capability,
 )
+from config.openapi import ERROR_ENVELOPE_REF
 
-from .models import ProductVariant, StockMovement, products
+from .models import Product, ProductVariant, StockMovement
 from .serializers import ProductSerializer, _ProductWriteSerializer
 
 
@@ -43,7 +56,7 @@ def _catalogue_queryset():
     variant_rows = ProductVariant.objects.filter(product=OuterRef("pk"))
     active_variant = variant_rows.filter(is_active=True)
     return (
-        products.objects.filter(is_active=True)
+        Product.objects.filter(is_active=True)
         .annotate(_has_variants=Exists(variant_rows))
         .filter(Q(_has_variants=False) | Q(Exists(active_variant)))
         .annotate(
@@ -53,6 +66,140 @@ def _catalogue_queryset():
             )
         )
     )
+
+
+def _is_postgres():
+    return connection.vendor == "postgresql"
+
+
+def _apply_search(queryset, search):
+    """Substring search on every engine; on PostgreSQL the trigram
+    operators (``%%``/``%%>``, GIN-indexed) widen it to typo tolerance.
+    SQLite keeps the pre-F7 icontains semantics byte-for-byte."""
+    sku_match = Q(sku__icontains=search)
+    if _is_postgres():
+        sku_match |= Q(sku__trigram_similar=search)
+    sku_exists = Exists(
+        ProductVariant.objects.filter(product=OuterRef("pk"), is_active=True).filter(
+            sku_match
+        )
+    )
+    match = (
+        Q(name__icontains=search)
+        | Q(description__icontains=search)
+        | Q(category__icontains=search)
+        | sku_exists
+    )
+    if _is_postgres():
+        match |= (
+            Q(name__trigram_similar=search)
+            | Q(description__trigram_word_similar=search)
+            | Q(category__trigram_similar=search)
+        )
+    return queryset.filter(match)
+
+
+def _order_by_relevance(queryset, search):
+    # Relevance weights: name 3, category 1, description 1 (SKU excluded:
+    # its variant join would fan rows out, so SKU-only hits rank last).
+    return queryset.annotate(
+        _relevance=(
+            3 * TrigramSimilarity(F("name"), search)
+            + TrigramSimilarity(F("category"), search)
+            + TrigramSimilarity(F("description"), search)
+        )
+    ).order_by("-_relevance", "id")
+
+
+def _apply_in_stock(queryset):
+    """``Product.sellable_stock()`` as a query: active-variant stock sum,
+    or the legacy column for a variant-less product. No safety/hold
+    subtraction — that is ``available_to_sell``, a different truth."""
+    return queryset.annotate(
+        _sellable=Case(
+            When(_has_variants=False, then=F("stock")),
+            default=Sum("variants__stock", filter=Q(variants__is_active=True)),
+        )
+    ).filter(_sellable__gt=0)
+
+
+# ``Product.size`` is a PositiveBigIntegerField, so its bound is the size bound.
+_MAX_SIZE = 9223372036854775807
+
+
+def _parse_size(raw):
+    """Whole-number sizes only: ``size`` matches ``Product.size`` or an
+    active variant's integral ``size_value``; fractional values are a 400."""
+    # task: PR210-delta1 — list detail: common.errors only envelops
+    # list-valued field errors, so a bare string bypassed the envelope.
+    try:
+        value = Decimal(raw)
+    except (InvalidOperation, TypeError):
+        raise DRFValidationError({"size": ["must be a whole number"]}) from None
+    if (
+        not value.is_finite()
+        or value != value.to_integral_value()
+        or value < 0
+        or value > _MAX_SIZE
+    ):
+        raise DRFValidationError({"size": ["must be a whole number"]})
+    return int(value)
+
+
+def _apply_size(queryset, size):
+    return queryset.filter(
+        Q(size=size)
+        | Exists(
+            ProductVariant.objects.filter(
+                product=OuterRef("pk"),
+                is_active=True,
+                size_value=size,
+            )
+        )
+    )
+
+
+def _money_or_none(value):
+    return f"{quantize_money(value):f}" if value is not None else None
+
+
+def _facets_for(queryset):
+    """Facet counts over the filtered (pre-pagination) queryset.
+
+    Rebuilt from the filtered pks on a clean catalogue queryset: a
+    filter-only annotation (``_sellable``) otherwise leaks into the
+    GROUP BY and splits one category into one bucket per stock level.
+    """
+    filtered_ids = list(queryset.values_list("pk", flat=True))
+    queryset = _catalogue_queryset().filter(pk__in=filtered_ids)
+    # Distinct pk: the catalogue variant join (from_price) would otherwise
+    # count a multi-variant product once per variant row.
+    categories = [
+        {"value": row["category"], "count": row["count"]}
+        for row in queryset.values("category")
+        .annotate(count=Count("pk", distinct=True))
+        .order_by("category")
+    ]
+    bounds = queryset.aggregate(
+        min_price=Min("from_price"), max_price=Max("from_price")
+    )
+    sizes = set(queryset.values_list("size", flat=True))
+    variant_sizes = (
+        queryset.filter(variants__is_active=True, variants__size_value__isnull=False)
+        .values_list("variants__size_value", flat=True)
+        .distinct()
+    )
+    sizes.update(
+        int(value) for value in variant_sizes if value == value.to_integral_value()
+    )
+    return {
+        "categories": categories,
+        "price_bounds": {
+            "min": _money_or_none(bounds["min_price"]),
+            "max": _money_or_none(bounds["max_price"]),
+        },
+        "sizes": sorted(sizes),
+    }
 
 
 # task: T-20261206-001 — a product with no variant rows at all is the legacy
@@ -65,6 +212,60 @@ def _variants_visible_to(product, staff):
 
 # Writes are staff/capability-gated via permission_classes (never inline
 # is_staff); catalogue reads stay public.
+def _qparam(name, type_=str, required=False, **kwargs):
+    return OpenApiParameter(
+        name=name,
+        type=type_,
+        location=OpenApiParameter.QUERY,
+        required=required,
+        **kwargs,
+    )
+
+
+_PRODUCT_PAGE = inline_serializer(
+    name="ProductPage",
+    fields={
+        "count": serializers.IntegerField(),
+        "total_pages": serializers.IntegerField(),
+        "current_page": serializers.IntegerField(),
+        "next_page": serializers.BooleanField(),
+        "previous_page": serializers.BooleanField(),
+        "results": ProductSerializer(many=True, read_only=True),
+        "facets": serializers.DictField(required=False),
+    },
+)
+
+
+@extend_schema_view(
+    get=extend_schema(
+        parameters=[
+            _qparam("search"),
+            _qparam("category"),
+            _qparam("min_price", description="Decimal lower bound on the from-price."),
+            _qparam("max_price", description="Decimal upper bound on the from-price."),
+            _qparam(
+                "ordering",
+                description="One of price, -price, name, -name, created_at, -created_at.",
+            ),
+            _qparam(
+                "in_stock", description="Only 'true'/'1' filters to sellable rows."
+            ),
+            _qparam("size", description="Whole-number size filter."),
+            _qparam("facets", description="Only '1' adds category/price/size facets."),
+            _qparam("page", type_=int),
+        ],
+        responses={200: _PRODUCT_PAGE, 400: ERROR_ENVELOPE_REF},
+    ),
+    post=extend_schema(
+        request=_ProductWriteSerializer,
+        responses={
+            201: ProductSerializer,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+        },
+    ),
+)
 @api_view(["GET", "POST"])
 @permission_classes([HasProductsWriteOrReadOnly])
 def product_list(request):
@@ -80,19 +281,20 @@ def product_list(request):
         # in the catalogue either.
         products_data = _catalogue_queryset()
 
+        # Additive F7 params: only the documented truthy spellings filter;
+        # anything else is ignored, keeping pre-F7 requests byte-compatible.
+        in_stock = request.query_params.get("in_stock")
+        size_param = request.query_params.get("size")
+        facets_requested = request.query_params.get("facets") == "1"
+
         if search:
-            products_data = products_data.filter(
-                Q(name__icontains=search)
-                | Q(description__icontains=search)
-                | Q(category__icontains=search)
-                | Exists(
-                    ProductVariant.objects.filter(
-                        product=OuterRef("pk"),
-                        is_active=True,
-                        sku__icontains=search,
-                    )
-                )
-            )
+            products_data = _apply_search(products_data, search)
+
+        if in_stock is not None and in_stock.lower() in ("true", "1"):
+            products_data = _apply_in_stock(products_data)
+
+        if size_param is not None:
+            products_data = _apply_size(products_data, _parse_size(size_param))
 
         if category:
             products_data = products_data.filter(category__iexact=category)
@@ -126,10 +328,21 @@ def product_list(request):
         ]
         price_ordering = {"price": "from_price", "-price": "-from_price"}
 
+        # Facets read the filtered queryset before ordering/pagination.
+        facets = _facets_for(products_data) if facets_requested else None
+
         if ordering in allowed_ordering:
+            # Direction-matched pk tiebreaker makes explicit sorts total,
+            # so paginated ties cannot repeat or skip rows across pages.
+            # An explicit ordering always wins over relevance ranking.
+            tiebreaker = "-id" if ordering.startswith("-") else "id"
             products_data = products_data.order_by(
-                price_ordering.get(ordering, ordering)
+                price_ordering.get(ordering, ordering), tiebreaker
             )
+        elif search and _is_postgres():
+            # Default (or explicit ``ordering=relevance``) when a search
+            # term is present on PostgreSQL; pk tiebreaker keeps pages total.
+            products_data = _order_by_relevance(products_data, search)
         else:
             # Paginator needs ordering: newest-first, with ``-id`` as the
             # tiebreaker so identical requests partition identically.
@@ -153,18 +366,21 @@ def product_list(request):
             context={"staff": user_has_capability(request.user, "products.read")},
         )
 
-        return Response(
-            {
-                "count": paginator.count,
-                "total_pages": paginator.num_pages,
-                "current_page": page.number,
-                "next_page": page.has_next(),
-                "previous_page": page.has_previous(),
-                "results": serializer.data,
-            }
-        )
+        payload = {
+            "count": paginator.count,
+            "total_pages": paginator.num_pages,
+            "current_page": page.number,
+            "next_page": page.has_next(),
+            "previous_page": page.has_previous(),
+            "results": serializer.data,
+        }
+        if facets is not None:
+            payload["facets"] = facets
+        return Response(payload)
 
-    elif request.method == "POST":
+    # The GET branch above always returns, so a plain ``if`` is the
+    # former ``elif`` minus the unreachable fall-through.
+    if request.method == "POST":
         serializer = _ProductWriteSerializer(data=request.data)
 
         if serializer.is_valid():
@@ -201,10 +417,36 @@ def _save_product_update(request, serializer):
     """
     product = serializer.instance
     before = {name: getattr(product, name, None) for name in serializer.validated_data}
+    # Post-flip a submitted price lands on the sole variant row, not the
+    # frozen legacy column, so its before-value is snapshot from there —
+    # but ONLY on the direct route: when a nested ``variants`` set
+    # replaces the rows, the old sole row may be retired/deleted by the
+    # save, and the audit instead compares the displayed (derived)
+    # price before/after. Reloading a replaced row would 500 the edit.
+    sole_variant = None
+    display_price_before = None
+    if "price" in serializer.validated_data and product.variants.exists():
+        active_variants = product.variants.filter(is_active=True)
+        if "variants" not in serializer.validated_data and active_variants.count() == 1:
+            sole_variant = active_variants.get()
+            before["price"] = sole_variant.price
+        else:
+            display_price_before = ProductSerializer(product).data["price"]
     product = serializer.save()
     # The detail prefetch predates the write; the response must read the rows
     # this transaction just committed, not the cached pre-write variants.
     product._prefetched_objects_cache = {}
+    changes = model_field_changes(product, serializer.validated_data, before=before)
+    if sole_variant is not None:
+        changes = [triple for triple in changes if triple[0] != "price"]
+        sole_variant.refresh_from_db(fields=["price"])
+        if sole_variant.price != before["price"]:
+            changes.append(("price", before["price"], sole_variant.price))
+    elif display_price_before is not None:
+        changes = [triple for triple in changes if triple[0] != "price"]
+        display_price_after = ProductSerializer(product).data["price"]
+        if display_price_after != display_price_before:
+            changes.append(("price", display_price_before, display_price_after))
     log_api_action(request, product, CHANGE, "Updated via API.")
     log_mutation(
         request,
@@ -212,24 +454,61 @@ def _save_product_update(request, serializer):
         AuditEvent.EventType.CATALOGUE_UPDATED,
         "updated",
         AuditEvent.Source.API,
-        changes=model_field_changes(product, serializer.validated_data, before=before),
+        changes=changes,
     )
     return product
 
 
+@extend_schema_view(
+    get=extend_schema(
+        responses={
+            200: ProductSerializer,
+            404: ERROR_ENVELOPE_REF,
+        }
+    ),
+    put=extend_schema(
+        request=_ProductWriteSerializer,
+        responses={
+            200: ProductSerializer,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+    patch=extend_schema(
+        request=_ProductWriteSerializer,
+        responses={
+            200: ProductSerializer,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+    delete=extend_schema(
+        responses={
+            204: None,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+            409: ERROR_ENVELOPE_REF,
+        }
+    ),
+)
 @api_view(["GET", "PUT", "PATCH", "DELETE"])
 @permission_classes([HasProductsWriteOrReadOnly])
 def product_detail(request, slug):
 
     try:
-        product = products.objects.prefetch_related(
+        product = Product.objects.prefetch_related(
             Prefetch(
                 "variants",
                 queryset=ProductVariant.objects.order_by("position", "id"),
             )
         ).get(slug=slug)
 
-    except products.DoesNotExist:
+    except Product.DoesNotExist:
         return Response(
             {"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND
         )
@@ -331,6 +610,39 @@ def _object_body(data):
     return data if isinstance(data, dict) else {}
 
 
+_INVENTORY_ADJUST_REQUEST = inline_serializer(
+    name="InventoryAdjustRequest",
+    fields={
+        "product_id": serializers.IntegerField(),
+        "variant_id": serializers.IntegerField(required=False, allow_null=True),
+        "delta": serializers.IntegerField(),
+        "reason": serializers.ChoiceField(choices=list(StockMovement.Reason.values)),
+        "note": serializers.CharField(required=False, allow_blank=True),
+    },
+)
+_INVENTORY_ADJUST_RESPONSE = inline_serializer(
+    name="InventoryAdjustResponse",
+    fields={
+        "movement_id": serializers.IntegerField(),
+        "product_id": serializers.IntegerField(),
+        "delta": serializers.IntegerField(),
+        "stock_after": serializers.IntegerField(),
+        "reason": serializers.CharField(),
+        "note": serializers.CharField(),
+    },
+)
+
+
+@extend_schema(
+    request=_INVENTORY_ADJUST_REQUEST,
+    responses={
+        201: _INVENTORY_ADJUST_RESPONSE,
+        400: ERROR_ENVELOPE_REF,
+        401: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 @permission_classes([HasInventoryAdjust])
 def inventory_adjust(request):
@@ -379,14 +691,27 @@ def inventory_adjust(request):
         )
 
     try:
-        product = products.objects.get(id=product_id)
-    except products.DoesNotExist:
+        product = Product.objects.get(id=product_id)
+    except Product.DoesNotExist:
         return Response(
             {"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND
         )
 
+    # #108/#130 slice E: a multi-variant product names its variant; the
+    # model resolves the sole variant when the key is omitted and refuses
+    # an ambiguous (or foreign) target with the same ValueError channel.
+    variant = None
+    variant_id = body.get("variant_id")
+    if variant_id is not None:
+        try:
+            variant = ProductVariant.objects.get(id=variant_id)
+        except (ProductVariant.DoesNotExist, ValueError, TypeError):
+            return Response(
+                {"error": "Variant not found"}, status=status.HTTP_404_NOT_FOUND
+            )
+
     try:
-        product.adjust_stock(request.user, delta, reason, note)
+        product.adjust_stock(request.user, delta, reason, note, variant=variant)
     except ValueError as error:
         # Below-zero guard rejects before any write, so the message is safe
         # to surface verbatim.

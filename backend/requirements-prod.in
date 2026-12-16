@@ -10,12 +10,18 @@
 Django==6.1.4
 djangorestframework==3.18.3
 djangorestframework-simplejwt==5.5.1
+# OpenAPI schema generator for the staff-only /api/v1/schema/ routes; [sidecar]
+# serves the UI assets from this origin under the self-only CSP (see .in).
+drf-spectacular[sidecar]==0.30.0
 django-cors-headers==4.9.0
 # MFA QR enrollment (common/qr.py); pure Python, no runtime deps.
 segno==1.6.6
 # Fernet primitive for TOTP secrets at rest.
 cryptography==50.0.2
 razorpay==2.0.1
+# Shiprocket adapter transport (shipping/shiprocket.py); already resolved
+# in both locks via razorpay at this pin -- declared direct in both .in files.
+requests==2.34.2
 # Postgres driver ([binary] ships prebuilt wheels, no compiler needed).
 psycopg[binary]==3.3.10
 # Imported only when SENTRY_DSN is set.
@@ -25,6 +31,12 @@ gunicorn==26.2.0
 # Task queue/beat scheduler; redis is its broker client on the import path.
 celery==5.7.0
 redis==8.2.0
+# kombu's Redis transport imports packaging.version at runtime, but packaging
+# is only a kombu[redis] transitive and this file declares celery without the
+# [redis] extra, so pip-compile drops it from the prod lock and worker/beat
+# crash-loop on import. Declared (and locked) explicitly; same pin as
+# requirements.lock.
+packaging==26.4
 # Serves STATIC_ROOT from the app process under DEBUG=false.
 whitenoise==6.12.0
 python-dotenv==1.2.4

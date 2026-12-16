@@ -560,7 +560,12 @@ class ClientSuppliedAmountTests(ApiTestCase):
     def checkout_forged(self, forged):
         self.seed_session_cart([(self.product, 1)])
         payload = self.checkout_payload(**forged)
-        return self.client.post("/api/orders/checkout/", payload, format="json")
+        return self.client.post(
+            "/api/orders/checkout/",
+            payload,
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="forged-amount-checkout",
+        )
 
     def test_a_forged_zero_shipping_amount_does_not_change_the_total(self):
         res = self.checkout_forged({"shipping_amount": "0.00"})
@@ -591,6 +596,7 @@ class ClientSuppliedAmountTests(ApiTestCase):
                     "/api/orders/checkout/",
                     self.checkout_payload(pincode=f"40000{index}", **forged),
                     format="json",
+                    HTTP_IDEMPOTENCY_KEY=f"forged-amount-{index}",
                 )
                 self.assertEqual(res.status_code, 201, res.data)
                 order = Order.objects.latest("id")
@@ -622,6 +628,7 @@ class CheckoutPricingParityTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(**payload_overrides),
             format="json",
+            HTTP_IDEMPOTENCY_KEY=f"pricing-parity-{username}",
         )
         self.assertEqual(res.status_code, 201, res.data)
         return Order.objects.get(id=res.data["id"])
@@ -653,7 +660,10 @@ class CheckoutPricingParityTests(ApiTestCase):
             client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
             self.seed_session_cart([(self.product, 1)], client=client)
             res = client.post(
-                "/api/orders/checkout/", self.checkout_payload(), format="json"
+                "/api/orders/checkout/",
+                self.checkout_payload(),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=f"pricing-unavailable-{username}",
             )
             self.assertEqual(res.status_code, 400, res.data)
             bodies.append(res.data["error"])
@@ -867,17 +877,9 @@ class ReplayAgreementTests(ApiTestCase):
         self.assertEqual(replay.status_code, 200, replay.data)
         self.assertEqual(replay.data["id"], first.data["id"])
 
-    def test_the_keyless_double_click_still_collapses_with_shipping(self):
-        first = self.client.post(
-            "/api/orders/checkout/",
-            self.checkout_payload(shipping_method="standard"),
-            format="json",
-        )
-        second = self.client.post(
-            "/api/orders/checkout/",
-            self.checkout_payload(shipping_method="standard"),
-            format="json",
-        )
+    def test_the_keyed_double_click_still_collapses_with_shipping(self):
+        first = self.buyer_post(shipping_method="standard")
+        second = self.buyer_post(shipping_method="standard")
         self.assertEqual(first.status_code, 201, first.data)
         self.assertEqual(second.status_code, 200, second.data)
         self.assertEqual(second.data["id"], first.data["id"])
@@ -1129,9 +1131,10 @@ class ShippingProviderModelTests(ApiTestCase):
     def test_providers_are_ordered_by_code(self):
         ShippingProvider.objects.create(name="Delhivery", code="delhivery")
         ShippingProvider.objects.create(name="Blue Dart", code="bluedart")
+        # F5: the india_post row seeded by shipping/0007 sorts in too.
         self.assertEqual(
             list(ShippingProvider.objects.values_list("code", flat=True)),
-            ["bluedart", "delhivery"],
+            ["bluedart", "delhivery", "india_post"],
         )
 
     def test_the_model_field_types_are_the_spec_shape(self):

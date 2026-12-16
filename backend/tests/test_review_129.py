@@ -26,7 +26,7 @@ from common.testing import ApiTestCase
 from orders.access import guest_token, owns_order
 from orders.models import Coupon, Order, OrderItem, PaymentEvent
 from orders.views import checkout as checkout_views
-from products.models import StockReservation, products
+from products.models import Product, StockReservation
 
 GUEST_EMAIL = "review-guest@example.com"
 WEBHOOK_URL = "/api/v1/webhooks/razorpay/"
@@ -84,11 +84,20 @@ class ReviewDerivedPriceTests(ApiTestCase):
 
     def test_checkout_charges_the_public_minimum_active_variant_price(self):
         product = self.make_product(name="Review Matrix", price="30.00", stock=10)
-        self.make_variant(product=product, name="Small", price="10.00", stock=1)
+        small = self.make_variant(product=product, name="Small", price="10.00", stock=5)
         self.make_variant(product=product, name="Large", price="20.00", stock=1)
         # Product-only edit: the multi-variant rows stay the authority.
-        products.objects.filter(pk=product.pk).update(price=Decimal("99.00"))
-        self.seed_session_cart([(product, 2)])
+        Product.objects.filter(pk=product.pk).update(price=Decimal("99.00"))
+        # Post-flip the line names the minimum-priced variant explicitly
+        # (a product-only legacy line on a multi-variant product is
+        # ambiguous); its own price is the displayed minimum.
+        self.client.get("/api/cart/")
+        res = self.client.post(
+            "/api/cart/",
+            {"product_id": product.id, "variant_id": small.id, "quantity": 2},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201, res.data)
 
         res = self.checkout()
 
@@ -150,7 +159,7 @@ class ReviewCouponSubtotalBoundaryTests(ApiTestCase):
         )
         # Make the legacy column disagree with the public variant-derived
         # price so the base implementation cannot satisfy these pins.
-        products.objects.filter(pk=self.product.pk).update(price=Decimal("99.00"))
+        Product.objects.filter(pk=self.product.pk).update(price=Decimal("99.00"))
 
     def validate(self, coupon, cart):
         return checkout_views.validate_redeemable_coupon(coupon.code, cart)
@@ -209,7 +218,14 @@ class ReviewVariantGateTests(ApiTestCase):
 
     def test_a_single_variant_product_is_refused_when_its_variant_is_retired(self):
         self.product.variants.update(is_active=False)
-        self.seed_session_cart([(self.product, 1)])
+        # Seed the line directly: the cart gate now reads active-variant
+        # stock, so the API add itself would (correctly) refuse first.
+        self.client.get("/api/cart/")
+        from cart.models import CartItem
+
+        CartItem.objects.create(
+            cart=self.current_cart(), product=self.product, quantity=1
+        )
 
         res = self.checkout()
 
@@ -248,21 +264,62 @@ class ReviewGuestReplayProofTests(ApiTestCase):
         self.seed_session_cart([(self.product, 1)], client=client)
         return client
 
+    def _seed_keyless_candidate(self, client, product, quantity=1):
+        """A legacy (pre-#122 C3) keyless pending guest order, seeded directly.
+
+        The HTTP entry now refuses keyless checkouts, so the candidate is
+        built as a direct ORM caller would, with the placing cart linked
+        as that session's proof.
+        """
+        from products.models import ProductVariant
+
+        payload = self.checkout_payload(guest_email=GUEST_EMAIL)
+        candidate = Order.objects.create(
+            user=None,
+            guest_email=GUEST_EMAIL,
+            guest_token="review-legacy-token",
+            full_name=payload["full_name"],
+            phone=payload["phone"],
+            address=payload["address"],
+            city=payload["city"],
+            state=payload["state"],
+            pincode=payload["pincode"],
+            total_amount=product.price * quantity,
+        )
+        OrderItem.objects.create(
+            order=candidate,
+            product=product,
+            product_name=product.name,
+            variant=ProductVariant.objects.get(product=product),
+            price=product.price,
+            quantity=quantity,
+            subtotal=product.price * quantity,
+        )
+        cart = self.current_cart(client)
+        cart.order = candidate
+        cart.save(update_fields=["order"])
+        return candidate
+
     def test_a_keyless_cross_session_replay_discloses_nothing(self):
-        first = self.place()
+        candidate = self._seed_keyless_candidate(self.guest, self.product)
 
         replay = self.post(self.second_session())
 
-        self.assertEqual(replay.status_code, 404, replay.data)
+        # #122 C3: refused at the HTTP entry now, before any disclosure.
+        self.assertEqual(replay.status_code, 400, replay.data)
+        self.assertEqual(replay.data["error"], "Idempotency-Key header is required")
         self.assertNotIn("id", replay.data)
-        self.assertNotIn(first.data["guest_token"], replay.content.decode())
+        self.assertNotIn(candidate.guest_token, replay.content.decode())
         self.assertNotIn("full_name", replay.content.decode())
         self.assertEqual(Order.objects.count(), 1)
 
-        # The browser that placed the order still has the equivalent proof.
-        same_session = self.post(self.guest)
+        # The browser that placed the order still has the equivalent proof:
+        # a keyed same-session replay adopts the legacy candidate.
+        same_session = self.post(self.guest, key="review-keyless-adopt")
         self.assertEqual(same_session.status_code, 200, same_session.data)
-        self.assertEqual(same_session.data["id"], first.data["id"])
+        self.assertEqual(same_session.data["id"], candidate.id)
+        candidate.refresh_from_db()
+        self.assertEqual(candidate.idempotency_key, "review-keyless-adopt")
 
     def test_a_keyed_cross_session_replay_discloses_nothing(self):
         first = self.place(key="review-key-001")
@@ -287,8 +344,10 @@ class ReviewGuestReplayProofTests(ApiTestCase):
         # The same browser can still replay an earlier order after a newer
         # checkout moved the cart binding: the session's own order list is
         # the equivalent proof.
-        Order.objects.filter(pk=first.data["id"]).update(status="confirmed")
-        second = self.post(self.guest)
+        settled = Order.objects.get(pk=first.data["id"])
+        settled.status = "confirmed"
+        settled.save(update_fields=["status"])
+        second = self.post(self.guest, key="review-key-second")
         self.assertEqual(second.status_code, 201, second.data)
         self.assertNotEqual(second.data["id"], first.data["id"])
 
@@ -321,12 +380,7 @@ class ReviewGuestReplayProofTests(ApiTestCase):
             )
             first_client = self.fresh_client()
             self.seed_session_cart([(product, 1)], client=first_client)
-            created = first_client.post(
-                "/api/orders/checkout/",
-                self.checkout_payload(guest_email=GUEST_EMAIL),
-                format="json",
-            )
-            self.assertEqual(created.status_code, 201, created.data)
+            candidate = self._seed_keyless_candidate(first_client, product)
 
             second_client = self.fresh_client()
             self.seed_session_cart([(product, 1)], client=second_client)
@@ -338,32 +392,49 @@ class ReviewGuestReplayProofTests(ApiTestCase):
             )
 
             self.assertEqual(replay.status_code, 404, replay.data)
-            keyless_order = Order.objects.get(id=created.data["id"])
-            self.assertIsNone(keyless_order.idempotency_key)
+            candidate.refresh_from_db()
+            self.assertIsNone(candidate.idempotency_key)
 
     def test_a_keyless_cross_session_keyed_replay_does_not_bind_the_order(self):
-        first = self.place()
+        candidate = self._seed_keyless_candidate(self.guest, self.product)
 
         replay = self.post(self.second_session(), key="review-adopt-cross")
 
         self.assertEqual(replay.status_code, 404, replay.data)
-        order = Order.objects.get(id=first.data["id"])
-        self.assertIsNone(order.idempotency_key)
+        candidate.refresh_from_db()
+        self.assertIsNone(candidate.idempotency_key)
 
 
 @tag("orders")
 class ReviewKeyAdoptionTests(ApiTestCase):
     def test_a_stale_keyless_candidate_cannot_overwrite_the_first_binding(self):
+        from products.models import ProductVariant
+
         product = self.make_product(name="Review Adoption", price="5.00", stock=2)
         client = self.fresh_client()
         self.seed_session_cart([(product, 1)], client=client)
-        created = client.post(
-            "/api/orders/checkout/",
-            self.checkout_payload(guest_email=GUEST_EMAIL),
-            format="json",
+        payload = self.checkout_payload(guest_email=GUEST_EMAIL)
+        order = Order.objects.create(
+            user=None,
+            guest_email=GUEST_EMAIL,
+            guest_token="review-adoption-legacy",
+            full_name=payload["full_name"],
+            phone=payload["phone"],
+            address=payload["address"],
+            city=payload["city"],
+            state=payload["state"],
+            pincode=payload["pincode"],
+            total_amount=product.price,
         )
-        self.assertEqual(created.status_code, 201, created.data)
-        order = Order.objects.get(id=created.data["id"])
+        OrderItem.objects.create(
+            order=order,
+            product=product,
+            product_name=product.name,
+            variant=ProductVariant.objects.get(product=product),
+            price=product.price,
+            quantity=1,
+            subtotal=product.price,
+        )
         owner = {"user__isnull": True, "guest_email": GUEST_EMAIL}
         stale_first = Order.objects.get(pk=order.pk)
         stale_second = Order.objects.get(pk=order.pk)
@@ -397,6 +468,7 @@ class ReviewVerifyThrottleTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(guest_email=GUEST_EMAIL),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="review-throttle-guest-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
         return client, Order.objects.get(id=res.data["id"]), res.data["guest_token"]
@@ -598,6 +670,7 @@ class ReviewMalformedGuestTokenTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(guest_email=GUEST_EMAIL),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="review-malformed-checkout",
         )
         self.assertEqual(created.status_code, 201, created.data)
         order = Order.objects.get(id=created.data["id"])
@@ -689,6 +762,7 @@ class ReviewCapturedCouponHoldTests(ApiTestCase):
                         "id": "pay_REVIEW_HOLD",
                         "amount": 10000,
                         "currency": "INR",
+                        "status": "captured",
                         "order_id": order.razorpay_order_id,
                     }
                 }

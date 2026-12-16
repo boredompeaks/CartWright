@@ -6,10 +6,13 @@ when a required value is missing.
 
 import base64
 import hashlib
+import json
 import logging
 import os
 import re
+import stat
 import sys
+import tempfile
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -27,6 +30,11 @@ from dotenv import load_dotenv
 # The repo's one money-rounding rule; common.money is pure decimal, so importing
 # it here cannot touch a model before the apps are ready.
 from common.money import currency_exponent, is_supported_currency, quantize_money
+
+# common.sentry's module scope is stdlib-only, so importing it here cannot touch
+# a model either; the SDK import stays inside init_sentry, so an unconfigured
+# process still never loads it.
+from common.sentry import init_sentry
 
 load_dotenv()
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID")
@@ -134,7 +142,14 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    # Registers the pg_trgm similarity lookups catalogue search uses on PG.
+    "django.contrib.postgres",
     "rest_framework",
+    # The OpenAPI generator (S10) and its bundled UI assets: [sidecar] ships
+    # the Swagger UI / Redoc files so no CDN dist is ever fetched (SECURE_CSP
+    # below is self-only).
+    "drf_spectacular",
+    "drf_spectacular_sidecar",
     # Token tables behind refresh rotation, logout and session invalidation.
     "rest_framework_simplejwt.token_blacklist",
     "products",
@@ -153,6 +168,9 @@ MIDDLEWARE = [
     # First so X-Request-ID is on every response, including ones produced above
     # the view and the unhandled-exception 500.
     "common.middleware.RequestIDMiddleware",
+    # Outside the error-envelope middleware so legacy /api/ error responses
+    # also carry the #79 deprecation headers + census log; v1 untouched.
+    "common.middleware.LegacyAPIDeprecationMiddleware",
     "django.middleware.security.SecurityMiddleware",
     # Above WhiteNoise, or static short-circuits would escape the policy. The
     # nonce reaches admin templates through the csp context processor below.
@@ -167,8 +185,9 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
-    # Rewrites ad-hoc {"error": ...} returns into the uniform envelope; DRF
-    # exceptions are enveloped at the source, so each response is wrapped once.
+    # Rewrites ad-hoc {"error": ...} returns into the uniform envelope (or raises
+    # under ERROR_ENVELOPE_STRICT, #71); DRF exceptions are enveloped at the
+    # source, so each response is wrapped once.
     "common.errors.ErrorEnvelopeMiddleware",
 ]
 
@@ -306,7 +325,14 @@ def _databases_from_url(url, debug):
             f"DATABASE_URL (see backend/.env.example), or run with "
             f"DJANGO_DEBUG=true for local development."
         )
-    try:  # Persistent connections; a malformed int falls back to 60.
+    # #63: persistent connections, bounded and health-checked. 60s recycles
+    # a connection often enough that a failover, a restarted Postgres or a
+    # pooler-side close cannot strand workers on a dead socket for long,
+    # without paying a fresh connect per request; health checks then catch
+    # a connection that died inside that window before it is handed out.
+    # 0 (DB_CONN_MAX_AGE=0) is honoured as Django's close-per-request, and a
+    # malformed int falls back to 60 rather than refusing the boot.
+    try:
         config["CONN_MAX_AGE"] = int(os.getenv("DB_CONN_MAX_AGE", "60"))
     except ValueError:
         config["CONN_MAX_AGE"] = 60
@@ -315,6 +341,19 @@ def _databases_from_url(url, debug):
 
 
 DATABASES = _databases_from_url(os.getenv("DATABASE_URL"), DEBUG)
+
+# Postgres session timeouts (#63): settings.py and docker-compose.yml set
+# none of lock_timeout, statement_timeout or
+# idle_in_transaction_session_timeout in any environment, so the value in
+# force is the server's own (0 -- no timeout -- on a stock Postgres).
+# The only channel is DATABASE_URL's ?options=-c name=value pair, which
+# _query_options forwards into OPTIONS and libpq applies at connect; a
+# bare ?lock_timeout= pair is forwarded too but psycopg rejects it as an
+# invalid connection option (probed), so never document or set that form.
+# Per-environment values, and how to verify them with SHOW, live in
+# backend/docs/deploy-runbook.md ("Database connections and session
+# timeouts"); DatabaseSessionTimeoutSmokeTests asserts them on the live
+# connection.
 
 # One suite per test database: the runner takes an exclusive file lock keyed on
 # the resolved test DB and refuses while another run owns it
@@ -465,8 +504,16 @@ NOTIFICATION_OUTBOX_RETRY_BASE_SECONDS = _env_positive_int(
 NOTIFICATION_OUTBOX_RETRY_MAX_SECONDS = _env_positive_int(
     "NOTIFICATION_OUTBOX_RETRY_MAX_SECONDS", 3600
 )
+# PR194-delta1: replay attempts per durable intent before dead-lettering.
+NOTIFICATION_INTENT_MAX_ATTEMPTS = _env_positive_int(
+    "NOTIFICATION_INTENT_MAX_ATTEMPTS", 5
+)
 DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", EMAIL_HOST_USER)
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+# Public API origin for signed email links that must land on the backend
+# (restock unsubscribe, #241); defaults to FRONTEND_URL for single-origin
+# deployments, set it to the API host when the storefront is served apart.
+UNSUBSCRIBE_BASE_URL = (os.getenv("UNSUBSCRIBE_BASE_URL") or FRONTEND_URL).rstrip("/")
 
 # REDIS_URL is the single knob for the broker and the result backend; each can be
 # overridden. The localhost default carries no password, so a real deployment
@@ -511,7 +558,89 @@ CELERY_BEAT_DRAIN_OUTBOX_SECONDS = _env_positive_int(
 CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS = _env_positive_int(
     "CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS", 60
 )
+# Fresh-deploy grace for the drain heartbeat (#122 C4): before the first
+# completed drain pass stamps liveness, health stays ok for this long after
+# the heartbeat migration was applied, so a deploy judged before beat's
+# first tick never flaps. Deliberately a day, not ticks: it only governs the
+# never-stamped window (once a stamp exists the five-tick stale rule in
+# ops.services governs, and queued mail degrades on the stale-row rule
+# regardless), and deploy orderings that start web before beat get the
+# grace they need. An idle store whose beat was never started degrades
+# only when the grace lapses -- the documented tradeoff.
+NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS = _env_positive_int(
+    "NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS", 86400
+)
+# Actual drain cadence (seconds) behind the heartbeat/stale-row expiry in
+# ops.services (PR280-devin): unset or non-positive follows
+# CELERY_BEAT_DRAIN_OUTBOX_SECONDS, which is correct for Celery beat (the
+# five-tick default). Cron deployments running the drain from
+# `* * * * *` MUST set this to their cron period (60) when the Celery
+# interval is shorter, or /health/ 503s between successful drains.
+NOTIFICATION_DRAIN_INTERVAL_SECONDS = _env_int("NOTIFICATION_DRAIN_INTERVAL_SECONDS", 0)
+if NOTIFICATION_DRAIN_INTERVAL_SECONDS < 1:
+    NOTIFICATION_DRAIN_INTERVAL_SECONDS = None
 CELERY_BEAT_PURGE_HOUR = _env_int("CELERY_BEAT_PURGE_HOUR", 3)
+# Layer-D money-path sweeps (#86/#115 residuals, alert-only) are anchored
+# to wall-clock crontabs (below), reusing the daily purge precedent: an
+# interval entry installed at beat_init would restart its timer on every
+# beat recreation, so frequent releases could postpone a daily sweep
+# indefinitely, while a crontab always fires at its next wall-clock slot.
+# Reconciliation is hourly at :11 (its 24h default window covers a missed
+# tick); the sweep/purge are daily at CELERY_BEAT_PURGE_HOUR.
+# Retention passed to purge_payment_events by its beat task (the command
+# itself takes --days with no default, so scheduling must name a window).
+PAYMENT_EVENT_RETENTION_DAYS = _env_positive_int("PAYMENT_EVENT_RETENTION_DAYS", 30)
+# Held-capture auto-refund writer (#86): OFF by default (alert-only); ON is
+# the owner's separate activation call, not this setting's problem to make.
+PAYMENT_HELD_CAPTURE_AUTO_REFUND = _env_bool("PAYMENT_HELD_CAPTURE_AUTO_REFUND", False)
+# A recorded capture undrained past this age alerts: the drain ticks every
+# minute, so 900s is fifteen missed ticks, not one maintenance pause.
+RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS = _env_positive_int(
+    "RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS", 900
+)
+# Stranded held-capture intents (crash between reserve and enqueue) are
+# re-enqueued on this tick when the auto-refund flag's worker path is live.
+CELERY_BEAT_HELD_CAPTURE_RECONCILE_SECONDS = _env_positive_int(
+    "CELERY_BEAT_HELD_CAPTURE_RECONCILE_SECONDS", 60
+)
+
+# Shiprocket (F2, mock-first): default OFF. Credentials are env-only API-user
+# credentials (never the panel login); enabling without them fails the
+# shipping boot check. Live sandbox verification is a PRE-ENABLE gate.
+SHIPROCKET_ENABLED = _env_bool("SHIPROCKET_ENABLED", False)
+SHIPROCKET_EMAIL = (os.getenv("SHIPROCKET_EMAIL") or "").strip()
+SHIPROCKET_PASSWORD = os.getenv("SHIPROCKET_PASSWORD") or ""
+SHIPROCKET_WEBHOOK_TOKEN = (os.getenv("SHIPROCKET_WEBHOOK_TOKEN") or "").strip()
+SHIPROCKET_BASE_URL = (os.getenv("SHIPROCKET_BASE_URL") or "").strip().rstrip(
+    "/"
+) or "https://apiv2.shiprocket.in/v1/external"
+SHIPROCKET_PICKUP_LOCATION = (os.getenv("SHIPROCKET_PICKUP_LOCATION") or "").strip()
+SHIPROCKET_QUOTE_TTL_SECONDS = _env_positive_int("SHIPROCKET_QUOTE_TTL_SECONDS", 3600)
+SHIPROCKET_TIMEOUT_SECONDS = _env_positive_int("SHIPROCKET_TIMEOUT_SECONDS", 10)
+SHIPROCKET_TRACKING_POLL_SECONDS = _env_positive_int(
+    "SHIPROCKET_TRACKING_POLL_SECONDS", 900
+)
+
+# Delhivery B2C (F4): default OFF. The partner token is static (Delhivery
+# FAQ: it never expires) and env-only; enabling without the token or the
+# registered client name fails the shipping boot check (shipping.E004).
+# DELHIVERY_RATE_CARD is intentionally NOT a setting: quote() prices off
+# Delhivery's live charge-estimate endpoint (approximate per its docs,
+# cached), so no carrier prices are invented here.
+DELHIVERY_ENABLED = _env_bool("DELHIVERY_ENABLED", False)
+DELHIVERY_TOKEN = (os.getenv("DELHIVERY_TOKEN") or "").strip()
+DELHIVERY_CLIENT_NAME = (os.getenv("DELHIVERY_CLIENT_NAME") or "").strip()
+DELHIVERY_WEBHOOK_TOKEN = (os.getenv("DELHIVERY_WEBHOOK_TOKEN") or "").strip()
+DELHIVERY_BASE_URL = (os.getenv("DELHIVERY_BASE_URL") or "").strip().rstrip(
+    "/"
+) or "https://track.delhivery.com"
+DELHIVERY_PICKUP_LOCATION = (os.getenv("DELHIVERY_PICKUP_LOCATION") or "").strip()
+DELHIVERY_PICKUP_TIME = (os.getenv("DELHIVERY_PICKUP_TIME") or "").strip()
+DELHIVERY_QUOTE_TTL_SECONDS = _env_positive_int("DELHIVERY_QUOTE_TTL_SECONDS", 3600)
+DELHIVERY_TIMEOUT_SECONDS = _env_positive_int("DELHIVERY_TIMEOUT_SECONDS", 10)
+DELHIVERY_TRACKING_POLL_SECONDS = _env_positive_int(
+    "DELHIVERY_TRACKING_POLL_SECONDS", 900
+)
 
 
 def _interval_schedule(seconds):
@@ -576,7 +705,59 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
         "task": "orders.tasks.drain_recorded_captures",
         "schedule": _interval_schedule(CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS),
     },
+    # Heal tick for held-capture auto-refund intents reserved but never
+    # enqueued (crash window); re-enqueue is idempotent at the seam.
+    "reconcile_held_capture_refunds": {
+        "task": "orders.tasks.reconcile_held_capture_refunds",
+        "schedule": _interval_schedule(CELERY_BEAT_HELD_CAPTURE_RECONCILE_SECONDS),
+    },
+    # Read-only detector only (#86/#115 residual): no compensation writer is
+    # scheduled or implied; divergences alert via ops.alerts as before.
+    "reconcile_payments": {
+        "task": "ops.tasks.reconcile_payments",
+        "schedule": crontab(
+            minute="11",
+            hour="*",
+            day_of_week="*",
+            day_of_month="*",
+            month_of_year="*",
+        ),
+    },
+    "sweep_refund_reservations": {
+        "task": "orders.tasks.sweep_refund_reservations",
+        "schedule": crontab(
+            minute="23",
+            hour=CELERY_BEAT_PURGE_HOUR,
+            day_of_week="*",
+            day_of_month="*",
+            month_of_year="*",
+        ),
+    },
+    "purge_payment_events": {
+        "task": "orders.tasks.purge_payment_events",
+        "schedule": crontab(
+            minute="37",
+            hour=CELERY_BEAT_PURGE_HOUR,
+            day_of_week="*",
+            day_of_month="*",
+            month_of_year="*",
+        ),
+    },
 }
+
+# Tracking poll (F2/F4): registered ONLY when a carrier adapter is enabled,
+# so the disabled-by-default beat schedule is byte-identical to before F2.
+# The poll task resolves adapters by provider code, so one entry serves both.
+if SHIPROCKET_ENABLED or DELHIVERY_ENABLED:
+    _poll_seconds = (
+        SHIPROCKET_TRACKING_POLL_SECONDS
+        if SHIPROCKET_ENABLED
+        else DELHIVERY_TRACKING_POLL_SECONDS
+    )
+    CELERY_BEAT_EXTRA_SCHEDULE["poll_shipment_tracking"] = {
+        "task": "shipping.tasks.poll_shipment_tracking",
+        "schedule": _interval_schedule(_poll_seconds),
+    }
 
 
 # Mandatory MFA refuses an unenrolled privileged login, so the blocked account
@@ -605,6 +786,15 @@ def _env_dotted_path(name, default):
         )
     return raw
 
+
+# The payment provider adapter (orders.provider.ProviderAdapter). Only the
+# shape is resolved here; the class itself is imported lazily by
+# orders.provider.get_provider_adapter, never at settings import, and the
+# orders boot check (orders.checks) proves it resolves and conforms before
+# any money moves.
+PAYMENT_PROVIDER_ADAPTER = _env_dotted_path(
+    "PAYMENT_PROVIDER_ADAPTER", "orders.provider.RazorpayAdapter"
+)
 
 # STORAGES makes the media backend env-switchable with no code change. Defaults
 # are Django's own; staticfiles deliberately stays StaticFilesStorage because
@@ -678,6 +868,21 @@ MFA_TRUST_COOKIE_SAMESITE = os.getenv("MFA_TRUST_COOKIE_SAMESITE", "Strict")
 # plain Django view. An empty value disables the bound.
 ADMIN_LOGIN_THROTTLE_RATE = os.getenv("THROTTLE_ADMIN_LOGIN_RATE", "10/min")
 
+# Per-account login backoff (#61): delay doubles per failed login past the
+# threshold, capped, and resets on success. Cache-only like every throttle.
+ACCOUNT_LOGIN_BACKOFF_THRESHOLD = _env_positive_int(
+    "ACCOUNT_LOGIN_BACKOFF_THRESHOLD", 5
+)
+ACCOUNT_LOGIN_BACKOFF_BASE_SECONDS = _env_positive_int(
+    "ACCOUNT_LOGIN_BACKOFF_BASE_SECONDS", 60
+)
+ACCOUNT_LOGIN_BACKOFF_MAX_SECONDS = _env_positive_int(
+    "ACCOUNT_LOGIN_BACKOFF_MAX_SECONDS", 3600
+)
+ACCOUNT_LOGIN_BACKOFF_WINDOW_SECONDS = _env_positive_int(
+    "ACCOUNT_LOGIN_BACKOFF_WINDOW_SECONDS", 900
+)
+
 # Signed-challenge hook for the username-enumeration endpoints; unset disables
 # it. The minting contract is on _enforce_access_challenge in accounts/views.py.
 ACCOUNT_CHALLENGE_SECRET = os.getenv("ACCOUNT_CHALLENGE_SECRET", "")
@@ -714,6 +919,43 @@ def _test_redis_location(location):
     return parsed._replace(path=f"/{db}").geturl()
 
 
+def _default_alert_cache_location():
+    """The implicit alerts cache dir, created privately or refused.
+
+    A predictable path under the world-writable temp dir can be pre-claimed by
+    another local user, and FileBasedCache unpickles whatever it reads there -
+    code execution as this account. The name is per-uid so a root build step
+    (collectstatic) cannot leave a directory the runtime user must own; create
+    it 0700 and accept it only when it is a real directory we own, otherwise
+    fail closed and name the env knob.
+    """
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    name = "alert_cache" if uid is None else f"alert_cache-{uid}"
+    location = os.path.join(tempfile.gettempdir(), name)
+    try:
+        os.makedirs(location, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise ImproperlyConfigured(
+            f"cannot create the default alert cache at {location}: {exc}. "
+            "Set ALERT_CACHE_LOCATION to a writable directory."
+        ) from exc
+    info = os.lstat(location)
+    if not stat.S_ISDIR(info.st_mode) or (uid is not None and info.st_uid != uid):
+        raise ImproperlyConfigured(
+            f"refusing the default alert cache at {location}: it must be a "
+            "real directory owned by this user. "
+            "Set ALERT_CACHE_LOCATION to a safe directory."
+        )
+    os.chmod(location, 0o700)
+    if not os.access(location, os.R_OK | os.W_OK | os.X_OK):
+        raise ImproperlyConfigured(
+            f"refusing the default alert cache at {location}: it is not "
+            "readable, writable and searchable by this user. "
+            "Set ALERT_CACHE_LOCATION to a writable directory."
+        )
+    return location
+
+
 _default_cache_backend = _env_dotted_path(
     "CACHE_BACKEND",
     "django.core.cache.backends.redis.RedisCache"
@@ -738,8 +980,11 @@ CACHES = {
             "ALERT_CACHE_BACKEND",
             "django.core.cache.backends.filebased.FileBasedCache",
         ),
+        # BASE_DIR is root-owned in the image, so a non-root worker cannot
+        # create alert_cache under it; the temp dir is writable for every user
+        # and _default_alert_cache_location refuses a pre-claimed directory.
         "LOCATION": (os.getenv("ALERT_CACHE_LOCATION") or "").strip()
-        or str(BASE_DIR / "alert_cache"),
+        or _default_alert_cache_location(),
     },
 }
 # Per-type dedupe window for the pollable /health/ and dashboard triggers.
@@ -825,6 +1070,107 @@ def _env_money(name, default=None):
 # the rule is off. Rates themselves are staff-managed rows, not config.
 SHIPPING_FREE_THRESHOLD = _env_money("SHIPPING_FREE_THRESHOLD")
 
+# Largest order total (Decimal rupees, the stored unit of Order.total_amount)
+# a COD checkout may promise; at the cap is allowed, above it refused.
+COD_MAX_ORDER_TOTAL = _env_money("COD_MAX_ORDER_TOTAL", Decimal("10000.00"))
+
+
+def _env_dotted_path_list(name):
+    """Resolve a comma-separated list of importable dotted paths, default [].
+
+    Only the shape is checked here (see ``_env_dotted_path``): the classes are
+    imported lazily by their loader and step by the boot check, never here.
+    """
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return []
+    paths = [entry.strip() for entry in raw.split(",") if entry.strip()]
+    for path in paths:
+        if not _DOTTED_PATH.fullmatch(path):
+            raise ImproperlyConfigured(
+                f"{name} entries must be importable dotted Python paths; got {path!r}."
+            )
+    return paths
+
+
+# Enabled shipping-provider adapters (shipping.provider.ShoppingAdapter),
+# presence in the list = enabled; empty (the default) keeps every existing
+# shipping behaviour byte-identical. Per-carrier env switches (e.g. a future
+# SHIPROCKET_ENABLED) belong to that carrier's settings glue, not here.
+SHIPROCKET_ADAPTER_PATH = "shipping.shiprocket.ShiprocketAdapter"
+DELHIVERY_ADAPTER_PATH = "shipping.delhivery.DelhiveryAdapter"
+
+
+def _shipping_adapters_with_shiprocket(
+    paths, shiprocket_enabled, delhivery_enabled=False
+):
+    """Adapter list with carriers appended only when their switch is on."""
+    adapters = list(paths)
+    if shiprocket_enabled and SHIPROCKET_ADAPTER_PATH not in adapters:
+        adapters.append(SHIPROCKET_ADAPTER_PATH)
+    if delhivery_enabled and DELHIVERY_ADAPTER_PATH not in adapters:
+        adapters.append(DELHIVERY_ADAPTER_PATH)
+    return adapters
+
+
+SHIPPING_PROVIDER_ADAPTERS = _shipping_adapters_with_shiprocket(
+    _env_dotted_path_list("SHIPPING_PROVIDER_ADAPTERS"),
+    SHIPROCKET_ENABLED,
+    DELHIVERY_ENABLED,
+)
+
+# Parcel-weight fallback chain: variant weight, then product weight, then this.
+SHIPPING_DEFAULT_WEIGHT_GRAMS = _env_positive_int("SHIPPING_DEFAULT_WEIGHT_GRAMS", 500)
+
+
+def _env_dimensions_cm(name, default):
+    """Resolve an ``LxWxH`` centimetre triple, falling back with a warning."""
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    parts = raw.split("x")
+    try:
+        values = tuple(int(part) for part in parts)
+        if len(values) != 3 or any(value <= 0 for value in values):
+            raise ValueError
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "Ignoring %s value %r; using %s", name, raw, default
+        )
+        return default
+    return values
+
+
+# One parcel size for every booking v1: no per-product dimensions exist, so
+# carriers that bill by dimensions all see this declared default.
+SHIPPING_DEFAULT_DIMENSIONS_CM = _env_dimensions_cm(
+    "SHIPPING_DEFAULT_DIMENSIONS_CM", (30, 20, 10)
+)
+
+
+def _env_json_dict(name):
+    """Resolve a JSON-object env value, falling back to {} with a warning."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        value = None
+    if not isinstance(value, dict):
+        logging.getLogger(__name__).warning(
+            "Ignoring unparseable %s value; using {}", name
+        )
+        return {}
+    return value
+
+
+# Seller pickup point, settings-only in v1 (no DB model): empty means unset,
+# and a real carrier adapter refuses to book without it (F2 glue owns the
+# refusal shape).
+SHIPPING_PICKUP_ADDRESS = _env_json_dict("SHIPPING_PICKUP_ADDRESS")
+SHIPPING_PICKUP_NAME = (os.getenv("SHIPPING_PICKUP_NAME") or "").strip()
+
 
 # ISO 4217 currency codes are exactly three uppercase letters.
 _ISO_4217 = re.compile(r"^[A-Z]{3}$")
@@ -880,6 +1226,9 @@ REST_FRAMEWORK = {
     # Envelops DRF exceptions before rendering; the middleware above owns only
     # ad-hoc returns, so each response is wrapped once.
     "EXCEPTION_HANDLER": "common.errors.error_envelope_exception_handler",
+    # The schema class drf-spectacular registers; without it the generator
+    # behind /api/v1/schema/ falls back to DRF's empty default schema.
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
     # ObjectJSONParser is DRF's JSONParser plus the #72 central guard: a
     # non-object JSON body on a write reads as {} for every endpoint,
     # guarded or not. Form/multipart keep DRF's parsers untouched.
@@ -904,6 +1253,12 @@ REST_FRAMEWORK = {
         "username-probe": os.getenv("THROTTLE_USERNAME_PROBE_RATE", "5/min"),
         # Tighter than auth: each accepted request sends an email.
         "recovery": os.getenv("THROTTLE_RECOVERY_RATE", "5/min"),
+        # Guest claim-code recovery mails on a hit, so it carries the same
+        # mail-shaped budget, keyed per (IP, email) by its throttle class.
+        "guest_recovery": os.getenv("THROTTLE_GUEST_RECOVERY_RATE", "5/min"),
+        # Claim presentations; the per-order attempt lockout on the code row
+        # is the authority, this only bounds traffic per (IP, order).
+        "guest_claim": os.getenv("THROTTLE_GUEST_CLAIM_RATE", "10/min"),
         # Bounds gateway spend and order-id guessing.
         "payment": os.getenv("PAYMENT_THROTTLE_RATE", "10/min"),
         # Guest payment is keyed by client IP plus the presented token, so one
@@ -919,6 +1274,9 @@ REST_FRAMEWORK = {
         # Per-(IP + email) budget for anonymous opt-ins; separate from
         # 'restock' so the mail-bomb shape can be tightened independently.
         "restock-guest": os.getenv("THROTTLE_RESTOCK_GUEST_RATE", "5/min"),
+        # Signed-unsubscribe POSTs (#241): bounds repeated writes per IP;
+        # the signature itself is the authorization.
+        "restock-unsubscribe": os.getenv("THROTTLE_RESTOCK_UNSUBSCRIBE_RATE", "10/min"),
         # Server-to-server bursts, not brute force: signature verification is
         # the defence; this only bounds parsing work.
         "webhook": os.getenv("THROTTLE_WEBHOOK_RATE", "120/min"),
@@ -929,9 +1287,100 @@ REST_FRAMEWORK = {
     # How many reverse proxies stand in front, deciding whose address an
     # anonymous throttle budget keys on. The default trusts nothing and uses
     # REMOTE_ADDR; set it only behind a proxy that appends the real address and
-    # overwrites any client-supplied X-Forwarded-For.
+    # overwrites any client-supplied X-Forwarded-For. The deployed chain is
+    # client -> Cloudflare edge -> nginx -> gunicorn, so compose sets 2 and
+    # nginx resolves the client (backend/deploy/nginx/perfume-api.conf).
     "NUM_PROXIES": max(0, _env_int("NUM_PROXIES", 0)),
 }
+
+
+def _version_from(*candidates):
+    """The first readable VERSION stamp among candidates, stripped.
+
+    Loud by design: no stamp anywhere is a packaging error, and silently
+    inventing a version is how a schema ships the wrong one. The
+    Docker image carries backend/VERSION (copied with the sources); a
+    checkout carries the repo-root VERSION."""
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.read_text(encoding="utf-8").strip()
+    raise RuntimeError(
+        "No VERSION stamp found (looked for: "
+        + ", ".join(str(candidate) for candidate in candidates)
+        + "); refusing to invent a schema version."
+    )
+
+
+def _repo_version():
+    """The release VERSION stamp, so the schema version cannot drift from
+    releases. Checkouts read the repo-root VERSION; the Docker image
+    (backend/ build context, repo root outside it) carries the committed
+    backend/VERSION stamp instead. tests/test_openapi_schema.py pins the
+    stamp equal to the repo file, this setting equal to both, and the
+    no-stamp case raising -- a bump that misses the stamp fails loudly."""
+    return _version_from(BASE_DIR.parent / "VERSION", BASE_DIR / "VERSION")
+
+
+# The OpenAPI contract (S10). Staff-only (owner-approved default D7): the
+# schema enumerates the admin and webhook surface, so schema and both UIs
+# require is_staff -- anonymous callers are challenged (401: JWT is the
+# first authentication class, so it supplies the Bearer challenge) and
+# non-staff authenticated callers are refused (403). V1-only:
+# config.openapi.only_v1_endpoints drops the legacy /api/ aliases from
+# every generation (live endpoint and the `spectacular` CLI alike). The
+# ErrorEnvelope component documents the one wire shape every error takes
+# (common/errors.py); annotated operations reference it directly (S12).
+SPECTACULAR_SETTINGS = {
+    "TITLE": "Cartwright API",
+    "DESCRIPTION": (
+        "Cartwright headless commerce core -- storefront, accounts, admin "
+        "operations and the payment/carrier webhooks, under /api/v1/. "
+        "Money travels as decimal JSON values (minor units exist only at "
+        "the payment gateway). Every error response uses one envelope: "
+        "{error, code, details}."
+    ),
+    "VERSION": _repo_version(),
+    "SERVE_PERMISSIONS": ["rest_framework.permissions.IsAdminUser"],
+    # The schema/UIs are browser pages, so staff reach them with the Django
+    # admin session cookie, not a bearer token: JWT stays first (it supplies
+    # the 401 challenge for anonymous callers), plain SessionAuthentication
+    # recognises the admin session. The DRF default chain cannot do this --
+    # its session entry (SessionCartCSRFAuthentication) is a CSRF gate that
+    # authenticates nobody. GET-only views, so SessionAuthentication's CSRF
+    # enforcement on unsafe methods never engages here.
+    "SERVE_AUTHENTICATION": [
+        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "rest_framework.authentication.SessionAuthentication",
+    ],
+    "PREPROCESSING_HOOKS": ["config.openapi.only_v1_endpoints"],
+    "SWAGGER_UI_DIST": "SIDECAR",
+    "SWAGGER_UI_FAVICON_HREF": "SIDECAR",
+    "REDOC_DIST": "SIDECAR",
+    # Redoc search runs in a blob: Web Worker; SECURE_CSP has no worker-src,
+    # so the policy blocks it and every search would silently return
+    # nothing. Deliberate choice (Devin #251): disable the control rather
+    # than ship it broken -- Swagger UI keeps its own filter/search.
+    "REDOC_UI_SETTINGS": {"disableSearch": True},
+    "APPEND_COMPONENTS": {
+        "schemas": {
+            "ErrorEnvelope": {
+                "type": "object",
+                "required": ["error", "code", "details"],
+                "properties": {
+                    "error": {"type": "string"},
+                    "code": {"type": "string"},
+                    "details": {"type": "object", "additionalProperties": True},
+                },
+            },
+        },
+    },
+}
+
+# #71 step 1: strict error-envelope mode. When True, ErrorEnvelopeMiddleware
+# raises NonEnvelopeErrorResponse instead of rewriting an ad-hoc (or unmatched-
+# route) error body, so tests fail at the view site. Default False (rewrite)
+# until every ad-hoc site raises a DRF exception; tests opt in per-case.
+ERROR_ENVELOPE_STRICT = _env_bool("ERROR_ENVELOPE_STRICT", False)
 
 # Short-lived access token, rotating refresh token: the presented refresh dies
 # on rotation, and the blacklist tables make logout/reset revoke sessions.
@@ -977,6 +1426,15 @@ JWT_REFRESH_BODY_ACCEPT_DAYS = _env_int("JWT_REFRESH_BODY_ACCEPT_DAYS", 90)
 # The session cookie carries cart identity; Lax blocks cross-site POST
 # attachment, with server-side CSRF enforcement as the actual gate.
 SESSION_COOKIE_SAMESITE = os.getenv("SESSION_COOKIE_SAMESITE", "Lax")
+
+# Session/cookie ages (#63) are deliberately NOT set here, so the values in
+# force are Django's own defaults on the pinned Django -- SESSION_COOKIE_AGE
+# 1209600 (two weeks, with SESSION_EXPIRE_AT_BROWSER_CLOSE False) and
+# CSRF_COOKIE_AGE 31449600 (52 weeks) -- in every environment. Setting a
+# SESSION_COOKIE_AGE/CSRF_COOKIE_AGE env var has no effect until a line
+# here reads it; the JWT pair above (access 900s by default, refresh
+# 604800s, env-overridable) is the sign-in lifetime that does read env.
+# DatabaseConnectionContractTests pins these literals.
 
 # Both loopback spellings of the dev storefront, so a 127.0.0.1 page talks to
 # the API on the same host; refused outside development for CSRF.
@@ -1195,12 +1653,12 @@ def _init_error_tracking(
 ):
     """Initialise the denylist-guarded tracker; inert without a DSN.
 
-    The implementation lives in common.sentry, imported here so an unconfigured
-    process never loads the SDK; its logger is passed through so a refused DSN or
-    missing package warns from config.settings.
+    The implementation lives in common.sentry, imported at module scope above:
+    its module scope is stdlib-only and the SDK import stays inside
+    init_sentry, so an unconfigured process never loads the SDK. Its logger is
+    passed through so a refused DSN or missing package warns from
+    config.settings.
     """
-    from common.sentry import init_sentry
-
     return init_sentry(
         dsn=dsn,
         environment=environment,

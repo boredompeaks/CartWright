@@ -11,12 +11,13 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
-from common.audit import clean_audit_payload
+from common.audit_sanitize import clean_audit_payload
 from common.middleware import (
     NO_REQUEST_ID,
     REQUEST_ID_MAX_LENGTH,
     current_request_id,
 )
+from common.notification_registry import AuditCategory, category_for_event
 from common.querysets import AppendOnlyQuerySet
 
 # Dedicated channel (not __name__) so log tooling can route the trail; pinned
@@ -49,12 +50,9 @@ class AuditEvent(models.Model):
     trigger for direct SQL (see migration ``0013``).
     """
 
-    class Category(models.TextChoices):
-        ORDER = "order", "Order"
-        PAYMENT = "payment", "Payment"
-        AUTH = "auth", "Authentication"
-        CATALOGUE = "catalogue", "Catalogue"
-        STAFF = "staff", "Staff"
+    # The vocabulary lives in the notification-registry leaf so the registry
+    # can derive categories without importing this module; same enum object.
+    Category = AuditCategory
 
     # The surface the mutation arrived through, as a filterable field. ``SYSTEM``
     # means "not attributable", never "admin".
@@ -64,13 +62,17 @@ class AuditEvent(models.Model):
         SYSTEM = "system", "System"
 
     class EventType(models.TextChoices):
-        # Order lifecycle transitions. Membership here is NOT delivery:
-        # _EVENT_HANDLERS in common.notifications decides what has a handler.
+        # Built-in vocabulary constants. Membership here is NOT delivery and
+        # is no longer a field constraint: the notification registry decides
+        # what has a handler, and new registered events need no new member.
         ORDER_CREATED = "order.created", "Order created"
         ORDER_PAID = "order.paid", "Order paid"
         ORDER_SHIPPED = "order.shipped", "Order shipped"
         ORDER_DELIVERED = "order.delivered", "Order delivered"
         ORDER_CANCELLED = "order.cancelled", "Order cancelled"
+        REFUND_SETTLED = "refund.settled", "Refund settled"
+        RETURN_APPROVED = "return.approved", "Return approved"
+        RETURN_RECEIVED = "return.received", "Return received"
         PAYMENT_INITIATED = "payment.initiated", "Payment intent created"
         PAYMENT_SIGNATURE_REJECTED = (
             "payment.signature_rejected",
@@ -117,9 +119,10 @@ class AuditEvent(models.Model):
         STAFF_ROLES_UPDATED = "staff.roles_updated", "Staff roles updated"
 
     category = models.CharField(max_length=20, choices=Category.choices, db_index=True)
-    event_type = models.CharField(
-        max_length=50, choices=EventType.choices, db_index=True
-    )
+    # No choices: Django choices are validation-only (no DB constraint), so
+    # relaxing them is a state-only migration and registered new events are
+    # recordable without an enum edit. EventType above stays for constants.
+    event_type = models.CharField(max_length=50, db_index=True)
     actor = models.ForeignKey(
         "auth.User",
         on_delete=models.SET_NULL,
@@ -159,22 +162,43 @@ class AuditEvent(models.Model):
 
     class Meta:
         ordering = ("-created_at",)
+        # Backs the audit page's order_by("-created_at", "-id") pagination
+        # (ops.views.audit_log) without a per-view sort; -id breaks ties.
+        indexes = [
+            models.Index(
+                fields=["-created_at", "-id"], name="auditevent_created_id_idx"
+            )
+        ]
         verbose_name = "Audit event"
         verbose_name_plural = "Audit events"
 
     def __str__(self):
         return f"{self.created_at:%Y-%m-%d %H:%M:%S} {self.event_type}"
 
+    def get_event_type_display(self):
+        """Builtin label, or the raw value for a registered new event."""
+        return dict(self.EventType.choices).get(self.event_type, self.event_type)
+
     @classmethod
     def record(cls, event_type, actor=None, order=None, detail=None, source=None):
         """Append one event; the single sanctioned write path.
 
-        Call inside the same transaction as the side effect. ``category`` derives
-        from the dotted prefix, and the detail is sanitized here so no caller can
+        Call inside the same transaction as the side effect. ``category``
+        comes from the notification registry when the event is registered
+        there, else from the dotted prefix; an unknown prefix raises
+        ``ValueError`` loudly. The detail is sanitized here so no caller can
         bypass the scrubber.
         """
+        # The registry leaf derives from the event's prefix without importing
+        # this module, so the lookup is safe at call time.
+        category = category_for_event(event_type)
+        if category is None:
+            raise ValueError(
+                f"unknown audit event {event_type!r}: no registered category "
+                "and its prefix is not an AuditEvent.Category"
+            )
         event = cls.objects.create(
-            category=cls.Category(event_type.split(".", 1)[0]),
+            category=cls.Category(category),
             event_type=event_type,
             actor=actor if getattr(actor, "is_authenticated", False) else None,
             order=order,
@@ -227,6 +251,12 @@ class NotificationOutbox(models.Model):
 
     # An AuditEvent.EventType value; indexed because the drain query filters on it.
     event_type = models.CharField(max_length=50, db_index=True)
+    # One row per channel: dedup includes it, and this column says which
+    # channel this row delivers through. db_default keeps inserts from the
+    # previous backend (which names no channel) working during rollout.
+    channel = models.CharField(
+        max_length=20, default="email", db_default="email", db_index=True
+    )
     # Derived and unique, so the database enforces idempotence. TextField because
     # a length cap would truncate keys into collisions.
     dedup_key = models.TextField(unique=True)
@@ -263,6 +293,92 @@ class NotificationOutbox(models.Model):
 
     def __str__(self):
         return f"{self.created_at:%Y-%m-%d %H:%M:%S} {self.event_type} ({self.status})"
+
+
+class NotificationIntent(models.Model):
+    """Durable promise to enqueue one notification (issue #110 R2).
+
+    Written in the money/order transaction before the outbox enqueue is
+    attempted; a failed enqueue leaves the row PENDING for the replay sweep
+    instead of vanishing. ``dedup_key`` mirrors the outbox identity, DONE is
+    terminal, and attempts past the bound dead-letter loudly. Terminal rows
+    are deleted by ``purge_notification_outbox`` past the outbox TTL,
+    bounding any payload-derived residue in ``dedup_key`` (PR225-delta2).
+    """
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        DONE = "done", "Done"
+        DEAD = "dead", "Dead-lettered"
+
+    event_type = models.CharField(max_length=50, db_index=True)
+    channel = models.CharField(
+        max_length=20, default="email", db_default="email", db_index=True
+    )
+    dedup_key = models.TextField(unique=True)
+    # Persisted and forwarded to the outbox enqueue on every attempt, so two
+    # equal-value notifications for one order stay distinct (Devin #194).
+    occurrence = models.TextField(null=True, blank=True)
+    payload = models.JSONField(default=dict, blank=True)
+    status = models.CharField(
+        max_length=10,
+        choices=Status.choices,
+        default=Status.PENDING,
+        db_index=True,
+    )
+    attempts = models.PositiveIntegerField(default=0)
+    # intent-claim-race: live until the claim's outcome stamp clears it.
+    claimed_until = models.DateTimeField(null=True, blank=True)
+    last_error = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("created_at", "pk")
+        verbose_name = "Notification intent"
+        verbose_name_plural = "Notification intents"
+
+    def __str__(self):
+        return f"{self.created_at:%Y-%m-%d %H:%M:%S} {self.event_type} ({self.status})"
+
+
+class NotificationDrainHeartbeat(models.Model):
+    """Singleton liveness stamp for the notification drain (issue #122 C4).
+
+    Every completed drain pass rewrites this one row; the health probe
+    (``ops.services._notification_pipeline_healthy``) degrades when the stamp
+    is older than five beat ticks, even when the outbox is empty -- a dead
+    worker owing no mail was previously invisible. A database row, not a
+    cache key: with no shared cache configured the default cache is
+    per-process, so a worker's stamp would never reach the web process
+    serving /health/. No row at all means no drain has completed since the
+    heartbeat migration was applied (the fresh-deploy grace case).
+    """
+
+    stamped_at = models.DateTimeField()
+
+    class Meta:
+        verbose_name = "Notification drain heartbeat"
+        verbose_name_plural = "Notification drain heartbeats"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1  # singleton, like ops.SiteSettings
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def stamp(cls, when=None):
+        """Record one completed drain pass at ``when`` (default: now)."""
+        cls.objects.update_or_create(
+            pk=1, defaults={"stamped_at": when or timezone.now()}
+        )
+
+    @classmethod
+    def last_stamped_at(cls):
+        """The last completed drain pass, or None if none has completed."""
+        return cls.objects.values_list("stamped_at", flat=True).first()
+
+    def __str__(self):
+        return f"Notification drain heartbeat {self.stamped_at:%Y-%m-%d %H:%M:%S}"
 
 
 class SavedFilter(models.Model):

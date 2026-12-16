@@ -4,6 +4,7 @@ import type { Metadata } from "next";
 import HomeCarousel from "@/components/home/HomeCarousel";
 import { fetchProductsPage } from "@/lib/products-api";
 import { toJsonLdScriptContent } from "@/lib/json-ld";
+import { cspNonce } from "@/lib/nonce";
 import { getReturnWindow } from "@/lib/policies";
 import { pageMetadata } from "@/lib/pages";
 import { site } from "@/lib/site";
@@ -61,6 +62,7 @@ function CarouselFallback() {
 export default async function HomePage() {
   // The strip states the return window only when the API publishes one.
   const { days } = await getReturnWindow();
+  const nonce = await cspNonce();
   const organizationJsonLd = {
     "@context": "https://schema.org",
     "@type": "Organization",
@@ -73,6 +75,7 @@ export default async function HomePage() {
     <>
       <script
         type="application/ld+json"
+        nonce={nonce}
         dangerouslySetInnerHTML={{
           __html: toJsonLdScriptContent(organizationJsonLd),
         }}

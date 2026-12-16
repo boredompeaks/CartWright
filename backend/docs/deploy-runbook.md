@@ -42,6 +42,69 @@ the app, never to a 404. The app process must therefore have read access to
 `DJANGO_MEDIA_ROOT` (`/health/` already reports degraded when it is not
 writable).
 
+## Web capacity: gunicorn workers and threads (issue #64)
+
+Both web entrypoints (`backend/Dockerfile` CMD and the `Procfile` web line)
+delegate to the one shared startup script, `backend/scripts/gunicorn-web.sh`
+(pinned by `backend/tests/test_gunicorn_threads_contract.py`), which runs
+gthread workers sized from the environment, so capacity is tunable
+without a code edit or an image rebuild:
+
+| Key | Committed default | Meaning |
+| --- | --- | --- |
+| `GUNICORN_WORKERS` | `3` | worker **processes** (`--workers`) |
+| `GUNICORN_THREADS` | `4` | threads per worker (`--threads`, gthread) |
+
+Set them in the repo-root `.env` for a compose deployment (the backend
+service's `env_file` passes them through) or in the platform environment
+for a Procfile deployment. Gunicorn reads them once at boot, so a change
+takes effect on the next container recreate - `scripts/release.sh`'s
+restart step is enough; unset or empty falls back to the defaults above.
+A zero or negative count is refused by name before gunicorn binds
+(`scripts/gunicorn-web.sh` exits non-zero; PR285-devin) - 0 workers would
+listen without ever serving and 0 threads would fail worker boot.
+Counts are parsed with Python `int()` semantics - the parser gunicorn
+itself uses - so surrounding whitespace, an optional sign and underscores
+between digits (`" 2"`, `"+2"`, `"1_0"`) are accepted and normalized,
+while a value `int()` cannot parse is refused by name at startup.
+That refusal is deliberately louder than silently serving at the wrong size.
+
+### Why 3 x 4, and the connection arithmetic
+
+Concurrency is `workers x threads`: the defaults give **3 x 4 = 12**
+concurrent requests, replacing the old 3 sync workers where three slow
+outbound calls (a stalled Razorpay or SMTP wait, bounded by the
+`RAZORPAY_TIMEOUT` / `EMAIL_TIMEOUT` defaults in `backend/.env.example`)
+pinned the whole site. Raise threads first for that failure mode - a
+waiting thread costs almost nothing - and raise workers only with the
+CPU/RAM to feed them: a worker is a process, Python CPU work is GIL-bound
+per process, and 3 workers suit a small 2-4 vCPU container. More workers
+than vCPUs mostly buys context-switching, not throughput.
+
+The same product bounds database demand. With `DB_CONN_MAX_AGE=60` (the
+`DB_CONN_MAX_AGE` default; issue #63) each serving thread can hold one
+pooled connection, so the web tier needs at most **`workers x threads`
+connections**. The budget on one default Postgres (`max_connections=100`,
+97 usable after the 3 superuser-reserved slots) is:
+
+```
+replicas x workers x threads   (web, this knob)
++ Celery worker concurrency    (defaults to the CPU count)
++ beat / migrate / admin       (a handful of one-off sessions)
+<= max_connections - 3 reserved
+```
+
+Defaults: `1 x 3 x 4 = 12` web connections, leaving 85 slots for Celery,
+one-off sessions and growth. Keep the web share under half the budget on
+a default Postgres (the contract pin asserts the committed defaults do);
+if a load test ever shows connection saturation, raise `max_connections`
+deliberately or put PgBouncer in front - do not just multiply workers,
+and remember every extra replica multiplies the web term again.
+
+Tuning the knobs does not replace the load test: #64's acceptance is that
+the storefront stays responsive while the gateway is slow, which is an
+observed property of a sized deployment, not of these defaults alone.
+
 ## Environments and the database (SPEC-22-03, closes R-22.3)
 
 `DJANGO_ENV` names the deployment: `local`, `ci`, `staging` or `production`.
@@ -115,6 +178,67 @@ keys is still refused by name. So neither file can drift back into an
 unbuildable image or a crash-looping container without a red test, and the
 production guard cannot be quietly weakened from the deployment side.
 
+### Database connections and session timeouts (#63)
+
+Every app service (backend, worker, beat) opens pooled Django connections
+with **`CONN_MAX_AGE`: 60** seconds and **`CONN_HEALTH_CHECKS`: `True`** by
+default (`DB_CONN_MAX_AGE` / `DB_CONN_HEALTH_CHECKS` override; `0` is
+Django's close-per-request, a malformed int falls back to 60). Compose pins
+the same defaults on all three services, so a deployment that sets
+neither name in the repo-root `.env` still runs 60 / `true`; that is the
+value in force in local, CI, staging and production alike, because none
+of those environments sets the names in committed files.
+
+The Postgres **session** timeouts are a different thing, and the honest
+per-environment statement is that **this repository sets none of them
+anywhere** — not `settings.py`, not compose, not the build layer:
+
+| Setting | Committed value in every environment | How an environment could set it |
+| --- | --- | --- |
+| `lock_timeout` | unset → server default (`0` = no timeout on a stock Postgres) | `DATABASE_URL` `?options=-c lock_timeout=…` |
+| `statement_timeout` | unset → server default (`0` on stock) | `?options=-c statement_timeout=…` |
+| `idle_in_transaction_session_timeout` | unset → server default (`0` on stock) | `?options=-c idle_in_transaction_session_timeout=…` |
+
+Compose's `DATABASE_URL` anchor carries only `sslmode=disable`, and CI's
+and the local test `DATABASE_URL` carry no `options` pair, so 0 is the
+value actually in force for those; a staging/production host whose
+repo-root `.env` overrides `DATABASE_URL` with `-c` pairs runs *those*
+values instead — record them here when you set them, per environment, or
+nobody can confirm them (that confirmation gap is #63). Two traps, both
+probed live: a bare `?lock_timeout=5000` is forwarded into `OPTIONS` by
+`settings.py` but psycopg rejects it at connect (`invalid connection
+option`) — only the `?options=-c …` form reaches the server (URL-encode
+it, see `backend/.env.example`); and `SET LOCAL lock_timeout` inside
+backup/migration code is per-transaction, not a session value.
+
+Verify on a live connection (`manage.py shell`):
+
+```python
+from django.db import connection
+with connection.cursor() as cursor:
+    for name in ("lock_timeout", "statement_timeout",
+                 "idle_in_transaction_session_timeout"):
+        cursor.execute(f"SHOW {name}")
+        print(name, cursor.fetchone()[0])
+```
+
+`DatabaseSessionTimeoutSmokeTests` runs exactly this check in the suite
+(skipped on sqlite, which has no such settings): it asserts each `SHOW`
+value equals the `-c` value its `DATABASE_URL` supplied, or the
+documented server default `0` when none was supplied.
+
+Django **session/cookie ages** are the same in every environment because
+`settings.py` sets neither: **`SESSION_COOKIE_AGE` 1209600** (two weeks,
+Django's default; `SESSION_EXPIRE_AT_BROWSER_CLOSE` is `False`, so the
+age governs) and **`CSRF_COOKIE_AGE` 31449600** (52 weeks, Django's
+default), probed on the pinned Django. Setting those env names changes
+nothing until `settings.py` reads them. The sign-in lifetimes that do
+read env are the JWT pair: access 900s and refresh 604800s (seven days;
+the refresh cookie's `Max-Age` is synced to it), rotatable/revocable per
+`backend/.env.example`. `DatabaseConnectionContractTests` pins every
+literal in this section against compose, the boot env and this file, so
+changing a value without updating its pin fails the deployment contract.
+
 ## Non-production data: the controlled process (SPEC-22-09, closes R-22.4)
 
 The staging contract above says the staging database is "restored from a
@@ -164,13 +288,13 @@ venv\Scripts\python manage.py shell
 from decimal import Decimal
 from django.contrib.auth.models import User
 from orders.models import Coupon
-from products.models import products
+from products.models import Product
 
 # A synthetic catalogue. Invented names/prices; `category` is a CharField.
 for i, (name, price) in enumerate(
     [("Rose Aurum", "1499.00"), ("Amber Nocturne", "1899.50"), ("Cedre Blanc", "1299.00")]
 ):
-    products.objects.get_or_create(
+    Product.objects.get_or_create(
         slug=f"sample-{i}",
         defaults=dict(
             name=name,
@@ -242,7 +366,7 @@ answer is an **approved, sanitised artefact**, not a dump:
 | Written approval from the privacy owner **and** the deployment owner, recorded before any production row is read (who, when, purpose, which fields, which environment, who holds the artefact) | a data copy without a named owner and an end date is how personal data goes missing |
 | The transformation runs **inside the production perimeter** (the deploy host or a controlled copy there); the raw dump never leaves it, and the artefact is the sanitised output only | a sanitiser on a laptop has already copied the raw data |
 | Every field in the `retention.md` register is dropped or replaced, by **data class**, not by a hand-picked column list: `User.email`, `User.username`, `Order.full_name` / `.phone` / `.address` / `.city` / `.state` / `.pincode` / guest `.email`, `TOTPDevice.secret` (MFA secrets never leave, transformed or not), `AuditEvent.detail` (it carries usernames - [R-17.32]) | a field-level mapping that misses one column ships a customer's name |
-| **Free text is the trap**: `products.description`, order notes, `StockMovement.note`, admin `LogEntry` messages and any string inside `AuditEvent.detail` can hold a human-typed name, so the artefact is **reviewed by a human** before it is loaded anywhere | redaction rules over structured columns cannot see a name typed into a text area |
+| **Free text is the trap**: `Product.description`, order notes, `StockMovement.note`, admin `LogEntry` messages and any string inside `AuditEvent.detail` can hold a human-typed name, so the artefact is **reviewed by a human** before it is loaded anywhere | redaction rules over structured columns cannot see a name typed into a text area |
 | Keep shape, drop values: volumes, key distributions, index selectivity and pagination depth survive sanitisation, which is what a non-prod environment is for | the point of the artefact is realism of *behaviour*, not of *people* |
 | The artefact is named with its approval, loaded into a throwaway database, and deleted when the work ends - never committed, never uploaded to a shared drive, never attached to a ticket | it is still personal data until proven otherwise |
 | If it reaches a developer machine, that machine is a production-data machine: full-disk encryption, no cloud sync, no backup, and it is wiped at the end | the copy outlives the ticket that justified it otherwise |
@@ -311,7 +435,10 @@ location / {
     proxy_pass http://127.0.0.1:8000;
     proxy_set_header Host              $host;
     proxy_set_header X-Forwarded-Proto $scheme;   # required: the SSL redirect
-    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    # Never $proxy_add_x_forwarded_for: it keeps the caller's entries and
+    # appends the proxy hop. Client identity is resolved in
+    # backend/deploy/nginx/perfume-api.conf (include it in this location).
+    proxy_set_header X-Forwarded-For   $remote_addr;
 }
 ```
 
@@ -349,6 +476,32 @@ out of the committed compose file, boots the app with them, and asserts that
 `DJANGO_DEBUG=true` with no hardening keys keeps the development-safe
 defaults - so the deploy layer can be hardened without the settings defaults
 (and therefore local development and the test suite) moving.
+
+## Client IP behind Cloudflare (throttle keys)
+
+The deployed chain is **client -> Cloudflare edge -> nginx -> gunicorn**.
+Anonymous throttle budgets are keyed on the client address DRF derives from
+`X-Forwarded-For` and `NUM_PROXIES`; with the hop count wrong, one client's
+budget splits across rotating Cloudflare edge addresses and a burst never
+reaches 429.
+
+- **nginx** (`backend/deploy/nginx/perfume-api.conf`): `real_ip` trusts only
+  the Cloudflare ranges and reads `CF-Connecting-IP`, then nginx **overwrites**
+  `X-Forwarded-For` with the resolved `$remote_addr` - never
+  `$proxy_add_x_forwarded_for`. A peer outside those ranges keeps its own
+  address, so forged headers buy nothing. Include it in the backend
+  `location`: `proxy_set_header` is not inherited into a location that
+  declares its own.
+- **Django**: `NUM_PROXIES=2` - the two hops above. `docker-compose.yml`
+  defaults it; an explicit `NUM_PROXIES` in the deploy host's `.env`
+  outranks compose, so remove a stale `NUM_PROXIES=1` when rolling this out.
+  `2` also stays correct while an older nginx config is still appending.
+- The backend port is published on loopback only (`127.0.0.1:8000`): a
+  caller who reaches gunicorn directly could otherwise supply both XFF
+  entries and rotate them.
+
+Verify after reload: one fixed client bursts the coupon preview and sees
+`10x400 -> 429` with `Retry-After`, while a second client still gets 400.
 
 ## Error tracking and uptime (SPEC-22-04, R-22.13 / R-22.12)
 
@@ -816,56 +969,66 @@ candidate, so it cannot mask a newer backup. The selected dump's manifest is
 required, and the drill exits non-zero if the drill cannot run or the backup
 does not verify - cron mails that. It needs `pg_restore`, `createdb`, `dropdb`
 and `psql` in the backend image, the same `postgresql-client` prerequisite as
-`backup_db` (below); until the image carries it, the drill refuses by name
-rather than passing an unverified artifact.
+`backup_db` (below); the image now ships it, and the drill refuses by name
+rather than passing an unverified artifact if the binaries are ever absent.
 
-The drill runs in the same topology as the release. On a host with the UAT
-release's standalone `cartwright-pg` container it adds `compose.uat.yml` and
+Both scripts run in the same topology as the release, through one shared
+selector (`scripts/lib/release-topology.sh`). On a host with the UAT release's
+standalone `cartwright-pg` container they add `compose.uat.yml` and
 `--no-deps`, so the one-shot backend joins `cartwright-net` and the bundled `db`
 service is not started. Hosts using the bundled database keep the base compose
-configuration. `RESTORE_DRILL_TOPOLOGY=base|uat|auto` (default `auto`) makes
-the choice explicit when needed.
+configuration. `BACKUP_TOPOLOGY` and `RESTORE_DRILL_TOPOLOGY`
+(`base|uat|auto`, default `auto`) make the choice explicit when needed.
 
-### The prerequisite: the image has no `pg_dump`
+### The prerequisite: the PostgreSQL client in the image
 
-`backup_db` shells out to `pg_dump`, and the backend image (SPEC-2-10a)
-installs `psycopg` - the *driver* - not the *client*. Until the image carries
-the PostgreSQL client the script stops with that refusal by name rather than
-producing nothing quietly. Either remedy, in order of preference:
+`backup_db` shells out to `pg_dump` and the drill to `pg_restore`, `createdb`,
+`dropdb` and `psql`. The backend image ships the PostgreSQL client from PGDG
+(`postgresql-client-18`), version-pinned in `backend/Dockerfile` and
+major-matched to the release database (PostgreSQL 18): `pg_dump` refuses a
+server newer than itself, so a client older than the server cannot dump it,
+while a newer client reads older servers such as the bundled
+`postgres:17-alpine`. The topology each script runs in is chosen at run time
+(above), so the client is the one prerequisite they share.
+`tests/test_postgres_client_contract.py` pins the package, its client major
+and the exact version, so the image cannot silently regress to "no
+`pg_dump`".
 
-1. **Add the client to the image** (one line in `backend/Dockerfile`, next to
-   `pip install`):
-   `RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client && rm -rf /var/lib/apt/lists/*`.
-   Then `scripts/backup.sh` works unchanged.
-2. **No image change - dump with the postgres image's own client.** The `db`
-   service (`postgres:17-alpine`) already carries `pg_dump`, and inside that
-   container `POSTGRES_USER`/`POSTGRES_DB` are already in the environment, so
-   no credential is passed on any command line:
+PGDG rotates point releases out of its index. When the pinned version stops
+resolving, bump the Dockerfile pin and `CLIENT_VERSION` in
+`tests/test_postgres_client_contract.py` together, to the current
+`postgresql-client-18` (`apt-cache policy` on a build host shows it).
 
-   ```bash
-   cd /srv/cartwright-store
-   dump="$BACKUP_DIR/cartwright-$(date -u +%Y%m%dT%H%M%SZ).dump"
-   docker compose exec -T db sh -c \
-     'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom --no-owner --no-privileges --no-password' \
-     > "$dump"
-   # then apply the same retention policy with the same code:
-   docker compose run --rm -T -v "$BACKUP_DIR:/backups" -e BACKUP_DIR=/backups \
-     backend python manage.py backup_db --prune-only
-   ```
+The no-image-change fallback below remains for an operator whose host has not
+yet been redeployed. **Dump with the postgres image's own client.** The `db`
+service (`postgres:17-alpine`) already carries `pg_dump`, and inside that
+container `POSTGRES_USER`/`POSTGRES_DB` are already in the environment, so
+no credential is passed on any command line:
 
-   `--prune-only` is why it exists: the retention policy is the command's, so
-   both routes keep exactly the newest `BACKUP_RETENTION` dumps and cannot
-   disagree about the filename scheme. It also removes the manifests of the
-   dumps it prunes, and any manifest whose dump is already gone.
+```bash
+cd /srv/cartwright-store
+dump="$BACKUP_DIR/cartwright-$(date -u +%Y%m%dT%H%M%SZ).dump"
+docker compose exec -T db sh -c \
+  'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom --no-owner --no-privileges --no-password' \
+  > "$dump"
+# then apply the same retention policy with the same code:
+docker compose run --rm -T -v "$BACKUP_DIR:/backups" -e BACKUP_DIR=/backups \
+  backend python manage.py backup_db --prune-only
+```
 
-   **This route writes no manifest.** The manifest must be read from the same
-   snapshot `pg_dump` exports, and that snapshot belongs to the process that
-   takes the dump; `backup_db --prune-only` only applies retention. A dump taken
-   this way has no `<dump>.manifest.json`, so `restore_drill --from-backup`
-   refuses it rather than passing an unverified artifact. Use option 1 for
-   backups you intend to verify with the drill. Until then, restore these dumps
-   manually per `runbook-incident-recovery.md` §3a and verify the row counts
-   yourself; do not treat them as drill-verified.
+`--prune-only` is why it exists: the retention policy is the command's, so
+the image route and this fallback keep exactly the newest `BACKUP_RETENTION`
+dumps and cannot disagree about the filename scheme. It also removes the
+manifests of the dumps it prunes, and any manifest whose dump is already gone.
+
+**This route writes no manifest.** The manifest must be read from the same
+snapshot `pg_dump` exports, and that snapshot belongs to the process that
+takes the dump; `backup_db --prune-only` only applies retention. A dump taken
+this way has no `<dump>.manifest.json`, so `restore_drill --from-backup`
+refuses it rather than passing an unverified artifact. Use the image's own
+backup for backups you intend to verify with the drill. Until then, restore
+these dumps manually per `runbook-incident-recovery.md` §3a and verify the row
+counts yourself; do not treat them as drill-verified.
 
 ### What this does and does not cover
 
@@ -894,6 +1057,15 @@ producing nothing quietly. Either remedy, in order of preference:
 - **Not covered at all.** The guarantees above assume the host's own disk,
   its filesystem and its cron are healthy. None of this defends against a
   destroyed host, a wiped volume, or a credential leak.
+
+## Variant-backfill migration (#121): pause catalogue/variant writes
+
+During `migrate` in the release flow the old backend is still serving, so pause
+catalogue/variant-admin writes before running `scripts/release.sh` (or
+`release-uat.sh`); both print this warning at the migrate step. The backfill is
+rerun-safe/idempotent if a run fails. Residual: a variant created mid-migration
+can leave a duplicate `Default` - delete the unintended `Default` afterwards
+(PROTECT: only if no stock movements or order items reference it).
 
 ## Rolling back a bad release (SPEC-22-02, closes R-22.23)
 

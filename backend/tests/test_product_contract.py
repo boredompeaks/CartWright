@@ -10,7 +10,7 @@ from decimal import Decimal
 from django.test import tag
 
 from common.testing import ApiTestCase
-from products.models import ProductVariant, products
+from products.models import Product, ProductVariant
 
 
 def write_payload(name, price="99.00", stock=9):
@@ -87,7 +87,7 @@ class ProductVariantReadContractTests(ApiTestCase):
         self.make_variant(product=pricey, name="Pricey Large", price="400.00", stock=0)
         # Decouple the legacy column: this is V1's unbackfilled shape, and the
         # payload must not read it.
-        products.objects.filter(pk=pricey.pk).update(price=Decimal("1.00"))
+        Product.objects.filter(pk=pricey.pk).update(price=Decimal("1.00"))
 
         res = self.client.get("/api/products/", {"max_price": "150"})
         self.assertEqual(res.status_code, 200, res.data)
@@ -117,7 +117,7 @@ class ProductVariantReadContractTests(ApiTestCase):
         pricey = self.make_product(name="Pricey Oud", price="1000.00", stock=0)
         self.make_variant(product=pricey, name="Pricey Small", price="200.00", stock=0)
         self.make_variant(product=pricey, name="Pricey Large", price="400.00", stock=0)
-        products.objects.filter(pk=pricey.pk).update(price=Decimal("1.00"))
+        Product.objects.filter(pk=pricey.pk).update(price=Decimal("1.00"))
 
         res = self.client.get("/api/products/", {"ordering": "price"})
         self.assertEqual(res.status_code, 200, res.data)
@@ -264,7 +264,7 @@ class ProductVariantWriteContractTests(ApiTestCase):
             "variants" in res.data or "variants" in res.data.get("details", {}),
             res.data,
         )
-        self.assertFalse(products.objects.filter(name="Empty Rose").exists())
+        self.assertFalse(Product.objects.filter(name="Empty Rose").exists())
 
     def test_staff_create_with_two_variants_persists_both_rows(self):
         payload = write_payload("Two Rose")
@@ -294,7 +294,7 @@ class ProductVariantWriteContractTests(ApiTestCase):
             {variant.get("name") for variant in body.get("variants") or []},
             {"Small", "Large"},
         )
-        product = products.objects.get(slug=body.get("slug"))
+        product = Product.objects.get(slug=body.get("slug"))
         small = product.variants.get(name="Small")
         self.assertEqual(small.price, Decimal("5.50"))
         self.assertEqual(small.stock, 2)
@@ -303,9 +303,10 @@ class ProductVariantWriteContractTests(ApiTestCase):
         self.assertIsNone(large.price)
         self.assertEqual(large.stock, 3)
         self.assertTrue(large.sku)
-        # The legacy columns are a write-through cache of the variant rows now.
-        self.assertEqual(product.price, Decimal("5.50"))
-        self.assertEqual(product.stock, 5)
+        # Post-flip the legacy columns are frozen at the submitted
+        # opening values; the variant rows carry 5.50 / 5.
+        self.assertEqual(product.price, Decimal("99.00"))
+        self.assertEqual(product.stock, 9)
 
     def test_staff_patch_replaces_the_variant_set(self):
         product = self.make_product(name="Patch Rose", price="30.00", stock=3)
@@ -414,9 +415,10 @@ class ProductVariantWriteContractTests(ApiTestCase):
         self.assertIsNone(res.data.get("price"))
         self.assertEqual(res.data.get("stock"), 0)
         self.assertEqual(res.data.get("variant_count"), 1)
-        product = products.objects.get(slug=res.data.get("slug"))
+        product = Product.objects.get(slug=res.data.get("slug"))
         self.assertEqual(product.price, Decimal("88.00"))
-        self.assertEqual(product.stock, 0)
+        # Frozen at the submitted opening stock (4), not the variant's 0.
+        self.assertEqual(product.stock, 4)
 
     def test_duplicate_variant_names_are_rejected_with_400(self):
         payload = write_payload("Duplicate Rose")
@@ -429,4 +431,4 @@ class ProductVariantWriteContractTests(ApiTestCase):
 
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("variants", res.data.get("details", {}))
-        self.assertFalse(products.objects.filter(name="Duplicate Rose").exists())
+        self.assertFalse(Product.objects.filter(name="Duplicate Rose").exists())

@@ -2,7 +2,7 @@ from django.conf import settings
 from django.db import models
 from django.db.models import Q
 
-from products.models import ProductVariant, products
+from products.models import Product, ProductVariant
 
 
 class Cart(models.Model):
@@ -66,7 +66,7 @@ class Cart(models.Model):
 class CartItem(models.Model):
     cart = models.ForeignKey(Cart, on_delete=models.CASCADE, related_name="items")
 
-    product = models.ForeignKey(products, on_delete=models.CASCADE)
+    product = models.ForeignKey(Product, on_delete=models.CASCADE)
 
     # task: T-20261120-003 — nullable until the cart moves onto variants; a
     # line dies with the variant it points at, like the product FK beside it.
@@ -86,8 +86,17 @@ class CartItem(models.Model):
         return f"{self.product.name} x {self.quantity}"
 
     class Meta:
+        # One line per bought variant; NULL-variant legacy lines key on
+        # (cart, product) alone, since NULLs never collide in a unique index.
         constraints = [
             models.UniqueConstraint(
-                fields=["cart", "product"], name="unique_cart_product"
-            )
+                fields=["cart", "product"],
+                condition=Q(variant__isnull=True),
+                name="unique_cart_product_legacy",
+            ),
+            models.UniqueConstraint(
+                fields=["cart", "product", "variant"],
+                condition=Q(variant__isnull=False),
+                name="unique_cart_product_variant",
+            ),
         ]

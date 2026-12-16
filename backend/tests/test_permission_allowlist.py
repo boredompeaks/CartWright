@@ -55,7 +55,7 @@ def _aliases(legacy, v1, reason):
     """Both mounts of one urlconf object (``config/urls.py`` re-uses them)."""
     return {
         legacy: reason,
-        v1: "v1 alias of %s: the same view object, included twice." % legacy,
+        v1: f"v1 alias of {legacy}: the same view object, included twice.",
     }
 
 
@@ -205,6 +205,35 @@ ALLOWLIST.update(
         _GUEST_ORDER_REASON,
     )
 )
+ALLOWLIST.update(
+    _aliases(
+        "/api/orders/guest/recovery/",
+        "/api/v1/store/orders/guest/recovery/",
+        "Public: the caller lost the token; a code is mailed only to the "
+        "order's own guest inbox and the answer is uniform.",
+    )
+)
+ALLOWLIST.update(
+    _aliases(
+        "/api/orders/guest/claim/",
+        "/api/v1/store/orders/guest/claim/",
+        "Public: the emailed one-time claim code is the credential presented.",
+    )
+)
+ALLOWLIST.update(
+    _aliases(
+        "/api/orders/guest-recovery/",
+        "/api/v1/store/orders/guest-recovery/",
+        "Public: alias of guest/recovery/ - same view, same uniform answer.",
+    )
+)
+ALLOWLIST.update(
+    _aliases(
+        "/api/orders/guest-claim/",
+        "/api/v1/store/orders/guest-claim/",
+        "Public: alias of guest/claim/ - the emailed code is the credential.",
+    )
+)
 for _legacy_payment, _v1_payment in (
     ("/api/orders/payment/", "/api/v1/store/orders/payment/"),
     ("/api/orders/payment/verify/", "/api/v1/store/orders/payment/verify/"),
@@ -261,8 +290,32 @@ ALLOWLIST.update(
         "submitted email; GET and email-less POST stay auth-only.",
     )
 )
+ALLOWLIST.update(
+    _aliases(
+        "/api/products/restock-unsubscribe/",
+        "/api/v1/store/products/restock-unsubscribe/",
+        "Public: the signed token POSTed in the body is the only credential "
+        "and it names exactly one restock opt-in row (#241).",
+    )
+)
 ALLOWLIST["/api/v1/webhooks/razorpay/"] = (
     "Public: the provider's signature over the raw body is the only credential."
+)
+ALLOWLIST.update(
+    _aliases(
+        "/api/shipping/webhooks/shiprocket/",
+        "/api/v1/store/shipping/webhooks/shiprocket/",
+        "Public: the carrier's x-api-key header verified inside the view is "
+        "the only credential.",
+    )
+)
+ALLOWLIST.update(
+    _aliases(
+        "/api/shipping/webhooks/delhivery/",
+        "/api/v1/store/shipping/webhooks/delhivery/",
+        "Public: the carrier's x-delhivery-token header verified inside the "
+        "view is the only credential.",
+    )
 )
 
 # The three reviewed public shapes. A path may only be allowlisted when its

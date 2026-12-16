@@ -1,3 +1,4 @@
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from products.serializers import ProductSerializer
@@ -13,6 +14,7 @@ class CartItemSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "product",
+            "variant",
             "quantity",
             "created_at",
         ]
@@ -35,6 +37,7 @@ class CartSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
 
+    @extend_schema_field({"type": "string", "nullable": True})
     def get_coupon_code(self, obj):
         # A method field keeps the nullable FK traversal explicit instead of
         # relying on DRF's source-chain None handling.

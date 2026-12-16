@@ -33,7 +33,7 @@ def _money(value, option):
     try:
         amount = quantize_money(Decimal(value))
     except (ArithmeticError, ValueError, TypeError):
-        raise CommandError(f"{option} must be a money amount, got {value!r}")
+        raise CommandError(f"{option} must be a money amount, got {value!r}") from None
     if not amount.is_finite() or amount < Decimal("0.00"):
         raise CommandError(
             f"{option} must be a finite amount of zero or more, got {value!r}"

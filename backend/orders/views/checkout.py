@@ -14,10 +14,11 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Q
 from django.utils import timezone
-from rest_framework import status
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes, throttle_scope
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -26,37 +27,54 @@ from cart.models import Cart
 from cart.services import resolve_cart
 from common.models import AuditEvent
 from common.money import quantize_money
+from config.openapi import ERROR_ENVELOPE_REF
 
 # Checkout mints the lifecycle's stock holds.
-from products.models import StockReservation
+from products.models import ProductVariant, StockReservation
 
 # The client names a delivery OPTION only, never an amount, so the shipping
 # cost stays out of the client's hands.
-from shipping.pricing import ShippingUnavailable, quote_shipping
+from shipping.parcel import resolved_lines_weight_grams
+from shipping.pricing import (
+    ShippingUnavailable,
+    adapter_shipping_amount,
+    quote_shipping,
+)
 
 from ..access import (
     GUEST_TOKEN_HEADER as GUEST_TOKEN_HEADER,
 )
 from ..access import (
     GUEST_TOKEN_MAX_LENGTH,
+    guest_email_fingerprint,
     guest_token,
+    is_lookup_safe,
     order_not_found,
     owns_order,
     resolve_owned_order,
 )
 from ..inventory import (
     StockUnavailable,
+    coupon_committed_uses,
     lock_available_products,
     valid_coupon_hold_count,
+    with_deadlock_retries,
 )
 from ..maintenance import maintenance_active
 from ..models import Coupon, Order, OrderItem, OrderStatusEvent
 from ..serializers import CouponPreviewSerializer, OrderSerializer, money_string
 
 # Order-creation transition audit trigger.
-from ..state import TRIGGER_ORDER_CREATE
+from ..state import (
+    PAYMENT_METHOD_COD,
+    PAYMENT_METHOD_PREPAID,
+    TRIGGER_ORDER_CREATE,
+)
 
 logger = logging.getLogger(__name__)
+
+# task: PR215-delta1 -- sentinel: no carrier amount pre-resolved by the caller.
+_ADAPTER_NOT_RESOLVED = object()
 
 
 def _maintenance_active():
@@ -112,6 +130,26 @@ class _CouponUsageUnavailable(Exception):
         super().__init__("This coupon has reached its usage limit")
 
 
+class _CodTotalOverCap(Exception):
+    """A COD checkout priced above the store's COD cap (settings)."""
+
+
+# The payment method the client names at checkout; absent means prepaid,
+# exactly the model default the row carried before COD input existed.
+def _requested_payment_method(body):
+    """``(method, rejection)`` for the body's payment_method, or a 400."""
+    raw = body.get("payment_method")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return PAYMENT_METHOD_PREPAID, None
+    normalized = str(raw).strip().lower()
+    if normalized not in (PAYMENT_METHOD_PREPAID, PAYMENT_METHOD_COD):
+        return None, Response(
+            {"error": "payment_method must be 'prepaid' or 'cod'"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    return normalized, None
+
+
 # Cap mirrors the Order.idempotency_key column width, so an oversized value is a
 # 400 here instead of a database error at insert time.
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
@@ -121,6 +159,10 @@ IDEMPOTENCY_KEY_MAX_LENGTH = 128
 # the session cart so a retry from the same browser can prove it placed the
 # order without replaying the guest token; a fresh session cannot.
 GUEST_ORDER_SESSION_KEY = "guest_order_ids"
+# Beside the ids: the canonical guest email each placed order was minted
+# under, so a converted order (whose email column is cleared) can still be
+# matched to the guest namespace its keyed replay arrives in.
+GUEST_ORDER_EMAILS_SESSION_KEY = "guest_order_emails"
 GUEST_ORDER_SESSION_LIMIT = 20
 
 
@@ -186,10 +228,32 @@ def _checkout_response(order, status_code, include_guest_token=False):
 _SHIPPING_FIELDS = ("full_name", "phone", "address", "city", "state", "pincode")
 
 
+def _sole_active_variant_id(product_id, cache):
+    """The product's one active variant id, or None; cached per dedup probe."""
+    if product_id not in cache:
+        ids = list(
+            ProductVariant.objects.filter(
+                product_id=product_id, is_active=True
+            ).values_list("id", flat=True)
+        )
+        cache[product_id] = ids[0] if len(ids) == 1 else None
+    return cache[product_id]
+
+
 def _order_lines(cart_items):
-    """Order identity as sorted (product_id, quantity) pairs, independent of
-    cart iteration order."""
-    return sorted((item.product_id, item.quantity) for item in cart_items)
+    """Order identity as sorted (product_id, variant_id, quantity) triples,
+    independent of cart iteration order. A legacy (variant-less) line
+    resolves to the product's sole active variant — the same resolution
+    the snapshot applies — so a replayed legacy cart still matches the
+    order it placed."""
+    cache: dict[int, int | None] = {}
+    triples = []
+    for item in cart_items:
+        variant_id = item.variant_id
+        if variant_id is None:
+            variant_id = _sole_active_variant_id(item.product_id, cache)
+        triples.append((item.product_id, variant_id, item.quantity))
+    return sorted(triples, key=lambda triple: (triple[0], triple[1] or 0, triple[2]))
 
 
 def _same_purchase(order, cart_items, coupon, payload):
@@ -200,6 +264,10 @@ def _same_purchase(order, cart_items, coupon, payload):
         return False
     if order.coupon_id != (coupon.pk if coupon else None):
         # a deliberate coupon difference is a new purchase, not a retry
+        return False
+    requested_method, _rejection = _requested_payment_method(payload)
+    if requested_method is not None and requested_method != order.payment_method:
+        # a deliberate payment-method difference is a new purchase too
         return False
     if not _same_shipping_choice(order, payload):
         return False
@@ -230,6 +298,24 @@ def _same_shipping_choice(order, payload):
     return priced_as == requested
 
 
+def _converted_guest_fingerprints(order_ids):
+    """``{order_id: keyed guest-email fingerprint}`` for converted orders.
+
+    Conversion (orders.views.guest_claim) is the only writer of the
+    ``order.guest_converted`` audit event, and its detail carries the
+    fingerprint — provenance that survives the guest columns being cleared.
+    The digest is keyed and order-scoped (orders.access), so it is neither
+    confirmable nor linkable from the audit log alone.
+    """
+    events = AuditEvent.objects.filter(
+        event_type="order.guest_converted", order_id__in=list(order_ids)
+    ).values_list("order_id", "detail")
+    return {
+        order_id: (detail or {}).get("guest_email_fingerprint")
+        for order_id, detail in events
+    }
+
+
 def _find_duplicate_pending_order(owner, cart_items, coupon, payload):
     """Return the owner's recent pending order with the identical payload, or
     None to create. Checkout doesn't clear the cart, so a double-click would
@@ -246,6 +332,17 @@ def _find_duplicate_pending_order(owner, cart_items, coupon, payload):
         .prefetch_related("items")
         .order_by("-created_at")
     )
+    candidates = list(candidates)
+    if isinstance(owner, dict) and owner.get("user") is not None:
+        # An account probe must not adopt a converted guest order: conversion
+        # cleared its key, so adoption would bind the fresh account key to
+        # the import and every later keyed retry would return it instead of
+        # the purchase made under the account. Genuinely keyless account
+        # orders (no conversion event) still adopt as before.
+        converted_ids = _converted_guest_fingerprints(
+            [candidate.pk for candidate in candidates]
+        )
+        candidates = [c for c in candidates if c.pk not in converted_ids]
     for candidate in candidates:
         if _same_purchase(candidate, cart_items, coupon, payload):
             return candidate
@@ -276,27 +373,50 @@ def _mint_order_reservations(order, lines, user):
     products and enforced available-to-sell, so the mint itself is the
     serialization point's write, not another check."""
     for line in lines:
+        if line.variant_id is not None:
+            # A stale NULL-variant survivor is this line's hold under its
+            # pre-variant key: re-target it, never mint a second hold.
+            stale = (
+                StockReservation.objects.select_for_update()
+                .filter(order=order, product=line.product, variant__isnull=True)
+                .first()
+            )
+            if stale is not None:
+                stale.variant = line.variant
+                stale.quantity = line.quantity
+                stale.expires_at = StockReservation.expiry_from_now()
+                stale.status = StockReservation.Status.ACTIVE
+                stale.save(
+                    update_fields=["variant", "quantity", "expires_at", "status"]
+                )
+                continue
         try:
-            # Savepoint: a lost (order, product) mint race rolls back only this
+            # Savepoint: a lost (order, product, variant) mint race rolls back only this
             # insert, leaving the outer transaction usable for the re-target.
+            # Post-flip the hold is variant-keyed: it reserves the bought
+            # variant's units, not the product's aggregate.
             with transaction.atomic():
                 StockReservation.objects.create(
                     product=line.product,
+                    variant=line.variant,
                     order=order,
                     owner=user,
                     quantity=line.quantity,
                     expires_at=StockReservation.expiry_from_now(),
                 )
         except IntegrityError:
-            # The (order, product) unique constraint is the authority: a replay
-            # re-targets the existing hold instead of double-counting stock.
+            # The (order, product, variant) unique constraint is the
+            # authority: a replay re-targets its own line's survivor only.
             reservation = StockReservation.objects.select_for_update().get(
-                order=order, product=line.product
+                order=order, product=line.product, variant=line.variant
             )
+            reservation.variant = line.variant
             reservation.quantity = line.quantity
             reservation.expires_at = StockReservation.expiry_from_now()
             reservation.status = StockReservation.Status.ACTIVE
-            reservation.save(update_fields=["quantity", "expires_at", "status"])
+            reservation.save(
+                update_fields=["variant", "quantity", "expires_at", "status"]
+            )
 
 
 def _resolve_checkout_cart(request):
@@ -397,17 +517,21 @@ def _canonical_guest_email(body):
     return email, None
 
 
-def _public_unit_price(product):
-    """The price the public product serializer derives for ``product``.
+def _public_unit_price(product, variant=None):
+    """The price charged for one cart line.
 
-    task: T-20261206-002
-    Checkout must charge what the catalogue/cart shows, so it reads the same
-    active-variant minimum as ``ProductSerializer.get_price`` instead of the
-    legacy ``products.price`` column. A product with no variant row at all is
-    the pre-variant legacy shape and keeps its column price; a product whose
-    variants exist but expose no price has no public price and is not
-    sellable.
+    task: T-20261206-002; #108/#130 slice E
+    A line naming a variant is charged that variant's own price — what
+    the catalogue shows for the bought variant — never the legacy
+    ``Product.price`` column and never another variant's minimum. A
+    legacy line reads the same active-variant minimum as
+    ``ProductSerializer.get_price``. A product with no variant row at all
+    is the pre-variant legacy shape and keeps its column price; a variant
+    (or product) whose rows expose no price has no public price and is
+    not sellable.
     """
+    if variant is not None:
+        return variant.price
     variants = list(product.variants.all())
     prices = [
         variant.price
@@ -419,6 +543,28 @@ def _public_unit_price(product):
     if not variants:
         return product.price
     return None
+
+
+def _resolve_line_variant(cart_item):
+    """The variant a cart line buys, or None for the legacy column path.
+
+    A named variant is authoritative as-is. A legacy line resolves only
+    when the product has exactly one active variant (the #121 backfill
+    shape); zero variant rows keep the legacy column, and multiple
+    active variants leave the line ambiguous (the scan refuses it).
+    Returns ``(variant, ambiguous)``.
+    """
+    if cart_item.variant_id is not None:
+        return cart_item.variant, False
+    rows = list(cart_item.product.variants.all())
+    if not rows:
+        return None, False
+    active = [row for row in rows if row.is_active]
+    if len(active) == 1:
+        return active[0], False
+    if not active:
+        return None, False
+    return None, True
 
 
 def _cart_line_variant_unavailable(cart_item):
@@ -466,6 +612,12 @@ def _scan_cart_lines(cart_items):
     The resolved unit price per cart line is returned beside the subtotal
     so the order writer snapshots the price this scan charged at, never a
     second read that a mid-checkout catalogue edit could move.
+
+    #108/#130 slice E: the resolved variant per line is returned beside
+    the price for the same reason (snapshot/mint never re-resolve), plus
+    a cart-shape verdict: ``mixed`` when variant-named and legacy lines
+    share a *product* in the cart (#187-F7), ``ambiguous`` when a legacy
+    line cannot resolve to a sole active variant.
     """
     unavailable = []
 
@@ -473,9 +625,22 @@ def _scan_cart_lines(cart_items):
 
     subtotal_amount = Decimal("0.00")
     unit_prices = {}
+    line_variants = {}
+    named_variant_products: set[int] = set()
+    legacy_products: set[int] = set()
+    has_ambiguous_line = False
 
     for cart_item in cart_items:
         product = cart_item.product
+
+        if cart_item.variant_id is not None:
+            named_variant_products.add(cart_item.product_id)
+        else:
+            legacy_products.add(cart_item.product_id)
+
+        resolved_variant, ambiguous = _resolve_line_variant(cart_item)
+        has_ambiguous_line = has_ambiguous_line or ambiguous
+        line_variants[cart_item.id] = resolved_variant
 
         if not product.is_active:
             delisted.append(product)
@@ -485,33 +650,89 @@ def _scan_cart_lines(cart_items):
             delisted.append(product)
             continue
 
-        price = _public_unit_price(product)
+        # The resolved variant supplies BOTH price and order identity:
+        # a second catalogue read here could charge a sibling's price
+        # for the reserved variant if the catalogue moved mid-scan.
+        # A legacy line with no resolution charges the product's
+        # displayed (active-variant-minimum) price.
+        price = _public_unit_price(product, resolved_variant)
         if price is None:
             delisted.append(product)
             continue
 
-        if cart_item.quantity > product.stock:
+        # Advisory on-hand for the bought variant (post-flip authority);
+        # the legacy column only for a variant-less product.
+        if resolved_variant is not None:
+            on_hand = resolved_variant.stock
+        elif ambiguous:
+            on_hand = product.sellable_stock()
+        else:
+            on_hand = product.stock
+        if cart_item.quantity > on_hand:
             unavailable.append(
                 {
                     "name": product.name,
                     "requested": cart_item.quantity,
-                    "available": product.stock,
+                    "available": on_hand,
                 }
             )
 
         subtotal_amount += price * cart_item.quantity
         unit_prices[cart_item.id] = price
 
-    return delisted, unavailable, subtotal_amount, unit_prices
+    # Cart shape (#108/#130 slice E, #187-F7): a *product* is either
+    # variant-selected throughout or legacy throughout — never both for
+    # the same product, whose lines would resolve onto one stock
+    # authority and one hold key. Different products may mix freely:
+    # each line already resolved its own price and variant above, and
+    # lock_available_products enforces ATS per (product, variant), so a
+    # zero-variant product's legacy line beside another product's
+    # variant line is priceable and reservable line-by-line. A legacy
+    # line on a multi-variant product still cannot resolve at all. Both
+    # refusals are deterministic and precede any money math answer.
+    shape_rejection = None
+    if named_variant_products & legacy_products:
+        shape_rejection = "mixed"
+    elif has_ambiguous_line:
+        shape_rejection = "ambiguous"
+
+    return (
+        delisted,
+        unavailable,
+        subtotal_amount,
+        unit_prices,
+        line_variants,
+        shape_rejection,
+    )
 
 
-def _cart_line_rejection(delisted, unavailable):
-    """The 400 for delisted products or short lines, or None to continue.
+def _cart_line_rejection(delisted, unavailable, shape_rejection=None):
+    """The 400 for a bad cart shape, delisted products or short lines.
 
-    The delist refusal takes precedence over the stock one: a line that is
+    The shape refusal (#108/#130 slice E, #187-F7) takes precedence over
+    both: a same-product mixed cart, or a legacy line that cannot
+    resolve, cannot be priced line-by-line at all, so neither the
+    delist nor the stock advice is well-defined. The delist
+    refusal takes precedence over the stock one: a line that is
     not for sale is unfixable by quantity, so telling the customer to
     "reduce the quantity" first would be wrong advice.
     """
+    if shape_rejection == "mixed":
+        return Response(
+            {
+                "error": "Cart contains both variant-selected and legacy "
+                "items; remove the legacy items to continue."
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if shape_rejection == "ambiguous":
+        return Response(
+            {
+                "error": "An item in the cart does not name a variant; "
+                "remove and re-add it to continue."
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
     if delisted:
         # Sorted by pk: the cart queryset carries no ORDER BY, and a
         # deterministic body (same names, same order, every retry) is what
@@ -683,9 +904,12 @@ def _reserve_coupon(coupon, order):
     releases the slot without restoring a counter, and ``used_count`` stays
     the capture-time record of redemptions that the audit path reads.
 
-    A hold is bounded by the stock-reservation window and counts only orders
-    that can still capture: a captured order is already in ``used_count``,
-    and an abandoned pending one stops holding once its window lapses.
+    A prepaid hold is bounded by the stock-reservation window and counts
+    only orders that can still capture: a captured order is already in
+    ``used_count``, and an abandoned pending one stops holding once its
+    window lapses. A COD ``cod_pending`` hold is durable instead (wt38,
+    #236): it holds until collection, cancellation, or refusal, because
+    its cash lands after the window lapses.
     """
     if coupon is None:
         return
@@ -696,16 +920,22 @@ def _reserve_coupon(coupon, order):
     if locked_coupon.usage_limit is None:
         return
 
-    # A hold is an order that can still capture, so it has the same bounded
-    # life as the stock reservation minted beside it: an abandoned pending
-    # order stops consuming a slot once the window lapses, with no admin
-    # action. Captured orders are not holds -- used_count is their record --
-    # and a cancelled checkout holds nothing. The capture-time gate in
-    # commit_order_sale gives live holds priority over a lapsed one, so an
-    # aged order that later pays cannot take a slot a later checkout was
-    # admitted for.
+    # A prepaid hold has the same bounded life as the stock reservation
+    # minted beside it: an abandoned pending order stops consuming a slot
+    # once the window lapses, with no admin action. A COD hold instead
+    # rides the order lifecycle (``valid_coupon_hold_count``): it releases
+    # only on cancellation (a cancelled COD row retains ``cod_pending``,
+    # so the cancelled exclusion is load-bearing) or RTO refusal, and is
+    # committed at collection. Captured/collected orders are not holds --
+    # used_count is their record. The capture-time gate in
+    # commit_order_sale gives live holds priority over a lapsed prepaid
+    # one, so an aged prepaid order that later pays cannot take a slot a
+    # later checkout was admitted for.
     held_by_other_orders = valid_coupon_hold_count(locked_coupon, exclude_order=order)
-    if locked_coupon.used_count + held_by_other_orders >= locked_coupon.usage_limit:
+    if (
+        coupon_committed_uses(locked_coupon) + held_by_other_orders
+        >= locked_coupon.usage_limit
+    ):
         raise _CouponUsageUnavailable
 
 
@@ -719,7 +949,13 @@ def _remember_guest_order(request, order):
     placed = list(request.session.get(GUEST_ORDER_SESSION_KEY, []))
     if order.id not in placed:
         placed.append(order.id)
-        request.session[GUEST_ORDER_SESSION_KEY] = placed[-GUEST_ORDER_SESSION_LIMIT:]
+    emails = dict(request.session.get(GUEST_ORDER_EMAILS_SESSION_KEY, {}))
+    emails[str(order.id)] = order.guest_email
+    placed = placed[-GUEST_ORDER_SESSION_LIMIT:]
+    request.session[GUEST_ORDER_SESSION_KEY] = placed
+    request.session[GUEST_ORDER_EMAILS_SESSION_KEY] = {
+        str(pk): emails[str(pk)] for pk in placed if str(pk) in emails
+    }
 
 
 def _guest_replay_proof(user, request, order, cart):
@@ -921,10 +1157,86 @@ def _replay_by_key(
 
         return _checkout_response(replay, status.HTTP_200_OK)
 
+    if user is None:
+        # F6b: conversion clears the guest identity (guest_email/guest_token)
+        # and the checkout key the probes above key on, so an identical keyed
+        # replay of a converted order would otherwise mint a duplicate. The
+        # placing session's proof (ids + the guest email each was minted
+        # under) plus a whole-purchase match names that converted submission
+        # in this guest namespace; answer the uniform miss and disclose
+        # nothing. Another guest namespace, or an account order merely
+        # sharing the key, is an independent submission and never matches.
+        placed_ids = (
+            request.session.get(GUEST_ORDER_SESSION_KEY, [])
+            if request is not None
+            else []
+        )
+        recorded_emails = (
+            request.session.get(GUEST_ORDER_EMAILS_SESSION_KEY, {})
+            if request is not None
+            else {}
+        )
+        submitted_email = owner.get("guest_email") if isinstance(owner, dict) else None
+        converted_candidates = list(
+            Order.objects.filter(
+                pk__in=placed_ids,
+                user__isnull=False,
+            ).prefetch_related("items")
+        )
+        # A placing session from before email recording has the id but no
+        # email entry; the conversion audit fingerprint matches the submitted
+        # namespace instead. No session proof, no match either way.
+        fingerprints = _converted_guest_fingerprints(
+            [candidate.pk for candidate in converted_candidates]
+        )
+        if any(
+            (
+                (
+                    submitted_email
+                    and recorded_emails.get(str(candidate.pk)) == submitted_email
+                )
+                or (
+                    submitted_email
+                    and fingerprints.get(candidate.pk)
+                    == guest_email_fingerprint(candidate.pk, submitted_email)
+                )
+            )
+            and _same_purchase(candidate, cart_items, coupon, body)
+            for candidate in converted_candidates
+        ):
+            return order_not_found()
+
     return None
 
 
-def _price_delivery(user, body, cart_items, coupon, merchandise_total):
+def _resolve_adapter_amount(body, cart_items, merchandise_total, line_variants=None):
+    """Carrier quote for checkout; callers run this OUTSIDE any tx/lock (PR215-delta1).
+
+    F3: the COD flag is server-derived from the validated payment_method
+    (_requested_payment_method - the same parser _place_order rejects
+    invalid values through), never the F2 pre-F3 cod=False hardcode and
+    never a raw client flag: an invalid value parses to None here, which
+    prices prepaid, while _place_order has already refused it with a 400.
+    """
+    threshold = settings.SHIPPING_FREE_THRESHOLD
+    if threshold is not None and merchandise_total >= threshold:
+        return None
+    return adapter_shipping_amount(
+        postal_code=body.get("pincode"),
+        weight_grams=resolved_lines_weight_grams(cart_items, line_variants),
+        cod=_requested_payment_method(body)[0] == PAYMENT_METHOD_COD,
+    )
+
+
+def _price_delivery(
+    user,
+    body,
+    cart_items,
+    coupon,
+    merchandise_total,
+    line_variants=None,
+    adapter_amount=_ADAPTER_NOT_RESOLVED,
+):
     """Price the delivery inside the caller's atomic block.
 
     Returns ``(shipping_quote, shipping_amount, shipping_method_id,
@@ -943,6 +1255,16 @@ def _price_delivery(user, body, cart_items, coupon, merchandise_total):
     matched rate, so a staff edit committing mid-checkout cannot tear the
     amount the order is charged.
     """
+    # F2 hybrid: adapter_amount (PR215-delta1: resolved pre-lock by the
+    # caller) replaces the static amount below; None keeps the static rate.
+    # F3: that pre-lock resolution derives its COD flag server-side from
+    # the validated payment_method (see _resolve_adapter_amount).
+    # PR215-delta1: checkout passes a pre-lock resolved amount; the sentinel
+    # path serves direct callers only and must not run under a lock/tx.
+    if adapter_amount is _ADAPTER_NOT_RESOLVED:
+        adapter_amount = _resolve_adapter_amount(
+            body, cart_items, merchandise_total, line_variants
+        )
     shipping_quote = quote_shipping(
         region=body.get("state"),
         postal_code=body.get("pincode"),
@@ -957,6 +1279,12 @@ def _price_delivery(user, body, cart_items, coupon, merchandise_total):
     shipping_amount = (
         shipping_quote.amount if shipping_quote is not None else Decimal("0.00")
     )
+    if (
+        adapter_amount is not None
+        and shipping_quote is not None
+        and not shipping_quote.free_shipping
+    ):
+        shipping_amount = adapter_amount
     # A free delivery charge comes from either waiver, and both land
     # on the ONE order-level amount: a merchant-set product flag
     # (SPEC-C-04) or a free-shipping coupon. Convergence here is what
@@ -1020,7 +1348,9 @@ def _price_delivery(user, body, cart_items, coupon, merchandise_total):
     )
 
 
-def _create_order_row(user, guest_email, body, coupon, discount_amount, shipping):
+def _create_order_row(
+    user, guest_email, body, coupon, discount_amount, shipping, payment_method
+):
     """Mint the order row, retrying lost number/token races in savepoints.
 
     [R-8.4] The order number and, for a guest, the retrieval token are minted
@@ -1061,6 +1391,14 @@ def _create_order_row(user, guest_email, body, coupon, discount_amount, shipping
                     state=body.get("state"),
                     pincode=body.get("pincode"),
                     coupon=coupon,
+                    # F3: a COD row is born cod_pending (cash promised at the
+                    # door); a prepaid row keeps the gateway's pending.
+                    payment_method=payment_method,
+                    payment_status=(
+                        "cod_pending"
+                        if payment_method == PAYMENT_METHOD_COD
+                        else "pending"
+                    ),
                     discount_amount=discount_amount,
                     shipping_method_id=shipping_method_id,
                     shipping_method_code=shipping_method_code,
@@ -1117,7 +1455,7 @@ def _bind_order_key(order, idempotency_key):
         order.save(update_fields=["idempotency_key"])
 
 
-def _snapshot_order_items(order, cart_items, unit_prices):
+def _snapshot_order_items(order, cart_items, unit_prices, line_variants=None):
     """Freeze each cart line onto the order as an OrderItem row.
 
     Inventory, coupon usage, and cart cleanup occur only after the payment
@@ -1135,7 +1473,15 @@ def _snapshot_order_items(order, cart_items, unit_prices):
     """
     for cart_item in cart_items:
         product = cart_item.product
-        variant = cart_item.variant
+        if line_variants is not None:
+            variant = line_variants.get(cart_item.id)
+        else:
+            variant, _ambiguous = _resolve_line_variant(cart_item)
+        # Display snapshots follow the variant the customer NAMED; the FK
+        # follows the resolved authority. A legacy line resolved to a
+        # sole variant keeps the legacy display (empty sku, product
+        # name), so backfilled products render exactly as before.
+        named_variant = cart_item.variant
         quantity = cart_item.quantity
 
         price = unit_prices[cart_item.id]
@@ -1148,8 +1494,10 @@ def _snapshot_order_items(order, cart_items, unit_prices):
             product_name=product.name,
             # A legacy product-only line keeps the empty sku and the product
             # name; a variant-selected line freezes the variant it bought.
-            sku=variant.sku if variant is not None else "",
-            variant_name=variant.name if variant is not None else product.name,
+            sku=named_variant.sku if named_variant is not None else "",
+            variant_name=(
+                named_variant.name if named_variant is not None else product.name
+            ),
             variant=variant,
             price=price,
             quantity=quantity,
@@ -1189,6 +1537,63 @@ def _record_order_trail(user, order, cart_items, coupon, shipping):
     )
 
 
+_CHECKOUT_REQUEST = inline_serializer(
+    name="CheckoutRequest",
+    fields={
+        "full_name": serializers.CharField(),
+        "phone": serializers.CharField(),
+        "address": serializers.CharField(),
+        "city": serializers.CharField(),
+        "state": serializers.CharField(),
+        "pincode": serializers.CharField(),
+        "guest_email": serializers.EmailField(
+            required=False,
+            help_text="Required for an anonymous guest checkout; ignored "
+            "for an authenticated caller.",
+        ),
+        "coupon_code": serializers.CharField(required=False, allow_blank=True),
+        "shipping_method": serializers.CharField(
+            required=False,
+            allow_blank=True,
+            help_text="Delivery option code only, never an amount.",
+        ),
+        "payment_method": serializers.ChoiceField(
+            choices=[PAYMENT_METHOD_PREPAID, PAYMENT_METHOD_COD],
+            required=False,
+            help_text="Absent means prepaid.",
+        ),
+    },
+)
+_APPLY_COUPON_REQUEST = inline_serializer(
+    name="ApplyCouponRequest",
+    fields={
+        "code": serializers.CharField(),
+    },
+)
+
+
+@extend_schema(
+    request=_CHECKOUT_REQUEST,
+    parameters=[
+        OpenApiParameter(
+            name=IDEMPOTENCY_KEY_HEADER,
+            type=str,
+            location=OpenApiParameter.HEADER,
+            required=True,
+            description="Required submission key (max 128 chars); a missing "
+            "or blank key is refused 400, and a retry with the same key "
+            "collapses onto the order it placed.",
+        )
+    ],
+    responses={
+        200: OrderSerializer,
+        201: OrderSerializer,
+        400: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+        409: ERROR_ENVELOPE_REF,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 # AllowAny is deliberate: an anonymous caller is a guest checkout, not DRF's
 # generic 401. An authenticated caller is still scoped to their own orders.
@@ -1198,20 +1603,27 @@ def _record_order_trail(user, order, cart_items, coupon, shipping):
 def create_order(request):
 
     # Same key means the SAME submission; the atomic block dedupes on
-    # (owner, key). Blank means no key: an empty value carries no identity.
-    idempotency_key = (
-        request.headers.get(IDEMPOTENCY_KEY_HEADER) or ""
-    ).strip() or None
+    # (owner, key). The key is REQUIRED at this HTTP entry (#122 C3):
+    # a missing/blank header is a 400 before any order work, so a keyless
+    # request can never create a payable order. The internal dedup
+    # helpers below keep their None branches for direct callers.
+    idempotency_key = (request.headers.get(IDEMPOTENCY_KEY_HEADER) or "").strip()
 
-    if (
-        idempotency_key is not None
-        and len(idempotency_key) > IDEMPOTENCY_KEY_MAX_LENGTH
-    ):
+    if not idempotency_key:
+        return Response(
+            {"error": "Idempotency-Key header is required"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if len(idempotency_key) > IDEMPOTENCY_KEY_MAX_LENGTH:
         return Response(
             {"error": "Idempotency-Key is too long"}, status=status.HTTP_400_BAD_REQUEST
         )
 
-    return _place_order(request, idempotency_key)
+    # Deadlock retry (#115) wraps the whole placement so each attempt
+    # re-resolves and revalidates the cart: a concurrent payment capture
+    # may have emptied the cart while a deadlocked attempt rolled back.
+    return with_deadlock_retries(_place_order, request, idempotency_key, attempts=3)
 
 
 def _place_order(request, idempotency_key):
@@ -1244,9 +1656,20 @@ def _place_order(request, idempotency_key):
     if rejection is not None:
         return rejection
 
-    delisted, unavailable, subtotal_amount, unit_prices = _scan_cart_lines(cart_items)
+    payment_method, rejection = _requested_payment_method(body)
+    if rejection is not None:
+        return rejection
 
-    rejection = _cart_line_rejection(delisted, unavailable)
+    (
+        delisted,
+        unavailable,
+        subtotal_amount,
+        unit_prices,
+        line_variants,
+        shape_rejection,
+    ) = _scan_cart_lines(cart_items)
+
+    rejection = _cart_line_rejection(delisted, unavailable, shape_rejection)
     if rejection is not None:
         return rejection
 
@@ -1261,6 +1684,12 @@ def _place_order(request, idempotency_key):
 
     merchandise_total = subtotal_amount - discount_amount
 
+    # PR215-delta1: carrier HTTP (login+serviceability) resolves HERE, before
+    # the cart-row lock; inputs are this same pre-lock scan the order snapshots.
+    adapter_amount = _resolve_adapter_amount(
+        body, cart_items, merchandise_total, line_variants
+    )
+
     return _create_order_atomically(
         user,
         guest_email,
@@ -1274,6 +1703,9 @@ def _place_order(request, idempotency_key):
         idempotency_key,
         request,
         unit_prices,
+        line_variants,
+        payment_method,
+        adapter_amount=adapter_amount,
     )
 
 
@@ -1290,6 +1722,10 @@ def _create_order_atomically(
     idempotency_key,
     request,
     unit_prices,
+    line_variants=None,
+    payment_method=PAYMENT_METHOD_PREPAID,
+    adapter_amount=_ADAPTER_NOT_RESOLVED,
+    _race_retried=False,
 ):
     """Create the order and its rows, or return the collapse/refusal response.
 
@@ -1305,6 +1741,24 @@ def _create_order_atomically(
             # Serialize same-session submissions on the cart row, so the loser
             # re-runs dedup after the winner commits; no new lock-order cycle.
             cart = Cart.objects.select_for_update().get(pk=cart.pk)
+
+            if (
+                user is None
+                and idempotency_key is None
+                and connection.vendor == "postgresql"
+            ):
+                # Keyless cross-session race (#82 F6a): each session locks
+                # only its own cart, so two same-email keyless submissions
+                # can both miss the dedup probe below and mint two orders.
+                # Serialize same-email keyless guest placements on an
+                # advisory lock; the loser re-probes after the winner
+                # commits, so the concurrent outcome equals the sequential
+                # one. A hash collision only delays an unrelated checkout.
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)",
+                        [f"guest-checkout:{guest_email}"],
+                    )
 
             duplicate = _find_duplicate_pending_order(owner, cart_items, coupon, body)
 
@@ -1329,11 +1783,31 @@ def _create_order_atomically(
                 return rejection
 
             shipping = _price_delivery(
-                user, body, cart_items, coupon, merchandise_total
+                user,
+                body,
+                cart_items,
+                coupon,
+                merchandise_total,
+                line_variants,
+                adapter_amount=adapter_amount,
             )
 
+            # F3 cap: judged on the priced total (shipping[4]) inside the
+            # block, so a refusal rolls back whole like a shipping refusal.
+            # At the cap is allowed; above it is a 400, never a partial row.
+            if payment_method == PAYMENT_METHOD_COD:
+                cap = quantize_money(settings.COD_MAX_ORDER_TOTAL)
+                if shipping[4] > cap:
+                    raise _CodTotalOverCap
+
             order = _create_order_row(
-                user, guest_email, body, coupon, discount_amount, shipping
+                user,
+                guest_email,
+                body,
+                coupon,
+                discount_amount,
+                shipping,
+                payment_method,
             )
 
             # Bind the cart to the order in the same transaction so the capture
@@ -1350,7 +1824,7 @@ def _create_order_atomically(
 
             _bind_order_key(order, idempotency_key)
 
-            _snapshot_order_items(order, cart_items, unit_prices)
+            _snapshot_order_items(order, cart_items, unit_prices, line_variants)
 
             # Lock the products in id order and enforce the canonical ATS
             # figure before any hold exists. This is the oversell gate:
@@ -1368,6 +1842,70 @@ def _create_order_atomically(
 
             _record_order_trail(user, order, cart_items, coupon, shipping)
 
+    except IntegrityError:
+        # #82: two cross-session guest checkouts carrying the same
+        # (guest_email, idempotency_key) can both pass the probes -- each
+        # locks only its own cart -- and collide at the key bind. The
+        # transaction rolled back whole; refetch the winner's committed
+        # order and collapse onto it (200 without the token for a
+        # proof-holding identical purchase, the deterministic key conflict
+        # otherwise), never a 500. When BOTH binds abort speculatively no
+        # winner is committed yet, so retry the placement once; a second
+        # collision with still no winner answers the same 409.
+        if idempotency_key is None:
+            raise
+        winner = (
+            Order.objects.filter(**owner, idempotency_key=idempotency_key)
+            .prefetch_related("items")
+            .first()
+        )
+        if winner is not None:
+            if _guest_replay_refused(user, request, winner, cart) or (
+                user is None and not _same_purchase(winner, cart_items, coupon, body)
+            ):
+                return Response(
+                    {"error": "idempotency_key_conflict"},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            logger.info(
+                "Checkout idempotency: order %s replayed (Idempotency-Key race)",
+                winner.id,
+            )
+            return _checkout_response(winner, status.HTTP_200_OK)
+        if not _race_retried:
+            return _create_order_atomically(
+                user,
+                guest_email,
+                owner,
+                cart,
+                cart_items,
+                body,
+                coupon,
+                discount_amount,
+                merchandise_total,
+                idempotency_key,
+                request,
+                unit_prices,
+                line_variants,
+                adapter_amount=adapter_amount,
+                _race_retried=True,
+                payment_method=payment_method,
+            )
+        return Response(
+            {"error": "idempotency_key_conflict"},
+            status=status.HTTP_409_CONFLICT,
+        )
+    except _CodTotalOverCap:
+        cap = quantize_money(settings.COD_MAX_ORDER_TOTAL)
+        return Response(
+            {
+                "error": (
+                    "Cash on delivery is not available for orders above "
+                    f"{money_string(cap)}"
+                )
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
     except ShippingUnavailable as exc:
         # The transaction rolled back whole: 400 with the reason, never a 500 and
         # never a silent free shipment.
@@ -1403,14 +1941,33 @@ def _create_order_atomically(
     )
 
 
+@extend_schema(
+    auth=[],
+    parameters=[
+        OpenApiParameter(
+            name=GUEST_TOKEN_HEADER,
+            type=str,
+            location=OpenApiParameter.HEADER,
+            required=True,
+            description="The guest token minted at checkout; it is the "
+            "credential, not the order number.",
+        )
+    ],
+    responses={200: OrderSerializer, 404: ERROR_ENVELOPE_REF},
+)
 @api_view(["GET"])
 # Opened deliberately: a guest has no session, so the 256-bit token is the
 # credential and the lookup below only finds the candidate row.
 @permission_classes([AllowAny])
 def guest_order_detail(request, order_number=None):
-    """GET /api/orders/guest/[<order_number>/] — a guest's own order."""
+    """GET /api/v1/store/orders/guest/[<order_number>/] — a guest's own order."""
     token = guest_token(request)
     if not token or len(token) > GUEST_TOKEN_MAX_LENGTH:
+        return _guest_lookup_miss()
+    # A NUL/control byte can never match a stored order number and PostgreSQL
+    # refuses NUL in text: treat it as absent so the one 404 stands instead of
+    # a DataError 500 (#82).
+    if order_number is not None and not is_lookup_safe(order_number):
         return _guest_lookup_miss()
     lookup = Order.objects.filter(guest_token=token)
     if order_number is not None:
@@ -1445,21 +2002,30 @@ def validate_redeemable_coupon(code, cart):
 
     now = timezone.now()
 
+    # wt38-delta1 (#236): committed uses alone understated a coupon whose
+    # last slot is held -- notably by an aged COD hold that outlives the
+    # TTL. Cart/preview refuse on effective uses + live holds (uniform
+    # body); the locked checkout admission stays authoritative.
     if (
         not coupon.active
         or now < coupon.valid_from
         or now > coupon.valid_until
-        or (coupon.usage_limit is not None and coupon.used_count >= coupon.usage_limit)
+        or (
+            coupon.usage_limit is not None
+            and coupon_committed_uses(coupon) + valid_coupon_hold_count(coupon)
+            >= coupon.usage_limit
+        )
     ):
         return None, None, _uniform_coupon_rejection()
 
     subtotal = Decimal("0.00")
 
-    for item in cart.items.select_related("product"):
+    for item in cart.items.select_related("product", "variant"):
         # task: T-20261206-002 — preview and checkout share the public
         # variant-derived price, so a minimum-order or discount decision
-        # cannot be made against the stale product column.
-        price = _public_unit_price(item.product)
+        # cannot be made against the stale product column. A named
+        # variant line previews at that variant's price, like checkout.
+        price = _public_unit_price(item.product, item.variant)
         if price is None:
             continue
         subtotal += price * item.quantity
@@ -1489,6 +2055,14 @@ def coupon_merchandise_discount(coupon, subtotal):
     return min(discount, subtotal)
 
 
+@extend_schema(
+    request=_APPLY_COUPON_REQUEST,
+    responses={
+        200: CouponPreviewSerializer,
+        400: ERROR_ENVELOPE_REF,
+        404: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 # Public: the coupon is validated against the guest's session cart.
 @permission_classes([AllowAny])

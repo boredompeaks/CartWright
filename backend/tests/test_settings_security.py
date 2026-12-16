@@ -1,5 +1,6 @@
 import os
 import re
+import smtplib
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,8 @@ from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
 from django.core.mail import send_mail
-from django.test import SimpleTestCase, override_settings
+from django.db import connection
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import resolve
 from django.views.static import serve as serve_media
 from rest_framework.test import APIRequestFactory
@@ -54,6 +56,8 @@ _LEAKED_ENV_NAMES = frozenset(
     {
         "ALERT_CACHE_BACKEND",
         "ALERT_CACHE_LOCATION",
+        "PAYMENT_EVENT_RETENTION_DAYS",
+        "RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS",
         "CACHE_BACKEND",
         "CACHE_LOCATION",
         "CORS_ALLOWED_ORIGINS",
@@ -412,7 +416,7 @@ _SMTP_PROBE_ENV = {
 
 class SmtpTimeoutReachesTheSocketTests(SimpleTestCase):
     def _send_once(self):
-        with mock.patch("smtplib.SMTP") as smtp:
+        with mock.patch.object(smtplib, "SMTP") as smtp:
             smtp.return_value.ehlo.return_value = (250, b"ok")
             smtp.return_value.sendmail.return_value = {}
             send_mail(
@@ -684,6 +688,46 @@ class DatabaseUrlImportTests(SimpleTestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("ENGINE django.db.backends.sqlite3", res.stdout)
+
+
+class DatabaseSessionTimeoutSmokeTests(TestCase):
+    # #63 acceptance: the Postgres session timeouts in force on the live
+    # connection are the ones the deployment documents. The only deployed
+    # channel is DATABASE_URL ?options=-c name=value (forwarded into
+    # OPTIONS and applied by libpq at connect); with no -c pair the
+    # documented value is the stock server default 0 (no timeout), which
+    # is what SHOW reports. Skipped off Postgres: sqlite has no such GUCs.
+    TIMEOUT_GUCS = (
+        "lock_timeout",
+        "statement_timeout",
+        "idle_in_transaction_session_timeout",
+    )
+
+    def setUp(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("Postgres session GUCs do not exist on this engine")
+
+    @staticmethod
+    def _to_ms(raw):
+        match = re.fullmatch(r"(\d+)(ms|s|min|h)?", str(raw).strip())
+        assert match, f"unparsable Postgres timeout value: {raw!r}"
+        factor = {"": 1, "ms": 1, "s": 1000, "min": 60000, "h": 3600000}[
+            match.group(2) or ""
+        ]
+        return int(match.group(1)) * factor
+
+    def test_session_timeouts_on_the_connection_match_the_documented_values(self):
+        options = connection.settings_dict.get("OPTIONS") or {}
+        supplied = dict(
+            re.findall(r"-c\s+([A-Za-z_]+)=(\S+)", options.get("options", ""))
+        )
+        with connection.cursor() as cursor:
+            for name in self.TIMEOUT_GUCS:
+                with self.subTest(setting=name):
+                    cursor.execute(f"SHOW {name}")
+                    shown_ms = self._to_ms(cursor.fetchone()[0])
+                    expected_ms = self._to_ms(supplied[name]) if name in supplied else 0
+                    self.assertEqual(shown_ms, expected_ms)
 
 
 class NonDebugFailClosedTests(SimpleTestCase):
@@ -1202,6 +1246,41 @@ class TransportHardeningTests(SimpleTestCase):
                             probe(throttle, second_xff), (second_key, second_ok)
                         )
 
+    def test_cloudflare_then_nginx_chain_keys_on_the_client_not_the_edge(self):
+        # Two appending hops: Cloudflare appends the client, nginx appends the
+        # Cloudflare edge. NUM_PROXIES=2 walks two entries from the right, so a
+        # spoofed prefix and a rotating edge address cannot move the bucket.
+        throttle = ScopedRateThrottle()
+        factory = APIRequestFactory()
+
+        def ident(forwarded_for):
+            request = factory.post("/api/orders/apply-coupon/")
+            request.META["REMOTE_ADDR"] = "10.0.0.5"
+            request.META["HTTP_X_FORWARDED_FOR"] = forwarded_for
+            request.user = AnonymousUser()
+            return throttle.get_ident(request)
+
+        cases = (
+            # Cloudflare -> nginx append: client, edge.
+            ("203.0.113.7, 198.41.128.1", "203.0.113.7"),
+            # Same client, a different Cloudflare edge address.
+            ("203.0.113.7, 198.41.128.99", "203.0.113.7"),
+            # Caller-supplied prefix before the client is ignored.
+            ("1.2.3.4, 203.0.113.7, 198.41.128.1", "203.0.113.7"),
+            # A distinct real client keeps a distinct bucket.
+            ("1.2.3.4, 203.0.113.8, 198.41.128.1", "203.0.113.8"),
+            # nginx real_ip + append duplicates the resolved client.
+            ("203.0.113.7, 203.0.113.7", "203.0.113.7"),
+            # nginx real_ip + overwrite leaves one entry; min() clamps.
+            ("203.0.113.7", "203.0.113.7"),
+        )
+        with override_settings(
+            REST_FRAMEWORK={**settings.REST_FRAMEWORK, "NUM_PROXIES": 2}
+        ):
+            for forwarded_for, expected in cases:
+                with self.subTest(forwarded_for=forwarded_for):
+                    self.assertEqual(ident(forwarded_for), expected)
+
     def test_cookie_secure_flags_follow_debug_for_local_dev(self):
         res = run_settings_import(
             {"DJANGO_DEBUG": "true"},
@@ -1297,7 +1376,47 @@ class CacheAliasTests(SimpleTestCase):
         )
         self.assertNotEqual(location.strip(), "")
         self.assertNotEqual(location.strip(), tempfile.gettempdir())
-        self.assertEqual(os.path.basename(location.strip()), "alert_cache")
+        self.assertTrue(os.path.basename(location.strip()).startswith("alert_cache"))
+
+    def test_default_alert_cache_location_is_not_under_base_dir(self):
+        # Pin: the image runs the worker as non-root and BASE_DIR is
+        # root-owned, so the implicit location must live in the writable temp
+        # dir, not backend/alert_cache.
+        res = run_settings_import(
+            _DEV_ENV,
+            snippet=(
+                "import config.settings as s, tempfile; "
+                "print('LOCATION', s.CACHES['alerts']['LOCATION']); "
+                "print('TMPDIR', tempfile.gettempdir())"
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        values = dict(
+            line.split(" ", 1)
+            for line in res.stdout.splitlines()
+            if line.startswith(("LOCATION ", "TMPDIR "))
+        )
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        name = "alert_cache" if uid is None else f"alert_cache-{uid}"
+        self.assertEqual(
+            values["LOCATION"].strip(),
+            os.path.join(values["TMPDIR"].strip(), name),
+        )
+
+    def test_a_pre_claimed_alert_cache_directory_refuses_to_boot(self):
+        # Pin: in a world-writable temp dir another local user can create
+        # alert_cache first; FileBasedCache would then unpickle their files.
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        name = "alert_cache" if uid is None else f"alert_cache-{uid}"
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "elsewhere"))
+            os.symlink(os.path.join(tmp, "elsewhere"), os.path.join(tmp, name))
+            res = run_settings_import(
+                {**_DEV_ENV, "TMPDIR": tmp},
+                snippet="import config.settings; print('IMPORT_OK')",
+            )
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("ALERT_CACHE_LOCATION", res.stderr)
 
     def test_a_malformed_alert_cache_backend_refuses_to_boot(self):
         res = run_settings_import({**_DEV_ENV, "ALERT_CACHE_BACKEND": "/srv/cache"})

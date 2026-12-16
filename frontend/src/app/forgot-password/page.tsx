@@ -11,7 +11,7 @@ export default function ForgotPasswordPage() {
   return (
     <AuthShell title="Reset your password">
       <EmailOnlyForm
-        path="/api/accounts/password-reset/"
+        path="/api/v1/account/password-reset/"
         submitLabel="Send reset link"
         pendingLabel="Sending…"
       />

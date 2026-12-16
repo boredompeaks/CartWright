@@ -167,7 +167,11 @@ evidence of health — `GET /health/` is the authority.
    - `auth_user` count vs the expected customer count;
    - the last `AuditEvent` timestamp (the trail must not be *ahead* of the
      data it describes).
-5. Re-point `DATABASE_URL`, `manage.py check`, then `GET /health/`.
+5. If the dump was taken before a key rotation (§3d), run the restored
+   instance under the OLD `TOTP_ENCRYPTION_KEY` that encrypted its rows,
+   not the new key — under the new key its TOTP rows raise
+   `FieldDecryptionError` (§3d). Re-point `DATABASE_URL`,
+   `manage.py check`, then `GET /health/`.
 6. Re-open writes, then reconcile: §3b.
 
 ### 3b. Manual reconciliation — the contract that already exists
@@ -229,6 +233,154 @@ a double submit collapses onto one order rather than minting a second charge
 target. `backend/tests/test_checkout_refresh.py` pins the server-side half. If
 you *see* two payable orders for one cart, treat it as an incident: capture
 both ids, keep the one with the payment intent, refund the other per §3b.
+
+### 3d. Rotating `TOTP_ENCRYPTION_KEY` (`EncryptedCharField`)
+
+Three facts decide this procedure; do not improvise past them:
+
+- **Single key, no key id.** `common/fields.py` `get_fernet()` builds one
+  Fernet from `settings.TOTP_ENCRYPTION_KEY` (`config/settings.py`
+  `_totp_encryption_key`); there is no `MultiFernet` and no key identifier in
+  a token. Swapping the env var alone bricks every token row: reads raise
+  `FieldDecryptionError` (`common/fields.py` `from_db_value`), so mandatory-MFA
+  staff logins lock out. Never swap first and fix up later.
+- **One field today.** The only production consumer is
+  `accounts.TOTPDevice.secret` (`accounts/models.py:31`,
+  `LegacyTolerantEncryptedCharField` — strict for token-shaped values). No
+  other model field uses `EncryptedCharField`. If a second field is ever
+  added it inherits this same key and this procedure would **not** cover it —
+  stop and extend the procedure before rotating.
+- **Prefer `manage.py rotate_totp_encryption_key`** (dry-run default; `--apply`
+  writes; old/new keys via `TOTP_ROTATION_OLD_KEY`/`TOTP_ROTATION_NEW_KEY` env
+  only, per-row and resumable), then Verification below. **After a successful
+  `--apply`, set `TOTP_ENCRYPTION_KEY` to the NEW key in the repo-root `.env`
+  and restart backend/worker/beat before Verification** — Precondition 4
+  deliberately leaves the OLD key configured for the rotation itself, so until
+  this step the rotated rows raise `FieldDecryptionError` under the
+  still-configured old key; verification must run in a fresh process/shell on
+  the new key. `manage.py backfill_totp_encryption`
+  re-runs migration 0004's pass
+  (`accounts/migrations/0004_totpdevice_secret_encrypted.py`
+  `encrypt_existing_secrets`): it encrypts legacy plaintext, skips rows that
+  decrypt under the current key, and **aborts on a token from a different
+  key**. It cannot rotate old-key rows by itself; the migration-pair fallback
+  below remains for emergencies.
+
+**One-time label transition (history-rewrite deploy, #263).** The rewrite
+renamed the derived-key label from `perfume-store/totp-encryption-key/v1:`
+to `cartwright-store/totp-encryption-key/v1:`, so rows encrypted by the old
+deployment under the old derived key raise `FieldDecryptionError` on the new
+code until re-encrypted. Deploy step: scale web/worker/beat to zero first
+(§3a step 1) and do not start new-code tiers yet — run the command from a
+one-off container/shell, writes stopped, before reopening:
+`manage.py transition_totp_key_label` (dry-run default), inspect the counts
+(`transitioned`/`legacy` rows will move; `corrupt` must be 0 or those row
+ids resolved first), then `manage.py transition_totp_key_label --apply`.
+It tries the configured new key first, then the key derived from the
+unchanged `SECRET_KEY` under the old label, writes per-row conditional
+UPDATEs (resumable, rerun is a no-op), and records one
+`auth.totp_label_transitioned` audit event per `--apply`. It covers
+derived-key deployments with an unchanged `SECRET_KEY`; an explicit-key
+deployment whose key changed uses `rotate_totp_encryption_key` instead.
+Then run the Verification below. **Mark for deletion:** the old label lives
+only as `_OLD_LABEL` in
+`accounts/management/commands/transition_totp_key_label.py`, marked
+TRANSITION-ONLY; delete that constant and command in a follow-up once this
+transition is verified in production, after which no code decrypts
+old-label rows.
+
+**Preconditions**
+
+1. Maintenance window announced; writes stopped (web and workers scaled to
+   zero, as §3a step 1). A second pair of eyes on the shell.
+2. Backup taken and drill-verified **before** anything is decrypted
+   (`manage.py backup_db`, then §0 step 4). That backup holds old-key
+   ciphertext — guard it as key material.
+3. New key generated and staged in the secret store, never the repo or a log.
+   `config/settings.py` names the generator in its boot error:
+   `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
+   A malformed value fails the boot by design — that is the check, keep it.
+4. Old key still in env everywhere (backend, worker, beat all take the one
+   repo-root `.env` variable, `docker-compose.yml`). Record the row count:
+   `TOTPDevice.objects.count()` in `manage.py shell`.
+
+**Warning:** `migrate accounts 0003` unapplies all later accounts migrations (plan shows `Undo Create model WishlistItem`
+for `accounts.0005_wishlistitem`, dropping the wishlist table). Check `migrate --plan accounts 0003` first, take/confirm a dump,
+and after rotation re-apply plain `migrate accounts`, verifying wishlist data is restored from the dump if dropped.
+
+**Procedure**
+
+1. Writes stopped. Snapshot re-verified (§0). No backup from this point until
+   step 4 completes — a backup taken mid-procedure is either the pre-rotation
+   state or plaintext.
+2. Old key still configured: `manage.py migrate accounts 0003`. This runs
+   0004's reverse (`decrypt_existing_secrets`). **Plaintext window starts:**
+   restrict DB access, keep it short, do not leave it running unattended.
+3. Set `TOTP_ENCRYPTION_KEY` to the new key in the repo-root `.env` (all
+   tiers read the same variable). Start nothing yet.
+4. `manage.py migrate accounts 0004` — re-encrypts every row under the new
+   key. Then `manage.py backfill_totp_encryption` as the idempotent sweep for
+   any legacy-plaintext row (its successful exit also proves no foreign-key
+   token remains: its pre-scan aborts on one).
+
+**Verification (before reopening writes)**
+
+1. Counts equal the precondition count, and every row decrypts under the new
+   key — in `manage.py shell`, assign, never print:
+   `for d in TOTPDevice.objects.all(): _ = d.secret` (any old-key token raises
+   `FieldDecryptionError` here, not at a user's login).
+2. If the web tier is still scaled to zero, start it now — the login and
+   enrollment below (and step 3's health check) need it; the
+   `rotate_totp_encryption_key` path already restarted the tiers above.
+   One existing user logs in with their authenticator (the secret value is
+   unchanged; only its ciphertext moved), and one fresh enrollment completes:
+   `POST /api/accounts/mfa/setup/` + confirm. `manage.py totp_code` is a
+   DEBUG-only local helper and is **not** a production smoke test.
+3. `GET /health/` → `status: ok` (§4). Only then reopen writes (restarting
+   any tier not already restarted).
+
+**Rollback.** Before step 4 (at 0003, rows plaintext): with the OLD key in
+env — switch back to it first if step 3 already set the new key —
+`manage.py migrate accounts 0004` re-encrypts under the old key.
+After step 4 but before reopening, run the reverse pair in this order,
+switching env between the commands: with `TOTP_ENCRYPTION_KEY` set to the
+NEW key, `manage.py migrate accounts 0003` (decrypts under the new key);
+then set it to the OLD key and run `manage.py migrate accounts 0004`
+(re-encrypts under the old key). Do not set the old key until after the
+first command (`migrate accounts 0003`). Restoring the precondition backup
+(§3a) is the fallback; after reopening it would discard writes made under the new
+key, so prefer the reverse pair. **Never** roll back by swapping env alone —
+new-key tokens under the old key raise on every read.
+
+If the forward rotation used `manage.py rotate_totp_encryption_key`, reverse
+it with the same command and the rotation keys swapped —
+`TOTP_ROTATION_OLD_KEY`=<new key>, `TOTP_ROTATION_NEW_KEY`=<old key>: rows
+now under the new key classify as rotatable under the swapped old key and are
+re-encrypted to the old key, while rows never rotated classify as already-new
+under the swapped new key and stay put. Check the dry-run counts first, run
+`--apply`, then restore `TOTP_ENCRYPTION_KEY` to the OLD key and restart
+before verifying (the mirror of the forward env step above). The 0003/0004
+pair remains a valid fallback for a command rotation only in this order:
+`TOTP_ENCRYPTION_KEY`=<new key> → `migrate accounts 0003` (decrypts under the
+configured new key) → `TOTP_ENCRYPTION_KEY`=<old key> →
+`migrate accounts 0004` (re-encrypts under the old key).
+
+**Key custody after rotation.** Retire the old key from env, but keep it in
+the secret store until the last pre-rotation backup expires
+(`BACKUP_RETENTION`, deploy runbook "Backups"): restoring such a backup
+without it yields rows no configured key can decrypt.
+
+**Suspected key compromise.** Rotating the key protects the column from
+now on; it does not uncompromise the secrets. Anyone who held the old key
+plus any ciphertext copy (backup, replica, dump) can still decrypt that
+copy, and re-encryption does not change the authenticator secrets
+themselves. So: escalate per §5, rotate per above, **and** have every
+enrolled (at minimum every privileged) user re-enroll — `mfa/setup/` always
+mints a fresh secret and clears `trusted_until`/`last_used_counter`, with
+confirm re-enabling the factor. There is no bulk force-reset command, and
+`TOTPDeviceAdmin` is deliberately read-only (`accounts/admin.py`), so this
+step is per-user and coordinated out of band. That tooling gap is recorded
+here, not worked around with raw SQL.
 
 ## 4. Verification (before declaring the incident closed)
 

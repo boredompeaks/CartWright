@@ -27,7 +27,7 @@ from rest_framework.test import APIClient
 from common.roles import ROLE_SUPPORT, STAFF_ROLES
 from orders.management.commands import seed_demo
 from orders.models import Coupon, Order, OrderItem
-from products.models import StockMovement, products
+from products.models import Product, StockMovement
 
 # Hand-written literals pinning the exact demo set: a change to STAFF_ROLES or the
 # seed data fails here rather than silently recomputing from the source.
@@ -65,8 +65,8 @@ def _create_paid_order(user, total_amount):
     # task: AUD-20261115-local-001
     return Order.objects.create(
         user=user,
-        status="paid",
-        payment_status="paid",
+        status="confirmed",
+        payment_status="captured",
         fulfilment_status="unfulfilled",
         total_amount=total_amount,
         full_name="Real Buyer",
@@ -110,7 +110,7 @@ class SeedDemoTests(TestCase):
                 User.objects.filter(username=f"demo-{role}", groups__name=role).exists()
             )
 
-        demo_products = products.objects.filter(name__startswith="demo-")
+        demo_products = Product.objects.filter(name__startswith="demo-")
         self.assertEqual(demo_products.count(), 3)
         self.assertEqual({p.slug: p.stock for p in demo_products}, PRODUCT_SLUGS)
         self.assertTrue(all(p.slug.startswith("demo-") for p in demo_products))
@@ -124,11 +124,17 @@ class SeedDemoTests(TestCase):
 
         demo_orders = Order.objects.filter(user__username__startswith="demo-")
         self.assertEqual(demo_orders.count(), 3)
+        # Valid machine states only (#66 S1): confirmed/captured/unfulfilled
+        # is the LEGACY_STATUS_DIMENSIONS triple for a paid, unshipped order.
         self.assertTrue(
-            all(o.status == "paid" and o.payment_status == "paid" for o in demo_orders)
+            all(
+                (o.status, o.payment_status, o.fulfilment_status)
+                == ("confirmed", "captured", "unfulfilled")
+                for o in demo_orders
+            )
         )
         self.assertEqual(OrderItem.objects.count(), 3)
-        plenty = products.objects.get(slug="demo-plenty-cartwright")
+        plenty = Product.objects.get(slug="demo-plenty-cartwright")
         self.assertTrue(
             all(
                 item.product == plenty
@@ -142,7 +148,7 @@ class SeedDemoTests(TestCase):
         _run()
         first = {
             "users": User.objects.filter(username__startswith="demo-").count(),
-            "products": products.objects.filter(name__startswith="demo-").count(),
+            "products": Product.objects.filter(name__startswith="demo-").count(),
             "coupons": Coupon.objects.filter(code__startswith="DEMO-").count(),
             "orders": Order.objects.filter(user__username__startswith="demo-").count(),
             "items": OrderItem.objects.count(),
@@ -150,7 +156,7 @@ class SeedDemoTests(TestCase):
         _run()
         second = {
             "users": User.objects.filter(username__startswith="demo-").count(),
-            "products": products.objects.filter(name__startswith="demo-").count(),
+            "products": Product.objects.filter(name__startswith="demo-").count(),
             "coupons": Coupon.objects.filter(code__startswith="DEMO-").count(),
             "orders": Order.objects.filter(user__username__startswith="demo-").count(),
             "items": OrderItem.objects.count(),
@@ -208,7 +214,7 @@ class SeedDemoCleanupTests(TestCase):
             username="demo",
             password="x-near-miss",
         )
-        foreign_product = products.objects.create(
+        foreign_product = Product.objects.create(
             name="Bergamot Noir",
             slug="bergamot-noir",
             description="A real product.",
@@ -217,7 +223,7 @@ class SeedDemoCleanupTests(TestCase):
             stock=7,
             category="oriental",
         )
-        near_miss_product = products.objects.create(
+        near_miss_product = Product.objects.create(
             name="demo",
             slug="demo-product-word",
             description="Contains the word but not the marker prefix.",
@@ -265,7 +271,7 @@ class SeedDemoCleanupTests(TestCase):
     def test_cleanup_removes_exactly_the_marked_set(self):
         foreign = self._make_foreign_rows()
         _run()
-        demo_product = products.objects.get(slug="demo-plenty-cartwright")
+        demo_product = Product.objects.get(slug="demo-plenty-cartwright")
         demo_movement = StockMovement.objects.create(
             product=demo_product,
             delta=-1,
@@ -276,7 +282,7 @@ class SeedDemoCleanupTests(TestCase):
         _run("--cleanup")
 
         self.assertEqual(User.objects.filter(username__startswith="demo-").count(), 0)
-        self.assertEqual(products.objects.filter(name__startswith="demo-").count(), 0)
+        self.assertEqual(Product.objects.filter(name__startswith="demo-").count(), 0)
         self.assertEqual(Coupon.objects.filter(code__startswith="DEMO-").count(), 0)
         self.assertEqual(
             Order.objects.filter(user__username__startswith="demo-").count(), 0
@@ -291,9 +297,9 @@ class SeedDemoCleanupTests(TestCase):
 
         self.assertTrue(User.objects.filter(pk=foreign["user"].pk).exists())
         self.assertTrue(User.objects.filter(pk=foreign["near_miss_user"].pk).exists())
-        self.assertTrue(products.objects.filter(pk=foreign["product"].pk).exists())
+        self.assertTrue(Product.objects.filter(pk=foreign["product"].pk).exists())
         self.assertTrue(
-            products.objects.filter(pk=foreign["near_miss_product"].pk).exists()
+            Product.objects.filter(pk=foreign["near_miss_product"].pk).exists()
         )
         self.assertTrue(Coupon.objects.filter(pk=foreign["coupon"].pk).exists())
         self.assertTrue(
@@ -320,20 +326,20 @@ class SeedDemoCleanupTests(TestCase):
         _run("--cleanup")
 
         self.assertEqual(User.objects.filter(username__startswith="demo-").count(), 0)
-        self.assertEqual(products.objects.filter(name__startswith="demo-").count(), 0)
+        self.assertEqual(Product.objects.filter(name__startswith="demo-").count(), 0)
         self.assertEqual(Coupon.objects.filter(code__startswith="DEMO-").count(), 0)
         self.assertEqual(
             Order.objects.filter(user__username__startswith="demo-").count(), 0
         )
         self.assertTrue(User.objects.filter(pk=foreign["user"].pk).exists())
-        self.assertTrue(products.objects.filter(pk=foreign["product"].pk).exists())
+        self.assertTrue(Product.objects.filter(pk=foreign["product"].pk).exists())
         self.assertTrue(Coupon.objects.filter(pk=foreign["coupon"].pk).exists())
         self.assertTrue(Order.objects.filter(pk=foreign["order"].pk).exists())
 
     def test_cleanup_on_an_empty_database_is_a_clean_noop(self):
         _run("--cleanup")
         self.assertEqual(User.objects.count(), 0)
-        self.assertEqual(products.objects.count(), 0)
+        self.assertEqual(Product.objects.count(), 0)
         self.assertEqual(Coupon.objects.count(), 0)
         self.assertEqual(Order.objects.count(), 0)
 
@@ -362,7 +368,7 @@ class SeedDemoEnvironmentGuardTests(TestCase):
             with self.assertRaisesMessage(CommandError, "[seed_demo] refused"):
                 _run()
         self.assertEqual(User.objects.count(), 0)
-        self.assertEqual(products.objects.count(), 0)
+        self.assertEqual(Product.objects.count(), 0)
 
     def test_refuses_a_production_deployment_even_with_a_local_database(self):
         with mock.patch.object(settings, "DJANGO_ENV", "production"):

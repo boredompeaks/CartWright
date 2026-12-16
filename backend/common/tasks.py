@@ -30,6 +30,6 @@ def drain_notification_outbox():
 
 @shared_task(name="common.tasks.purge_notification_outbox")
 def purge_notification_outbox():
-    """Delete outbox rows past ``expires_at``; unexpired rows are still owed and
-    untouched."""
+    """Delete outbox rows past ``expires_at`` and terminal intents past the
+    same TTL; unexpired rows are still owed and untouched."""
     call_command("purge_notification_outbox", verbosity=_VERBOSITY)

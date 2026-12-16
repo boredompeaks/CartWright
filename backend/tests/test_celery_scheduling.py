@@ -1,4 +1,5 @@
 import pathlib
+import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from io import StringIO
@@ -19,16 +20,16 @@ from products.models import StockMovement, StockReservation
 
 def make_order(user=None, total="499.99", **overrides):
     """A real order: a queue row whose order cannot be resolved is dead-lettered by the claim predicate."""
-    fields = dict(
-        user=user,
-        full_name="Scheduled Buyer",
-        phone="9876543210",
-        address="12 Rose Lane",
-        city="Mumbai",
-        state="Maharashtra",
-        pincode="400001",
-        total_amount=Decimal(total),
-    )
+    fields = {
+        "user": user,
+        "full_name": "Scheduled Buyer",
+        "phone": "9876543210",
+        "address": "12 Rose Lane",
+        "city": "Mumbai",
+        "state": "Maharashtra",
+        "pincode": "400001",
+        "total_amount": Decimal(total),
+    }
     fields.update(overrides)
     return Order.objects.create(**fields)
 
@@ -245,7 +246,10 @@ class ScheduledSweepEffectTests(ApiTestCase):
         self.api_login("buyer", client=client)
         self.seed_session_cart([(product, 2)], client=client)
         res = client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="celery-sweep-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
         order = Order.objects.get(pk=res.data["id"])
@@ -271,7 +275,10 @@ class ScheduledSweepEffectTests(ApiTestCase):
         self.api_login("buyer", client=client)
         self.seed_session_cart([(product, 1)], client=client)
         res = client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="celery-sweep-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
 
@@ -355,7 +362,10 @@ class CommandAndTaskDoNotDivergeTests(ApiTestCase):
         self.api_login("buyer", client=client)
         self.seed_session_cart([(product, 2)], client=client)
         res = client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="celery-sweep-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
         order = Order.objects.get(pk=res.data["id"])
@@ -364,7 +374,7 @@ class CommandAndTaskDoNotDivergeTests(ApiTestCase):
         )
 
         out = StringIO()
-        with mock.patch("sys.stdout", out):
+        with mock.patch.object(sys, "stdout", out):
             tasks.expire_reservations()
 
         hold = order.stock_reservations.get()
@@ -393,24 +403,41 @@ class CommandAndTaskDoNotDivergeTests(ApiTestCase):
 
 class ConvertedCallSiteSchedulerTests(ApiTestCase):
     def test_enqueue_production_call_sites_are_exactly_the_converted_three(self):
+        # Issue #110: production sites enqueue durably (intent-first); raw
+        # enqueue() outside common/notifications.py would bypass the intent.
         self.assertEqual(
-            self._production_callers_of_enqueue(),
-            ["orders/events.py", "orders/views/payment.py", "orders/webhooks.py"],
-            "the converted notification call sites are exactly the lifecycle "
-            "seam, the browser verify and the gateway hook",
+            self._production_callers_of("enqueue"),
+            [],
+            "no production site calls raw enqueue outside the durable seam",
+        )
+        self.assertEqual(
+            self._production_callers_of("enqueue_durable"),
+            [
+                "orders/events.py",
+                "orders/recorded_refunds.py",
+                "orders/refunds.py",
+                "orders/returns.py",
+                "orders/views/guest_claim.py",
+                "orders/views/payment.py",
+                "orders/webhooks.py",
+                "products/models.py",
+            ],
+            "durable sites: lifecycle seam, browser verify, gateway hook, "
+            "refund settlement, return transitions, guest claim-code mail "
+            "and back-in-stock (#241)",
         )
 
-    def _production_callers_of_enqueue(self):
+    def _production_callers_of(self, method):
         import re
 
         backend_dir = pathlib.Path(__file__).resolve().parent.parent
-        pattern = re.compile(r"(?<![\w.])notifications\.enqueue\s*\(")
+        pattern = re.compile(r"(?<![\w.])notifications\." + method + r"\s*\(")
         offenders = []
         for path in backend_dir.rglob("*.py"):
             rel = path.relative_to(backend_dir)
             if rel.parts[0] in ("venv", "tests", "migrations"):
                 continue
-            if path.name == "tests.py":
+            if path.name.startswith("tests"):
                 continue
             if rel.as_posix() in ("common/notifications.py", "common/tasks.py"):
                 continue
@@ -524,6 +551,9 @@ class EnvDocumentationTests(SimpleTestCase):
         "CELERY_BEAT_EXPIRE_EVERY_MINUTES",
         "CELERY_BEAT_DRAIN_OUTBOX_SECONDS",
         "CELERY_BEAT_PURGE_HOUR",
+        "CELERY_BEAT_DRAIN_RECORDED_CAPTURES_SECONDS",
+        "PAYMENT_EVENT_RETENTION_DAYS",
+        "RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS",
     )
 
     def test_every_new_key_is_documented(self):

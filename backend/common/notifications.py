@@ -8,18 +8,37 @@ drain loop to deliver at-least-once.
 import json
 import logging
 from collections import namedtuple
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import Enum
+from typing import Protocol, runtime_checkable
 
 from django.apps import apps
 from django.conf import settings
 from django.core.mail import send_mail
-from django.db import IntegrityError, models, transaction
+from django.db import IntegrityError, connection, models, transaction
 from django.db.models import Count
 from django.template.loader import render_to_string
 from django.utils import timezone
 
-from common.models import AuditEvent, NotificationOutbox
+from common.models import (
+    AuditEvent,
+    NotificationDrainHeartbeat,
+    NotificationIntent,
+    NotificationOutbox,
+)
+
+# Re-exported: existing callers import these from common.notifications.
+from common.notification_registry import (  # noqa: F401
+    _NOTIFICATION_HANDLERS,
+    NotificationHandlerRegistration,
+    _derived_category,
+    category_for_event,
+    get_handler_registration,
+    registered_notification_handlers,
+    template_name_for_event,
+)
 
 # Dedicated channel so deployments can route notification output in log tooling.
 logger = logging.getLogger("common.notifications")
@@ -42,51 +61,249 @@ def send_email(template_name, context, subject, recipient, *, reference=None):
     logger.info("email sent template=%s reference=%s", template_name, reference)
 
 
+@dataclass(frozen=True)
+class SendRequest:
+    """One concrete send a handler asks a channel to perform."""
+
+    channel: str
+    recipient: str
+    template: str
+    subject: str
+    context: dict = field(default_factory=dict)
+    reference: object = None
+
+
+@runtime_checkable
+class Channel(Protocol):
+    """A delivery channel: ``send`` raises on failure, never swallows it."""
+
+    name: str
+
+    def send(self, request) -> None: ...
+
+
+# The seam's public name; ``Channel`` stays the short alias.
+NotificationChannel = Channel
+
+
+class EmailChannel:
+    """The email adapter: wraps :func:`send_email`, the single send path."""
+
+    name = "email"
+
+    def send(self, request):
+        send_email(
+            request.template,
+            request.context,
+            request.subject,
+            request.recipient,
+            reference=request.reference,
+        )
+
+
+# Channels stay here (they are delivery adapters, not registry state); the
+# handler registry itself lives in common.notification_registry.
+_CHANNELS: dict[str, Channel] = {"email": EmailChannel()}
+CHANNELS = _CHANNELS
+
+# Legacy derived view (not a literal): event -> send-through wrapper, kept so
+# pre-registry callers/tests invoking a handler directly still send.
+_EVENT_HANDLERS: dict[str, Callable] = {}
+_LEGACY_WRAPPERS: dict[str, Callable] = {}
+
+
+def _normalize_requests(requests):
+    if requests is None:
+        return []
+    if isinstance(requests, SendRequest):
+        return [requests]
+    return list(requests)
+
+
+def _send_one(request):
+    channel = _CHANNELS.get(request.channel)
+    if channel is None:
+        raise LookupError(f"no notification channel registered for {request.channel!r}")
+    channel.send(request)
+
+
+def _send_requests(requests):
+    for request in _normalize_requests(requests):
+        _send_one(request)
+
+
+def _legacy_handler(entry):
+    def handler(context=None):
+        _send_requests(entry.handler(context or {}))
+
+    return handler
+
+
+def register_notification_handler(
+    event,
+    handler,
+    *,
+    channels=("email",),
+    category=None,
+    template=None,
+    terminal_scrub_keys=(),
+):
+    """Register ``handler(ctx) -> list[SendRequest]`` for ``event``.
+
+    ``channels`` names (or carries) the channels this event is queued per
+    channel for; ``category`` declares the AuditEvent category for
+    :meth:`AuditEvent.record`, defaulting to the dotted prefix when that
+    prefix is itself a category. ``terminal_scrub_keys`` names payload keys
+    removed at DONE/DEAD, when replay can no longer read them (PR225-delta1).
+    """
+    event_name = str(event)
+    if not event_name:
+        raise ValueError("notification event name must not be empty")
+    if not callable(handler):
+        raise TypeError(f"handler for {event_name!r} is not callable")
+    if isinstance(channels, (str,)) or hasattr(channels, "send"):
+        channels = (channels,)
+    names = []
+    for item in channels:
+        if isinstance(item, str):
+            name = item
+        elif callable(getattr(item, "send", None)) and isinstance(
+            getattr(item, "name", None), str
+        ):
+            register_notification_channel(item)
+            name = item.name
+        else:
+            raise TypeError(f"notification channel {item!r} is not a channel name")
+        if name and name not in names:
+            names.append(name)
+    if not names:
+        raise ValueError(f"handler for {event_name!r} declares no channel")
+    if category is not None:
+        category = str(AuditEvent.Category(str(category)))
+    else:
+        category = _derived_category(event_name)
+    entry = NotificationHandlerRegistration(
+        event=event_name,
+        handler=handler,
+        channels=tuple(names),
+        category=category,
+        template=template,
+        terminal_scrub_keys=(
+            (terminal_scrub_keys,)
+            if isinstance(terminal_scrub_keys, str)
+            else tuple(terminal_scrub_keys or ())
+        ),
+    )
+    _NOTIFICATION_HANDLERS[event_name] = entry
+    wrapper = _legacy_handler(entry)
+    _EVENT_HANDLERS[event_name] = wrapper
+    _LEGACY_WRAPPERS[event_name] = wrapper
+    return entry
+
+
+def unregister_notification_handler(event):
+    """Remove a registration (test isolation); returns the entry or None."""
+    event_name = str(event)
+    _EVENT_HANDLERS.pop(event_name, None)
+    _LEGACY_WRAPPERS.pop(event_name, None)
+    return _NOTIFICATION_HANDLERS.pop(event_name, None)
+
+
+def _patched_legacy_handler(event_name):
+    """A shim entry replaced after registration (mock.dict seam), or None."""
+    shim = _EVENT_HANDLERS.get(event_name)
+    if shim is None or shim is _LEGACY_WRAPPERS.get(event_name):
+        return None
+    return shim
+
+
+def handler_for(event):
+    """The registered callable for ``event``, or None."""
+    entry = get_handler_registration(event)
+    return entry.handler if entry is not None else None
+
+
+def register_notification_channel(channel):
+    """Register a channel adapter by its ``name``; it must conform."""
+    name = getattr(channel, "name", None)
+    if not isinstance(name, str) or not name:
+        raise TypeError("notification channel needs a non-empty string name")
+    if not callable(getattr(channel, "send", None)):
+        raise TypeError(f"notification channel {name!r} has no callable send")
+    _CHANNELS[name] = channel
+    return channel
+
+
+register_channel = register_notification_channel
+
+
+def unregister_notification_channel(name):
+    return _CHANNELS.pop(str(name), None)
+
+
+def get_notification_channel(name):
+    return _CHANNELS.get(str(name))
+
+
 def _notify_order_paid(context):
     """order.paid -> order-confirmation email (task: T-20261118-009)."""
     order = context.get("order")
     if order is None:
-        # A call-site bug, not a send failure: warn and keep the caller alive.
-        logger.warning("dispatch order.paid: missing order in context")
-        return
-    send_email(
-        "order_confirmation",
-        {
-            "order": order,
-            "frontend_url": settings.FRONTEND_URL,
-        },
-        # PR #148: customer-facing reference is order_number, as in status mails.
-        f"Your Cartwright order {order.order_number} is confirmed",
-        # Account email or guest address; ``order.user.email`` raises on guests.
-        order.recipient,
-        reference=order.pk,
-    )
+        # S1/R1: no order, no mail. Raise so the drain retries/dead-letters
+        # loudly instead of stamping SENT on an empty send list.
+        raise UnresolvableNotification("dispatch order.paid: missing order in context")
+    return [
+        SendRequest(
+            "email",
+            # Account email or guest address; ``order.user.email`` raises on guests.
+            order.recipient,
+            "order_confirmation",
+            # PR #148: customer-facing reference is order_number, as in status mails.
+            f"Your Cartwright order {order.order_number} is confirmed",
+            {
+                "order": order,
+                "frontend_url": settings.FRONTEND_URL,
+                # Guests have no account history; the template points them at
+                # the token-bound tracking form instead (never the token).
+                "is_guest": order.user_id is None,
+            },
+            order.pk,
+        )
+    ]
 
 
 def _send_order_status(context, template_name, subject, *, event_label):
     """Lifecycle-transition mail, following ``_notify_order_paid`` exactly."""
     order = context.get("order")
     if order is None:
-        logger.warning("dispatch %s: missing order in context", event_label)
-        return
-    send_email(
-        template_name,
-        {
-            "order": order,
-            "frontend_url": settings.FRONTEND_URL,
-            # Guests have no account history; templates point them at the
-            # token-bound tracking form instead (never the token itself).
-            "is_guest": order.user_id is None,
-        },
-        subject.format(order_number=order.order_number),
-        order.recipient,
-        reference=order.pk,
-    )
+        # S1/R1: as in _notify_order_paid, never a silent empty success.
+        raise UnresolvableNotification(
+            f"dispatch {event_label}: missing order in context"
+        )
+    return [
+        SendRequest(
+            "email",
+            order.recipient,
+            template_name,
+            subject.format(order_number=order.order_number),
+            {
+                "order": order,
+                "frontend_url": settings.FRONTEND_URL,
+                # Guests have no account history; templates point them at the
+                # token-bound tracking form instead (never the token itself).
+                "is_guest": order.user_id is None,
+                "refund": context.get("refund"),
+                "refund_amount": context.get("refund_amount"),
+                "return_request": context.get("return_request"),
+            },
+            order.pk,
+        )
+    ]
 
 
 def _notify_order_shipped(context):
     """order.shipped -> order-shipped email (issue #110)."""
-    _send_order_status(
+    return _send_order_status(
         context,
         "order_shipped",
         "Your Cartwright order {order_number} has shipped",
@@ -96,7 +313,7 @@ def _notify_order_shipped(context):
 
 def _notify_order_delivered(context):
     """order.delivered -> order-delivered email (issue #110)."""
-    _send_order_status(
+    return _send_order_status(
         context,
         "order_delivered",
         "Your Cartwright order {order_number} has been delivered",
@@ -106,7 +323,7 @@ def _notify_order_delivered(context):
 
 def _notify_order_cancelled(context):
     """order.cancelled -> order-cancelled email (issue #110)."""
-    _send_order_status(
+    return _send_order_status(
         context,
         "order_cancelled",
         "Your Cartwright order {order_number} was cancelled",
@@ -114,13 +331,65 @@ def _notify_order_cancelled(context):
     )
 
 
-# One handler per event that carries a customer notification.
-_EVENT_HANDLERS = {
-    AuditEvent.EventType.ORDER_PAID: _notify_order_paid,
-    AuditEvent.EventType.ORDER_SHIPPED: _notify_order_shipped,
-    AuditEvent.EventType.ORDER_DELIVERED: _notify_order_delivered,
-    AuditEvent.EventType.ORDER_CANCELLED: _notify_order_cancelled,
-}
+def _notify_refund_settled(context):
+    """refund.settled -> refund-settled email (issue #110)."""
+    return _send_order_status(
+        context,
+        "refund_settled",
+        "Your Cartwright order {order_number} refund has been settled",
+        event_label="refund.settled",
+    )
+
+
+def _notify_return_approved(context):
+    """return.approved -> return-approved email (issue #110)."""
+    return _send_order_status(
+        context,
+        "return_approved",
+        "Your Cartwright order {order_number} return was approved",
+        event_label="return.approved",
+    )
+
+
+def _notify_return_received(context):
+    """return.received -> return-received email (issue #110)."""
+    return _send_order_status(
+        context,
+        "return_received",
+        "Your Cartwright order {order_number} return was received",
+        event_label="return.received",
+    )
+
+
+# Builtins register through the same registry any new module uses; only
+# order.paid needs a template override (its file is order_confirmation.txt,
+# not the order_paid convention). refund/return declare categories here
+# because their prefixes are not AuditEvent categories.
+register_notification_handler(
+    AuditEvent.EventType.ORDER_PAID,
+    _notify_order_paid,
+    channels=("email",),
+    category="order",
+    template="order_confirmation",
+)
+register_notification_handler(
+    AuditEvent.EventType.ORDER_SHIPPED, _notify_order_shipped, category="order"
+)
+register_notification_handler(
+    AuditEvent.EventType.ORDER_DELIVERED, _notify_order_delivered, category="order"
+)
+register_notification_handler(
+    AuditEvent.EventType.ORDER_CANCELLED, _notify_order_cancelled, category="order"
+)
+register_notification_handler(
+    AuditEvent.EventType.REFUND_SETTLED, _notify_refund_settled, category="payment"
+)
+register_notification_handler(
+    AuditEvent.EventType.RETURN_APPROVED, _notify_return_approved, category="order"
+)
+register_notification_handler(
+    AuditEvent.EventType.RETURN_RECEIVED, _notify_return_received, category="order"
+)
 
 # The vocabulary in declaration order: ``__members__`` because mypy does not
 # model Django's Choices metaclass ``__iter__``.
@@ -138,7 +407,9 @@ def events_without_handler():
     addressable, so a missing handler can be asserted against.
     """
     return tuple(
-        member for member in _EVENT_TYPE_MEMBERS if _EVENT_HANDLERS.get(member) is None
+        member
+        for member in _EVENT_TYPE_MEMBERS
+        if _NOTIFICATION_HANDLERS.get(str(member)) is None
     )
 
 
@@ -149,8 +420,8 @@ def dispatch(event_type, context=None):
     transaction. This sends inline with locks held; prefer ``enqueue`` or
     ``dispatch_on_commit`` where that matters.
     """
-    handler = _EVENT_HANDLERS.get(event_type)
-    if handler is None:
+    entry = _NOTIFICATION_HANDLERS.get(str(event_type))
+    if entry is None:
         # Handler-less is always WARNING (issue #110): a known member with
         # no handler is a content gap the customer never sees, and an
         # unknown name can never match; neither may fail silently.
@@ -165,7 +436,11 @@ def dispatch(event_type, context=None):
         )
         return
     try:
-        handler(context or {})
+        patched = _patched_legacy_handler(str(event_type))
+        if patched is not None:
+            patched(context or {})
+        else:
+            _send_requests(entry.handler(context or {}))
     except Exception:
         logger.exception("Notification dispatch failed for event %s", event_type)
 
@@ -259,18 +534,26 @@ def _is_reference(value):
     )
 
 
-def _dedup_key(event_type, payload, occurrence=None):
+def _dedup_key(event_type, payload, occurrence=None, channel="email"):
     """The canonical identity of one queued notification, used to collapse
     duplicate enqueues.
 
-    It carries no send state (at-least-once comes from the locked claim, not this
-    key); ``occurrence`` is the escape hatch for a deliberate repeat.
+    One row per (event, channel, payload, occurrence): a non-email channel
+    is part of the identity so its failure never resends another channel.
+    Email keeps the pre-channel key byte-identical, so pending pre-upgrade
+    intents/rows still dedup and replay instead of duplicating. It carries
+    no send state (at-least-once comes from the locked claim, not this
+    key); ``occurrence`` is the escape hatch for a deliberate repeat. This
+    single helper is the only dedup formula (enqueue, intent, replay).
     """
     identity = {
         "event_type": str(event_type),
         "payload": payload,
         "occurrence": occurrence,
     }
+    channel_name = str(channel or "email")
+    if channel_name != "email":
+        identity["channel"] = channel_name
     return _canonical(identity)
 
 
@@ -320,14 +603,17 @@ def _load_reference(key, label, pk):
         ) from None
 
 
-def enqueue(event_type, context=None, occurrence=None):
+def enqueue(event_type, context=None, occurrence=None, channel=None):
     """Record the intent to notify, inside the caller's transaction.
 
-    Returns the row, or ``None`` when there is no handler or it is already queued.
-    The write is deliberately transactional (not ``on_commit``) and a failure
-    propagates: rolling back beats silently losing the customer's mail.
+    One outbox row per declared channel (or only ``channel`` when given).
+    Returns the first row created, or ``None`` when there is no handler or
+    every channel is already queued. The write is deliberately transactional
+    (not ``on_commit``) and a failure propagates: rolling back beats silently
+    losing the customer's mail.
     """
-    if _EVENT_HANDLERS.get(event_type) is None:
+    entry = _NOTIFICATION_HANDLERS.get(str(event_type))
+    if entry is None:
         # Same rule as dispatch (issue #110): handler-less always warns,
         # so an enqueued transition can never vanish silently.
         known = event_type in _EVENT_TYPE_VALUES
@@ -341,25 +627,371 @@ def enqueue(event_type, context=None, occurrence=None):
         )
         return None
     payload = serialize_context(context or {})
-    dedup_key = _dedup_key(event_type, payload, occurrence)
+    channels = (str(channel),) if channel else entry.channels
+    first_row = None
+    for channel_name in channels:
+        dedup_key = _dedup_key(event_type, payload, occurrence, channel=channel_name)
+        try:
+            with transaction.atomic():
+                row = NotificationOutbox.objects.create(
+                    event_type=str(event_type),
+                    dedup_key=dedup_key,
+                    payload=payload,
+                    channel=channel_name,
+                )
+        except IntegrityError:
+            # Already queued for this channel: a retried hook or the second
+            # of two paths for one event. The existing row stands; this says
+            # nothing about whether it was ever SENT.
+            logger.info(
+                "notification already queued event=%s occurrence=%s dedup_key=%s",
+                event_type,
+                occurrence,
+                dedup_key,
+            )
+            continue
+        if first_row is None:
+            first_row = row
+    return first_row
+
+
+# --- Durable intent + replay (issue #110 R2) --------------------------------
+# enqueue_durable persists intent in the caller's transaction FIRST, then
+# attempts the outbox enqueue; failure leaves PENDING, never lost, never
+# rolled back. Replay (drain tick + replay_notification_intents command)
+# retries until DONE or the attempt bound dead-letters loudly via ops.alerts.
+DEFAULT_INTENT_MAX_ATTEMPTS = 5
+IntentReplayResult = namedtuple(
+    "IntentReplayResult", ["examined", "delivered", "failed", "dead"]
+)
+
+
+def _intent_max_attempts():
+    return _setting("NOTIFICATION_INTENT_MAX_ATTEMPTS", DEFAULT_INTENT_MAX_ATTEMPTS)
+
+
+def _record_intent_failure(intent, error):
+    """Count one failed attempt; dead-letter at the bound + alert. Never raises
+    into the caller's money transaction (Devin #194): a bookkeeping failure is
+    logged and the intent simply stays PENDING for the next replay."""
+    return _record_intent_failure_at(
+        intent, error, intent.attempts + 1, intent.attempts
+    )
+
+
+def _record_intent_failure_at(
+    intent, error, attempts, observed_attempts, keep_error=False
+):
+    # PR194-delta1: conditional on observed attempts+PENDING, so a racing
+    # sweep/terminal stamp is never overwritten or double-counted.
+    exhausted = attempts >= _intent_max_attempts()
+    error_text = _error_text(error)
+    if keep_error and intent.last_error:
+        error_text = intent.last_error
+    # PR225-delta1: DEAD is terminal too, so declared scrub keys go with it.
+    scrubbed = _terminal_scrubbed_payload(intent) if exhausted else None
+    updates = {
+        "attempts": attempts,
+        "claimed_until": None,
+        "last_error": error_text,
+        "status": (
+            NotificationIntent.Status.DEAD
+            if exhausted
+            else NotificationIntent.Status.PENDING
+        ),
+    }
+    if scrubbed is not None:
+        updates["payload"] = scrubbed
     try:
         with transaction.atomic():
-            return NotificationOutbox.objects.create(
-                event_type=str(event_type),
-                dedup_key=dedup_key,
-                payload=payload,
+            updated = NotificationIntent.objects.filter(
+                pk=intent.pk,
+                status=NotificationIntent.Status.PENDING,
+                attempts=observed_attempts,
+            ).update(**updates)
+    except Exception:
+        logger.exception(
+            "notification intent failure could not be recorded pk=%s", intent.pk
+        )
+        return "failed"
+    if not updated:
+        logger.warning("notification intent failure lost race pk=%s", intent.pk)
+        return "failed"
+    intent.attempts = attempts
+    if scrubbed is not None:
+        intent.payload = scrubbed
+    if exhausted:
+        logger.error(
+            "notification intent dead-lettered pk=%s event=%s attempts=%d error=%s",
+            intent.pk,
+            intent.event_type,
+            attempts,
+            _error_text(error),
+        )
+
+        # PR194-delta1: never SMTP inside atomic; on_commit may lose this
+        # ops-only alert, but the DEAD row + error log above remain.
+        def send_alert():
+            try:
+                _alert_dead_letter(intent.pk, intent.event_type, attempts, error)
+            except Exception:
+                logger.exception(
+                    "notification intent dead-letter alert failed pk=%s", intent.pk
+                )
+
+        if connection.in_atomic_block:
+            transaction.on_commit(send_alert)
+        else:
+            send_alert()
+        return "dead"
+    logger.warning(
+        "notification intent enqueue failed, will replay pk=%s event=%s attempt=%d error=%s",
+        intent.pk,
+        intent.event_type,
+        attempts,
+        _error_text(error),
+    )
+    return "failed"
+
+
+def _claim_intent(intent):
+    # intent-claim-race: attempts CAS + a live lease IS the claim, released
+    # by the outcome stamp; a fresh post-claim snapshot sees the lease.
+    now = timezone.now()
+    lease = now + timedelta(
+        seconds=_setting(
+            "NOTIFICATION_OUTBOX_LEASE_SECONDS", DEFAULT_CLAIM_LEASE_SECONDS
+        )
+    )
+    try:
+        with transaction.atomic():
+            claimed = (
+                NotificationIntent.objects.filter(
+                    pk=intent.pk,
+                    status=NotificationIntent.Status.PENDING,
+                    attempts=intent.attempts,
+                )
+                .filter(
+                    models.Q(claimed_until__isnull=True)
+                    | models.Q(claimed_until__lte=now)
+                )
+                .update(attempts=models.F("attempts") + 1, claimed_until=lease)
             )
-    except IntegrityError:
-        # Already queued: a retried hook or the second of two paths for one
-        # event. The existing row stands; this says nothing about whether it was
-        # ever SENT.
-        logger.info(
-            "notification already queued event=%s occurrence=%s dedup_key=%s",
-            event_type,
-            occurrence,
-            dedup_key,
+    except Exception:
+        logger.exception("notification intent claim failed pk=%s", intent.pk)
+        return None
+    if not claimed:
+        return None
+    intent.attempts += 1
+    intent.claimed_until = lease
+    return intent.attempts
+
+
+def _terminal_scrubbed_payload(intent):
+    # PR225-delta1: payload minus the event's declared terminal-scrub keys,
+    # or None when none are declared/present. Terminal rows are never replayed.
+    entry = _NOTIFICATION_HANDLERS.get(str(intent.event_type))
+    keys = getattr(entry, "terminal_scrub_keys", ()) if entry else ()
+    payload = intent.payload if isinstance(intent.payload, dict) else {}
+    if not keys or not any(key in payload for key in keys):
+        return None
+    return {key: value for key, value in payload.items() if key not in keys}
+
+
+def _mark_intent_done(intent):
+    """Stamp DONE; never raises. Conditional (PR194-delta1) so a racing DEAD
+    stamp is never overwritten. A failed stamp leaves PENDING for replay."""
+    scrubbed = _terminal_scrubbed_payload(intent)
+    updates = {
+        "status": NotificationIntent.Status.DONE,
+        "claimed_until": None,
+        "last_error": "",
+    }
+    if scrubbed is not None:
+        updates["payload"] = scrubbed
+    try:
+        with transaction.atomic():
+            updated = NotificationIntent.objects.filter(
+                pk=intent.pk,
+                status=NotificationIntent.Status.PENDING,
+                attempts=intent.attempts,
+            ).update(**updates)
+    except Exception:
+        logger.exception("notification intent DONE stamp failed pk=%s", intent.pk)
+        return False
+    if updated and scrubbed is not None:
+        intent.payload = scrubbed
+    return bool(updated)
+
+
+# PR194-delta3: outbox dedup row (key derived as in enqueue) proves delivery.
+# S1/R2: only a LIVE row counts (PENDING/FAILED will send, SENT has sent);
+# a DEAD or expired row proves the mail was not captured and must not
+# stamp the intent DONE.
+def _intent_enqueued(intent):
+    payload = serialize_context(intent.payload)
+    key = _dedup_key(
+        intent.event_type,
+        payload,
+        intent.occurrence or None,
+        channel=getattr(intent, "channel", "email") or "email",
+    )
+    return NotificationOutbox.objects.filter(
+        dedup_key=key,
+        status__in=(
+            NotificationOutbox.Status.PENDING,
+            NotificationOutbox.Status.FAILED,
+            NotificationOutbox.Status.SENT,
+        ),
+        expires_at__gt=timezone.now(),
+    ).exists()
+
+
+def _attempt_intent(intent, context):
+    """One enqueue attempt for an intent; raises on failure.
+
+    S1/R2: ``enqueue`` returning None only means dedup, so success also
+    requires the standing row to be live (see ``_intent_enqueued``);
+    a DEAD/expired dedup row is a failed attempt, never DONE.
+    """
+    if intent.last_error.startswith("NotificationPayloadError:"):
+        # Deterministic poison: the stored payload could never serialize, so
+        # replaying it would loop forever without the bound below.
+        raise NotificationPayloadError(intent.last_error)
+    entry = _NOTIFICATION_HANDLERS.get(str(intent.event_type))
+    if entry is None:
+        raise LookupError(f"no notification registered for {intent.event_type!r}")
+    kwargs = {}
+    if intent.occurrence:
+        kwargs["occurrence"] = intent.occurrence
+    # Single-channel intents keep the legacy enqueue call shape; multi-channel
+    # intents enqueue only their own channel, so one channel's replay never
+    # resends another.
+    if len(entry.channels) != 1:
+        kwargs["channel"] = getattr(intent, "channel", "email") or "email"
+    enqueue(intent.event_type, context, **kwargs)
+    if not _intent_enqueued(intent):
+        raise LookupError(
+            f"no live notification outbox row for {intent.event_type!r} "
+            "(dedup row missing, dead-lettered, or expired)"
+        )
+
+
+def enqueue_durable(event_type, context=None, occurrence=None):
+    """Persist intent, then enqueue; never raises for an enqueue failure.
+
+    Returns the intent row, or None only when the intent write itself fails
+    (logged critical: the DB that must hold both rows is refusing writes).
+    Callers inside money transactions rely on this to commit the operation
+    while the notification stays replayable.
+    """
+    context = context or {}
+    try:
+        payload = serialize_context(context)
+        poison = ""
+    except Exception as exc:
+        payload, poison = {}, _error_text(exc)
+    entry = _NOTIFICATION_HANDLERS.get(str(event_type))
+    channels = entry.channels if entry is not None else ("email",)
+    intents = []
+    try:
+        with transaction.atomic():
+            for channel_name in channels:
+                intent, _created = NotificationIntent.objects.get_or_create(
+                    dedup_key=_dedup_key(
+                        event_type, payload, occurrence, channel=channel_name
+                    ),
+                    defaults={
+                        "event_type": str(event_type),
+                        "payload": payload,
+                        "last_error": poison,
+                        "channel": channel_name,
+                        "occurrence": str(occurrence)
+                        if occurrence is not None
+                        else None,
+                    },
+                )
+                intents.append(intent)
+    except Exception:
+        logger.exception(
+            "notification intent could not be persisted event=%s", event_type
         )
         return None
+    if poison:
+        for intent in intents:
+            _record_intent_failure(intent, NotificationPayloadError(poison))
+        return intents[0]
+    for intent in intents:
+        try:
+            # PR271-delta2: the attempt runs in its own savepoint. A
+            # DatabaseError in its outbox SELECT (timeout/cancel/serialization)
+            # aborts the CALLER's transaction, and a money caller would then
+            # roll back a capture the gateway already took; the savepoint
+            # contains it so the failure is recorded and replayed instead.
+            with transaction.atomic():
+                _attempt_intent(intent, context)
+        except Exception as exc:
+            logger.exception(
+                "notification enqueue failed; intent persisted for replay event=%s",
+                event_type,
+            )
+            _record_intent_failure(intent, exc)
+            continue
+        _mark_intent_done(intent)
+    return intents[0]
+
+
+def replay_pending_notification_intents(batch_size=None):
+    """Replay PENDING intents into the outbox, oldest first, bounded.
+
+    A successful attempt marks DONE (outbox dedup makes a crash after the
+    enqueue harmless); failures count toward the dead-letter bound.
+    """
+    limit = batch_size or _setting(
+        "NOTIFICATION_OUTBOX_DRAIN_BATCH_SIZE", DEFAULT_DRAIN_BATCH_SIZE
+    )
+    examined = delivered = failed = dead = 0
+    pending = NotificationIntent.objects.filter(
+        status=NotificationIntent.Status.PENDING
+    ).order_by("created_at", "pk")[:limit]
+    for intent in list(pending):
+        examined += 1
+        # PR194-delta2: cap on entry; crash-after-claim spent the last attempt.
+        # PR194-delta3: enqueue landed but DONE stamp lost -> outbox row proves
+        # delivery; stamp DONE instead of a false DEAD + alert.
+        if intent.attempts >= _intent_max_attempts():
+            if _intent_enqueued(intent):
+                if _mark_intent_done(intent):
+                    delivered += 1
+                continue
+            outcome = _record_intent_failure_at(
+                intent,
+                RuntimeError("attempts exhausted"),
+                intent.attempts,
+                intent.attempts,
+                keep_error=True,
+            )
+            dead += outcome == "dead"
+            continue
+        claimed_attempts = _claim_intent(intent)
+        if claimed_attempts is None:
+            continue
+        try:
+            _attempt_intent(intent, intent.payload)
+        except Exception as exc:
+            outcome = _record_intent_failure_at(
+                intent, exc, claimed_attempts, claimed_attempts
+            )
+            if outcome == "dead":
+                dead += 1
+            else:
+                failed += 1
+            continue
+        if _mark_intent_done(intent):
+            delivered += 1
+    return IntentReplayResult(
+        examined=examined, delivered=delivered, failed=failed, dead=dead
+    )
 
 
 # FAILED is claimable and DEAD is not: that one line IS the dead-letter, so a
@@ -497,18 +1129,36 @@ def _record_success(pk):
     return DrainOutcome.SENT
 
 
+# The operator alert for dead-lettered rows is registered from the ops boot
+# seam (OpsConfig.ready imports ops.checks): ops imports common (the correct
+# layer direction), so common must not import ops back. The slot keeps the
+# alert one call away without a lazy import.
+_DEAD_LETTER_HOOK = None
+
+
+def register_dead_letter_hook(hook):
+    """Register ``hook(pk, event_type, attempts, reason_text)`` for dead letters."""
+    global _DEAD_LETTER_HOOK
+    _DEAD_LETTER_HOOK = hook
+    return hook
+
+
 def _alert_dead_letter(pk, event_type, attempts, reason):
-    """Raise the admin alert for one row that has just been dead-lettered.
+    """Dispatch the admin alert for one row that has just been dead-lettered.
 
-    The import is function-local because ``ops.alerts`` imports this module, and
-    this never raises into the caller.
+    Never raises into the caller: the dead-letter transition is already
+    committed, and a failing alert must not abort the drain pass.
     """
-    from ops import alerts
-
-    alerts.notify_background_job_failure(
-        f"notification outbox row {pk} (event {event_type!r}) was "
-        f"dead-lettered after {attempts} attempt(s): {_error_text(reason)}"
-    )
+    hook = _DEAD_LETTER_HOOK
+    if hook is None:
+        logger.warning(
+            "notification outbox row dead-lettered with no alert hook pk=%s", pk
+        )
+        return
+    try:
+        hook(pk, event_type, attempts, _error_text(reason))
+    except Exception:
+        logger.exception("notification outbox row dead-letter alert failed pk=%s", pk)
 
 
 def _record_failure(pk, event_type, attempts, error):
@@ -598,8 +1248,9 @@ def _deliver(pk):
         context = resolve_context(row.payload)
     except UnresolvableNotification as exc:
         return _dead_letter(pk, row.event_type, row.attempts, exc)
-    handler = _EVENT_HANDLERS.get(row.event_type)
-    if handler is None:
+    entry = _NOTIFICATION_HANDLERS.get(str(row.event_type))
+    channel_name = getattr(row, "channel", "email") or "email"
+    if entry is None:
         # A handler existed at enqueue and not now: no retry can produce one.
         return _dead_letter(
             pk,
@@ -607,8 +1258,28 @@ def _deliver(pk):
             row.attempts,
             f"no notification registered for event {row.event_type!r}",
         )
+    if channel_name not in entry.channels:
+        return _dead_letter(
+            pk,
+            row.event_type,
+            row.attempts,
+            f"no notification registered for event {row.event_type!r} "
+            f"channel {channel_name!r}",
+        )
     try:
-        handler(context)
+        patched = _patched_legacy_handler(str(row.event_type))
+        if patched is not None:
+            patched(context)
+            return _record_success(pk)
+        requests = _normalize_requests(entry.handler(context))
+        matching = [r for r in requests if r.channel == channel_name]
+        if requests and not matching:
+            raise LookupError(
+                f"handler for {row.event_type!r} returned no request "
+                f"for channel {channel_name!r}"
+            )
+        for request in matching:
+            _send_one(request)
     except Exception as exc:
         logger.exception(
             "notification outbox send failed pk=%s event=%s attempt=%d",
@@ -638,13 +1309,19 @@ def drain_notifications(batch_size=None, now=None):
             break
         examined += 1
         counts[_deliver(pk).value] += 1
+    # A completed pass -- idle or not -- is the drain's liveness proof
+    # (#122 C4): the health probe degrades on a stale stamp even with an
+    # empty outbox. Stamped only here, on normal completion, so a pass that
+    # raises proves nothing and --status-only (which never calls this)
+    # stamps nothing.
+    NotificationDrainHeartbeat.stamp(now)
     return DrainResult(examined=examined, **counts)
 
 
 def outbox_status_counts():
     """How many rows sit in each status, grouped in one query; every status is
     present with a zero so "none" cannot look like "not counted"."""
-    counts = {status: 0 for status in NotificationOutbox.Status.values}
+    counts = dict.fromkeys(NotificationOutbox.Status.values, 0)
     for row in NotificationOutbox.objects.values("status").annotate(total=Count("pk")):
         counts[row["status"]] = row["total"]
     return counts

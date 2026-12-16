@@ -23,4 +23,5 @@ useDefault = true
     '''\brzp_live_x\b''', # 2026-09-30 SPEC-20-4 audit-source fixture in tests/test_audit_structured.py - a deliberately truncated, non-functional Razorpay key id used only to prove the secret-filter strips key-shaped values. NOT a credential (no real key ever matches "rzp_live_x").
     '''\bgate0-second-2\b''', # 2026-11-17 release reconcile (PR #92): the GATE-0 refund-race regression test's operator-action-id fixture literal (tests_gate0_refund_race.py, R4 commit) - names a test case, holds no credential, is not a provider key. Also covers the transient .gitleaksignore reason-line commits in this PR range (982a5ba, 315b1c4).
     '''MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U''', # 2026-11-20 train 3 (PR #96): base32 TOTP test fixture introduced for the erasure-route tests (tests_deidentification.py, 0d400d5d, later rewritten); decodes to the sequential alphabet 'abcdefghijklmnopqrst' - a synthetic dummy of the same family as the RFC 6238 vector above. Not a credential.
+    '''\bPR193-delta2\b''', # PR193-delta4: exact docstring token flagged at 638490e held_auto_refund.py:8 "provider key. task: PR193-delta2" - a task label, not a credential.
   ]

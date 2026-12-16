@@ -23,7 +23,7 @@ x-database-url: &database-url "${DATABASE_URL:-postgres://${POSTGRES_USER:-cartw
 
 services:
   db:
-    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-cartwright}
@@ -45,7 +45,7 @@ services:
     build:
       # backend/ is the context, which is what makes backend/.dockerignore apply.
       context: ./backend
-    image: cartwright-backend:latest
+    image: ${CARTWRIGHT_IMAGE:-cartwright-backend:latest}
     restart: unless-stopped
     depends_on:
       db:
@@ -64,6 +64,26 @@ services:
       # interpolated here rather than left to env_file, which this block
       # outranks.
       DATABASE_URL: *database-url
+      # #63: bounded, health-checked connections on every app service
+      # (defaults match settings.py; pinned by
+      # DatabaseConnectionContractTests). Postgres session timeouts
+      # (lock_timeout, statement_timeout,
+      # idle_in_transaction_session_timeout) are set nowhere here: they
+      # are per-environment DATABASE_URL ?options=-c values, else the
+      # server default -- see the deploy runbook. The `-` form (not `:-`)
+      # defaults only when UNSET: a blank value passes through and keeps
+      # settings.py's own reading (blank health-checks = False).
+      DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE-60}"
+      DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS-true}"
+      # The web process is also a Celery PRODUCER (enqueued shipping
+      # bookings): without a broker default its .delay() would target
+      # redis://localhost (settings fallback) inside this container and
+      # strand jobs. The default chains CELERY_BROKER_URL -> REDIS_URL ->
+      # bundled redis, mirroring settings/worker precedence, so an
+      # operator setting only REDIS_URL still reaches the worker's queue.
+      # Broker only -- REDIS_URL itself deliberately stays unset here so
+      # the throttle cache keeps its LocMem independence above.
+      CELERY_BROKER_URL: "${CELERY_BROKER_URL:-${REDIS_URL:-redis://redis:6379/0}}"
       # Static files live inside the image; whitenoise serves them.
       DJANGO_STATIC_ROOT: /app/staticfiles
       # Non-debug boot guards: without both keys the image refuses to import
@@ -106,8 +126,19 @@ services:
       SECURE_HSTS_PRELOAD: "${SECURE_HSTS_PRELOAD:-false}"
       SECURE_PROXY_SSL_HEADER_NAME: "${SECURE_PROXY_SSL_HEADER_NAME:-HTTP_X_FORWARDED_PROTO}"
       SECURE_PROXY_SSL_HEADER_VALUE: "${SECURE_PROXY_SSL_HEADER_VALUE:-https}"
+      # Two hops between the client and gunicorn: the Cloudflare edge and
+      # nginx (backend/deploy/nginx/perfume-api.conf). DRF keys anonymous
+      # throttle budgets on the address that many entries from the right of
+      # X-Forwarded-For; at 1 it keyed on the rotating Cloudflare edge
+      # address, splitting one client's budget across many keys. nginx
+      # overwrites XFF with the resolved client, and 2 stays correct during
+      # rollout while the old append config is still live. A local run with
+      # no proxy sets NUM_PROXIES=0 in .env to keep the settings default.
+      NUM_PROXIES: "${NUM_PROXIES:-2}"
     ports:
-      - "8000:8000"
+      # Loopback only: nginx runs on this host, and NUM_PROXIES=2 means a
+      # caller who reached gunicorn directly could forge both XFF entries.
+      - "127.0.0.1:8000:8000"
     volumes:
       # Named volume seeded from the image so /app/media stays writable by the
       # non-root appuser; /health/ reports degraded otherwise.
@@ -145,7 +176,7 @@ services:
   # redis client in requirements.lock (8.1.0): "float the minor, pin the
   # major", as CI does, since the version-sensitive behaviour is in the client.
   redis:
-    image: redis:8-alpine@sha256:2bde1a2433be5f310d1be735ac9024348caee9e03de84e20f17bc324d8c04177
+    image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     restart: unless-stopped
     healthcheck:
       # Non-zero while the server refuses commands; release.sh's `up --wait`
@@ -162,7 +193,7 @@ services:
   # image/tag as backend (only the CMD differs), so one build releases web and
   # async together.
   worker:
-    image: cartwright-backend:latest
+    image: ${CARTWRIGHT_IMAGE:-cartwright-backend:latest}
     restart: unless-stopped
     depends_on:
       db:
@@ -176,6 +207,9 @@ services:
     environment:
       # Same anchor as backend: one password home, one database.
       DATABASE_URL: *database-url
+      # #63: same bounded, health-checked connection defaults as backend.
+      DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE-60}"
+      DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS-true}"
       # Defaulted HERE because settings.py falls back to redis://localhost,
       # which inside a container is the container itself - a worker would fail
       # every publish. A .env value overrides it. backend deliberately gets no
@@ -202,7 +236,7 @@ services:
   # config.settings, tasks in common/tasks.py). Without it nothing schedules
   # the sweeps, however healthy the worker is.
   beat:
-    image: cartwright-backend:latest
+    image: ${CARTWRIGHT_IMAGE:-cartwright-backend:latest}
     restart: unless-stopped
     depends_on:
       db:
@@ -215,6 +249,9 @@ services:
     environment:
       # Same anchor and boot-guard keys as the worker.
       DATABASE_URL: *database-url
+      # #63: same bounded, health-checked connection defaults as backend.
+      DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE-60}"
+      DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS-true}"
       REDIS_URL: "${REDIS_URL:-redis://redis:6379/0}"
       DJANGO_ENV: "${DJANGO_ENV:-production}"
       CSRF_TRUSTED_ORIGINS: "${CSRF_TRUSTED_ORIGINS:?set CSRF_TRUSTED_ORIGINS in the repo-root .env}"

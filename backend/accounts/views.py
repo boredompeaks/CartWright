@@ -8,19 +8,27 @@ from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
+from django.core.paginator import Paginator
 from django.core.signing import BadSignature, TimestampSigner
-from django.db import transaction
+from django.db import IntegrityError, transaction
+from django.db.models import Prefetch, Q
 from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
-from rest_framework import status, viewsets
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers, status, viewsets
 from rest_framework.decorators import (
     api_view,
     permission_classes,
     throttle_classes,
     throttle_scope,
 )
-from rest_framework.exceptions import AuthenticationFailed, PermissionDenied
+from rest_framework.exceptions import (
+    AuthenticationFailed,
+    NotFound,
+    PermissionDenied,
+    Throttled,
+)
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.permissions import AllowAny, BasePermission, IsAuthenticated
 from rest_framework.response import Response
@@ -39,19 +47,26 @@ from cart.services import merge_session_cart_into_user_cart
 from common import notifications, qr, totp
 from common.models import AuditEvent
 from common.permissions import requires_mfa
+from config.openapi import ERROR_ENVELOPE_REF
 from ops import alerts
+from products.models import Product, ProductVariant
 
 from . import mfa_trust
+from .login_backoff import AccountLoginBackoff, submitted_username
 from .models import (
     MFA_CODE_INVALID,
+    MFA_ENROLLMENT_REQUIRED,
     Address,
     TOTPDevice,
+    WishlistItem,
 )
 from .serializers import (
     AddressSerializer,
     MFATokenObtainPairSerializer,
     RegisterSerializer,
     StorefrontTokenObtainPairSerializer,
+    WishlistAddSerializer,
+    WishlistItemSerializer,
 )
 from .services import (
     AccountAlreadyErased,
@@ -64,6 +79,32 @@ from .tokens import (
 )
 
 logger = logging.getLogger(__name__)
+
+_MESSAGE_RESPONSE = inline_serializer(
+    name="MessageResponse",
+    fields={"message": serializers.CharField()},
+)
+_ENABLED_RESPONSE = inline_serializer(
+    name="MfaEnabledResponse",
+    fields={"enabled": serializers.BooleanField()},
+)
+_EMAIL_REQUEST = inline_serializer(
+    name="AccountEmailRequest",
+    fields={
+        "email": serializers.EmailField(
+            required=False,
+            help_text="Looked up case-insensitively; the uniform response "
+            "does not reveal whether an account exists.",
+        )
+    },
+)
+_UID_TOKEN_REQUEST = inline_serializer(
+    name="UidTokenRequest",
+    fields={
+        "uid": serializers.CharField(),
+        "token": serializers.CharField(),
+    },
+)
 
 
 def _lock_user_addresses(user):
@@ -111,6 +152,118 @@ class AddressViewSet(viewsets.ModelViewSet):
             serializer.save()
 
 
+def _wishlist_queryset():
+    """Wishlist rows with variants prefetched in catalogue ``position,id`` order.
+
+    ``ProductSerializer`` preserves the order it is given and variants have no
+    default ordering, so the prefetch is what keeps the wishlist payload
+    byte-stable against the catalogue. The complete relation is prefetched
+    (not just active rows): the serializer distinguishes a legacy
+    variant-less product from one whose variants are all inactive.
+    """
+    return WishlistItem.objects.select_related("product").prefetch_related(
+        Prefetch(
+            "product__variants",
+            queryset=ProductVariant.objects.order_by("position", "id"),
+        )
+    )
+
+
+class WishlistViewSet(viewsets.ModelViewSet):
+    """The caller's wishlist (F8, auth-only v1): add, paginated list, remove.
+
+    Product-scoped (see ``WishlistItem``). Guests get 401 — there is no guest
+    wishlist and no merge-on-login. The queryset is always scoped to
+    ``request.user``, so a foreign or absent entry is a uniform 404. Pins:
+    first add 201, duplicate add idempotent 200 with the same entry, removing
+    an absent entry 404. A delisted product's row is retained but excluded
+    from the list; its owner can still remove it. Unknown and delisted
+    products both answer the uniform ``NotFound`` on add. Visibility mirrors
+    the catalogue: a product whose variants are all inactive is not shown
+    to shoppers there, so it is neither addable nor listed here (a legacy
+    variant-less product stays visible, as in the catalogue).
+    """
+
+    # PR208-delta1: browsable forms use get_serializer_class; JSON actions instantiate directly.
+    serializer_class = WishlistItemSerializer
+    permission_classes = [IsAuthenticated]
+    throttle_scope = "auth"
+
+    def get_queryset(self):
+        queryset = _wishlist_queryset().filter(user=self.request.user)
+        if self.action == "list":
+            queryset = (
+                queryset.filter(product__is_active=True)
+                .filter(
+                    Q(product__variants__isnull=True)
+                    | Q(product__variants__is_active=True)
+                )
+                .distinct()
+            )
+        return queryset
+
+    def get_serializer_class(self):
+        if self.action == "create":
+            return WishlistAddSerializer
+        return WishlistItemSerializer
+
+    def list(self, request, *args, **kwargs):
+        # Meta ordering (added_at, id) is the total order the paginator needs.
+        paginator = Paginator(self.get_queryset(), settings.PRODUCTS_PAGE_SIZE)
+        page = paginator.get_page(request.query_params.get("page", 1))
+        serializer = WishlistItemSerializer(page.object_list, many=True)
+        return Response(
+            {
+                "count": paginator.count,
+                "total_pages": paginator.num_pages,
+                "current_page": page.number,
+                "next_page": page.has_next(),
+                "previous_page": page.has_previous(),
+                "results": serializer.data,
+            }
+        )
+
+    def create(self, request, *args, **kwargs):
+        serializer = WishlistAddSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        product = (
+            Product.objects.filter(
+                pk=serializer.validated_data["product_id"], is_active=True
+            )
+            .filter(Q(variants__isnull=True) | Q(variants__is_active=True))
+            .distinct()
+            .first()
+        )
+        if product is None:
+            raise NotFound("Product not found.")
+        existing = (
+            _wishlist_queryset().filter(user=request.user, product=product).first()
+        )
+        if existing is not None:
+            return Response(
+                WishlistItemSerializer(existing).data,
+                status=status.HTTP_200_OK,
+            )
+        try:
+            with transaction.atomic():
+                item = WishlistItem.objects.create(user=request.user, product=product)
+        except IntegrityError:
+            # A concurrent add won the unique constraint; its row is the
+            # idempotent answer, never a 500.
+            item = _wishlist_queryset().get(user=request.user, product=product)
+            return Response(
+                WishlistItemSerializer(item).data,
+                status=status.HTTP_200_OK,
+            )
+        # Re-read through the ordered prefetch so the 201 payload carries
+        # variants in catalogue order, exactly like the list.
+        item = _wishlist_queryset().get(pk=item.pk)
+        return Response(
+            WishlistItemSerializer(item).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
 # Self-service erasure and export (AUD-005). task: T-20261119-013
 #
 # Both routes read their subject from the authenticated request only; a body
@@ -137,7 +290,7 @@ class _SelfServiceAccountView(APIView):
 
 
 class AccountEraseView(_SelfServiceAccountView):
-    """POST /api/accounts/account/erase/ — tombstone the CALLER in place.
+    """POST /api/v1/account/account/erase/ — tombstone the CALLER in place.
 
     ``IsAuthenticated`` plus ``request.user`` is the whole authorization
     boundary: ``user``/``id`` fields in the body are ignored, and no query
@@ -154,6 +307,25 @@ class AccountEraseView(_SelfServiceAccountView):
     request surface owns this extra deletion.
     """
 
+    @extend_schema(
+        request=inline_serializer(
+            name="AccountEraseRequest",
+            fields={
+                "reason": serializers.CharField(
+                    required=False,
+                    allow_blank=True,
+                    help_text="Optional reason; identity-bearing reasons are "
+                    "refused (400). Body user/id fields are ignored.",
+                )
+            },
+        ),
+        responses={
+            200: _MESSAGE_RESPONSE,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            409: ERROR_ENVELOPE_REF,
+        },
+    )
     def post(self, request):
         try:
             with transaction.atomic():
@@ -227,7 +399,7 @@ def _export_order(order):
 
 
 class AccountExportView(_SelfServiceAccountView):
-    """GET /api/accounts/account/export/ — the CALLER's own data only.
+    """GET /api/v1/account/account/export/ — the CALLER's own data only.
 
     ``request.user`` scopes every query (profile, addresses, orders); no path
     or query value can select another account's rows. The projection carries
@@ -237,6 +409,103 @@ class AccountExportView(_SelfServiceAccountView):
     gains no accounts-to-orders import edge.
     """
 
+    @extend_schema(
+        responses={
+            200: {
+                "type": "object",
+                "properties": {
+                    "profile": {
+                        "type": "object",
+                        "properties": {
+                            "username": {"type": "string"},
+                            "email": {"type": "string"},
+                            "first_name": {"type": "string"},
+                            "last_name": {"type": "string"},
+                            "date_joined": {
+                                "type": "string",
+                                "format": "date-time",
+                            },
+                        },
+                    },
+                    "addresses": {
+                        "type": "array",
+                        "items": {"$ref": "#/components/schemas/Address"},
+                    },
+                    "orders": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "order_number": {"type": "string"},
+                                "status": {"type": "string"},
+                                "payment_status": {"type": "string"},
+                                "fulfilment_status": {"type": "string"},
+                                "full_name": {"type": "string"},
+                                "phone": {"type": "string"},
+                                "address": {"type": "string"},
+                                "city": {"type": "string"},
+                                "state": {"type": "string"},
+                                "pincode": {"type": "string"},
+                                "currency": {"type": "string"},
+                                "discount_amount": {"type": "string"},
+                                "shipping_amount": {"type": "string"},
+                                "total_amount": {"type": "string"},
+                                "created_at": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                },
+                                "items": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "product_name": {"type": "string"},
+                                            "sku": {"type": "string"},
+                                            "variant_name": {"type": "string"},
+                                            "price": {"type": "string"},
+                                            "quantity": {"type": "integer"},
+                                            "subtotal": {"type": "string"},
+                                            "currency": {"type": "string"},
+                                        },
+                                    },
+                                },
+                                "refunds": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "amount": {"type": "string"},
+                                            "kind": {"type": "string"},
+                                            "status": {"type": "string"},
+                                            "created_at": {
+                                                "type": "string",
+                                                "format": "date-time",
+                                            },
+                                        },
+                                    },
+                                },
+                                "returns": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "status": {"type": "string"},
+                                            "reason_code": {"type": "string"},
+                                            "created_at": {
+                                                "type": "string",
+                                                "format": "date-time",
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+            401: ERROR_ENVELOPE_REF,
+        },
+    )
     def get(self, request):
         user = request.user
         orders = user.orders.prefetch_related(
@@ -273,13 +542,29 @@ class LoginView(TokenObtainPairView):
     serializer_class = MFATokenObtainPairSerializer
 
     def post(self, request, *args, **kwargs):
+        # Per-account backoff before any credential check: a backed-off
+        # attempt is not authenticated, counted, or audited (the IP-throttled
+        # refusal precedent). Blocked attempts never extend the delay, so an
+        # attacker cannot keep a victim locked out beyond the capped delay.
+        backoff = AccountLoginBackoff()
+        username = submitted_username(request.data)
+        retry_after = backoff.retry_after(username)
+        if retry_after > 0:
+            raise Throttled(retry_after)
         try:
             response = super().post(request, *args, **kwargs)
-        except (AuthenticationFailed, DRFValidationError, PermissionDenied):
-            # super().post signals every rejection by raising; record the failed
-            # attempt, then re-raise so the response is unchanged.
+        except (AuthenticationFailed, DRFValidationError, PermissionDenied) as exc:
+            # Enrollment follows a proven password; only genuine failures feed
+            # the bucket (PR191-delta2). The refusal is still audited below.
+            details = exc.detail if isinstance(exc, DRFValidationError) else {}
+            if not (
+                isinstance(details, dict)
+                and details.get("totp") == [MFA_ENROLLMENT_REQUIRED]
+            ):
+                backoff.record_failure(username)
             self._record_login(request, succeeded=False)
             raise
+        backoff.record_success(username)
         self._record_login(request, succeeded=True)
         # The guest basket follows the account it just signed into; with none,
         # nothing is minted and no key is added.
@@ -314,7 +599,7 @@ class LoginView(TokenObtainPairView):
 
 
 class StorefrontLoginView(LoginView):
-    """POST /api/accounts/storefront/login/ — the CUSTOMER door.
+    """POST /api/v1/account/storefront/login/ — the CUSTOMER door.
 
     Inherited wholesale from LoginView, so the throttle, audit trail and HttpOnly
     refresh cookie are the same code; only the serializer differs — no ``totp``
@@ -523,7 +808,7 @@ class RefreshView(TokenRefreshView):
 class LogoutView(APIView):
     """Secure logout: blacklist the presented refresh token.
 
-    POST /api/accounts/logout/ with a valid access token blacklists the refresh
+    POST /api/v1/account/logout/ with a valid access token blacklists the refresh
     token and clears its HttpOnly cookie, so a stolen token can no longer mint
     access tokens. The cookie is the browser source; an explicit body token works
     for non-browser clients. Authentication is required and 'auth'-throttled.
@@ -532,6 +817,32 @@ class LogoutView(APIView):
     permission_classes = [IsAuthenticated]
     throttle_scope = "auth"
 
+    @extend_schema(
+        request=inline_serializer(
+            name="LogoutRequest",
+            fields={
+                "refresh": serializers.CharField(
+                    required=False,
+                    help_text="Refresh token for non-browser clients; the "
+                    "HttpOnly cookie is the browser source.",
+                )
+            },
+        ),
+        parameters=[
+            OpenApiParameter(
+                name=settings.JWT_REFRESH_COOKIE_NAME,
+                type=str,
+                location=OpenApiParameter.COOKIE,
+                required=False,
+                description="HttpOnly refresh-token cookie (browser source).",
+            )
+        ],
+        responses={
+            200: _MESSAGE_RESPONSE,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+        },
+    )
     def post(self, request):
         raw = request.COOKIES.get(settings.JWT_REFRESH_COOKIE_NAME)
         if not raw and isinstance(request.data, dict):
@@ -634,7 +945,7 @@ def _enforce_access_challenge(request):
             token, max_age=max_age if max_age > 0 else None
         )
     except BadSignature:
-        raise PermissionDenied(CHALLENGE_REFUSAL)
+        raise PermissionDenied(CHALLENGE_REFUSAL) from None
     if payload != CHALLENGE_VALUE:
         raise PermissionDenied(CHALLENGE_REFUSAL)
 
@@ -688,12 +999,37 @@ class _UsernameProbeHardThrottle(SimpleRateThrottle):
         }
 
 
+@extend_schema(
+    request=RegisterSerializer,
+    responses={
+        201: inline_serializer(
+            name="RegisterResponse",
+            fields={
+                "message": serializers.CharField(),
+                "user": inline_serializer(
+                    name="RegisterResponseUser",
+                    fields={
+                        "username": serializers.CharField(),
+                        "email": serializers.EmailField(),
+                    },
+                ),
+                "cart_id": serializers.IntegerField(
+                    required=False,
+                    help_text="Present only when a guest basket merged.",
+                ),
+            },
+        ),
+        400: ERROR_ENVELOPE_REF,
+        403: ERROR_ENVELOPE_REF,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 # Public: the account does not exist yet, so there is no credential to present.
 @permission_classes([AllowAny])
 @throttle_scope("register")
 def register(request):
-    """POST /api/accounts/register/ — the access gate.
+    """POST /api/v1/account/register/ — the access gate.
 
     Throttled on its own ``register`` scope and gated by the signed-challenge
     hook when configured. The response carries no numeric ``user.id``: an
@@ -742,6 +1078,34 @@ def register(request):
     return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+@extend_schema(
+    parameters=[
+        OpenApiParameter(
+            name="username",
+            type=str,
+            location=OpenApiParameter.QUERY,
+            required=False,
+        ),
+        OpenApiParameter(
+            name="challenge",
+            type=str,
+            location=OpenApiParameter.QUERY,
+            required=False,
+            description="Fresh single-use signed challenge token; the probe "
+            "fails closed without ACCOUNT_CHALLENGE_SECRET configured.",
+        ),
+    ],
+    responses={
+        200: inline_serializer(
+            name="UsernameAvailableResponse",
+            fields={
+                "available": serializers.BooleanField(),
+                "message": serializers.CharField(),
+            },
+        ),
+        403: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["GET"])
 # Public: availability is asked before the account exists.
 @permission_classes([AllowAny])
@@ -772,6 +1136,10 @@ def username_available(request):
 
 # Token-carrying account mutations (no mail): the 'auth' budget and the entropy
 # of their one-time tokens bound them.
+@extend_schema(
+    request=_UID_TOKEN_REQUEST,
+    responses={200: _MESSAGE_RESPONSE, 400: ERROR_ENVELOPE_REF},
+)
 @api_view(["POST"])
 # Public: the emailed code is the credential this endpoint presents.
 @permission_classes([AllowAny])
@@ -804,6 +1172,13 @@ def verify_email(request):
 
 # The three email-sending recovery endpoints get their own tighter 'recovery'
 # scope: every accepted request sends mail, so the budget is the mail-bomb bound.
+@extend_schema(
+    request=_EMAIL_REQUEST,
+    responses={
+        200: _MESSAGE_RESPONSE,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 # Public: recovery for a caller who cannot sign in yet.
 @permission_classes([AllowAny])
@@ -827,6 +1202,13 @@ def resend_verification(request):
     )
 
 
+@extend_schema(
+    request=_EMAIL_REQUEST,
+    responses={
+        200: _MESSAGE_RESPONSE,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 # Public: recovery starts from a caller with no usable credential.
 @permission_classes([AllowAny])
@@ -853,6 +1235,13 @@ def forgot_username(request):
     )
 
 
+@extend_schema(
+    request=_EMAIL_REQUEST,
+    responses={
+        200: _MESSAGE_RESPONSE,
+        503: ERROR_ENVELOPE_REF,
+    },
+)
 @api_view(["POST"])
 # Public: the reset flow starts from a caller who cannot sign in.
 @permission_classes([AllowAny])
@@ -889,6 +1278,17 @@ def request_password_reset(request):
     )
 
 
+@extend_schema(
+    request=inline_serializer(
+        name="ResetPasswordRequest",
+        fields={
+            "uid": serializers.CharField(),
+            "token": serializers.CharField(),
+            "password": serializers.CharField(),
+        },
+    ),
+    responses={200: _MESSAGE_RESPONSE, 400: ERROR_ENVELOPE_REF},
+)
 @api_view(["POST"])
 # Public: the single-use reset token is the credential being presented.
 @permission_classes([AllowAny])
@@ -985,18 +1385,28 @@ def _authorize_enrollment(request):
     user = request.user
     if not user.is_authenticated:
         payload = request.data if isinstance(request.data, dict) else {}
+        # PR191-delta1: same gate as LoginView, before any credential check;
+        # a blocked attempt is neither authenticated nor counted.
+        backoff = AccountLoginBackoff()
+        username = submitted_username(request.data)
+        retry_after = backoff.retry_after(username)
+        if retry_after > 0:
+            raise Throttled(retry_after)
         user = authenticate(
             request=request,
             username=str(payload.get("username", "") or ""),
             password=str(payload.get("password", "") or ""),
         )
         if user is None:
+            backoff.record_failure(username)
             # Uniform rejection: no signal whether username, password or both
             # were wrong.
             return None, Response(
                 {"error": "Invalid credentials."},
                 status=status.HTTP_401_UNAUTHORIZED,
             )
+        # No reset here: password-only proof must not clear the lockout that
+        # also bounds TOTP guessing; a full login success remains the reset.
         if TOTPDevice.active_for(user) is not None:
             # Credentials alone must never reach an account with an active device.
             return None, Response(
@@ -1039,7 +1449,7 @@ def _consume_code(device, code):
 
 
 class MFAStatusView(APIView):
-    """GET /api/accounts/mfa/status/ — {enabled} only, never the secret."""
+    """GET /api/v1/account/mfa/status/ — {enabled} only, never the secret."""
 
     permission_classes = [IsMfaRequired]
     # The accounts URLConf wiring guard requires a scope on every route;
@@ -1047,6 +1457,7 @@ class MFAStatusView(APIView):
     # the budget also bounds enabled-state probing).
     throttle_scope = "auth"
 
+    @extend_schema(responses={200: _ENABLED_RESPONSE, 403: ERROR_ENVELOPE_REF})
     def get(self, request):
         return Response({"enabled": TOTPDevice.active_for(request.user) is not None})
 
@@ -1085,16 +1496,50 @@ class MFASetupView(APIView):
     permission_classes = [AllowAny]
     throttle_scope = "auth"
 
+    @extend_schema(
+        request=inline_serializer(
+            name="MfaSetupRequest",
+            fields={
+                "username": serializers.CharField(
+                    required=False,
+                    help_text="Credential-bootstrap path only (anonymous, no "
+                    "active device).",
+                ),
+                "password": serializers.CharField(required=False),
+                "code": serializers.CharField(
+                    required=False,
+                    help_text="TOTP code, required only to re-enroll while a "
+                    "device is already enabled.",
+                ),
+            },
+        ),
+        responses={
+            200: inline_serializer(
+                name="MfaSetupResponse",
+                fields={
+                    "secret": serializers.CharField(),
+                    "otpauth_uri": serializers.CharField(),
+                    "qr_data_uri": serializers.CharField(),
+                },
+            ),
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+        },
+    )
     def post(self, request):
         user, error = _authorize_enrollment(request)
         if error is not None:
             return error
         current = TOTPDevice.objects.filter(user=user).first()
-        if current is not None and current.enabled:
-            if _consume_code(current, _body_value(request, "code")) is None:
-                return Response(
-                    {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
-                )
+        if (
+            current is not None
+            and current.enabled
+            and _consume_code(current, _body_value(request, "code")) is None
+        ):
+            return Response(
+                {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
+            )
         with transaction.atomic():
             # get_or_create retries the IntegrityError; setup always mints a fresh
             # secret, never reuses a stale one.
@@ -1126,7 +1571,7 @@ class MFASetupView(APIView):
 
 
 class MFAConfirmView(APIView):
-    """POST /api/accounts/mfa/confirm/ {code} — verify and enable the device.
+    """POST /api/v1/account/mfa/confirm/ {code} — verify and enable the device.
 
     Shares the setup view's dual trust path: a bootstrapped user still holds no
     JWT, so confirm accepts the same credential proof while no device is active.
@@ -1139,6 +1584,26 @@ class MFAConfirmView(APIView):
     permission_classes = [AllowAny]
     throttle_scope = "auth"
 
+    @extend_schema(
+        request=inline_serializer(
+            name="MfaConfirmRequest",
+            fields={
+                "username": serializers.CharField(
+                    required=False,
+                    help_text="Credential-bootstrap path only (anonymous, no "
+                    "active device).",
+                ),
+                "password": serializers.CharField(required=False),
+                "code": serializers.CharField(),
+            },
+        ),
+        responses={
+            200: _ENABLED_RESPONSE,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+        },
+    )
     def post(self, request):
         user, error = _authorize_enrollment(request)
         if error is not None:
@@ -1173,7 +1638,7 @@ class MFAConfirmView(APIView):
 
 
 class MFADisableView(APIView):
-    """POST /api/accounts/mfa/disable/ {code} — turn MFA off.
+    """POST /api/v1/account/mfa/disable/ {code} — turn MFA off.
 
     Disabling requires a valid code from the enabled device, so a stolen session
     or password alone cannot strip the factor. The row survives (enrollment
@@ -1183,6 +1648,17 @@ class MFADisableView(APIView):
     permission_classes = [IsMfaRequired]
     throttle_scope = "auth"
 
+    @extend_schema(
+        request=inline_serializer(
+            name="MfaCodeRequest",
+            fields={"code": serializers.CharField()},
+        ),
+        responses={
+            200: _ENABLED_RESPONSE,
+            400: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+        },
+    )
     def post(self, request):
         device = TOTPDevice.objects.filter(
             user=request.user, enabled=True, confirmed_at__isnull=False
@@ -1206,7 +1682,7 @@ class MFADisableView(APIView):
 
 
 class MFATrustDeviceView(APIView):
-    """POST /api/accounts/mfa/trust/ {code} — trust THIS device for N days.
+    """POST /api/v1/account/mfa/trust/ {code} — trust THIS device for N days.
 
     SPEC-20-8: the opt-in half of "trust this device for 30 days". It is
     never reached implicitly — the MFA-required user asks for it, from a
@@ -1224,6 +1700,24 @@ class MFATrustDeviceView(APIView):
     permission_classes = [IsMfaRequired]
     throttle_scope = "auth"
 
+    @extend_schema(
+        request=inline_serializer(
+            name="MfaTrustRequest",
+            fields={"code": serializers.CharField()},
+        ),
+        responses={
+            200: inline_serializer(
+                name="MfaTrustResponse",
+                fields={
+                    "trusted": serializers.BooleanField(),
+                    "trusted_until": serializers.DateTimeField(),
+                    "trust_days": serializers.IntegerField(),
+                },
+            ),
+            400: ERROR_ENVELOPE_REF,
+            403: ERROR_ENVELOPE_REF,
+        },
+    )
     def post(self, request):
         device = TOTPDevice.active_for(request.user)
         if device is None:

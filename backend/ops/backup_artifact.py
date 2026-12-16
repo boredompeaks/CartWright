@@ -26,6 +26,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# Module binding, not from-names: tests patch django.db.connections and
+# django.db.transaction.atomic at the origin module.
+from django import db
+
 # Every artifact this module or backup_db writes starts with these five bytes
 # (the pg_dump custom-format magic); a file that does not is refused before any
 # subprocess runs.
@@ -270,7 +274,7 @@ class FkCheck:
         child_cols, parent_cols = cols
         pairs = " AND ".join(
             f"p.{quote_ident(pc)} = c.{quote_ident(cc)}"
-            for cc, pc in zip(child_cols, parent_cols)
+            for cc, pc in zip(child_cols, parent_cols, strict=True)
         )
         # MATCH SIMPLE: a composite FK is satisfied when ANY column is NULL, and
         # a single-column FK is satisfied when it is NULL. Counting those as
@@ -557,10 +561,8 @@ def pg_snapshot(alias):
     one, so the dump and the manifest describe a single instant even while
     the live database keeps taking writes.
     """
-    from django.db import connections, transaction
-
-    connection = connections[alias]
-    with transaction.atomic(using=alias):
+    connection = db.connections[alias]
+    with db.transaction.atomic(using=alias):
         cursor = connection.cursor()
         try:
             # SET TRANSACTION must be the transaction's first statement;

@@ -9,8 +9,7 @@ direction. The alert channel is ``ops.alerts`` (the existing admin alert
 path); a run with divergences exits non-zero and a clean run exits zero.
 """
 
-from datetime import datetime, timedelta
-from datetime import timezone as dt_timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from io import StringIO
 from unittest import mock
@@ -29,6 +28,7 @@ from django.utils import timezone
 from common.testing import ApiTestCase
 from ops.management.commands import reconcile_payments as command_module
 from orders.models import Order, Refund
+from orders.state import CAPTURED_SALE_PAYMENT_STATUSES
 from orders.webhooks import CAPTURED_PAYMENT_STATES
 
 
@@ -138,9 +138,25 @@ class CapturedVocabularyTests(ReconcilePaymentsBase):
         # knows which payment states mean "the money is in", and this command
         # must not hold a narrower answer -- a narrower one reports every
         # refunded gateway payment as a capture the provider never made.
+        # Hand-written literal AND value-equality, never identity: the gateway
+        # set stays provider-side (#66 S1 pins it, does not alias it to the
+        # local captured-sale constant), so a machine edit on either side
+        # fails here rather than silently moving both.
+        self.assertEqual(
+            command_module.GATEWAY_CAPTURED_STATUSES,
+            frozenset({"captured", "partially_refunded", "refunded"}),
+        )
         self.assertEqual(
             command_module.GATEWAY_CAPTURED_STATUSES,
             frozenset(CAPTURED_PAYMENT_STATES),
+        )
+        self.assertEqual(
+            set(command_module.GATEWAY_CAPTURED_STATUSES),
+            set(CAPTURED_SALE_PAYMENT_STATUSES),
+        )
+        self.assertIsNot(
+            command_module.GATEWAY_CAPTURED_STATUSES,
+            CAPTURED_SALE_PAYMENT_STATUSES,
         )
 
 
@@ -416,6 +432,10 @@ class GatewayOnlyCaptureTests(ReconcilePaymentsBase):
         self.assertIn("pay_ORPHAN", message.body)
 
     def test_gateway_capture_for_a_pending_local_order_alerts(self):
+        # #86 N1 reclassification: a captured gateway payment matched to a
+        # local order outside the captured-sale set (here a paid_at-NULL
+        # pre-bind orphan) is a held capture still owed back, so it reports
+        # HELD_CAPTURE_WITHOUT_REFUND rather than gateway-without-local.
         client = self.gateway()
         local = self.order(
             payment_id="pay_PENDING1",
@@ -429,8 +449,9 @@ class GatewayOnlyCaptureTests(ReconcilePaymentsBase):
                 self.gateway_payment(id="pay_PENDING1", order_id="order_PENDING1")
             ]
         }
-        message = self.assert_divergence("gateway capture without local")
+        message = self.assert_divergence("held capture without refund")
         self.assertIn(f"order #{local.id}", message.body)
+        self.assertIn("900.00", message.body)
         client.payment.fetch.assert_not_called()
 
     def test_gateway_capture_for_a_matching_captured_order_is_not_a_divergence(self):
@@ -502,8 +523,13 @@ class GatewayOnlyCaptureTests(ReconcilePaymentsBase):
                         )
                     ]
                 }
-                message = self.assert_divergence("gateway capture without local")
+                # #86 N1: matched to a pending local order with the full
+                # balance still locally outstanding, every captured-family
+                # gateway status is the held class now (the local ledger,
+                # not the gateway status word, decides what is owed).
+                message = self.assert_divergence("held capture without refund")
                 self.assertIn(f"order #{local.id}", message.body)
+                self.assertIn("900.00", message.body)
 
     def test_gateway_listing_is_paginated(self):
         client = self.gateway()
@@ -670,6 +696,197 @@ class HeldCaptureTests(ReconcilePaymentsBase):
             self.assertIn(f"order #{held.id}", message.body)
             self.assertIn("800.00", message.body)
 
+    def test_ic5_gateway_side_paid_at_null_orphan_reports_one_held_line(self):
+        # #86 N1: the local window keys on paid_at, so a pre-bind orphan
+        # (paid_at NULL, payment_status pending, matched only by the
+        # gateway order id) is invisible locally; the gateway side reports
+        # it held, exactly one line, and not also as gateway-without-local.
+        client = self.gateway()
+        orphan = self.order(
+            payment_id=None,
+            gateway_order_id="order_ORPHAN9",
+            status="pending",
+            payment_status="pending",
+            paid_at=None,
+        )
+        client.payment.all.return_value = {
+            "items": [self.gateway_payment(id="pay_ORPHAN9", order_id="order_ORPHAN9")]
+        }
+        message = self.assert_divergence("held capture without refund")
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(message.body.count(f"order #{orphan.id}"), 1)
+        self.assertIn("900.00", message.body)
+
+    def test_ic5_two_gateway_payments_for_one_orphan_report_one_held_line(self):
+        # Deduped by order id: two captured gateway payments naming the same
+        # gateway order still produce exactly one held line for that order.
+        client = self.gateway()
+        orphan = self.order(
+            payment_id=None,
+            gateway_order_id="order_DUP9",
+            status="pending",
+            payment_status="pending",
+            paid_at=None,
+        )
+        client.payment.all.return_value = {
+            "items": [
+                self.gateway_payment(id="pay_DUP9A", order_id="order_DUP9"),
+                self.gateway_payment(id="pay_DUP9B", order_id="order_DUP9"),
+            ]
+        }
+        message = self.assert_divergence("held capture without refund")
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(message.body.count(f"order #{orphan.id}"), 1)
+
+    def test_ic5_local_side_held_reports_exactly_one_line(self):
+        # A locally bound held row (pending + captured + paid_at in window)
+        # with its gateway payment present reports once, from the local
+        # side; the gateway side must not add a second held line.
+        client = self.gateway()
+        held = self.order(
+            payment_id="pay_LOCAL9",
+            gateway_order_id="order_LOCAL9",
+            status="pending",
+            payment_status="captured",
+        )
+        client.payment.fetch.return_value = self.gateway_payment(
+            id="pay_LOCAL9", order_id="order_LOCAL9"
+        )
+        client.payment.all.return_value = {
+            "items": [self.gateway_payment(id="pay_LOCAL9", order_id="order_LOCAL9")]
+        }
+        message = self.assert_divergence("held capture without refund")
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(message.body.count(f"order #{held.id}"), 1)
+        self.assertIn("900.00", message.body)
+
+    def test_ic5_gateway_orphan_outstanding_is_net_of_processed_refunds(self):
+        client = self.gateway()
+        orphan = self.order(
+            payment_id="pay_NET9",
+            gateway_order_id="order_NET9",
+            status="pending",
+            payment_status="pending",
+            paid_at=None,
+        )
+        self.refund(
+            orphan,
+            gateway_refund_id="rfnd_NET9",
+            amount="100.00",
+            status=Refund.Status.PROCESSED,
+        )
+        client.payment.all.return_value = {
+            "items": [
+                self.gateway_payment(
+                    id="pay_NET9",
+                    order_id="order_NET9",
+                    status="partially_refunded",
+                )
+            ]
+        }
+        client.refund.all.return_value = {
+            "items": [{"id": "rfnd_NET9", "amount": 10000, "currency": "INR"}]
+        }
+        client.refund.fetch.side_effect = fetch_by_id(
+            {
+                "rfnd_NET9": {
+                    "id": "rfnd_NET9",
+                    "amount": 10000,
+                    "currency": "INR",
+                }
+            }
+        )
+        message = self.assert_divergence("held capture without refund")
+        self.assertIn(f"order #{orphan.id}", message.body)
+        self.assertIn("800.00", message.body)
+
+    def test_ic5_fully_settled_orphan_is_not_reported_held(self):
+        # Outstanding zero (settled refunds cover the total): no held line;
+        # the capture still has no locally captured order, so the
+        # gateway-without-local class carries it.
+        client = self.gateway()
+        orphan = self.order(
+            payment_id="pay_SETTLED9",
+            gateway_order_id="order_SETTLED9",
+            status="pending",
+            payment_status="pending",
+            paid_at=None,
+        )
+        self.refund(
+            orphan,
+            gateway_refund_id="rfnd_SETTLED9",
+            amount="900.00",
+            status=Refund.Status.PROCESSED,
+        )
+        client.payment.all.return_value = {
+            "items": [
+                self.gateway_payment(
+                    id="pay_SETTLED9",
+                    order_id="order_SETTLED9",
+                    status="refunded",
+                )
+            ]
+        }
+        client.refund.all.return_value = {
+            "items": [{"id": "rfnd_SETTLED9", "amount": 90000, "currency": "INR"}]
+        }
+        client.refund.fetch.side_effect = fetch_by_id(
+            {
+                "rfnd_SETTLED9": {
+                    "id": "rfnd_SETTLED9",
+                    "amount": 90000,
+                    "currency": "INR",
+                }
+            }
+        )
+        message = self.assert_divergence("gateway capture without local")
+        self.assertIn(f"order #{orphan.id}", message.body)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_ic5_mismatched_gateway_capture_is_not_reported_held(self):
+        # Amount the gateway actually charged (99999) is not this order's
+        # 900.00, so the held balance must not be stated from the local
+        # total; the gateway-without-local line carries the real figure.
+        client = self.gateway()
+        orphan = self.order(
+            payment_id="pay_MISM9",
+            gateway_order_id="order_MISM9",
+            status="pending",
+            payment_status="pending",
+            paid_at=None,
+        )
+        client.payment.all.return_value = {
+            "items": [
+                self.gateway_payment(
+                    id="pay_MISM9", order_id="order_MISM9", amount=99999
+                )
+            ]
+        }
+        message = self.assert_divergence("gateway capture without local")
+        self.assertIn(f"order #{orphan.id}", message.body)
+        self.assertIn("99999", message.body)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_ic5_cod_order_matched_at_gateway_is_not_reported_held(self):
+        # COD has no gateway money by construction: a captured gateway
+        # payment naming a COD order stays gateway-without-local, never
+        # held (there is no prepaid capture to refund).
+        client = self.gateway()
+        cod = self.order(
+            payment_id="pay_COD9",
+            gateway_order_id="order_COD9",
+            status="pending",
+            payment_status="pending",
+            payment_method="cod",
+            paid_at=None,
+        )
+        client.payment.all.return_value = {
+            "items": [self.gateway_payment(id="pay_COD9", order_id="order_COD9")]
+        }
+        message = self.assert_divergence("gateway capture without local")
+        self.assertIn(f"order #{cod.id}", message.body)
+        self.assertEqual(len(mail.outbox), 1)
+
 
 @tag("ops")
 class AmountCurrencyTests(ReconcilePaymentsBase):
@@ -694,6 +911,19 @@ class AmountCurrencyTests(ReconcilePaymentsBase):
         client.payment.fetch.return_value = self.gateway_payment(amount="90000")
         message = self.assert_divergence("amount or currency mismatch")
         self.assertIn("not integer minor units", message.body)
+
+    def test_a_fractional_local_amount_is_reported_not_rounded(self):
+        client = self.gateway()
+        order = self.order(total="1000.60")
+        Order.objects.filter(pk=order.pk).update(currency="JPY")
+        # 1001 is exactly what a silent HALF_EVEN conversion of 1000.60 JPY
+        # would compare against; the guard must report the amount instead.
+        client.payment.fetch.return_value = self.gateway_payment(
+            amount=1001, currency="JPY"
+        )
+        message = self.assert_divergence("amount or currency mismatch")
+        self.assertIn(f"order #{order.id}", message.body)
+        self.assertIn("not a whole number of minor units", message.body)
 
 
 @tag("ops")
@@ -872,7 +1102,7 @@ class ArgumentTests(ReconcilePaymentsBase):
 
     @override_settings(RAZORPAY_KEY_ID=None, RAZORPAY_KEY_SECRET=None)
     def test_missing_credentials_are_refused_before_the_client_is_built(self):
-        with mock.patch("razorpay.Client") as client_class:
+        with mock.patch.object(razorpay, "Client") as client_class:
             with self.assertRaises(CommandError) as caught:
                 self.run_command()
         client_class.assert_not_called()
@@ -898,12 +1128,12 @@ class ArgumentTests(ReconcilePaymentsBase):
         inside = self.order(
             payment_id="pay_INSIDE",
             gateway_order_id="order_INSIDE",
-            paid_at=datetime(2026, 10, 31, 19, 0, tzinfo=dt_timezone.utc),
+            paid_at=datetime(2026, 10, 31, 19, 0, tzinfo=UTC),
         )
         outside = self.order(
             payment_id="pay_OUTSIDE",
             gateway_order_id="order_OUTSIDE",
-            paid_at=datetime(2026, 10, 31, 17, 0, tzinfo=dt_timezone.utc),
+            paid_at=datetime(2026, 10, 31, 17, 0, tzinfo=UTC),
         )
         client.payment.fetch.side_effect = razorpay.errors.BadRequestError("gone")
         naive_since = datetime(2026, 11, 1, 0, 0)

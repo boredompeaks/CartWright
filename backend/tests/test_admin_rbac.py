@@ -20,15 +20,15 @@ from ops.models import SiteSettings
 from orders.admin import CouponAdmin, OrderAdmin
 from orders.models import Coupon, Order, OrderItem
 from products.admin import ProductAdmin
-from products.models import products
+from products.models import Product
 
 TEST_PASSWORD = "S3cure-Passphrase!"
 
 EXPECTED_MODELS = frozenset(
-    {products, Order, Coupon, SiteSettings, Cart, User, TOTPDevice}
+    {Product, Order, Coupon, SiteSettings, Cart, User, TOTPDevice}
 )
 EXPECTED_REGISTRY = {
-    products: ProductAdmin,
+    Product: ProductAdmin,
     Order: OrderAdmin,
     Coupon: CouponAdmin,
     SiteSettings: SiteSettingsAdmin,
@@ -299,7 +299,7 @@ class RoleAwareAdminActionGatingTests(ApiTestCase):
         self.assertIn("delete_selected", root)
 
     def test_product_action_availability_per_role(self):
-        product_admin = admin.site._registry[products]
+        product_admin = admin.site._registry[Product]
         inventory = product_admin.get_actions(
             request_for(make_role_user("inventory", "act-inv"))
         )
@@ -342,7 +342,8 @@ class RoleAwareAdminSurfaceTests(ApiTestCase):
             quantity=1,
             subtotal=self.confirmed.total_amount,
         )
-        Order.objects.filter(pk=self.confirmed.pk).update(payment_status="captured")
+        self.confirmed.payment_status = "captured"
+        self.confirmed.save(update_fields=["payment_status"])
 
     def test_view_only_role_browses_but_cannot_change(self):
         self.client.force_login(make_role_user("support", "surf-support"))
@@ -376,7 +377,7 @@ class RoleAwareAdminSurfaceTests(ApiTestCase):
 
     def test_write_capable_role_reaches_the_add_form(self):
         self.client.force_login(make_role_user("catalogue", "surf-catalogue"))
-        add_page = self.client.get("/admin/products/products/add/")
+        add_page = self.client.get("/admin/products/product/add/")
         self.assertEqual(add_page.status_code, 200)
         self.assertEqual(self.client.get("/admin/orders/order/").status_code, 403)
 

@@ -25,7 +25,7 @@ def positive_int(value):
         raise argparse.ArgumentTypeError(
             f"{value!r} is not an integer; --batch-size is how many rows one "
             "pass claims at most"
-        )
+        ) from None
     if number < 1:
         raise argparse.ArgumentTypeError(
             f"--batch-size must be a positive integer, got {number}; a pass "
@@ -114,6 +114,11 @@ class Command(BaseCommand):
 
         result = None
         if not options.get("status_only"):
+            # Issue #110 R2: replay durable intents first so a failed enqueue
+            # at a money site lands in the outbox before this pass sends.
+            notifications.replay_pending_notification_intents(
+                batch_size=options["batch_size"]
+            )
             result = notifications.drain_notifications(batch_size=options["batch_size"])
 
         if options.get("verbosity", 1) >= 1:

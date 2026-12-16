@@ -3,6 +3,7 @@ from datetime import timedelta
 from decimal import Decimal
 from unittest import mock
 
+import razorpay
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.cache import cache
@@ -16,8 +17,7 @@ from cart.models import Cart, CartItem
 from common.money import to_minor_units
 from common.testing import ApiTestCase
 from orders.models import Order, OrderItem
-from products.models import StockMovement, StockReservation
-from products.models import products as Product
+from products.models import Product, StockMovement, StockReservation
 
 
 def _captured_payment_fetch(payment_id, timeout=None):
@@ -65,7 +65,10 @@ class OversellRaceTests(ApiTestCase):
         order_ids = {}
         for name, client in clients.items():
             res = client.post(
-                "/api/orders/checkout/", self.checkout_payload(), format="json"
+                "/api/orders/checkout/",
+                self.checkout_payload(),
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=f"oversell-race-{name}",
             )
             self.assertEqual(res.status_code, 201, res.data)
             order_ids[name] = res.data["id"]
@@ -75,6 +78,7 @@ class OversellRaceTests(ApiTestCase):
             expires_at=timezone.now() - timedelta(seconds=1)
         )
         Product.objects.filter(pk=product.pk).update(stock=1)
+        product.variants.update(stock=1)
 
         client_mock = self.razorpay_mock()
         client_mock.order.create.side_effect = [
@@ -121,7 +125,8 @@ class OversellRaceTests(ApiTestCase):
         self.assertEqual(statuses[order_ids["alice"]], "confirmed")
         self.assertEqual(statuses[order_ids["bob"]], "pending")
         product.refresh_from_db()
-        self.assertEqual(product.stock, 0)
+        self.assertEqual(product.variants.get().stock, 0)
+        self.assertEqual(product.stock, 1)
 
         alice_hold = Order.objects.get(id=order_ids["alice"]).stock_reservations.get()
         bob_hold = Order.objects.get(id=order_ids["bob"]).stock_reservations.get()
@@ -182,6 +187,7 @@ class ReservationRaceTests(TransactionTestCase):
                 "pincode": "400001",
             },
             format="json",
+            HTTP_IDEMPOTENCY_KEY="reservation-race-checkout",
         )
 
     def test_last_unit_contended_checkouts_have_exactly_one_winner(self):
@@ -336,8 +342,9 @@ class CaptureCartLockOrderTests(TransactionTestCase):
             finally:
                 connection.close()
 
-        # task: GH-105 — valid mock target is the payment module's razorpay.
-        with mock.patch("orders.views.payment.razorpay.Client") as client_class:
+        # task: GH-105 — Client construction moved to the provider adapter;
+        # the SDK module is the one mock target both spellings patched before.
+        with mock.patch.object(razorpay, "Client") as client_class:
             client_class.return_value.utility.verify_payment_signature.return_value = (
                 None
             )
@@ -398,7 +405,7 @@ class CaptureCartLockOrderTests(TransactionTestCase):
             expires_at=timezone.now() + timedelta(minutes=5),
         )
 
-        with mock.patch("orders.views.payment.razorpay.Client") as client_class:
+        with mock.patch.object(razorpay, "Client") as client_class:
             client_class.return_value.utility.verify_payment_signature.return_value = (
                 None
             )
@@ -474,7 +481,10 @@ class CaptureRaceTests(TransactionTestCase):
         cart = Cart.objects.create(user=user)
         CartItem.objects.create(cart=cart, product=product, quantity=1)
         res = client.post(
-            "/api/orders/checkout/", self._checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self._checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY=f"capture-race-{username}",
         )
         self.assertEqual(res.status_code, 201, res.data)
         return client, res.data["id"]
@@ -496,7 +506,7 @@ class CaptureRaceTests(TransactionTestCase):
         """Issue every verify at once; return (status_code, body) per buyer."""
         attempts = [
             (client, order_id, gateway_id)
-            for (client, order_id), gateway_id in zip(buyers, gateway_ids)
+            for (client, order_id), gateway_id in zip(buyers, gateway_ids, strict=True)
         ]
         if connection.vendor != "postgresql":
             return [
@@ -559,7 +569,7 @@ class CaptureRaceTests(TransactionTestCase):
         )
         Product.objects.filter(pk=product.pk).update(stock=1)
 
-        with mock.patch("orders.views.payment.razorpay.Client") as client_cls:
+        with mock.patch.object(razorpay, "Client") as client_cls:
             gateway = client_cls.return_value
             gateway.order.create.side_effect = [
                 {"id": gateway_id} for gateway_id in gateway_ids
@@ -567,7 +577,7 @@ class CaptureRaceTests(TransactionTestCase):
             gateway.utility.verify_payment_signature.return_value = None
             gateway.payment.fetch.side_effect = _captured_payment_fetch
 
-            for (client, order_id), gateway_id in zip(buyers, gateway_ids):
+            for (client, order_id), gateway_id in zip(buyers, gateway_ids, strict=True):
                 intent = client.post(
                     "/api/orders/payment/", {"order_id": order_id}, format="json"
                 )
@@ -597,7 +607,11 @@ class CaptureRaceTests(TransactionTestCase):
         self.assertEqual(winner.status, "confirmed")
         self.assertEqual(winner.payment_status, "captured")
         self.assertEqual(loser.status, "pending")
-        self.assertEqual(loser.payment_status, "pending")
+        # #86: the loser's confirmed capture binds held-for-refund instead
+        # of the pre-#86 pending/unbound shape; still no sale for the loser.
+        self.assertEqual(loser.payment_status, "captured")
+        self.assertEqual(loser.razorpay_payment_id, f"pay_{gateway_ids[loser_index]}")
+        self.assertIsNotNone(loser.paid_at)
         self.assertEqual(
             winner.stock_reservations.get().status,
             StockReservation.Status.CONVERTED,
@@ -647,6 +661,7 @@ class CouponRaceTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="ONCE"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-race-alice",
         )
         self.assertEqual(first.status_code, 201, first.data)
         self.assertEqual(first.data["total_amount"], "100.00")
@@ -655,6 +670,7 @@ class CouponRaceTests(ApiTestCase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="ONCE"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-race-bob",
         )
         self.assertEqual(second.status_code, 400, second.data)
         self.assertEqual(
@@ -692,7 +708,7 @@ class CouponRaceTests(ApiTestCase):
         self.assertEqual(order.discount_amount, Decimal("100.00"))
         self.assertEqual(order.total_amount, Decimal("100.00"))
         product.refresh_from_db()
-        self.assertEqual(product.stock, 4)
+        self.assertEqual(product.variants.get().stock, 4)
 
 
 @tag("e2e")

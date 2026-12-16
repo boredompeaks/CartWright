@@ -9,7 +9,7 @@ from unittest import mock
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.contrib.auth.tokens import default_token_generator
-from django.core import mail
+from django.core import mail, signing
 from django.core.cache import cache
 from django.core.management import call_command
 from django.core.signing import TimestampSigner
@@ -21,6 +21,7 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework_simplejwt.token_blacklist.models import OutstandingToken
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from accounts import views as accounts_views
 from accounts.models import Address
 from accounts.serializers import RegisterSerializer
 from accounts.tokens import (
@@ -35,6 +36,7 @@ from accounts.views import (
     register,
     username_available,
 )
+from common import notifications
 from common.models import AuditEvent
 from common.testing import ApiTestCase, extract_link_params
 from config.settings import _env_iso_date
@@ -264,8 +266,9 @@ class RegisterSerializerTests(ApiTestCase):
 @tag("accounts")
 class RegisterViewTests(ApiTestCase):
     def test_smtp_failure_returns_503_and_account_still_created(self):
-        with mock.patch(
-            "accounts.views._send_verification_email",
+        with mock.patch.object(
+            accounts_views,
+            "_send_verification_email",
             side_effect=Exception("smtp down"),
         ):
             res = self.client.post(
@@ -286,7 +289,7 @@ class RegisterViewTests(ApiTestCase):
 
     def test_duplicate_registration_rejected_before_smtp(self):
         User.objects.create_user("taken", "taken@example.com", "S3cure-Passphrase!")
-        with mock.patch("accounts.views._send_verification_email") as send_mock:
+        with mock.patch.object(accounts_views, "_send_verification_email") as send_mock:
             res = self.client.post(
                 "/api/accounts/register/",
                 {
@@ -466,8 +469,9 @@ class ResendVerificationTests(ApiTestCase):
 
     def test_smtp_failure_returns_503(self):
         make_inactive_user("smtpfail")
-        with mock.patch(
-            "accounts.views._send_verification_email",
+        with mock.patch.object(
+            accounts_views,
+            "_send_verification_email",
             side_effect=Exception("smtp down"),
         ):
             res = self.client.post(
@@ -507,8 +511,8 @@ class ForgotUsernameTests(ApiTestCase):
 
     def test_smtp_failure_returns_503(self):
         self.make_user("smtpfail")
-        with mock.patch(
-            "common.notifications.send_email", side_effect=Exception("smtp down")
+        with mock.patch.object(
+            notifications, "send_email", side_effect=Exception("smtp down")
         ):
             res = self.client.post(
                 "/api/accounts/forgot-username/",
@@ -560,8 +564,8 @@ class PasswordResetTests(ApiTestCase):
 
     def test_smtp_failure_returns_503(self):
         self.make_user("smtpfail")
-        with mock.patch(
-            "common.notifications.send_email", side_effect=Exception("smtp down")
+        with mock.patch.object(
+            notifications, "send_email", side_effect=Exception("smtp down")
         ):
             res = self.client.post(
                 "/api/accounts/password-reset/",
@@ -750,7 +754,7 @@ class AccessChallengeTests(ApiTestCase):
             return signer.sign(payload)
         # Backdate the signer's stamp so unsign() sees a token older than max_age; the reference time is read before the patch.
         past = time.time() - age
-        with mock.patch("django.core.signing.time.time", return_value=past):
+        with mock.patch.object(signing.time, "time", return_value=past):
             return signer.sign(payload)
 
     def _register(self, **extra):
@@ -1023,7 +1027,7 @@ class AccessChallengeTests(ApiTestCase):
             # the same value, mints one token twice, and the replay guard
             # rightly refuses it — a timing artifact of the pin, not of the
             # cap. A frozen base makes the stamps differ by construction.
-            with mock.patch("time.time", return_value=time.time()):
+            with mock.patch.object(time, "time", return_value=time.time()):
                 for username, ages in (
                     ("probe-taken", (1, 2, 3, 4)),
                     ("probe-free-name", (5, 6, 7, 8)),
@@ -1115,6 +1119,8 @@ class AuthThrottleTests(ApiTestCase):
             "mfa-trust": "auth",
             "address-list": "auth",
             "address-detail": "auth",
+            "wishlist-list": "auth",
+            "wishlist-detail": "auth",
         }
         found = {}
         for pattern in account_urlpatterns:
@@ -1799,9 +1805,8 @@ class RefreshDualAcceptAndOriginTests(ApiTestCase):
         self._login("originbuyer")
         original = self.client.cookies[COOKIE_NAME].value
         real_lock = OutstandingToken.objects.select_for_update
-        with mock.patch(
-            "accounts.views.OutstandingToken.objects.select_for_update",
-            wraps=real_lock,
+        with mock.patch.object(
+            OutstandingToken.objects, "select_for_update", wraps=real_lock
         ) as lock:
             res = self.client.post(
                 self.REFRESH, {}, format="json", HTTP_ORIGIN="https://evil.example"
@@ -1900,9 +1905,8 @@ class RefreshDualAcceptAndOriginTests(ApiTestCase):
         # simplejwt's check-then-blacklist is not atomic, so the presented token's OutstandingToken row is locked FOR UPDATE; a concurrent replay then dies blacklisted.
         self._login("lockbuyer")
         real_lock = OutstandingToken.objects.select_for_update
-        with mock.patch(
-            "accounts.views.OutstandingToken.objects.select_for_update",
-            wraps=real_lock,
+        with mock.patch.object(
+            OutstandingToken.objects, "select_for_update", wraps=real_lock
         ) as lock:
             res = self.client.post(self.REFRESH, {}, format="json")
         self.assertEqual(res.status_code, 200, res.data)
@@ -2063,8 +2067,8 @@ class AddressApiTests(ApiTestCase):
 
     def test_default_flip_locks_the_owners_rows(self):
         real_lock = Address.objects.select_for_update
-        with mock.patch(
-            "accounts.views.Address.objects.select_for_update", wraps=real_lock
+        with mock.patch.object(
+            Address.objects, "select_for_update", wraps=real_lock
         ) as lock:
             res = self.create(self.payload(is_default=True))
         self.assertEqual(res.status_code, 201, res.data)

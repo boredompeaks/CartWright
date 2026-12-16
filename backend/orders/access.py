@@ -10,6 +10,7 @@ not own.
 
 import secrets
 
+from django.utils.crypto import salted_hmac
 from rest_framework import status
 from rest_framework.response import Response
 
@@ -21,20 +22,32 @@ GUEST_TOKEN_HEADER = "X-Guest-Order-Token"
 GUEST_TOKEN_MAX_LENGTH = 64
 
 
+def is_lookup_safe(value):
+    """True when ``value`` can be compared against a stored text column.
+
+    Order numbers and guest tokens are printable ASCII. PostgreSQL refuses NUL
+    in text (the driver raises ``DataError``), and a control byte can never
+    equal a stored value, so callers treat an unsafe value as absent: the
+    uniform miss answer stands instead of a 500 that would distinguish it.
+    (task: #82)
+    """
+    return value.isascii() and value.isprintable()
+
+
 def guest_token(request):
     """The presented guest credential, stripped, or ``""`` when absent.
 
     An over-width value can never match a stored token, so it is normalized to
-    ``""`` before any comparison or index lookup. A non-ASCII value is
-    rejected the same way: ``secrets.compare_digest`` raises on non-ASCII
-    ``str``, and an attacker-controlled header must not turn that into a 500
-    (or an existence oracle) on one order while unknown orders answer 404.
-    (task: T-20261206-002)
+    ``""`` before any comparison or index lookup. A non-ASCII or non-printable
+    value is rejected the same way: ``secrets.compare_digest`` raises on
+    non-ASCII ``str``, PostgreSQL refuses NUL, and an attacker-controlled
+    header must not turn either into a 500 (or an existence oracle) on one
+    order while unknown orders answer 404. (task: T-20261206-002, #82)
     """
     token = (request.headers.get(GUEST_TOKEN_HEADER) or "").strip()
     if len(token) > GUEST_TOKEN_MAX_LENGTH:
         return ""
-    if not token.isascii():
+    if not is_lookup_safe(token):
         return ""
     return token
 
@@ -81,3 +94,16 @@ def resolve_owned_order(request, order_id):
 def order_not_found():
     """The one answer an order-ownership miss gets, identical across surfaces."""
     return Response({"error": "Order not found"}, status=status.HTTP_404_NOT_FOUND)
+
+
+_GUEST_EMAIL_FINGERPRINT_SALT = "orders.guest_email_fingerprint"
+
+
+def guest_email_fingerprint(order_id, email):
+    """Opaque provenance digest for a converted guest order's email.
+
+    Keyed with SECRET_KEY, so a log reader cannot confirm a suspected address,
+    and scoped to the order id, so two orders for one mailbox never share a
+    digest and cannot be linked by email either.
+    """
+    return salted_hmac(_GUEST_EMAIL_FINGERPRINT_SALT, f"{order_id}:{email}").hexdigest()

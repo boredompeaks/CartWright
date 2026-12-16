@@ -1,5 +1,3 @@
-from importlib import import_module
-
 from django.urls import path
 
 from .views.checkout import (
@@ -8,14 +6,11 @@ from .views.checkout import (
     # The guest's own order, keyed on a token rather than a session.
     guest_order_detail,
 )
+from .views.guest_claim import guest_claim, guest_claim_account, guest_claim_recovery
 from .views.order import order_detail, order_list
 from .views.payment import create_payment, verify_payment
 from .views.refund import refund_request
-
-# ``return`` is a Python keyword, so the module is loaded by name.
-_return = import_module("orders.views.return")
-return_request_detail = _return.return_request_detail
-return_requests = _return.return_requests
+from .views.returns import return_request_detail, return_requests
 
 urlpatterns = [
     path("", order_list, name="order-list"),
@@ -28,6 +23,16 @@ urlpatterns = [
         name="refund-request",
     ),
     path("checkout/", create_order, name="create-order"),
+    # Lost-token recovery (#82): a one-time code mailed to the order's guest
+    # inbox, then claimed to rotate the token. Both spellings mount the same
+    # views; these patterns precede guest/<order_number>/ so "recovery" and
+    # "claim" are never read as an order number.
+    path("guest/recovery/", guest_claim_recovery, name="guest-claim-recovery"),
+    path("guest/claim/", guest_claim, name="guest-claim"),
+    path("guest/claim-account/", guest_claim_account, name="guest-claim-account"),
+    path("guest-recovery/", guest_claim_recovery, name="guest-recovery"),
+    path("guest-claim/", guest_claim, name="guest-claim-alias"),
+    path("guest-claim-account/", guest_claim_account, name="guest-claim-account-alias"),
     # Guest reads take the globally unique token in the X-Guest-Order-Token
     # header, never the path or query; the number is only an extra cross-check.
     path("guest/", guest_order_detail, name="guest-order-detail"),

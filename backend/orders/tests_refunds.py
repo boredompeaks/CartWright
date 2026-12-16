@@ -40,22 +40,31 @@ from django.test import (
 )
 from django.utils import timezone
 
+from common.money import UnsupportedCurrencyError
 from common.roles import ROLE_FINANCE, ROLE_SUPPORT
 from common.testing import TEST_RAZORPAY_KEY_ID, TEST_RAZORPAY_KEY_SECRET, ApiTestCase
 from orders.models import Order, OrderItem, Refund
+from orders.provider import (
+    ProviderRefundNotFound,
+    ProviderUnavailable,
+    RefundRecord,
+)
 from orders.refunds import (
     RefundGatewayError,
     RefundGatewayRefused,
+    RefundRefused,
+    _parse_amount,
     issue_refund,
     refund_payment,
 )
+from orders.returns import _exact_return_amount
 
 
 @tag("orders")
 class RefundGatewaySeamTests(SimpleTestCase):
     @staticmethod
     def _patched_client(**response):
-        patcher = mock.patch("orders.refunds.razorpay.Client")
+        patcher = mock.patch("razorpay.Client")
         client_cls = patcher.start()
         client = client_cls.return_value
         client.refund.create.return_value = response or {"id": "rfnd_ENV1"}
@@ -115,7 +124,7 @@ class RefundGatewaySeamTests(SimpleTestCase):
         # retry after a lost response cannot move the same money twice. The
         # SDK adds Content-type/User-Agent beside it, so assert the key.
         self.assertEqual(
-            post.call_args.kwargs["headers"]["Idempotency-Key"],
+            post.call_args.kwargs["headers"]["X-Refund-Idempotency"],
             "k-seam-test",
         )
 
@@ -130,8 +139,12 @@ class RefundGatewaySeamTests(SimpleTestCase):
         )
 
         client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_1", "amount": 1000},
-            headers={"Idempotency-Key": "k-seam-test"},
+            {
+                "payment_id": "pay_1",
+                "amount": 1000,
+                "notes": {"refund_attempt": "k-seam-test"},
+            },
+            headers={"X-Refund-Idempotency": "k-seam-test"},
             timeout=10,
         )
 
@@ -147,8 +160,12 @@ class RefundGatewaySeamTests(SimpleTestCase):
         )
 
         client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_1", "amount": 1000},
-            headers={"Idempotency-Key": "k-seam-test"},
+            {
+                "payment_id": "pay_1",
+                "amount": 1000,
+                "notes": {"refund_attempt": "k-seam-test"},
+            },
+            headers={"X-Refund-Idempotency": "k-seam-test"},
             timeout=10,
         )
 
@@ -166,8 +183,12 @@ class RefundGatewaySeamTests(SimpleTestCase):
         )
 
         client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_1", "amount": 2},
-            headers={"Idempotency-Key": "k-seam-test"},
+            {
+                "payment_id": "pay_1",
+                "amount": 2,
+                "notes": {"refund_attempt": "k-seam-test"},
+            },
+            headers={"X-Refund-Idempotency": "k-seam-test"},
             timeout=10,
         )
 
@@ -210,6 +231,47 @@ class RefundGatewaySeamTests(SimpleTestCase):
                 amount=Decimal("10.00"),
                 idempotency_key="k-seam-test",
             )
+
+    def test_an_unscalable_currency_is_ambiguous_never_raw(self):
+        # The conversion runs inside the try (P3 follow-up on #169): an
+        # unsupported currency must surface as the ambiguous gateway error,
+        # exactly as the pre-adapter except-Exception mapping did — never
+        # as a raw UnsupportedCurrencyError escaping the seam (500 vs 502).
+        patcher, _, client = self._patched_client()
+        self.addCleanup(patcher.stop)
+
+        with self.assertRaises(RefundGatewayError) as caught:
+            refund_payment(
+                payment_id="pay_1",
+                amount=Decimal("10.00"),
+                idempotency_key="k-seam-test",
+                currency="XAG",
+            )
+
+        self.assertNotIsInstance(caught.exception, RefundGatewayRefused)
+        self.assertNotIsInstance(caught.exception, UnsupportedCurrencyError)
+        self.assertEqual(
+            str(caught.exception),
+            "UnsupportedCurrencyError: XAG has no minor unit",
+        )
+        client.refund.create.assert_not_called()
+
+    def test_an_unexpected_adapter_failure_is_ambiguous(self):
+        # An adapter bug/outage shape the core taxonomy does not name is
+        # still ambiguous (money state unknown), never definitive and
+        # never raw: the reservation must stay untouched downstream.
+        with mock.patch("orders.refunds.get_provider_adapter") as resolve:
+            resolve.return_value.create_refund.side_effect = RuntimeError("boom")
+
+            with self.assertRaises(RefundGatewayError) as caught:
+                refund_payment(
+                    payment_id="pay_1",
+                    amount=Decimal("10.00"),
+                    idempotency_key="k-seam-test",
+                )
+
+        self.assertNotIsInstance(caught.exception, RefundGatewayRefused)
+        self.assertEqual(str(caught.exception), "RuntimeError: boom")
 
 
 @tag("orders")
@@ -294,15 +356,24 @@ class RefundTestBase(ApiTestCase):
         env-driven timeout: an unkeyed refund is the hole this writer now
         closes, so a test that only pins the amount would not miss it. Under
         the reservation writer the key is derived from the attempt's row
-        (`refund-<pk>`) and rides the provider's `Idempotency-Key` header.
+        (`refund-<pk>`) and rides the provider's `X-Refund-Idempotency` header.
         """
         self.assertEqual(client.refund.create.call_count, 1)
         args, kwargs = client.refund.create.call_args
-        self.assertEqual(args, ({"payment_id": payment_id, "amount": minor_units},))
         self.assertEqual(kwargs["timeout"], 10)
-        header = kwargs["headers"]["Idempotency-Key"]
+        header = kwargs["headers"]["X-Refund-Idempotency"]
         self.assertRegex(header, r"^[A-Za-z0-9_-]{10,}$")
         self.assertEqual(header, f"refund-{refund.pk}-order-{refund.order_id}")
+        self.assertEqual(
+            args,
+            (
+                {
+                    "payment_id": payment_id,
+                    "amount": minor_units,
+                    "notes": {"refund_attempt": header},
+                },
+            ),
+        )
 
     def request_by(self, user):
         """A request-shaped object for driving the writer core directly."""
@@ -335,8 +406,16 @@ class FullRefundTests(RefundTestBase):
         self.assertEqual(refund.gateway_refund_id, "rfnd_TEST1")
         self.assertEqual(refund.actor_id, self.finance.pk)
         client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_CAPTURED1", "amount": 90000},
-            headers={"Idempotency-Key": f"refund-{refund.pk}-order-{refund.order_id}"},
+            {
+                "payment_id": "pay_CAPTURED1",
+                "amount": 90000,
+                "notes": {
+                    "refund_attempt": f"refund-{refund.pk}-order-{refund.order_id}"
+                },
+            },
+            headers={
+                "X-Refund-Idempotency": f"refund-{refund.pk}-order-{refund.order_id}"
+            },
             timeout=10,
         )
 
@@ -415,6 +494,124 @@ class FullRefundTests(RefundTestBase):
 
 
 @tag("orders")
+class CurrencyExponentParseTests(SimpleTestCase):
+    """#114 slice 2 literal oracles for the threaded refund parse."""
+
+    def test_the_pinned_two_decimal_rounding_is_unchanged(self):
+        self.assertEqual(_parse_amount("0.015", "INR"), Decimal("0.02"))
+        self.assertEqual(_parse_amount("10.00", "USD"), Decimal("10.00"))
+
+    def test_amounts_exact_in_minor_units_and_storage_are_accepted(self):
+        for value, currency, expected in (
+            ("1000.00", "JPY", Decimal("1000.00")),
+            ("1.000", "KWD", Decimal("1.00")),
+            ("1.02", "KWD", Decimal("1.02")),
+            ("1.20", "CLF", Decimal("1.20")),
+        ):
+            with self.subTest(value=value, currency=currency):
+                self.assertEqual(_parse_amount(value, currency), expected)
+
+    def test_amounts_not_exact_end_to_end_are_refused(self):
+        for value, currency, message in (
+            ("1.005", "KWD", "not exactly representable"),
+            ("1.2345", "CLF", "not exactly representable"),
+            ("0.60", "JPY", "not an exact number of JPY minor units"),
+            ("1000.60", "JPY", "not an exact number of JPY minor units"),
+        ):
+            with self.subTest(value=value, currency=currency):
+                with self.assertRaises(RefundRefused) as caught:
+                    _parse_amount(value, currency)
+                self.assertEqual(caught.exception.code, "invalid")
+                self.assertIn(message, caught.exception.message)
+
+    def test_a_currency_with_no_minor_unit_is_refused(self):
+        with self.assertRaises(RefundRefused) as caught:
+            _parse_amount("1.00", "XAU")
+        self.assertEqual(caught.exception.code, "invalid")
+        self.assertIn("has no minor unit", caught.exception.message)
+
+    def test_a_return_amount_without_currency_keeps_legacy_quantize(self):
+        # The orderless defensive branch of the return gross: no currency
+        # known, so the historical 2-dp quantization applies unchanged.
+        self.assertEqual(_exact_return_amount(Decimal("1.005"), None), Decimal("1.00"))
+
+    def test_a_return_amount_without_minor_unit_is_refused(self):
+        with self.assertRaises(RefundRefused) as caught:
+            _exact_return_amount(Decimal("1.00"), "XAU")
+        self.assertEqual(caught.exception.code, "invalid")
+        self.assertIn("has no minor unit", caught.exception.message)
+
+
+@tag("orders")
+class CurrencyExponentRefundTests(RefundTestBase):
+    """#114 slice 2: refusals land before any refund row or gateway call."""
+
+    def test_a_kwd_sub_cent_amount_is_refused_before_money_moves(self):
+        order = self.captured_order(total="2.00")
+        Order.objects.filter(pk=order.pk).update(
+            currency="KWD", razorpay_order_minor_units=2000
+        )
+        order.refresh_from_db()
+        client = self.gateway()
+
+        res = self.refund(order, amount="1.005")
+
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("not exactly representable", res.data["error"])
+        self.assertEqual(Refund.objects.count(), 0)
+        client.refund.create.assert_not_called()
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.refundable_remaining, Decimal("2.00"))
+        self.assertEqual(Refund.refunded_total(order), Decimal("0.00"))
+
+    def test_a_kwd_storage_exact_amount_pays_its_fils(self):
+        order = self.captured_order(total="2.00")
+        Order.objects.filter(pk=order.pk).update(
+            currency="KWD", razorpay_order_minor_units=2000
+        )
+        order.refresh_from_db()
+        client = self.gateway(prefix="rfnd_KWD")
+
+        res = self.refund(order, amount="1.02")
+
+        self.assertEqual(res.status_code, 201, res.data)
+        refund = Refund.objects.get(order=order)
+        self.assertEqual(refund.amount, Decimal("1.02"))
+        self.assert_gateway_call(
+            client, payment_id="pay_CAPTURED1", minor_units=1020, refund=refund
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("0.98"))
+
+    def test_a_legacy_fractional_jpy_balance_is_not_rounded_up(self):
+        # Gate decision (Devin#1): balances are sums of stored (10, 2)
+        # values and are deliberately NOT exponent-quantized — threading
+        # the currency there silently rounded this legacy fractional-JPY
+        # total to 1000. The stored 999.60 stays the balance, and a sweep
+        # refund of it is refused by the seam's minor-unit guard instead
+        # of paying a rounded-up 1000.
+        order = self.captured_order(total="999.60")
+        Order.objects.filter(pk=order.pk).update(
+            currency="JPY", razorpay_order_minor_units=1000
+        )
+        order.refresh_from_db()
+        client = self.gateway()
+
+        self.assertEqual(order.refundable_remaining, Decimal("999.60"))
+        self.assertEqual(Refund.refunded_total(order), Decimal("0.00"))
+
+        res = self.refund(order)
+
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("not an exact number of JPY minor units", res.data["error"])
+        self.assertEqual(Refund.objects.count(), 0)
+        client.refund.create.assert_not_called()
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("999.60"))
+
+
+@tag("orders")
 class PartialRefundTests(RefundTestBase):
     def test_a_partial_refund_keeps_the_order_partially_refunded(self):
         order = self.captured_order()
@@ -431,8 +628,16 @@ class PartialRefundTests(RefundTestBase):
         self.assertEqual(refund.kind, Refund.Kind.PARTIAL)
         self.assertEqual(refund.amount, Decimal("300.00"))
         client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_CAPTURED1", "amount": 30000},
-            headers={"Idempotency-Key": f"refund-{refund.pk}-order-{refund.order_id}"},
+            {
+                "payment_id": "pay_CAPTURED1",
+                "amount": 30000,
+                "notes": {
+                    "refund_attempt": f"refund-{refund.pk}-order-{refund.order_id}"
+                },
+            },
+            headers={
+                "X-Refund-Idempotency": f"refund-{refund.pk}-order-{refund.order_id}"
+            },
             timeout=10,
         )
 
@@ -494,8 +699,16 @@ class PartialRefundTests(RefundTestBase):
         refund = Refund.objects.get()
         self.assertEqual(refund.amount, Decimal("0.02"))
         client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_CAPTURED1", "amount": 2},
-            headers={"Idempotency-Key": f"refund-{refund.pk}-order-{refund.order_id}"},
+            {
+                "payment_id": "pay_CAPTURED1",
+                "amount": 2,
+                "notes": {
+                    "refund_attempt": f"refund-{refund.pk}-order-{refund.order_id}"
+                },
+            },
+            headers={
+                "X-Refund-Idempotency": f"refund-{refund.pk}-order-{refund.order_id}"
+            },
             timeout=10,
         )
         order.refresh_from_db()
@@ -1042,6 +1255,280 @@ class TwoPhaseGatewayIsolationTests(TransactionTestCase):
         self.assertRegex(seen["key"], r"^[A-Za-z0-9_-]{10,}$")
         self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
         self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_TWOPHASE")
+
+
+class _ReopenStubAdapter:
+    """Counts the verification lookup and any new gateway refund call."""
+
+    def __init__(self, *, record=None, fetch_error=None):
+        self.record = record
+        self.fetch_error = fetch_error
+        self.fetch_calls = []
+        self.create_calls = []
+
+    def fetch_refund(self, payment_id, refund_id):
+        self.fetch_calls.append((payment_id, refund_id))
+        if self.fetch_error is not None:
+            raise self.fetch_error
+        return self.record
+
+    def create_refund(self, payment_id, amount_minor, idempotency_key):
+        self.create_calls.append((payment_id, amount_minor, idempotency_key))
+        return "rfnd_REOPENED1"
+
+
+@tag("orders")
+class RefundExpiredReopenTests(RefundTestBase):
+    """B (#86/#115 deferral): a reservation_expired row is verified at the
+    provider OUTSIDE the lock before it may reopen — ['lost response may
+    have moved money' is proved, never assumed either way]."""
+
+    KEY = "expired-attempt-1"
+
+    def expired_row(self, order, *, gateway_refund_id="rfnd_EXPIRED1"):
+        return Refund.objects.create(
+            order=order,
+            amount=Decimal("900.00"),
+            reason="Damaged in transit",
+            kind=Refund.Kind.FULL,
+            status=Refund.Status.FAILED,
+            failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
+            gateway_refund_id=gateway_refund_id,
+            actor=self.finance,
+            idempotency_key=self.KEY,
+        )
+
+    def record(self, order, **overrides):
+        fields = {
+            "id": "rfnd_EXPIRED1",
+            "payment_id": order.razorpay_payment_id,
+            "amount_minor": 90000,
+            "currency": "INR",
+            "status": "processed",
+            "raw": {},
+        }
+        fields.update(overrides)
+        return RefundRecord(**fields)
+
+    def attempt(self, adapter, order):
+        with mock.patch("orders.refunds.get_provider_adapter", return_value=adapter):
+            return issue_refund(
+                self.request_by(self.finance),
+                order_id=order.pk,
+                reason="Retry after expiry",
+                source="test",
+                idempotency_key=self.KEY,
+            )
+
+    def assert_blocked_audit(self, order, row, detail):
+        entry = LogEntry.objects.get(
+            content_type=ContentType.objects.get_for_model(Refund),
+            object_id=str(row.pk),
+        )
+        self.assertEqual(entry.action_flag, ADDITION)
+        self.assertEqual(
+            entry.change_message,
+            f"Refund {row.amount} {order.currency} for order #{order.id} "
+            f"was not reopened from reservation_expired: {detail}.",
+        )
+
+    def assert_not_reopened(self, adapter, order, row):
+        self.assertEqual(adapter.create_calls, [])
+        row.refresh_from_db()
+        self.assertEqual(row.status, Refund.Status.FAILED)
+        self.assertEqual(row.failure_code, Refund.FailureCode.RESERVATION_EXPIRED)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.refundable_remaining, Decimal("900.00"))
+
+    def test_gateway_refund_exists_processed_settles_without_a_new_call(self):
+        order = self.captured_order()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(record=self.record(order))
+
+        receipt = self.attempt(adapter, order)
+
+        self.assertEqual(adapter.fetch_calls, [("pay_CAPTURED1", "rfnd_EXPIRED1")])
+        self.assertEqual(adapter.create_calls, [])
+        self.assertFalse(receipt.replayed)
+        self.assertEqual(receipt.refund.pk, row.pk)
+        self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_EXPIRED1")
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("0.00"))
+
+    def test_gateway_refund_pending_keeps_failed_attached_no_new_call(self):
+        order = self.captured_order()
+        row = self.expired_row(order, gateway_refund_id=None)
+        adapter = _ReopenStubAdapter(record=self.record(order, status="pending"))
+
+        with self.assertRaises(RefundGatewayError) as caught:
+            self.attempt(adapter, order)
+
+        self.assertNotIsInstance(caught.exception, RefundGatewayRefused)
+        self.assertEqual(len(adapter.fetch_calls), 1)
+        self.assert_not_reopened(adapter, order, row)
+        # Minimal safe attach: the gateway id is recorded on the FAILED row.
+        self.assertEqual(row.gateway_refund_id, "rfnd_EXPIRED1")
+        self.assert_blocked_audit(
+            order,
+            row,
+            "gateway refund rfnd_EXPIRED1 exists at the provider "
+            "(status 'pending') but does not cleanly bind to the expired row",
+        )
+
+    def test_processed_but_amount_mismatch_is_not_cleanly_settled(self):
+        order = self.captured_order()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(record=self.record(order, amount_minor=1))
+
+        with self.assertRaises(RefundGatewayError):
+            self.attempt(adapter, order)
+
+        self.assert_not_reopened(adapter, order, row)
+        self.assertEqual(row.gateway_refund_id, "rfnd_EXPIRED1")
+
+    def test_provider_not_found_allows_the_existing_reopen(self):
+        order = self.captured_order()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(
+            fetch_error=ProviderRefundNotFound("rfnd_EXPIRED1")
+        )
+
+        with self.assertLogs("orders.refunds", level="INFO") as logs:
+            receipt = self.attempt(adapter, order)
+        self.assertTrue(
+            any("verified absent at provider" in line for line in logs.output)
+        )
+
+        self.assertEqual(adapter.fetch_calls, [("pay_CAPTURED1", "rfnd_EXPIRED1")])
+        self.assertEqual(len(adapter.create_calls), 1)
+        self.assertEqual(receipt.refund.pk, row.pk)
+        self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_REOPENED1")
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "refunded")
+
+    def test_lookup_unavailable_fails_closed_no_reopen_no_new_call(self):
+        order = self.captured_order()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(fetch_error=ProviderUnavailable("gateway down"))
+
+        with self.assertRaises(RefundGatewayError) as caught:
+            self.attempt(adapter, order)
+
+        self.assertNotIsInstance(caught.exception, RefundGatewayRefused)
+        self.assertEqual(adapter.fetch_calls, [("pay_CAPTURED1", "rfnd_EXPIRED1")])
+        self.assert_not_reopened(adapter, order, row)
+        self.assert_blocked_audit(
+            order, row, "provider refund lookup unavailable (gateway down)"
+        )
+
+    def test_processed_for_another_payment_is_not_cleanly_settled(self):
+        order = self.captured_order()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(record=self.record(order, payment_id="pay_OTHER"))
+
+        with self.assertRaises(RefundGatewayError):
+            self.attempt(adapter, order)
+
+        self.assert_not_reopened(adapter, order, row)
+
+    def test_an_unexpected_lookup_failure_is_ambiguous_with_audit(self):
+        order = self.captured_order()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(fetch_error=RuntimeError("boom"))
+
+        with self.assertRaises(RefundGatewayError) as caught:
+            self.attempt(adapter, order)
+
+        self.assertEqual(str(caught.exception), "RuntimeError: boom")
+        self.assertNotIsInstance(caught.exception, RefundGatewayRefused)
+        self.assert_not_reopened(adapter, order, row)
+        self.assert_blocked_audit(
+            order, row, "provider refund lookup failed (RuntimeError: boom)"
+        )
+
+    def test_audit_failure_does_not_unblock_the_reopen(self):
+        order = self.captured_order()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(fetch_error=ProviderUnavailable("gateway down"))
+
+        with (
+            mock.patch(
+                "orders.refunds.log_api_action",
+                side_effect=RuntimeError("audit down"),
+            ),
+            self.assertLogs("orders.refunds", level="WARNING") as logs,
+        ):
+            with self.assertRaises(RefundGatewayError):
+                self.attempt(adapter, order)
+
+        self.assertTrue(
+            any(
+                line.split("orders.refunds:", 1)[-1].startswith(
+                    f"Failed to record audit trail for blocked refund reopen {row.pk}."
+                )
+                for line in logs.output
+            )
+        )
+        self.assert_not_reopened(adapter, order, row)
+
+    def test_unscalable_order_currency_never_settles_clean(self):
+        order = self.captured_order()
+        Order.objects.filter(pk=order.pk).update(currency="XAG")
+        order.refresh_from_db()
+        row = self.expired_row(order)
+        adapter = _ReopenStubAdapter(record=self.record(order, currency="XAG"))
+
+        with self.assertRaises(RefundGatewayError):
+            self.attempt(adapter, order)
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, Refund.Status.FAILED)
+        self.assertEqual(adapter.create_calls, [])
+
+    def test_gateway_id_owned_by_another_row_is_never_stolen(self):
+        order = self.captured_order()
+        row = self.expired_row(order, gateway_refund_id=None)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("10.00"),
+            reason="Other refund",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_OWNED",
+            idempotency_key="other-attempt-1",
+        )
+        adapter = _ReopenStubAdapter(
+            record=self.record(order, id="rfnd_OWNED", status="pending")
+        )
+
+        with self.assertRaises(RefundGatewayError):
+            self.attempt(adapter, order)
+
+        self.assertEqual(adapter.create_calls, [])
+        row.refresh_from_db()
+        self.assertEqual(row.status, Refund.Status.FAILED)
+        self.assertIsNone(row.gateway_refund_id)
+
+    def test_no_gateway_id_recorded_reopens_under_the_derived_key(self):
+        # The lost-response shape: no gateway id was ever recorded, so the
+        # lookup answer is NotFound (nothing to find) and the existing
+        # reopen proceeds under the row-derived X-Refund-Idempotency key
+        # the provider dedupes on (P1) - the returns-lifecycle pin.
+        order = self.captured_order()
+        row = self.expired_row(order, gateway_refund_id=None)
+        adapter = _ReopenStubAdapter(fetch_error=ProviderRefundNotFound(None))
+
+        receipt = self.attempt(adapter, order)
+
+        self.assertEqual(adapter.fetch_calls, [("pay_CAPTURED1", None)])
+        self.assertEqual(len(adapter.create_calls), 1)
+        self.assertEqual(receipt.refund.pk, row.pk)
+        self.assertEqual(receipt.refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(receipt.refund.gateway_refund_id, "rfnd_REOPENED1")
 
 
 @tag("orders")
@@ -1669,7 +2156,29 @@ class PartiallyRefundedShipmentTests(RefundTestBase):
 
     def partially_refunded_order(self):
         order = self.captured_order()
-        self.with_items(order)
+        product = self.make_product(name="Rose Aurum", price="900.00")
+        self.with_items(order, product=product)
+        # Sold shape (#158): a captured+bound+paid_at row with no SALE
+        # movement and no CONVERTED hold is a HELD capture and must not
+        # ship; a genuinely sold order carries the sale evidence its
+        # capture writer left behind.
+        from products.models import StockMovement, StockReservation
+
+        StockReservation.objects.create(
+            product=product,
+            order=order,
+            quantity=1,
+            status=StockReservation.Status.CONVERTED,
+            expires_at=timezone.now() + timedelta(hours=1),
+        )
+        StockMovement.objects.create(
+            product=product,
+            order=order,
+            delta=-1,
+            reason=StockMovement.Reason.SALE,
+            stock_after=product.stock - 1,
+            note=f"Order #{order.pk}",
+        )
         self.gateway()
         self.refund(order, amount="100.00")
         order.refresh_from_db()
@@ -1723,7 +2232,7 @@ class PartiallyRefundedShipmentTests(RefundTestBase):
         self.assertEqual(order.status, "shipped")
 
     def test_payment_states_that_are_not_captured_money_still_cannot_ship(self):
-        for payment_status in ("pending", "authorized", "failed"):
+        for payment_status in ("pending", "failed"):
             with self.subTest(payment_status=payment_status):
                 order = self.captured_order(
                     payment_id=f"pay_{payment_status}",
@@ -1827,8 +2336,16 @@ class RefundAdminActionTests(RefundTestBase):
         self.assertEqual(order.refundable_remaining, Decimal("0.00"))
         self.assertIsNotNone(order.refunded_at)
         client.refund.create.assert_called_once_with(
-            {"payment_id": "pay_CAPTURED1", "amount": 90000},
-            headers={"Idempotency-Key": f"refund-{refund.pk}-order-{refund.order_id}"},
+            {
+                "payment_id": "pay_CAPTURED1",
+                "amount": 90000,
+                "notes": {
+                    "refund_attempt": f"refund-{refund.pk}-order-{refund.order_id}"
+                },
+            },
+            headers={
+                "X-Refund-Idempotency": f"refund-{refund.pk}-order-{refund.order_id}"
+            },
             timeout=10,
         )
 

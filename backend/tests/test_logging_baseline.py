@@ -15,6 +15,7 @@ from common.testing import (
 )
 from orders.models import Order
 from orders.views import checkout as checkout_views
+from products.models import Product
 
 
 class LogLevelEnvTests(SimpleTestCase):
@@ -190,8 +191,8 @@ class VerifyPaymentLogTests(ApiTestCase):
         self.razorpay_mock()
         self._start_payment(order_id)
         self.product.refresh_from_db()
-        self.product.stock = 0
-        self.product.save(update_fields=["stock"])
+        Product.objects.filter(pk=self.product.pk).update(stock=0)
+        self.product.variants.update(stock=0)
         with self.assertLogs("orders.views", level="INFO") as logs:
             res = self._verify(order_id)
         self.assertEqual(res.status_code, 409, res.data)
@@ -283,16 +284,18 @@ class NoSecretsInLogTests(ApiTestCase):
         product = self.make_product(stock=10)
         self.seed_session_cart([(product, 2)])
 
-        first = self.checkout()
+        first = self.checkout(idempotency_key="logging-baseline-first")
         self.assertEqual(first.status_code, 201, first.data)
         order_id = first.data["id"]
 
+        # A same-key replay is the storefront retry shape now that the
+        # HTTP entry requires the key (#122 C3); it logs on the keyed path.
         with self.assertLogs("orders.views", level="INFO") as logs:
-            replay = self.checkout()
+            replay = self.checkout(idempotency_key="logging-baseline-first")
 
         self.assertEqual(replay.status_code, 200, replay.data)
         output = "\n".join(logs.output)
-        self.assertIn("Checkout dedup", output)
+        self.assertIn("Checkout idempotency", output)
         self.assertNotIn(user.username, output)
         self.assertIn(str(order_id), output)
 
@@ -301,7 +304,7 @@ class NoSecretsInLogTests(ApiTestCase):
                 "/api/orders/checkout/",
                 self.checkout_payload(),
                 format="json",
-                HTTP_IDEMPOTENCY_KEY="logging-baseline-key",
+                HTTP_IDEMPOTENCY_KEY="logging-baseline-first",
             )
 
         self.assertEqual(keyed.status_code, 200, keyed.data)

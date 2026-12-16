@@ -5,6 +5,7 @@ shipping configured at all" quotes zero. Inside a method the most specific
 rate wins, across methods the cheapest does.
 """
 
+import logging
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -13,7 +14,10 @@ from django.db.models import Q
 
 from common.money import quantize_money
 
-from .models import ShippingMethod, ShippingRate
+from .models import ShippingMethod, ShippingProvider, ShippingRate
+from .provider import ShippingProviderUnavailable, get_shipping_adapters
+
+logger = logging.getLogger("shipping.pricing")
 
 # Distinct public messages so a refusal names which question was wrong.
 UNKNOWN_METHOD_MESSAGE = "The selected shipping method is not available"
@@ -122,7 +126,7 @@ def _method_rank(rate):
 
 def _best_rate_per_method(rates):
     """One rate per method: each method's own ``_rate_rank`` winner."""
-    winners = {}
+    winners: dict[int, ShippingRate] = {}
     for rate in rates:
         current = winners.get(rate.method_id)
         if current is None or _rate_rank(rate) < _rate_rank(current):
@@ -202,6 +206,72 @@ def quote_shipping(
         min(_best_rate_per_method(rates).values(), key=_method_rank),
         merchandise_total,
     )
+
+
+def adapter_shipping_amount(*, postal_code, weight_grams, cod=False):
+    """An enabled carrier adapter's quote for this parcel, or None.
+
+    The checkout hybrid (F2): the first enabled adapter that can service
+    the pincode prices the delivery; any refusal, unserviceability or
+    carrier outage answers None so the caller keeps the static DB rate --
+    checkout never fails for a shipping quote. With no adapter enabled
+    this is a strict no-op, keeping the default path byte-identical.
+    """
+    for adapter in get_shipping_adapters():
+        # Parity with the booking hook: an adapter with no active provider
+        # row can never book, so its quote must never price an order.
+        code = getattr(adapter, "code", None)
+        if (
+            not code
+            or not ShippingProvider.objects.filter(code=code, is_active=True).exists()
+        ):
+            logger.info(
+                "Shipping adapter %r has no active provider row; static rate stands",
+                code,
+            )
+            continue
+        try:
+            serviceability = adapter.check_serviceability(
+                postal_code, weight_grams, cod=cod
+            )
+            if not serviceability.serviceable:
+                logger.info(
+                    "Shipping adapter %r cannot service %s; static rate stands",
+                    getattr(adapter, "code", None),
+                    postal_code,
+                )
+                continue
+            if cod and not serviceability.cod_available:
+                logger.info(
+                    "Shipping adapter %r offers no COD for %s; static rate stands",
+                    getattr(adapter, "code", None),
+                    postal_code,
+                )
+                continue
+            quote = adapter.quote(postal_code, weight_grams, cod=cod)
+            # Quantized inside the try: a garbage price from a misbehaving
+            # adapter falls back to the static rate, never a 500 here.
+            # quantize() accepts NaN silently, so finiteness is checked too.
+            amount = quantize_money(quote.price)
+            if not amount.is_finite():
+                raise ValueError(f"adapter returned non-finite price {quote.price!r}")
+            return amount
+        except ShippingProviderUnavailable:
+            logger.warning(
+                "Shipping adapter %r unreachable for %s; static rate stands",
+                getattr(adapter, "code", None),
+                postal_code,
+                exc_info=True,
+            )
+            continue
+        except Exception:
+            logger.exception(
+                "Shipping adapter %r failed to quote %s; static rate stands",
+                getattr(adapter, "code", None),
+                postal_code,
+            )
+            continue
+    return None
 
 
 def shipping_options(*, region, postal_code):

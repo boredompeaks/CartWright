@@ -1,6 +1,12 @@
-from django.db import transaction
+from django.db import IntegrityError, transaction
+from django.db.models import F
 from django.views.decorators.csrf import ensure_csrf_cookie
-from rest_framework import status
+from drf_spectacular.utils import (
+    extend_schema,
+    extend_schema_view,
+    inline_serializer,
+)
+from rest_framework import serializers, status
 from rest_framework.decorators import (
     api_view,
     permission_classes,
@@ -11,8 +17,9 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 
+from config.openapi import ERROR_ENVELOPE_REF
 from orders.views.checkout import validate_redeemable_coupon
-from products.models import products
+from products.models import Product, ProductVariant
 
 from .models import Cart, CartItem
 from .serializers import CartSerializer
@@ -32,6 +39,61 @@ class CartMutationRateThrottle(ScopedRateThrottle):
         return super().allow_request(request, view)
 
 
+def _product_not_found():
+    """The one uniform 404: unknown, delisted, foreign or retired all read alike."""
+    return Response({"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND)
+
+
+def _resolve_cart_variant(product, variant_id):
+    """The variant a cart line buys, or ``(None, refusal)``.
+
+    #108/#130 slice E, mirroring checkout's ``_cart_line_variant_unavailable``:
+    a named variant must exist, belong to this product and be active —
+    missing/foreign/retired all answer the uniform product 404. An
+    omitted variant stores NO variant (a legacy line): checkout resolves
+    it to the sole active variant when one exists and refuses it
+    otherwise, which keeps a legacy cart's identity legacy until then.
+    """
+    if variant_id is None or variant_id == "":
+        return None, None
+    try:
+        variant = ProductVariant.objects.get(id=variant_id)
+    except (ProductVariant.DoesNotExist, ValueError, TypeError):
+        return None, _product_not_found()
+    if variant.product_id != product.id or not variant.is_active:
+        return None, _product_not_found()
+    return variant, None
+
+
+def _line_variant_unavailable(product, variant):
+    """The uniform 404 for a variant checkout would refuse on this line.
+
+    task: PR174-delta2
+    A re-add or quantity-only PATCH keeps the line's variant, so one retired
+    after the add must be refused here exactly as checkout refuses it
+    (``_cart_line_variant_unavailable``) instead of reporting success.
+    """
+    if variant is None:
+        return None
+    if variant.product_id != product.id or not variant.is_active:
+        return _product_not_found()
+    return None
+
+
+def _cart_available(product, variant):
+    """Advisory on-hand for a cart gate, per bought variant.
+
+    A variant line gates on that variant's own stock — never the
+    product aggregate, so a stocked sibling cannot wave a sold-out
+    variant into the cart. Live holds and ``safety_stock`` stay out:
+    the cart gate is advisory raw on-hand exactly as pre-flip, and the
+    checkout lock enforces canonical ATS (net of holds and safety).
+    """
+    if variant is not None:
+        return variant.stock
+    return product.sellable_stock()
+
+
 def _object_body(data):
     """The write body as a dict, or ``{}`` when it is not a JSON object.
 
@@ -44,6 +106,40 @@ def _object_body(data):
 # This GET is the SPA's boot call (the header cart badge runs it on page load),
 # so it issues the csrftoken cookie before the first gated mutation; enforcement
 # itself lives in common.authentication.SessionCartCSRFAuthentication.
+_CART_ADD_REQUEST = inline_serializer(
+    name="CartAddRequest",
+    fields={
+        "product_id": serializers.IntegerField(),
+        "quantity": serializers.IntegerField(required=False, min_value=1),
+        "variant_id": serializers.IntegerField(required=False, allow_null=True),
+    },
+)
+_CART_ITEM_PATCH_REQUEST = inline_serializer(
+    name="CartItemPatchRequest",
+    fields={
+        "quantity": serializers.IntegerField(min_value=1),
+        "variant_id": serializers.IntegerField(required=False, allow_null=True),
+    },
+)
+_CART_COUPON_REQUEST = inline_serializer(
+    name="CartCouponRequest",
+    fields={
+        "code": serializers.CharField(),
+    },
+)
+
+
+@extend_schema_view(
+    get=extend_schema(responses={200: CartSerializer}),
+    post=extend_schema(
+        request=_CART_ADD_REQUEST,
+        responses={
+            201: CartSerializer,
+            400: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+)
 @api_view(["GET", "POST"])
 # Public: the guest cart is session-scoped, not account-scoped.
 @permission_classes([AllowAny])
@@ -72,9 +168,9 @@ def cart_detail(request):
             )
 
         try:
-            product = products.objects.get(id=product_id)
+            product = Product.objects.get(id=product_id)
 
-        except (products.DoesNotExist, ValueError, TypeError):
+        except (Product.DoesNotExist, ValueError, TypeError):
             # ValueError/TypeError: non-numeric product_id must 404, not 500
             return Response(
                 {"error": "Product not found"}, status=status.HTTP_404_NOT_FOUND
@@ -103,32 +199,180 @@ def cart_detail(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # #108/#130 slice E: the line may name a variant; an omitted one
+        # resolves to the sole active variant. Unknown/foreign/retired
+        # variants answer the uniform product 404.
+        variant_id = body.get("variant_id")
+        explicit_variant = variant_id not in (None, "")
+        variant, refusal = _resolve_cart_variant(product, variant_id)
+        if refusal is not None:
+            return refusal
+
         # Advisory only: the summed re-check at payment time is the authority.
-        if quantity > product.stock:
+        if quantity > _cart_available(product, variant):
             return Response(
                 {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
             )
 
-        cart_item, created = CartItem.objects.get_or_create(
-            cart=cart, product=product, defaults={"quantity": quantity}
-        )
+        # One line per (product, variant): an exact variant merges into its
+        # line, a legacy line adopts an explicit variant, and a
+        # variant-less re-add merges into its legacy line or the sole
+        # existing line; any other variant mints its own line.
+        lines = CartItem.objects.filter(cart=cart, product=product)
+        cart_item = None
+        quantity_applied = False  # PR198-delta2: adoption already added qty.
+        if explicit_variant:
+            cart_item = lines.filter(variant=variant).first()
+            if cart_item is None:
+                cart_item = lines.filter(variant__isnull=True).first()
+            if cart_item is not None and cart_item.variant_id is None:
+                if cart_item.quantity + quantity > _cart_available(product, variant):
+                    return Response(
+                        {"error": "Not enough stock"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                # PR198-delta3: locked qty gates F() (+delta2 one UPDATE, no torn read).
+                try:
+                    with transaction.atomic():
+                        locked = (
+                            lines.select_for_update()
+                            .filter(pk=cart_item.pk, variant__isnull=True)
+                            .first()
+                        )
+                        if (
+                            locked is not None
+                            and locked.quantity + quantity
+                            > _cart_available(product, variant)
+                        ):
+                            return Response(
+                                {"error": "Not enough stock"},
+                                status=status.HTTP_400_BAD_REQUEST,
+                            )
+                        adopted = locked is not None and bool(
+                            lines.filter(pk=locked.pk, variant__isnull=True).update(
+                                variant=variant, quantity=F("quantity") + quantity
+                            )
+                        )
+                        if adopted:
+                            cart_item.quantity = locked.quantity + quantity
+                            cart_item.variant = variant
+                except IntegrityError:
+                    adopted = False
+                if not adopted:
+                    cart_item = None
+                else:
+                    quantity_applied = True
+        else:
+            cart_item = lines.filter(variant__isnull=True).first()
+            if cart_item is None and lines.count() == 1:
+                cart_item = lines.first()
+            if cart_item is None and lines.exists():
+                return Response(
+                    {"error": "variant_id is required"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        created = cart_item is None
+        if created:
+            try:
+                with transaction.atomic():
+                    cart_item = CartItem.objects.create(
+                        cart=cart,
+                        product=product,
+                        variant=variant,
+                        quantity=quantity,
+                    )
+            except IntegrityError:
+                created = False
+                cart_item = CartItem.objects.get(
+                    cart=cart, product=product, variant=variant
+                )
 
         if not created:
-            new_quantity = cart_item.quantity + quantity
+            gate_variant = variant if explicit_variant else cart_item.variant
+            refusal = _line_variant_unavailable(product, gate_variant)
+            if refusal is not None:
+                return refusal
+            # PR198-delta3: adoption already folded qty into the locked row.
+            new_quantity = (
+                cart_item.quantity
+                if quantity_applied
+                else cart_item.quantity + quantity
+            )
 
-            if new_quantity > product.stock:
+            if new_quantity > _cart_available(product, gate_variant):
                 return Response(
                     {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
                 )
 
             cart_item.quantity = new_quantity
-            cart_item.save()
+            if explicit_variant:
+                cart_item.variant = variant
+            if not quantity_applied:
+                # PR198-delta4: locked row alone gates/merges; a retargeted
+                # explicit line falls through to create/refetch below.
+                while True:
+                    with transaction.atomic():
+                        locked = (
+                            CartItem.objects.select_for_update()
+                            .filter(pk=cart_item.pk)
+                            .first()
+                        )
+                        if locked is None:
+                            cart_item.save()
+                            break
+                        if explicit_variant and locked.variant_id != variant.id:
+                            pass
+                        else:
+                            locked_variant = locked.variant
+                            refusal = _line_variant_unavailable(product, locked_variant)
+                            if refusal is not None:
+                                return refusal
+                            if locked.quantity + quantity > _cart_available(
+                                product, locked_variant
+                            ):
+                                return Response(
+                                    {"error": "Not enough stock"},
+                                    status=status.HTTP_400_BAD_REQUEST,
+                                )
+                            CartItem.objects.filter(pk=locked.pk).update(
+                                quantity=F("quantity") + quantity
+                            )
+                            break
+                    refusal = _line_variant_unavailable(product, variant)
+                    if refusal is not None:
+                        return refusal
+                    try:
+                        with transaction.atomic():
+                            CartItem.objects.create(
+                                cart=cart,
+                                product=product,
+                                variant=variant,
+                                quantity=quantity,
+                            )
+                    except IntegrityError:
+                        cart_item = CartItem.objects.get(
+                            cart=cart, product=product, variant=variant
+                        )
+                        cart_item.quantity += quantity
+                    else:
+                        break
 
         serializer = CartSerializer(cart)
 
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
+@extend_schema_view(
+    patch=extend_schema(
+        request=_CART_ITEM_PATCH_REQUEST,
+        responses={
+            200: CartSerializer,
+            400: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+    delete=extend_schema(responses={200: CartSerializer, 404: ERROR_ENVELOPE_REF}),
+)
 @api_view(["PATCH", "DELETE"])
 # Public: the guest cart is session-scoped, not account-scoped.
 @permission_classes([AllowAny])
@@ -151,7 +395,8 @@ def cart_item_detail(request, item_id):
         )
 
     if request.method == "PATCH":
-        quantity = _object_body(request.data).get("quantity")
+        body = _object_body(request.data)
+        quantity = body.get("quantity")
 
         if quantity is None:
             return Response(
@@ -173,14 +418,54 @@ def cart_item_detail(request, item_id):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        # #108/#130 slice E: a PATCH may re-target the line at another
+        # variant of the same product (validated exactly like the add
+        # path); an absent or blank key keeps the line's current variant.
+        # Blank (""/None) names no variant, exactly as POST treats it
+        # (its ``explicit_variant`` check): only a named variant
+        # re-targets, so a blank never silently clears attribution to a
+        # legacy line.
+        if body.get("variant_id") not in (None, ""):
+            variant, refusal = _resolve_cart_variant(
+                cart_item.product, body.get("variant_id")
+            )
+            if refusal is not None:
+                return refusal
+        else:
+            variant = cart_item.variant
+
+        refusal = _line_variant_unavailable(cart_item.product, variant)
+        if refusal is not None:
+            return refusal
+
+        if (
+            CartItem.objects.filter(
+                cart=cart, product=cart_item.product, variant=variant
+            )
+            .exclude(pk=cart_item.pk)
+            .exists()
+        ):
+            return Response(
+                {"error": "Product already in cart with a different variant"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         # Advisory like the add path: payment's summed re-check is the authority.
-        if quantity > cart_item.product.stock:
+        if quantity > _cart_available(cart_item.product, variant):
             return Response(
                 {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
             )
 
         cart_item.quantity = quantity
-        cart_item.save()
+        cart_item.variant = variant
+        try:  # PR198-delta1: a lost retarget race reads as the sequential 400 above.
+            with transaction.atomic():
+                cart_item.save()
+        except IntegrityError:
+            return Response(
+                {"error": "Product already in cart with a different variant"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         serializer = CartSerializer(cart_item.cart)
 
@@ -196,6 +481,17 @@ def cart_item_detail(request, item_id):
         return Response(serializer.data, status=status.HTTP_200_OK)
 
 
+@extend_schema_view(
+    post=extend_schema(
+        request=_CART_COUPON_REQUEST,
+        responses={
+            200: CartSerializer,
+            400: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+    delete=extend_schema(responses={200: CartSerializer, 404: ERROR_ENVELOPE_REF}),
+)
 @api_view(["POST", "DELETE"])
 # Public: the coupon rides the session cart a guest owns.
 @permission_classes([AllowAny])

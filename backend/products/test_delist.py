@@ -9,7 +9,7 @@ from common.roles import ROLE_CATALOGUE, ROLE_INVENTORY
 from common.testing import ApiTestCase
 from orders.models import Order, OrderItem
 from products.admin import ProductAdmin
-from products.models import StockMovement, StockReservation, products
+from products.models import Product, StockMovement, StockReservation
 
 ADMIN_PASSWORD = "S3cure-Passphrase!"
 
@@ -28,7 +28,7 @@ def role_staff(role, username):
 def make_delisted_product(**overrides):
     overrides.setdefault("name", "Recalled Amber")
     overrides["is_active"] = False
-    return products.objects.create(
+    return Product.objects.create(
         description="A fragrance with amber and vanilla notes.",
         price="499.99",
         size=50,
@@ -43,7 +43,7 @@ class DelistSchemaTests(ApiTestCase):
     def test_field_default_is_pinned_true(self):
         # Hand-written literal, never derived from the fixture: a default of False would silently
         # delist every row a migration touches.
-        self.assertIs(products._meta.get_field("is_active").default, True)
+        self.assertIs(Product._meta.get_field("is_active").default, True)
 
     def test_new_products_are_on_sale_by_default(self):
         product = self.make_product()
@@ -131,7 +131,7 @@ class DelistCheckoutRefusalTests(ApiTestCase):
         self.seed_session_cart([(self.product, 2)])
 
     def _delist(self, product):
-        products.objects.filter(pk=product.pk).update(is_active=False)
+        Product.objects.filter(pk=product.pk).update(is_active=False)
 
     def test_checkout_with_delisted_line_is_refused_naming_it(self):
         self._delist(self.product)
@@ -168,7 +168,7 @@ class DelistCheckoutRefusalTests(ApiTestCase):
         self._delist(self.product)
         refused = self.checkout()
         self.assertEqual(refused.status_code, 400, refused.data)
-        products.objects.filter(pk=self.product.pk).update(is_active=True)
+        Product.objects.filter(pk=self.product.pk).update(is_active=True)
         res = self.checkout()
         self.assertEqual(res.status_code, 201, res.data)
 
@@ -219,7 +219,7 @@ class DelistAdminActionTests(ApiTestCase):
 
     def _run_action(self, action, product):
         return self.client.post(
-            "/admin/products/products/",
+            "/admin/products/product/",
             {
                 "action": action,
                 "_selected_action": [str(product.id)],
@@ -274,7 +274,7 @@ class DelistAdminActionTests(ApiTestCase):
         # The staff surface is the ONE place a delisted row is visible; without it there would be no
         # way to relist.
         self._run_action("delist_products", self.product)
-        res = self.client.get("/admin/products/products/")
+        res = self.client.get("/admin/products/product/")
         self.assertEqual(res.status_code, 200)
         self.assertContains(res, "Plain Oud")
         self.assertContains(res, "On sale")
@@ -306,7 +306,7 @@ class DelistAdminCapabilityGateTests(ApiTestCase):
         product = self.make_product(name="Gate Rose")
         selected = {"_selected_action": [str(product.id)], "select_across": "0"}
         first = self.client.post(
-            "/admin/products/products/",
+            "/admin/products/product/",
             {"action": "delist_products", **selected},
             follow=True,
         )
@@ -315,7 +315,7 @@ class DelistAdminCapabilityGateTests(ApiTestCase):
         product.refresh_from_db()
         self.assertIs(product.is_active, True)
         second = self.client.post(
-            "/admin/products/products/",
+            "/admin/products/product/",
             {"action": "delist_products", "confirm": "yes", **selected},
             follow=True,
         )
@@ -347,7 +347,7 @@ class DelistAdminCapabilityGateTests(ApiTestCase):
 
     def _post_action(self, action, product):
         return self.client.post(
-            "/admin/products/products/",
+            "/admin/products/product/",
             {
                 "action": action,
                 "_selected_action": [str(product.id)],
@@ -390,7 +390,7 @@ class DelistWritePathScopeTests(ApiTestCase):
                 res = client.delete(f"/api/products/{self.delisted.slug}/")
                 self.assertEqual(res.status_code, 403, res.data)
                 self.assertEqual(res.data["error"], "Administrator access is required.")
-        self.assertTrue(products.objects.filter(pk=self.delisted.pk).exists())
+        self.assertTrue(Product.objects.filter(pk=self.delisted.pk).exists())
 
     def test_unprivileged_writes_cannot_tell_delisted_from_never_existed(self):
         payloads = {
@@ -421,7 +421,7 @@ class DelistWritePathScopeTests(ApiTestCase):
                     self.assertEqual(delisted.status_code, 403, delisted.data)
                     self.assertEqual(unknown.status_code, 403, unknown.data)
                     self.assertEqual(delisted.content, unknown.content)
-        self.assertTrue(products.objects.filter(pk=self.delisted.pk).exists())
+        self.assertTrue(Product.objects.filter(pk=self.delisted.pk).exists())
 
     def test_privileged_patch_addresses_delisted_row_for_the_price_fix(self):
         # The write path addresses the off-sale row on purpose (delist -> fix the price -> relist), and
@@ -434,7 +434,11 @@ class DelistWritePathScopeTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.delisted.refresh_from_db()
+        # This fixture is a variant-less legacy product, so the price
+        # fix writes the legacy column (variant products route it to
+        # the sole variant instead — see ProductWritePermissionTests).
         self.assertEqual(self.delisted.price, Decimal("399.99"))
+        self.assertEqual(res.data["price"], "399.99")
         self.assertIs(self.delisted.is_active, False)
 
     def test_privileged_put_addresses_delisted_row(self):
@@ -453,6 +457,7 @@ class DelistWritePathScopeTests(ApiTestCase):
         self.assertEqual(res.status_code, 200, res.data)
         self.delisted.refresh_from_db()
         self.assertEqual(self.delisted.price, Decimal("299.99"))
+        self.assertEqual(res.data["price"], "299.99")
         self.assertIs(self.delisted.is_active, False)
 
     def test_privileged_delete_of_delisted_row_is_204_by_design(self):
@@ -461,4 +466,4 @@ class DelistWritePathScopeTests(ApiTestCase):
         client = self._client_for(self.staff)
         res = client.delete(f"/api/products/{self.delisted.slug}/")
         self.assertEqual(res.status_code, 204, res.data)
-        self.assertFalse(products.objects.filter(pk=self.delisted.pk).exists())
+        self.assertFalse(Product.objects.filter(pk=self.delisted.pk).exists())

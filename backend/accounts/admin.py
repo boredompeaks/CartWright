@@ -412,30 +412,32 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         desired = set(form.cleaned_data["staff_roles"])
         held = {g for g in obj.groups.all() if g.name in STAFF_ROLES}
         self._refuse_restricted_roles(request, held ^ desired)
+        if held != desired:
+            # #186: record the structured twin BEFORE the per-direction
+            # log_change rows, so the generic admin mirror (common.admin)
+            # sees it and does not add a second page row for this change.
+            # The changeform view wraps this save in an atomic block, so
+            # the event commits with the membership or rolls back with it.
+            log_mutation(
+                request,
+                obj,
+                AuditEvent.EventType.STAFF_ROLES_UPDATED,
+                "staff_roles_updated",
+                AuditEvent.Source.ADMIN,
+                changes=[
+                    (
+                        "staff_roles",
+                        sorted(group.name for group in held),
+                        sorted(group.name for group in desired),
+                    )
+                ],
+            )
         for group in sorted(held - desired, key=lambda g: g.name):
             obj.groups.remove(group)
             self.log_change(request, obj, f'Removed role "{group.name}".')
         for group in sorted(desired - held, key=lambda g: g.name):
             obj.groups.add(group)
             self.log_change(request, obj, f'Added role "{group.name}".')
-        if held == desired:
-            return
-        # The changeform view wraps this save in an atomic block, so the event
-        # commits with the membership or rolls back with it.
-        log_mutation(
-            request,
-            obj,
-            AuditEvent.EventType.STAFF_ROLES_UPDATED,
-            "staff_roles_updated",
-            AuditEvent.Source.ADMIN,
-            changes=[
-                (
-                    "staff_roles",
-                    sorted(group.name for group in held),
-                    sorted(group.name for group in desired),
-                )
-            ],
-        )
 
     def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
         # The seam of the shipped view flow, entered before the form is

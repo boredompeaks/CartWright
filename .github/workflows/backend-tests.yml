@@ -9,7 +9,7 @@ name: backend-tests
 
 on:
   push:
-    branches: [spec-comp, feat/add-frontend, master]
+    branches: [spec-comp, feat/add-frontend, master, integration, main]
     # Deployment wiring and scripts are part of the backend's production path:
     # deploy.yml triggers on THIS workflow's completion, so a commit that only
     # touches them could otherwise never be released. The named .sh entries are
@@ -26,7 +26,7 @@ on:
       - ".github/workflows/backend-tests.yml"
       - ".github/workflows/deploy.yml"
   pull_request:
-    branches: [spec-comp, feat/add-frontend, master]
+    branches: [spec-comp, feat/add-frontend, master, integration, main]
     # Ruleset 25129526 requires the `postgres` and `lint` contexts on every PR,
     # but rulesets cannot express path-conditional checks and a paths filter
     # meant a frontend-only PR started no run, blocking it on contexts that
@@ -75,7 +75,7 @@ jobs:
         # Exact tag, not `latest` or a floating minor: the certified baseline
         # was measured on this version, and a silent bump can change failures
         # without a commit, making the baseline untrustworthy.
-        image: postgres:17.12-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        image: postgres:17.12-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
         env:
           POSTGRES_DB: cartwright_store
           POSTGRES_USER: cartwright
@@ -200,6 +200,32 @@ jobs:
       - name: Migration drift check
         if: steps.changes.outputs.real == 'true'
         run: python manage.py makemigrations --check --dry-run
+
+      # S11 OpenAPI drift gate: backend/docs/openapi.yaml is committed, so a
+      # view/serializer change that alters the schema without regenerating
+      # the file (or a hand-edit of the file) must fail here, not ship stale.
+      # Regeneration goes to a temp file and `diff` decides: nonzero = fail.
+      # `--validate` also runs, so an invalid regeneration fails on its own.
+      # Determinism: info.title/version come from settings constants and the
+      # repo VERSION file, and no host, timestamp or env value is written
+      # into the document (verified byte-identical across PYTHONHASHSEED
+      # values at S11 -- seed-independence is the proven guarantee).
+      # PYTHONHASHSEED is still pinned because it is fixed at interpreter
+      # startup -- without the pin, any future unordered iteration in the
+      # generator would make the output runner-dependent.
+      - name: OpenAPI drift gate (committed docs/openapi.yaml)
+        if: steps.changes.outputs.real == 'true'
+        env:
+          PYTHONHASHSEED: "0"
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp)"
+          trap 'rm -f "${tmp}"' EXIT
+          python manage.py spectacular --color --validate --file "${tmp}"
+          if ! diff -u docs/openapi.yaml "${tmp}"; then
+            echo "::error::docs/openapi.yaml has drifted from the generator output above. Regenerate it from backend/ with: python manage.py spectacular --color --validate --file docs/openapi.yaml"
+            exit 1
+          fi
 
       # settings.py falls back to SQLite silently, so "the job ran" must not be
       # mistaken for "PG ran".
@@ -496,18 +522,31 @@ jobs:
         if: steps.changes.outputs.real == 'true'
         run: pre-commit run --all-files --show-diff-on-failure
 
-      # Scoped to common/ and orders/state.py - the RBAC capability maps and
-      # the order lifecycle machine, where a wrong value is a security or money
-      # defect - and orders/state.py is also the mutation job's target.
+      # Scoped to common/, orders/state.py and the money-path order modules
+      # (#87) - RBAC maps, lifecycle machine, refunds/webhooks/inventory/
+      # provider/returns/checkout/payment/views and their order-module
+      # neighbours - where a wrong value is a security or money defect;
+      # orders/state.py is also the mutation job's target. orders/admin.py
+      # stays out (see pyproject.toml override note / PR Risks).
       # Paths are on the command line, not a config `files` setting, so CI and a
       # local run cannot disagree: the config carries the RULES, this line the
       # SCOPE, and widening it is a visible diff.
       # The step name is QUOTED because it contains a colon; unquoted it becomes
       # a YAML mapping, the file stops parsing, and GitHub rejects the push so
       # every gate silently stops existing.
-      - name: "mypy (scoped: common/ + orders/state.py)"
+      - name: "mypy (scoped: common/ + money-path orders)"
         if: steps.changes.outputs.real == 'true'
-        run: mypy common/ orders/state.py
+        run: |
+          mypy common/ orders/state.py orders/refunds.py orders/webhooks.py \
+            orders/inventory.py orders/provider.py orders/returns.py \
+            orders/lifecycle.py orders/events.py orders/access.py \
+            orders/maintenance.py orders/tasks.py orders/replay.py \
+            orders/held_auto_refund.py orders/checks.py orders/models.py \
+            orders/serializers.py orders/urls.py orders/views/payment.py \
+            orders/views/checkout.py orders/views/refund.py \
+            orders/views/returns.py orders/views/order.py \
+            orders/views/guest_claim.py orders/views/admin.py \
+            shipping/pricing.py
 
       # Fails on CRITICAL/HIGH only; moderate/low print and never block.
       # pip-audit carries NO severity in any format, so severity is resolved per

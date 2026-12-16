@@ -27,6 +27,7 @@ from common import notifications
 from common.models import AuditEvent, NotificationOutbox
 from common.notifications import UnresolvableNotification
 from common.testing import ApiTestCase
+from ops import alerts
 from orders.models import Order
 
 ALERT_RECIPIENT = "outbox-oncall@example.com"
@@ -60,16 +61,16 @@ def future():
 
 
 def make_order(user=None, total="499.99", **overrides):
-    fields = dict(
-        user=user,
-        full_name="Drain Buyer",
-        phone="9876543210",
-        address="12 Rose Lane",
-        city="Mumbai",
-        state="Maharashtra",
-        pincode="400001",
-        total_amount=Decimal(total),
-    )
+    fields = {
+        "user": user,
+        "full_name": "Drain Buyer",
+        "phone": "9876543210",
+        "address": "12 Rose Lane",
+        "city": "Mumbai",
+        "state": "Maharashtra",
+        "pincode": "400001",
+        "total_amount": Decimal(total),
+    }
     fields.update(overrides)
     order = Order.objects.create(**fields)
     if not order.order_number:
@@ -420,6 +421,111 @@ class OutboxDeadLetterTests(OutboxDrainTestCase):
         self.assertEqual(result.dead, 0)
 
 
+@tag("notifications")
+class DrainTruthfulnessTests(OutboxDrainTestCase):
+    """S1/R1: a lifecycle payload with no order must fail loudly (retry,
+    then DEAD+alert), never stamp SENT with no mail sent."""
+
+    def test_lifecycle_handlers_raise_unresolvable_on_missing_order(self):
+        cases = [
+            (
+                AuditEvent.EventType.ORDER_PAID,
+                "dispatch order.paid: missing order in context",
+            ),
+            (
+                AuditEvent.EventType.ORDER_SHIPPED,
+                "dispatch order.shipped: missing order in context",
+            ),
+            (
+                AuditEvent.EventType.REFUND_SETTLED,
+                "dispatch refund.settled: missing order in context",
+            ),
+        ]
+        for event_type, expected in cases:
+            for context in ({}, {"order": None}):
+                with self.subTest(event_type=event_type, context=context):
+                    handler = notifications.handler_for(event_type)
+                    self.assertIsNotNone(handler)
+                    with self.assertRaises(UnresolvableNotification) as raised:
+                        handler(context)
+                    self.assertEqual(str(raised.exception), expected)
+
+    def test_missing_order_payload_fails_retries_then_sends(self):
+        for index, payload in enumerate(({}, {"order": None})):
+            with self.subTest(payload=payload):
+                order = make_order(self.make_user(f"truth{index}"))
+                row = self.queue(order=order)
+                NotificationOutbox.objects.filter(pk=row.pk).update(payload=payload)
+                result = notifications.drain_notifications()
+                self.assertEqual(
+                    (result.examined, result.sent, result.failed, result.dead),
+                    (1, 0, 1, 0),
+                )
+                row.refresh_from_db()
+                self.assertEqual(row.status, "failed")
+                self.assertEqual(row.attempts, 1)
+                self.assertEqual(
+                    row.last_error,
+                    "UnresolvableNotification: dispatch order.paid: "
+                    "missing order in context",
+                )
+                self.assertEqual(len(mail.outbox), 0)
+                # Retryable, not dead: a repaired payload sends on the next pass.
+                NotificationOutbox.objects.filter(pk=row.pk).update(
+                    payload=notifications.serialize_context({"order": order}),
+                    next_attempt_at=past(),
+                )
+                retry = notifications.drain_notifications()
+                self.assertEqual((retry.sent, retry.failed, retry.dead), (1, 0, 0))
+                row.refresh_from_db()
+                self.assertEqual(row.status, "sent")
+                self.assertEqual(row.attempts, 2)
+                self.assertEqual(len(mail.outbox), 1)
+                self.assertEqual(mail.outbox[0].to, [order.user.email])
+                mail.outbox.clear()
+
+    @override_settings(NOTIFICATION_OUTBOX_MAX_ATTEMPTS=2)
+    def test_missing_order_row_dead_letters_with_alert_after_bound(self):
+        row = self.queue()
+        NotificationOutbox.objects.filter(pk=row.pk).update(payload={})
+        first = notifications.drain_notifications()
+        self.assertEqual((first.sent, first.failed, first.dead), (0, 1, 0))
+        NotificationOutbox.objects.filter(pk=row.pk).update(next_attempt_at=past())
+        with mock.patch.object(alerts, "notify_background_job_failure") as alert:
+            second = notifications.drain_notifications()
+        self.assertEqual((second.sent, second.failed, second.dead), (0, 0, 1))
+        row.refresh_from_db()
+        self.assertEqual(row.status, "dead")
+        self.assertEqual(row.attempts, 2)
+        self.assertEqual(
+            row.last_error,
+            "UnresolvableNotification: dispatch order.paid: missing order in context",
+        )
+        self.assertEqual(len(mail.outbox), 0)
+        self.assertEqual(alert.call_count, 1)
+        alert_text = alert.call_args.args[0]
+        self.assertIn(str(row.pk), alert_text)
+        self.assertIn("missing order in context", alert_text)
+
+    def test_restock_suppression_still_stamps_sent_with_no_mail(self):
+        # Legitimate handler suppression ([] by rule) stays SENT: only the
+        # lifecycle missing-order path is a failure.
+        from products.models import RestockNotification
+
+        buyer = self.make_user("truthrestock")
+        product = self.make_product(name="Restock Truth")
+        preference = RestockNotification.objects.create(
+            user=buyer, product=product, active=False
+        )
+        row = notifications.enqueue("product.back_in_stock", {"preference": preference})
+        self.assertIsNotNone(row)
+        result = notifications.drain_notifications()
+        self.assertEqual((result.sent, result.failed, result.dead), (1, 0, 0))
+        row.refresh_from_db()
+        self.assertEqual(row.status, "sent")
+        self.assertEqual(len(mail.outbox), 0)
+
+
 def _purge_then(context=None, raise_it=None):
     def _resolve(payload):
         NotificationOutbox.objects.all().delete()
@@ -543,10 +649,14 @@ class OutboxClaimLockShapeTests(ApiTestCase):
             locked.add(queryset.model)
             return original(queryset, *args, **kwargs)
 
+        # S1/R1: the fixture needs a real order payload; an empty one now
+        # (correctly) fails instead of stamping SENT with no mail.
         row = NotificationOutbox.objects.create(
             event_type="order.paid",
             dedup_key="lock-shape",
-            payload={},
+            payload=notifications.serialize_context(
+                {"order": make_order(self.make_user("lockshape"))}
+            ),
         )
         with mock.patch.object(QuerySet, "select_for_update", spy):
             notifications.drain_notifications()

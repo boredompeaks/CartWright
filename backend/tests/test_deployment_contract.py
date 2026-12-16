@@ -1,10 +1,15 @@
+import ipaddress
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
+import yaml
 from django.test import SimpleTestCase
 
 from tests.test_settings_security import run_settings_import
@@ -17,6 +22,10 @@ RELEASE = "scripts/release.sh"
 DEPLOY_WORKFLOW = ".github/workflows/deploy.yml"
 FRONTEND_DEPLOY_WORKFLOW = ".github/workflows/frontend-deploy.yml"
 BACKEND_TESTS_WORKFLOW = ".github/workflows/backend-tests.yml"
+FRONTEND_TESTS_WORKFLOW = ".github/workflows/frontend-tests.yml"
+SECRET_SCAN_WORKFLOW = ".github/workflows/secret-scan.yml"
+GHCR_PUBLISH_WORKFLOW = ".github/workflows/ghcr-publish.yml"
+RELEASE_WORKFLOW = ".github/workflows/release.yml"
 RUNBOOK = "backend/docs/deploy-runbook.md"
 
 DEPLOYMENT_FILES = (
@@ -209,7 +218,10 @@ class ComposeOrchestrationTests(SimpleTestCase):
 
     def test_backend_service_builds_the_committed_image(self):
         self.assertIn("context: ./backend", self.code)
-        self.assertIn("image: cartwright-backend:latest", self.code)
+        # PR201-delta1: CARTWRIGHT_IMAGE override form, exact on all 3 app services.
+        self.assertEqual(
+            self.code.count("image: ${CARTWRIGHT_IMAGE:-cartwright-backend:latest}"), 3
+        )
 
     def test_database_service_is_postgres_with_a_pg_isready_healthcheck(self):
         self.assertIn("image: postgres:17-alpine", self.code)
@@ -249,26 +261,29 @@ class ProcfileTests(SimpleTestCase):
     def setUp(self):
         self.lines = code_lines(read(PROCFILE))
 
-    def gunicorn_argv(self, command):
-        tokens = command.split()
-        return tokens[tokens.index("gunicorn") :]
-
     def test_web_line_runs_gunicorn_against_the_wsgi_app(self):
         web = [ln for ln in self.lines if ln.startswith("web:")]
         self.assertEqual(len(web), 1, "expected exactly one web: line")
-        self.assertIn("config.wsgi:application", web[0])
+        # PR285-devin: both entrypoints delegate to the one shared startup
+        # script, which holds the gunicorn argv and binds config.wsgi.
+        self.assertIn("scripts/gunicorn-web.sh", web[0])
         self.assertIn("cd backend", web[0])
+        self.assertIn(
+            "gunicorn config.wsgi:application",
+            read("backend/scripts/gunicorn-web.sh"),
+        )
 
     def test_web_line_matches_the_container_command(self):
         dockerfile = code_lines(read("backend/Dockerfile"))
         cmd = next(ln for ln in dockerfile if ln.startswith("CMD "))
-        argv = self.gunicorn_argv(cmd)
-        argv[-1] = argv[-1].strip('"]')
+        docker_command = json.loads(cmd[len("CMD ") :].strip())[-1]
         web = next(ln for ln in self.lines if ln.startswith("web:"))
+        web_command = web.split(":", 1)[1].strip()
+        self.assertEqual(docker_command, "exec sh scripts/gunicorn-web.sh")
         self.assertEqual(
-            self.gunicorn_argv(web),
-            argv,
-            "the Procfile and the image CMD must stay the same gunicorn command",
+            web_command,
+            "cd backend && " + docker_command,
+            "the Procfile and the image CMD must run the shared startup script",
         )
 
     def test_no_release_line_so_there_is_no_second_migrate_path(self):
@@ -317,8 +332,85 @@ class ReleaseScriptTests(SimpleTestCase):
             self.code.index("manage migrate --noinput"),
         )
 
+    def test_migrate_step_emits_the_pause_writes_warning(self):
+        # task: #121 delta3 - the warning must be emitted (log/echo code line,
+        # not a comment) before migrate in both release scripts; a comment-only
+        # runbook is invisible at migrate time.
+        warning = "PAUSE catalogue/variant-admin writes NOW"
+        self.assertIn(f"log 'WARNING (#121): {warning}", self.code)
+        self.assertLess(
+            self.code.index(f"log 'WARNING (#121): {warning}"),
+            self.code.index("manage migrate --noinput"),
+        )
+        uat = read("scripts/release-uat.sh")
+        self.assertIn(f'echo "WARNING (#121): {warning}', uat)
+        self.assertLess(
+            uat.index(f'echo "WARNING (#121): {warning}'),
+            uat.index("run_manage migrate --noinput"),
+        )
+
+    def test_totp_backfill_runs_after_migrate_fail_loud_in_both_release_scripts(self):
+        # #122 S1/C2: a deploy must never leave legacy plaintext TOTP secrets
+        # readable after migrate. The backfill is a plain management call
+        # between migrate and collectstatic in both release scripts (exact
+        # line, so no `|| true`/`if !` swallowing can hide on it), under
+        # `set -euo pipefail`, so a failure aborts before collectstatic.
+        uat = "\n".join(code_lines(read("scripts/release-uat.sh")))
+        self.assertIn("set -euo pipefail", uat)
+        for code, backfill, migrate, collectstatic in (
+            (
+                self.code,
+                "manage backfill_totp_encryption",
+                "manage migrate --noinput",
+                "manage collectstatic --noinput",
+            ),
+            (
+                uat,
+                "run_manage backfill_totp_encryption",
+                "run_manage migrate --noinput",
+                "run_manage collectstatic --noinput",
+            ),
+        ):
+            with self.subTest(backfill=backfill):
+                lines = [
+                    line.strip()
+                    for line in code.splitlines()
+                    if line.strip().startswith(backfill)
+                ]
+                self.assertEqual(lines, [backfill])
+                self.assertLess(code.index(migrate), code.index(backfill))
+                self.assertLess(code.index(backfill), code.index(collectstatic))
+
     def test_management_commands_run_on_the_released_image(self):
         self.assertIn('compose run --rm -T "$SERVICE" python manage.py', self.code)
+
+    def test_uat_management_commands_use_the_compose_image_override(self):
+        # run_manage must resolve the same image Compose builds: a bare
+        # hardcoded tag diverges whenever CARTWRIGHT_IMAGE is pinned in .env.
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("bash is required to probe the UAT image override")
+        uat = "\n".join(code_lines(read("scripts/release-uat.sh")))
+        match = re.search(r"\$\{CARTWRIGHT_IMAGE:-([^}]*)\}", uat)
+        self.assertIsNotNone(
+            match, "release-uat.sh must use the CARTWRIGHT_IMAGE override"
+        )
+        expansion = match.group(0)
+        base_env = {k: v for k, v in os.environ.items() if k != "CARTWRIGHT_IMAGE"}
+        for env, expected in (
+            ({}, "cartwright-backend:latest"),
+            ({"CARTWRIGHT_IMAGE": "pinned-backend:v9"}, "pinned-backend:v9"),
+        ):
+            with self.subTest(env=env):
+                result = subprocess.run(
+                    [bash, "-c", f'printf %s "{expansion}"'],
+                    capture_output=True,
+                    text=True,
+                    env={**base_env, **env},
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
 
     def test_worker_beat_recreated_before_backend_health_wait(self):
         # /health/ reports degraded while the notification outbox is stale, so
@@ -387,6 +479,19 @@ class DeployWorkflowTests(SimpleTestCase):
         self.assertNotIn("master", default.group(1))
         self.assertTrue(default.group(1).strip())
 
+    def test_release_branch_default_is_the_literal_set_including_main(self):
+        # #122 S5-base (C5): main joins the existing release branches so a
+        # push to main runs the release gate exactly as feat/add-frontend
+        # did; the hand-written literal below is the oracle, never derived
+        # from the workflow under test.
+        default = re.search(r"vars\.DEPLOY_BRANCHES \|\| '([^']*)'", self.code)
+        self.assertIsNotNone(default, "the release branch list must be explicit")
+        self.assertEqual(default.group(1), "spec-comp,feat/add-frontend,main")
+        self.assertEqual(
+            {name.strip() for name in default.group(1).split(",") if name.strip()},
+            {"spec-comp", "feat/add-frontend", "main"},
+        )
+
     def test_depends_on_the_existing_gates_and_invents_no_new_one(self):
         self.assertIn("workflow_run:", self.code)
         self.assertIn("workflows: [backend-tests]", self.code)
@@ -432,11 +537,17 @@ class DeployWorkflowTests(SimpleTestCase):
 class FrontendDeployWorkflowTests(SimpleTestCase):
     # #60 invariant (+ Devin round): no push trigger at all. A prod deploy
     # consumes the exact SHA approved by a successful frontend-tests run on a
-    # protected/release branch (spec-comp -- the release half of deploy.yml's
-    # RELEASE_BRANCHES default -- or main), or a manual workflow_dispatch
-    # from such a ref. feat/add-frontend appears nowhere in the workflow code.
-    PROTECTED_BRANCHES = ("spec-comp", "main")
-    PROTECTED_REFS = ("refs/heads/spec-comp", "refs/heads/main")
+    # protected/release branch (spec-comp/integration -- the release half of
+    # deploy.yml's RELEASE_BRANCHES default -- or main), or a manual
+    # workflow_dispatch from such a ref. feat/add-frontend appears nowhere in
+    # the workflow code. S2 (#244): integration is dual-named alongside
+    # spec-comp until the post-cutover cleanup drops the old name.
+    PROTECTED_BRANCHES = ("spec-comp", "integration", "main")
+    PROTECTED_REFS = (
+        "refs/heads/spec-comp",
+        "refs/heads/integration",
+        "refs/heads/main",
+    )
 
     def setUp(self):
         self.text = read(FRONTEND_DEPLOY_WORKFLOW)
@@ -445,6 +556,20 @@ class FrontendDeployWorkflowTests(SimpleTestCase):
     def test_no_push_trigger_and_feature_branch_absent_everywhere(self):
         self.assertNotRegex(self.code, r"(?m)^\s{2}push:\s*$")
         self.assertNotIn("feat/add-frontend", self.code)
+
+    def test_protected_sets_are_the_literal_dual_names(self):
+        # Hand-written literal oracle (#244): the loops below derive their
+        # expectations from these tuples, so pin the tuples themselves --
+        # dropping a name from both tuple and workflow must still fail here.
+        self.assertEqual(self.PROTECTED_BRANCHES, ("spec-comp", "integration", "main"))
+        self.assertEqual(
+            self.PROTECTED_REFS,
+            (
+                "refs/heads/spec-comp",
+                "refs/heads/integration",
+                "refs/heads/main",
+            ),
+        )
 
     def test_workflow_run_gate_on_successful_frontend_tests(self):
         self.assertIn("workflow_run:", self.code)
@@ -529,6 +654,76 @@ class BackendTestsGateTests(SimpleTestCase):
                 )
 
 
+class RuffLintConfigTests(SimpleTestCase):
+    # #75: the select list in backend/pyproject.toml is the single source for
+    # the ruff gate (no CLI --select in CI), so pin it here: a silent narrowing
+    # back to E,F,W,I -- or a dropped carve-out -- must fail a test, not pass
+    # unnoticed. The ignore set is exactly the measured carve-outs documented
+    # beside it in pyproject.toml (E501, plus DJ001/DJ012/SIM117).
+    def test_ruff_select_is_the_widened_pinned_set(self):
+        config = tomllib.loads(
+            (BACKEND_DIR / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        lint = config["tool"]["ruff"]["lint"]
+        self.assertEqual(
+            lint["select"], ["E", "F", "W", "I", "B", "C4", "DJ", "UP", "SIM"]
+        )
+        self.assertEqual(set(lint["ignore"]), {"E501", "DJ001", "DJ012", "SIM117"})
+
+
+class DualBranchTriggerTests(SimpleTestCase):
+    # S2 (#244): additive dual branch names. main/integration are listed
+    # ALONGSIDE feat/add-frontend/spec-comp in every trigger below; the old
+    # names drop only in the post-cutover cleanup. Every expected set is a
+    # hand-written literal, never derived from the workflow under test.
+    # master stays exactly where it already was.
+    def _branch_sets(self, relative_path):
+        code = "\n".join(code_lines(read(relative_path)))
+        return [
+            {name.strip() for name in match.group(1).split(",") if name.strip()}
+            for match in re.finditer(r"branches:\s*\[([^\]]*)\]", code)
+        ]
+
+    def test_master_bearing_triggers_carry_both_name_pairs(self):
+        expected = {
+            "spec-comp",
+            "feat/add-frontend",
+            "master",
+            "integration",
+            "main",
+        }
+        for relative_path in (
+            BACKEND_TESTS_WORKFLOW,
+            FRONTEND_TESTS_WORKFLOW,
+            SECRET_SCAN_WORKFLOW,
+        ):
+            with self.subTest(workflow=relative_path):
+                branch_sets = self._branch_sets(relative_path)
+                self.assertEqual(len(branch_sets), 2)
+                for branches in branch_sets:
+                    self.assertEqual(branches, expected)
+
+    def test_ghcr_trigger_carries_both_name_pairs_without_master(self):
+        expected = {"spec-comp", "feat/add-frontend", "integration", "main"}
+        branch_sets = self._branch_sets(GHCR_PUBLISH_WORKFLOW)
+        self.assertEqual(len(branch_sets), 2)
+        for branches in branch_sets:
+            self.assertEqual(branches, expected)
+
+    def test_release_ancestor_gate_accepts_all_four_names(self):
+        code = "\n".join(code_lines(read(RELEASE_WORKFLOW)))
+        self.assertIn(
+            "for branch in origin/spec-comp origin/feat/add-frontend "
+            "origin/integration origin/main; do",
+            code,
+        )
+        self.assertIn(
+            "is not an ancestor of origin/spec-comp or origin/feat/add-frontend "
+            "or origin/integration or origin/main",
+            code,
+        )
+
+
 class NoHardcodedSecretsTests(SimpleTestCase):
     def test_secret_shaped_assignments_are_interpolated(self):
         offenders = []
@@ -601,6 +796,147 @@ class BuildLayerSatisfiesTheNonDebugGuardsTests(SimpleTestCase):
                 self.assertIn(key, res.stderr)
 
 
+# #164: helpers shared by the real-tree and sabotage cases in
+# ProdLockContractTests, so sabotage fixtures run the same parse/compare path.
+# PR195-delta1: one parser for pins+hashes, because two parsers disagreed on
+# inline/comment hashes and let a replaced hash pass (audit row 4). Packages
+# sit at column 0 and --hash continuations are indented (pip-compile shape);
+# anything else non-blank/non-comment fails loudly instead of being skipped,
+# so a malformed line cannot mask a deleted hash or pin. Comment lines
+# (headers, indented "# via ...") never contribute hashes.
+def _parse_requirement_entries(text):
+    pins, hashes, current = {}, {}, None
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = line.split(" #", 1)[0].strip()
+        if line.startswith("--hash="):
+            if current is None:
+                raise AssertionError(
+                    f"line {lineno}: --hash without a package: {raw!r}"
+                )
+            hashes[current].extend(
+                value.rstrip("\\") for value in re.findall(r"--hash=(\S+)", line)
+            )
+            continue
+        if raw[:1].isspace() or line.startswith("-"):
+            raise AssertionError(f"line {lineno}: unparsable requirement: {raw!r}")
+        match = re.match(r"([A-Za-z0-9][A-Za-z0-9_.\-]*)(?:\[[^\]]*\])?\s*(.*)$", line)
+        if not match or not match.group(2).strip():
+            raise AssertionError(f"line {lineno}: unparsable requirement: {raw!r}")
+        name = re.sub(r"[-_.]+", "-", match.group(1)).lower()
+        if name in pins:
+            raise AssertionError(f"line {lineno}: duplicate package {name!r}")
+        rest = match.group(2)
+        current = name
+        pins[name] = (
+            re.sub(r"--hash=\S+", "", rest).split(";")[0].strip().rstrip("\\").strip()
+        )
+        if not pins[name]:
+            raise AssertionError(f"line {lineno}: unparsable requirement: {raw!r}")
+        hashes[name] = [
+            value.rstrip("\\") for value in re.findall(r"--hash=(\S+)", rest)
+        ]
+    return pins, hashes
+
+
+def parse_requirement_pins(text):
+    return _parse_requirement_entries(text)[0]
+
+
+def pin_drift(direct, lock):
+    missing = {name: spec for name, spec in direct.items() if name not in lock}
+    mismatched = {
+        name: (spec, lock[name])
+        for name, spec in direct.items()
+        if name in lock and lock[name] != spec
+    }
+    return missing, mismatched
+
+
+def lock_hash_counts(text):
+    return {
+        name: len(values)
+        for name, values in _parse_requirement_entries(text)[1].items()
+    }
+
+
+def lock_hash_sets(text):
+    return {
+        name: set(values)
+        for name, values in _parse_requirement_entries(text)[1].items()
+    }
+
+
+def hash_set_drift(prod_hashes, full_hashes):
+    # PR195-delta1 (#164): version drift alone slipped a replaced hash;
+    # the invariant is per-package hash-set equality with the full lock.
+    return {
+        name: (values, full_hashes.get(name, set()))
+        for name, values in prod_hashes.items()
+        if values != full_hashes.get(name, set())
+    }
+
+
+def dockerfile_bases(text):
+    return re.findall(r"^FROM\s+(\S+)", text, re.M)
+
+
+# task: base-pin-contract - a Renovate digest bump is a valid pin update; the
+# invariant is the exact tag plus a well-formed lowercase sha256 digest.
+BASE_IMAGE = re.compile(
+    r"^(?P<name>[a-z0-9][a-z0-9._/-]*):(?P<tag>[A-Za-z0-9][A-Za-z0-9._-]*)"
+    r"@sha256:(?P<digest>[0-9a-f]{64})$"
+)
+
+
+def parse_base_image(image):
+    """(name, tag, digest) of a digest-pinned FROM; a bare or malformed pin asserts."""
+    match = BASE_IMAGE.fullmatch(image)
+    assert match is not None, f"not a digest-pinned base image: {image!r}"
+    return match.group("name"), match.group("tag"), match.group("digest")
+
+
+def dockerfile_pin_targets(text):
+    copied: set[str] = set()
+    installed: list[str] = []
+    for line in code_lines(text):
+        if line.startswith("COPY "):
+            copied.update(
+                token.rstrip("\\")
+                for token in line.split()[1:]
+                if not token.startswith("--")
+            )
+        if "pip install" in line:
+            installed.extend(re.findall(r"-r\s+(\S+)", line))
+    return copied, installed
+
+
+def dockerfile_contract_problems(text, expected_bases, expected_installs):
+    problems = []
+    bases = dockerfile_bases(text)
+    if len(bases) != len(expected_bases):
+        problems.append(f"base count mismatch: expected={expected_bases} got={bases}")
+    for image, expected in zip(bases, expected_bases, strict=False):
+        try:
+            name, tag, _digest = parse_base_image(image)
+        except AssertionError as error:
+            problems.append(str(error))
+            continue
+        if f"{name}:{tag}" != expected:
+            problems.append(f"base image mismatch: expected={expected} got={image}")
+    copied, installed = dockerfile_pin_targets(text)
+    if installed != expected_installs:
+        problems.append(
+            f"pin source mismatch: expected={expected_installs} got={installed}"
+        )
+    for expected in expected_installs:
+        if expected not in copied:
+            problems.append(f"does not copy {expected}: {sorted(copied)}")
+    return problems
+
+
 class ProdLockContractTests(SimpleTestCase):
     # task: pony101 -- the prod image runs 3.15, where mutmut's pony refuses
     # to install; every pinned invariant of the build layer stays untouched.
@@ -626,9 +962,197 @@ class ProdLockContractTests(SimpleTestCase):
         self.assertIn("sentry-sdk", names)
 
     def test_test_image_stays_on_314_with_the_full_lock(self):
+        # The full lock carries pony, which needs <3.15; a digest bump is fine.
         code = "\n".join(code_lines(read("backend/Dockerfile.test")))
-        self.assertIn("python:3.14-slim@sha256:f57c4c23", code)
+        bases = [parse_base_image(image) for image in dockerfile_bases(code)]
+        self.assertEqual(
+            [f"{name}:{tag}" for name, tag, _ in bases], ["python:3.14-slim"]
+        )
         self.assertIn("-r requirements.lock", code)
+
+    # Counts derived by hand from the current tree: 25 in .in, 19 in
+    # prod.in, 86 in .lock, 56 in prod.lock, 808 prod.lock --hash= lines.
+    # (S10: +1 direct pin in each .in -- drf-spectacular[sidecar] -- and its
+    # transitive closure, +9 in the full lock / +10 in prod incl. PyYAML;
+    # base PR234's packaging direct pin is counted on both sides.)
+
+    def test_prod_in_is_subset_of_runtime_pins_with_matching_versions(self):
+        prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
+        runtime = parse_requirement_pins(read("backend/requirements.in"))
+        self.assertEqual(len(prod_in), 19)
+        self.assertEqual(len(runtime), 25)
+        missing, mismatched = pin_drift(prod_in, runtime)
+        self.assertEqual(missing, {})
+        self.assertEqual(mismatched, {})
+
+    def test_prod_lock_is_subset_of_full_lock_with_matching_versions(self):
+        prod_lock_text = read("backend/requirements-prod.lock")
+        full_lock_text = read("backend/requirements.lock")
+        prod_lock = parse_requirement_pins(prod_lock_text)
+        full_lock = parse_requirement_pins(full_lock_text)
+        prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
+        self.assertEqual(len(prod_lock), 56)
+        self.assertEqual(len(full_lock), 86)
+        for direct, lock in ((prod_lock, full_lock), (prod_in, prod_lock)):
+            with self.subTest(direct=len(direct)):
+                missing, mismatched = pin_drift(direct, lock)
+                self.assertEqual(missing, {})
+                self.assertEqual(mismatched, {})
+        # PR195-delta1 (#164): same version with a replaced/deleted hash is
+        # drift too; every prod package's hash set must equal the full lock's.
+        drift = hash_set_drift(
+            lock_hash_sets(prod_lock_text), lock_hash_sets(full_lock_text)
+        )
+        for name, (prod_values, full_values) in drift.items():
+            with self.subTest(package=name):
+                self.assertEqual(prod_values, full_values)
+        self.assertEqual(drift, {})
+
+    def test_prod_lock_entries_are_exact_pinned_with_hashes(self):
+        text = read("backend/requirements-prod.lock")
+        for name, spec in parse_requirement_pins(text).items():
+            with self.subTest(package=name):
+                self.assertTrue(spec.startswith("=="), f"{name}: {spec!r}")
+        counts = lock_hash_counts(text)
+        self.assertEqual(len(counts), 56)
+        self.assertEqual(sum(counts.values()), 808)
+        self.assertTrue(all(count >= 1 for count in counts.values()), counts)
+
+    def test_both_dockerfiles_match_their_pinned_base_and_pin_source(self):
+        self.assertEqual(
+            dockerfile_contract_problems(
+                read("backend/Dockerfile"),
+                ["python:3.15-slim", "python:3.15-slim"],
+                ["requirements-prod.lock"],
+            ),
+            [],
+        )
+        self.assertEqual(
+            dockerfile_contract_problems(
+                read("backend/Dockerfile.test"),
+                ["python:3.14-slim"],
+                ["requirements.lock"],
+            ),
+            [],
+        )
+
+    def test_sabotage_prod_only_package_is_detected(self):
+        direct = parse_requirement_pins("Django==6.1.4\nevil-prod==9.9\n")
+        lock = parse_requirement_pins("django==6.1.4 \\\n    --hash=sha256:aa\n")
+        missing, mismatched = pin_drift(direct, lock)
+        self.assertEqual(missing, {"evil-prod": "==9.9"})
+        self.assertEqual(mismatched, {})
+
+    def test_sabotage_version_and_range_drift_is_detected(self):
+        lock = parse_requirement_pins("django==6.1.4\n")
+        for fixture, expected in (
+            ("django==6.0.0\n", ("==6.0.0", "==6.1.4")),
+            ("django>=6.0\n", (">=6.0", "==6.1.4")),
+        ):
+            with self.subTest(fixture=fixture.strip()):
+                missing, mismatched = pin_drift(parse_requirement_pins(fixture), lock)
+                self.assertEqual(missing, {})
+                self.assertEqual(mismatched, {"django": expected})
+
+    def test_sabotage_dockerfile_test_divergence_is_detected(self):
+        digest = f"sha256:{'a' * 64}"
+        divergent_base = (
+            f"FROM python:3.15-slim@{digest}\n"
+            "COPY requirements.txt requirements.lock ./\n"
+            "RUN pip install -r requirements.lock\n"
+        )
+        problems = dockerfile_contract_problems(
+            divergent_base, ["python:3.14-slim"], ["requirements.lock"]
+        )
+        self.assertTrue(any("base image" in p for p in problems), problems)
+        divergent_pin = (
+            f"FROM python:3.14-slim@{digest}\n"
+            "COPY requirements-prod.lock ./\n"
+            "RUN pip install -r requirements-prod.lock\n"
+        )
+        problems = dockerfile_contract_problems(
+            divergent_pin, ["python:3.14-slim"], ["requirements.lock"]
+        )
+        self.assertTrue(any("pin source" in p for p in problems), problems)
+
+    def test_sabotage_malformed_base_pins_are_detected(self):
+        # task: base-pin-contract - a bare tag or a bad digest is not a pin,
+        # and a tag swap must not pass as the expected base.
+        copy = "COPY requirements.lock ./\nRUN pip install -r requirements.lock\n"
+        for image in (
+            "python:3.14-slim",
+            f"python:3.14-slim@sha256:{'A' * 64}",
+            "python:3.14-slim@sha256:short",
+        ):
+            with self.subTest(image=image):
+                problems = dockerfile_contract_problems(
+                    f"FROM {image}\n" + copy,
+                    ["python:3.14-slim"],
+                    ["requirements.lock"],
+                )
+                self.assertTrue(any("digest" in p for p in problems), problems)
+        swapped = dockerfile_contract_problems(
+            f"FROM python:3.15-slim@sha256:{'a' * 64}\n" + copy,
+            ["python:3.14-slim"],
+            ["requirements.lock"],
+        )
+        self.assertTrue(any("base image mismatch" in p for p in swapped), swapped)
+
+    def test_sabotage_hash_drift_is_detected(self):
+        # PR195-delta1 (#164 audit row 4): same count/version, one hash
+        # replaced (or deleted) must name the package.
+        full = "pkg==1.0 \\\n    --hash=sha256:aaa \\\n    --hash=sha256:bbb\n"
+        for fixture, label in (
+            (
+                "pkg==1.0 \\\n    --hash=sha256:"
+                + "0" * 64
+                + " \\\n    --hash=sha256:bbb\n",
+                "replaced",
+            ),
+            ("pkg==1.0 \\\n    --hash=sha256:aaa\n", "deleted"),
+        ):
+            with self.subTest(label=label):
+                drift = hash_set_drift(lock_hash_sets(fixture), lock_hash_sets(full))
+                self.assertEqual(set(drift), {"pkg"})
+        self.assertEqual(hash_set_drift(lock_hash_sets(full), lock_hash_sets(full)), {})
+
+    def test_parser_comment_inline_and_continuation_hashes(self):
+        # PR195-delta1: a comment --hash must not inflate counts, an inline
+        # --hash belongs to its package (not in the spec), and an extras +
+        # marker continuation still parses to the bare == spec.
+        commented = (
+            "pkg==1.0 \\\n    --hash=sha256:aaa\n"
+            "    # via other --hash=sha256:not-real\n"
+        )
+        self.assertEqual(parse_requirement_pins(commented), {"pkg": "==1.0"})
+        self.assertEqual(lock_hash_counts(commented), {"pkg": 1})
+        self.assertEqual(lock_hash_sets(commented), {"pkg": {"sha256:aaa"}})
+        inline = "pkg==1.0 --hash=sha256:aaa\n"
+        self.assertEqual(parse_requirement_pins(inline), {"pkg": "==1.0"})
+        self.assertEqual(lock_hash_counts(inline), {"pkg": 1})
+        trailing = "pkg==1.0 --hash=sha256:aaa # --hash=sha256:not-real\n"
+        self.assertEqual(parse_requirement_pins(trailing), {"pkg": "==1.0"})
+        self.assertEqual(lock_hash_counts(trailing), {"pkg": 1})
+        continued = (
+            'Django[argon2]==6.1.4 ; sys_platform == "win32" \\\n'
+            "    --hash=sha256:ccc\n"
+        )
+        self.assertEqual(parse_requirement_pins(continued), {"django": "==6.1.4"})
+        self.assertEqual(lock_hash_sets(continued), {"django": {"sha256:ccc"}})
+
+    def test_parser_malformed_lines_fail_loudly(self):
+        # PR195-delta1: silently skipping a line could hide a missing pin;
+        # headers/comments stay valid, everything else unparsable raises.
+        for fixture in (
+            "!!!not-a-requirement\n",
+            "    --hash=sha256:orphan\npkg==1.0\n",
+            "-r requirements.in\npkg==1.0\n",
+            "pkg==1.0\npkg==2.0\n",
+            "    stray-continuation\npkg==1.0\n",
+        ):
+            with self.subTest(fixture=fixture.splitlines()[0].strip()):
+                with self.assertRaises(AssertionError):
+                    parse_requirement_pins(fixture)
 
 
 class FrontDoorRunbookTests(SimpleTestCase):
@@ -848,6 +1372,201 @@ class TlsHardeningDeployContractTests(SimpleTestCase):
         self.assertIn("NAIVE 301", res.stdout)
 
 
+class ClientIpProxyContractTests(SimpleTestCase):
+    """The throttle key is the real client: two hops, nginx resolves them.
+
+    Deployed chain is client -> Cloudflare edge -> nginx -> gunicorn. These
+    pins read the committed deploy artifacts, so a change to either half
+    (hop count or nginx trust) has to move them together.
+    """
+
+    NGINX = "backend/deploy/nginx/perfume-api.conf"
+
+    def setUp(self):
+        self.environment = compose_backend_environment()
+        self.nginx = read(self.NGINX)
+        self.directives = [
+            line.strip()
+            for line in self.nginx.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+
+    def compose_default(self, key):
+        value = self.environment[key].strip()
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1]
+        match = re.match(r"^\$\{" + key + r":-([^}]*)\}$", value)
+        assert match, f"{key} is not a defaulted pass-through: {value!r}"
+        return match.group(1)
+
+    def test_compose_declares_the_two_hop_chain(self):
+        # Cloudflare edge + nginx. One was the defect: DRF keys on the last
+        # XFF entry, which nginx then filled with the rotating edge address.
+        self.assertEqual(self.compose_default("NUM_PROXIES"), "2")
+
+    def test_the_compose_value_boots_settings_trusting_two_hops(self):
+        res = run_settings_import(
+            {
+                "DJANGO_DEBUG": "true",
+                "NUM_PROXIES": self.compose_default("NUM_PROXIES"),
+            },
+            snippet=(
+                "import config.settings as s; "
+                "print('NUMPROXIES', s.REST_FRAMEWORK['NUM_PROXIES'])"
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("NUMPROXIES 2", res.stdout)
+
+    def test_nginx_resolves_the_client_from_cloudflare_only(self):
+        self.assertIn("real_ip_header CF-Connecting-IP;", self.directives)
+        trusted = [
+            directive.split()[1].rstrip(";")
+            for directive in self.directives
+            if directive.startswith("set_real_ip_from ")
+        ]
+        self.assertTrue(trusted, "no set_real_ip_from in the nginx artifact")
+        networks = [ipaddress.ip_network(entry) for entry in trusted]
+        # Representative ranges from both families, not the whole list: the
+        # list is Cloudflare's to change, the trust property is ours.
+        for expected in ("104.16.0.0/13", "172.64.0.0/13", "2606:4700::/32"):
+            with self.subTest(expected=expected):
+                self.assertIn(ipaddress.ip_network(expected), networks)
+        self.assertTrue(any(n.version == 4 for n in networks))
+        self.assertTrue(any(n.version == 6 for n in networks))
+
+    def test_nginx_overwrites_forwarded_for_with_the_resolved_client(self):
+        # Appending ($proxy_add_x_forwarded_for) is the defect: it keeps the
+        # caller's entries and adds the edge hop the throttle then keys on.
+        self.assertIn("proxy_set_header X-Forwarded-For $remote_addr;", self.directives)
+        self.assertIn("proxy_set_header X-Real-IP $remote_addr;", self.directives)
+        self.assertEqual(
+            [d for d in self.directives if "$proxy_add_x_forwarded_for" in d], []
+        )
+
+    def test_the_backend_port_is_published_on_loopback_only(self):
+        # Trusting two XFF entries is only safe when nobody can reach gunicorn
+        # without passing nginx; nginx runs on this host.
+        compose = read(COMPOSE)
+        self.assertIn('"127.0.0.1:8000:8000"', compose)
+        self.assertNotIn('"8000:8000"', compose)
+
+    def test_the_runbook_proxy_example_never_appends_forwarded_for(self):
+        directives = [
+            line.strip()
+            for line in read(RUNBOOK).splitlines()
+            if line.strip().startswith("proxy_set_header X-Forwarded-For")
+        ]
+        self.assertTrue(directives, "the runbook lost its nginx proxy example")
+        self.assertEqual(
+            {d for d in directives if "$proxy_add_x_forwarded_for" in d}, set()
+        )
+
+    def test_the_runbook_documents_the_chain_and_the_hop_count(self):
+        runbook = read(RUNBOOK)
+        self.assertIn("Cloudflare edge -> nginx -> gunicorn", runbook)
+        self.assertIn(self.NGINX, runbook)
+        self.assertIn("NUM_PROXIES=2", runbook)
+
+
+class DatabaseConnectionContractTests(SimpleTestCase):
+    # #63: connections are bounded and health-checked in every deployed
+    # environment, and the session/cookie timeouts in force are documented
+    # with their real (probed) values. Every expected value below is a
+    # hand-written literal -- never derived from config.settings at import --
+    # so the pin fails if settings, compose or the docs drift from it.
+    CONNECTION_KEYS = ("DB_CONN_MAX_AGE", "DB_CONN_HEALTH_CHECKS")
+
+    def setUp(self):
+        self.environment = compose_backend_environment()
+        self.text = read(COMPOSE)
+
+    def compose_default(self, key):
+        value = self.environment[key].strip()
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1]
+        match = re.match(r"^\$\{" + key + r"-([^}]*)\}$", value)
+        assert match, f"{key} is not a defaulted pass-through: {value!r}"
+        return match.group(1)
+
+    def test_every_app_service_pins_connection_age_and_health_checks(self):
+        # backend, worker and beat all open database connections; the
+        # literal defaults are the oracle, on all three services. The
+        # colon-less `-` form defaults only when UNSET, so a blank .env
+        # value still passes through to settings.py's own reading
+        # (blank DB_CONN_HEALTH_CHECKS resolves False) -- `:-` would
+        # silently flip that blank case to the default (Devin, #288).
+        self.assertEqual(self.text.count('DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE-60}"'), 3)
+        self.assertEqual(
+            self.text.count('DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS-true}"'),
+            3,
+        )
+        self.assertNotIn("DB_CONN_HEALTH_CHECKS:-", self.text)
+        self.assertEqual(self.compose_default("DB_CONN_MAX_AGE"), "60")
+        self.assertEqual(self.compose_default("DB_CONN_HEALTH_CHECKS"), "true")
+
+    def test_compose_connection_defaults_boot_to_the_documented_values(self):
+        defaults = {key: self.compose_default(key) for key in self.CONNECTION_KEYS}
+        snippet = (
+            "import config.settings as s;"
+            "from django.conf import settings as ds;"
+            "d = s.DATABASES['default'];"
+            "print('CONN', repr(d['CONN_MAX_AGE']), repr(d['CONN_HEALTH_CHECKS']));"
+            # Unset in config.settings: only the LazySettings global
+            # fallback carries these, which is exactly the point.
+            "print('SESSION_AGE', ds.SESSION_COOKIE_AGE);"
+            "print('CSRF_AGE', ds.CSRF_COOKIE_AGE);"
+            "print('EXPIRE_AT_CLOSE', ds.SESSION_EXPIRE_AT_BROWSER_CLOSE)"
+        )
+        res = run_settings_import(
+            {
+                "DJANGO_SECRET_KEY": "x" * 50,
+                "DJANGO_ENV": "production",
+                "DATABASE_URL": "postgres://u:p@db.example.com:5432/cartwright_store",
+                "DJANGO_ALLOWED_HOSTS": "shop.example.test",
+                "CSRF_TRUSTED_ORIGINS": "https://shop.example.test",
+                **defaults,
+                **TOTP_ENV,
+            },
+            snippet=snippet,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("CONN 60 True", res.stdout)
+        # Unset in settings.py: Django's own defaults, probed on the pinned
+        # Django (1209600 = 2 weeks; 31449600 = 52 weeks).
+        self.assertIn("SESSION_AGE 1209600", res.stdout)
+        self.assertIn("CSRF_AGE 31449600", res.stdout)
+        self.assertIn("EXPIRE_AT_CLOSE False", res.stdout)
+
+    def test_runbook_documents_the_timeout_values_in_force_per_environment(self):
+        runbook = read(RUNBOOK)
+        for token in (
+            "`CONN_MAX_AGE`: 60",
+            "`CONN_HEALTH_CHECKS`: `True`",
+            "lock_timeout",
+            "statement_timeout",
+            "idle_in_transaction_session_timeout",
+            "`SESSION_COOKIE_AGE` 1209600",
+            "`CSRF_COOKIE_AGE` 31449600",
+            "604800",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, runbook)
+
+    def test_env_example_documents_the_timeout_values(self):
+        example = read("backend/.env.example")
+        for token in (
+            "DB_CONN_MAX_AGE=60",
+            "lock_timeout",
+            "statement_timeout",
+            "idle_in_transaction_session_timeout",
+            "1209600",
+            "31449600",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, example)
+
+
 class ComposeRuntimeEnvContractTests(SimpleTestCase):
     def setUp(self):
         self.environment = compose_backend_environment()
@@ -897,3 +1616,351 @@ class ComposeRuntimeEnvContractTests(SimpleTestCase):
         self.assertIn("SystemCheckError", output)
         self.assertIn("ops.E001", output)
         self.assertIn("ops.E002", output)
+
+
+# --- #203 monitoring overlay contract -------------------------------------
+# Parsed as YAML/JSON, never by eye: a straitjacket that only exists in a
+# comment is not a straitjacket. Allowlisted exceptions are documented here
+# and at the service in docker-compose.monitoring.yml.
+
+MONITORING_COMPOSE = "docker-compose.monitoring.yml"
+
+# cap_add allowlist: netdata needs SYS_PTRACE for host process accounting;
+# cadvisor needs SYS_ADMIN to walk host cgroupfs. Nothing else gets caps.
+CAP_ALLOWLIST = {
+    "netdata": {"SYS_PTRACE"},
+    "cadvisor": {"SYS_ADMIN"},
+    # Kuma's stock entrypoint chowns /app/data then setpriv-drops: minimum
+    # caps for it to start under cap_drop ALL (verified live).
+    "uptime-kuma": {"CHOWN", "SETUID", "SETGID"},
+}
+
+EXPECTED_ALERTS = {
+    "TargetDown",
+    "NetdataUnreachable",
+    "ProbeFailing",
+    "SlowProbe",
+    "ScrapeSlow",
+    "HostMemoryLow",
+    "HostMemoryPressure",
+    "HostSwapPressure",
+    "HostDiskHigh",
+    "HostDiskCritical",
+    "HostDiskFillForecast",
+    "HostLoadHigh",
+    "HostOOMKill",
+    "PostgresDown",
+    "PostgresConnectionsHigh",
+    "PostgresLongTransaction",
+    "PostgresDeadlocks",
+    "PostgresCacheHitLow",
+    "RedisDown",
+    "RedisMemoryHigh",
+    "RedisEvictions",
+    "RedisHitRatioLow",
+    "RedisLatencyHigh",
+    "ContainerOOM",
+    "ContainerMemoryLimitHits",
+    "ContainerVanished",
+}
+
+# Alert name -> metric token its expr must use (all verified against the
+# pinned exporter images, not copied from a blog post).
+ALERT_METRICS = {
+    "HostOOMKill": "node_vmstat_oom_kill",
+    "ContainerOOM": "container_oom_events_total",
+    "ContainerMemoryLimitHits": "container_memory_failcnt",
+    "ContainerVanished": "container_last_seen",
+    "HostDiskHigh": "node_filesystem_avail_bytes",
+    "PostgresDown": "pg_up",
+    "PostgresCacheHitLow": "pg_stat_database_blks_hit",
+    "PostgresLongTransaction": "pg_stat_activity_max_tx_duration",
+    "RedisMemoryHigh": "redis_memory_used_bytes",
+    "RedisEvictions": "redis_evicted_keys_total",
+    "RedisLatencyHigh": "redis_latency_percentiles_usec",
+    "NetdataUnreachable": 'up{job="netdata"}',
+}
+
+
+def monitoring_compose():
+    return yaml.safe_load(read(MONITORING_COMPOSE))
+
+
+def mem_mb(value):
+    text = str(value).strip().lower()
+    if text.endswith("m"):
+        return float(text[:-1])
+    if text.endswith("g"):
+        return float(text[:-1]) * 1024
+    return float(text) / (1024 * 1024)
+
+
+def monitoring_alerts():
+    doc = yaml.safe_load(read("monitoring/prometheus/alerts.yml"))
+    rules = {}
+    for group in doc["groups"]:
+        for rule in group["rules"]:
+            if "alert" in rule:
+                rules[rule["alert"]] = rule
+    return rules
+
+
+# task: monitoring-pin-contract - #217 added @sha256 digests after the tag;
+# the tag precedes "@", so rsplit(":") read the digest hex as the tag.
+def parse_monitoring_image(image):
+    name_tag, at, digest = image.partition("@")
+    digest_value = None
+    if at:
+        if not digest.startswith("sha256:"):
+            return None
+        digest_value = digest.removeprefix("sha256:")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest_value):
+            return None
+    colon = name_tag.rfind(":", name_tag.rfind("/") + 1)
+    if colon <= 0:
+        return None
+    name, tag = name_tag[:colon], name_tag[colon + 1 :]
+    if not re.fullmatch(r"v?\d+\.\d+\.\d+", tag):
+        return None
+    return name, tag, digest_value
+
+
+class MonitoringOverlayContractTests(SimpleTestCase):
+    def setUp(self):
+        self.doc = monitoring_compose()
+        self.services = self.doc["services"]
+
+    def test_every_service_has_memory_cpu_pid_caps_and_no_swap_blowup(self):
+        core_mb = 0.0
+        total_mb = 0.0
+        for name, svc in self.services.items():
+            with self.subTest(service=name):
+                limits = svc["deploy"]["resources"]["limits"]
+                self.assertTrue(limits.get("memory"), f"{name} memory limit")
+                self.assertTrue(limits.get("cpus"), f"{name} cpu limit")
+                pids = svc.get("pids_limit", limits.get("pids"))
+                self.assertTrue(pids, f"{name} pids limit")
+                self.assertEqual(
+                    str(svc.get("memswap_limit")),
+                    str(limits["memory"]),
+                    f"{name} swap must be capped at its memory limit",
+                )
+                nofile = svc.get("ulimits", {}).get("nofile", {})
+                self.assertTrue(nofile, f"{name} ulimits.nofile bound")
+            total_mb += mem_mb(limits["memory"])
+            if "core" in svc.get("profiles", []):
+                core_mb += mem_mb(limits["memory"])
+        # 4 GB host: the app stack is uncapped upstream, so monitoring is
+        # capped at 1536 MB total (448 MB core), leaving >=2560 MB headroom.
+        self.assertLessEqual(core_mb, 512)
+        self.assertLessEqual(total_mb, 1536)
+
+    def test_every_service_has_rotated_logs_restart_and_healthcheck(self):
+        for name, svc in self.services.items():
+            with self.subTest(service=name):
+                opts = svc["logging"]["options"]
+                self.assertEqual(svc["logging"]["driver"], "json-file")
+                self.assertIn("max-size", opts)
+                self.assertIn("max-file", opts)
+                self.assertEqual(svc.get("restart"), "unless-stopped")
+                self.assertTrue(
+                    svc.get("healthcheck", {}).get("test"),
+                    f"{name} needs a healthcheck",
+                )
+
+    def test_all_published_ports_are_loopback_only(self):
+        for name, svc in self.services.items():
+            for port in svc.get("ports", []) or []:
+                with self.subTest(service=name, port=port):
+                    self.assertTrue(
+                        str(port).startswith("127.0.0.1:"),
+                        f"{name} publishes {port} beyond loopback",
+                    )
+
+    def test_straitjacket_cap_drop_readonly_no_new_privileges(self):
+        for name, svc in self.services.items():
+            with self.subTest(service=name):
+                self.assertIn("ALL", svc.get("cap_drop", []))
+                self.assertEqual(
+                    set(svc.get("cap_add", []) or []),
+                    CAP_ALLOWLIST.get(name, set()),
+                )
+                self.assertFalse(svc.get("privileged"), f"{name} privileged")
+                self.assertTrue(svc.get("read_only"), f"{name} read_only")
+                self.assertIn("no-new-privileges:true", svc.get("security_opt", []))
+
+    def test_every_image_is_an_explicit_version_pin_and_netdata_runs_as_itself(self):
+        # PR203-delta1: floating tags slipped past; netdata as root crash-loops
+        # on a fresh netdata-owned volume (verified live as 201:201).
+        pins = {}
+        for name, svc in self.services.items():
+            with self.subTest(service=name):
+                image = svc.get("image", "")
+                pins[name] = parse_monitoring_image(image)
+                self.assertIsNotNone(
+                    pins[name],
+                    f"{name} image {image!r} is not an explicit version pin "
+                    "(name:vX.Y.Z[@sha256:<64 lowercase hex>])",
+                )
+        self.assertEqual(self.services["netdata"].get("user"), "201:201")
+        # PR203-delta2: no docker.sock mount -- 201:201 cannot read the
+        # root:docker 0660 socket (Permission denied probe); cadvisor covers it.
+        netdata_volumes = self.services["netdata"].get("volumes", [])
+        self.assertFalse(
+            any("docker.sock" in str(v) for v in netdata_volumes),
+            "netdata must not mount docker.sock (inert as 201:201)",
+        )
+        readme = read("monitoring/README.md")
+        self.assertNotIn("root-equivalent", readme)
+        self.assertIn("Cadvisor covers container metrics", readme)
+        self.assertIsNotNone(pins["netdata"])
+        self.assertEqual(pins["netdata"][:2], ("netdata/netdata", "v2.13.0"))
+        self.assertIsNotNone(pins["uptime-kuma"])
+        self.assertEqual(pins["uptime-kuma"][:2], ("louislam/uptime-kuma", "1.23.17"))
+
+    def test_monitoring_image_pin_rejects_tagless_floating_and_bad_digests(self):
+        digest = "a" * 64
+        for fixture in (
+            "netdata/netdata:latest",
+            "netdata/netdata:2",
+            f"netdata/netdata@sha256:{digest}",
+            f"netdata/netdata:v2.13.0@sha256:{'A' * 64}",
+            "netdata/netdata:v2.13.0@sha256:short",
+        ):
+            with self.subTest(image=fixture):
+                self.assertIsNone(parse_monitoring_image(fixture), fixture)
+        self.assertEqual(
+            parse_monitoring_image("netdata/netdata:v2.13.0"),
+            ("netdata/netdata", "v2.13.0", None),
+        )
+        self.assertEqual(
+            parse_monitoring_image(f"netdata/netdata:v2.13.0@sha256:{digest}"),
+            ("netdata/netdata", "v2.13.0", digest),
+        )
+
+    def test_persistence_bounds_and_network_shape(self):
+        raw = read(MONITORING_COMPOSE)
+        self.assertIn("storage.tsdb.retention.time", raw)
+        self.assertIn("storage.tsdb.retention.size", raw)
+        conf = read("monitoring/netdata/netdata.conf")
+        self.assertIn("memory mode = ram", conf)
+        self.assertIn("page cache size", conf)
+        self.assertTrue(self.doc["networks"]["monitoring"]["internal"])
+        app = self.doc["networks"]["app"]
+        self.assertTrue(app["external"])
+        # App compose project is cartwright-store (docker-compose.yml name:),
+        # so its default network is cartwright-store_default -- override only
+        # for the UAT cartwright-net layout.
+        self.assertIn("cartwright-store_default", app["name"])
+        # Prometheus itself gets no egress-bearing network.
+        self.assertEqual(self.services["prometheus"].get("networks"), ["monitoring"])
+
+    def test_grafana_datasource_uid_matches_dashboard_refs(self):
+        ds = yaml.safe_load(
+            read("monitoring/grafana/provisioning/datasources/prometheus.yml")
+        )["datasources"][0]
+        self.assertEqual(ds["uid"], "prometheus")
+        dash = json.loads(
+            read("monitoring/grafana/dashboards/cartwright-overview.json")
+        )
+        exprs = []
+        for panel in dash["panels"]:
+            self.assertEqual(
+                panel["datasource"], {"type": "prometheus", "uid": "prometheus"}
+            )
+            for target in panel["targets"]:
+                self.assertEqual(target["datasource"]["uid"], "prometheus")
+                exprs.append(target["expr"])
+        joined = "\n".join(exprs)
+        for token in (
+            "node_memory_numa_MemFree",
+            "container_oom_events_total",
+            "probe_success",
+            "pg_stat_activity_count",
+            "redis_memory_used_bytes",
+        ):
+            with self.subTest(metric=token):
+                self.assertIn(token, joined)
+        # PR203-delta1: node-exporter v1.8.2 meminfo_numa emits these names
+        # (verified live; no MemAvailable, no _bytes suffix on numa_*). Any
+        # other node_memory_numa_* token in a panel expr fails this test.
+        numa_emitted = {
+            "node_memory_numa_MemFree",
+            "node_memory_numa_MemTotal",
+            "node_memory_numa_MemUsed",
+            "node_memory_numa_Active",
+        }
+        for token in re.findall(r"node_memory_numa_[A-Za-z0-9_]+", joined):
+            with self.subTest(numa_metric=token):
+                self.assertIn(token, numa_emitted)
+
+    def test_alerts_parse_and_use_real_metrics(self):
+        rules = monitoring_alerts()
+        # PR203-delta1: exact set, not subset -- deleting HostMemoryPressure
+        # (or ScrapeSlow) must fail here, not pass silently.
+        self.assertEqual(set(rules), EXPECTED_ALERTS)
+        for alert, token in ALERT_METRICS.items():
+            with self.subTest(alert=alert):
+                self.assertIn(token, rules[alert]["expr"])
+        # PR203-delta1: redis_exporter v1.67.0 emits quantile 50/99/99.9
+        # (verified live); "0.99" matched no series and could never fire.
+        match = re.search(r'quantile="([^"]+)"', rules["RedisLatencyHigh"]["expr"])
+        self.assertIsNotNone(match, "RedisLatencyHigh must pin a quantile label")
+        self.assertIn(match.group(1), {"50", "99", "99.9"})
+        # Kill alert must stay kill-only: failcnt is charge-hit pressure
+        # (cgroup v1) / never-populated (v2), never a kill signal.
+        self.assertNotIn("failcnt", rules["ContainerOOM"]["expr"])
+        prom = read("monitoring/prometheus/prometheus.yml")
+        self.assertIn("job_name: netdata", prom)
+        self.assertIn("netdata:19999", prom)
+        self.assertIn("format: [prometheus]", prom)
+        self.assertIn("job_name: alertmanager", prom)
+        # Delivery wiring is separate from the scrape job (Devin #203 r2):
+        # without alerting.alertmanagers, firing alerts reach nobody.
+        self.assertIn("alertmanagers:", prom)
+        self.assertIn('targets: ["alertmanager:9093"]', prom)
+
+    def test_secrets_are_env_only(self):
+        raw = read(MONITORING_COMPOSE)
+        self.assertIn("GRAFANA_PASSWORD:?", raw)
+        self.assertIn("ALERTMANAGER_WEBHOOK_URL", raw)
+        example = read("monitoring/.env.example")
+        for key in (
+            "GRAFANA_PASSWORD=",
+            "ALERTMANAGER_WEBHOOK_URL=",
+            "POSTGRES_PASSWORD=",
+        ):
+            with self.subTest(key=key):
+                line = next(ln for ln in example.splitlines() if ln.startswith(key))
+                self.assertEqual(line, key, f"{key} must ship empty")
+
+    def test_deploy_guard_is_textbook_hardened(self):
+        guard = read("scripts/deploy_guard.sh")
+        for token in (
+            "set -euo pipefail",
+            "flock -n",
+            "trap ",
+            "--dry-run",
+            "@sha256:",
+            "HEALTH_PROBES_REQUIRED",
+            "COMPOSE_FILES",
+            "--no-deps",
+            "docker-compose.guard.yml",
+            # Tag check on the final path component only: a registry port
+            # (myreg:5000/app) must not read as an explicit tag.
+            "local base=${1##*/}",
+            "local tag=${base##*:}",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, guard)
+        # PR203-delta1: `flock -n ... || true` would let a second deploy race
+        # the first, and a streak that never resets would certify flaky
+        # health as sustained -- both passed the token checks above.
+        self.assertIn("flock -n 200 || fail", guard)
+        self.assertNotRegex(guard, r"flock[^\n]*\|\|\s*true")
+        self.assertIn("streak=$((streak + 1))", guard)
+        self.assertIn("streak=0", guard)
+        override = read("docker-compose.guard.yml")
+        self.assertEqual(
+            override.count("${CARTWRIGHT_IMAGE:-cartwright-backend:latest}"), 3
+        )

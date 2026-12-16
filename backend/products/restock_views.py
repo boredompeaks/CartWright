@@ -7,22 +7,34 @@ stays ownership-scoped to the caller.
 
 import hashlib
 
+from django.contrib.staticfiles.storage import staticfiles_storage
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import transaction
-from rest_framework import status
+from django.http import HttpResponse
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import (
+    extend_schema,
+    extend_schema_view,
+    inline_serializer,
+)
+from rest_framework import serializers, status
 from rest_framework.decorators import (
     api_view,
+    authentication_classes,
     permission_classes,
     throttle_classes,
     throttle_scope,
 )
 from rest_framework.exceptions import ParseError
-from rest_framework.permissions import BasePermission
+from rest_framework.permissions import AllowAny, BasePermission
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle, SimpleRateThrottle
 
-from .models import RestockNotification, products
+from config.openapi import ERROR_ENVELOPE_REF
+
+from .models import Product, RestockNotification
+from .notifications import preference_id_for_token
 
 # validate_email checks format, not length, and SQLite does not enforce
 # varchar lengths — so the cap must live here or it binds on only one engine.
@@ -115,10 +127,55 @@ class GuestPairThrottle(ScopedRateThrottle):
         email = _normalize_guest_email(raw)
         ident = self.get_ident(request)
         # Hashed so the cache key never carries the raw address.
-        digest = hashlib.sha256(f"{ident}:{email}".encode("utf-8")).hexdigest()[:32]
+        digest = hashlib.sha256(f"{ident}:{email}".encode()).hexdigest()[:32]
         return self.cache_format % {"scope": self.scope, "ident": digest}
 
 
+_RESTOCK_OPT_IN = inline_serializer(
+    name="RestockOptInResponse",
+    fields={
+        "product_id": serializers.IntegerField(),
+        "slug": serializers.CharField(),
+        "active": serializers.BooleanField(),
+    },
+)
+_RESTOCK_OPT_OUT = inline_serializer(
+    name="RestockOptOutResponse",
+    fields={
+        "active": serializers.BooleanField(),
+    },
+)
+
+
+@extend_schema_view(
+    post=extend_schema(
+        request=inline_serializer(
+            name="RestockNotificationRequest",
+            fields={
+                "email": serializers.EmailField(
+                    required=False,
+                    help_text="Required for a guest opt-in; ignored for "
+                    "an authenticated caller.",
+                ),
+            },
+        ),
+        responses={
+            200: _RESTOCK_OPT_IN,
+            201: _RESTOCK_OPT_IN,
+            202: _RESTOCK_OPT_IN,
+            400: ERROR_ENVELOPE_REF,
+            401: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+    delete=extend_schema(
+        responses={
+            200: _RESTOCK_OPT_OUT,
+            401: ERROR_ENVELOPE_REF,
+            404: ERROR_ENVELOPE_REF,
+        }
+    ),
+)
 @api_view(["POST", "DELETE"])
 @permission_classes([IsAuthenticatedOrSubmittedEmail])
 @throttle_classes([ScopedRateThrottle, GuestPairThrottle])
@@ -126,8 +183,8 @@ class GuestPairThrottle(ScopedRateThrottle):
 def restock_notification(request, slug):
     """Customer opt-in/opt-out for one product's back-in-stock email."""
     try:
-        product = products.objects.get(slug=slug)
-    except products.DoesNotExist:
+        product = Product.objects.get(slug=slug)
+    except Product.DoesNotExist:
         return _uniform_not_found()
 
     if request.method == "POST":
@@ -135,7 +192,7 @@ def restock_notification(request, slug):
             # A delisted product is not an offer: same miss as an unknown slug,
             # nothing is armed; pre-existing armed rows survive the relist.
             return _uniform_not_found()
-        if product.stock > 0:
+        if product.sellable_stock() > 0:
             return Response(
                 {"error": "Product is in stock; no restock notification needed."},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -191,4 +248,72 @@ def restock_notification(request, slug):
     RestockNotification.objects.filter(user=request.user, product=product).update(
         active=False, notified_at=None
     )
+    return Response({"active": False})
+
+
+# Landing page for the emailed link: the credential rides in the URL
+# fragment (never sent to the server or logged), the same-origin static
+# script reads it and POSTs it back in the body only on an explicit click
+# — so mail scanners fetching the link cannot unsubscribe anyone, and the
+# script runs under the backend CSP's script-src 'self' (#241 Devin).
+def _unsubscribe_page():
+    script_url = staticfiles_storage.url("products/restock-unsubscribe.js")
+    return (
+        "<!doctype html><title>Unsubscribe</title>\n"
+        "<p>Stop back-in-stock emails?</p>\n"
+        '<button id="u" type="button" disabled>Unsubscribe</button>\n'
+        '<p id="m"></p>\n'
+        f'<script src="{script_url}" defer></script>'
+    )
+
+
+@extend_schema_view(
+    get=extend_schema(
+        auth=[],
+        responses={
+            (200, "text/html"): OpenApiTypes.STR,
+        },
+        description="Serves the HTML confirmation page; mutates nothing.",
+    ),
+    post=extend_schema(
+        auth=[],
+        request=inline_serializer(
+            name="RestockUnsubscribeRequest",
+            fields={
+                "preference_id": serializers.IntegerField(),
+                "token": serializers.CharField(),
+            },
+        ),
+        responses={
+            200: _RESTOCK_OPT_OUT,
+            404: ERROR_ENVELOPE_REF,
+        },
+    ),
+)
+@api_view(["GET", "POST"])
+@authentication_classes([])
+@permission_classes([AllowAny])
+@throttle_classes([ScopedRateThrottle])
+@throttle_scope("restock-unsubscribe")
+def restock_unsubscribe(request):
+    """Signed email-link opt-out (#241): the signature is the credential.
+
+    GET serves the confirmation page without mutating anything; POST with
+    ``preference_id`` + ``token`` in the body cancels that one opt-in. No
+    login is involved (guest rows have no account), and every failure is
+    the same 404 so the surface is not an existence oracle.
+    """
+    if request.method == "GET":
+        return HttpResponse(_unsubscribe_page())
+    try:
+        preference_id = int(request.data.get("preference_id"))
+    except (TypeError, ValueError):
+        return Response({"error": "Not found"}, status=status.HTTP_404_NOT_FOUND)
+    if preference_id_for_token(request.data.get("token")) != preference_id:
+        return Response({"error": "Not found"}, status=status.HTTP_404_NOT_FOUND)
+    updated = RestockNotification.objects.filter(pk=preference_id).update(
+        active=False, notified_at=None
+    )
+    if not updated:
+        return Response({"error": "Not found"}, status=status.HTTP_404_NOT_FOUND)
     return Response({"active": False})

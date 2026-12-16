@@ -4,6 +4,7 @@ import uuid
 from decimal import Decimal
 
 from django import forms
+from django.conf import settings
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
@@ -19,6 +20,8 @@ from common.admin import (
 )
 from common.audit import log_mutation, model_field_changes
 from common.models import AuditEvent
+from common.money import quantize_money
+from common.permissions import user_has_capability
 from common.saved_filters import SavedFilterMixin
 
 # The admin cancel writers release the checkout's stock holds with the same
@@ -33,6 +36,9 @@ from . import refunds as refunds_core
 # The per-transition side-effect contract, shared with the JSON seam.
 from .events import notify_transition
 
+# The committed-uses count the coupon changelist displays (#236).
+from .inventory import coupon_committed_uses
+
 # The order machine lives in orders.state; the return row and its own machine
 # stay here, out of orders.state on purpose (that module is audited and holds
 # the order dimensions only).
@@ -44,6 +50,7 @@ from .models import (
     Refund,
     RefundRequest,
     ReturnRequest,
+    ReturnRequestLine,
     _allowed_from,
     return_transition_allowed,
 )
@@ -440,7 +447,19 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 request,
                 f"Order #{obj.pk}: cannot cancel — a captured payment is "
                 f"held against this order. Issue a refund via "
-                f"POST /api/admin/orders/<id>/refund/.",
+                f"POST /api/v1/admin/orders/<id>/refund/.",
+                messages.ERROR,
+            )
+            return True
+        # #166: a queued capture is charged money not yet applied; cancelling
+        # would strand it with no refund path until the event settles.
+        if old == "pending" and obj.status == "cancelled" and obj.has_queued_capture():
+            self.message_user(
+                request,
+                f"Order #{obj.pk}: cannot cancel — a captured payment is "
+                f"queued against this order and has not been applied yet. "
+                f"Wait for the queued capture to settle, then refund via "
+                f"POST /api/v1/admin/orders/<id>/refund/ if needed.",
                 messages.ERROR,
             )
             return True
@@ -452,7 +471,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 f"Allowed from '{old}': {allowed}. "
                 + (
                     "Cancelling a paid order needs a refund — issue "
-                    "one via POST /api/admin/orders/<id>/refund/."
+                    "one via POST /api/v1/admin/orders/<id>/refund/."
                     if old in ("confirmed", "shipped", "delivered")
                     else ""
                 ),
@@ -481,12 +500,29 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
     def save_model(self, request, obj, form, change):
         old = None
         if change:
-            old = Order.objects.get(pk=obj.pk).status
-            if self._status_change_blocked(request, obj, old):
-                return  # abort the save; status unchanged
-        # The fulfilment dimension rides every legal status change; admin never
-        # touches payment_status, which moves only with payment events.
-        obj.fulfilment_status = fulfilment_for_status(obj.status)
+            # Lock the row before the eligibility re-read (#166 review): a
+            # capture webhook commits its queued event under this same lock,
+            # so check-and-write cannot interleave with that commit. The
+            # admin change surfaces already run inside an atomic block, so
+            # the lock holds to commit; the fresh payment_status keeps the
+            # held/queued guards off a stale form instance.
+            with transaction.atomic():
+                locked = Order.objects.select_for_update().get(pk=obj.pk)
+                old = locked.status
+                # Re-baseline (not just assign) the gateway-owned field, or
+                # Order.save would reject the sync as a forbidden edit.
+                obj.refresh_from_db(fields=["payment_status"])
+                if self._status_change_blocked(request, obj, old):
+                    return  # abort the save; status unchanged
+        # The fulfilment dimension rides a STATUS change. A same-status edit
+        # (customer details, notes) must not re-derive it from the legacy map:
+        # since #66 slice 4 a parcel aggregate can leave the row partially
+        # fulfilled, and an unrelated save would promote it to fulfilled.
+        # Manual transitions keep the parcel-less fallback mapping.
+        if not change or old != obj.status:
+            obj.fulfilment_status = fulfilment_for_status(obj.status)
+        else:
+            obj.fulfilment_status = locked.fulfilment_status
         # The transition and its audit row commit together; the explicit block
         # keeps rollback-together local even if a future caller invokes
         # save_model outside the admin's own atomic. Self-transitions are
@@ -512,6 +548,15 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 # The side-effect hook rides the same atomic block, after the
                 # transition and its audit row.
                 notify_transition(obj, old, obj.status)
+        # F2: after the cancel transaction commits, tell each parcel's
+        # carrier (best-effort inside the helper: a carrier outage is
+        # logged, never a rollback of the cancellation just committed).
+        # PR215-delta1: only the transition fires carrier cancel, not re-saves.
+        if change and old != obj.status and obj.status == "cancelled":
+            from shipping.lifecycle import cancel_shipment_booking
+
+            for shipment in obj.shipments.all():
+                cancel_shipment_booking(shipment)
 
     @staticmethod
     def _locked_orders(queryset, pks):
@@ -540,6 +585,7 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             queryset.filter(status__in=allowed_from).values_list("pk", flat=True)
         )
         count = 0
+        changed_pks = []
         # Rows skipped for unmet preconditions, kept separate from status skips
         # so each message reports its own true reason.
         precondition_skipped = []
@@ -578,11 +624,12 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     # never reach it.
                     notify_transition(order, previous_status, new_status)
                     count += 1
+                    changed_pks.append(order.pk)
         skipped = queryset.count() - count
         if count:
             self.log_bulk_action(
                 request,
-                self.get_queryset(request).filter(pk__in=matched_pks),
+                self.get_queryset(request).filter(pk__in=changed_pks),
                 f"Bulk action: status changed to {new_status}.",
             )
             self.message_user(
@@ -636,13 +683,15 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             for order in orders
             if order.status == "pending"
             and order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES
+            and not order.has_queued_capture()
         ]
         # Money stays Decimal end to end and is quantized before rendering;
         # currencies are listed rather than assumed (the denomination is a
         # setting, not a constant).
-        total = sum(
-            (order.total_amount for order in cancelable), Decimal("0")
-        ).quantize(Decimal("0.01"))
+        total = quantize_money(
+            sum((order.total_amount for order in cancelable), Decimal("0")),
+            settings.DEFAULT_CURRENCY,
+        )
         currencies = sorted({order.currency for order in orders})
         return {
             "summary": (
@@ -659,7 +708,9 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             order.status == "pending"
             and order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES
         )
-        pending = order.status == "pending" and not held
+        # #166: a queued capture is skipped like a held one, with its own reason.
+        queued = order.status == "pending" and not held and order.has_queued_capture()
+        pending = order.status == "pending" and not held and not queued
         # A row is skipped because it is NOT pending, and only one of those
         # reasons is "it is paid": an already-cancelled order must not be told
         # it was paid.
@@ -669,7 +720,12 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             else (
                 "(captured payment held — refund it, never cancelled here)"
                 if held
-                else "(paid, never cancelled here)"
+                else (
+                    "(captured payment queued — wait for it to settle, "
+                    "never cancelled here)"
+                    if queued
+                    else "(paid, never cancelled here)"
+                )
             )
         )
         return {
@@ -705,6 +761,8 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             queryset.filter(status="pending").values_list("pk", flat=True)
         )
         count = 0
+        queued_skipped = 0
+        cancelled_pks = []
         if unpaid_pks:
             with transaction.atomic():
                 # Per-row saves in one atomic block, each status re-checked
@@ -719,6 +777,11 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     # (the skipped message routes it to the refund seam)
                     # rather than cancelled as unpaid.
                     if order.payment_status in CAPTURED_MONEY_PAYMENT_STATUSES:
+                        continue
+                    # #166: a queued capture is charged money not yet applied;
+                    # skip it loudly (counted below), never cancel it.
+                    if order.has_queued_capture():
+                        queued_skipped += 1
                         continue
                     _append_status_event(
                         order,
@@ -755,22 +818,33 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     # rows never reach it.
                     notify_transition(order, previous_status, "cancelled")
                     count += 1
+                    cancelled_pks.append(order.pk)
         skipped = queryset.count() - count
         if count:
+            # Only rows actually cancelled get a history entry; skipped rows
+            # (held/queued captures, status flips) must not read as cancelled.
             self.log_bulk_action(
                 request,
-                self.get_queryset(request).filter(pk__in=unpaid_pks),
+                self.get_queryset(request).filter(pk__in=cancelled_pks),
                 self._cancel_change_message(request),
             )
             self.message_user(
                 request, f"{count} unpaid order(s) cancelled.", messages.SUCCESS
             )
-        if skipped:
+        if queued_skipped:
             self.message_user(
                 request,
-                f"{skipped} order(s) skipped — paid orders cannot be "
+                f"{queued_skipped} order(s) skipped — a captured payment is "
+                f"queued against them and has not been applied yet; wait for "
+                f"it to settle before cancelling.",
+                messages.WARNING,
+            )
+        if skipped - queued_skipped:
+            self.message_user(
+                request,
+                f"{skipped - queued_skipped} order(s) skipped — paid orders cannot be "
                 f"cancelled (refund them via "
-                f"POST /api/admin/orders/<id>/refund/).",
+                f"POST /api/v1/admin/orders/<id>/refund/).",
                 messages.WARNING,
             )
 
@@ -831,6 +905,14 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     )
                     return HttpResponseRedirect(request.path)
                 except refunds_core.RefundGatewayError:
+                    self.message_user(
+                        request,
+                        "The payment gateway could not complete this refund",
+                        messages.ERROR,
+                    )
+                    return HttpResponseRedirect(request.path)
+                if receipt.refund.status != Refund.Status.PROCESSED:
+                    # task: PR193-delta4 -- unprocessed is not issued.
                     self.message_user(
                         request,
                         "The payment gateway could not complete this refund",
@@ -975,7 +1057,7 @@ class CouponAdmin(RoleAwareModelAdmin):
         stored = (
             type(obj).objects.filter(pk=obj.pk).values_list(*self.list_editable).first()
         )
-        before = dict(zip(self.list_editable, stored or ()))
+        before = dict(zip(self.list_editable, stored or (), strict=False))
         super().save_model(request, obj, form, change)
         changes = model_field_changes(obj, self.list_editable, before=before)
         if changes:
@@ -990,14 +1072,15 @@ class CouponAdmin(RoleAwareModelAdmin):
 
     @admin.display(description="Usage")
     def usage_display(self, obj):
+        # wt38-delta1 (#236): show effective uses (counter + capped COD
+        # redemptions) so a limit raise is judged against the truth.
+        committed = coupon_committed_uses(obj)
         if obj.usage_limit is None:
-            return f"{obj.used_count} / ∞"
-        return f"{obj.used_count} / {obj.usage_limit}"
+            return f"{committed} / ∞"
+        return f"{committed} / {obj.usage_limit}"
 
     @admin.display(description="Validity", ordering="valid_until")
     def validity_state(self, obj):
-        from django.utils import timezone
-
         now = timezone.now()
         if not obj.active:
             return "inactive"
@@ -1049,6 +1132,8 @@ class RefundAdmin(RoleAwareModelAdmin):
         "kind",
         "status",
         "gateway_refund_id",
+        "gateway_attempted_at",
+        "reconciled_absent_at",
         "actor",
         "idempotency_key",
         "created_at",
@@ -1297,6 +1382,11 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             source="admin",
             on_settled=on_settled,
         )
+        if receipt.refund.status != Refund.Status.PROCESSED:
+            # task: PR193-delta4 -- never approve on an unprocessed receipt.
+            raise refunds_core.RefundGatewayError(
+                "Refund could not be completed; operator review required."
+            )
         if receipt.replayed:
             # A replay did not settle anything, so the settle hook did not
             # run; the refund already exists and only the request's own
@@ -1390,6 +1480,32 @@ def _needs_unwrapped_changeform(request):
     return False
 
 
+class ReturnRequestLineInline(admin.TabularInline):
+    """The recorded quantities, read-only: the customer filed them through
+    the API seam, and staff review them here rather than rewriting them."""
+
+    model = ReturnRequestLine
+    extra = 0
+    fields = ("order_item", "quantity_returned", "created_at")
+    readonly_fields = fields
+    can_delete = False
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_view_permission(self, request, obj=None):
+        # Django permission-checks inlines separately from the parent, and
+        # no role carries ReturnRequestLine model permissions: without this
+        # the rows would be invisible to the very staff the parent's
+        # returns.read capability admits. Visibility follows the parent's
+        # read capability; add/change/delete stay denied above.
+        user = request.user
+        return user.is_superuser or user_has_capability(user, RETURNS_READ)
+
+
 @admin.register(ReturnRequest)
 class ReturnRequestAdmin(RoleAwareModelAdmin):
     """The staff half of a return: review it, then walk it.
@@ -1402,6 +1518,7 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
     """
 
     form = ReturnRequestAdminForm
+    inlines = (ReturnRequestLineInline,)
     capability_map = RETURN_CAPABILITY_MAP
     list_display = (
         "id",
@@ -1421,10 +1538,21 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
         "refund_label",
         "reason_code",
         "reason_note",
+        "delivered_at",
+        "received_at",
         "created_at",
         "updated_at",
     )
     date_hierarchy = "created_at"
+
+    def get_inline_instances(self, request, obj=None):
+        # The line inline is a read-only display: it has nothing to submit,
+        # so it joins only the rendered form. Excluding it on POST keeps
+        # the one-field status POST contract (and the transition seam it
+        # drives) free of inline management-form requirements.
+        if request.method == "POST":
+            return []
+        return super().get_inline_instances(request, obj)
 
     def has_add_permission(self, request):
         return False  # asked for by the customer, never hand-written
@@ -1487,11 +1615,19 @@ class ReturnRequestAdmin(RoleAwareModelAdmin):
             # changes rather than inventing a transition.
             return super().save_model(request, obj, form, change)
 
-        if (
-            old != ReturnRequest.Status.APPROVED
-            and obj.status == ReturnRequest.Status.APPROVED
-            and refund_due_for_return(obj)
-        ):
+        # The due check computes the return gross, which since #114 slice 2
+        # refuses inexact amounts with RefundRefused; surface that through
+        # the same ReturnTransitionRefused channel changeform_view already
+        # turns into an operator message, instead of a 500.
+        try:
+            refund_due = (
+                old != ReturnRequest.Status.APPROVED
+                and obj.status == ReturnRequest.Status.APPROVED
+                and refund_due_for_return(obj)
+            )
+        except refunds_core.RefundRefused as exc:
+            raise ReturnTransitionRefused(exc.message) from exc
+        if refund_due:
             # Approval is the money move now, so it carries the same
             # capability as direct refund issuance; returns.write alone
             # must not become a refund backdoor. The hook checks again at

@@ -101,10 +101,51 @@ def is_supported_currency(currency):
     )
 
 
-def quantize_money(value):
-    """Quantize to the 2-dp money precision with HALF_EVEN (the database
-    adapter's own rounding), so in-memory and stored values agree."""
-    return value.quantize(TWO_PLACES, rounding=ROUND_HALF_EVEN)
+class StorageInexactError(ValueError):
+    """An amount is exact in its currency but not representable in (10, 2)."""
+
+
+def quantize_money(value, currency=None):
+    """Quantize ``value`` with HALF_EVEN (the database adapter's rounding).
+
+    With no ``currency`` (or a currency with no minor unit) this keeps the
+    historical 2-dp behaviour every existing caller relies on. When a
+    currency is known, quantize to that currency's minor-unit exponent, so
+    JPY uses whole units and KWD uses thousandths; INR/USD (2-dp) are
+    unchanged.
+    """
+    exponent = (
+        DEFAULT_CURRENCY_EXPONENT if currency is None else currency_exponent(currency)
+    )
+    if exponent is None:
+        exponent = DEFAULT_CURRENCY_EXPONENT
+    quantum = (
+        TWO_PLACES
+        if exponent == DEFAULT_CURRENCY_EXPONENT
+        else Decimal(1).scaleb(-exponent)
+    )
+    return value.quantize(quantum, rounding=ROUND_HALF_EVEN)
+
+
+def is_storage_exact(amount):
+    """True when ``amount`` is numerically unchanged by 2-dp quantization."""
+    return amount == amount.quantize(TWO_PLACES, rounding=ROUND_HALF_EVEN)
+
+
+def quantize_for_storage(value, currency=None):
+    """Quantize for a (10, 2) money column, refusing inexact values.
+
+    The value is first quantized to its currency's exponent (the one shared
+    HALF_EVEN rounding); if that result cannot be represented exactly at
+    2 dp (e.g. KWD ``1.005``), raise :class:`StorageInexactError` instead of
+    silently storing a different amount. Returns the 2-dp storage form.
+    """
+    quantized = quantize_money(value, currency)
+    if not is_storage_exact(quantized):
+        raise StorageInexactError(
+            f"{quantized} is not exactly representable in a (10, 2) money column"
+        )
+    return quantize_money(quantized)
 
 
 def to_minor_units(amount, currency):
@@ -126,15 +167,17 @@ def to_minor_units(amount, currency):
 def from_minor_units(amount_minor_units, currency):
     """Convert integer minor units for ``currency`` to 2-dp Decimal money.
 
-    Money columns are 2-dp, so the result is quantized with the shared rule;
-    a three-decimal provider amount is stored at the precision the schema
-    can hold rather than carrying hidden extra places into comparisons.
+    The provider amount is exact in the currency's own minor unit, but the
+    money columns are 2-dp: a value 2-dp quantization would change (KWD 1015
+    -> 1.015) raises :class:`StorageInexactError` rather than being stored as
+    a different amount. Storage-exact amounts are quantized with the shared
+    HALF_EVEN rule (KWD 1020 -> 1.02, JPY 1000 -> 1000.00).
     """
     exponent = currency_exponent(currency)
     if exponent is None:
         raise UnsupportedCurrencyError(f"{_currency_code(currency)} has no minor unit")
     value = Decimal(amount_minor_units).scaleb(-exponent)
-    return quantize_money(value)
+    return quantize_for_storage(value, currency)
 
 
 def is_exact_minor_units(amount, currency):

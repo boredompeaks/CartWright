@@ -5,16 +5,32 @@ and carries no customer data; tracking is the one shipping read with customer
 data, so it answers for a credential.
 """
 
+import json
+
 from django.conf import settings
 from django.utils.cache import patch_vary_headers
-from rest_framework import status
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    extend_schema,
+    inline_serializer,
+)
+from rest_framework import serializers, status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
+from config.openapi import ERROR_ENVELOPE_REF
+
+from .lifecycle import append_carrier_scan
 from .models import Shipment
 from .pricing import ShippingUnavailable, shipping_options
+from .provider import (
+    ShippingProviderRefused,
+    UnknownCarrierStatus,
+    get_adapter_for_code,
+)
 from .serializers import ShipmentTrackingSerializer, ShippingOptionSerializer
 
 
@@ -36,6 +52,35 @@ class ShippingEstimateView(APIView):
 
     permission_classes = [AllowAny]
 
+    @extend_schema(
+        auth=[],
+        parameters=[
+            OpenApiParameter(
+                name="state",
+                type=str,
+                location=OpenApiParameter.QUERY,
+                required=True,
+            ),
+            OpenApiParameter(
+                name="pincode",
+                type=str,
+                location=OpenApiParameter.QUERY,
+                required=True,
+            ),
+        ],
+        responses={
+            200: inline_serializer(
+                name="ShippingEstimateResponse",
+                fields={
+                    "state": serializers.CharField(),
+                    "pincode": serializers.CharField(),
+                    "currency": serializers.CharField(),
+                    "options": ShippingOptionSerializer(many=True, read_only=True),
+                },
+            ),
+            400: ERROR_ENVELOPE_REF,
+        },
+    )
     def get(self, request):
         region = (request.query_params.get("state") or "").strip()
         postal_code = (request.query_params.get("pincode") or "").strip()
@@ -145,6 +190,28 @@ class ShipmentTrackingView(APIView):
         patch_vary_headers(response, (GUEST_ORDER_TOKEN_HEADER,))
         return response
 
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name=GUEST_ORDER_TOKEN_HEADER,
+                type=str,
+                location=OpenApiParameter.HEADER,
+                required=False,
+                description="Guest credential for an anonymous caller; an "
+                "authenticated account owner needs no header.",
+            )
+        ],
+        responses={
+            200: inline_serializer(
+                name="ShipmentTrackingResponse",
+                fields={
+                    "shipments": ShipmentTrackingSerializer(many=True, read_only=True),
+                },
+            ),
+            404: ERROR_ENVELOPE_REF,
+            429: ERROR_ENVELOPE_REF,
+        },
+    )
     def get(self, request, order_number):
         shipments = _trackable_shipments(request, order_number)
         if not shipments:
@@ -154,3 +221,111 @@ class ShipmentTrackingView(APIView):
         return Response(
             {"shipments": ShipmentTrackingSerializer(shipments, many=True).data}
         )
+
+
+class ShiprocketWebhookView(APIView):
+    """POST /shipping/webhooks/shiprocket/ - carrier tracking callbacks.
+
+    Anonymous by necessity (the carrier holds no store credential): the
+    adapter's signature check inside ``post`` is the only credential, and
+    ``authentication_classes`` stays empty so no session/CSRF machinery
+    stands in front of it. Answers are bare status codes -- 403 for a bad
+    signature (no writes), 404 for an AWB we never booked (no create, so a
+    spoofed callback cannot mint parcels), 400 for an unreadable event,
+    200 once the scan is recorded or recognised as a replay.
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "webhook"
+
+    @extend_schema(
+        request=OpenApiTypes.OBJECT,
+        auth=[],
+        parameters=[
+            OpenApiParameter(
+                name="x-api-key",
+                type=str,
+                location=OpenApiParameter.HEADER,
+                required=True,
+                description="Shiprocket webhook security token; checked "
+                "inside the handler, fails closed when unconfigured.",
+            )
+        ],
+        responses={200: None, 400: None, 403: None, 404: None},
+    )
+    def post(self, request):
+        adapter = get_adapter_for_code("shiprocket")
+        if adapter is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        if not adapter.verify_webhook_signature(request.body, request.headers):
+            return Response(status=status.HTTP_403_FORBIDDEN)
+        try:
+            payload = json.loads(request.body or b"{}")
+        except ValueError:
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        try:
+            event = adapter.parse_webhook(payload)
+        except (UnknownCarrierStatus, ShippingProviderRefused, ValueError):
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        shipment = Shipment.objects.filter(
+            tracking_number=event.awb, provider__code="shiprocket"
+        ).first()
+        if shipment is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        append_carrier_scan(shipment, event.scan)
+        return Response(status=status.HTTP_200_OK)
+
+
+class DelhiveryWebhookView(APIView):
+    """POST /shipping/webhooks/delhivery/ - carrier tracking callbacks (F4).
+
+    Mirrors ShiprocketWebhookView exactly: anonymous by necessity, the
+    adapter's token check inside ``post`` is the only credential, answers
+    are bare status codes (403 bad token/no writes, 404 unknown AWB/no
+    create, 400 unreadable event, 200 recorded-or-replay), and the scan
+    lands through ``append_carrier_scan`` (stepwise webhook-only guard).
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "webhook"
+
+    @extend_schema(
+        request=OpenApiTypes.OBJECT,
+        auth=[],
+        parameters=[
+            OpenApiParameter(
+                name="x-delhivery-token",
+                type=str,
+                location=OpenApiParameter.HEADER,
+                required=True,
+                description="Delhivery webhook token; checked inside the "
+                "handler, fails closed when unconfigured.",
+            )
+        ],
+        responses={200: None, 400: None, 403: None, 404: None},
+    )
+    def post(self, request):
+        adapter = get_adapter_for_code("delhivery")
+        if adapter is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        if not adapter.verify_webhook_signature(request.body, request.headers):
+            return Response(status=status.HTTP_403_FORBIDDEN)
+        try:
+            payload = json.loads(request.body or b"{}")
+        except ValueError:
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        try:
+            event = adapter.parse_webhook(payload)
+        except (UnknownCarrierStatus, ShippingProviderRefused, ValueError):
+            return Response(status=status.HTTP_400_BAD_REQUEST)
+        shipment = Shipment.objects.filter(
+            tracking_number=event.awb, provider__code="delhivery"
+        ).first()
+        if shipment is None:
+            return Response(status=status.HTTP_404_NOT_FOUND)
+        append_carrier_scan(shipment, event.scan)
+        return Response(status=status.HTTP_200_OK)

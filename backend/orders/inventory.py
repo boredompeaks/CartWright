@@ -8,21 +8,43 @@ CouponUsageExceeded before writing anything, and empties the linked cart only
 past those gates."""
 
 import logging
-import random
-import time
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import OperationalError, transaction
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
 # The string FK on Cart.order ("orders.Order") means no import cycle.
 from cart.models import Cart
-from products.models import StockMovement, StockReservation, products
+from products.models import (
+    Product,
+    ProductVariant,
+    StockMovement,
+    StockReservation,
+)
 
+# The retry block lived here; it is a leaf now so orders.refunds can import it
+# without importing this module. Re-exported for existing callers/tests.
+from ._deadlock import (  # noqa: F401
+    _DEADLOCK_CODES,
+    SALE_COMMIT_ATTEMPTS,
+    _is_deadlock,
+    with_deadlock_retries,
+)
+from .lifecycle import (
+    ORDER_SALE_COMMITTED,
+    PAYMENT_CAPTURE_HELD,
+    LifecycleEvent,
+    emit,
+)
 from .models import Coupon, Order
-from .state import CAPTURED_SALE_PAYMENT_STATUSES
+from .recorded_refunds import _reconcile_recorded_refunds
+from .state import (
+    CAPTURED_SALE_PAYMENT_STATUSES,
+    COD_SETTLED_PAYMENT_STATUSES,
+    PAYMENT_CAPTURED,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,61 +83,67 @@ class CouponUsageExceeded(Exception):
         )
 
 
-# Bounded sale-commit retries (#115 residual): only a PostgreSQL deadlock or
-# serialization failure is retryable — any other OperationalError propagates.
-SALE_COMMIT_ATTEMPTS = 3
-_DEADLOCK_CODES = frozenset({"40P01", "40001"})
-
-
-def _is_deadlock(exc):
-    cause = getattr(exc, "__cause__", None)
-    pgcode = getattr(exc, "pgcode", None) or getattr(cause, "pgcode", None)
-    if pgcode in _DEADLOCK_CODES:
-        return True
-    text = str(exc).lower()
-    return "deadlock" in text or "40p01" in text or "40001" in text
-
-
-def with_deadlock_retries(fn, /, *args, attempts=SALE_COMMIT_ATTEMPTS, **kwargs):
-    """Run ``fn(*args, **kwargs)``; on a PG deadlock, retry with backoff.
-
-    The sale writer runs under its own savepoint, so a deadlocked attempt
-    rolls back before this retry and the captured-state guard keeps a
-    successful retry a single sale. Non-deadlock errors propagate untouched.
-    """
-    for attempt in range(attempts):
-        try:
-            return fn(*args, **kwargs)
-        except OperationalError as exc:
-            if attempt == attempts - 1 or not _is_deadlock(exc):
-                raise
-            delay = 0.05 * (2**attempt) * (0.5 + random.random())
-            logger.info(
-                "Sale commit deadlocked (attempt %s/%s); retrying in %.3fs",
-                attempt + 1,
-                attempts,
-                delay,
-            )
-            time.sleep(delay)
-
-
 def coupon_hold_cutoff():
-    """Oldest order creation that still counts as a live coupon hold."""
+    """Oldest creation that still counts as a live *prepaid* coupon hold.
+
+    wt38 (#236): the TTL bounds prepaid holds only. A COD order's cash
+    lands at the door, days after checkout, so its hold is tied to the
+    order lifecycle instead (see :func:`_live_coupon_holds`).
+    """
     return timezone.now() - timedelta(seconds=settings.RESERVATION_TTL)
 
 
 def _pending_coupon_holds(coupon):
-    """Orders that can still capture ``coupon``: not cancelled, not captured."""
+    """Orders that can still consume ``coupon``: not cancelled, not captured.
+
+    COD shapes: ``cod_pending`` can still collect. ``cod_collected`` is
+    already in ``used_count`` and ``cod_refused`` released its slot, so
+    neither is a hold. A cancelled COD order retains ``cod_pending`` by
+    design, which is why the cancelled exclusion must come first.
+    """
     return (
         Order.objects.filter(coupon_id=coupon.pk)
         .exclude(status="cancelled")
         .exclude(payment_status__in=CAPTURED_SALE_PAYMENT_STATUSES)
+        .exclude(payment_status__in=COD_SETTLED_PAYMENT_STATUSES)
     )
+
+
+def _live_coupon_holds(coupon):
+    """Holds that currently consume a slot of ``coupon``.
+
+    A COD ``cod_pending`` order holds at any age -- until it collects
+    (committed in ``used_count``), is cancelled, or is refused, the TTL
+    cannot free its slot for a second admission. Every other pending
+    order (prepaid) holds only inside the reservation window, exactly
+    as before wt38.
+    """
+    return _pending_coupon_holds(coupon).filter(
+        Q(payment_status="cod_pending") | Q(created_at__gte=coupon_hold_cutoff())
+    )
+
+
+def coupon_committed_uses(coupon):
+    """Effective committed uses of ``coupon``.
+
+    ``used_count`` plus COD redemptions that collected at the limit and
+    were recorded capped instead (wt38-delta1, #236). Without the capped
+    rows a later limit increase would hand their slots to fresh discounts
+    a second time. An unsaved coupon has no capped rows.
+    """
+    used = getattr(coupon, "used_count", 0) or 0
+    coupon_id = getattr(coupon, "pk", None)
+    if coupon_id is None:
+        return used
+    capped = Order.objects.filter(
+        coupon_id=coupon_id, coupon_capped_at__isnull=False
+    ).count()
+    return used + capped
 
 
 def valid_coupon_hold_count(coupon, *, exclude_order=None):
     """Live holds for ``coupon``, optionally excluding one order."""
-    holds = _pending_coupon_holds(coupon).filter(created_at__gte=coupon_hold_cutoff())
+    holds = _live_coupon_holds(coupon)
     if exclude_order is not None:
         holds = holds.exclude(pk=exclude_order.pk)
     return holds.count()
@@ -124,24 +152,27 @@ def valid_coupon_hold_count(coupon, *, exclude_order=None):
 def coupon_holds_ahead(coupon, order):
     """How many pending holds rank ahead of ``order`` for a capture slot.
 
-    Live holds rank ahead of lapsed ones, and within live holds the earlier
-    order wins (a deterministic winner if legacy/direct rows ever
-    over-subscribe the limit). A lapsed order has no reservation left to
-    defend, so other lapsed orders do not count against it: once the live
-    holds are gone, the first lapsed order to capture takes the slot.
+    Live holds (a durable COD hold at any age, or any hold inside the
+    reservation window) rank ahead of lapsed ones, and within live holds
+    the earlier order wins (a deterministic winner if legacy/direct rows
+    ever over-subscribe the limit). A lapsed prepaid order has no
+    reservation left to defend, so other lapsed orders do not count
+    against it: once the live holds are gone, the first lapsed order to
+    capture takes the slot. A COD order is always live while pending,
+    so it ranks by creation order against every other live hold.
     """
-    holds = _pending_coupon_holds(coupon).exclude(pk=order.pk)
+    holds = _live_coupon_holds(coupon).exclude(pk=order.pk)
     cutoff = coupon_hold_cutoff()
-    if order.created_at >= cutoff:
-        return (
-            holds.filter(created_at__gte=cutoff)
-            .filter(
-                Q(created_at__lt=order.created_at)
-                | Q(created_at=order.created_at, pk__lt=order.pk)
-            )
-            .count()
-        )
-    return holds.filter(created_at__gte=cutoff).count()
+    order_is_live = (
+        getattr(order, "payment_status", None) == "cod_pending"
+        or order.created_at >= cutoff
+    )
+    if order_is_live:
+        return holds.filter(
+            Q(created_at__lt=order.created_at)
+            | Q(created_at=order.created_at, pk__lt=order.pk)
+        ).count()
+    return holds.count()
 
 
 def coupon_capture_available(coupon, order):
@@ -153,7 +184,10 @@ def coupon_capture_available(coupon, order):
     """
     if coupon.usage_limit is None:
         return True
-    return coupon.used_count + coupon_holds_ahead(coupon, order) < coupon.usage_limit
+    return (
+        coupon_committed_uses(coupon) + coupon_holds_ahead(coupon, order)
+        < coupon.usage_limit
+    )
 
 
 def coupon_capture_eligible(coupon, order, *, now=None):
@@ -173,39 +207,173 @@ def coupon_capture_eligible(coupon, order, *, now=None):
 
 
 def required_quantities(lines):
-    """Sum demand per product, so two lines cannot pass one at a time."""
-    required = {}
+    """Sum demand per (product, variant), so lines cannot pass one at a time."""
+    required: dict[tuple[int, int | None], int] = {}
     for line in lines:
-        required[line.product_id] = required.get(line.product_id, 0) + line.quantity
+        key = (line.product_id, getattr(line, "variant_id", None))
+        required[key] = required.get(key, 0) + line.quantity
     return required
 
 
 def lock_available_products(lines, *, exclude_order=None):
-    """Lock the demanded product rows in id order and enforce canonical ATS.
+    """Lock demanded products then variants (both id-ascending) and enforce
+    canonical per-variant ATS plus the product-level safety aggregate.
 
-    Returns the locked rows keyed by id. ``exclude_order`` is passed through
-    to the product's ATS calculation for capture, where the order's own holds
-    are already its reservation. Raises ``StockUnavailable`` before the
-    caller mints or converts anything.
+    Returns ``(locked_products, resolved_variants)``: products keyed by id,
+    and the variant each ``(product_id, variant_id)`` demand key resolves
+    to (a legacy ``variant_id=None`` line resolves to the product's sole
+    variant row, or stays ``None`` for a variant-less product). Raises
+    ``StockUnavailable`` before the caller mints or converts anything.
+
+    Enforcement per product: every demanded variant's quantity must fit
+    that variant's own stock net of its live holds (legacy NULL-variant
+    holds attribute to the sole variant), AND the total demanded must fit
+    the product aggregate (sum of active variant stocks net of holds)
+    minus ``safety_stock`` — safety stays product-level (#108/#130 slice E
+    assumption: Σ variant ATS ≥ safety_stock), subtracted once, never per
+    variant. A variant-less product keeps the exact legacy figure
+    (``stock - safety_stock - holds``).
     """
     required = required_quantities(lines)
+    product_ids = {product_id for product_id, _variant_id in required}
     locked_products = {
         product.id: product
-        for product in products.objects.select_for_update()
-        .filter(id__in=set(required))
+        for product in Product.objects.select_for_update()
+        .filter(id__in=product_ids)
         .order_by("id")
     }
+    # All variant rows of demanded products, locked in id order after the
+    # products: the aggregate check reads every active variant, and the
+    # shared hierarchy (product -> variant) keeps writers deadlock-free.
+    variants_by_product: dict[int, list[ProductVariant]] = {}
+    for variant in (
+        ProductVariant.objects.select_for_update()
+        .filter(product_id__in=product_ids)
+        .order_by("id")
+    ):
+        variants_by_product.setdefault(variant.product_id, []).append(variant)
+
     now = timezone.now()
-    for product_id, wanted in required.items():
+    holds_qs = StockReservation.objects.filter(
+        product_id__in=product_ids,
+        status=StockReservation.Status.ACTIVE,
+        expires_at__gt=now,
+    )
+    if exclude_order is not None:
+        holds_qs = holds_qs.exclude(order=exclude_order)
+    live_holds: dict[tuple[int, int | None], int] = {}
+    for product_id, variant_id, quantity in holds_qs.values_list(
+        "product_id", "variant_id", "quantity"
+    ):
+        key = (product_id, variant_id)
+        live_holds[key] = live_holds.get(key, 0) + quantity
+
+    # Resolve every demand key to a variant row (or the legacy column),
+    # merging keys that land on the same variant.
+    demanded: dict[tuple[int, int | None], int] = {}
+    resolved_variants = {}
+    for (product_id, variant_id), wanted in required.items():
         product = locked_products.get(product_id)
-        available = (
-            product.available_to_sell(at=now, exclude_order=exclude_order)
-            if product is not None
-            else 0
+        if product is None:
+            raise StockUnavailable(product_id, wanted, 0)
+        rows = variants_by_product.get(product_id, [])
+        if variant_id is not None:
+            variant = next((row for row in rows if row.pk == variant_id), None)
+            if variant is None:
+                raise StockUnavailable(product_id, wanted, 0)
+            target_key = (product_id, variant.pk)
+        elif len(rows) == 0:
+            variant = None
+            target_key = (product_id, None)
+        elif len([row for row in rows if row.is_active]) == 1:
+            # Legacy line on a product with one live variant (the #121
+            # backfill shape): resolves to that variant.
+            variant = next(row for row in rows if row.is_active)
+            target_key = (product_id, variant.pk)
+        else:
+            # Pre-flip legacy line on a multi-variant product (only
+            # reachable at capture for orders minted before the flip;
+            # new checkouts refuse ambiguous lines in the scan): the
+            # customer bought the product, not a variant, so allocate
+            # deterministically to the first active variant (id order)
+            # whose own stock covers the line on its own. No single
+            # covering variant -> refused with the best available figure.
+            covering = next(
+                (
+                    row
+                    for row in rows
+                    if row.is_active
+                    and row.stock - live_holds.get((product_id, row.pk), 0) >= wanted
+                ),
+                None,
+            )
+            if covering is None:
+                best = max(
+                    (
+                        row.stock - live_holds.get((product_id, row.pk), 0)
+                        for row in rows
+                        if row.is_active
+                    ),
+                    default=0,
+                )
+                raise StockUnavailable(product_id, wanted, best)
+            variant = covering
+            target_key = (product_id, variant.pk)
+        resolved_variants[(product_id, variant_id)] = variant
+        resolved_variants[target_key] = variant
+        demanded[target_key] = demanded.get(target_key, 0) + wanted
+
+    def variant_raw(variant):
+        # task: PR174-delta1
+        # A NULL hold belongs to the sole ACTIVE variant, never to a retired
+        # row: attributing it to both double-counts it in the aggregate.
+        holds = live_holds.get((variant.product_id, variant.pk), 0)
+        rows = variants_by_product.get(variant.product_id, [])
+        if variant.is_active and len([row for row in rows if row.is_active]) == 1:
+            holds += live_holds.get((variant.product_id, None), 0)
+        return variant.stock - holds
+
+    demanded_by_product: dict[int, int] = {}
+    for (product_id, _variant_id), wanted in demanded.items():
+        demanded_by_product[product_id] = (
+            demanded_by_product.get(product_id, 0) + wanted
         )
-        if product is None or wanted > available:
-            raise StockUnavailable(product_id, wanted, available)
-    return locked_products
+
+    aggregate_checked = set()
+    for (product_id, variant_id), wanted in sorted(
+        demanded.items(), key=lambda item: (item[0][0], item[0][1] or 0)
+    ):
+        product = locked_products[product_id]
+        rows = variants_by_product.get(product_id, [])
+        if variant_id is None:
+            available = (
+                product.stock
+                - live_holds.get((product_id, None), 0)
+                - product.safety_stock
+            )
+            if wanted > available:
+                raise StockUnavailable(product_id, wanted, available)
+            continue
+        variant = next(row for row in rows if row.pk == variant_id)
+        raw = variant_raw(variant)
+        if wanted > raw:
+            raise StockUnavailable(product_id, wanted, raw)
+        # Aggregate safety gate, once per product (checked on its first
+        # demanded variant in the sorted walk).
+        if product_id in aggregate_checked:
+            continue
+        aggregate_checked.add(product_id)
+        aggregate_raw = sum(
+            variant_raw(row) for row in rows if row.is_active or row.pk == variant_id
+        )
+        if len([row for row in rows if row.is_active]) != 1:
+            aggregate_raw -= live_holds.get((product_id, None), 0)
+        aggregate_available = aggregate_raw - product.safety_stock
+        total_wanted = demanded_by_product[product_id]
+        if total_wanted > aggregate_available:
+            raise StockUnavailable(product_id, total_wanted, aggregate_available)
+
+    return locked_products, resolved_variants
 
 
 def commit_order_sale(order, *, actor=None):
@@ -230,16 +398,25 @@ def commit_order_sale(order, *, actor=None):
             )
             return
 
+        # task: PR174-delta1
+        # Empty the linked cart before locking products/variants: the sign-in
+        # merge takes cart-item rows then the variant FK (no retry -> 500).
+        # Scoped and idempotent; the sale's atomic block rolls it back together.
+        linked_cart = Cart.objects.filter(order=locked_order).first()
+        if linked_cart is not None:
+            linked_cart.items.all().delete()
+
         # Re-read here, not taken from the caller, so the line set and the
         # decrement set are the same list by construction.
         order_items = list(locked_order.items.all())
 
         # Sufficiency re-check before the first mutation, with demand SUMMED per
-        # product: a per-line check would wave two lines of 2 through against a
-        # stock of 3 and then drive the unsigned column negative on PostgreSQL.
-        # The caller's reservation gate is the primary authority; this is the
-        # late-capture backstop, so it reads ATS net of other live holds.
-        locked_products = lock_available_products(
+        # (product, variant): a per-line check would wave two lines of 2 through
+        # against a stock of 3 and then drive the unsigned column negative on
+        # PostgreSQL. The caller's reservation gate is the primary authority;
+        # this is the late-capture backstop, so it reads ATS net of other
+        # live holds.
+        locked_products, resolved_variants = lock_available_products(
             order_items, exclude_order=locked_order
         )
 
@@ -251,15 +428,17 @@ def commit_order_sale(order, *, actor=None):
         # cannot take a slot that a later checkout was admitted for. Checked
         # before the increment, so a refusal writes nothing. Taken after the
         # product locks to keep the shared Order -> products -> coupon order
-        # both capture writers use.
+        # both capture writers use. Eligibility is the one initiation truth
+        # (active + window + slot) evaluated here on this locked fresh row,
+        # so a coupon expiring between initiation and capture is refused.
         #
         # This get() cannot miss: Order.coupon is SET_NULL, so deleting the
         # coupon blocks on the Order row this transaction already holds locked.
         if locked_order.coupon_id is not None:
             coupon = Coupon.objects.select_for_update().get(pk=locked_order.coupon_id)
-            if not coupon_capture_available(coupon, locked_order):
+            if not coupon_capture_eligible(coupon, locked_order):
                 raise CouponUsageExceeded(
-                    coupon.pk, coupon.used_count, coupon.usage_limit
+                    coupon.pk, coupon_committed_uses(coupon), coupon.usage_limit
                 )
             coupon.used_count += 1
             coupon.save(update_fields=["used_count"])
@@ -271,25 +450,124 @@ def commit_order_sale(order, *, actor=None):
             status=StockReservation.Status.ACTIVE
         ).update(status=StockReservation.Status.CONVERTED)
 
+        # Persist the resolved variant onto legacy lines (pre-flip orders
+        # whose line named no variant): packers read sku/variant from the
+        # line, and the ledger's variant must be the line's variant.
         for item in order_items:
-            product = locked_products[item.product_id]
-            product.stock -= item.quantity
-            product.save(update_fields=["stock"])
+            resolved = resolved_variants.get((item.product_id, item.variant_id))
+            if item.variant_id is None and resolved is not None:
+                item.variant = resolved
+                persist_fields = ["variant"]
+                if not item.sku:
+                    item.sku = resolved.sku
+                    persist_fields.append("sku")
+                item.save(update_fields=persist_fields)
+
+        # Decrement the bought variant (resolved exactly as the lock step
+        # resolved it), one ledger row per (product, variant) group with
+        # ``stock_after`` the variant's post-sale on-hand. A variant-less
+        # legacy line stays on the product column, movement unkeyed.
+        sale_groups: dict[tuple[int, int | None], int] = {}
+        for item in order_items:
+            variant = resolved_variants[(item.product_id, item.variant_id)]
+            key = (item.product_id, variant.pk if variant is not None else None)
+            sale_groups[key] = sale_groups.get(key, 0) + item.quantity
+        # Pre-sale aggregates: a product-wide positive->zero crossing here
+        # must re-arm back-in-stock opt-ins exactly like the adjust_stock
+        # sellout does, or a spent row strands every later episode (#241).
+        aggregate_before = {
+            product_id: product.sellable_stock()
+            for product_id, product in locked_products.items()
+        }
+        for (product_id, variant_id), quantity in sale_groups.items():
+            product = locked_products[product_id]
+            variant = resolved_variants.get((product_id, variant_id))
+            if variant is None:
+                # Legacy (variant-less product) group: resolved key is the
+                # (product, None) entry itself.
+                product.stock -= quantity
+                product.save(update_fields=["stock"])
+                stock_after = product.stock
+            else:
+                variant.stock -= quantity
+                variant.save(update_fields=["stock"])
+                stock_after = variant.stock
             StockMovement.objects.create(
                 product=product,
-                delta=-item.quantity,
+                variant=variant,
+                order=locked_order,
+                delta=-quantity,
                 reason=StockMovement.Reason.SALE,
-                stock_after=product.stock,
+                stock_after=stock_after,
                 note=f"Order #{locked_order.id}",
                 created_by=actor,
             )
+        for product_id, product in locked_products.items():
+            if (
+                aggregate_before.get(product_id, 0) > 0
+                and product.sellable_stock() == 0
+            ):
+                Product._rearm_restock_notifications(product)
 
-        # Empty the linked cart in this transaction, only past the payment
-        # guard above. Deliberately NOT select_for_update: checkout holds the
-        # cart row and then waits for the coupon, so taking the cart lock here
-        # (after the coupon) is the ABBA deadlock. The delete is scoped to this
-        # order's cart and idempotent; cart writes do not all take the row lock
-        # anyway, and filter().first() makes a missing cart a no-op.
-        linked_cart = Cart.objects.filter(order=locked_order).first()
-        if linked_cart is not None:
-            linked_cart.items.all().delete()
+    emit(
+        ORDER_SALE_COMMITTED,
+        LifecycleEvent(
+            ORDER_SALE_COMMITTED,
+            locked_order.pk,
+            locked_order.razorpay_payment_id or None,
+            locked_order.razorpay_order_minor_units,
+            "commit_order_sale",
+        ),
+    )
+
+
+def bind_held_capture(order, *, gateway_payment_id, amount_minor, source):
+    """Bind already-captured gateway money to ``order`` as held for refund.
+
+    The money is real and captured, but the sale was refused (stock or coupon
+    slot), so no stock moves, no coupon is consumed and fulfilment stays
+    pending — the order is pending with a captured payment, refundable
+    through the existing seam. This is the sole writer of that shape for
+    every held site (verify x3, webhook x2, #66 slice); it stamps
+    ``held_for_refund_at`` once, retained after settlement as "was held"
+    evidence — the caller's settlement audit detail is display only.
+
+    Must run inside the caller's atomic block with the order row already
+    locked, and mutates the caller's instance so the recorded-refund
+    reconciliation below sees the captured state. The caller records the
+    reason-specific refusal audit (stock conflict / coupon invalid) carrying
+    ``settlement="held_for_refund"`` beside this bind; ``source`` names the
+    refusing surface for the log line. Refunds recorded before the payment
+    was bound are reconciled here, inside the same transaction, via the
+    reconciler in the recorded-refunds leaf this module imports at top.
+    """
+    order.payment_status = PAYMENT_CAPTURED
+    order.razorpay_payment_id = gateway_payment_id
+    order.paid_at = order.paid_at or timezone.now()
+    order.held_for_refund_at = order.held_for_refund_at or timezone.now()
+    order.razorpay_order_minor_units = amount_minor
+    order.save(
+        update_fields=[
+            "payment_status",
+            "razorpay_payment_id",
+            "paid_at",
+            "held_for_refund_at",
+            "razorpay_order_minor_units",
+        ]
+    )
+    order.stock_reservations.filter(status=StockReservation.Status.ACTIVE).update(
+        status=StockReservation.Status.RELEASED
+    )
+    logger.info(
+        "Order %s capture held for refund via %s (payment %s); nothing sold",
+        order.id,
+        source,
+        gateway_payment_id,
+    )
+    _reconcile_recorded_refunds(order, gateway_payment_id)
+    emit(
+        PAYMENT_CAPTURE_HELD,
+        LifecycleEvent(
+            PAYMENT_CAPTURE_HELD, order.pk, gateway_payment_id, amount_minor, source
+        ),
+    )

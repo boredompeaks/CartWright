@@ -1,6 +1,7 @@
 import re
 from decimal import Decimal
 
+from django.contrib.admin.models import ADDITION, LogEntry
 from django.contrib.auth.models import Group, User
 
 from accounts.models import TOTPDevice
@@ -11,13 +12,14 @@ from common.audit import (
     clean_audit_value,
     field_changes,
     is_excluded_field,
+    log_api_action,
     log_mutation,
     model_field_changes,
 )
 from common.models import AuditEvent
 from common.roles import ROLE_ADMIN, ROLE_MARKETING, ROLE_SUPPORT
 from common.testing import ApiTestCase
-from products.models import products
+from products.models import Product
 
 from .test_staff_roles_admin import user_change_post
 
@@ -202,6 +204,22 @@ class RecordSanitizingTests(ApiTestCase):
             ],
         )
 
+    def test_log_api_action_without_an_actor_pk_is_a_silent_noop(self):
+        # System callers (reconcile command, held-capture auto-refund) pass
+        # user=None; LogEntry has no user_id for them, and the old
+        # request.user.pk raised AttributeError that callers logged as a
+        # misleading audit failure. The AuditEvent mirror is their trail.
+        product = self.make_product(name="System Rose")
+        for user in (None, type("Actorless", (), {"pk": None})()):
+            with self.subTest(user=user):
+                with self.assertNoLogs("common.audit", level="ERROR"):
+                    self.assertIsNone(
+                        log_api_action(
+                            fake_request(user), product, ADDITION, "System action."
+                        )
+                    )
+        self.assertFalse(LogEntry.objects.exists())
+
     def test_log_mutation_omits_the_changes_key_when_there_are_none(self):
         user = self.make_user("buyer")
         event = log_mutation(
@@ -231,9 +249,9 @@ class ProductApiMutationTests(ApiTestCase):
         )
         self.assertEqual(event.source, AuditEvent.Source.API)
         self.assertEqual(event.actor, self.writer)
-        self.assertEqual(event.detail["model"], "products.products")
+        self.assertEqual(event.detail["model"], "products.product")
         self.assertEqual(
-            event.detail["object_id"], str(products.objects.get(name="Audit Rose").pk)
+            event.detail["object_id"], str(Product.objects.get(name="Audit Rose").pk)
         )
         self.assertEqual(event.detail["object_repr"], "Audit Rose")
         changes = {change["field"]: change for change in event.detail["changes"]}
@@ -264,7 +282,8 @@ class ProductApiMutationTests(ApiTestCase):
             [{"field": "price", "before": "499.99", "after": "511.00"}],
         )
         product.refresh_from_db()
-        self.assertEqual(str(product.price), "511.00")
+        self.assertEqual(str(product.variants.get().price), "511.00")
+        self.assertEqual(str(product.price), "499.99")
         self.assertEqual(product.stock, 10)
 
     def test_put_takes_the_same_structured_path(self):
@@ -294,7 +313,7 @@ class ProductApiMutationTests(ApiTestCase):
         self.assertEqual(event.detail["object_id"], str(product.pk))
         self.assertEqual(event.detail["object_repr"], "Doomed Rose")
         self.assertNotIn("changes", event.detail)
-        self.assertFalse(products.objects.filter(pk=product.pk).exists())
+        self.assertFalse(Product.objects.filter(pk=product.pk).exists())
 
     def test_a_secret_named_field_cannot_enter_the_audit_trail(self):
         product = self.make_product(name="Guarded Rose")
@@ -451,9 +470,14 @@ class SourceDiscriminatorTests(AdminRoleChangeMixin, ApiTestCase):
 
         admin_rows = AuditEvent.objects.filter(source=AuditEvent.Source.ADMIN)
         api_rows = AuditEvent.objects.filter(source=AuditEvent.Source.API)
-        self.assertEqual(admin_rows.count(), 1)
+        # #186 field-aware mirror: the roles twin covers staff_roles only;
+        # the payload's second-precision date_joined differs in
+        # microseconds, so the generic mirror also records that field.
+        # Exactly one roles row, and it is the admin one.
+        self.assertEqual(admin_rows.count(), 2)
         self.assertEqual(api_rows.count(), 1)
-        self.assertEqual(admin_rows.get().event_type, "staff.roles_updated")
+        self.assertEqual(admin_rows.filter(event_type="staff.roles_updated").count(), 1)
+        self.assertEqual(admin_rows.filter(event_type="staff.admin_change").count(), 1)
         self.assertEqual(api_rows.get().event_type, "catalogue.created")
         self.assertFalse(
             AuditEvent.objects.filter(source=AuditEvent.Source.SYSTEM)

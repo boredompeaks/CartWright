@@ -4,71 +4,14 @@
 // next.config.mjs intentionally sets no CSP so a static headers() entry cannot
 // drift from this per-request policy.
 //
-// The policy is report-only by default. Set CSP_ENFORCEMENT=enforce to enforce
-// it on the interaction prefixes below; every other route stays report-only.
-// Flipping the switch is not enough on its own: Next can only stamp inline
-// scripts with the per-request nonce while a route renders per request, so each
-// of these segment layouts must also export
-// `export const dynamic = "force-dynamic"` before enforcement is safe:
-// frontend/src/app/login/layout.tsx,
-// frontend/src/app/register/layout.tsx,
-// frontend/src/app/forgot-password/layout.tsx,
-// frontend/src/app/forgot-username/layout.tsx,
-// frontend/src/app/reset-password/layout.tsx,
-// frontend/src/app/verify-email/layout.tsx,
-// frontend/src/app/resend-verification/layout.tsx,
-// frontend/src/app/checkout/layout.tsx,
-// frontend/src/app/orders/layout.tsx.
-// Static pages are served from the build cache with a stale (or absent) nonce,
-// so enforcing on them would block their bootstrap scripts.
+// The policy is ENFORCED on every document route. Next can only stamp inline
+// scripts with the per-request nonce while a route renders per request, so
+// frontend/src/app/layout.tsx pins `export const dynamic = "force-dynamic"`:
+// a statically prerendered page would carry a build-time (or absent) nonce and
+// its own bootstrap scripts would be blocked. Inline scripts rendered by app
+// code (JSON-LD) read the same nonce via frontend/src/lib/nonce.ts.
 
-export const SENSITIVE_PREFIXES = [
-  "login",
-  "register",
-  "forgot-password",
-  "forgot-username",
-  "reset-password",
-  "verify-email",
-  "resend-verification",
-  "checkout",
-  "orders",
-] as const;
-
-export type CspMode = "report" | "enforce";
-
-export const CSP_ENFORCEMENT_ENV = "CSP_ENFORCEMENT";
-export const CSP_MODE_DEFAULT: CspMode = "report";
-
-// One switch for the whole storefront: only "enforce" arms the sensitive
-// prefixes; every other value, including unset, is the report-only default.
-export function cspMode(): CspMode {
-  return process.env[CSP_ENFORCEMENT_ENV] === "enforce"
-    ? "enforce"
-    : CSP_MODE_DEFAULT;
-}
-
-function matchesPrefix(pathname: string, prefix: string): boolean {
-  const path = pathname.split("?")[0].replace(/\/+$/, "") || "/";
-  return path === `/${prefix}` || path.startsWith(`/${prefix}/`);
-}
-
-export function enforceFor(
-  pathname: string,
-  mode: CspMode = cspMode(),
-): CspMode {
-  if (mode !== "enforce") {
-    return "report";
-  }
-  return SENSITIVE_PREFIXES.some((prefix) => matchesPrefix(pathname, prefix))
-    ? "enforce"
-    : "report";
-}
-
-export function cspHeaderName(mode: CspMode): string {
-  return mode === "enforce"
-    ? "Content-Security-Policy"
-    : "Content-Security-Policy-Report-Only";
-}
+export const CSP_HEADER = "Content-Security-Policy";
 
 // Dev API on 8000, storefront on 3000 (3001 when taken): all loopback spellings
 // of the same local stack. A configured origin replaces the set. Kept in sync
@@ -102,11 +45,16 @@ function sentryOrigin(): string | null {
 export function buildCsp(nonce: string): string {
   const origins = apiOrigins();
   const sentry = sentryOrigin();
+  // Turbopack's Fast Refresh evaluates updated modules with eval in dev only;
+  // the Next CSP guide adds 'unsafe-eval' for development and never ships it.
+  const dev = process.env.NODE_ENV === "development";
   return [
     "default-src 'self'",
     // Razorpay Checkout loads its script from checkout.razorpay.com; without it
     // the SPA reports "Could not load the payment gateway" (CSP-blocked).
-    `script-src 'self' 'nonce-${nonce}' https://checkout.razorpay.com`,
+    `script-src 'self' 'nonce-${nonce}' https://checkout.razorpay.com${
+      dev ? " 'unsafe-eval'" : ""
+    }`,
     `style-src 'self' 'nonce-${nonce}'`,
     // React writes theme and carousel geometry as style attributes, which
     // cannot carry a nonce; scope the allowance to attributes, not elements.

@@ -68,7 +68,7 @@ jobs:
       - name: Allow a green push run on a release branch only
         id: allow
         env:
-          RELEASE_BRANCHES: ${{ vars.DEPLOY_BRANCHES || 'spec-comp,feat/add-frontend' }}
+          RELEASE_BRANCHES: ${{ vars.DEPLOY_BRANCHES || 'spec-comp,feat/add-frontend,main' }}
           RUN_WORKFLOW: ${{ github.event.workflow_run.name }}
           RUN_EVENT: ${{ github.event.workflow_run.event }}
           RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}

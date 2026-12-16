@@ -3,7 +3,7 @@
 # Multi-stage so the runtime image carries installed packages only, no build
 # residue. All configuration is environment-driven; no secret is baked in.
 
-FROM python:3.15-slim@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381 AS builder
+FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -19,12 +19,26 @@ COPY requirements-prod.lock ./
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir --prefix=/install -r requirements-prod.lock
 
-FROM python:3.15-slim@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381
+FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
+
+# PostgreSQL client tools for the in-image backup and restore drill
+# (scripts/backup.sh, scripts/restore-drill.sh): backup_db shells out to
+# pg_dump, and pg_dump refuses a server newer than itself, so the client
+# major must match the release database (PostgreSQL 18). PGDG is the only
+# source of a PG18 client for trixie; the package version is pinned exactly,
+# like the Python lock, and only the client is installed - no server. The
+# pin and its major are enforced by tests/test_postgres_client_contract.py.
+RUN install -d /usr/share/postgresql-common/pgdg \
+    && python -c "import urllib.request; urllib.request.urlretrieve('https://www.postgresql.org/media/keys/ACCC4CF8.asc', '/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc')" \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt trixie-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends postgresql-client-18=18.7-1.pgdg13+5 \
+    && rm -rf /var/lib/apt/lists/*
 
 # Dependency tree from the builder, on the interpreter location it was
 # installed for; pip's upgrade and any build tooling stay behind.
@@ -98,6 +112,11 @@ sys.exit(0 if urllib.request.urlopen(req, timeout=5).status == 200 else 1)"
 
 # Shell form so $PORT expands at container start; --bind 0.0.0.0 makes the
 # port reachable outside, and --access-logfile - keeps logs on stdout.
-# gthread x4 threads x3 workers = 12 concurrent requests, sane for one
-# container (issue #64; pinned by tests/test_gunicorn_threads_contract.py).
-CMD ["sh", "-c", "exec gunicorn config.wsgi:application --bind 0.0.0.0:${PORT:-8000} --workers 3 --worker-class gthread --threads 4 --access-logfile - --error-logfile -"]
+# Capacity (issue #64): workers/threads are env-tunable without a rebuild
+# (GUNICORN_WORKERS/GUNICORN_THREADS, defaults 3 x 4 = 12 concurrent requests
+# and at most 12 web DB connections, vs Postgres' default 100
+# max_connections; arithmetic in backend/docs/deploy-runbook.md, pinned by
+# tests/test_gunicorn_threads_contract.py). The shared scripts/gunicorn-web.sh
+# (also the Procfile web command) refuses zero/non-positive counts before
+# binding (PR285-devin).
+CMD ["sh", "-c", "exec sh scripts/gunicorn-web.sh"]

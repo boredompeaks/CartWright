@@ -1,17 +1,21 @@
+import hashlib
+from datetime import timedelta
 from decimal import Decimal
 
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.db import models
-from django.db.models import Q, Sum
+from django.core.exceptions import ValidationError
+from django.db import models, transaction
+from django.db.models import Expression, F, Q, Sum
 from django.utils import timezone
 
 from common.money import quantize_money
-from products.models import ProductVariant, products
+from products.models import Product, ProductVariant, StockMovement, StockReservation
 
 # Named imports: a plain ``from . import state`` would be shadowed inside the
 # Order class body by its address ``state`` field.
 from .state import (
+    CAPTURED_MONEY_PAYMENT_STATUSES,
     FULFILMENT_STATUS_CHOICES,
     PAYMENT_METHOD_CHOICES,
     PAYMENT_METHOD_COD,
@@ -19,7 +23,11 @@ from .state import (
     PAYMENT_STATUS_CHOICES,
     STATUS_CHOICES,
     STATUS_EVENT_TRIGGERS,
+    WEBHOOK_EVENT_CAPTURED,
+    fulfilment_transition_allowed,
+    payment_transition_allowed,
     register_transition_preconditions,
+    transition_allowed,
 )
 
 
@@ -80,12 +88,72 @@ class Coupon(models.Model):
 # before the event committed (see Order._preserve_committed_timestamps).
 ORDER_EVENT_TIMESTAMP_FIELDS = (
     "paid_at",
+    "held_for_refund_at",
     "fulfilled_at",
     "shipped_at",
     "delivered_at",
     "cancelled_at",
     "refunded_at",
+    "coupon_capped_at",
 )
+
+# Gateway-owned columns (task: PR178-delta2): every legit writer stores them
+# via update_fields on a locked row or at create, never via a full save.
+ORDER_GATEWAY_FIELDS = (
+    "razorpay_order_id",
+    "razorpay_order_minor_units",
+    "razorpay_payment_id",
+    "payment_status",
+)
+
+# Two-phase mint sentinel (task: PR178-delta3): the owner token/receipt/start
+# claimed under the row lock before the unlocked provider call. Gateway-mint
+# owned like the fields above, so full saves must never clobber it either.
+ORDER_SENTINEL_FIELDS = (
+    "payment_mint_token",
+    "payment_mint_receipt",
+    "payment_mint_started_at",
+)
+
+# Full saves write none of these (task: PR178-delta3): gateway + sentinel as
+# above, plus paid_at and held_for_refund_at -- every writer of those stamps
+# uses update_fields on a locked row, so excluding them makes the stale-save
+# erasure race impossible instead of relying on the preservation SELECT.
+ORDER_FULL_SAVE_EXCLUDED_FIELDS = (
+    ORDER_GATEWAY_FIELDS + ORDER_SENTINEL_FIELDS + ("paid_at", "held_for_refund_at")
+)
+
+# The three lifecycle columns a queryset write cannot machine-check (#66
+# slice): refused in update()/bulk_update(); instance save() edge-checks
+# all three against the stored row.
+ORDER_QS_REFUSED_COLUMNS = ("status", "payment_status", "fulfilment_status")
+
+
+class OrderQuerySet(models.QuerySet):
+    """Refuse bulk writes to the lifecycle columns (ReturnRequest precedent)."""
+
+    def update(self, **kwargs):
+        refused = [c for c in ORDER_QS_REFUSED_COLUMNS if c in kwargs]
+        if refused:
+            raise ValueError(
+                "Order queryset update() refuses lifecycle column(s) "
+                + ", ".join(refused)
+                + "; move them through an instance save() on a locked row, "
+                "which checks the state machine."
+            )
+        return super().update(**kwargs)
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        fields = list(fields)
+        refused = [c for c in ORDER_QS_REFUSED_COLUMNS if c in fields]
+        if refused:
+            raise ValueError(
+                "Order queryset bulk_update() refuses lifecycle column(s) "
+                + ", ".join(refused)
+                + "; move them through an instance save() on a locked row, "
+                "which checks the state machine."
+            )
+        return super().bulk_update(objs, fields, batch_size=batch_size)
 
 
 class Order(models.Model):
@@ -99,6 +167,8 @@ class Order(models.Model):
 
     # Single-sourced in orders.state; kept for existing consumers.
     STATUS_CHOICES = STATUS_CHOICES
+
+    objects = OrderQuerySet.as_manager()
 
     # Minted inside create_order's atomic block; nullable by design (the 0006
     # backfill fills existing rows), and the unique index doubles as the
@@ -137,7 +207,9 @@ class Order(models.Model):
     # read a guest order (there is no session to check), so it must be
     # unguessable and globally unique - two orders sharing a token would make
     # the lookup ambiguous. NULL for account orders, so the unique index stays
-    # safe.
+    # safe. Disclosed ONLY in the minting checkout 201 and, after a claim-code
+    # recovery (#82, GuestClaimCode), once in the claim response that rotates
+    # it; never in a URL, a log line, an email or a default serializer read.
     guest_token = models.CharField(
         max_length=64,
         null=True,
@@ -176,9 +248,10 @@ class Order(models.Model):
         help_text="Fulfilment dimension of the lifecycle (spec 10.2).",
     )
 
-    # Prepaid (capture before fulfilment) or COD (captured at/after delivery);
-    # the machine reads it to pick the shipped-precondition variant. No
-    # checkout input exists yet.
+    # Prepaid (capture before fulfilment) or COD (collected at delivery);
+    # the machine reads it to pick the shipped-precondition variant. Written
+    # at checkout (orders.views.checkout); a COD row starts cod_pending and
+    # the method never changes afterwards.
     payment_method = models.CharField(
         max_length=20,
         choices=PAYMENT_METHOD_CHOICES,
@@ -240,6 +313,13 @@ class Order(models.Model):
         max_length=100, blank=True, null=True, unique=True
     )
 
+    # Two-phase mint sentinel (task: PR178-delta3): all three set together
+    # under the row lock by the mint owner, cleared together at finalize; a
+    # pending row means a provider mint is (or was) in flight for receipt.
+    payment_mint_token = models.CharField(max_length=64, null=True, blank=True)
+    payment_mint_receipt = models.CharField(max_length=64, null=True, blank=True)
+    payment_mint_started_at = models.DateTimeField(null=True, blank=True)
+
     # Set once by create_order when the client sent an Idempotency-Key header;
     # uniqueness is scoped per user (a reused key on another account is an
     # independent submission) and NULLs stay distinct. No expiry: the key lives
@@ -254,11 +334,20 @@ class Order(models.Model):
     # historical rows stay NULL because their times are unknowable. No index
     # until a measured query pattern asks for one.
     paid_at = models.DateTimeField(null=True, blank=True)
+    # Set once by bind_held_capture (the sole held writer); retained after
+    # settlement as "was held" evidence, never cleared (#66 slice).
+    held_for_refund_at = models.DateTimeField(null=True, blank=True)
     fulfilled_at = models.DateTimeField(null=True, blank=True)
     shipped_at = models.DateTimeField(null=True, blank=True)
     delivered_at = models.DateTimeField(null=True, blank=True)
     cancelled_at = models.DateTimeField(null=True, blank=True)
     refunded_at = models.DateTimeField(null=True, blank=True)
+    # wt38-delta1 (#236): written once at COD collection when the coupon
+    # was already at its limit and this redemption could not enter
+    # ``used_count``. The row stays keyed to the capped redemption so
+    # effective usage (used_count + capped rows) keeps counting it --
+    # notably after staff later raise ``usage_limit``.
+    coupon_capped_at = models.DateTimeField(null=True, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -376,11 +465,93 @@ class Order(models.Model):
         )
         if row is None:
             return
-        for field_name, committed in zip(ORDER_EVENT_TIMESTAMP_FIELDS, row):
+        for field_name, committed in zip(
+            ORDER_EVENT_TIMESTAMP_FIELDS, row, strict=True
+        ):
             if getattr(self, field_name) is not None:
                 continue
             if committed is not None:
                 setattr(self, field_name, committed)
+
+    # task: PR178-delta4 -- baseline of excluded fields as loaded, so a full
+    # save can tell a stale copy (strip) from a deliberate in-memory edit (raise).
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._loaded_excluded_values = self._capture_loaded_excluded_values()
+
+    @classmethod
+    def from_db(cls, db, field_names, values, **kwargs):
+        instance = super().from_db(db, field_names, values, **kwargs)
+        instance._loaded_excluded_values = instance._capture_loaded_excluded_values()
+        return instance
+
+    def _capture_loaded_excluded_values(self):
+        # Absent from __dict__ means deferred (not loaded): no baseline entry.
+        return {
+            name: self.__dict__[name]
+            for name in ORDER_FULL_SAVE_EXCLUDED_FIELDS
+            if name in self.__dict__
+        }
+
+    def refresh_from_db(self, using=None, fields=None, from_queryset=None):
+        requested = None if fields is None else set(fields)
+        super().refresh_from_db(
+            using=using, fields=requested, from_queryset=from_queryset
+        )
+        # Re-baseline only fields this refresh actually reloaded.
+        baseline = self.__dict__.setdefault("_loaded_excluded_values", {})
+        refreshed = ORDER_FULL_SAVE_EXCLUDED_FIELDS if requested is None else requested
+        for name in ORDER_FULL_SAVE_EXCLUDED_FIELDS:
+            if name in refreshed and name in self.__dict__:
+                baseline[name] = self.__dict__[name]
+
+    def _mutated_excluded_fields(self):
+        baseline = self.__dict__.get("_loaded_excluded_values", {})
+        mutated = []
+        for name in ORDER_FULL_SAVE_EXCLUDED_FIELDS:
+            if name not in self.__dict__:
+                continue  # still deferred, hence untouched
+            current = self.__dict__[name]
+            if name not in baseline:
+                mutated.append(name)  # value assigned where none was loaded
+            elif current is baseline[name]:
+                continue
+            elif isinstance(current, Expression) or current != baseline[name]:
+                mutated.append(name)
+        return mutated
+
+    def _rebaseline_excluded_after_save(self, adding, update_fields):
+        baseline = self.__dict__.setdefault("_loaded_excluded_values", {})
+        if adding:
+            written: tuple[str, ...] = ORDER_FULL_SAVE_EXCLUDED_FIELDS
+        elif update_fields is not None:
+            written = tuple(
+                name
+                for name in ORDER_FULL_SAVE_EXCLUDED_FIELDS
+                if name in update_fields
+            )
+        else:
+            # Stripped on a full save; only a timestamp _preserve filled differs.
+            written = tuple(
+                name
+                for name in ORDER_FULL_SAVE_EXCLUDED_FIELDS
+                if name in self.__dict__
+                and (
+                    name not in baseline
+                    or (
+                        self.__dict__[name] is not baseline[name]
+                        and (
+                            isinstance(self.__dict__[name], Expression)
+                            or self.__dict__[name] != baseline[name]
+                        )
+                    )
+                )
+            )
+        for name in written:
+            if name in self.__dict__:
+                baseline[name] = self.__dict__[name]
+            else:
+                baseline.pop(name, None)
 
     def save(self, *args, **kwargs):
         """Stamp fulfilment events on the transition that performs them.
@@ -397,6 +568,81 @@ class Order(models.Model):
         stale instance from erasing a stamp another writer committed.
         """
         update_fields = kwargs.get("update_fields")
+        adding = self._state.adding
+        if self.pk is not None and not adding and update_fields is None:
+            mutated = self._mutated_excluded_fields()
+            if mutated:
+                raise ValueError(
+                    "Order full save() with mutated gateway-owned field(s) "
+                    + ", ".join(mutated)
+                    + " would silently discard them; use explicit "
+                    "update_fields including the field(s) to persist them"
+                )
+        # Edge guard (#66 slice): only a column this save actually writes is
+        # checked; create/self-transition pass, preconditions stay writer-side.
+        # A full save strips payment_status below, so it counts as written
+        # only when explicitly listed in update_fields; status and
+        # fulfilment_status are written by a full save, so an absent
+        # update_fields counts for them.
+        _payment_written = (
+            update_fields is not None and "payment_status" in update_fields
+        )
+        _status_written = update_fields is None or "status" in update_fields
+        _fulfilment_written = (
+            update_fields is None or "fulfilment_status" in update_fields
+        )
+        if (
+            self.pk is not None
+            and not adding
+            and (_status_written or _payment_written or _fulfilment_written)
+        ):
+            stored_row = (
+                type(self)
+                ._default_manager.filter(pk=self.pk)
+                .values_list(
+                    "status", "payment_status", "payment_method", "fulfilment_status"
+                )
+                .first()
+            )
+            if stored_row is not None:
+                (
+                    stored_status,
+                    stored_payment,
+                    stored_method,
+                    stored_fulfilment,
+                ) = stored_row
+                # F3: a confirmed but still-unpaid COD order (cod_pending)
+                # cancels pre-dispatch; the status table alone cannot say
+                # so, and the refund seam refuses COD outright.
+                cod_unpaid_cancel = (
+                    stored_status == "confirmed"
+                    and self.status == "cancelled"
+                    and stored_payment == "cod_pending"
+                    and stored_method == PAYMENT_METHOD_COD
+                )
+                if (
+                    _status_written
+                    and not cod_unpaid_cancel
+                    and not transition_allowed(stored_status, self.status)
+                ):
+                    raise ValueError(
+                        f"Order #{self.pk} cannot move status from "
+                        f"'{stored_status}' to '{self.status}'."
+                    )
+                if _payment_written and not payment_transition_allowed(
+                    stored_payment, self.payment_status
+                ):
+                    raise ValueError(
+                        f"Order #{self.pk} cannot move payment_status from "
+                        f"'{stored_payment}' to '{self.payment_status}'."
+                    )
+                if _fulfilment_written and not fulfilment_transition_allowed(
+                    stored_fulfilment, self.fulfilment_status
+                ):
+                    raise ValueError(
+                        f"Order #{self.pk} cannot move fulfilment_status from "
+                        f"'{stored_fulfilment}' to '{self.fulfilment_status}'."
+                    )
         status_is_written = update_fields is None or "status" in update_fields
         if self.pk is not None and status_is_written:
             previous_status = (
@@ -411,7 +657,42 @@ class Order(models.Model):
                     kwargs["update_fields"] = set(update_fields) | set(stamped)
         if self.pk is not None:
             self._preserve_committed_timestamps(kwargs.get("update_fields"))
-        return super().save(*args, **kwargs)
+            # A full save must not resurrect a superseded guest token: the
+            # claim rotation (#82) writes via queryset update, so a stale
+            # instance (the admin form loaded before the claim) carrying
+            # the pre-rotation token would otherwise revive the revoked
+            # credential and kill its replacement. Explicit
+            # update_fields=["guest_token"] writes stay deliberate.
+            if update_fields is None:
+                committed_token = (
+                    type(self)
+                    ._default_manager.filter(pk=self.pk)
+                    .values_list("guest_token", flat=True)
+                    .first()
+                )
+                if committed_token != self.guest_token:
+                    self.guest_token = committed_token
+                # task: PR178-delta4 -- mutated excluded fields raised above;
+                # unmutated (stale/deferred) ones are stripped here.
+                if not self._state.adding:
+                    kwargs["update_fields"] = [
+                        field.name
+                        for field in self._meta.concrete_fields
+                        if not field.primary_key
+                        and field.name not in ORDER_FULL_SAVE_EXCLUDED_FIELDS
+                    ]
+        result = super().save(*args, **kwargs)
+        self._rebaseline_excluded_after_save(adding, update_fields)
+        return result
+
+    def has_queued_capture(self):
+        """A capture webhook recorded but not yet applied (#166)."""
+        if self.pk is None:
+            return False
+        return self.payment_events.filter(
+            event_type=WEBHOOK_EVENT_CAPTURED,
+            outcome=PaymentEvent.Outcome.RECORDED,
+        ).exists()
 
     @property
     def refundable_remaining(self):
@@ -445,7 +726,7 @@ class Order(models.Model):
 class OrderItem(models.Model):
     order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="items")
 
-    product = models.ForeignKey(products, on_delete=models.SET_NULL, null=True)
+    product = models.ForeignKey(Product, on_delete=models.SET_NULL, null=True)
 
     # task: T-20261120-003 — nullable for historical lines during the
     # additive train; PROTECT so a sale's line can never lose its variant and
@@ -495,6 +776,51 @@ class OrderItem(models.Model):
 # of failure reasons (empty = met).
 
 
+def _sale_committed(order):
+    """Whether a sale was ever committed for ``order``: a CONVERTED hold or a
+    SALE stock movement whose order FK is this order. Either is the ledger
+    evidence the capture writers leave; a RELEASED hold with no SALE movement
+    is a refused sale, not a sold order. The movement note is display only
+    and is never read as evidence (#66 slice)."""
+    if order.stock_reservations.filter(
+        status=StockReservation.Status.CONVERTED
+    ).exists():
+        return True
+    if not order.pk:
+        return False
+    return StockMovement.objects.filter(
+        reason=StockMovement.Reason.SALE, order=order
+    ).exists()
+
+
+def _is_held_for_refund(order):
+    # PR162-delta1: pending+captured-money is held by construction (sale
+    # writers confirm atomically); past pending, the retained
+    # held_for_refund_at stamp is the evidence. Audit detail is display
+    # only and is never read here (#66 slice).
+    if order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES:
+        return False
+    if order.status == "pending":
+        return True
+    return order.held_for_refund_at is not None
+
+
+def _require_not_held_for_refund(order):
+    """PR162-delta1: fulfilment starts pending->confirmed, so the held gate
+    must refuse there too, not only at shipped (by then the row is confirmed).
+
+    #86/#193 auto-refund: a fully refunded hold leaves the captured-money
+    statuses, so `_is_held_for_refund` stops seeing it; the retained held
+    stamp plus no-sale evidence still refuses confirmation. Cancellation
+    guards keep using `_is_held_for_refund` unchanged.
+    """
+    if _is_held_for_refund(order):
+        return ["payment is held for refund and cannot be fulfilled"]
+    if order.held_for_refund_at is not None and not _sale_committed(order):
+        return ["payment is held for refund and cannot be fulfilled"]
+    return []
+
+
 def _require_captured_payment(order):
     """Ship only after the money is real: a shipped order whose payment later
     fails is un-reconcilable.
@@ -502,11 +828,39 @@ def _require_captured_payment(order):
     ``partially_refunded`` is real money too (the Refund row is what
     reconciliation reads) so the remainder may ship; refusing it would strand
     paid-for inventory with no operator route out. COD is paid at/after
-    delivery, so it waives the capture and ships on the items check alone."""
+    delivery, so it waives the capture and ships on the items check alone.
+
+    A HELD capture (#158) also reads as captured money - captured dimension,
+    bound gateway id, ``paid_at`` - but no sale was committed, so the money
+    is refund-only: shipping would send goods for a charge that must be
+    returned. Rows real capture writers sold carry a SALE movement or a
+    CONVERTED hold; legacy captured rows without the bound-id/``paid_at``
+    stamp are not the held shape and keep shipping as before.
+
+    F3 replaced the blanket COD waiver: a COD order ships only from the
+    honest money state ``cod_pending`` (cash promised, not yet collected),
+    so a mislabelled pending/cod_collected/cod_refused COD row fails here
+    with a named reason instead of shipping on the method label alone."""
     if order.payment_method == PAYMENT_METHOD_COD:
+        if order.payment_status != "cod_pending":
+            return [
+                f"cod payment must be cod_pending to ship (is '{order.payment_status}')"
+            ]
         return []
-    if order.payment_status not in ("captured", "partially_refunded"):
+    if order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES:
         return [f"payment must be captured (is '{order.payment_status}')"]
+    # PR172-merge (#158/#162): held-stamp gate first (cheap, contextual for
+    # pending), then evidence gate for stamp-less confirmed held rows.
+    if _is_held_for_refund(order):
+        return ["payment is held for refund and cannot ship"]
+    if (
+        order.razorpay_payment_id
+        and order.paid_at is not None
+        and not _sale_committed(order)
+    ):
+        return [
+            "payment is held for refund: captured but no sale committed for this order"
+        ]
     return []
 
 
@@ -517,6 +871,7 @@ def _require_items_to_ship(order):
     return []
 
 
+register_transition_preconditions("confirmed", _require_not_held_for_refund)
 register_transition_preconditions(
     "shipped", _require_captured_payment, _require_items_to_ship
 )
@@ -619,6 +974,14 @@ class Refund(models.Model):
     reservation is held indefinitely (legacy or never-expire rows).
     ``reserved_total`` counts those conservatively; new reservations always
     set an expiry, and settling (FAILED/PROCESSED) clears it.
+
+    ``gateway_attempted_at`` is durable evidence that a provider call may have
+    been made for this row. It is committed BEFORE the call, so a process that
+    dies after the request left cannot leave a PENDING row that reads as "no
+    money moved": the sweep settles such a row FAILED ``reconcile_required``
+    and admission stays blocked until ``reconcile_refund_attempts`` binds the
+    provider's answer. NULL means no call was attempted for the current
+    reservation.
     """
 
     class Status(models.TextChoices):
@@ -629,6 +992,11 @@ class Refund(models.Model):
     class FailureCode(models.TextChoices):
         PROVIDER_REFUSED = "provider_refused", "Provider refused"
         RESERVATION_EXPIRED = "reservation_expired", "Reservation expired"
+        # PR193-delta3: settle recheck found no local balance (provider moved).
+        SETTLE_OVERDRAWN = "settle_overdrawn", "Settle overdrawn"
+        # The gateway may have moved money but its answer was never applied:
+        # admission stays blocked until reconciliation (or a late settle).
+        RECONCILE_REQUIRED = "reconcile_required", "Reconcile required"
 
     class Kind(models.TextChoices):
         FULL = "full", "Full"
@@ -655,6 +1023,11 @@ class Refund(models.Model):
     # reservations occupy this index.
     reserved_until = models.DateTimeField(null=True, blank=True)
 
+    # task: PR193-delta2 -- exclusive worker claim token for execute_reserved_refund:
+    # set by CAS (WHERE claim_token IS NULL) before the gateway call, cleared on
+    # settle/refuse/ambiguous-release; NULL row = unclaimed, claimable.
+    claim_token = models.CharField(max_length=64, null=True, blank=True)
+
     # Why a FAILED row failed. NULL for rows that failed before this field
     # existed (and for rows that are not FAILED), so an operator can tell a
     # definitive provider refusal from a swept expired reservation.
@@ -669,6 +1042,17 @@ class Refund(models.Model):
         null=True,
         unique=True,
     )
+
+    # Durable evidence, committed before the provider call, that this row's
+    # reservation may have moved money. A lapsed PENDING row carrying it is
+    # swept to FAILED reconcile_required, never plain reservation_expired.
+    gateway_attempted_at = models.DateTimeField(null=True, blank=True)
+
+    # Set only by reconcile_refund_attempts after a complete provider listing
+    # showed no refund this attempt could have created. It clears the
+    # admission block for THIS row while keeping the FAILED trail; a new
+    # gateway attempt for the row clears it again.
+    reconciled_absent_at = models.DateTimeField(null=True, blank=True)
 
     # SET_NULL, like OrderStatusEvent.actor: deleting a staff account must
     # never cascade into the financial trail.
@@ -755,8 +1139,70 @@ class Refund(models.Model):
         )
         return quantize_money(total if total is not None else Decimal("0.00"))
 
+    @classmethod
+    def unresolved_attempts(cls, order, *, now=None, exclude_pk=None):
+        """Rows whose gateway outcome may have moved money, still unresolved.
+
+        Two shapes block a new reservation: a FAILED ``reconcile_required``
+        row, and a PENDING row that carries attempt evidence but whose
+        reservation has lapsed (the sweep has not recorded it yet). A row
+        whose absence was verified at the provider is resolved and blocks
+        nothing. The Order row lock is the caller's concurrency authority, as
+        it is for the balance gate.
+        """
+        now = now or timezone.now()
+        rows = cls.objects.filter(order=order, reconciled_absent_at__isnull=True)
+        if exclude_pk is not None:
+            rows = rows.exclude(pk=exclude_pk)
+        return rows.filter(
+            Q(
+                status=cls.Status.FAILED,
+                failure_code=cls.FailureCode.RECONCILE_REQUIRED,
+            )
+            | (
+                Q(status=cls.Status.PENDING, gateway_attempted_at__isnull=False)
+                & (Q(reserved_until__isnull=True) | Q(reserved_until__lte=now))
+            )
+        )
+
     def __str__(self):
         return f"Refund #{self.pk} {self.amount} ({self.kind})"
+
+    def save(self, *args, **kwargs):
+        # Instance-write guard mirroring ReturnRequest.save(): create and
+        # self-transitions pass; legal writers use _transition_refund.
+        update_fields = kwargs.get("update_fields")
+        if (
+            self.pk is not None
+            and not self._state.adding
+            and (update_fields is None or "status" in update_fields)
+        ):
+            stored = (
+                type(self)
+                ._default_manager.filter(pk=self.pk)
+                .values_list("status", flat=True)
+                .first()
+            )
+            if (
+                stored is not None
+                and self.status != stored
+                and self.status not in REFUND_ALLOWED_TRANSITIONS.get(stored, set())
+            ):
+                raise ValueError(
+                    f"Refund #{self.pk} cannot move from '{stored}' to "
+                    f"'{self.status}'. Allowed from '{stored}': "
+                    f"{', '.join(sorted(REFUND_ALLOWED_TRANSITIONS.get(stored, set()))) or 'nothing'}."
+                )
+        return super().save(*args, **kwargs)
+
+
+# The refund FSM table (asserted by orders.refunds._transition_refund and
+# by Refund.save above); lives beside the model like RETURN_ALLOWED_TRANSITIONS.
+REFUND_ALLOWED_TRANSITIONS = {
+    Refund.Status.PENDING: {Refund.Status.PROCESSED, Refund.Status.FAILED},
+    Refund.Status.FAILED: {Refund.Status.PENDING},
+    Refund.Status.PROCESSED: set(),
+}
 
 
 # ==================================
@@ -979,6 +1425,13 @@ class ReturnRequestQuerySet(models.QuerySet):
                 "form, which checks the return machine first; a bulk update "
                 "cannot."
             )
+        for stamp in ("delivered_at", "received_at"):
+            if stamp in kwargs:
+                raise ValueError(
+                    f"ReturnRequest.{stamp} is immutable once set and is "
+                    "stamped only by the return lifecycle; a bulk update "
+                    "cannot write it."
+                )
         # The width gate rides here too: a bulk update writes straight to the
         # column.
         for field_name, value in kwargs.items():
@@ -1000,6 +1453,13 @@ class ReturnRequestQuerySet(models.QuerySet):
                 "form, which checks the return machine first; a bulk update "
                 "cannot."
             )
+        for stamp in ("delivered_at", "received_at"):
+            if stamp in fields:
+                raise ValueError(
+                    f"ReturnRequest.{stamp} is immutable once set and is "
+                    "stamped only by the return lifecycle; a bulk update "
+                    "cannot write it."
+                )
         for obj in objs:
             for field_name in fields:
                 _reject_oversized_value(
@@ -1073,6 +1533,18 @@ class ReturnRequest(models.Model):
         default="",
     )
 
+    # The two return stamps. There is no return status-event trail to derive
+    # them from (only created_at/updated_at exist), so they are columns:
+    # ``delivered_at`` snapshots the ORDER's delivered_at at filing (the
+    # delivery instant the return window anchors on; NULL when the goods
+    # never arrived) and ``received_at`` is stamped by the ->received
+    # transition hook in orders.returns. Distinct events, distinct stamps:
+    # the warehouse receipt must never be read as the customer's delivery,
+    # or vice versa. Each is written once and immutable afterwards (the
+    # save guard below, and the queryset refuses both outright).
+    delivered_at = models.DateTimeField(null=True, blank=True)
+    received_at = models.DateTimeField(null=True, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
 
     updated_at = models.DateTimeField(auto_now=True)
@@ -1106,21 +1578,51 @@ class ReturnRequest(models.Model):
         ``ReturnRequestQuerySet``.
         """
         _reject_oversized_return_values(self)
-        if self.pk is not None:
-            stored = (
-                type(self)
-                ._default_manager.filter(pk=self.pk)
-                .values_list("status", flat=True)
+        if self._state.adding:
+            # PR182-delta1: stamps are lifecycle-written; a stamp carried by
+            # an unsaved row is a forgery, not the filing snapshot.
+            for stamp in ("delivered_at", "received_at"):
+                if getattr(self, stamp) is not None:
+                    raise ValueError(
+                        f"ReturnRequest.{stamp} is stamped only by the return "
+                        "lifecycle; refusing to set it on creation."
+                    )
+        if self.pk is None and self.delivered_at is None and self.order_id is not None:
+            # Snapshot the order's delivery instant at filing. Only ever
+            # fills a NULL at creation, so a later order delivery cannot
+            # rewrite a return already filed against undelivered goods.
+            delivered = (
+                type(self.order)
+                ._default_manager.filter(pk=self.order_id)
+                .values_list("delivered_at", flat=True)
                 .first()
             )
-            if stored is not None and not return_transition_allowed(
-                stored, self.status
-            ):
-                raise ValueError(
-                    f"ReturnRequest #{self.pk} cannot move from '{stored}' to "
-                    f"'{self.status}'. Allowed from '{stored}': "
-                    f"{_allowed_from(stored)}."
-                )
+            if delivered is not None:
+                self.delivered_at = delivered
+        if self.pk is not None:
+            stored_row = (
+                type(self)
+                ._default_manager.filter(pk=self.pk)
+                .values_list("status", "delivered_at", "received_at")
+                .first()
+            )
+            if stored_row is not None:
+                stored, stored_delivered, stored_received = stored_row
+                for stamp, committed in (
+                    ("delivered_at", stored_delivered),
+                    ("received_at", stored_received),
+                ):
+                    if committed is not None and getattr(self, stamp) != committed:
+                        raise ValueError(
+                            f"ReturnRequest.{stamp} is immutable once set "
+                            f"({committed!r}); refusing to rewrite it."
+                        )
+                if not return_transition_allowed(stored, self.status):
+                    raise ValueError(
+                        f"ReturnRequest #{self.pk} cannot move from '{stored}' to "
+                        f"'{self.status}'. Allowed from '{stored}': "
+                        f"{_allowed_from(stored)}."
+                    )
         return super().save(*args, **kwargs)
 
     @property
@@ -1132,6 +1634,118 @@ class ReturnRequest(models.Model):
         # No `order` traversal: this renders per row in the admin grid, the CSV
         # export and LogEntry.
         return f"Return request #{self.pk} ({self.status})"
+
+
+def _validate_return_line(line):
+    """The quantity invariants for one return line, as write-time guards.
+
+    The line's item must belong to the return's order, the quantity must be
+    positive, and the cumulative quantity returned for that item across
+    every non-rejected return of the order (a rejected request returned
+    nothing) must not exceed what was ordered. The API seam validates
+    first and answers 400; this guard is the backstop for direct ORM
+    writes, mirroring ``ReturnRequest.save``.
+    """
+
+    def refuse(message):
+        raise ValueError(message)
+
+    if not line.quantity_returned or line.quantity_returned < 1:
+        refuse("quantity_returned must be at least 1")
+    order_item = line.order_item
+    return_request = line.return_request
+    if order_item.order_id != return_request.order_id:
+        refuse("order_item does not belong to the return request's order")
+    if line.quantity_returned > order_item.quantity:
+        refuse(
+            f"quantity_returned ({line.quantity_returned}) exceeds the "
+            f"ordered quantity ({order_item.quantity}) for this line"
+        )
+    # PR182-delta1: lock the order row (the API path locks it first) so
+    # direct ORM writers serialise on the same row before this probe.
+    with transaction.atomic():
+        Order.objects.select_for_update().filter(pk=order_item.order_id).values_list(
+            "pk", flat=True
+        ).first()
+        others = ReturnRequestLine.objects.filter(order_item_id=order_item.pk).exclude(
+            return_request__status=ReturnStatus.REJECTED
+        )
+        if line.pk is not None:
+            others = others.exclude(pk=line.pk)
+        already_returned = (
+            others.aggregate(total=Sum("quantity_returned"))["total"] or 0
+        )
+        if already_returned + line.quantity_returned > order_item.quantity:
+            refuse(
+                f"cumulative quantity_returned ({already_returned + line.quantity_returned}) "
+                f"exceeds the ordered quantity ({order_item.quantity}) for this line"
+            )
+
+
+class ReturnRequestLine(models.Model):
+    """One order line's returned quantity within a return request.
+
+    A return may name a subset of the order's lines (a partial return) or
+    every line at its ordered quantity (a full return); a legacy return
+    filed before this model has no lines at all, which reads as an empty
+    list - never as an implied full return. The approval refund consumes
+    these quantities where the refund seam needs an amount (see
+    ``orders.returns``); the line itself moves no money and no stock.
+    """
+
+    return_request = models.ForeignKey(
+        ReturnRequest,
+        # CASCADE: a line is a record OF one request, with no referent
+        # once that request is gone.
+        on_delete=models.CASCADE,
+        related_name="lines",
+    )
+
+    order_item = models.ForeignKey(
+        OrderItem,
+        # PROTECT: a sale's line must not vanish under a recorded return
+        # (the same reason OrderItem.variant is PROTECT).
+        on_delete=models.PROTECT,
+        related_name="return_lines",
+    )
+
+    quantity_returned = models.PositiveIntegerField()
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("id",)
+        verbose_name = "return request line"
+        verbose_name_plural = "return request lines"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["return_request", "order_item"],
+                name="orders_returnline_req_item_uidx",
+            ),
+            models.CheckConstraint(
+                condition=Q(quantity_returned__gte=1),
+                name="orders_returnline_qty_ck",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        try:
+            _validate_return_line(self)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+
+    def save(self, *args, **kwargs):
+        # PR182-delta1: hold the validation lock through the insert.
+        with transaction.atomic():
+            _validate_return_line(self)
+            return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return (
+            f"Return line #{self.pk}: {self.quantity_returned} of "
+            f"order item #{self.order_item_id}"
+        )
 
 
 class PaymentEvent(models.Model):
@@ -1210,3 +1824,96 @@ class PaymentEvent(models.Model):
 
     def __str__(self):
         return f"{self.event_type} {self.event_id} ({self.outcome})"
+
+
+class GuestClaimCode(models.Model):
+    """A one-time recovery code for a guest order whose token was lost (#82).
+
+    The plaintext code leaves the server exactly once, in the recovery email
+    to the order's ``guest_email``; only its SHA-256 hex digest is stored, so
+    a database read never yields a usable code. Recovery supersedes every
+    unconsumed code for the order, so at most one code is live at a time and
+    ``attempts`` counts failed claims against that live code for the order.
+    """
+
+    # 30 minutes: long enough to read the email, short enough that a leaked
+    # inbox window stays small.
+    TTL = timedelta(minutes=30)
+
+    # Failed presentations against the live code before it locks out; the
+    # owner recovers a fresh code (recovery still needs their inbox).
+    MAX_FAILED_ATTEMPTS = 5
+
+    order = models.ForeignKey(
+        Order,
+        # CASCADE: a claim code is recovery state OF one order, with no
+        # referent once that order is gone.
+        on_delete=models.CASCADE,
+        related_name="guest_claim_codes",
+    )
+
+    # SHA-256 hex (64 chars) of the emailed code; never the code itself.
+    code_hash = models.CharField(max_length=64)
+
+    expires_at = models.DateTimeField()
+
+    # Set by a successful claim, and by a later recovery superseding this
+    # code; either way the code can never be presented again.
+    consumed_at = models.DateTimeField(null=True, blank=True)
+
+    attempts = models.PositiveIntegerField(default=0)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-created_at", "-id")
+        verbose_name = "guest claim code"
+        verbose_name_plural = "guest claim codes"
+
+    @staticmethod
+    def hash_code(code):
+        """The stored form of ``code``: its SHA-256 hex digest."""
+        return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def expiry_from_now(cls, now=None):
+        """The instant a code minted at ``now`` stops being claimable."""
+        return (now or timezone.now()) + cls.TTL
+
+    def consume(self, code_hash, now):
+        """Atomically consume this code iff it is live and unlocked.
+
+        One conditional UPDATE (the #152 watermark pattern): the row moves
+        only while unconsumed, unexpired, matching ``code_hash`` and under
+        the failed-attempt budget, so concurrent claims cannot both win.
+        Returns True only for the caller that consumed it.
+        """
+        updated = (
+            type(self)
+            .objects.filter(
+                pk=self.pk,
+                code_hash=code_hash,
+                consumed_at__isnull=True,
+                expires_at__gt=now,
+                attempts__lt=self.MAX_FAILED_ATTEMPTS,
+            )
+            .update(consumed_at=now)
+        )
+        if updated:
+            self.consumed_at = now
+        return bool(updated)
+
+    def record_failed_attempt(self):
+        """Atomically count one wrong presentation against this live code."""
+        updated = (
+            type(self)
+            .objects.filter(pk=self.pk, consumed_at__isnull=True)
+            .update(attempts=F("attempts") + 1)
+        )
+        if updated:
+            self.attempts += 1
+        return bool(updated)
+
+    def __str__(self):
+        # No digest and no code: this label lands in admin grids and logs.
+        return f"Guest claim code #{self.pk} for order {self.order_id}"

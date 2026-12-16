@@ -1,6 +1,6 @@
 import json
-from datetime import datetime, timedelta
-from datetime import timezone as dt_timezone
+import urllib.request
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -26,6 +26,7 @@ from common.roles import (
     ROLE_SUPPORT,
 )
 from common.testing import ApiTestCase
+from orders import state as order_state
 from orders.models import Order, OrderItem, OrderStatusEvent
 from orders.views.checkout import (
     GUEST_TOKEN_HEADER,
@@ -33,6 +34,7 @@ from orders.views.checkout import (
 from orders.views.checkout import (
     GUEST_TOKEN_MAX_LENGTH as ORDERS_TOKEN_MAX_LENGTH,
 )
+from shipping import admin as shipping_admin
 from shipping.models import Shipment, ShipmentEvent, ShippingMethod, ShippingProvider
 from shipping.serializers import ShipmentTrackingSerializer
 from shipping.views import (
@@ -95,17 +97,17 @@ class ShipmentTestCase(ApiTestCase):
         self.guest_shipment = self._shipment(self.guest_order, "TRK-402")
 
     def _account_order(self, order_number, **overrides):
-        fields = dict(
-            user=self.buyer,
-            order_number=order_number,
-            full_name="Track Buyer",
-            phone="9876500011",
-            address="12 Secret Rose Lane",
-            city="Mumbai",
-            state="Maharashtra",
-            pincode="400001",
-            total_amount=Decimal("1048.99"),
-        )
+        fields = {
+            "user": self.buyer,
+            "order_number": order_number,
+            "full_name": "Track Buyer",
+            "phone": "9876500011",
+            "address": "12 Secret Rose Lane",
+            "city": "Mumbai",
+            "state": "Maharashtra",
+            "pincode": "400001",
+            "total_amount": Decimal("1048.99"),
+        }
         fields.update(overrides)
         return Order.objects.create(**fields)
 
@@ -124,13 +126,13 @@ class ShipmentTestCase(ApiTestCase):
         )
 
     def _shipment(self, order, tracking_number, **overrides):
-        fields = dict(
-            order=order,
-            tracking_number=tracking_number,
-            carrier="BlueDart",
-            status=Shipment.Status.LABEL_CREATED,
-            internal_note="Pallet 12, bay 4 - not before 09:00",
-        )
+        fields = {
+            "order": order,
+            "tracking_number": tracking_number,
+            "carrier": "BlueDart",
+            "status": Shipment.Status.LABEL_CREATED,
+            "internal_note": "Pallet 12, bay 4 - not before 09:00",
+        }
         fields.update(overrides)
         return Shipment.objects.create(**fields)
 
@@ -1471,12 +1473,131 @@ class OrderLifecycleSyncTests(ShipmentTestCase):
         self.assertEqual(order.status, "shipped")
         self.assertEqual(self._order_events(order), [("confirmed", "shipped")])
 
+    # --- #66 slice 4: fulfilment is the ALL-parcel aggregate ---
+
+    def test_the_first_dispatch_of_a_split_order_is_only_partial(self):
+        order = self._order_in("confirmed")
+        first = self._parcel(order, "TRK-451")
+        self._parcel(order, "TRK-452")
+
+        self._advance(first, Shipment.Status.DISPATCHED)
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(order.fulfilment_status, "partially_fulfilled")
+        self.assertEqual(self._order_events(order), [("confirmed", "shipped")])
+
+    def test_the_last_dispatch_completes_a_split_orders_fulfilment(self):
+        order = self._order_in("confirmed")
+        first = self._parcel(order, "TRK-453")
+        second = self._parcel(order, "TRK-454")
+        self._advance(first, Shipment.Status.DISPATCHED)
+
+        self._advance(second, Shipment.Status.DISPATCHED)
+
+        order.refresh_from_db()
+        self.assertEqual(order.fulfilment_status, "fulfilled")
+        self.assertEqual(self._order_events(order), [("confirmed", "shipped")])
+
+    def test_a_label_created_sibling_keeps_the_order_partial(self):
+        order = self._order_in("confirmed")
+        first = self._parcel(order, "TRK-455")
+        self._parcel(order, "TRK-456")
+
+        self._advance(first, Shipment.Status.DISPATCHED)
+
+        order.refresh_from_db()
+        self.assertEqual(order.fulfilment_status, "partially_fulfilled")
+
+    def test_an_exception_sibling_is_not_counted_toward_fulfilment(self):
+        order = self._order_in("confirmed")
+        arrived = self._parcel(order, "TRK-457")
+        failed = self._parcel(order, "TRK-458")
+        self._advance(failed, Shipment.Status.EXCEPTION)
+
+        self._advance(arrived, Shipment.Status.DISPATCHED)
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(order.fulfilment_status, "partially_fulfilled")
+
+    def test_an_exception_after_full_dispatch_keeps_the_order_fulfilled(self):
+        # The aggregate would drop to partial (one parcel no longer counts),
+        # but the save() edge guard refuses a backwards move: the merge by
+        # rank is what keeps a returned parcel from crashing the scan.
+        order = self._order_in("confirmed")
+        first = self._parcel(order, "TRK-459")
+        second = self._parcel(order, "TRK-460")
+        self._advance(first, Shipment.Status.DISPATCHED)
+        self._advance(second, Shipment.Status.DISPATCHED)
+        order.refresh_from_db()
+        self.assertEqual(order.fulfilment_status, "fulfilled")
+
+        self._advance(second, Shipment.Status.EXCEPTION)
+
+        order.refresh_from_db()
+        self.assertEqual(order.fulfilment_status, "fulfilled")
+
+    def test_a_refused_delivery_never_regresses_the_aggregate(self):
+        order = self._order_in("confirmed")
+        first = self._parcel(order, "TRK-461")
+        second = self._parcel(order, "TRK-462")
+        self._advance(first, Shipment.Status.DISPATCHED)
+        self._advance(second, Shipment.Status.DISPATCHED)
+
+        self._advance(first, Shipment.Status.DELIVERED)
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(order.fulfilment_status, "fulfilled")
+        self.assertEqual(self._order_events(order), [("confirmed", "shipped")])
+
+    def test_a_delivered_parcel_advances_the_aggregate_even_when_refused(self):
+        # The delivery gate is about the ORDER status; the aggregate is about
+        # the parcels. A delivered parcel can complete the aggregate while a
+        # sibling has not arrived, and the refusal must not discard it.
+        order = self._order_in("confirmed")
+        waiting = self._parcel(order, "TRK-463")
+        jumping = self._parcel(order, "TRK-464")
+        self._advance(waiting, Shipment.Status.DISPATCHED)
+        order.refresh_from_db()
+        self.assertEqual(order.fulfilment_status, "partially_fulfilled")
+
+        self._advance(jumping, Shipment.Status.DELIVERED)
+
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(order.fulfilment_status, "fulfilled")
+        self.assertEqual(self._order_events(order), [("confirmed", "shipped")])
+
+    def test_the_aggregate_covers_exactly_the_post_dispatch_shipment_statuses(self):
+        # The aggregate's vocabulary lives in orders.state (Django-free); this
+        # pin makes a rename, a new parcel status, or a reclassification a
+        # deliberate decision. Both directions: the constant is exactly the
+        # dispatched-or-beyond statuses, AND every other Shipment.Status is
+        # exactly the two deliberately non-counting ones - so a status added
+        # to the model alone fails here instead of silently dropping out.
+        self.assertEqual(
+            order_state.PARCEL_DISPATCHED_OR_BEYOND,
+            frozenset(
+                {
+                    Shipment.Status.DISPATCHED,
+                    Shipment.Status.IN_TRANSIT,
+                    Shipment.Status.DELIVERED,
+                }
+            ),
+        )
+        self.assertEqual(
+            set(Shipment.Status.values) - set(order_state.PARCEL_DISPATCHED_OR_BEYOND),
+            {"label_created", "exception"},
+        )
+
     def test_a_parcel_driven_move_refreshes_the_order_updated_at(self):
         # A transition is a write to the row, so its freshness marker must move with it: a shipment-driven
         # move that omits updated_at leaves the order looking untouched on any "changed since" query.
         order = self._order_in("confirmed")
         shipment = self._parcel(order)
-        stale = datetime(2026, 1, 1, tzinfo=dt_timezone.utc)
+        stale = datetime(2026, 1, 1, tzinfo=UTC)
         Order.objects.filter(pk=order.pk).update(updated_at=stale)
         order.refresh_from_db()
         self.assertEqual(order.updated_at, stale)
@@ -1606,8 +1727,8 @@ class OrderLifecycleSyncTests(ShipmentTestCase):
         order = self._order_in("confirmed")
         shipment = self._parcel(order)
 
-        with patch(
-            "shipping.admin.sync_order_status", side_effect=RuntimeError("boom")
+        with patch.object(
+            shipping_admin, "sync_order_status", side_effect=RuntimeError("boom")
         ):
             with self.assertRaises(RuntimeError):
                 self._advance(shipment, Shipment.Status.DISPATCHED)
@@ -1814,7 +1935,7 @@ class ProviderTrackingUrlTests(ShipmentTestCase):
 
     def test_rendering_the_link_makes_no_network_call(self):
         self.linked()
-        with patch("urllib.request.urlopen") as urlopen:
+        with patch.object(urllib.request, "urlopen") as urlopen:
             self.assertEqual(
                 self.shipment.tracking_url,
                 "https://track.delhivery.com/TRK-401",

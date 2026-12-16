@@ -164,16 +164,23 @@ class DispatchTests(ApiTestCase):
         self.assertIn("499.99", message.body)
         self.assertIn(f"{settings.FRONTEND_URL}/orders/", message.body)
 
-    def test_missing_order_context_warns_and_skips(self):
-        with self.assertLogs("common.notifications", level="WARNING") as logs:
-            notifications.dispatch(AuditEvent.EventType.ORDER_PAID, {})
+    def test_missing_order_context_logs_exception_and_skips(self):
+        # S1/R1: the handler raises UnresolvableNotification; dispatch keeps
+        # its never-raises contract but logs the failure at ERROR.
+        with self.assertLogs("common.notifications", level="ERROR") as logs:
+            result = notifications.dispatch(AuditEvent.EventType.ORDER_PAID, {})
+        self.assertIsNone(result)
         self.assertEqual(len(mail.outbox), 0)
-        self.assertIn("missing order", "\n".join(logs.output))
+        output = "\n".join(logs.output)
+        self.assertIn(
+            "UnresolvableNotification: dispatch order.paid: missing order in context",
+            output,
+        )
 
     def test_send_failure_is_logged_and_swallowed(self):
         order = _make_order(self.make_user("notifyfail"))
-        with mock.patch(
-            "common.notifications.send_email", side_effect=Exception("smtp down")
+        with mock.patch.object(
+            notifications, "send_email", side_effect=Exception("smtp down")
         ):
             with self.assertLogs("common.notifications", level="ERROR") as logs:
                 notifications.dispatch(
@@ -233,12 +240,16 @@ class OrderPaidProofEventTests(ApiTestCase):
         self.assertIn("499.99", message.body)
 
     def test_enqueue_failure_does_not_break_the_payment(self):
+        # Issue #110 R2: the failure is logged on common.notifications and
+        # the intent stays PENDING for replay (never lost, never rolled back).
+        from common.models import NotificationIntent
+
         with mock.patch.object(
             notifications,
             "enqueue",
             side_effect=RuntimeError("outbox unavailable"),
         ):
-            with self.assertLogs("orders.views.payment", level="ERROR"):
+            with self.assertLogs("common.notifications", level="ERROR"):
                 res = self._pay()
         self.assertEqual(res.status_code, 200, res.data)
         order = Order.objects.get(pk=res.data["order_id"])
@@ -249,6 +260,8 @@ class OrderPaidProofEventTests(ApiTestCase):
             ).exists()
         )
         self.assertEqual(NotificationOutbox.objects.count(), 0)
+        intent = NotificationIntent.objects.get(event_type="order.paid")
+        self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
         self.assertEqual(len(mail.outbox), 0)
 
 
@@ -279,8 +292,8 @@ class PostCommitDispatchTests(ApiTestCase):
 
     def test_post_commit_send_failure_is_logged_and_swallowed(self):
         order = _make_order(self.make_user("postcommitfail"))
-        with mock.patch(
-            "common.notifications.send_email", side_effect=Exception("smtp down")
+        with mock.patch.object(
+            notifications, "send_email", side_effect=Exception("smtp down")
         ):
             with self.assertLogs("common.notifications", level="ERROR") as logs:
                 with self.captureOnCommitCallbacks(execute=True):

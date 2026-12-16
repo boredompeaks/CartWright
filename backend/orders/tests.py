@@ -14,7 +14,7 @@ from django.contrib.auth.models import User
 from django.core import mail
 from django.core.cache import cache
 from django.core.management import call_command
-from django.db import IntegrityError, connection
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.test import SimpleTestCase, TransactionTestCase, override_settings, tag
 from django.utils import timezone
 from rest_framework.settings import api_settings
@@ -23,7 +23,7 @@ from rest_framework.throttling import ScopedRateThrottle
 
 from cart.models import Cart, CartItem
 from common import notifications
-from common.models import AuditEvent, NotificationOutbox
+from common.models import AuditEvent, NotificationIntent, NotificationOutbox
 from common.money import to_minor_units
 from common.roles import ROLE_FINANCE, ROLE_SUPPORT
 from common.testing import (
@@ -41,7 +41,7 @@ from orders.models import Coupon, Order, OrderItem, OrderStatusEvent, PaymentEve
 from orders.serializers import OrderItemSerializer, OrderSerializer
 from orders.views.checkout import _mint_order_reservations, apply_coupon
 from orders.views.payment import create_payment
-from products.models import StockMovement, StockReservation, products
+from products.models import Product, StockMovement, StockReservation
 from shipping.models import ShippingMethod, ShippingRate
 
 
@@ -133,7 +133,12 @@ class CurrencyStoreConfigTests(OrderTestBase):
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["currency"], "USD")
         client_mock.order.create.assert_called_once_with(
-            {"amount": 100000, "currency": "USD", "receipt": f"order_{order.id}"}
+            {
+                "amount": 100000,
+                "currency": "USD",
+                "receipt": f"order_{order.id}_100000",
+            },
+            timeout=settings.RAZORPAY_TIMEOUT,
         )
 
     def test_recorded_currency_is_frozen_against_later_setting_changes(self):
@@ -216,12 +221,12 @@ class CurrencyExposureTests(OrderTestBase):
         self.assertIn("currency", OrderItemSerializer.Meta.fields)
         self.assertIn("currency", OrderItemSerializer.Meta.read_only_fields)
 
-        checkout = self.checkout()
+        checkout = self.checkout(idempotency_key="currency-replay-checkout")
         self.assertEqual(checkout.status_code, 201, checkout.data)
         self.assertEqual(checkout.data["currency"], "INR")
         self.assertEqual(checkout.data["items"][0]["currency"], "INR")
 
-        replay = self.checkout()
+        replay = self.checkout(idempotency_key="currency-replay-checkout")
         self.assertEqual(replay.status_code, 200, replay.data)
         self.assertEqual(replay.data["currency"], "INR")
 
@@ -419,6 +424,45 @@ class ApplyCouponThrottleTests(OrderTestBase):
             throttled = self._preview("GHOST404")
         self.assertEqual(throttled.status_code, 429, throttled.data)
 
+    def test_one_client_bursts_429_while_another_client_keeps_its_budget(self):
+        # Deployed chain: client -> Cloudflare edge -> nginx. Rotating the
+        # edge address or prefixing a spoofed XFF entry must not mint a fresh
+        # budget for the same client; a different client is unaffected.
+        rates = dict(api_settings.DEFAULT_THROTTLE_RATES)
+        rates["coupon"] = "2/min"
+        client_a = self.fresh_client()
+        client_b = self.fresh_client()
+
+        def preview(client, forwarded_for):
+            return client.post(
+                "/api/orders/apply-coupon/",
+                {"code": "GHOST404"},
+                format="json",
+                REMOTE_ADDR="10.0.0.5",
+                HTTP_X_FORWARDED_FOR=forwarded_for,
+            )
+
+        with mock.patch.object(ScopedRateThrottle, "THROTTLE_RATES", rates):
+            with override_settings(
+                REST_FRAMEWORK={**settings.REST_FRAMEWORK, "NUM_PROXIES": 2}
+            ):
+                cache.clear()
+                for forwarded_for in (
+                    "203.0.113.7, 198.41.128.1",
+                    # Spoofed prefix + a different Cloudflare edge address.
+                    "1.2.3.4, 203.0.113.7, 198.41.128.99",
+                ):
+                    with self.subTest(forwarded_for=forwarded_for):
+                        self.assertNotEqual(
+                            preview(client_a, forwarded_for).status_code, 429
+                        )
+                throttled = preview(client_a, "203.0.113.7, 198.41.128.2")
+                self.assertEqual(throttled.status_code, 429, throttled.data)
+                self.assertIn("Retry-After", throttled.headers)
+                self.assertNotEqual(
+                    preview(client_b, "203.0.113.8, 198.41.128.1").status_code, 429
+                )
+
 
 @tag("orders")
 class MoneyWireFormatTests(OrderTestBase):
@@ -519,7 +563,7 @@ class CheckoutTests(OrderTestBase):
     def test_f11_rounding_parity_between_preview_and_checkout(self):
         self.make_product(name="Grand Cru", price="1999.99", stock=5)
         self.seed_session_cart([])
-        product = products.objects.get(name="Grand Cru")
+        product = Product.objects.get(name="Grand Cru")
         CartItem.objects.create(
             cart=self.current_cart(),
             product=product,
@@ -589,7 +633,12 @@ class CheckoutTests(OrderTestBase):
             with self.subTest(field=field):
                 payload = self.checkout_payload()
                 payload.pop(field)
-                res = self.client.post("/api/orders/checkout/", payload, format="json")
+                res = self.client.post(
+                    "/api/orders/checkout/",
+                    payload,
+                    format="json",
+                    HTTP_IDEMPOTENCY_KEY="missing-field-checkout",
+                )
                 self.assertEqual(res.status_code, 400, res.data)
                 self.assertEqual(res.data["error"], f"{field} is required")
 
@@ -604,7 +653,10 @@ class CheckoutTests(OrderTestBase):
         self.api_login("buyer", client=client)
         self.current_cart(client).delete()
         res = client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="cartless-checkout",
         )
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Cart not found")
@@ -615,7 +667,10 @@ class CheckoutTests(OrderTestBase):
         guest = self.fresh_client()
         self.seed_session_cart([(self.product, 1)], client=guest)
         res = guest.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="guest-no-email-checkout",
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["error"], "guest_email is required")
@@ -634,7 +689,7 @@ class CheckoutStockGateTests(OrderTestBase):
     """The scan gate is advisory (raw on-hand, 400); reservation-time ATS under product locks is authoritative at checkout, and the sale writer re-checks ATS as the late-capture backstop."""
 
     def test_insufficient_stock_at_creation_returns_400_without_side_effects(self):
-        products.objects.filter(pk=self.product.pk).update(stock=1)
+        self.product.variants.update(stock=1)
 
         res = self.checkout()
 
@@ -653,10 +708,11 @@ class CheckoutStockGateTests(OrderTestBase):
         cart = self.current_cart()
         self.assertEqual(cart.items.get().quantity, 2)
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 1)
+        self.assertEqual(self.product.variants.get().stock, 1)
+        self.assertEqual(self.product.stock, 10)
 
     def test_zero_stock_line_rejected(self):
-        products.objects.filter(pk=self.product.pk).update(stock=0)
+        self.product.variants.update(stock=0)
 
         res = self.checkout()
 
@@ -665,7 +721,7 @@ class CheckoutStockGateTests(OrderTestBase):
         self.assertEqual(Order.objects.count(), 0)
 
     def test_exact_remaining_stock_succeeds(self):
-        products.objects.filter(pk=self.product.pk).update(stock=2)
+        self.product.variants.update(stock=2)
 
         res = self.checkout()
 
@@ -674,7 +730,8 @@ class CheckoutStockGateTests(OrderTestBase):
         self.assertEqual(order.items.get().quantity, 2)
 
     def test_safety_stock_narrows_available_to_sell_at_reservation(self):
-        products.objects.filter(pk=self.product.pk).update(stock=2, safety_stock=1)
+        self.product.variants.update(stock=2)
+        Product.objects.filter(pk=self.product.pk).update(safety_stock=1)
 
         res = self.checkout()
 
@@ -688,7 +745,8 @@ class CheckoutStockGateTests(OrderTestBase):
 
     def test_quantity_equal_to_available_with_safety_stock_succeeds(self):
         # stock 3 - safety 1 = ATS 2, exactly the seeded cart quantity.
-        products.objects.filter(pk=self.product.pk).update(stock=3, safety_stock=1)
+        self.product.variants.update(stock=3)
+        Product.objects.filter(pk=self.product.pk).update(safety_stock=1)
 
         res = self.checkout()
 
@@ -700,7 +758,7 @@ class CheckoutStockGateTests(OrderTestBase):
         self.assertEqual(hold.quantity, 2)
 
     def test_a_second_checkout_is_refused_when_holds_exhaust_ats(self):
-        products.objects.filter(pk=self.product.pk).update(stock=2)
+        self.product.variants.update(stock=2)
         first = self.checkout()
         self.assertEqual(first.status_code, 201, first.data)
 
@@ -710,7 +768,10 @@ class CheckoutStockGateTests(OrderTestBase):
         self.seed_session_cart([(self.product, 2)], client=client)
 
         res = client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="stock-gate-second-checkout",
         )
 
         self.assertEqual(res.status_code, 409, res.data)
@@ -728,7 +789,7 @@ class CheckoutStockGateTests(OrderTestBase):
         self.seed_session_cart([])
         cart = self.current_cart()
         CartItem.objects.create(cart=cart, product=second, quantity=1)
-        products.objects.filter(pk=self.product.pk).update(stock=1)
+        self.product.variants.update(stock=1)
 
         res = self.checkout()
 
@@ -746,8 +807,8 @@ class CheckoutStockGateTests(OrderTestBase):
         self.seed_session_cart([])
         cart = self.current_cart()
         CartItem.objects.create(cart=cart, product=second, quantity=3)
-        products.objects.filter(pk=self.product.pk).update(stock=1)
-        products.objects.filter(pk=second.pk).update(stock=2)
+        self.product.variants.update(stock=1)
+        second.variants.update(stock=2)
 
         res = self.checkout()
 
@@ -767,10 +828,10 @@ class CheckoutDedupTests(OrderTestBase):
     """The accidental double-click retry resubmits a byte-identical payload against an unchanged cart, so identical still-payable pending submissions collapse onto the first order."""
 
     def test_double_click_resubmission_replays_the_same_order(self):
-        first = self.checkout()
+        first = self.checkout(idempotency_key="double-click-checkout")
         self.assertEqual(first.status_code, 201, first.data)
 
-        second = self.checkout()
+        second = self.checkout(idempotency_key="double-click-checkout")
 
         self.assertEqual(second.status_code, 200, second.data)
         self.assertEqual(second.data["id"], first.data["id"])
@@ -785,8 +846,8 @@ class CheckoutDedupTests(OrderTestBase):
         )
 
     def test_replayed_order_is_the_one_that_gets_paid(self):
-        self.checkout()
-        replay = self.checkout()
+        self.checkout(idempotency_key="replayed-paid-checkout")
+        replay = self.checkout(idempotency_key="replayed-paid-checkout")
         self.assertEqual(replay.status_code, 200, replay.data)
 
         client_mock = self.razorpay_mock()
@@ -805,7 +866,10 @@ class CheckoutDedupTests(OrderTestBase):
         self.api_login("other", client=other_client)
         self.seed_session_cart([(self.product, 2)], client=other_client)
         res = other_client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="other-user-checkout",
         )
 
         # The guard is keyed per user: two buyers racing the same stock keep two orders, and the
@@ -863,9 +927,10 @@ class CheckoutDedupTests(OrderTestBase):
     def test_settled_order_does_not_block_a_new_identical_checkout(self):
         first = self.checkout()
         self.assertEqual(first.status_code, 201, first.data)
-        Order.objects.filter(pk=first.data["id"]).update(
-            status="confirmed", razorpay_payment_id="pay_SETTLED"
-        )
+        settled = Order.objects.get(pk=first.data["id"])
+        settled.status = "confirmed"
+        settled.razorpay_payment_id = "pay_SETTLED"
+        settled.save(update_fields=["status", "razorpay_payment_id"])
 
         res = self.checkout()
 
@@ -893,7 +958,12 @@ class CreatePaymentTests(OrderTestBase):
             res.data["key_id"], TEST_RAZORPAY_KEY_ID
         )  # dummy, never the real key
         client_mock.order.create.assert_called_once_with(
-            {"amount": 100000, "currency": "INR", "receipt": f"order_{order.id}"}
+            {
+                "amount": 100000,
+                "currency": "INR",
+                "receipt": f"order_{order.id}_100000",
+            },
+            timeout=settings.RAZORPAY_TIMEOUT,
         )
         order.refresh_from_db()
         self.assertEqual(order.razorpay_order_id, "order_TEST001")
@@ -914,7 +984,12 @@ class CreatePaymentTests(OrderTestBase):
         self.assertEqual(res.data["amount"], 1000)
         self.assertEqual(res.data["currency"], "JPY")
         client_mock.order.create.assert_called_once_with(
-            {"amount": 1000, "currency": "JPY", "receipt": f"order_{order.id}"}
+            {
+                "amount": 1000,
+                "currency": "JPY",
+                "receipt": f"order_{order.id}_1000",
+            },
+            timeout=settings.RAZORPAY_TIMEOUT,
         )
 
     def test_a_legacy_intent_in_a_non_two_decimal_currency_is_replaced(self):
@@ -939,7 +1014,12 @@ class CreatePaymentTests(OrderTestBase):
         self.assertEqual(again.data["amount"], 1000)
         self.assertEqual(again.data["razorpay_order_id"], "order_JPY_NEW")
         client_mock.order.create.assert_called_once_with(
-            {"amount": 1000, "currency": "JPY", "receipt": f"order_{order.id}"}
+            {
+                "amount": 1000,
+                "currency": "JPY",
+                "receipt": f"order_{order.id}_1000",
+            },
+            timeout=settings.RAZORPAY_TIMEOUT,
         )
         order.refresh_from_db()
         self.assertEqual(order.razorpay_order_id, "order_JPY_NEW")
@@ -1090,7 +1170,7 @@ class CreatePaymentAtomicityTests(OrderTestBase):
         return save, calls
 
     def test_persist_retries_after_a_unique_violation(self):
-        self.razorpay_mock(order_id="order_RETRY01")
+        client_mock = self.razorpay_mock(order_id="order_RETRY01")
         order = self.create_order()
         flaky_save, calls = self._flaky_save(fail_times=1)
 
@@ -1102,6 +1182,16 @@ class CreatePaymentAtomicityTests(OrderTestBase):
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["razorpay_order_id"], "order_RETRY01")
         self.assertEqual(len(calls), 2)
+        # The retry reuses this request's mint instead of minting a second
+        # gateway order to orphan (#111 C2, Devin review on #178).
+        client_mock.order.create.assert_called_once_with(
+            {
+                "amount": 100000,
+                "currency": "INR",
+                "receipt": f"order_{order.id}_100000",
+            },
+            timeout=settings.RAZORPAY_TIMEOUT,
+        )
         order.refresh_from_db()
         self.assertEqual(order.razorpay_order_id, "order_RETRY01")
         self.assertEqual(
@@ -1148,7 +1238,10 @@ class CreatePaymentAtomicityTests(OrderTestBase):
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["razorpay_order_id"], "order_WINNER")
-        client_mock.order.create.assert_called_once()
+        # The mint moved under the row lock (#111 C2): the locked re-check
+        # adopts the winner before any gateway call, so the loser mints
+        # nothing instead of minting an orphan to discard.
+        client_mock.order.create.assert_not_called()
         self.assertEqual(
             AuditEvent.objects.filter(
                 order=order,
@@ -1224,7 +1317,7 @@ class VerifyPaymentTests(OrderTestBase):
         self.assertEqual(order.razorpay_payment_id, "pay_TEST001")
         self.assertIsNotNone(order.paid_at)
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 8)
+        self.assertEqual(self.product.variants.get().stock, 8)
 
     def test_failed_verify_marks_nothing_without_a_matching_order(self):
         client_mock, order, payload = self._prepare_paid_setup()
@@ -1308,8 +1401,8 @@ class VerifyPaymentTests(OrderTestBase):
 
         self.product.refresh_from_db()
         second.refresh_from_db()
-        self.assertEqual(self.product.stock, 8)
-        self.assertEqual(second.stock, 3)
+        self.assertEqual(self.product.variants.get().stock, 8)
+        self.assertEqual(second.variants.get().stock, 3)
 
         coupon.refresh_from_db()
         self.assertEqual(coupon.used_count, 1)
@@ -1383,8 +1476,8 @@ class VerifyPaymentTests(OrderTestBase):
 
         self.product.refresh_from_db()
         second.refresh_from_db()
-        self.assertEqual(self.product.stock, 8)
-        self.assertEqual(second.stock, 3)
+        self.assertEqual(self.product.variants.get().stock, 8)
+        self.assertEqual(second.variants.get().stock, 3)
 
     def test_verify_without_session_cookie_clears_the_linked_cart(self):
         """Cart cleanup follows the Cart.order link inside commit_order_sale, so it no longer depends on the request carrying the session cookie."""
@@ -1423,21 +1516,24 @@ class VerifyPaymentTests(OrderTestBase):
 
         order.refresh_from_db()
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 8)
+        self.assertEqual(self.product.variants.get().stock, 8)
         coupon.refresh_from_db()
         self.assertEqual(coupon.used_count, 1)
         self.assertEqual(order.status, "confirmed")
         self.assertEqual(StockMovement.objects.count(), 1)
 
     def test_insufficient_stock_at_verify_returns_409(self):
-        """V-03: when stock is gone at verify the order stays pending with money captured, and no refund flow exists yet."""
+        """V-03, as updated by #86: stock gone at verify binds the captured
+        money held-for-refund (pending order, captured payment), where the
+        pre-#86 pin left it pending and unbound to hide the charge."""
         order = self.create_order()
         self.razorpay_mock(order_id="order_RACE")
         self.client.post("/api/orders/payment/", {"order_id": order.id}, format="json")
         order.refresh_from_db()
-        products.objects.filter(pk=self.product.pk).update(
+        Product.objects.filter(pk=self.product.pk).update(
             stock=1
         )  # sold out elsewhere meanwhile
+        self.product.variants.update(stock=1)
 
         payload = {
             "order_id": order.id,
@@ -1456,7 +1552,9 @@ class VerifyPaymentTests(OrderTestBase):
         self.product.refresh_from_db()
         self.assertEqual(order.status, "pending")
         self.assertEqual(self.product.stock, 1)
-        self.assertIsNone(order.razorpay_payment_id)
+        # #86: the confirmed capture binds held instead of vanishing unbound.
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_RACE")
         self.assertEqual(StockMovement.objects.count(), 0)
 
     def test_coupon_invalidated_between_checkout_and_verify_returns_409(self):
@@ -1511,7 +1609,9 @@ class VerifyPaymentTests(OrderTestBase):
         self.assertEqual(res.data["error"], "The coupon is no longer valid")
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
-        self.assertEqual(order.payment_status, "pending")
+        # #86: a refused capture after provider confirmation binds held.
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_RACED")
         self.assertEqual(
             order.stock_reservations.get().status,
             StockReservation.Status.RELEASED,
@@ -1526,6 +1626,33 @@ class VerifyPaymentTests(OrderTestBase):
         self.assertEqual(res.data["error"], "Payment does not belong to this order")
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
+
+    def test_a_legacy_intent_in_a_non_two_decimal_currency_is_refused(self):
+        # A pre-marker intent was minted at the 2-dp x100 scale: for this JPY
+        # order that is 100000 minor units, not the exponent-correct 1000.
+        # Verify reconstructs the legacy scale (never converts it) and refuses.
+        order = self.create_order()
+        Order.objects.filter(pk=order.pk).update(
+            currency="JPY", razorpay_order_id="order_LEGACY"
+        )
+        order.refresh_from_db()
+
+        res = self.client.post(
+            "/api/orders/payment/verify/",
+            {
+                "order_id": order.id,
+                "razorpay_order_id": "order_LEGACY",
+                "razorpay_payment_id": "pay_LEGACY",
+                "razorpay_signature": "sig",
+            },
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(res.data["error"], "Payment amount does not match this order")
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertIsNone(order.razorpay_payment_id)
 
     def test_verify_requires_order_id_and_known_order(self):
         self.razorpay_mock()
@@ -1598,6 +1725,70 @@ class VerifyPaymentTests(OrderTestBase):
         )
         sync_dispatch.assert_not_called()
         post_commit_dispatch.assert_not_called()
+
+    def test_verify_payment_contains_a_real_database_error_from_the_outbox_check(self):
+        """PR271-delta2: a real DatabaseError in the outbox check aborts the capture.
+
+        The check SELECT is the only statement enqueue_durable runs outside a
+        savepoint, so on PostgreSQL its failure poisons the caller's money
+        transaction: the view still answers 200 while the capture rolls back.
+        The pin asserts the money row (not the status code) and that the
+        intent recorded the failure for replay.
+        """
+        client_mock, order, payload = self._prepare_paid_setup()
+        real_check = notifications._intent_enqueued
+
+        def aborting_check(intent):
+            # A real server error, not a mock exception: bigint overflow is a
+            # PG DataError / SQLite OperationalError, and PG refuses every
+            # later statement until the enclosing transaction is rolled back.
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT abs(-9223372036854775808)")
+            return real_check(intent)
+
+        try:
+            with transaction.atomic():
+                with mock.patch.object(
+                    notifications, "_intent_enqueued", aborting_check
+                ):
+                    res = self.client.post(
+                        "/api/orders/payment/verify/", payload, format="json"
+                    )
+        except DatabaseError:
+            res = None
+
+        # A 200 over a rolled-back capture is exactly the bug, so the order
+        # row is asserted first and the response only afterwards.
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, payload["razorpay_payment_id"])
+        self.assertIsNotNone(res)
+        self.assertEqual(res.status_code, 200, getattr(res, "data", None))
+        intent = NotificationIntent.objects.get(
+            event_type=AuditEvent.EventType.ORDER_PAID
+        )
+        self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
+        self.assertRegex(intent.last_error, r"^(DataError|OperationalError): ")
+        self.assertEqual(intent.attempts, 1)
+        # The failed attempt's outbox write rolled back with it; replay is
+        # what delivers the mail, exactly once.
+        self.assertFalse(
+            NotificationOutbox.objects.filter(
+                event_type=AuditEvent.EventType.ORDER_PAID
+            ).exists()
+        )
+        self.assertEqual(
+            notifications.replay_pending_notification_intents().delivered, 1
+        )
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.DONE)
+        self.assertEqual(
+            NotificationOutbox.objects.filter(
+                event_type=AuditEvent.EventType.ORDER_PAID
+            ).count(),
+            1,
+        )
 
     def test_no_mail_is_sent_on_the_request_thread_and_the_queue_delivers(self):
         client_mock, order, payload = self._prepare_paid_setup()
@@ -2015,11 +2206,10 @@ class BusinessEventTimestampTests(OrderTestBase):
         # unpaid order, so the bulk unpaid-cancel must skip it under the
         # lock and leave it for the refund seam.
         order = self.create_order()
-        Order.objects.filter(pk=order.pk).update(
-            payment_status="captured",
-            razorpay_payment_id="pay_HELD_BULK",
-            paid_at=timezone.now(),
-        )
+        order.payment_status = "captured"
+        order.razorpay_payment_id = "pay_HELD_BULK"
+        order.paid_at = timezone.now()
+        order.save(update_fields=["payment_status", "razorpay_payment_id", "paid_at"])
 
         res = self._run_admin_action("cancel_pending", [order])
 
@@ -2035,11 +2225,10 @@ class BusinessEventTimestampTests(OrderTestBase):
         # move exactly like the API and bulk doors.
         self._admin_login()
         order = self.create_order()
-        Order.objects.filter(pk=order.pk).update(
-            payment_status="captured",
-            razorpay_payment_id="pay_HELD_FORM",
-            paid_at=timezone.now(),
-        )
+        order.payment_status = "captured"
+        order.razorpay_payment_id = "pay_HELD_FORM"
+        order.paid_at = timezone.now()
+        order.save(update_fields=["payment_status", "razorpay_payment_id", "paid_at"])
         res = self.client.post(
             f"/admin/orders/order/{order.id}/change/",
             {
@@ -2296,21 +2485,19 @@ class AdminOrdersApiTests(ApiTestCase):
 
     @staticmethod
     def _make_order(user, status="pending", **overrides):
-        fields = dict(
-            user=user,
-            full_name="Seam Buyer",
-            phone="9999999999",
-            address="1 Test Lane",
-            city="Indore",
-            state="MP",
-            pincode="452001",
-            total_amount=Decimal("750.00"),
-        )
+        fields = {
+            "user": user,
+            "full_name": "Seam Buyer",
+            "phone": "9999999999",
+            "address": "1 Test Lane",
+            "city": "Indore",
+            "state": "MP",
+            "pincode": "452001",
+            "total_amount": Decimal("750.00"),
+        }
         fields.update(overrides)
+        fields.setdefault("status", status)
         order = Order.objects.create(**fields)
-        if status != "pending":
-            Order.objects.filter(pk=order.pk).update(status=status)
-            order.refresh_from_db()
         return order
 
     @staticmethod
@@ -2384,7 +2571,7 @@ class AdminOrdersApiTests(ApiTestCase):
     def test_list_uses_the_house_page_number_envelope(self):
         admin = self.make_staff()
         self.client.force_authenticate(admin)
-        for i in range(3):
+        for _ in range(3):
             self._make_order(self.buyer)
         res = self.client.get(self.LIST_URL)
         self.assertEqual(res.status_code, 200, res.data)
@@ -2434,8 +2621,12 @@ class AdminOrdersApiTests(ApiTestCase):
             name="Walk Rose", price="750.00", stock=5, category="Floral"
         )
         _attach_order_item(self.order, walk_product)
-        Order.objects.filter(pk=self.order.pk).update(payment_status="captured")
+        # PR162-delta1: pending+captured is the held shape, so the capture
+        # lands after the confirm step, as the sale writers leave it.
         for expected in ("confirmed", "shipped", "delivered"):
+            if expected == "shipped":
+                self.order.payment_status = "captured"
+                self.order.save(update_fields=["payment_status"])
             res = self.client.post(f"{self.LIST_URL}{self.order.id}/fulfill/")
             self.assertEqual(res.status_code, 200, res.data)
             self.assertEqual(res.data["status"], expected)
@@ -2492,6 +2683,9 @@ class AdminOrdersApiTests(ApiTestCase):
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(res.data["code"], "conflict")
         self.assertIn("refund", res.data["error"])
+        # #79 PR4: the hint names the canonical v1 admin refund endpoint.
+        self.assertIn("POST /api/v1/admin/orders/<id>/refund/", res.data["error"])
+        self.assertNotIn("/api/admin/orders/", res.data["error"])
         paid.refresh_from_db()
         self.assertEqual(paid.status, "confirmed")
         self.assertIsNone(paid.cancelled_at)
@@ -2513,6 +2707,9 @@ class AdminOrdersApiTests(ApiTestCase):
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(res.data["code"], "conflict")
         self.assertIn("refund", res.data["error"])
+        # #79 PR4: exact v1 hint, never the legacy alias.
+        self.assertIn("POST /api/v1/admin/orders/<id>/refund/", res.data["error"])
+        self.assertNotIn("/api/admin/orders/", res.data["error"])
         held.refresh_from_db()
         self.assertEqual(held.status, "pending")
         self.assertIsNone(held.cancelled_at)
@@ -2620,7 +2817,8 @@ class BulkSetStatusRaceGuardTests(ApiTestCase):
                     RacingQuerySet.raced = True
                     # The pk snapshot is taken, then a concurrent actor legally flips the victim before the UPDATE
                     # runs.
-                    Order.objects.filter(pk=victim.pk).update(status="cancelled")
+                    victim.status = "cancelled"
+                    victim.save(update_fields=["status"])
                 return pks
 
         admin._bulk_set_status(request, RacingQuerySet(Order), "confirmed")
@@ -2704,7 +2902,6 @@ class OrderStateSourceTests(SimpleTestCase):
             ("pending", "captured"),
             ("pending", "failed"),
             ("failed", "captured"),
-            ("authorized", "captured"),
             ("captured", "partially_refunded"),
             ("captured", "refunded"),
             ("partially_refunded", "refunded"),
@@ -2905,13 +3102,10 @@ class LifecycleWiringTests(OrderTestBase):
             state="s",
             pincode="1",
             total_amount=Decimal("10.00"),
-        )
-        Order.objects.filter(pk=order.pk).update(
             status=status,
             payment_status=order_state.payment_for_status(status),
             fulfilment_status=order_state.fulfilment_for_status(status),
         )
-        order.refresh_from_db()
         return order
 
     def test_verify_payment_captures_the_payment_dimension(self):
@@ -2986,6 +3180,42 @@ class LifecycleWiringTests(OrderTestBase):
         self.assertEqual(order.status, "shipped")
         self.assertEqual(order.fulfilment_status, "fulfilled")
         self.assertEqual(order.payment_status, "captured")
+
+    def test_admin_change_form_same_status_edit_keeps_a_partial_fulfilment(self):
+        # A parcel aggregate can leave the row partially fulfilled (#66 S4);
+        # editing customer details without touching the status must not
+        # re-derive fulfilment from the legacy status map.
+        order = self._order_with_status(self.buyer, "confirmed")
+        _attach_order_item(order, self.product)
+        order.status = "shipped"
+        order.fulfilment_status = "partially_fulfilled"
+        order.save(update_fields=["status", "fulfilment_status"])
+        admin_client = self._admin_client()
+
+        res = admin_client.post(
+            f"/admin/orders/order/{order.id}/change/",
+            {
+                "user": order.user_id,
+                "full_name": order.full_name,
+                "phone": "9876543210",
+                "address": order.address,
+                "city": order.city,
+                "state": order.state,
+                "pincode": order.pincode,
+                "status": "shipped",
+                "_save": "Save",
+                "items-TOTAL_FORMS": "0",
+                "items-INITIAL_FORMS": "0",
+                "items-MIN_NUM_FORMS": "0",
+                "items-MAX_NUM_FORMS": "1000",
+            },
+            follow=True,
+        )
+
+        self.assertEqual(res.status_code, 200)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "shipped")
+        self.assertEqual(order.fulfilment_status, "partially_fulfilled")
 
     def test_admin_change_form_stamps_the_shipping_event_timestamps(self):
         order = self._order_with_status(self.buyer, "confirmed")
@@ -3234,14 +3464,17 @@ class LifecycleWiringTests(OrderTestBase):
 
     def test_json_seam_fulfil_walk_syncs_fulfilment_dimension(self):
         order = self.create_order()
-        Order.objects.filter(pk=order.pk).update(payment_status="captured")
         support = self._staff_client("dimsupp")
 
+        # PR162-delta1: capture lands after confirm (pending+captured = held).
         for expected_status, expected_fulfilment in (
             ("confirmed", "unfulfilled"),
             ("shipped", "fulfilled"),
             ("delivered", "fulfilled"),
         ):
+            if expected_status == "shipped":
+                order.payment_status = "captured"
+                order.save(update_fields=["payment_status"])
             res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
             self.assertEqual(res.status_code, 200, res.data)
             self.assertEqual(res.data["status"], expected_status)
@@ -3350,13 +3583,10 @@ class TransitionAuditTrailTests(OrderTestBase):
             state="s",
             pincode="1",
             total_amount=Decimal("10.00"),
-        )
-        Order.objects.filter(pk=order.pk).update(
             status=status,
             payment_status=order_state.payment_for_status(status),
             fulfilment_status=order_state.fulfilment_for_status(status),
         )
-        order.refresh_from_db()
         return order
 
     def test_checkout_appends_the_creation_event(self):
@@ -3551,11 +3781,13 @@ class TransitionAuditTrailTests(OrderTestBase):
 
     def test_json_seam_fulfil_appends_events_with_the_staff_actor(self):
         order = self.create_order()
-        Order.objects.filter(pk=order.pk).update(payment_status="captured")
         support = self._staff_client("auditsupp")
 
         res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
         self.assertEqual(res.status_code, 200, res.data)
+        # PR162-delta1: capture lands after confirm (pending+captured = held).
+        order.payment_status = "captured"
+        order.save(update_fields=["payment_status"])
         res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
         self.assertEqual(res.status_code, 200, res.data)
 
@@ -3630,7 +3862,8 @@ class TransitionAuditTrailTests(OrderTestBase):
                 if not CancellingQuerySet.raced:
                     CancellingQuerySet.raced = True
                     # The snapshot saw both rows pending; the victim gets paid before the write runs.
-                    Order.objects.filter(pk=victim.pk).update(status="confirmed")
+                    victim.status = "confirmed"
+                    victim.save(update_fields=["status"])
                 return pks
 
         admin.cancel_pending(request, CancellingQuerySet(Order))
@@ -3746,9 +3979,9 @@ class ShippedPreconditionTests(OrderTestBase):
     def _confirmed_row(self, *, paid, with_item):
         """A confirmed row as its writers leave it; with_item=False deletes the checkout lines to simulate the bare ORM rows no production writer produces."""
         order = self.create_order()
-        updates = {"status": "confirmed"}
-        updates["payment_status"] = "captured" if paid else "pending"
-        Order.objects.filter(pk=order.pk).update(**updates)
+        order.status = "confirmed"
+        order.payment_status = "captured" if paid else "pending"
+        order.save(update_fields=["status", "payment_status"])
         if not with_item:
             order.items.all().delete()
         order.refresh_from_db()
@@ -3871,7 +4104,8 @@ class ShippedPreconditionTests(OrderTestBase):
     def test_change_form_delivers_itemless_order_without_preconditions(self):
         """Only the shipped edge carries preconditions: delivered registers none, so the registry is per-status, never a global gate."""
         order = self._confirmed_row(paid=True, with_item=False)
-        Order.objects.filter(pk=order.pk).update(status="shipped")
+        order.status = "shipped"
+        order.save(update_fields=["status"])
         order.refresh_from_db()
         self._admin_login()
 
@@ -3905,11 +4139,19 @@ class ShippedPreconditionTests(OrderTestBase):
         self.assertEqual(order.fulfilment_status, "fulfilled")
 
     def _cod_row(self, *, with_item=True, status_value="confirmed"):
-        """A cash-on-delivery row: payment dimension still pending -- nothing captured, the money arrives at delivery."""
+        """A cash-on-delivery row (F3): born cod_pending -- cash promised at
+        the door, nothing captured. The checkout row is prepaid/pending, and
+        pending -> cod_pending is deliberately no FSM edge, so the fixture
+        stamps the initial COD value the way a COD checkout writes it."""
         order = self.create_order()
-        Order.objects.filter(pk=order.pk).update(
-            status=status_value, payment_method=order_state.PAYMENT_METHOD_COD
-        )
+        order.status = status_value
+        order.payment_method = order_state.PAYMENT_METHOD_COD
+        order.save(update_fields=["status", "payment_method"])
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE orders_order SET payment_status = 'cod_pending' WHERE id = %s",
+                [order.pk],
+            )
         if not with_item:
             order.items.all().delete()
         order.refresh_from_db()
@@ -3928,14 +4170,14 @@ class ShippedPreconditionTests(OrderTestBase):
         self.assertNotEqual(order_state.precondition_failures(prepaid, "shipped"), [])
 
     def test_cod_order_ships_through_the_bulk_writer_without_capture(self):
-        """A COD confirmed row ships with payment_status still pending through the standard audit + dimension contract; no parallel COD writer exists."""
+        """A COD confirmed row ships with payment_status still cod_pending through the standard audit + dimension contract; no parallel COD writer exists."""
         order = self._cod_row()
 
         res = self._run_admin_action("mark_shipped", [order])
         self.assertEqual(res.status_code, 200)
         order.refresh_from_db()
         self.assertEqual(order.status, "shipped")
-        self.assertEqual(order.payment_status, "pending")
+        self.assertEqual(order.payment_status, "cod_pending")
         self.assertEqual(order.fulfilment_status, "fulfilled")
         event = order.status_events.exclude(
             trigger=order_state.TRIGGER_ORDER_CREATE
@@ -4015,9 +4257,9 @@ class TransitionNotificationTests(OrderTestBase):
     def _paid_itemful_confirmed(self):
         """A confirmed row as verify_payment leaves it: captured payment and checkout lines, eligible for the shipped edge."""
         order = self.create_order()
-        Order.objects.filter(pk=order.pk).update(
-            status="confirmed", payment_status="captured"
-        )
+        order.status = "confirmed"
+        order.payment_status = "captured"
+        order.save(update_fields=["status", "payment_status"])
         order.refresh_from_db()
         return order
 
@@ -4255,9 +4497,9 @@ class ReservationLifecycleTests(OrderTestBase):
 
     def test_replayed_checkout_collapses_without_touching_the_hold(self):
         """The dedup reuse path returns the original order before the mint runs, so a retried checkout re-targets the existing hold without creating a second (order, product) row."""
-        first = self.checkout()
+        first = self.checkout(idempotency_key="replayed-hold-checkout")
         self.assertEqual(first.status_code, 201, first.data)
-        second = self.checkout()
+        second = self.checkout(idempotency_key="replayed-hold-checkout")
         self.assertEqual(second.status_code, 200, second.data)
         self.assertEqual(second.data["id"], first.data["id"])
 
@@ -4288,6 +4530,21 @@ class ReservationLifecycleTests(OrderTestBase):
         self.assertEqual(hold.status, StockReservation.Status.ACTIVE)
         self.assertGreater(hold.expires_at, timezone.now() + timedelta(seconds=800))
 
+    def test_mint_retargets_the_surviving_holds_variant(self):
+        """The survivor is keyed (order, product): a stale hold on another
+        variant is re-targeted, never a DoesNotExist 500."""
+        order = self.create_order()
+        hold = order.stock_reservations.get()
+        line = order.items.get()
+        StockReservation.objects.filter(pk=hold.pk).update(variant=None)
+        _mint_order_reservations(
+            order, order.items.select_related("product").all(), self.buyer
+        )
+        hold.refresh_from_db()
+        self.assertEqual(order.stock_reservations.count(), 1)
+        self.assertEqual(hold.variant_id, line.variant_id)
+        self.assertEqual(hold.status, StockReservation.Status.ACTIVE)
+
     def test_verify_converts_active_holds_into_committed_sales(self):
         """Confirmation converts the holds; the decrement and its SALE ledger row stay the stock authority, and a replayed verify cannot convert twice."""
         _, order, payload = self._checkout_and_pay()
@@ -4298,7 +4555,7 @@ class ReservationLifecycleTests(OrderTestBase):
         hold = order.stock_reservations.get()
         self.assertEqual(hold.status, StockReservation.Status.CONVERTED)
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 8)
+        self.assertEqual(self.product.variants.get().stock, 8)
         self.assertTrue(
             StockMovement.objects.filter(
                 product=self.product,
@@ -4334,7 +4591,8 @@ class ReservationLifecycleTests(OrderTestBase):
     def test_late_capture_after_hold_expiry_cannot_take_another_orders_hold(self):
         """A late callback for a lapsed hold must not steal the unit another
         checkout has since reserved; the capture writer is the backstop."""
-        products.objects.filter(pk=self.product.pk).update(stock=2)
+        Product.objects.filter(pk=self.product.pk).update(stock=2)
+        self.product.variants.update(stock=2)
         first = self.create_order()
         StockReservation.objects.filter(order=first).update(
             expires_at=timezone.now() - timedelta(seconds=1)
@@ -4345,7 +4603,10 @@ class ReservationLifecycleTests(OrderTestBase):
         self.api_login("other", client=client)
         self.seed_session_cart([(self.product, 2)], client=client)
         res = client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="late-capture-second-checkout",
         )
         self.assertEqual(res.status_code, 201, res.data)
         second = Order.objects.get(id=res.data["id"])
@@ -4390,7 +4651,7 @@ class ReservationLifecycleTests(OrderTestBase):
             StockReservation.Status.ACTIVE,
         )
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 2)
+        self.assertEqual(self.product.variants.get().stock, 2)
 
         captured = client.post(
             "/api/orders/payment/verify/",
@@ -4408,7 +4669,7 @@ class ReservationLifecycleTests(OrderTestBase):
             StockReservation.Status.CONVERTED,
         )
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 0)
+        self.assertEqual(self.product.variants.get().stock, 0)
 
     def test_verify_succeeds_for_an_order_without_holds(self):
         """Legacy compatibility: an order minted before the reservation model verifies exactly as before -- the conversion filter simply matches nothing."""
@@ -4421,7 +4682,7 @@ class ReservationLifecycleTests(OrderTestBase):
         order.refresh_from_db()
         self.assertEqual(order.status, "confirmed")
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 8)
+        self.assertEqual(self.product.variants.get().stock, 8)
 
     def test_failed_verify_releases_holds_and_the_retry_rechecks_cleanly(self):
         """The failure marks the payment failed AND releases the holds in the same transaction; the retry then re-checks stock cleanly, and the released hold is never converted."""
@@ -4438,7 +4699,7 @@ class ReservationLifecycleTests(OrderTestBase):
             StockReservation.Status.RELEASED,
         )
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 10)
+        self.assertEqual(self.product.variants.get().stock, 10)
 
         self.razorpay_mock(order_id=order.razorpay_order_id)
         second = self.client.post("/api/orders/payment/verify/", payload, format="json")
@@ -4450,12 +4711,15 @@ class ReservationLifecycleTests(OrderTestBase):
             StockReservation.Status.RELEASED,
         )
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 8)
+        self.assertEqual(self.product.variants.get().stock, 8)
 
     def test_stock_conflict_verify_releases_holds_and_retry_rechecks(self):
-        """The oversell race's loser: the 409 backstop also releases the loser's holds, and after a restock the order is still retryable."""
+        """The oversell race's loser: the 409 backstop releases the loser's
+        holds and binds the capture held (#86), so a retry after restock is
+        already-processed (400), not a second sale of captured money."""
         _, order, payload = self._checkout_and_pay()
-        products.objects.filter(pk=self.product.pk).update(stock=1)
+        Product.objects.filter(pk=self.product.pk).update(stock=1)
+        self.product.variants.update(stock=1)
 
         res = self.client.post("/api/orders/payment/verify/", payload, format="json")
         self.assertEqual(res.status_code, 409, res.data)
@@ -4469,22 +4733,30 @@ class ReservationLifecycleTests(OrderTestBase):
             order.stock_reservations.get().status,
             StockReservation.Status.RELEASED,
         )
-        products.objects.filter(pk=self.product.pk).update(stock=10)
+        Product.objects.filter(pk=self.product.pk).update(stock=10)
+        self.product.variants.update(stock=10)
 
         retry = self.client.post("/api/orders/payment/verify/", payload, format="json")
-        self.assertEqual(retry.status_code, 200, retry.data)
+        # #86: the first refusal bound the capture held, so the restocked
+        # retry is already-processed; stock is untouched (no second sale).
+        self.assertEqual(retry.status_code, 400, retry.data)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_RESV001")
         self.assertEqual(
             order.stock_reservations.get().status,
             StockReservation.Status.RELEASED,
         )
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 8)
+        self.assertEqual(self.product.stock, 10)
 
     def _twin_line_stock_race_setup(self):
         """Reach payment.py's except StockUnavailable handler: the customer-facing backstop compares stock per EACH line while commit_order_sale compares the SUM per product, so a single-line order never raises."""
         _, order, payload = self._checkout_and_pay()
         _attach_order_item(order, self.product, 2)
-        products.objects.filter(pk=self.product.pk).update(stock=3)
+        Product.objects.filter(pk=self.product.pk).update(stock=3)
+        self.product.variants.update(stock=3)
         return order, payload
 
     def test_stock_unavailable_handler_answers_the_wire_envelope(self):
@@ -4510,7 +4782,7 @@ class ReservationLifecycleTests(OrderTestBase):
     def test_stock_unavailable_handler_half_applies_nothing_and_releases_holds(
         self,
     ):
-        """commit_order_sale raises BEFORE its first mutation; the handler only audits, logs and releases the attempt's holds, so the books are untouched."""
+        """commit_order_sale raises BEFORE its first mutation; the handler audits, binds the capture held (#86) and releases the holds, so no sale lands but the money is refundable."""
         order, payload = self._twin_line_stock_race_setup()
         hold = order.stock_reservations.get()
         self.assertEqual(hold.status, StockReservation.Status.ACTIVE)
@@ -4522,15 +4794,15 @@ class ReservationLifecycleTests(OrderTestBase):
         self.assertEqual(res.status_code, 409, res.data)
         # No half-applied sale: stock keeps the degraded value and the movement ledger gains no row.
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 3)
+        self.assertEqual(self.product.variants.get().stock, 3)
         self.assertEqual(StockMovement.objects.count(), movements_before)
-        # The order did not transition: no capture claim, no paid_at, and the payment dimension keeps its
-        # untouched default (only the signature-rejected path marks it failed).
+        # #86: fulfilment did not transition, but the captured money binds
+        # held — captured payment dimension, bound id, paid_at stamped.
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
-        self.assertEqual(order.payment_status, "pending")
-        self.assertIsNone(order.razorpay_payment_id)
-        self.assertIsNone(order.paid_at)
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_RESV001")
+        self.assertIsNotNone(order.paid_at)
         self.assertEqual(
             OrderStatusEvent.objects.filter(order=order).count(),
             transitions_before,
@@ -4541,25 +4813,28 @@ class ReservationLifecycleTests(OrderTestBase):
         self.assertEqual(hold.status, StockReservation.Status.RELEASED)
 
     def test_stock_unavailable_handler_retry_after_restock_captures(self):
-        """The handler is a failed attempt, not a dead end: once the raced units are back the same payload verifies, and the released hold stays terminal."""
+        """#86 supersedes the pre-#86 retry-captures pin: the first refusal
+        bound the money held, so after restock the same payload is
+        already-processed (400) and nothing sells; the hold stays released."""
         order, payload = self._twin_line_stock_race_setup()
 
         first = self.client.post("/api/orders/payment/verify/", payload, format="json")
         self.assertEqual(first.status_code, 409, first.data)
 
-        products.objects.filter(pk=self.product.pk).update(stock=10)
+        Product.objects.filter(pk=self.product.pk).update(stock=10)
+        self.product.variants.update(stock=10)
 
         second = self.client.post("/api/orders/payment/verify/", payload, format="json")
-        self.assertEqual(second.status_code, 200, second.data)
+        self.assertEqual(second.status_code, 400, second.data)
 
         order.refresh_from_db()
-        self.assertEqual(order.status, "confirmed")
+        self.assertEqual(order.status, "pending")
         self.assertEqual(order.payment_status, "captured")
         self.assertEqual(order.razorpay_payment_id, "pay_RESV001")
         self.assertIsNotNone(order.paid_at)
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 6)
-        self.assertEqual(StockMovement.objects.count(), 2)
+        self.assertEqual(self.product.variants.get().stock, 10)
+        self.assertEqual(StockMovement.objects.count(), 0)
         self.assertEqual(
             order.stock_reservations.get().status,
             StockReservation.Status.RELEASED,
@@ -4732,7 +5007,7 @@ class CartOrderCaptureClearTests(OrderTestBase):
         self.assertEqual(cart.items.count(), 0)
         self.assertEqual(cart.order, order)
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 8)
+        self.assertEqual(self.product.variants.get().stock, 8)
 
     # Idempotent: a replayed capture no-ops at the gate and cannot re-clear -- a line added AFTER
     # the capture survives the replay.
@@ -4751,7 +5026,7 @@ class CartOrderCaptureClearTests(OrderTestBase):
         self.assertEqual(cart.items.count(), 1)
         self.assertEqual(cart.items.get().product, extra)
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 8)
+        self.assertEqual(self.product.variants.get().stock, 8)
         self.assertEqual(StockMovement.objects.count(), 1)
 
     def test_an_order_with_no_linked_cart_captures_without_raising(self):
@@ -4778,7 +5053,7 @@ class CartOrderCaptureClearTests(OrderTestBase):
         commit_order_sale(order)
 
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 8)
+        self.assertEqual(self.product.variants.get().stock, 8)
         self.assertEqual(self._account_cart().items.count(), 1)
 
     def test_deleting_the_order_nulls_the_link_and_keeps_the_cart(self):
@@ -4857,7 +5132,7 @@ class CartOrderCaptureClearTests(OrderTestBase):
         cart.refresh_from_db()
         self.assertEqual(cart.items.count(), 0)
         product.refresh_from_db()
-        self.assertEqual(product.stock, 8)
+        self.assertEqual(product.variants.get().stock, 8)
         self.assertEqual(
             PaymentEvent.objects.get(event_id="evt_CARTCLEAR").outcome,
             PaymentEvent.Outcome.APPLIED,
@@ -4875,6 +5150,7 @@ class CartOrderCaptureClearTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(guest_email="guest@example.com"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="guest-cart-link-checkout",
         )
 
         self.assertEqual(res.status_code, 201, res.data)
@@ -4893,7 +5169,7 @@ class CartOrderCaptureClearTests(OrderTestBase):
         self.assertEqual(cart.items.count(), 0)
         self.assertEqual(cart.order, order)
         self.product.refresh_from_db()
-        self.assertEqual(self.product.stock, 9)
+        self.assertEqual(self.product.variants.get().stock, 9)
 
 
 @tag("orders")
@@ -5021,6 +5297,7 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="ONCE"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-once",
         )
         self.assertEqual(second.status_code, 400, second.data)
         self.assertEqual(
@@ -5053,6 +5330,7 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="STALE"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-stale",
         )
 
         self.assertEqual(res.status_code, 201, res.data)
@@ -5074,6 +5352,7 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="OLDCAP"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-oldcap",
         )
 
         self.assertEqual(res.status_code, 400, res.data)
@@ -5102,6 +5381,7 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="CBEXP"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-cbexp",
         )
         self.assertEqual(admitted.status_code, 201, admitted.data)
 
@@ -5121,7 +5401,10 @@ class CouponUsageReservationTests(OrderTestBase):
         coupon.refresh_from_db()
         self.assertEqual(coupon.used_count, 0)
         expired.refresh_from_db()
-        self.assertEqual(expired.payment_status, "pending")
+        # #86: the refused capture binds held (captured dimension, bound id)
+        # instead of the pre-#86 pending/unbound shape; still no sale.
+        self.assertEqual(expired.payment_status, "captured")
+        self.assertEqual(expired.razorpay_payment_id, "pay_CBEXP")
         self.assertEqual(
             expired.stock_reservations.get().status,
             StockReservation.Status.RELEASED,
@@ -5138,10 +5421,11 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="PAYEXP"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-payexp",
         )
         self.assertEqual(admitted.status_code, 201, admitted.data)
 
-        with mock.patch("orders.views.payment.razorpay.Client") as gateway:
+        with mock.patch("razorpay.Client") as gateway:
             res = self.client.post(
                 "/api/orders/payment/", {"order_id": expired.id}, format="json"
             )
@@ -5167,10 +5451,11 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="PAYOLD"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-payold",
         )
         self.assertEqual(admitted.status_code, 201, admitted.data)
 
-        with mock.patch("orders.views.payment.razorpay.Client") as gateway:
+        with mock.patch("razorpay.Client") as gateway:
             res = self.client.post(
                 "/api/orders/payment/", {"order_id": order.id}, format="json"
             )
@@ -5206,6 +5491,7 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="LAPSED2"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-lapsed2",
         )
         self.assertEqual(admitted.status_code, 201, admitted.data)
         second = Order.objects.get(id=admitted.data["id"])
@@ -5231,6 +5517,7 @@ class CouponUsageReservationTests(OrderTestBase):
                 "/api/orders/checkout/",
                 self.checkout_payload(coupon_code="ONCE2"),
                 format="json",
+                HTTP_IDEMPOTENCY_KEY="coupon-checkout-once2",
             )
             gateway.assert_not_called()
 
@@ -5251,6 +5538,7 @@ class CouponUsageReservationTests(OrderTestBase):
             "/api/orders/checkout/",
             self.checkout_payload(coupon_code="ONCE-AUDIT"),
             format="json",
+            HTTP_IDEMPOTENCY_KEY="coupon-checkout-once-audit",
         )
         self.assertEqual(second.status_code, 400, second.data)
 
@@ -5289,6 +5577,7 @@ class CouponUsageReservationRaceTests(TransactionTestCase):
                 "coupon_code": coupon.code,
             },
             format="json",
+            HTTP_IDEMPOTENCY_KEY=f"coupon-race-{coupon.code}",
         )
 
     @staticmethod
@@ -5335,11 +5624,11 @@ class CouponUsageReservationRaceTests(TransactionTestCase):
             [thread for thread in threads if thread.is_alive()],
             "a concurrent checkout thread hung",
         )
-        return [entry for entry in results]
+        return list(results)
 
     def test_a_usage_limit_of_one_never_oversells_under_concurrency(self):
         cache.clear()
-        product = products.objects.create(
+        product = Product.objects.create(
             name="Race Rose",
             description="A fragrance raced by two buyers.",
             price=Decimal("500.00"),

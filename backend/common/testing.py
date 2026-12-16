@@ -12,14 +12,19 @@ Security rules enforced here (per docs/conventions.md and docs/test-gaps.md):
   settings are untouched).
 """
 
+import base64
+import json
+import re
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from tempfile import mkdtemp
 from unittest.mock import patch
+from uuid import uuid4
 
 import razorpay
-from django.contrib.auth.models import User
+from django.conf import settings
+from django.contrib.auth.models import Group, User
 from django.core import mail
 from django.core.cache import cache, caches
 from django.db import connection
@@ -28,8 +33,13 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from accounts.models import TOTPDevice
+from cart.models import Cart
 from common import totp
+from common.money import to_minor_units
 from common.permissions import requires_mfa
+from common.roles import ROLE_ADMIN
+from orders.models import Coupon, Order
+from products.models import Product, ProductVariant
 
 TEST_RAZORPAY_KEY_ID = "rzp_test_TESTINGONLYDO NOTUSE"
 TEST_RAZORPAY_KEY_SECRET = "TESTINGONLYSECRET-DO-NOT-USE"
@@ -90,10 +100,6 @@ class ApiTestCase(TestCase):
         # SPEC-6-03c: API write authority flows from the roles map, so the
         # shared staff fixture holds the admin role — the role-map equivalent
         # of the legacy blanket is_staff authority it replaces.
-        from django.contrib.auth.models import Group
-
-        from common.roles import ROLE_ADMIN
-
         user = User.objects.create_user(
             username=username,
             email=f"{username}@example.com",
@@ -111,18 +117,16 @@ class ApiTestCase(TestCase):
         category="Floral",
         **overrides,
     ):
-        from products.models import products
-
-        fields = dict(
-            name=name,
-            description="A fragrance with rose and musk notes.",
-            price=Decimal(price),
-            size=50,
-            stock=stock,
-            category=category,
-        )
+        fields = {
+            "name": name,
+            "description": "A fragrance with rose and musk notes.",
+            "price": Decimal(price),
+            "size": 50,
+            "stock": stock,
+            "category": category,
+        }
         fields.update(overrides)
-        product = products.objects.create(**fields)
+        product = Product.objects.create(**fields)
         # task: T-20261120-003 — test-only bridge: production stays additive
         # with no default-variant backfill, but every fixture product needs a
         # variant for the suite to read.
@@ -145,14 +149,12 @@ class ApiTestCase(TestCase):
         **overrides,
     ):
         """Create a ProductVariant; a blank sku exercises save-time generation."""
-        from products.models import ProductVariant, products
-
         if product is None:
             # task: T-20261120-005 — a bare product, not self.make_product():
             # make_product routes its default variant through this helper, so
             # calling back into it here would make the two fixtures recurse if
             # ever the product guard is wrong.
-            product = products.objects.create(
+            product = Product.objects.create(
                 name="Variant Product",
                 description="A fragrance with rose and musk notes.",
                 price=Decimal("0.00"),
@@ -160,13 +162,13 @@ class ApiTestCase(TestCase):
                 stock=0,
                 category="Floral",
             )
-        fields = dict(
-            product=product,
-            name=name,
-            sku=sku,
-            price=Decimal(price) if price is not None else None,
-            stock=stock,
-        )
+        fields = {
+            "product": product,
+            "name": name,
+            "sku": sku,
+            "price": Decimal(price) if price is not None else None,
+            "stock": stock,
+        }
         fields.update(overrides)
         return ProductVariant.objects.create(**fields)
 
@@ -182,22 +184,20 @@ class ApiTestCase(TestCase):
         used_count=0,
         **overrides,
     ):
-        from orders.models import Coupon
-
-        fields = dict(
-            code=code,
-            discount_type=discount_type,
-            discount_value=Decimal(discount_value),
-            minimum_order_amount=Decimal(minimum_order_amount),
-            maximum_discount=Decimal(maximum_discount)
+        fields = {
+            "code": code,
+            "discount_type": discount_type,
+            "discount_value": Decimal(discount_value),
+            "minimum_order_amount": Decimal(minimum_order_amount),
+            "maximum_discount": Decimal(maximum_discount)
             if maximum_discount is not None
             else None,
-            active=active,
-            valid_from=timezone.now() - timedelta(days=1),
-            valid_until=timezone.now() + timedelta(days=1),
-            usage_limit=usage_limit,
-            used_count=used_count,
-        )
+            "active": active,
+            "valid_from": timezone.now() - timedelta(days=1),
+            "valid_until": timezone.now() + timedelta(days=1),
+            "usage_limit": usage_limit,
+            "used_count": used_count,
+        }
         fields.update(overrides)
         return Coupon.objects.create(**fields)
 
@@ -289,11 +289,6 @@ class ApiTestCase(TestCase):
         request actually resolves, which keeps the assertion honest without
         duplicating ``resolve_cart``'s rules in every module.
         """
-        import base64
-        import json
-
-        from cart.models import Cart
-
         client = client or self.client
         header = (getattr(client, "_credentials", None) or {}).get(
             "HTTP_AUTHORIZATION", ""
@@ -335,10 +330,18 @@ class ApiTestCase(TestCase):
         payload.update(overrides)
         return payload
 
-    def checkout(self, client=None, **overrides):
+    def checkout(self, client=None, idempotency_key=None, **overrides):
+        # Checkout requires an Idempotency-Key (#122 C3): mint a fresh one
+        # per call (a new call is a new submission) unless the caller pins
+        # one to drive a same-key replay. Keyless requests are posted raw
+        # by the tests that pin the 400.
         client = client or self.client
+        key = idempotency_key or f"test-checkout-{uuid4().hex}"
         return client.post(
-            "/api/orders/checkout/", self.checkout_payload(**overrides), format="json"
+            "/api/orders/checkout/",
+            self.checkout_payload(**overrides),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY=key,
         )
 
     # ------------------------------------------------------------------
@@ -368,11 +371,6 @@ class ApiTestCase(TestCase):
                 return preset
             # Echo a captured payment bound to the mocked gateway order; when
             # that order exists, its real total/currency are the amounts.
-            from django.conf import settings as dj_settings
-
-            from common.money import to_minor_units
-            from orders.models import Order
-
             # Tests that mint specific gateway ids via ``order.create``
             # side_effects still bind by the pay_<suffix>/order_<suffix>
             # convention their fixtures use, and pay_order_<x> by stripping.
@@ -391,7 +389,7 @@ class ApiTestCase(TestCase):
                 gateway_order_id = order.razorpay_order_id
             else:
                 amount = 100000
-                currency = dj_settings.DEFAULT_CURRENCY
+                currency = settings.DEFAULT_CURRENCY
                 gateway_order_id = order_id
             return {
                 "id": payment_id,
@@ -454,8 +452,6 @@ def redundant_covering_indexes(model, column):
 
 def extract_link_params(body, hint):
     """Pull ``uid`` and ``token`` out of a verification/reset email link."""
-    import re
-
     match = re.search(rf"{hint}\?uid=([^&\s]+)&token=([^&\s]+)", body)
     assert match, f"No {hint} link found in email body:\n{body}"
     return match.group(1), match.group(2)

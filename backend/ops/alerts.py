@@ -11,6 +11,9 @@ from django.core.cache import caches
 from django.utils import timezone
 
 from common import notifications
+from common.models import AuditEvent
+from orders.models import PaymentEvent
+from orders.state import WEBHOOK_EVENT_CAPTURED
 
 # Dedicated channel so deployments can route alert output independently.
 logger = logging.getLogger("ops.alerts")
@@ -23,6 +26,7 @@ PAYMENT_RECONCILIATION = "payment_reconciliation"
 SECURITY_ALERT = "security_alert"
 INTEGRATION_OUTAGE = "integration_outage"
 BACKGROUND_JOB_FAILURE = "background_job_failure"
+RECORDED_CAPTURE_BACKLOG = "recorded_capture_backlog"
 
 
 def _recipients():
@@ -144,11 +148,7 @@ def notify_out_of_stock(rows):
 def _failure_rows(recent):
     """Render the failed-payment AuditEvent instances for the alert body."""
     return [
-        "- {event_type} order {order_id} at {created_at:%Y-%m-%d %H:%M:%S}".format(
-            event_type=row.event_type,
-            order_id=row.order_id,
-            created_at=row.created_at,
-        )
+        f"- {row.event_type} order {row.order_id} at {row.created_at:%Y-%m-%d %H:%M:%S}"
         for row in recent
     ]
 
@@ -231,8 +231,6 @@ def check_payment_failure_spike(now=None):
 
     Reads the AuditEvent trail and never raises; returns True when an alert mail left.
     """
-    from common.models import AuditEvent
-
     if not _recipients():
         return False
     now = now or timezone.now()
@@ -258,6 +256,56 @@ def notify_integration_outage(detail_text):
     )
 
 
+def _backlog_rows(rows):
+    """Render stale recorded-capture PaymentEvent rows for the alert body."""
+    return [
+        f"- {row.event_id} recorded at {row.created_at:%Y-%m-%d %H:%M:%S}"
+        for row in rows
+    ]
+
+
+def notify_recorded_capture_backlog(rows):
+    """Recorded-capture backlog: captures the drain has not applied in time.
+
+    ``rows`` is the caller-filtered stale set (recorded ``payment.captured``
+    events older than RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS); the alert
+    counts and renders whatever crossed the threshold.
+    """
+    if not rows or not _recipients():
+        return False
+    return _send(
+        RECORDED_CAPTURE_BACKLOG,
+        {
+            "count": len(rows),
+            "threshold_seconds": settings.RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS,
+            "backlog_lines": _backlog_rows(rows),
+        },
+        "Recorded capture backlog alert",
+    )
+
+
+def check_recorded_capture_backlog(now=None):
+    """Stale-backlog rule: a recorded capture older than the threshold alerts.
+
+    Reads the PaymentEvent replay queue (outcome=recorded captures) and
+    never raises for the no-recipient case; returns True when a mail left.
+    The comparison is strict: a capture exactly at the threshold has not
+    yet been undrained "older than" it, so it does not fire.
+    """
+    if not _recipients():
+        return False
+    now = now or timezone.now()
+    cutoff = now - timedelta(seconds=settings.RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS)
+    stale = list(
+        PaymentEvent.objects.filter(
+            event_type=WEBHOOK_EVENT_CAPTURED,
+            outcome=PaymentEvent.Outcome.RECORDED,
+            created_at__lt=cutoff,
+        ).order_by("created_at", "id")
+    )
+    return notify_recorded_capture_backlog(stale)
+
+
 def notify_background_job_failure(detail_text):
     """Background job failure: a queued notification was dead-lettered; the row's ``last_error`` is the diagnosis.
 
@@ -269,4 +317,18 @@ def notify_background_job_failure(detail_text):
         BACKGROUND_JOB_FAILURE,
         {"detail": detail_text},
         "Background job failure alert",
+    )
+
+
+def dead_letter_alert(pk, event_type, attempts, reason):
+    """Admin alert for one dead-lettered notification row.
+
+    Registered into ``common.notifications`` from the ops boot seam
+    (``OpsConfig.ready`` imports ``ops.checks``); ``reason`` is the
+    already-bounded error text. The pk/event/attempts prefix is the
+    ops-triaged contract an operator needs to find the row.
+    """
+    notify_background_job_failure(
+        f"notification outbox row {pk} (event {event_type!r}) was "
+        f"dead-lettered after {attempts} attempt(s): {reason}"
     )

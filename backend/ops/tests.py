@@ -11,9 +11,9 @@ from django.contrib.auth.models import User
 from django.core.checks import run_checks
 from django.core.management import call_command
 from django.core.management.base import SystemCheckError
-from django.db import models
+from django.db import connection, models
 from django.template import RequestContext, Template
-from django.test import TestCase, override_settings, tag
+from django.test import TestCase, TransactionTestCase, override_settings, tag
 from django.test.client import RequestFactory
 from django.utils import timezone
 
@@ -27,6 +27,7 @@ from common.roles import (
 )
 from common.testing import ApiTestCase
 from ops import alerts
+from ops import services as ops_services
 from ops.services import REVENUE_STATUSES, get_health, get_sales_series, get_stats
 
 TEST_PASSWORD = "S3cure-Passphrase!"
@@ -47,6 +48,8 @@ STAFF_HEALTH_CHECKS = {
     "alert_recipients_configured",
     "error_tracking_enabled",
     "notification_outbox_healthy",
+    "notification_dead_letters",
+    "notification_pending_intents",
 }
 
 
@@ -96,9 +99,9 @@ class HealthEndpointTests(ApiTestCase):
     def test_health_degraded_when_database_unavailable(self):
         from unittest.mock import patch
 
-        with patch(
-            "orders.models.Order.objects.filter", side_effect=Exception("db gone")
-        ):
+        from orders.models import Order
+
+        with patch.object(Order.objects, "filter", side_effect=Exception("db gone")):
             data = get_health()
 
         self.assertEqual(data["status"], "degraded")
@@ -107,6 +110,25 @@ class HealthEndpointTests(ApiTestCase):
         self.assertIsNone(data["carts"])
         self.assertEqual(data["low_stock"], 0)
         self.assertEqual(data["out_of_stock"], 0)
+
+    def test_health_shipping_operational_error_is_degraded_not_500(self):
+        # PR201-delta2: fresh DB has no shipping table; OperationalError only, others stay loud.
+        from unittest.mock import patch
+
+        from django.db import OperationalError
+
+        with patch.object(
+            ops_services,
+            "_shipping_configured",
+            side_effect=OperationalError("no such table: shipping_shippingmethod"),
+        ):
+            data = get_health()
+        self.assertFalse(data["checks"]["shipping_configured"])
+        with patch.object(
+            ops_services, "_shipping_configured", side_effect=RuntimeError("boom")
+        ):
+            with self.assertRaises(RuntimeError):
+                get_health()
 
     def _outbox_row(self, due_seconds_ago=0, status="pending", tag="row"):
         from common.models import NotificationOutbox
@@ -122,15 +144,199 @@ class HealthEndpointTests(ApiTestCase):
         )
         return row
 
+    def _stamp_drain(self, seconds_ago=0):
+        from common.models import NotificationDrainHeartbeat
+
+        NotificationDrainHeartbeat.stamp(
+            timezone.now() - timedelta(seconds=seconds_ago)
+        )
+
+    def _backdate_heartbeat_migration(self, seconds_ago):
+        from django.db.migrations.recorder import MigrationRecorder
+
+        updated = MigrationRecorder.Migration.objects.filter(
+            app="common", name="0020_notificationdrainheartbeat"
+        ).update(applied=timezone.now() - timedelta(seconds=seconds_ago))
+        self.assertEqual(updated, 1)
+
     def test_health_ok_when_outbox_empty_or_fresh(self):
-        # No rows yet is healthy, deliberately: an empty outbox owes no mail and
-        # carries no evidence the worker is dead, while reporting degraded
-        # would fail every fresh deploy's health gate until the first order.
+        # Semantics updated for #122 C4 Option A (heartbeat liveness): an
+        # empty outbox is healthy HERE because no drain stamp exists yet and
+        # the heartbeat migration was applied within the fresh-deploy grace
+        # (this test DB was created moments ago) -- the first drain simply
+        # has not run. Empty alone no longer proves liveness: a stale stamp
+        # degrades even with no rows (see
+        # test_health_degraded_when_drain_stamp_stale_and_outbox_empty).
         self.assertEqual(get_health()["status"], "ok")
         self._outbox_row(due_seconds_ago=299, tag="fresh")
         data = get_health()
         self.assertEqual(data["status"], "ok")
         self.assertTrue(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_ok_when_drain_stamp_fresh_and_outbox_empty(self):
+        # Five beat ticks at the 60s default is the stale window: 299s is
+        # inside it (the mirror of the stale pin's 301s).
+        self._stamp_drain(seconds_ago=299)
+        data = get_health()
+        self.assertEqual(data["status"], "ok")
+        self.assertTrue(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_degraded_when_drain_stamp_stale_and_outbox_empty(self):
+        # The #122 C4 hole: pipeline dead, outbox empty, used to read ok.
+        self._stamp_drain(seconds_ago=301)
+        res = self.client.get("/health/")
+        self.assertEqual(res.status_code, 503, res.json())
+        data = res.json()
+        self.assertEqual(data["status"], "degraded")
+        self.assertEqual(set(data), {"status", "checks"})
+        staff = get_health()
+        self.assertFalse(staff["checks"]["notification_outbox_healthy"])
+
+    def test_health_ok_for_minute_cron_with_short_celery_interval(self):
+        # PR280-devin finding 2: cron drains every minute, but the Celery
+        # interval is configured at 10s. A stamp 59s old is a healthy
+        # minute-cron pipeline (the next drain is due within a second);
+        # five Celery ticks (50s) would 503 between successful drains, so
+        # the declared cron cadence governs the expiry (5 * 60s).
+        self._stamp_drain(seconds_ago=59)
+        with override_settings(
+            CELERY_BEAT_DRAIN_OUTBOX_SECONDS=10,
+            NOTIFICATION_DRAIN_INTERVAL_SECONDS=60,
+        ):
+            res = self.client.get("/health/")
+            staff = get_health()
+        self.assertEqual(res.status_code, 200, res.json())
+        self.assertEqual(res.json()["status"], "ok")
+        self.assertTrue(staff["checks"]["notification_outbox_healthy"])
+
+    def test_health_degraded_when_stamp_older_than_five_cron_intervals(self):
+        # The declared cadence is a window, not a blanket pass: five missed
+        # minute-cron drains (301s) still degrade even with celery=10 set.
+        self._stamp_drain(seconds_ago=301)
+        with override_settings(
+            CELERY_BEAT_DRAIN_OUTBOX_SECONDS=10,
+            NOTIFICATION_DRAIN_INTERVAL_SECONDS=60,
+        ):
+            data = get_health()
+        self.assertEqual(data["status"], "degraded")
+        self.assertFalse(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_degraded_when_stamp_older_than_five_celery_ticks_by_default(
+        self,
+    ):
+        # PR280-devin finding 2, Celery side preserved: with no declared
+        # cadence the expiry stays five beat ticks of the configured
+        # Celery interval (5 * 10s), so 55s without a stamp degrades.
+        self._stamp_drain(seconds_ago=55)
+        with override_settings(
+            CELERY_BEAT_DRAIN_OUTBOX_SECONDS=10,
+            NOTIFICATION_DRAIN_INTERVAL_SECONDS=None,
+        ):
+            data = get_health()
+        self.assertEqual(data["status"], "degraded")
+        self.assertFalse(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_propagates_unrelated_heartbeat_query_errors(self):
+        # PR280-devin finding 1, narrowness: only a confirmed missing
+        # heartbeat table takes the compatibility fallback; an unrelated
+        # database error stays loud instead of reading healthy.
+        from unittest.mock import patch
+
+        from django.db import OperationalError
+
+        from common.models import NotificationDrainHeartbeat
+
+        with patch.object(
+            NotificationDrainHeartbeat,
+            "last_stamped_at",
+            side_effect=OperationalError("connection lost"),
+        ):
+            with self.assertRaises(OperationalError):
+                get_health()
+
+    def test_health_propagates_undefined_column_on_heartbeat_table(self):
+        # PR280-delta1 P3-1: SQLSTATE 42703 (missing stamped_at column on a
+        # present table) names the table + "does not exist", but a pgcode
+        # is trusted exclusively and only 42P01 qualifies -- so it
+        # propagates: a partially-migrated schema is a deploy defect that
+        # must stay loud, not the absent-table compatibility fallback.
+        from unittest.mock import patch
+
+        from django.db import ProgrammingError
+
+        from common.models import NotificationDrainHeartbeat
+
+        class _UndefinedColumn(Exception):
+            sqlstate = "42703"
+
+        err = ProgrammingError(
+            'column "common_notificationdrainheartbeat"."stamped_at" does not exist'
+        )
+        err.__cause__ = _UndefinedColumn()
+        with patch.object(
+            NotificationDrainHeartbeat, "last_stamped_at", side_effect=err
+        ):
+            with self.assertRaises(ProgrammingError):
+                get_health()
+
+    def test_health_degraded_when_stamp_fresh_but_backlog_exceeds_one_batch(self):
+        # A fresh stamp proves the drain runs; it must not mask a backlog
+        # larger than one pass can claim (existing behavior kept).
+        self._stamp_drain(seconds_ago=0)
+        with override_settings(NOTIFICATION_OUTBOX_DRAIN_BATCH_SIZE=3):
+            for i in range(4):
+                self._outbox_row(tag=f"fresh-stamp-backlog-{i}")
+            data = get_health()
+        self.assertEqual(data["status"], "degraded")
+        self.assertFalse(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_degraded_when_stamp_fresh_but_row_stale(self):
+        self._stamp_drain(seconds_ago=0)
+        self._outbox_row(due_seconds_ago=301, tag="fresh-stamp-stale-row")
+        data = get_health()
+        self.assertEqual(data["status"], "degraded")
+        self.assertFalse(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_ok_when_no_stamp_within_grace(self):
+        # Fresh-deploy grace, hand literals: grace 300s, heartbeat migration
+        # applied 299s ago, no drain has stamped yet -> healthy (no flap
+        # before the first drain run).
+        from common.models import NotificationDrainHeartbeat
+
+        NotificationDrainHeartbeat.objects.all().delete()
+        self._backdate_heartbeat_migration(seconds_ago=299)
+        with override_settings(NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS=300):
+            data = get_health()
+        self.assertEqual(data["status"], "ok")
+        self.assertTrue(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_degraded_when_no_stamp_past_grace(self):
+        # Past grace with still no stamp, the pipeline never started:
+        # degraded even though the outbox is empty.
+        from common.models import NotificationDrainHeartbeat
+
+        NotificationDrainHeartbeat.objects.all().delete()
+        self._backdate_heartbeat_migration(seconds_ago=301)
+        with override_settings(NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS=300):
+            data = get_health()
+        self.assertEqual(data["status"], "degraded")
+        self.assertFalse(data["checks"]["notification_outbox_healthy"])
+
+    def test_drain_pass_stamps_heartbeat_and_status_only_does_not(self):
+        # The stamp is written by a completed drain pass (even an idle one);
+        # --status-only sends nothing and must stamp nothing.
+        from common import notifications
+        from common.models import NotificationDrainHeartbeat
+
+        NotificationDrainHeartbeat.objects.all().delete()
+        call_command("drain_notification_outbox", "--status-only", verbosity=0)
+        self.assertIsNone(NotificationDrainHeartbeat.last_stamped_at())
+        before = timezone.now()
+        notifications.drain_notifications()
+        stamped_at = NotificationDrainHeartbeat.last_stamped_at()
+        self.assertIsNotNone(stamped_at)
+        self.assertGreaterEqual(stamped_at, before - timedelta(seconds=1))
+        self.assertEqual(get_health()["status"], "ok")
 
     def test_health_degraded_when_outbox_row_stale(self):
         # Beat drains every 60s by default, so a claimable row still unclaimed
@@ -180,6 +386,51 @@ class HealthEndpointTests(ApiTestCase):
                 with override_settings(RAZORPAY_KEY_ID=key or None):
                     data = get_health()
                 self.assertEqual(data["checks"]["razorpay_mode"], expected)
+
+
+@tag("ops")
+class HealthEndpointPreHeartbeatSchemaTests(TransactionTestCase):
+    """PR280-devin finding 1: a DB migrated only through common.0019 has
+    neither the heartbeat table nor its migration record."""
+
+    def _migrate(self, targets):
+        from django.db.migrations.executor import MigrationExecutor
+
+        MigrationExecutor(connection).migrate(targets)
+
+    def _leaves(self):
+        from django.db.migrations.executor import MigrationExecutor
+
+        return MigrationExecutor(connection).loader.graph.leaf_nodes()
+
+    def test_health_view_ok_on_pre_heartbeat_schema(self):
+        # Previous schema (common at 0019), empty outbox, actual /health/
+        # view: the pre-heartbeat empty-is-healthy fallback must answer
+        # 200 ok, not 500 on the missing heartbeat table. Fails on main
+        # (ProgrammingError: relation does not exist) by construction.
+        # PR280-delta1 P3-2: the short-circuit itself is pinned -- the
+        # heartbeat model must never be queried on this schema (patching
+        # it to raise makes removing the `applied_at is None` return
+        # fail, even though the narrow missing-table fallback would
+        # otherwise mask the query error).
+        from unittest.mock import patch
+
+        from common.models import NotificationDrainHeartbeat, NotificationOutbox
+
+        try:
+            self._migrate([("common", "0019_notificationintent_claimed_until")])
+            self.assertEqual(NotificationOutbox.objects.count(), 0)
+            with patch.object(
+                NotificationDrainHeartbeat,
+                "last_stamped_at",
+                side_effect=AssertionError("heartbeat queried on pre-0020 schema"),
+            ) as stamped:
+                res = self.client.get("/health/")
+            stamped.assert_not_called()
+        finally:
+            self._migrate(self._leaves())
+        self.assertEqual(res.status_code, 200, res.content[:200])
+        self.assertEqual(res.json()["status"], "ok")
 
 
 @tag("ops")
@@ -565,7 +816,7 @@ class OpsServicesTests(ApiTestCase):
         self.assertEqual(stats["orders_by_status"]["pending"], 1)
 
     def test_low_stock_threshold_is_env_driven(self):
-        from products.models import products as Product
+        from products.models import Product
 
         self.make_product(name="Barely There", stock=2)
         Product.objects.create(
@@ -822,7 +1073,7 @@ class DashboardAccessTests(ApiTestCase):
         self.assertContains(res, "42.00")
 
     def test_dashboard_shows_low_and_out_of_stock(self):
-        from products.models import products as Product
+        from products.models import Product
 
         User.objects.create_superuser("boss", "boss@example.com", "boss-pass-123")
         self.client.login(username="boss", password="boss-pass-123")
@@ -838,7 +1089,7 @@ class DashboardAccessTests(ApiTestCase):
         self.assertNotContains(res, healthy.name)
 
     def test_dashboard_low_stock_classification_follows_threshold(self):
-        from products.models import products as Product
+        from products.models import Product
 
         User.objects.create_superuser("boss", "boss@example.com", "boss-pass-123")
         self.client.login(username="boss", password="boss-pass-123")
