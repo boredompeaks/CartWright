@@ -743,6 +743,58 @@ class CurrencyRateCommandTests(TestCase):
         self.assertEqual(existing.source, "old")
         self.assertFalse(CurrencyRate.objects.filter(currency="EUR").exists())
 
+    def test_unusable_source_timestamps_never_overwrite_live_rates(self):
+        # #336 thread: a stale or far-future batch must be refused before any
+        # write - the reader would reject the replacement and metering would
+        # be left with no usable quote.
+        from ops.currency import rate_to_inr
+        from ops.models import CurrencyRate
+
+        existing = CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("83.25"),
+            as_of=timezone.now(),
+            source="old",
+        )
+        stamps = {
+            "stale": (timezone.now() - timedelta(days=2)).isoformat(),
+            "future": (timezone.now() + timedelta(days=365)).isoformat(),
+        }
+        for label, as_of in stamps.items():
+            with self.subTest(label):
+                with self.assertRaises(CommandError):
+                    self._run(
+                        {
+                            "base": "INR",
+                            "as_of": as_of,
+                            "rates": {"USD": "84.00"},
+                        }
+                    )
+                existing.refresh_from_db()
+                self.assertEqual(existing.rate_to_inr, Decimal("83.25"))
+                self.assertEqual(rate_to_inr("USD"), Decimal("83.25"))
+
+    def test_plain_http_remote_source_is_refused(self):
+        # #336 thread: quotes fetched over cleartext HTTP are tamperable by an
+        # on-path party; a remote feed must be HTTPS. Loopback stays allowed
+        # for local development.
+        from ops.management.commands import refresh_currency_rates as refresh
+
+        with mock.patch.object(refresh.requests, "get") as get:
+            with self.assertRaises(CommandError):
+                call_command("refresh_currency_rates", url="http://rates.example/v1")
+        get.assert_not_called()
+        payload = {
+            "base": "INR",
+            "as_of": timezone.now().isoformat(),
+            "rates": {"USD": "83.25"},
+        }
+        with mock.patch.object(
+            refresh.requests, "get", return_value=self._response(payload)
+        ) as get:
+            call_command("refresh_currency_rates", url="http://127.0.0.1:8000/rates")
+        get.assert_called_once()
+
     def test_unconfigured_source_is_a_command_error(self):
         with override_settings(CURRENCY_RATE_SOURCE_URL=""):
             with self.assertRaises(CommandError):

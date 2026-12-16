@@ -18,6 +18,7 @@ stored rates untouched (no partial refresh).
 import json
 from datetime import UTC
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urlparse
 
 import requests
 from django.conf import settings
@@ -26,6 +27,7 @@ from django.db import DatabaseError, transaction
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
+from ops.currency import rate_timestamp_problem
 from ops.models import CurrencyRate
 
 MAX_SOURCE_LENGTH = 128
@@ -50,8 +52,26 @@ class Command(BaseCommand):
         )
         parser.add_argument("--timeout", type=float, default=10.0)
 
+    @staticmethod
+    def _checked_url(url):
+        """Refuse a cleartext remote feed: an on-path party could rewrite rates.
+
+        Loopback stays allowed so a local development feed keeps working.
+        """
+        parsed = urlparse(url)
+        if parsed.scheme == "https":
+            return url
+        if parsed.scheme == "http" and parsed.hostname in (
+            "127.0.0.1",
+            "localhost",
+            "::1",
+        ):
+            return url
+        raise CommandError(f"rate source must be https (or loopback http), got: {url}")
+
     def _fetch(self, url, timeout):
         """The source JSON, streamed and refused past MAX_RATE_SOURCE_BYTES."""
+        url = self._checked_url(url)
         try:
             response = requests.get(url, timeout=timeout, stream=True)
         except Exception as exc:
@@ -106,15 +126,25 @@ class Command(BaseCommand):
             raise CommandError(f"rate for {code} is too large to store: {value}")
         return code, value
 
-    def _parse(self, data):
-        """Validate the whole payload: (as_of, {code: Decimal}) or CommandError."""
-        if not isinstance(data, dict) or data.get("base") != "INR":
-            raise CommandError("rate source must quote base INR")
+    def _parse_as_of(self, data):
+        """The source timestamp: aware, and inside the metering window."""
         as_of = parse_datetime(str(data.get("as_of") or ""))
         if as_of is None:
             raise CommandError("rate source is missing an ISO-8601 as_of timestamp")
         if timezone.is_naive(as_of):
             as_of = timezone.make_aware(as_of, UTC)
+        problem = rate_timestamp_problem(as_of)
+        if problem:
+            # The reader would refuse this quote, so storing it would disable
+            # metering for the currency instead of refreshing it.
+            raise CommandError(f"rate source timestamp is unusable: {problem}")
+        return as_of
+
+    def _parse(self, data):
+        """Validate the whole payload: (as_of, {code: Decimal}) or CommandError."""
+        if not isinstance(data, dict) or data.get("base") != "INR":
+            raise CommandError("rate source must quote base INR")
+        as_of = self._parse_as_of(data)
         rates = data.get("rates")
         if not isinstance(rates, dict) or not rates:
             raise CommandError("rate source is missing rates")
