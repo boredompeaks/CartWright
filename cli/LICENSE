@@ -22,45 +22,8 @@ Additional Use Grant:
         live storefront instance solely for selling your own physical or digital
         goods; AND
     (b) Your gross merchandise volume (GMV) processed through the Licensed Work
-        is at most INR 2,00,000 per calendar month OR you complete at most 500
-        completed orders per calendar month, whichever of those two limits is
-        reached first. For clarity: the no-charge limited Production Use grant
-        in this paragraph applies only while GMV does not exceed INR 2,00,000
-        in a calendar month AND completed orders do not exceed 500 in that
-        calendar month; exceeding either limit ends eligibility under this
-        no-charge grant. INR is the base currency for this threshold; and
-    (c) Built-in Metering, License Verification and Telemetry Integrity
-        (Production Use): In connection with Production Use under paragraphs
-        (a)-(c), you do not remove, alter, disable, block, or circumvent the
-        built-in license verification, entitlement metering, feature gating,
-        telemetry reporting, or compliance snapshot mechanisms of the
-        Licensed Work (including the telemetry beat and any signed
-        compliance snapshot described in the product documentation for
-        telemetry) in a deployment used for Production Use, and you do not
-        make Production Use under this grant of a modified version stripped
-        of those mechanisms. Nothing in paragraph (c) prohibits modifying
-        the Licensed Work or disabling or circumventing those mechanisms
-        solely in non-production use expressly permitted in the first
-        paragraph of this Additional Use Grant above (including local
-        development, testing, security evaluation, and internal
-        proof-of-concept deployments), provided that no Production Use is
-        made under this grant of the resulting modified version. Removing,
-        altering, disabling, blocking, or circumventing the built-in license
-        verification, entitlement metering, feature gating, telemetry
-        reporting, or compliance snapshot mechanisms in connection with
-        Production Use under this grant voids the Additional Use Grant
-        immediately and constitutes breach of this License in respect of
-        Production Use under that grant. Paragraph (c) is a condition of the
-        no-charge limited Production Use grant in paragraphs (a)-(c) above;
-        it does not by itself alter the non-production use permission in the
-        first paragraph of this Additional Use Grant, and any violation of
-        paragraph (c) in Production Use remains subject to the Terms below
-        (including the termination provisions).
-
-  Version scope: Paragraphs (b) and (c) of this Additional Use Grant, as
-  amended, apply only to versions of the Licensed Work first distributed
-  under this License as amended. They do not apply retroactively to versions
-  first distributed under any prior version of this License.
+        does not exceed INR 2,00,000 (or USD 2,500) per calendar month, and
+        does not exceed 100 completed orders per calendar month.
 
   For clarity, this Additional Use Grant does NOT permit any of the following
   without a separate Commercial License from the Licensor:
