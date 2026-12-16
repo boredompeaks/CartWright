@@ -151,7 +151,9 @@ def get_sales_series(days=None):
             {
                 "date": day,
                 "revenue": (
-                    (row["revenue"] or Decimal("0.00")).quantize(Decimal("0.01"))
+                    quantize_money(
+                        row["revenue"] or Decimal("0.00"), settings.DEFAULT_CURRENCY
+                    )
                     if row
                     else Decimal("0.00")
                 ),
@@ -518,7 +520,7 @@ def get_stats() -> dict:
     revenue = quantize_money(paid["total"]) if paid_orders else Decimal("0")
     # AOV is net revenue per paid order; paid_orders guards the division.
     average_order_value = (
-        (revenue / paid_orders).quantize(Decimal("0.01"))
+        quantize_money(revenue / paid_orders, settings.DEFAULT_CURRENCY)
         if paid_orders
         else Decimal("0.00")
     )

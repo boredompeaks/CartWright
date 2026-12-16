@@ -3939,12 +3939,12 @@ components:
         discount_amount:
           type: string
           format: decimal
-          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          pattern: ^-?\d{0,8}(?:\.\d{0,4})?$
           readOnly: true
         total_amount:
           type: string
           format: decimal
-          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          pattern: ^-?\d{0,8}(?:\.\d{0,4})?$
           readOnly: true
         shipping_method:
           type: string
@@ -3952,7 +3952,7 @@ components:
         shipping_amount:
           type: string
           format: decimal
-          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          pattern: ^-?\d{0,8}(?:\.\d{0,4})?$
           readOnly: true
         shipping_method_code:
           type: string
@@ -4082,7 +4082,7 @@ components:
         price:
           type: string
           format: decimal
-          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          pattern: ^-?\d{0,8}(?:\.\d{0,4})?$
           readOnly: true
         quantity:
           type: integer
@@ -4091,7 +4091,7 @@ components:
         subtotal:
           type: string
           format: decimal
-          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+          pattern: ^-?\d{0,8}(?:\.\d{0,4})?$
           readOnly: true
         currency:
           type: string

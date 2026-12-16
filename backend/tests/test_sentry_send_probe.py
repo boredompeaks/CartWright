@@ -93,7 +93,7 @@ class SentrySendProbeTests(TestCase):
 
     def test_send_delivers_exactly_one_event_to_the_injected_transport(self):
         out = io.StringIO()
-        with patch("common.sentry.init_sentry", new=injecting(self.transport)):
+        with patch.object(sentry_support, "init_sentry", new=injecting(self.transport)):
             try:
                 call_command("sentry_send_probe", "--send", stdout=out)
             except CommandError as exc:
@@ -104,7 +104,9 @@ class SentrySendProbeTests(TestCase):
 
     def test_refuses_without_a_dsn_and_sends_nothing(self):
         with override_settings(SENTRY_DSN=""):
-            with patch("common.sentry.init_sentry", new=injecting(self.transport)):
+            with patch.object(
+                sentry_support, "init_sentry", new=injecting(self.transport)
+            ):
                 with self.assertRaises(CommandError) as caught:
                     call_command("sentry_send_probe", "--send")
         self.assertIn("SENTRY_DSN", str(caught.exception))
@@ -113,7 +115,9 @@ class SentrySendProbeTests(TestCase):
     def test_dry_run_reports_an_unset_release_without_a_value(self):
         out = io.StringIO()
         with override_settings(SENTRY_RELEASE=None):
-            with patch("common.sentry.init_sentry", new=injecting(self.transport)):
+            with patch.object(
+                sentry_support, "init_sentry", new=injecting(self.transport)
+            ):
                 try:
                     call_command("sentry_send_probe", stdout=out)
                 except CommandError as exc:
@@ -127,7 +131,7 @@ class SentrySendProbeTests(TestCase):
     ):
         failing = raising_transport()
         out = io.StringIO()
-        with patch("common.sentry.init_sentry", new=injecting(failing)):
+        with patch.object(sentry_support, "init_sentry", new=injecting(failing)):
             try:
                 call_command("sentry_send_probe", "--send", stdout=out)
             except CommandError as exc:
@@ -150,7 +154,9 @@ class SentrySendProbePrivacyTests(TestCase):
         outputs = []
         for args in ((), ("--send",)):
             out = io.StringIO()
-            with patch("common.sentry.init_sentry", new=injecting(self.transport)):
+            with patch.object(
+                sentry_support, "init_sentry", new=injecting(self.transport)
+            ):
                 try:
                     call_command("sentry_send_probe", *args, stdout=out)
                 except CommandError as exc:

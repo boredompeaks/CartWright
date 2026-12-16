@@ -4,6 +4,7 @@ import uuid
 from decimal import Decimal
 
 from django import forms
+from django.conf import settings
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
@@ -19,6 +20,7 @@ from common.admin import (
 )
 from common.audit import log_mutation, model_field_changes
 from common.models import AuditEvent
+from common.money import quantize_money
 from common.permissions import user_has_capability
 from common.saved_filters import SavedFilterMixin
 
@@ -450,8 +452,14 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             )
             return True
         # #166: a queued capture is charged money not yet applied; cancelling
-        # would strand it with no refund path until the event settles.
-        if old == "pending" and obj.status == "cancelled" and obj.has_queued_capture():
+        # would strand it with no refund path until the event settles. Every
+        # cancel door (not just pending) answers with an envelope: Order.save
+        # refuses the same combo, and a ValueError here would be a 500.
+        if (
+            old != "cancelled"
+            and obj.status == "cancelled"
+            and obj.has_queued_capture()
+        ):
             self.message_user(
                 request,
                 f"Order #{obj.pk}: cannot cancel — a captured payment is "
@@ -686,9 +694,10 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         # Money stays Decimal end to end and is quantized before rendering;
         # currencies are listed rather than assumed (the denomination is a
         # setting, not a constant).
-        total = sum(
-            (order.total_amount for order in cancelable), Decimal("0")
-        ).quantize(Decimal("0.01"))
+        total = quantize_money(
+            sum((order.total_amount for order in cancelable), Decimal("0")),
+            settings.DEFAULT_CURRENCY,
+        )
         currencies = sorted({order.currency for order in orders})
         return {
             "summary": (

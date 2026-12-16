@@ -1043,8 +1043,8 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertEqual(data["checks"]["notification_dead_letter_outbox"], 1)
         self.assertEqual(data["checks"]["notification_dead_letter_intents"], 1)
         self.assertEqual(data["checks"]["notification_pending_intents"], 1)
-        with mock.patch(
-            "orders.models.Order.objects.filter", side_effect=Exception("db gone")
+        with mock.patch.object(
+            Order.objects, "filter", side_effect=Exception("db gone")
         ):
             down = get_health()
         self.assertEqual(down["checks"]["notification_dead_letters"], 0)
