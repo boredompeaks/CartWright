@@ -33,8 +33,14 @@ AUDIT_PAGE_SIZE = 50
 
 # What the anonymous probe may carry: release waiters gate on the HTTP status
 # alone, so the body needs only the checks that drive it plus the pre-launch
-# shipping marker. A whitelist, not a blacklist.
-PUBLIC_HEALTH_CHECKS = ("database", "media_writable", "shipping_configured")
+# shipping marker. A whitelist, not a blacklist -- counts and ages stay staff-only
+# (notification_outbox_healthy is the one notification bool the status depends on).
+PUBLIC_HEALTH_CHECKS = (
+    "database",
+    "media_writable",
+    "shipping_configured",
+    "notification_outbox_healthy",
+)
 
 # Top-level keys /health/ strips; get_health() still computes them for the
 # dashboard and health_detail.

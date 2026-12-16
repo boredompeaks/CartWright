@@ -49,7 +49,12 @@ STAFF_HEALTH_CHECKS = {
     "error_tracking_enabled",
     "notification_outbox_healthy",
     "notification_dead_letters",
+    "notification_dead_letter_outbox",
+    "notification_dead_letter_intents",
     "notification_pending_intents",
+    "notification_failed_backoff",
+    "notification_expired_undelivered",
+    "notification_oldest_pending_intent_age_seconds",
 }
 
 
@@ -64,10 +69,16 @@ class HealthEndpointTests(ApiTestCase):
         self.assertEqual(data["status"], "ok")
         self.assertEqual(
             set(data["checks"]),
-            {"database", "media_writable", "shipping_configured"},
+            {
+                "database",
+                "media_writable",
+                "shipping_configured",
+                "notification_outbox_healthy",
+            },
         )
         self.assertTrue(data["checks"]["database"])
         self.assertTrue(data["checks"]["media_writable"])
+        self.assertTrue(data["checks"]["notification_outbox_healthy"])
         for key in (
             "pending_orders",
             "carts",
@@ -78,7 +89,18 @@ class HealthEndpointTests(ApiTestCase):
         ):
             with self.subTest(top_level=key):
                 self.assertNotIn(key, data)
-        for key in ("razorpay_mode", "smtp_configured"):
+        # The S2 gate rides publicly as a bool only: every count/age stays staff-only.
+        for key in (
+            "razorpay_mode",
+            "smtp_configured",
+            "notification_dead_letters",
+            "notification_dead_letter_outbox",
+            "notification_dead_letter_intents",
+            "notification_pending_intents",
+            "notification_failed_backoff",
+            "notification_expired_undelivered",
+            "notification_oldest_pending_intent_age_seconds",
+        ):
             with self.subTest(check=key):
                 self.assertNotIn(key, data["checks"])
 
@@ -150,6 +172,20 @@ class HealthEndpointTests(ApiTestCase):
         NotificationDrainHeartbeat.stamp(
             timezone.now() - timedelta(seconds=seconds_ago)
         )
+
+    def _intent_row(self, age_seconds=0, claimed_until=None, tag="intent"):
+        from common.models import NotificationIntent
+
+        intent = NotificationIntent.objects.create(
+            event_type="order.paid",
+            dedup_key=f"health-{tag}-{timezone.now().isoformat()}",
+            claimed_until=claimed_until,
+        )
+        # created_at is auto_now_add, so age is set by an explicit update.
+        NotificationIntent.objects.filter(pk=intent.pk).update(
+            created_at=timezone.now() - timedelta(seconds=age_seconds)
+        )
+        return intent
 
     def _backdate_heartbeat_migration(self, seconds_ago):
         from django.db.migrations.recorder import MigrationRecorder
@@ -348,8 +384,15 @@ class HealthEndpointTests(ApiTestCase):
         self.assertEqual(data["status"], "degraded")
         self.assertEqual(set(data), {"status", "checks"})
         self.assertEqual(
-            set(data["checks"]), {"database", "media_writable", "shipping_configured"}
+            set(data["checks"]),
+            {
+                "database",
+                "media_writable",
+                "shipping_configured",
+                "notification_outbox_healthy",
+            },
         )
+        self.assertFalse(data["checks"]["notification_outbox_healthy"])
         staff = get_health()
         self.assertFalse(staff["checks"]["notification_outbox_healthy"])
 
@@ -372,7 +415,97 @@ class HealthEndpointTests(ApiTestCase):
         NotificationOutbox.objects.filter(pk=row.pk).update(
             next_attempt_at=timezone.now() + timedelta(hours=1)
         )
-        self.assertEqual(get_health()["status"], "ok")
+        # A due FAILED row is claimable retry-in-progress, not backoff: the
+        # backoff count must key on next_attempt_at, not just the status.
+        self._outbox_row(status="failed", tag="failed-due")
+        data = get_health()
+        self.assertEqual(data["status"], "ok")
+        # S2 reports it without gating on it.
+        self.assertEqual(data["checks"]["notification_failed_backoff"], 1)
+        self.assertTrue(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_degraded_when_pending_intent_aged_past_five_ticks(self):
+        # Hand literals at the 60s beat default: five ticks = 300s. An unleased
+        # PENDING intent older than that is a replay that silently stopped.
+        self._intent_row(age_seconds=301, tag="aged-intent")
+        res = self.client.get("/health/")
+        self.assertEqual(res.status_code, 503, res.json())
+        self.assertFalse(res.json()["checks"]["notification_outbox_healthy"])
+        staff = get_health()
+        self.assertEqual(staff["status"], "degraded")
+        self.assertEqual(staff["checks"]["notification_pending_intents"], 1)
+        self.assertGreaterEqual(
+            staff["checks"]["notification_oldest_pending_intent_age_seconds"], 301
+        )
+
+    def test_health_ok_when_pending_intent_within_five_ticks(self):
+        # The mirror boundary: 299s is inside the window, so a fresh intent
+        # does not degrade (the existing count-only pin, now age-aware).
+        self._intent_row(age_seconds=299, tag="fresh-intent")
+        data = get_health()
+        self.assertEqual(data["status"], "ok")
+        self.assertTrue(data["checks"]["notification_outbox_healthy"])
+        self.assertEqual(data["checks"]["notification_pending_intents"], 1)
+
+    def test_health_ok_when_aged_pending_intent_has_live_lease(self):
+        # A live claim means replay is working on it: age alone is not stall
+        # evidence, so the gate must require an expired/absent lease.
+        self._intent_row(
+            age_seconds=301,
+            claimed_until=timezone.now() + timedelta(seconds=60),
+            tag="leased-intent",
+        )
+        data = get_health()
+        self.assertEqual(data["status"], "ok")
+        self.assertTrue(data["checks"]["notification_outbox_healthy"])
+        self.assertEqual(data["checks"]["notification_pending_intents"], 1)
+        self.assertEqual(
+            data["checks"]["notification_oldest_pending_intent_age_seconds"], 0
+        )
+
+    def test_health_degraded_when_pending_intent_lease_expired(self):
+        # A claim whose lease lapsed (worker died mid-replay) is aged evidence
+        # again: claimed_until <= now counts, not just NULL.
+        self._intent_row(
+            age_seconds=301,
+            claimed_until=timezone.now() - timedelta(seconds=10),
+            tag="lost-lease-intent",
+        )
+        data = get_health()
+        self.assertEqual(data["status"], "degraded")
+        self.assertFalse(data["checks"]["notification_outbox_healthy"])
+
+    def test_health_degraded_when_undelivered_row_expired(self):
+        # A PENDING row past expires_at can never be claimed again: the mail is
+        # owed but unsendable, so it is visible AND gating (R4 count half).
+        from common.models import NotificationOutbox
+
+        row = self._outbox_row(status="pending", tag="expired-pending")
+        NotificationOutbox.objects.filter(pk=row.pk).update(
+            expires_at=timezone.now() - timedelta(seconds=1)
+        )
+        res = self.client.get("/health/")
+        self.assertEqual(res.status_code, 503, res.json())
+        self.assertFalse(res.json()["checks"]["notification_outbox_healthy"])
+        staff = get_health()
+        self.assertEqual(staff["status"], "degraded")
+        self.assertEqual(staff["checks"]["notification_expired_undelivered"], 1)
+
+    def test_health_expired_terminal_rows_are_not_undelivered(self):
+        # SENT already sent and DEAD is terminal: only PENDING/FAILED past the
+        # window are owed-but-unsendable. DEAD stays visible in its own bucket.
+        from common.models import NotificationOutbox
+
+        for status in ("sent", "dead"):
+            row = self._outbox_row(status=status, tag=f"expired-{status}")
+            NotificationOutbox.objects.filter(pk=row.pk).update(
+                expires_at=timezone.now() - timedelta(seconds=1)
+            )
+        data = get_health()
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["checks"]["notification_expired_undelivered"], 0)
+        self.assertEqual(data["checks"]["notification_dead_letter_outbox"], 1)
+        self.assertEqual(data["checks"]["notification_dead_letters"], 1)
 
     def test_razorpay_mode_reported_from_key_prefix(self):
         cases = {
