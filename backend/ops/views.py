@@ -51,6 +51,19 @@ def _record_serving_heartbeat():
             recorder()
 
 
+def _kpi_context(ent_module):
+    """Monthly KPI context; degrades to the safe builder on integrity tamper."""
+    try:
+        from .services import get_monthly_kpi_summary
+
+        return get_monthly_kpi_summary()
+    except Exception:
+        safe_builder = getattr(ent_module, "build_monthly_kpi_context_safe", None)
+        if safe_builder is None:
+            raise
+        return safe_builder()
+
+
 # Page size for the audit-log table (presentation constant, not deployment
 # config).
 AUDIT_PAGE_SIZE = 50
@@ -179,6 +192,8 @@ def compliance_snapshot(request):
 @capability_required("reports.read")
 def dashboard(request):
     """Store dashboard: revenue, order and inventory aggregates, gated by ``reports.read`` (finance, marketing, admin) rather than blanket staff access."""
+    ent_module = _entitlement_module()
+    kpi_context = _kpi_context(ent_module)
     health = get_health()
     stats = get_stats()
     sales_series = get_sales_series()
@@ -231,6 +246,8 @@ def dashboard(request):
             "low_stock_items": low_stock_items,
             "out_of_stock_items": out_of_stock_items,
             "status_choices": Order.STATUS_CHOICES,
+            "kpi_context": kpi_context,
+            "entitlement": kpi_context.entitlement,
             "sales_series": sales_series,
             "sales_max_revenue": sales_max_revenue,
             "sales_summary": sales_summary,

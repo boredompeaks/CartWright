@@ -73,6 +73,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
+from urllib.parse import urlparse
 
 import jwt
 import requests
@@ -1734,6 +1735,20 @@ def _wiring_key_problems():
     return problems
 
 
+def _endpoint_insecure(url):
+    """True when ``url`` would carry telemetry in cleartext to a remote host.
+
+    Loopback http stays allowed for local development; a remote collector
+    must be https - sales totals over plain HTTP are readable and its
+    acknowledgement is forgeable by an on-path party.
+    """
+    parsed = urlparse(str(url or ""))
+    if parsed.scheme == "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    return not (parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"))
+
+
 def _wiring_endpoint_problems():
     endpoint = _telemetry_url()
     configured = hasattr(settings, "TELEMETRY_ENDPOINT_URL") or hasattr(
@@ -1745,6 +1760,8 @@ def _wiring_endpoint_problems():
         or not str(endpoint).startswith(("http://", "https://"))
     ):
         return ["telemetry endpoint setting is missing"]
+    if _endpoint_insecure(endpoint):
+        return ["telemetry endpoint must be https"]
     return []
 
 
@@ -2155,6 +2172,11 @@ def _post_telemetry(payload, *, poster=None, url=None):
     retry through the outbox. Network failure stays silent/fail-open.
     """
     endpoint = _telemetry_url(url)
+    if _endpoint_insecure(endpoint):
+        # Loud refusal, never a silent send: the row stays queued with the
+        # reason in last_error and the wiring check raises the alarm.
+        logger.warning("refusing cleartext telemetry endpoint: %s", endpoint)
+        return False, "cleartext telemetry endpoint refused", None
     timeout = _telemetry_timeout_seconds()
     try:
         if poster is not None:

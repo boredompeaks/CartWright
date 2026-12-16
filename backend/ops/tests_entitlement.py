@@ -1777,6 +1777,27 @@ class AuditSeatAndTelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCa
             )
         )
 
+    def test_insecure_telemetry_endpoint_is_refused(self):
+        # #337 thread: cleartext telemetry exposes monthly sales totals and
+        # lets an on-path party forge the acknowledgement. A remote http
+        # endpoint is an integrity problem, and nothing is posted to it.
+        with override_settings(
+            TELEMETRY_ENDPOINT_URL="http://telemetry.example.test/v1",
+            TELEMETRY_URL="http://telemetry.example.test/v1",
+        ):
+            self.assertIn(
+                "telemetry endpoint must be https", ent._wiring_endpoint_problems()
+            )
+            posted = []
+
+            def poster(url, payload, timeout=None):
+                posted.append(url)
+                return FakeResponse(200, {"ack": True})
+
+            ok, _error, _data = ent._post_telemetry({"schema_v": 1}, poster=poster)
+        self.assertFalse(ok)
+        self.assertEqual(posted, [])
+
     def test_poster_ack_semantics_and_settings_timeout(self):
         seen = {}
 
@@ -1862,3 +1883,50 @@ class AuditSeatAndTelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCa
         self.assertTrue(
             ent.verify_compliance_snapshot(forged, public_key=OTHER_PUB_PEM)
         )
+
+
+class WiringCouplingTests(LicenseOverrideMixin, TestCase):
+    """#337 thread: the wiring guard and its consumers are one unit.
+
+    On a clean deployment the guard passes and the snapshot signs; deleting a
+    required route or endpoint makes it FAIL loudly instead of no-op.
+    """
+
+    def test_clean_install_wiring_passes_and_snapshot_verifies(self):
+        self.assertEqual(ent.wiring_problems(), [])
+        snapshot = ent.build_compliance_snapshot()
+        self.assertTrue(
+            ent.verify_compliance_snapshot(snapshot, public_key=snapshot["public_key"])
+        )
+
+    def test_snapshot_view_serves_json_on_a_clean_install(self):
+        from django.contrib.auth.models import Group
+
+        staff = User.objects.create_user("snap-clean", is_staff=True)
+        staff.groups.add(Group.objects.get_or_create(name="admin")[0])
+        self.client.force_login(staff)
+        response = self.client.get("/admin/compliance-snapshot/")
+        self.assertEqual(response.status_code, 200, response.content[:300])
+        data = response.json()
+        self.assertTrue(
+            ent.verify_compliance_snapshot(data, public_key=data["public_key"])
+        )
+
+    def test_compliance_snapshot_route_is_required_by_the_wiring_guard(self):
+        # The coupling is deliberate: no route, no clean wiring. This pins
+        # the check; the scratch-copy deletion proof lives in the slice report.
+        with mock.patch("django.urls.reverse", side_effect=Exception("deleted")):
+            self.assertIn(
+                "compliance snapshot route is missing",
+                ent._wiring_service_problems(),
+            )
+
+    def test_missing_telemetry_endpoint_is_a_loud_integrity_alarm(self):
+        with override_settings(TELEMETRY_ENDPOINT_URL="", TELEMETRY_URL=""):
+            with self.assertRaises(ent.ComplianceIntegrityError):
+                ent.build_monthly_kpi_context()
+            safe = ent.build_monthly_kpi_context_safe()
+        self.assertEqual(safe.entitlement.feature_mask, 0x01)
+        self.assertTrue(safe.entitlement.integrity_failed)
+        # The alarm clears once the wiring is back - never a silent no-op.
+        self.assertEqual(ent.wiring_problems(), [])
