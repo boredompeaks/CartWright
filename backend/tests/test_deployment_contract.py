@@ -653,6 +653,18 @@ class BackendTestsGateTests(SimpleTestCase):
                     "or a commit that only changes it can never be released",
                 )
 
+    def test_a_storefront_only_push_cannot_start_the_backend_deploy_chain(self):
+        # deploy.yml is a workflow_run on backend-tests, so every path that
+        # starts backend-tests on a push can end in a backend deploy. The
+        # storefront has its own chain (frontend-tests -> frontend-deploy); a
+        # lockfile-only refresh must not deploy the backend (PR #284 finding).
+        # Comments are stripped first: the push block explains the exclusion.
+        workflow = read(BACKEND_TESTS_WORKFLOW)
+        push = "\n".join(
+            code_lines(workflow.split("  push:", 1)[1].split("  pull_request:", 1)[0])
+        )
+        self.assertNotIn("frontend/", push)
+
 
 class RuffLintConfigTests(SimpleTestCase):
     # #75: the select list in backend/pyproject.toml is the single source for
