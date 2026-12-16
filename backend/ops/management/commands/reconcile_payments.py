@@ -48,6 +48,7 @@ from django.utils.dateparse import parse_datetime
 
 from common.money import (
     UnsupportedCurrencyError,
+    is_exact_minor_units,
     quantize_money,
     to_minor_units,
 )
@@ -100,7 +101,12 @@ def _minor_units(amount, currency):
 
     Quantized first, exactly like the capture and refund writers, so the
     reconciliation compares the same rounding the money actually moved under.
+    An amount that is not a whole number of minor units has no provider
+    amount at all; ``None`` makes the caller report the divergence instead of
+    comparing against a silently rounded number.
     """
+    if not is_exact_minor_units(amount, currency):
+        return None
     return to_minor_units(amount, currency)
 
 
@@ -119,6 +125,11 @@ def _mismatch(local_amount, local_currency, gateway):
         expected = _minor_units(local_amount, local_currency)
     except UnsupportedCurrencyError:
         return f"currency local {local_currency} has no minor unit"
+    if expected is None:
+        return (
+            f"amount local {local_amount} {local_currency} is not a whole "
+            "number of minor units"
+        )
     if gateway_amount != expected:
         return (
             f"amount local {quantize_money(local_amount)} {local_currency} "

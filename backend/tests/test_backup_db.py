@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 from unittest.mock import MagicMock, patch
 
+from django import db
 from django.core.management import CommandError, call_command
 from django.test import SimpleTestCase, tag
 
@@ -1005,6 +1006,14 @@ class BackupScheduleArtifactTests(SimpleTestCase):
         self.assertIn("manage restore_drill --from-backup", text)
         self.assertIn('"$SERVICE" python manage.py', text)
 
+    def test_the_backup_and_the_drill_share_one_topology_selector(self):
+        # One selector, not two copies: a topology fix must reach both.
+        for script in (self.SCRIPT, self.RESTORE_SCRIPT):
+            text = self.read(script)
+            with self.subTest(script=script):
+                self.assertIn("lib/release-topology.sh", text)
+                self.assertNotIn("docker inspect cartwright-pg", text)
+
     def test_the_monthly_schedule_is_documented(self):
         runbook = self.read(self.RUNBOOK)
         self.assertIn("scripts/restore-drill.sh", runbook)
@@ -1017,8 +1026,12 @@ class BackupScriptExecutionTests(SimpleTestCase):
     # distribution installed; Git-for-Windows ships a real bash and is preferred.
     GIT_BASH = Path(r"C:\Program Files\Git\bin\bash.exe")
     SCRIPT = "scripts/backup.sh"
+    TOPOLOGY_LIB = "scripts/lib/release-topology.sh"
     DOCKER_STUB = (
-        '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "$DOCKER_LOG"\nexit 0\n'
+        "#!/usr/bin/env bash\n"
+        'if [ "${1:-}" = inspect ]; then exit "${DOCKER_INSPECT_STATUS:-1}"; fi\n'
+        'printf \'%s\\n\' "$*" >> "$DOCKER_LOG"\n'
+        "exit 0\n"
     )
 
     @classmethod
@@ -1036,7 +1049,12 @@ class BackupScriptExecutionTests(SimpleTestCase):
         self.addCleanup(self._remove_tree, root)
         (root / "scripts").mkdir()
         (root / self.SCRIPT).write_bytes((REPO_ROOT / self.SCRIPT).read_bytes())
+        (root / "scripts" / "lib").mkdir()
+        (root / self.TOPOLOGY_LIB).write_bytes(
+            (REPO_ROOT / self.TOPOLOGY_LIB).read_bytes()
+        )
         (root / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+        (root / "compose.uat.yml").write_text("services: {}\n", encoding="utf-8")
         (root / ".env").write_text("DJANGO_SECRET_KEY=dummy\n", encoding="utf-8")
         stub_dir = root / "stub-bin"
         stub_dir.mkdir()
@@ -1105,6 +1123,34 @@ class BackupScriptExecutionTests(SimpleTestCase):
         self.assertIn("-e BACKUP_RETENTION=21", calls[0])
         self.assertIn("keeping 21 dumps", completed.stdout)
 
+    def test_uat_uses_the_external_network_and_skips_the_bundled_database(self):
+        completed, calls = self.run_the_documented_invocation(
+            {"DOCKER_INSPECT_STATUS": "0"}
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn(
+            "compose -f docker-compose.yml -f compose.uat.yml run --rm -T --no-deps",
+            calls[0],
+        )
+        self.assertIn("backup_db", calls[0])
+        self.assertIn("uat topology", completed.stdout)
+
+    def test_an_explicit_topology_knob_overrides_detection(self):
+        completed, calls = self.run_the_documented_invocation(
+            {"BACKUP_TOPOLOGY": "uat"}
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("-f docker-compose.yml -f compose.uat.yml", calls[0])
+
+    def test_an_unknown_topology_knob_is_refused(self):
+        completed, _ = self.run_the_documented_invocation({"BACKUP_TOPOLOGY": "bogus"})
+
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("BACKUP_TOPOLOGY must be auto, base or uat", completed.stderr)
+
     def test_the_script_still_refuses_what_it_always_refused(self):
         completed, _ = self.run_the_documented_invocation(
             {"BACKUP_DIR": "relative/path"}
@@ -1147,6 +1193,10 @@ class RestoreDrillScriptExecutionTests(SimpleTestCase):
         self.addCleanup(self._remove_tree, root)
         (root / "scripts").mkdir()
         (root / self.SCRIPT).write_bytes((REPO_ROOT / self.SCRIPT).read_bytes())
+        (root / "scripts" / "lib").mkdir()
+        (root / "scripts" / "lib" / "release-topology.sh").write_bytes(
+            (REPO_ROOT / "scripts" / "lib" / "release-topology.sh").read_bytes()
+        )
         (root / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
         (root / "compose.uat.yml").write_text("services: {}\n", encoding="utf-8")
         (root / ".env").write_text("DJANGO_SECRET_KEY=dummy\n", encoding="utf-8")
@@ -1317,8 +1367,8 @@ class HelperTests(SimpleTestCase):
         atomic.__exit__.return_value = False
 
         with (
-            patch("django.db.connections", {"default": connection}),
-            patch("django.db.transaction.atomic", return_value=atomic),
+            patch.object(db, "connections", {"default": connection}),
+            patch.object(db.transaction, "atomic", return_value=atomic),
         ):
             with backup_module.artifact.pg_snapshot("default") as (snapshot, used):
                 self.assertEqual(snapshot, "00000003-0000001B-1")

@@ -4,6 +4,7 @@ import uuid
 from decimal import Decimal
 
 from django import forms
+from django.conf import settings
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
@@ -19,6 +20,7 @@ from common.admin import (
 )
 from common.audit import log_mutation, model_field_changes
 from common.models import AuditEvent
+from common.money import quantize_money
 from common.permissions import user_has_capability
 from common.saved_filters import SavedFilterMixin
 
@@ -512,9 +514,15 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 obj.refresh_from_db(fields=["payment_status"])
                 if self._status_change_blocked(request, obj, old):
                     return  # abort the save; status unchanged
-        # The fulfilment dimension rides every legal status change; admin never
-        # touches payment_status, which moves only with payment events.
-        obj.fulfilment_status = fulfilment_for_status(obj.status)
+        # The fulfilment dimension rides a STATUS change. A same-status edit
+        # (customer details, notes) must not re-derive it from the legacy map:
+        # since #66 slice 4 a parcel aggregate can leave the row partially
+        # fulfilled, and an unrelated save would promote it to fulfilled.
+        # Manual transitions keep the parcel-less fallback mapping.
+        if not change or old != obj.status:
+            obj.fulfilment_status = fulfilment_for_status(obj.status)
+        else:
+            obj.fulfilment_status = locked.fulfilment_status
         # The transition and its audit row commit together; the explicit block
         # keeps rollback-together local even if a future caller invokes
         # save_model outside the admin's own atomic. Self-transitions are
@@ -680,9 +688,10 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         # Money stays Decimal end to end and is quantized before rendering;
         # currencies are listed rather than assumed (the denomination is a
         # setting, not a constant).
-        total = sum(
-            (order.total_amount for order in cancelable), Decimal("0")
-        ).quantize(Decimal("0.01"))
+        total = quantize_money(
+            sum((order.total_amount for order in cancelable), Decimal("0")),
+            settings.DEFAULT_CURRENCY,
+        )
         currencies = sorted({order.currency for order in orders})
         return {
             "summary": (

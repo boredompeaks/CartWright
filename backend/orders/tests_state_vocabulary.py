@@ -90,3 +90,70 @@ class CapturedVocabularyPinTests(SimpleTestCase):
             order_state.REFUND_TARGET_PAYMENT_STATUSES,
             frozenset({"refunded", "partially_refunded"}),
         )
+
+
+@tag("orders")
+class ParcelFulfilmentAggregatePinTests(SimpleTestCase):
+    """Hand-written literal pins for the parcel aggregate (#66 S4).
+
+    Every expected value below is written out by hand, never recomputed from
+    ``orders.state``: the matrix is 0/1/2 parcels crossed with the shipment
+    statuses, and the merge pins the never-regress rule the save() edge guard
+    depends on.
+    """
+
+    def test_dispatched_statuses_are_the_three_post_dispatch_parcel_states(self):
+        # Hand-written: ``exception`` is deliberately absent (it can precede
+        # dispatch), and a shipping test pins this set against Shipment.Status.
+        self.assertEqual(
+            order_state.PARCEL_DISPATCHED_OR_BEYOND,
+            frozenset({"dispatched", "in_transit", "delivered"}),
+        )
+
+    def test_parcel_aggregate_matrix(self):
+        expected = {
+            (): "unfulfilled",
+            ("label_created",): "unfulfilled",
+            ("dispatched",): "fulfilled",
+            ("in_transit",): "fulfilled",
+            ("delivered",): "fulfilled",
+            ("exception",): "unfulfilled",
+            ("label_created", "label_created"): "unfulfilled",
+            ("label_created", "dispatched"): "partially_fulfilled",
+            ("label_created", "in_transit"): "partially_fulfilled",
+            ("label_created", "delivered"): "partially_fulfilled",
+            ("label_created", "exception"): "unfulfilled",
+            ("dispatched", "dispatched"): "fulfilled",
+            ("dispatched", "in_transit"): "fulfilled",
+            ("dispatched", "delivered"): "fulfilled",
+            ("dispatched", "exception"): "partially_fulfilled",
+            ("delivered", "exception"): "partially_fulfilled",
+            ("exception", "exception"): "unfulfilled",
+        }
+        for statuses, fulfilment in expected.items():
+            with self.subTest(statuses=statuses):
+                self.assertEqual(
+                    order_state.fulfilment_for_parcels(statuses), fulfilment
+                )
+
+    def test_aggregate_never_regresses_below_the_current_value(self):
+        expected = {
+            ("unfulfilled", "unfulfilled"): "unfulfilled",
+            ("unfulfilled", "partially_fulfilled"): "partially_fulfilled",
+            ("unfulfilled", "fulfilled"): "fulfilled",
+            ("partially_fulfilled", "unfulfilled"): "partially_fulfilled",
+            ("partially_fulfilled", "partially_fulfilled"): "partially_fulfilled",
+            ("partially_fulfilled", "fulfilled"): "fulfilled",
+            ("fulfilled", "unfulfilled"): "fulfilled",
+            ("fulfilled", "partially_fulfilled"): "fulfilled",
+            ("fulfilled", "fulfilled"): "fulfilled",
+        }
+        for (current, proposed), merged in expected.items():
+            with self.subTest(current=current, proposed=proposed):
+                self.assertEqual(order_state.max_fulfilment(current, proposed), merged)
+
+    def test_rank_follows_the_declared_choice_order(self):
+        self.assertEqual(
+            order_state.FULFILMENT_RANK,
+            {"unfulfilled": 0, "partially_fulfilled": 1, "fulfilled": 2},
+        )

@@ -26,6 +26,20 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# PostgreSQL client tools for the in-image backup and restore drill
+# (scripts/backup.sh, scripts/restore-drill.sh): backup_db shells out to
+# pg_dump, and pg_dump refuses a server newer than itself, so the client
+# major must match the release database (PostgreSQL 18). PGDG is the only
+# source of a PG18 client for trixie; the package version is pinned exactly,
+# like the Python lock, and only the client is installed - no server. The
+# pin and its major are enforced by tests/test_postgres_client_contract.py.
+RUN install -d /usr/share/postgresql-common/pgdg \
+    && python -c "import urllib.request; urllib.request.urlretrieve('https://www.postgresql.org/media/keys/ACCC4CF8.asc', '/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc')" \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt trixie-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends postgresql-client-18=18.7-1.pgdg13+5 \
+    && rm -rf /var/lib/apt/lists/*
+
 # Dependency tree from the builder, on the interpreter location it was
 # installed for; pip's upgrade and any build tooling stay behind.
 COPY --from=builder /install /usr/local

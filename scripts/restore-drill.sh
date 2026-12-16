@@ -61,31 +61,11 @@ done
 [ -f "${latest}.manifest.json" ] || fail \
   "no manifest beside '$(basename "$latest")'; the drill cannot verify an artifact without the manifest backup_db writes."
 
-# Match the release topology. The UAT release starts standalone PostgreSQL as
-# `cartwright-pg` on the external `cartwright-net`; the base release uses the bundled
-# `db` service. `auto` detects that actual database, and the explicit knob
-# keeps hosts deterministic. UAT must not start the unused bundled database.
-RESTORE_DRILL_TOPOLOGY=${RESTORE_DRILL_TOPOLOGY:-auto}
-case "$RESTORE_DRILL_TOPOLOGY" in
-  auto)
-    if docker inspect cartwright-pg >/dev/null 2>&1; then
-      topology=uat
-    else
-      topology=base
-    fi
-    ;;
-  base|uat) topology=$RESTORE_DRILL_TOPOLOGY ;;
-  *) fail "RESTORE_DRILL_TOPOLOGY must be auto, base or uat (got '$RESTORE_DRILL_TOPOLOGY')." ;;
-esac
-
-COMPOSE_FILES=(-f "$COMPOSE_FILE")
-COMPOSE_RUN_ARGS=()
-if [ "$topology" = uat ]; then
-  [ -f compose.uat.yml ] || fail \
-    'UAT topology selected but compose.uat.yml is missing; it attaches the drill to cartwright-net.'
-  COMPOSE_FILES+=(-f compose.uat.yml)
-  COMPOSE_RUN_ARGS+=(--no-deps)
-fi
+# Match the release topology through the selector shared with backup.sh.
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/release-topology.sh
+. scripts/lib/release-topology.sh
+select_release_topology RESTORE_DRILL_TOPOLOGY "${RESTORE_DRILL_TOPOLOGY:-auto}"
 
 compose() { docker compose "${COMPOSE_FILES[@]}" "$@"; }
 

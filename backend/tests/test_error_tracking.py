@@ -6,6 +6,7 @@ import sys
 import tempfile
 import types
 import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
@@ -395,7 +396,7 @@ class DockerfileHealthcheckTests(SimpleTestCase):
 
         code = 0
         with patch.dict(os.environ, environment, clear=True):
-            with patch("urllib.request.urlopen", fake_urlopen):
+            with patch.object(urllib.request, "urlopen", fake_urlopen):
                 try:
                     exec(  # noqa: S102 - the committed command under test
                         compile(
