@@ -48,6 +48,7 @@ from orders.provider import (
     RefundRecord,
     confirm_payment,
     get_provider_adapter,
+    list_payments_for_order,
     list_refunds_for_payment,
     validate_payment,
 )
@@ -622,6 +623,91 @@ class RazorpayAdapterFakeSdkTests(SimpleTestCase):
             list_refunds_for_payment(_NoList(), "pay_1")
         self.assertEqual(
             str(caught.exception), "adapter cannot list refunds for a payment"
+        )
+
+    def test_list_payments_for_order_pages_until_a_short_page(self):
+        first_page = [
+            {
+                "id": f"pay_{index:03d}",
+                "order_id": "order_1",
+                "amount": 100,
+                "currency": "INR",
+                "status": "captured",
+            }
+            for index in range(100)
+        ]
+        last = {
+            "id": "pay_last",
+            "order_id": "order_1",
+            "amount": 100,
+            "currency": "INR",
+            "status": "captured",
+        }
+        self.client.order.payments.side_effect = [
+            {"items": first_page},
+            {"items": [last]},
+        ]
+        with override_settings(RAZORPAY_TIMEOUT=7):
+            records = self.adapter.list_payments_for_order("order_1")
+        self.assertEqual(len(records), 101)
+        self.assertEqual(records[0].id, "pay_000")
+        self.assertEqual(records[-1].id, "pay_last")
+        self.assertEqual(records[-1].gateway_order_id, "order_1")
+        self.assertEqual(
+            self.client.order.payments.call_args_list,
+            [
+                mock.call("order_1", {"count": 100, "skip": 0}, timeout=7),
+                mock.call("order_1", {"count": 100, "skip": 100}, timeout=7),
+            ],
+        )
+
+    def test_list_payments_for_order_fails_closed_on_unreadable_answers(self):
+        for response in ({}, {"items": "nope"}, ["not", "a", "dict"]):
+            with self.subTest(response=response):
+                self.client.order.payments.side_effect = None
+                self.client.order.payments.return_value = response
+                with self.assertRaises(ProviderUnavailable) as caught:
+                    self.adapter.list_payments_for_order("order_1")
+                self.assertEqual(
+                    str(caught.exception), "non-list gateway order payments response"
+                )
+        self.client.order.payments.return_value = {"items": [{}]}
+        with self.assertRaises(ProviderUnavailable) as caught:
+            self.adapter.list_payments_for_order("order_1")
+        self.assertEqual(
+            str(caught.exception),
+            "gateway payment listing carried an item without an id",
+        )
+
+    def test_list_payments_for_order_translates_sdk_errors(self):
+        self.client.order.payments.side_effect = razorpay.errors.ServerError("boom")
+        with self.assertRaises(ProviderUnavailable) as caught:
+            self.adapter.list_payments_for_order("order_1")
+        self.assertEqual(str(caught.exception), "ServerError: boom")
+
+        self.client.order.payments.side_effect = razorpay.errors.BadRequestError(
+            "unknown order"
+        )
+        with self.assertRaises(ProviderPaymentNotFound):
+            self.adapter.list_payments_for_order("order_1")
+
+    def test_list_payments_for_order_refuses_an_endless_listing(self):
+        self.client.order.payments.return_value = {"items": [{"id": "pay_x"}] * 100}
+        with self.assertRaises(ProviderUnavailable) as caught:
+            self.adapter.list_payments_for_order("order_1")
+        self.assertEqual(
+            str(caught.exception), "gateway payment listing exceeded the page cap"
+        )
+        self.assertEqual(self.client.order.payments.call_count, 5)
+
+    def test_payments_list_helper_fails_closed_without_the_optional_seam(self):
+        class _NoList:
+            pass
+
+        with self.assertRaises(ProviderUnavailable) as caught:
+            list_payments_for_order(_NoList(), "order_1")
+        self.assertEqual(
+            str(caught.exception), "adapter cannot list payments for an order"
         )
 
     def test_verify_webhook_signature_accepts_only_the_exact_digest(self):

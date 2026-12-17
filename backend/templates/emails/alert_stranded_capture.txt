@@ -1,0 +1,14 @@
+Stranded capture needs attention.
+
+Order:             {{ order_id }}
+Gateway payment:   {{ gateway_payment_id }}
+Resolution:        {{ resolution }}
+Reason:            {{ reason }}
+
+The payment healer found captured gateway money on an order that is not a
+clean sale. "held" means the capture is bound to the order and refundable
+through the refund seam; "unresolved" means even the bind failed and no local
+row can return the money yet.
+
+Check the order and the gateway payment in the admin before changing
+anything. The healer is idempotent and will not move the same money twice.

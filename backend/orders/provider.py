@@ -65,6 +65,12 @@ PROVIDER_ADAPTER_METHODS = (
 _REFUND_PAGE_SIZE = 100
 _REFUND_MAX_PAGES = 50
 
+# Bounded read for the optional order-payments seam (strand healer): same rule
+# as refunds - a listing that exceeds the cap raises, never truncates, because
+# a shortened list reads exactly like "the gateway captured nothing".
+_PAYMENT_PAGE_SIZE = 100
+_PAYMENT_MAX_PAGES = 5
+
 # The provider-visible note carrying a refund attempt's derived idempotency
 # key: reconciliation attributes a listed refund to its local row by reading
 # this back, never by amount alone.
@@ -288,6 +294,21 @@ def list_refunds_for_payment(adapter, payment_id):
     return method(payment_id)
 
 
+def list_payments_for_order(adapter, gateway_order_id):
+    """Every provider payment for ``gateway_order_id``, translated.
+
+    Optional seam (like ``fetch_order_intent_by_receipt``): the strand healer
+    asks for it and fails closed when an adapter cannot answer. The listing is
+    all-or-nothing - a page cap or malformed item raises rather than returning
+    a partial list, because a truncated list reads exactly like "the gateway
+    captured nothing".
+    """
+    method = getattr(adapter, "list_payments_for_order", None)
+    if not callable(method):
+        raise ProviderUnavailable("adapter cannot list payments for an order")
+    return method(gateway_order_id)
+
+
 class RazorpayAdapter:
     """The default adapter: today's Razorpay SDK calls, unchanged in shape.
 
@@ -447,6 +468,47 @@ class RazorpayAdapter:
             if skip >= _REFUND_PAGE_SIZE * _REFUND_MAX_PAGES:
                 raise ProviderUnavailable(
                     "gateway refund listing exceeded the page cap"
+                )
+
+    def list_payments_for_order(self, gateway_order_id):
+        """Every payment the provider holds for one order intent.
+
+        Optional seam for the strand healer: a capture whose webhook and
+        verify both died has no local payment reference, so the gateway order
+        is the only key left. Bounded and all-or-nothing like the refund
+        listing: an unreadable page or a malformed item raises instead of
+        returning a short list that would read as "nothing was captured".
+        """
+        items = []
+        skip = 0
+        while True:
+            try:
+                response = self._client().order.payments(
+                    gateway_order_id,
+                    {"count": _PAYMENT_PAGE_SIZE, "skip": skip},
+                    timeout=settings.RAZORPAY_TIMEOUT,
+                )
+            except razorpay.errors.BadRequestError as exc:
+                # 400 for an order id the gateway does not know: no payments,
+                # which is an answer, not an outage.
+                raise ProviderPaymentNotFound(gateway_order_id) from exc
+            except Exception as exc:
+                raise ProviderUnavailable(f"{type(exc).__name__}: {exc}") from exc
+            batch = response.get("items") if isinstance(response, dict) else None
+            if not isinstance(batch, list):
+                raise ProviderUnavailable("non-list gateway order payments response")
+            for item in batch:
+                if not isinstance(item, dict) or not item.get("id"):
+                    raise ProviderUnavailable(
+                        "gateway payment listing carried an item without an id"
+                    )
+                items.append(payment_record_from_raw(item))
+            if len(batch) < _PAYMENT_PAGE_SIZE:
+                return items
+            skip += _PAYMENT_PAGE_SIZE
+            if skip >= _PAYMENT_PAGE_SIZE * _PAYMENT_MAX_PAGES:
+                raise ProviderUnavailable(
+                    "gateway payment listing exceeded the page cap"
                 )
 
     def verify_webhook_signature(self, raw_body, signature):

@@ -106,6 +106,10 @@ class AuditEvent(models.Model):
             "Payment coupon over limit",
         )
         PAYMENT_VERIFIED = "payment.verified", "Payment verified"
+        PAYMENT_STRAND_HEALED = (
+            "payment.strand_healed",
+            "Stranded capture healed",
+        )
         AUTH_REGISTERED = "auth.registered", "Account registered"
         AUTH_LOGIN = "auth.login", "Login succeeded"
         AUTH_LOGIN_FAILED = "auth.login_failed", "Login failed"
