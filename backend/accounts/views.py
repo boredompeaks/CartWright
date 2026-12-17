@@ -437,9 +437,25 @@ class AccountExportView(_SelfServiceAccountView):
                             "type": "object",
                             "properties": {
                                 "order_number": {"type": "string"},
-                                "status": {"type": "string"},
-                                "payment_status": {"type": "string"},
-                                "fulfilment_status": {"type": "string"},
+                                "status": {
+                                    "allOf": [
+                                        {"$ref": "#/components/schemas/OrderStatusEnum"}
+                                    ]
+                                },
+                                "payment_status": {
+                                    "allOf": [
+                                        {
+                                            "$ref": "#/components/schemas/PaymentStatusEnum"
+                                        }
+                                    ]
+                                },
+                                "fulfilment_status": {
+                                    "allOf": [
+                                        {
+                                            "$ref": "#/components/schemas/FulfilmentStatusEnum"
+                                        }
+                                    ]
+                                },
                                 "full_name": {"type": "string"},
                                 "phone": {"type": "string"},
                                 "address": {"type": "string"},
@@ -475,8 +491,20 @@ class AccountExportView(_SelfServiceAccountView):
                                         "type": "object",
                                         "properties": {
                                             "amount": {"type": "string"},
-                                            "kind": {"type": "string"},
-                                            "status": {"type": "string"},
+                                            "kind": {
+                                                "allOf": [
+                                                    {
+                                                        "$ref": "#/components/schemas/RefundKindEnum"
+                                                    }
+                                                ]
+                                            },
+                                            "status": {
+                                                "allOf": [
+                                                    {
+                                                        "$ref": "#/components/schemas/RefundStatusEnum"
+                                                    }
+                                                ]
+                                            },
                                             "created_at": {
                                                 "type": "string",
                                                 "format": "date-time",
@@ -489,8 +517,20 @@ class AccountExportView(_SelfServiceAccountView):
                                     "items": {
                                         "type": "object",
                                         "properties": {
-                                            "status": {"type": "string"},
-                                            "reason_code": {"type": "string"},
+                                            "status": {
+                                                "allOf": [
+                                                    {
+                                                        "$ref": "#/components/schemas/ReturnRequestStatusEnum"
+                                                    }
+                                                ]
+                                            },
+                                            "reason_code": {
+                                                "allOf": [
+                                                    {
+                                                        "$ref": "#/components/schemas/ReturnRequestReasonCodeEnum"
+                                                    }
+                                                ]
+                                            },
                                             "created_at": {
                                                 "type": "string",
                                                 "format": "date-time",

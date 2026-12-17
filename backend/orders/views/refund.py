@@ -14,7 +14,7 @@ from rest_framework.response import Response
 
 from common.money import quantize_money
 from common.permissions import HasRefundsCreate
-from config.openapi import ERROR_ENVELOPE_REF
+from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
 
 from ..models import Order, Refund, RefundRequest
 
@@ -85,8 +85,8 @@ _REFUND_RECEIPT = inline_serializer(
     fields={
         "message": serializers.CharField(),
         "order_id": serializers.IntegerField(),
-        "status": serializers.CharField(),
-        "payment_status": serializers.CharField(),
+        "status": enum_ref_field("OrderStatusEnum"),
+        "payment_status": enum_ref_field("PaymentStatusEnum"),
         "refunded_total": serializers.DecimalField(max_digits=10, decimal_places=2),
         "refundable_remaining": serializers.DecimalField(
             max_digits=10, decimal_places=2
@@ -96,8 +96,8 @@ _REFUND_RECEIPT = inline_serializer(
             fields={
                 "id": serializers.IntegerField(),
                 "amount": serializers.DecimalField(max_digits=10, decimal_places=2),
-                "kind": serializers.CharField(),
-                "status": serializers.CharField(),
+                "kind": serializers.ChoiceField(choices=Refund.Kind.choices),
+                "status": serializers.ChoiceField(choices=Refund.Status.choices),
                 "reason": serializers.CharField(),
                 "gateway_refund_id": serializers.CharField(allow_null=True),
                 "actor_id": serializers.IntegerField(allow_null=True),

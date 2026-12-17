@@ -5,7 +5,6 @@ from django.core.paginator import Paginator
 from django.http import JsonResponse
 from django.shortcuts import render
 from django.utils.dateparse import parse_date
-from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
@@ -87,12 +86,49 @@ def health(request):
     )
 
 
+# The staff probe payload (ops.services.get_health). ``checks`` is a named
+# map of booleans, the razorpay mode string and notification counters, so its
+# values are declared as that union instead of an opaque object.
+_HEALTH_DETAIL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "status": {"type": "string", "enum": ["ok", "degraded"]},
+        "checks": {
+            "type": "object",
+            "additionalProperties": {
+                "oneOf": [
+                    {"type": "boolean"},
+                    {"type": "integer"},
+                    {"type": "string"},
+                ]
+            },
+        },
+        "pending_orders": {"type": "integer", "nullable": True},
+        "carts": {"type": "integer", "nullable": True},
+        "low_stock": {"type": "integer"},
+        "out_of_stock": {"type": "integer"},
+        "low_stock_threshold": {"type": "integer"},
+        "stock_alert_checked": {"type": "boolean"},
+    },
+    "required": [
+        "status",
+        "checks",
+        "pending_orders",
+        "carts",
+        "low_stock",
+        "out_of_stock",
+        "low_stock_threshold",
+        "stock_alert_checked",
+    ],
+}
+
+
 @extend_schema(
     description="The full probe payload behind ``reports.read``: a ``status`` "
     "of ok/degraded, a ``checks`` object, and staff counters (pending "
     "orders, carts, low/out-of-stock counts and threshold).",
     responses={
-        200: OpenApiTypes.OBJECT,
+        200: _HEALTH_DETAIL_SCHEMA,
         401: ERROR_ENVELOPE_REF,
         403: ERROR_ENVELOPE_REF,
     },

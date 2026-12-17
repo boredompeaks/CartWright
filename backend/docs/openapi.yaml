@@ -115,11 +115,14 @@ paths:
                         order_number:
                           type: string
                         status:
-                          type: string
+                          allOf:
+                          - $ref: '#/components/schemas/OrderStatusEnum'
                         payment_status:
-                          type: string
+                          allOf:
+                          - $ref: '#/components/schemas/PaymentStatusEnum'
                         fulfilment_status:
-                          type: string
+                          allOf:
+                          - $ref: '#/components/schemas/FulfilmentStatusEnum'
                         full_name:
                           type: string
                         phone:
@@ -170,9 +173,11 @@ paths:
                               amount:
                                 type: string
                               kind:
-                                type: string
+                                allOf:
+                                - $ref: '#/components/schemas/RefundKindEnum'
                               status:
-                                type: string
+                                allOf:
+                                - $ref: '#/components/schemas/RefundStatusEnum'
                               created_at:
                                 type: string
                                 format: date-time
@@ -182,9 +187,11 @@ paths:
                             type: object
                             properties:
                               status:
-                                type: string
+                                allOf:
+                                - $ref: '#/components/schemas/ReturnRequestStatusEnum'
                               reason_code:
-                                type: string
+                                allOf:
+                                - $ref: '#/components/schemas/ReturnRequestReasonCodeEnum'
                               created_at:
                                 type: string
                                 format: date-time
@@ -1122,7 +1129,42 @@ paths:
             application/json:
               schema:
                 type: object
-                additionalProperties: {}
+                properties:
+                  status:
+                    type: string
+                    enum:
+                    - ok
+                    - degraded
+                  checks:
+                    type: object
+                    additionalProperties:
+                      oneOf:
+                      - type: boolean
+                      - type: integer
+                      - type: string
+                  pending_orders:
+                    type: integer
+                    nullable: true
+                  carts:
+                    type: integer
+                    nullable: true
+                  low_stock:
+                    type: integer
+                  out_of_stock:
+                    type: integer
+                  low_stock_threshold:
+                    type: integer
+                  stock_alert_checked:
+                    type: boolean
+                required:
+                - status
+                - checks
+                - pending_orders
+                - carts
+                - low_stock
+                - out_of_stock
+                - low_stock_threshold
+                - stock_alert_checked
           description: ''
         '401':
           content:
@@ -3360,7 +3402,7 @@ components:
         order_id:
           type: integer
         status:
-          type: string
+          $ref: '#/components/schemas/OrderStatusEnum'
       required:
       - message
       - order_id
@@ -3373,9 +3415,9 @@ components:
         order_id:
           type: integer
         status:
-          type: string
+          $ref: '#/components/schemas/OrderStatusEnum'
         payment_status:
-          type: string
+          $ref: '#/components/schemas/PaymentStatusEnum'
         refunded_total:
           type: string
           format: decimal
@@ -3419,9 +3461,9 @@ components:
           format: decimal
           pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
         kind:
-          type: string
+          $ref: '#/components/schemas/RefundKindEnum'
         status:
-          type: string
+          $ref: '#/components/schemas/RefundStatusEnum'
         reason:
           type: string
         gateway_refund_id:
@@ -3717,7 +3759,7 @@ components:
         stock_after:
           type: integer
         reason:
-          type: string
+          $ref: '#/components/schemas/ReasonEnum'
         note:
           type: string
       required:
@@ -4192,12 +4234,9 @@ components:
           maxLength: 100
         slug:
           nullable: true
-          oneOf:
-          - type: string
-            maxLength: 100
-            pattern: ^[-a-zA-Z0-9_]+$
-          - type: string
-            maxLength: 0
+          type: string
+          maxLength: 100
+          pattern: ^[-a-zA-Z0-9_]+$
         description:
           type: string
         price:
@@ -4229,6 +4268,16 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/_ProductVariant'
+    PaymentEventOutcomeEnum:
+      enum:
+      - applied
+      - refused
+      - recorded
+      type: string
+      description: |-
+        * `applied` - Applied
+        * `refused` - Refused
+        * `recorded` - Recorded
     PaymentStatusEnum:
       enum:
       - pending
@@ -4268,12 +4317,9 @@ components:
           maxLength: 100
         slug:
           nullable: true
-          oneOf:
-          - type: string
-            maxLength: 100
-            pattern: ^[-a-zA-Z0-9_]+$
-          - type: string
-            maxLength: 0
+          type: string
+          maxLength: 100
+          pattern: ^[-a-zA-Z0-9_]+$
         description:
           type: string
         price:
@@ -4342,7 +4388,32 @@ components:
           readOnly: true
         facets:
           type: object
-          additionalProperties: {}
+          properties:
+            categories:
+              type: array
+              items:
+                type: object
+                properties:
+                  value:
+                    type: string
+                  count:
+                    type: integer
+                required:
+                - value
+                - count
+            price_bounds:
+              type: object
+              properties:
+                min:
+                  type: string
+                  nullable: true
+                max:
+                  type: string
+                  nullable: true
+            sizes:
+              type: array
+              items:
+                type: integer
       required:
       - count
       - current_page
@@ -4367,16 +4438,24 @@ components:
       type: object
       properties:
         status:
-          type: string
+          $ref: '#/components/schemas/RazorpayWebhookStatusEnum'
         event_id:
           type: string
         event_type:
           type: string
         outcome:
-          type: string
+          $ref: '#/components/schemas/PaymentEventOutcomeEnum'
       required:
       - event_id
       - status
+    RazorpayWebhookStatusEnum:
+      enum:
+      - ok
+      - duplicate
+      type: string
+      description: |-
+        * `ok` - ok
+        * `duplicate` - duplicate
     ReasonEnum:
       enum:
       - sale
@@ -4393,6 +4472,14 @@ components:
         * `damage` - damage
         * `returned` - returned
         * `other` - other
+    RefundKindEnum:
+      enum:
+      - full
+      - partial
+      type: string
+      description: |-
+        * `full` - Full
+        * `partial` - Partial
     RefundRequest:
       type: object
       description: |-
@@ -4456,6 +4543,16 @@ components:
         * `pending` - Pending
         * `approved` - Approved
         * `rejected` - Rejected
+    RefundStatusEnum:
+      enum:
+      - pending
+      - processed
+      - failed
+      type: string
+      description: |-
+        * `pending` - Pending
+        * `processed` - Processed
+        * `failed` - Failed
     Register:
       type: object
       properties:
@@ -4467,12 +4564,9 @@ components:
           maxLength: 150
         email:
           title: Email address
-          oneOf:
-          - type: string
-            format: email
-            maxLength: 254
-          - type: string
-            maxLength: 0
+          type: string
+          format: email
+          maxLength: 254
         password:
           type: string
           writeOnly: true
@@ -4738,7 +4832,7 @@ components:
         absent from the customer contract.
       properties:
         status:
-          type: string
+          $ref: '#/components/schemas/ShipmentTrackingStatusEnum'
         occurred_at:
           type: string
           format: date-time
@@ -4948,7 +5042,7 @@ components:
         order_id:
           type: integer
         status:
-          type: string
+          $ref: '#/components/schemas/OrderStatusEnum'
         razorpay_payment_id:
           type: string
       required:
@@ -5040,12 +5134,9 @@ components:
           maxLength: 100
         slug:
           nullable: true
-          oneOf:
-          - type: string
-            maxLength: 100
-            pattern: ^[-a-zA-Z0-9_]+$
-          - type: string
-            maxLength: 0
+          type: string
+          maxLength: 100
+          pattern: ^[-a-zA-Z0-9_]+$
         description:
           type: string
         price:
