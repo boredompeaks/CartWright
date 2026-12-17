@@ -1060,6 +1060,18 @@ class OrderTaxLineQuerySet(models.QuerySet):
     def update(self, **kwargs):
         raise TypeError("OrderTaxLine rows are append-only")
 
+    def bulk_create(self, objs, *args, **kwargs):
+        # bulk_create's conflict modes are the other rewrite door:
+        # update_conflicts=True with unique_fields/update_fields turns an
+        # insert into an UPDATE of a frozen row (probed: 76.27 -> 0.00).
+        if (
+            kwargs.get("update_conflicts")
+            or kwargs.get("update_fields")
+            or kwargs.get("unique_fields")
+        ):
+            raise TypeError("OrderTaxLine rows are append-only")
+        return super().bulk_create(objs, *args, **kwargs)
+
     def bulk_update(self, objs, fields, batch_size=None):
         raise TypeError("OrderTaxLine rows are append-only")
 

@@ -906,3 +906,178 @@ class CheckoutTaxIntegrationTests(TaxTestCase):
         order = Order.objects.get(pk=res.data["id"])
         self.assertTrue(order.guest_token)
         self.assertTrue(order.tax_lines.exists())
+
+
+class MutationPinOrderTests(TaxTestCase):
+    """Literal pins for the order-side branches the gate's survivor list named."""
+
+    def test_bulk_create_conflict_update_cannot_rewrite_a_snapshot(self):
+        self.make_policy()
+        with TAX_ON:
+            order = self.order()
+        line = order.tax_lines.first()
+        line.tax_amount = Decimal("0.00")
+        with self.assertRaises(TypeError):
+            OrderTaxLine.objects.bulk_create(
+                [line],
+                update_conflicts=True,
+                unique_fields=["id"],
+                update_fields=["tax_amount"],
+            )
+        line.refresh_from_db()
+        self.assertEqual(line.tax_amount, Decimal("76.27"))
+
+    def test_plain_bulk_create_is_still_allowed(self):
+        self.make_policy()
+        with TAX_ON:
+            order = self.order()
+        source = order.tax_lines.first()
+        clone = OrderTaxLine(
+            order=order,
+            order_item=source.order_item,
+            tax_kind="cess",
+            jurisdiction=source.jurisdiction,
+            rate=source.rate,
+            taxable_base=source.taxable_base,
+            tax_amount=Decimal("1.00"),
+            currency=source.currency,
+            policy_code=source.policy_code,
+            policy_version=source.policy_version,
+        )
+        OrderTaxLine.objects.bulk_create([clone])
+        self.assertTrue(
+            order.tax_lines.filter(tax_kind="cess", tax_amount=Decimal("1.00")).exists()
+        )
+
+    def test_reconcile_checks_every_items_tax_copy(self):
+        from tax.policy import TaxNotReconciled
+
+        self.make_policy()
+        with TAX_ON:
+            order = self.order()
+        item = order.items.get()
+        OrderItem.objects.filter(pk=item.pk).update(tax_amount=Decimal("0.00"))
+        with self.assertRaisesRegex(TaxNotReconciled, "item"):
+            assert_order_tax_reconciles(order)
+
+    def test_the_quote_freezes_the_resolved_variants_tax_code_and_hsn(self):
+        variant = self.product.variants.first()
+        variant.tax_code = "variant-code"
+        variant.hsn_code = "2222"
+        variant.save(update_fields=["tax_code", "hsn_code"])
+        self.product.tax_code = "product-code"
+        self.product.hsn_code = "1111"
+        self.product.save(update_fields=["tax_code", "hsn_code"])
+        self.make_policy(rules=[_rule(tax_kind="cgst", tax_code="variant-code")])
+        with TAX_ON:
+            order = self.order()
+        line = order.tax_lines.first()
+        self.assertEqual(line.tax_code, "variant-code")
+        self.assertEqual(line.hsn_code, "2222")
+
+    def test_the_regime_rebuild_also_uses_the_resolved_variants_codes(self):
+        variant = self.product.variants.first()
+        variant.tax_code = "variant-code"
+        variant.hsn_code = "2222"
+        variant.save(update_fields=["tax_code", "hsn_code"])
+        self.make_policy(
+            regime="IN-GST",
+            place="",
+            rules=[_rule(tax_kind="cgst", tax_code="variant-code")],
+        )
+        with override_settings(TAX_REGIME="EU-VAT"):
+            with TAX_ON:
+                order = self.order()
+        line = order.tax_lines.first()
+        self.assertEqual(line.tax_code, "variant-code")
+        self.assertEqual(line.hsn_code, "2222")
+
+    def test_a_prepaid_order_is_pending_and_a_named_variant_is_frozen(self):
+        variant = self.product.variants.first()
+        variant.sku = "SKU-NAMED"
+        variant.name = "Named"
+        variant.save(update_fields=["sku", "name"])
+        self.client.post(
+            "/api/cart/",
+            {"product_id": self.product.id, "variant_id": variant.id, "quantity": 1},
+            format="json",
+        )
+        self.make_policy()
+        with TAX_ON:
+            order = self.order()
+        self.assertEqual(order.payment_status, "pending")
+        named = order.items.get(variant=variant)
+        self.assertEqual(named.sku, "SKU-NAMED")
+        self.assertEqual(named.variant_name, "Named")
+
+    def test_a_product_only_cart_line_freezes_an_empty_sku(self):
+        self.make_policy()
+        with TAX_ON:
+            order = self.order()
+        item = order.items.get()
+        self.assertEqual(item.sku, "")
+        self.assertEqual(item.variant_name, self.product.name)
+
+    def test_the_tax_retry_keeps_the_policy_and_its_lines(self):
+        from orders.views import checkout as checkout_views
+
+        self.make_policy()
+        real = checkout_views._create_order_row
+        calls = []
+
+        def flaky(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                from django.db import IntegrityError
+
+                raise IntegrityError("simulated order-number race")
+            return real(*args, **kwargs)
+
+        with TAX_ON:
+            with mock.patch.object(
+                checkout_views, "_create_order_row", side_effect=flaky
+            ):
+                res = self.checkout()
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertEqual(len(calls), 2)
+        order = Order.objects.get(pk=res.data["id"])
+        self.assertEqual(order.tax_amount, Decimal("152.54"))
+        self.assertEqual(order.tax_lines.count(), 2)
+
+    def test_refusal_keeps_the_error_key(self):
+        with TAX_ON:
+            res = self.checkout()
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("error", res.data)
+
+
+class TaxRateUniquenessTests(TaxTestCase):
+    def test_two_components_with_the_same_key_are_refused_by_the_database(self):
+        from django.db import IntegrityError, transaction
+
+        policy = self.make_policy(rules=[_rule(tax_kind="cgst", rate="9")])
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                TaxRate.objects.create(
+                    policy=policy,
+                    tax_kind="cgst",
+                    rate=Decimal("5"),
+                    jurisdiction="IN",
+                    inclusive=True,
+                    applies_to=["merchandise"],
+                    tax_code="standard",
+                )
+
+    def test_the_same_kind_on_a_different_hsn_is_allowed(self):
+        policy = self.make_policy(rules=[_rule(tax_kind="cgst", rate="9")])
+        TaxRate.objects.create(
+            policy=policy,
+            tax_kind="cgst",
+            rate=Decimal("5"),
+            jurisdiction="IN",
+            inclusive=True,
+            applies_to=["merchandise"],
+            tax_code="standard",
+            hsn_code="33",
+        )
+        self.assertEqual(policy.rates.filter(tax_kind="cgst").count(), 2)

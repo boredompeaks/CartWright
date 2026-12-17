@@ -329,16 +329,28 @@ def _rule_matches(rule, line):
     )
 
 
-def _line_rules(policy, line):
-    """Rules for a line, an HSN-keyed rule beating the generic one.
+def _most_specific(rules):
+    """Keep only the longest matching HSN prefix; generic rows lose.
 
-    A GST table may carry both a class rate (HSN prefix) and a fallback; the
-    class rate is the specific answer, so generic rows are dropped when a
-    matching HSN row exists. No match at all is refused by the caller.
+    Overlapping prefixes are a table mistake if they disagree, but the
+    longest prefix is the answer a GST table means: chapter ``33`` and class
+    ``3304`` both matching ``33049910`` must price at ``3304``'s rate, never
+    the sum of both.
+    """
+    keyed = [rule for rule in rules if rule.hsn_code]
+    if not keyed:
+        return rules
+    longest = max(len(rule.hsn_code) for rule in keyed)
+    return [rule for rule in keyed if len(rule.hsn_code) == longest]
+
+
+def _line_rules(policy, line):
+    """Rules for a line: the most specific HSN prefix, else the generic rows.
+
+    No match at all is refused by the caller.
     """
     matches = [rule for rule in policy.rules if _rule_matches(rule, line)]
-    specific = [rule for rule in matches if rule.hsn_code]
-    return specific or matches
+    return _most_specific(matches)
 
 
 def select_policy(*, place_of_supply, currency, as_of, rates):
@@ -438,21 +450,12 @@ def _shipping_rules(policy, shipping_amount, lines):
         and rule.tax_code == tax_code
         and (not rule.hsn_code or str(hsn or "").startswith(rule.hsn_code))
     ]
-    specific = [rule for rule in rules if rule.hsn_code]
-    rules = specific or rules
+    rules = _most_specific(rules)
     if not rules:
         raise NoMatchingTaxRule(
             f"shipping is taxable under policy {policy.code} but no rule applies"
         )
     return rules
-
-
-def _exact_amount(base, rule, *, reverse_charge):
-    if rule.exempt or reverse_charge:
-        return Decimal("0.00")
-    if rule.inclusive:
-        return base * rule.rate / (PERCENT + rule.rate)
-    return base * rule.rate / PERCENT
 
 
 def _exact_components(base, rules, *, reverse_charge_enabled):

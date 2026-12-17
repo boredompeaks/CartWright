@@ -187,6 +187,22 @@ def assert_order_tax_reconciles(order):
         raise TaxNotReconciled(
             f"order #{order.pk} lines reconcile to {expected}, not {order.total_amount}"
         )
+    # The per-item copy is a cache of the snapshot: verify EVERY item, so a
+    # stale or hand-written tax_amount cannot ride along beside a valid order
+    # total (the one-item assertion the gate caught).
+    per_item = {
+        row["order_item_id"]: row["total"]
+        for row in order.tax_lines.filter(order_item__isnull=False)
+        .values("order_item_id")
+        .annotate(total=Sum("tax_amount"))
+    }
+    for item in order.items.all():
+        item_expected = per_item.get(item.pk, Decimal("0.00"))
+        if item.tax_amount != item_expected:
+            raise TaxNotReconciled(
+                f"order #{order.pk} item #{item.pk} tax {item.tax_amount} != "
+                f"snapshot {item_expected}"
+            )
 
 
 def refund_tax_share(*, order, lines):

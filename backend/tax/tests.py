@@ -1833,3 +1833,247 @@ class ReturnTaxShareBoundaryTests(SimpleTestCase):
             tax_share_for_return(
                 [self._snapshot(1, "10.00")], self._item(quantity=0), 0
             )
+
+
+class MutationPinTests(SimpleTestCase):
+    """Literal pins for branches the gate's survivor list named."""
+
+    def _policy(self, rules, *, scope="line", discount_basis="before_tax"):
+        return TaxPolicy(
+            code="pin",
+            version="1",
+            seller_jurisdiction="",
+            place_of_supply="",
+            currency="INR",
+            inclusive=False,
+            rules=tuple(rules),
+            rounding=RoundingPolicy(scope=scope, mode="half_up"),
+            discount_basis=discount_basis,
+        )
+
+    def test_overlapping_hsn_prefixes_use_only_the_most_specific(self):
+        policy = self._policy(
+            [
+                TaxRule("gst", Decimal("5"), "IN", True, hsn_code="33"),
+                TaxRule("gst", Decimal("18"), "IN", True, hsn_code="3304"),
+            ]
+        )
+        quote = quote_tax(
+            policy=policy,
+            lines=[_line(price="118.00", hsn="33049910")],
+            shipping_amount=0,
+        )
+        # Only the class rate applies: 18%, never 5+18.
+        self.assertEqual(_amounts(quote, "gst"), [Decimal("18.00")])
+        # A chapter-only match still prices at the chapter rate.
+        quote = quote_tax(
+            policy=policy, lines=[_line(price="105.00", hsn="3399")], shipping_amount=0
+        )
+        self.assertEqual(_amounts(quote, "gst"), [Decimal("5.00")])
+
+    def test_two_components_of_the_same_specific_prefix_both_apply(self):
+        policy = self._policy(
+            [
+                TaxRule("cgst", Decimal("9"), "IN", True, hsn_code="3304"),
+                TaxRule("sgst", Decimal("9"), "IN", True, hsn_code="3304"),
+                TaxRule("chapter", Decimal("5"), "IN", True, hsn_code="33"),
+            ]
+        )
+        quote = quote_tax(
+            policy=policy,
+            lines=[_line(price="118.00", hsn="33049910")],
+            shipping_amount=0,
+        )
+        self.assertEqual(
+            {q.tax_kind: q.amount for q in quote.lines},
+            {"cgst": Decimal("9.00"), "sgst": Decimal("9.00")},
+        )
+
+    def test_an_hsn_rule_does_not_match_a_line_without_an_hsn(self):
+        with self.assertRaises(NoMatchingTaxRule):
+            quote_tax(
+                policy=self._policy(
+                    [TaxRule("gst", Decimal("18"), "IN", True, hsn_code="3304")]
+                ),
+                lines=[_line(hsn="")],
+                shipping_amount=0,
+            )
+
+    def test_a_shipping_rule_with_a_non_matching_hsn_does_not_apply(self):
+        with self.assertRaises(NoMatchingTaxRule):
+            quote_tax(
+                policy=self._policy(
+                    [
+                        TaxRule(
+                            "gst",
+                            Decimal("18"),
+                            "IN",
+                            True,
+                            applies_to=frozenset({"shipping"}),
+                            hsn_code="9999",
+                        )
+                    ]
+                ),
+                lines=[_line(hsn="3304")],
+                shipping_amount=Decimal("10.00"),
+            )
+
+    def test_a_rule_that_does_not_target_merchandise_is_not_a_line_rule(self):
+        with self.assertRaises(NoMatchingTaxRule):
+            quote_tax(
+                policy=self._policy(
+                    [
+                        TaxRule(
+                            "gst",
+                            Decimal("18"),
+                            "IN",
+                            True,
+                            applies_to=frozenset({"shipping"}),
+                        )
+                    ]
+                ),
+                lines=[_line()],
+                shipping_amount=0,
+            )
+
+    def test_residual_never_takes_a_line_below_zero(self):
+        # a rounds to 0.01, b to 0.01; the group total is 0.01, so one paisa
+        # must come off: the largest base (a) lands exactly on zero, not below.
+        policy = self._policy(
+            [
+                TaxRule("t", Decimal("0.6"), "IN", False, tax_code="one"),
+                TaxRule("t", Decimal("0.6"), "IN", False, tax_code="two"),
+            ]
+        )
+        lines = [
+            _line(key="a", price="1.00", tax_code="one"),
+            _line(key="b", price="1.00", tax_code="two"),
+        ]
+        quote = quote_tax(policy=policy, lines=lines, shipping_amount=0)
+        self.assertEqual(_amounts(quote), [Decimal("0.00"), Decimal("0.01")])
+
+    def test_negative_residual_skips_a_line_already_at_zero(self):
+        # First ranked line rounds to 0, second to 0.01; the total is 0.01, so
+        # the second keeps it and the zero line is skipped, never negative.
+        policy = self._policy(
+            [
+                TaxRule("t", Decimal("0.4"), "IN", False, tax_code="one"),
+                TaxRule("t", Decimal("0.6"), "IN", False, tax_code="two"),
+            ]
+        )
+        lines = [
+            _line(key="z", price="1.00", tax_code="one"),
+            _line(key="a", price="1.00", tax_code="two"),
+        ]
+        quote = quote_tax(policy=policy, lines=lines, shipping_amount=0)
+        self.assertEqual(_amounts(quote), [Decimal("0.00"), Decimal("0.01")])
+
+    def test_rank_tiebreak_is_by_key_not_input_order(self):
+        policy = self._policy([TaxRule("t", Decimal("0.4"), "IN", False)])
+        lines = [
+            _line(key="c", price="1.00"),
+            _line(key="a", price="1.00"),
+            _line(key="b", price="1.00"),
+        ]
+        quote = quote_tax(policy=policy, lines=lines, shipping_amount=0)
+        # exact .004 each -> total .012 -> .01; one paisa, to key "a".
+        self.assertEqual(
+            dict(zip([q.line_key for q in quote.lines], _amounts(quote), strict=True)),
+            {"c": Decimal("0.00"), "a": Decimal("0.01"), "b": Decimal("0.00")},
+        )
+
+    def test_residual_ranking_uses_the_base_not_the_exact_amount(self):
+        # Bases order z > a; exact amounts tie (.496 each). One paisa is
+        # taken off the largest BASE, so z drops to .49, not a.
+        policy = self._policy(
+            [
+                TaxRule("t", Decimal("0.496"), "IN", False, tax_code="one"),
+                TaxRule("t", Decimal("4.96"), "IN", False, tax_code="two"),
+            ]
+        )
+        lines = [
+            _line(key="z", price="100.00", tax_code="one"),
+            _line(key="a", price="10.00", tax_code="two"),
+        ]
+        quote = quote_tax(policy=policy, lines=lines, shipping_amount=0)
+        self.assertEqual(
+            {q.line_key: q.amount for q in quote.lines},
+            {"z": Decimal("0.49"), "a": Decimal("0.50")},
+        )
+
+    def test_invoice_scope_units_never_overrun_the_ranked_list(self):
+        # Two entries, target above both floors: exactly two quanta are placed.
+        policy = self._policy(
+            [TaxRule("t", Decimal("0.9"), "IN", False)], scope="invoice"
+        )
+        lines = [_line(key="a", price="1.00"), _line(key="b", price="1.00")]
+        quote = quote_tax(policy=policy, lines=lines, shipping_amount=0)
+        self.assertEqual(_amounts(quote), [Decimal("0.01"), Decimal("0.01")])
+
+    def test_select_policy_scans_past_a_future_start(self):
+        row = type(
+            "Row",
+            (),
+            {
+                "code": "future",
+                "version": "1",
+                "currency": "INR",
+                "place_of_supply": "",
+                "effective_from": date(2027, 1, 1),
+                "inclusive": True,
+                "rules": [TaxRule("vat", Decimal("19"), "DE", True)],
+            },
+        )()
+        valid = type(
+            "Row",
+            (),
+            {
+                "code": "valid",
+                "version": "1",
+                "currency": "INR",
+                "place_of_supply": "",
+                "effective_from": date(2026, 1, 1),
+                "inclusive": True,
+                "rules": [TaxRule("vat", Decimal("19"), "DE", True)],
+            },
+        )()
+        policy = select_policy(
+            place_of_supply="IN-KA",
+            currency="INR",
+            as_of=date(2026, 6, 1),
+            rates=[row, valid],
+        )
+        self.assertEqual(policy.code, "valid")
+
+    def test_select_policy_version_tiebreak_with_a_versionless_row(self):
+        bare = type(
+            "Row",
+            (),
+            {
+                "code": "bare",
+                "currency": "INR",
+                "inclusive": True,
+                "rules": [TaxRule("vat", Decimal("19"), "DE", True)],
+            },
+        )()
+        versioned = type(
+            "Row",
+            (),
+            {
+                "code": "versioned",
+                "version": "2026",
+                "currency": "INR",
+                "place_of_supply": "",
+                "effective_from": date(2026, 1, 1),
+                "inclusive": True,
+                "rules": [TaxRule("vat", Decimal("19"), "DE", True)],
+            },
+        )()
+        policy = select_policy(
+            place_of_supply="IN-KA",
+            currency="INR",
+            as_of=date(2026, 6, 1),
+            rates=[bare, versioned],
+        )
+        # "" sorts below "2026" (and "None" would not), so the versioned row wins.
+        self.assertEqual(policy.code, "versioned")

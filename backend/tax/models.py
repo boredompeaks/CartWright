@@ -165,6 +165,14 @@ class TaxRate(models.Model):
 
     class Meta:
         ordering = ("policy", "tax_kind", "id")
+        constraints = [
+            # One component per (policy, kind, HSN, tax code): two rows with
+            # the same key would both apply and silently double the rate.
+            models.UniqueConstraint(
+                fields=("policy", "tax_kind", "hsn_code", "tax_code"),
+                name="tax_rate_unique_component",
+            ),
+        ]
 
     def __str__(self):
         return f"{self.policy.code} {self.tax_kind} {self.rate}%"
