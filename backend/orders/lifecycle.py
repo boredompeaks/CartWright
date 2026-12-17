@@ -47,19 +47,19 @@ LifecycleHook = Callable[[LifecycleEvent], None]
 _HOOKS: dict[str, list[LifecycleHook]] = {}
 
 
-def register_lifecycle_hook(event, hook):
+def register_lifecycle_hook(event: str, hook: LifecycleHook) -> None:
     """Register ``hook`` for ``event``; idempotent per (event, hook)."""
     hooks = _HOOKS.setdefault(event, [])
     if hook not in hooks:
         hooks.append(hook)
 
 
-def hooks_for(event):
+def hooks_for(event: str) -> tuple[LifecycleHook, ...]:
     """The hooks registered for ``event``, in registration order."""
     return tuple(_HOOKS.get(event, ()))
 
 
-def _dispatch(event, payload):
+def _dispatch(event: str, payload: LifecycleEvent) -> None:
     """Run ``event``'s hooks; a failing one is logged, never raised."""
     for hook in hooks_for(event):
         try:
@@ -72,7 +72,7 @@ def _dispatch(event, payload):
             )
 
 
-def emit(event, payload):
+def emit(event: str, payload: LifecycleEvent) -> None:
     """Dispatch ``payload`` to ``event``'s hooks once the transaction commits.
 
     No registered hook is a no-op. The callback is discarded when the
