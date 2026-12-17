@@ -331,6 +331,39 @@ class StrandHealerProviderProbeTests(WebhookTestCase):
         self.assertEqual(StockMovement.objects.filter(order=order).count(), 1)
         self.assertEqual(len(mail.outbox), 1)
 
+    @override_settings(STRAND_HEAL_SCAN_BATCH=4, STRAND_HEAL_PROBE_BATCH=2)
+    def test_probe_budget_exhaustion_resumes_at_the_first_unprobed(self):
+        for index in range(4):
+            self.make_pending_order(
+                username=f"fair{index}", gateway_order=f"order_FAIR{index}"
+            )
+        client = self.razorpay_mock()
+        client.order.payments.return_value = _collection()
+
+        heal_stranded_captures()
+        heal_stranded_captures()
+
+        called = {call.args[0] for call in client.order.payments.call_args_list}
+        self.assertEqual(
+            called,
+            {"order_FAIR0", "order_FAIR1", "order_FAIR2", "order_FAIR3"},
+        )
+
+    @override_settings(STRAND_HEAL_MAX_PAYMENTS_PER_ORDER=1)
+    def test_refunded_attempt_does_not_take_the_capture_slot(self):
+        order, _product = self._stranded()
+        refunded = _payment_item(payment_id="pay_REFUNDED")
+        refunded.update(amount_refunded=30000, refund_status="partial")
+        self._gateway(refunded, _payment_item(payment_id="pay_CLEAN"))
+
+        with override_settings(ALERT_RECIPIENTS="staff@x.com"):
+            summary = heal_stranded_captures()
+
+        self.assertEqual((summary.sold, summary.unresolved), (1, 1))
+        order.refresh_from_db()
+        self.assertEqual(order.razorpay_payment_id, "pay_CLEAN")
+        self.assertEqual(StockMovement.objects.filter(order=order).count(), 1)
+
     def test_metrics_line_names_the_counts(self):
         self._stranded()
         self._gateway(_payment_item())
@@ -468,6 +501,10 @@ class StrandHealerLocalEvidenceTests(WebhookTestCase):
             event_id="evt_RETRY1",
             outcome=PaymentEvent.Outcome.REFUSED,
         )
+        client = self.razorpay_mock(order_id=order.razorpay_order_id)
+        client.payment.fetch.return_value = _payment_item(
+            payment_id="pay_RETRY1", order_id=order.razorpay_order_id
+        )
 
         summary = heal_stranded_captures()
 
@@ -544,6 +581,29 @@ class StrandHealerLocalEvidenceTests(WebhookTestCase):
         order.refresh_from_db()
         self.assertEqual((order.status, order.payment_status), ("pending", "pending"))
         self.assertEqual(StockMovement.objects.count(), 0)
+
+    @override_settings(STRAND_HEAL_MAX_AGE_SECONDS=60)
+    def test_local_evidence_is_healed_past_the_probe_age_limit(self):
+        order = self.make_pending_order(username="oldlocal")
+        product = self.add_item(order, quantity=2)
+        self.hold_for(order, product, quantity=2)
+        Order.objects.filter(pk=order.pk).update(
+            created_at=timezone.now() - timedelta(days=1)
+        )
+        body = self.capture_event(order, payment_id="pay_OLDLOCAL")
+        event = _recorded_event(order, body, event_id="evt_OLDLOCAL")
+        client = self.razorpay_mock(order_id=order.razorpay_order_id)
+        client.payment.fetch.return_value = _payment_item(
+            payment_id="pay_OLDLOCAL", order_id=order.razorpay_order_id
+        )
+
+        summary = heal_stranded_captures()
+
+        self.assertEqual(summary.sold, 1)
+        event.refresh_from_db()
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.APPLIED)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "confirmed")
 
     def test_partial_refund_for_a_bound_payment_is_not_sold(self):
         order, _product = self._order_with_item()
@@ -821,6 +881,10 @@ class StrandHealerHeldTests(WebhookTestCase):
             event_id="evt_MAINT1",
             outcome=PaymentEvent.Outcome.REFUSED,
         )
+        client = self.razorpay_mock(order_id=order.razorpay_order_id)
+        client.payment.fetch.return_value = _payment_item(
+            payment_id="pay_MAINT1", order_id=order.razorpay_order_id
+        )
 
         summary = heal_stranded_captures()
 
@@ -837,6 +901,33 @@ class StrandHealerHeldTests(WebhookTestCase):
         self.assertEqual(audits.count(), 1)
         self.assertEqual(audits.get().detail["settlement"], "held_for_refund")
         self.assertEqual(heal_stranded_captures().held, 0)
+
+    def test_refused_capture_already_refunded_at_gateway_is_not_rebound(self):
+        order = self.make_pending_order(username="maint-refunded")
+        order.status = "cancelled"
+        order.save(update_fields=["status"])
+        body = self.capture_event(order, payment_id="pay_MAINT2")
+        _recorded_event(
+            order,
+            body,
+            event_id="evt_MAINT2",
+            outcome=PaymentEvent.Outcome.REFUSED,
+        )
+        client = self.razorpay_mock(order_id=order.razorpay_order_id)
+        item = _payment_item(payment_id="pay_MAINT2", order_id=order.razorpay_order_id)
+        item.update(amount_refunded=120050, refund_status="full")
+        client.payment.fetch.return_value = item
+
+        with override_settings(ALERT_RECIPIENTS="staff@x.com"):
+            summary = heal_stranded_captures()
+
+        self.assertEqual(summary.held, 0)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+        self.assertIsNone(order.razorpay_payment_id)
+        self.assertIsNone(order.held_for_refund_at)
+        self.assertEqual(Refund.objects.count(), 0)
+        self.assertEqual(len(mail.outbox), 1)
 
     def test_flag_off_held_capture_still_alerts(self):
         self._stranded_stockout()

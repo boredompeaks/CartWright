@@ -37,6 +37,7 @@ from datetime import timedelta
 from django.conf import settings
 from django.core.cache import cache
 from django.db import IntegrityError, transaction
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from common.models import AuditEvent
@@ -200,22 +201,36 @@ def _provider_ready():
 
 
 def _candidate_orders(now):
-    """Pending-payment orders old enough to judge and young enough to heal.
+    """Pending-payment orders this pass may examine, in pk (creation) order.
 
     ``payment_status`` stays in the pre-capture set, so an order already sold
     or already held for refund is never a candidate - the replay of those is
-    the handler's own idempotent no-op, not this sweep's work. Ordered oldest
-    first so the probe budget rotates rather than starving on new traffic.
+    the handler's own idempotent no-op, not this sweep's work. The age window
+    bounds only the PROVIDER PROBE: an order with local capture evidence (a
+    captured event or a bound payment id) stays eligible at any age, because
+    healing it costs no gateway call and a maintenance refusal must not age
+    out before it can be replayed. The caller advances the rotation cursor.
+
+    ``created_at__lte=newest`` still applies to every row: a just-created
+    order is left to the verify/webhook that is handling it right now.
     """
     newest = now - timedelta(seconds=settings.STRAND_HEAL_MIN_AGE_SECONDS)
     oldest = now - timedelta(seconds=settings.STRAND_HEAL_MAX_AGE_SECONDS)
+    captured_event = PaymentEvent.objects.filter(
+        order=OuterRef("pk"),
+        event_type=WEBHOOK_EVENT_CAPTURED,
+    ).exclude(gateway_payment_id="")
     eligible = (
         Order.objects.filter(
             status__in=STRANDED_ORDER_STATUSES,
             payment_status__in=STRANDED_PAYMENT_STATUSES,
             payment_method=PAYMENT_METHOD_PREPAID,
             created_at__lte=newest,
-            created_at__gte=oldest,
+        )
+        .filter(
+            Q(created_at__gte=oldest)
+            | (Q(razorpay_payment_id__isnull=False) & ~Q(razorpay_payment_id=""))
+            | Exists(captured_event)
         )
         .exclude(razorpay_order_id__isnull=True)
         .exclude(razorpay_order_id="")
@@ -226,13 +241,9 @@ def _candidate_orders(now):
     if cursor:
         page = list(eligible.filter(pk__gt=cursor)[:limit])
         if page:
-            cache.set(PROBE_CURSOR_KEY, page[-1].pk, timeout=None)
             return page
-        # The window moved past the cursor (healed or aged out): wrap.
-    page = list(eligible[:limit])
-    if page:
-        cache.set(PROBE_CURSOR_KEY, page[-1].pk, timeout=None)
-    return page
+        # The rotation passed the window (healed, aged out or deleted): wrap.
+    return list(eligible[:limit])
 
 
 def _local_evidence(order):
@@ -387,6 +398,69 @@ def _retry_refused_capture(order, event, summary):
             outcome=event.outcome,
         )
         _record_and_alert(summary, resolution, order.pk)
+        return
+    # The stored payload is the capture AS SENT. Before binding it held, read
+    # the payment's CURRENT state: an out-of-band refund with a missed webhook
+    # must not be re-bound as refundable, or a later auto-refund could pay the
+    # customer twice.
+    if not _provider_ready():
+        _record_and_alert(
+            summary,
+            Resolution(
+                RESOLUTION_UNRESOLVED,
+                event.gateway_payment_id,
+                "cannot confirm the gateway payment before retry",
+            ),
+            order.pk,
+        )
+        return
+    try:
+        record = get_provider_adapter().fetch_payment_record(event.gateway_payment_id)
+    except ProviderPaymentNotFound:
+        _record_and_alert(
+            summary,
+            Resolution(
+                RESOLUTION_UNRESOLVED,
+                event.gateway_payment_id,
+                "gateway no longer has this payment",
+            ),
+            order.pk,
+        )
+        return
+    except ProviderUnavailable as exc:
+        _record_and_alert(
+            summary,
+            Resolution(
+                RESOLUTION_UNRESOLVED,
+                event.gateway_payment_id,
+                f"gateway unreadable before retry: {exc}",
+            ),
+            order.pk,
+        )
+        return
+    if _already_refunded(record):
+        _record_and_alert(
+            summary,
+            Resolution(
+                RESOLUTION_UNRESOLVED,
+                event.gateway_payment_id,
+                "gateway payment already refunded; not rebinding",
+            ),
+            order.pk,
+        )
+        return
+    if str(record.id or "") != str(event.gateway_payment_id or "") or str(
+        record.gateway_order_id or ""
+    ) != str(order.razorpay_order_id or ""):
+        _record_and_alert(
+            summary,
+            Resolution(
+                RESOLUTION_UNRESOLVED,
+                event.gateway_payment_id,
+                "gateway payment no longer binds to this order",
+            ),
+            order.pk,
+        )
         return
     try:
         with transaction.atomic():
@@ -549,6 +623,20 @@ def _refunded_minor(record):
     return amount, status if isinstance(status, str) else ""
 
 
+def _already_refunded(record):
+    """Whether the gateway says some or all of this payment went back.
+
+    ``status`` alone is not enough: Razorpay keeps ``captured`` on a partially
+    refunded payment and reports the refund beside it.
+    """
+    refunded_minor, refund_status = _refunded_minor(record)
+    return (
+        refunded_minor > 0
+        or refund_status in ("partial", "full")
+        or record.status in ("refunded", "partially_refunded")
+    )
+
+
 def _apply_record(order, record):
     """Run one provider payment record through the shared capture path."""
     if str(record.gateway_order_id or "") != str(order.razorpay_order_id or ""):
@@ -557,12 +645,12 @@ def _apply_record(order, record):
             str(record.id or ""),
             "provider payment belongs to another order",
         )
-    refunded_minor, refund_status = _refunded_minor(record)
-    if refunded_minor > 0 or refund_status in ("partial", "full"):
+    if _already_refunded(record):
         # The gross amount still reads "captured", but part of it is already
         # back with the customer: committing the sale would sell goods the
         # customer no longer paid for, and the local refund ledger may not
         # even know about the gateway refund yet.
+        refunded_minor, refund_status = _refunded_minor(record)
         return Resolution(
             RESOLUTION_UNRESOLVED,
             str(record.id or ""),
@@ -598,8 +686,24 @@ def _probe_order(order, adapter, summary):
     _cool_probe(order.pk)
     if not records:
         return
+    # Refunded money is reported first and never takes a capture slot: a
+    # partially refunded attempt stays "captured" at the gateway, so slicing
+    # before this check would let it crowd out the one clean capture.
+    refunded = [record for record in records if _already_refunded(record)]
+    for record in refunded:
+        _record_and_alert(
+            summary,
+            Resolution(
+                RESOLUTION_UNRESOLVED,
+                str(record.id or ""),
+                "gateway payment already refunded while the order is unpaid",
+            ),
+            order.pk,
+        )
     captured = [
-        record for record in records if record.status == CAPTURED_GATEWAY_STATUS
+        record
+        for record in records
+        if record.status == CAPTURED_GATEWAY_STATUS and record not in refunded
     ]
     summary.probe_payments += len(captured)
     capped = settings.STRAND_HEAL_MAX_PAYMENTS_PER_ORDER
@@ -617,16 +721,6 @@ def _probe_order(order, adapter, summary):
             ),
             order.pk,
         )
-    # A payment already refunded while the order is unpaid is not a future
-    # sale; say so rather than ignore it (a captured one above still heals).
-    for record in records:
-        if record.status in ("refunded", "partially_refunded"):
-            resolution = Resolution(
-                RESOLUTION_UNRESOLVED,
-                str(record.id or ""),
-                f"gateway payment is {record.status} while the order is unpaid",
-            )
-            _record_and_alert(summary, resolution, order.pk)
 
 
 def heal_stranded_captures(*, now=None):
@@ -648,18 +742,28 @@ def heal_stranded_captures(*, now=None):
 
     adapter = get_provider_adapter() if _provider_ready() else None
     probes_left = settings.STRAND_HEAL_PROBE_BATCH if adapter is not None else 0
+    examined_upto = None
     for order in _candidate_orders(now):
         summary.scanned += 1
         try:
             evidence = _local_evidence(order)
             if evidence is not None:
                 _handle_local(order, evidence, summary)
+                examined_upto = order.pk
                 continue
-            if probes_left <= 0 or _probe_cooling(order.pk):
+            if _probe_cooling(order.pk):
                 summary.skipped += 1
+                examined_upto = order.pk
                 continue
+            if probes_left <= 0:
+                # Stop BEFORE this order: the saved cursor resumes here, so a
+                # later pass cannot rotate past a capture that was never
+                # probed just because an earlier page used the budget.
+                summary.skipped += 1
+                break
             probes_left -= 1
             _probe_order(order, adapter, summary)
+            examined_upto = order.pk
         except Exception:
             # One contended or broken order must not stop the sweep; the
             # next tick retries it and the alert names it.
@@ -669,5 +773,8 @@ def heal_stranded_captures(*, now=None):
                 Resolution(RESOLUTION_UNRESOLVED, "", "healer raised"),
                 order.pk,
             )
+            examined_upto = order.pk
+    if examined_upto is not None:
+        cache.set(PROBE_CURSOR_KEY, examined_upto, timeout=None)
     logger.info("strand healer metrics %s", summary.as_dict())
     return summary
