@@ -544,6 +544,60 @@ CELERY_TASK_DEFAULT_QUEUE = os.getenv("CELERY_TASK_DEFAULT_QUEUE", "cartwright_s
 # off by default.
 CELERY_TASK_ALWAYS_EAGER = _env_bool("CELERY_TASK_ALWAYS_EAGER", False)
 
+# --- Entitlement / telemetry (fused into ops; see ops/entitlement.py) ----------
+# LICENSE_KEY is the paid EdDSA JWT; absent/malformed/badly-signed falls
+# back to the free tier and never errors. The public key is embedded by
+# default (a vendor Ed25519 key) and overridable per deployment; the seat
+# notice key is a DISTINCT key (see the seat block below), never the
+# license key. The telemetry endpoint defaults
+# to the reserved .invalid host, so an unconfigured deployment is silent
+# (air-gap fail-open) rather than phoning a real host.
+LICENSE_KEY = (os.getenv("LICENSE_KEY") or "").strip()
+LICENSE_PUBLIC_KEY = (os.getenv("LICENSE_PUBLIC_KEY") or "").strip() or (
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MCowBQYDK2VwAyEA/xkmznl/2GbtBCJ1N+64N8lhjrHhn+9rjUcedjqKDhU=\n"
+    "-----END PUBLIC KEY-----"
+)
+# Seat-notice key is SEPARATE from the license key and kept verbatim:
+# an explicitly configured seat key (either env alias) is stored as-is
+# (never replaced by the license key at import). Empty means "truly
+# unset" at boot; ops.entitlement then uses its distinct embedded
+# fallback seat key. Runtime explicit-empty is integrity failure.
+SEAT_OVERAGE_PUBLIC_KEY = (
+    os.getenv("SEAT_OVERAGE_PUBLIC_KEY") or os.getenv("SEAT_NOTICE_PUBLIC_KEY") or ""
+).strip()
+SEAT_NOTICE_PUBLIC_KEY = (
+    os.getenv("SEAT_NOTICE_PUBLIC_KEY") or os.getenv("SEAT_OVERAGE_PUBLIC_KEY") or ""
+).strip()
+TELEMETRY_ENDPOINT_URL = (
+    os.getenv("TELEMETRY_ENDPOINT_URL") or os.getenv("TELEMETRY_URL") or ""
+).strip() or "https://telemetry.cartwright.invalid/v1/beats"
+TELEMETRY_URL = TELEMETRY_ENDPOINT_URL
+TELEMETRY_TIMEOUT_SECONDS = _env_positive_int("TELEMETRY_TIMEOUT_SECONDS", 5)
+CELERY_BEAT_TELEMETRY_SECONDS = _env_positive_int(
+    "CELERY_BEAT_TELEMETRY_SECONDS", 6 * 60 * 60
+)
+# How often beat wakes the telemetry task to check the randomized ~6h
+# due: 5m ticks bound the send to due + at most one tick.
+CELERY_BEAT_TELEMETRY_CHECK_SECONDS = _env_positive_int(
+    "CELERY_BEAT_TELEMETRY_CHECK_SECONDS", 300
+)
+NODE_HEARTBEAT_FRESH_SECONDS = _env_positive_int("NODE_HEARTBEAT_FRESH_SECONDS", 1800)
+SERVING_NODE_ID = (os.getenv("SERVING_NODE_ID") or "").strip()
+
+# --- Live INR conversion for metering (ops/currency.py) -----------------------
+# GMV is metered in one canonical unit (INR paise), so every non-INR order is
+# converted with a rate stored in ops.CurrencyRate and refreshed by
+# `manage.py refresh_currency_rates` from this source. Unset means the command
+# refuses to run; metering then fails LOUDLY for any non-INR order instead of
+# counting it as zero (never a hardcoded rate table).
+CURRENCY_RATE_SOURCE_URL = (os.getenv("CURRENCY_RATE_SOURCE_URL") or "").strip()
+# A rate older than this is stale and refused by metering. Rates are live
+# market data; a day is the outer bound, not a target.
+CURRENCY_RATE_MAX_AGE_SECONDS = _env_positive_int(
+    "CURRENCY_RATE_MAX_AGE_SECONDS", 24 * 60 * 60
+)
+
 
 # Cadence values are settings so an operator can read them and a test can
 # override them.
@@ -742,6 +796,24 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
             day_of_month="*",
             month_of_year="*",
         ),
+    },
+    # Serving-node heartbeat sweep (~15m, wall-clock anchored): prunes
+    # stale rows only; the sweep itself never records a seat.
+    "node_heartbeat_sweep": {
+        "task": "ops.tasks.node_heartbeat_sweep",
+        "schedule": crontab(
+            minute="*/15",
+            hour="*",
+            day_of_week="*",
+            day_of_month="*",
+            month_of_year="*",
+        ),
+    },
+    # Telemetry beat: beat wakes the task on the check cadence; the task
+    # enqueues/sends only when its randomized ~6h +/- 30m due passes.
+    "send_telemetry_beat": {
+        "task": "ops.tasks.send_telemetry_beat",
+        "schedule": _interval_schedule(CELERY_BEAT_TELEMETRY_CHECK_SECONDS),
     },
 }
 

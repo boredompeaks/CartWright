@@ -13,6 +13,7 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import SAFE_METHODS, BasePermission
 
 from common.roles import (
+    CAPABILITY_FEATURE_BITS,
     CAPABILITY_ROLES,
     MFA_REQUIRED_CAPABILITIES,
     ROLE_GRANT_CAPABILITY,
@@ -148,13 +149,42 @@ def capability_permission(capability):
     )
 
 
-def user_may_assign_role(user, role):
+def _entitlement_mask(context):
+    if isinstance(context, int):
+        return context
+    entitlement = getattr(context, "entitlement", context)
+    mask = getattr(entitlement, "feature_mask", None)
+    if mask is None and isinstance(entitlement, dict):
+        mask = entitlement.get("featureMask", entitlement.get("feature_mask"))
+    return int(mask or 0)
+
+
+def entitlement_allows_capability(capability, entitlement_context):
+    """Whether a capability's non-core feature bit survives entitlement.
+
+    Core capabilities (no bit in ``CAPABILITY_FEATURE_BITS``) are always
+    allowed — existing staff keep logging in during a breach. Staff
+    management capabilities need bit 0x04.
+    """
+    bit = CAPABILITY_FEATURE_BITS.get(capability)
+    if bit is None:
+        return True
+    return bool(_entitlement_mask(entitlement_context) & bit)
+
+
+def user_may_assign_role(user, role, *, entitlement_context=None):
     """Whether ``user`` may add or remove ``role`` on a staff account.
 
     The escalation guard: roles in ``ROLE_GRANT_CAPABILITY`` need their own
     capability, so an Admin can never promote above its tier. The superuser
-    bypass is preserved.
+    bypass is preserved. When an entitlement context is supplied, staff
+    management additionally requires feature bit 0x04 (adding staff /
+    modifying permissions locks during a breach).
     """
+    if entitlement_context is not None and not entitlement_allows_capability(
+        "staff.manage", entitlement_context
+    ):
+        return False
     required = ROLE_GRANT_CAPABILITY.get(role)
     if required is None:
         return True

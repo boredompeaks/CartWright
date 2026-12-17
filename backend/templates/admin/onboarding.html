@@ -11,6 +11,15 @@
   hand-maintained list of either.
 </p>
 
+{% if staff_management_locked %}
+<p>
+  <strong>Staff management is locked under the current licence</strong>
+  (status {{ entitlement.status }}, tier {{ entitlement.tier }}): adding
+  staff or modifying permissions needs a renewal or upgrade. Existing
+  staff accounts keep working.
+</p>
+{% endif %}
+
 <p>
   {{ surface_count }} registered admin surface{{ surface_count|pluralize }} declare
   RBAC metadata. Capabilities the current account holds are marked

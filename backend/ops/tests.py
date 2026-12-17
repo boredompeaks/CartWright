@@ -1297,6 +1297,17 @@ class SiteSettingsAdminTests(ApiTestCase):
         self.assertEqual(res.status_code, 302)
         self.assertIn("/admin/ops/sitesettings/1/change/", res.headers["Location"])
 
+    def test_change_form_exposes_compliance_snapshot_download(self):
+        from django.urls import reverse
+
+        from ops.models import SiteSettings
+
+        SiteSettings.load()
+        res = self.client.get("/admin/ops/sitesettings/1/change/")
+        self.assertEqual(res.status_code, 200)
+        self.assertContains(res, reverse("compliance-snapshot"))
+        self.assertContains(res, "Download signed compliance snapshot")
+
     def test_changelist_creates_nothing_when_row_missing(self):
         res = self.client.get("/admin/ops/sitesettings/")
         self.assertEqual(res.status_code, 200)
