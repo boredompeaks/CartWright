@@ -53,8 +53,10 @@ from .provider import (
 )
 from .state import (
     CAPTURED_SALE_PAYMENT_STATUSES,
+    PAYMENT_CAPTURED,
     PAYMENT_METHOD_PREPAID,
     WEBHOOK_EVENT_CAPTURED,
+    payment_transition_allowed,
 )
 from .webhooks import (
     _apply_captured,
@@ -74,6 +76,9 @@ PROBE_CACHE_PREFIX = "strand-healer:probe:"
 # Restart-safe rotation over the eligible window: without it a full page of
 # cooled abandoned checkouts would hide newer captures forever.
 PROBE_CURSOR_KEY = "strand-healer:cursor"
+# One re-drive per refused event per cooldown: a refusal the maintenance gate
+# left unbound is retried after reopening, without an every-tick audit storm.
+RETRY_CACHE_PREFIX = "strand-healer:retry:"
 
 # Statuses the capture handler can legally move to a sale/captured state from.
 STRANDED_PAYMENT_STATUSES = ("pending", "failed")
@@ -347,6 +352,69 @@ def _record_and_alert(summary, resolution, order_pk):
         _alert(resolution, order_pk)
 
 
+def _can_retry_refused(order, event):
+    """Whether a refused capture may be re-driven now.
+
+    The shape is the same one the capture handler binds held for: this order
+    still owns the money transition, has no other gateway payment, and the
+    stored signed payload says the entity was captured. The handler re-runs
+    every gate anyway; this only avoids retrying rows it would refuse for a
+    reason that cannot have changed.
+    """
+    return (
+        bool(event.gateway_payment_id)
+        and not order.razorpay_payment_id
+        and order.payment_method == PAYMENT_METHOD_PREPAID
+        and payment_transition_allowed(order.payment_status, PAYMENT_CAPTURED)
+        and _entity(event.payload, "payment").get("status") == "captured"
+    )
+
+
+def _retry_refused_capture(order, event, summary):
+    """Re-drive a refused capture once per cooldown through the SAME handler.
+
+    A capture can be refused while the store is closed after passing every
+    money gate: the bind is blocked, the refusal is terminal, and nothing
+    revisits it. Re-opening the event row as ``RECORDED`` and replaying it is
+    the existing replay path - the order lock and the handler's gates decide
+    again, so the bind still happens at most once.
+    """
+    marker = f"{RETRY_CACHE_PREFIX}{event.event_id}"
+    if not cache.add(marker, True, timeout=settings.STRAND_HEAL_PROBE_COOLDOWN_SECONDS):
+        resolution = _resolution_for(
+            order.pk,
+            gateway_payment_id=event.gateway_payment_id,
+            outcome=event.outcome,
+        )
+        _record_and_alert(summary, resolution, order.pk)
+        return
+    try:
+        with transaction.atomic():
+            locked = PaymentEvent.objects.select_for_update().get(pk=event.pk)
+            if locked.outcome != PaymentEvent.Outcome.REFUSED:
+                return
+            locked.outcome = PaymentEvent.Outcome.RECORDED
+            locked.save(update_fields=["outcome"])
+            outcome = replay_recorded_event(locked)
+    except Exception:
+        # The marker is refreshed later; a rolled-back attempt changed nothing.
+        cache.delete(marker)
+        raise
+    event.refresh_from_db()
+    resolution = _resolution_for(
+        order.pk,
+        gateway_payment_id=event.gateway_payment_id,
+        outcome=outcome,
+    )
+    if resolution.kind in (
+        RESOLUTION_SOLD,
+        RESOLUTION_HELD,
+        RESOLUTION_UNRESOLVED,
+    ):
+        _record_resolution(order.pk, event, resolution)
+    _record_and_alert(summary, resolution, order.pk)
+
+
 def _resume_existing(event, order_pk):
     """Continue a row another run (or the real webhook) already owns."""
     if event.outcome == PaymentEvent.Outcome.RECORDED:
@@ -435,6 +503,13 @@ def _handle_local(order, evidence, summary):
             gateway_payment_id=value.gateway_payment_id,
             outcome=value.outcome,
         )
+        if (
+            kind == "refused"
+            and resolution.kind == RESOLUTION_UNRESOLVED
+            and _can_retry_refused(order, value)
+        ):
+            _retry_refused_capture(order, value, summary)
+            return
         _record_and_alert(summary, resolution, order.pk)
         return
     # "payment_id": the local row names the gateway payment, so a provider

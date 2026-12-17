@@ -459,9 +459,34 @@ class StrandHealerLocalEvidenceTests(WebhookTestCase):
         self.assertEqual(again.sold, 0)
         self.assertEqual(StockMovement.objects.filter(order=order).count(), 1)
 
-    def test_refused_capture_event_on_a_pending_order_alerts(self):
+    def test_refused_capture_that_can_bind_is_redriven_once(self):
+        order, _product = self._order_with_item()
+        body = self.capture_event(order, payment_id="pay_RETRY1")
+        event = _recorded_event(
+            order,
+            body,
+            event_id="evt_RETRY1",
+            outcome=PaymentEvent.Outcome.REFUSED,
+        )
+
+        summary = heal_stranded_captures()
+
+        self.assertEqual(summary.sold, 1)
+        event.refresh_from_db()
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.APPLIED)
+        order.refresh_from_db()
+        self.assertEqual(
+            (order.status, order.payment_status), ("confirmed", "captured")
+        )
+        self.assertEqual(StockMovement.objects.filter(order=order).count(), 1)
+        again = heal_stranded_captures()
+        self.assertEqual(again.sold, 0)
+        self.assertEqual(StockMovement.objects.filter(order=order).count(), 1)
+
+    def test_refused_capture_that_cannot_bind_alerts(self):
         order, _product = self._order_with_item()
         body = self.capture_event(order, payment_id="pay_REFUSED1")
+        body["payload"]["payment"]["entity"]["status"] = "authorized"
         _recorded_event(
             order,
             body,
@@ -485,6 +510,7 @@ class StrandHealerLocalEvidenceTests(WebhookTestCase):
                 username=f"local{index}", gateway_order=f"order_LOCAL{index}"
             )
             body = self.capture_event(order, payment_id=f"pay_LOCAL{index}")
+            body["payload"]["payment"]["entity"]["status"] = "authorized"
             _recorded_event(
                 order,
                 body,
@@ -780,6 +806,36 @@ class StrandHealerHeldTests(WebhookTestCase):
         self.assertIsNotNone(order.held_for_refund_at)
         self.assertEqual(len(mail.outbox), 1)
         self.assertIn(f"order {order.pk}", mail.outbox[0].subject)
+
+    def test_refused_cancelled_capture_is_redriven_into_held(self):
+        # The webhook's maintenance refusal is terminal and binds nothing;
+        # the healer re-drives it after reopening through the same handler.
+        order = self.make_pending_order(username="maint")
+        order.status = "cancelled"
+        order.save(update_fields=["status"])
+        body = self.capture_event(order, payment_id="pay_MAINT1")
+        _recorded_event(
+            order,
+            body,
+            event_id="evt_MAINT1",
+            outcome=PaymentEvent.Outcome.REFUSED,
+        )
+
+        summary = heal_stranded_captures()
+
+        self.assertEqual(summary.held, 1)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "cancelled")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_MAINT1")
+        self.assertIsNotNone(order.held_for_refund_at)
+        audits = AuditEvent.objects.filter(
+            event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+            order=order,
+        )
+        self.assertEqual(audits.count(), 1)
+        self.assertEqual(audits.get().detail["settlement"], "held_for_refund")
+        self.assertEqual(heal_stranded_captures().held, 0)
 
     def test_flag_off_held_capture_still_alerts(self):
         self._stranded_stockout()

@@ -50,7 +50,6 @@ from orders.webhooks import (
     _dedup_key,
     _minimised_payload,
     razorpay_webhook,
-    replay_recorded_event,
 )
 from products.models import Product, StockMovement, StockReservation
 
@@ -1391,11 +1390,12 @@ class CaptureReconciliationTests(WebhookTestCase):
         self.assertIsNotNone(order.held_for_refund_at)
         self.assertFalse(OrderStatusEvent.objects.exists())
 
-    def test_cancelled_capture_during_maintenance_is_replayed_after_reopen(self):
-        # Devin #299 x #199-1 x #350: a closed store defers the bind rather
-        # than refusing it terminally. The recorded delivery is replayed
-        # through the same handler after reopening and binds held exactly
-        # once; the replay queue (drain/healer) owns that retry.
+    def test_cancelled_capture_during_maintenance_binds_nothing(self):
+        # Devin #299 x #199-1: a closed store defers writes, and a deferred
+        # capture must not stay queued on a terminal order, so the
+        # transition-refused capture keeps the plain refusal and binds
+        # nothing; the gateway-side held detector covers the money until an
+        # operator acts after reopening. Guard pin: same shape on base.
         row = apps.get_model("ops", "SiteSettings").load()
         row.maintenance_mode = True
         row.save()
@@ -1409,7 +1409,7 @@ class CaptureReconciliationTests(WebhookTestCase):
 
         self.assertEqual(response.status_code, 200)
         event = PaymentEvent.objects.get(event_id="evt_G4MAINT")
-        self.assertEqual(event.outcome, PaymentEvent.Outcome.RECORDED)
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
         order.refresh_from_db()
         self.assertEqual(order.status, "cancelled")
         self.assertEqual(order.payment_status, "pending")
@@ -1419,29 +1419,6 @@ class CaptureReconciliationTests(WebhookTestCase):
             AuditEvent.objects.filter(
                 event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH
             ).exists()
-        )
-
-        self._reopen_store()
-        replay_recorded_event(PaymentEvent.objects.get(pk=event.pk))
-
-        order.refresh_from_db()
-        self.assertEqual(order.status, "cancelled")
-        self.assertEqual(order.payment_status, "captured")
-        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
-        self.assertIsNotNone(order.held_for_refund_at)
-        audits = AuditEvent.objects.filter(
-            event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH
-        )
-        self.assertEqual(audits.count(), 1)
-        self.assertEqual(audits.get().detail["settlement"], "held_for_refund")
-
-        # Terminal after the replay: a second replay binds nothing again.
-        replay_recorded_event(PaymentEvent.objects.get(pk=event.pk))
-        self.assertEqual(
-            AuditEvent.objects.filter(
-                event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH
-            ).count(),
-            1,
         )
 
     def _reopen_store(self):
