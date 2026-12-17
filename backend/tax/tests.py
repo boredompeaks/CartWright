@@ -2183,6 +2183,7 @@ class GateFindingTests(SimpleTestCase):
         self.assertEqual(gst.normalise_region("MH"), "MH")
         self.assertEqual(gst.normalise_region("IN-KA"), "KA")
         self.assertEqual(gst.normalise_region("Atlantis"), "ATLANTIS")
+        self.assertEqual(gst.normalise_region(""), "")
         self.assertEqual(TaxRegime().normalise_region("Karnataka"), "Karnataka")
 
     def test_policy_builder_passes_the_reverse_charge_option(self):
@@ -2230,6 +2231,11 @@ class GateFindingTests(SimpleTestCase):
             )()
         ]
         item = type("Item", (), {"pk": 1, "quantity": 3})()
+        # Prior equal to the ordered quantity is the fully-returned boundary.
+        self.assertEqual(
+            tax_share_for_return(snapshot, item, 0, prior_quantity_returned=3),
+            Decimal("0.00"),
+        )
         with self.assertRaises(InvalidTaxInput):
             tax_share_for_return(snapshot, item, 1, prior_quantity_returned=3)
         with self.assertRaises(InvalidTaxInput):

@@ -1118,3 +1118,72 @@ class TaxRateUniquenessTests(TaxTestCase):
             hsn_code="33",
         )
         self.assertEqual(policy.rates.filter(tax_kind="cgst").count(), 2)
+
+
+class BulkCreateGuardTests(TaxTestCase):
+    """Every conflict/rewrite keyword is refused on its own, not just combined."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_policy()
+        with TAX_ON:
+            self.order_row = self.order()
+        self.snapshot = self.order_row.tax_lines.first()
+
+    def _clone(self):
+        source = self.snapshot
+        return OrderTaxLine(
+            order=self.order_row,
+            order_item=source.order_item,
+            tax_kind=source.tax_kind,
+            jurisdiction=source.jurisdiction,
+            rate=source.rate,
+            taxable_base=source.taxable_base,
+            tax_amount=Decimal("0.00"),
+            currency=source.currency,
+            policy_code=source.policy_code,
+            policy_version=source.policy_version,
+        )
+
+    def test_update_conflicts_alone_is_refused(self):
+        with self.assertRaises(TypeError):
+            OrderTaxLine.objects.bulk_create([self._clone()], update_conflicts=True)
+
+    def test_update_fields_alone_is_refused(self):
+        with self.assertRaises(TypeError):
+            OrderTaxLine.objects.bulk_create(
+                [self._clone()], update_fields=["tax_amount"]
+            )
+
+    def test_unique_fields_alone_is_refused(self):
+        with self.assertRaises(TypeError):
+            OrderTaxLine.objects.bulk_create([self._clone()], unique_fields=["id"])
+
+    def test_a_positional_batch_size_is_forwarded(self):
+        OrderTaxLine.objects.bulk_create([self._clone()], 10)
+        self.assertEqual(self.order_row.tax_lines.count(), 3)
+
+
+@TAX_ON
+class CheckoutFieldPinsTests(TaxTestCase):
+    """The pre-existing order columns around the tax call stay written."""
+
+    def test_the_order_row_keeps_the_validated_payload_and_its_number(self):
+        self.make_policy()
+        order = self.order()
+        self.assertTrue(order.order_number)
+        self.assertEqual(order.full_name, "Buyer Person")
+        self.assertEqual(order.phone, "9876543210")
+        self.assertEqual(order.address, "12 Rose Lane")
+        self.assertEqual(order.city, "Mumbai")
+        self.assertEqual(order.state, "Maharashtra")
+        self.assertEqual(order.pincode, "400001")
+        self.assertEqual(order.payment_method, "prepaid")
+
+    def test_a_cod_order_keeps_its_method_beside_its_payment_state(self):
+        self.make_policy()
+        res = self.checkout(payment_method="cod")
+        self.assertEqual(res.status_code, 201, res.data)
+        order = Order.objects.get(pk=res.data["id"])
+        self.assertEqual(order.payment_method, "cod")
+        self.assertEqual(order.payment_status, "cod_pending")
