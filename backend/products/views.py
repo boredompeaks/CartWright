@@ -22,6 +22,7 @@ from django.db.models import (
 from drf_spectacular.utils import (
     OpenApiParameter,
     extend_schema,
+    extend_schema_field,
     extend_schema_view,
     inline_serializer,
 )
@@ -42,7 +43,7 @@ from common.permissions import (
     HasProductsWriteOrReadOnly,
     user_has_capability,
 )
-from config.openapi import ERROR_ENVELOPE_REF
+from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
 
 from .models import Product, ProductVariant, StockMovement
 from .serializers import ProductSerializer, _ProductWriteSerializer
@@ -222,6 +223,37 @@ def _qparam(name, type_=str, required=False, **kwargs):
     )
 
 
+_PRODUCT_FACETS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "categories": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "value": {"type": "string"},
+                    "count": {"type": "integer"},
+                },
+                "required": ["value", "count"],
+            },
+        },
+        "price_bounds": {
+            "type": "object",
+            "properties": {
+                "min": {"type": "string", "nullable": True},
+                "max": {"type": "string", "nullable": True},
+            },
+        },
+        "sizes": {"type": "array", "items": {"type": "integer"}},
+    },
+}
+
+
+@extend_schema_field(_PRODUCT_FACETS_SCHEMA)
+class _FacetsField(serializers.DictField):
+    """``_facets_for``'s three fixed keys -- not an opaque ``DictField``."""
+
+
 _PRODUCT_PAGE = inline_serializer(
     name="ProductPage",
     fields={
@@ -231,7 +263,7 @@ _PRODUCT_PAGE = inline_serializer(
         "next_page": serializers.BooleanField(),
         "previous_page": serializers.BooleanField(),
         "results": ProductSerializer(many=True, read_only=True),
-        "facets": serializers.DictField(required=False),
+        "facets": _FacetsField(required=False),
     },
 )
 
@@ -627,7 +659,7 @@ _INVENTORY_ADJUST_RESPONSE = inline_serializer(
         "product_id": serializers.IntegerField(),
         "delta": serializers.IntegerField(),
         "stock_after": serializers.IntegerField(),
-        "reason": serializers.CharField(),
+        "reason": enum_ref_field("ReasonEnum"),
         "note": serializers.CharField(),
     },
 )

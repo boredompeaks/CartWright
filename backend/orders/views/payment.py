@@ -32,7 +32,7 @@ from cart.models import Cart
 from common import notifications
 from common.models import AuditEvent
 from common.money import is_exact_minor_units, quantize_money, to_minor_units
-from config.openapi import ERROR_ENVELOPE_REF
+from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
 
 # verify_payment releases the holds create_order minted; the sale itself is
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
@@ -666,7 +666,7 @@ _VERIFY_PAYMENT_RESPONSE = inline_serializer(
     fields={
         "message": serializers.CharField(),
         "order_id": serializers.IntegerField(),
-        "status": serializers.CharField(),
+        "status": enum_ref_field("OrderStatusEnum"),
         "razorpay_payment_id": serializers.CharField(),
     },
 )
