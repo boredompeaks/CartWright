@@ -215,6 +215,32 @@ def required_quantities(lines):
     return required
 
 
+def lock_product_rows(lines):
+    """Lock demanded product rows, then their variant rows, both id-ascending.
+
+    The canonical order is documented in ``docs/conventions.md`` ("Lock
+    order"): product rows before shipping rows. Checkout calls this before it
+    prices delivery, so a checkout never waits for a shipping row while
+    holding a product the way a capture (which locks products first) can.
+    Returns ``(products_by_id, variants_by_product_id)``.
+    """
+    product_ids = {line.product_id for line in lines}
+    locked_products = {
+        product.id: product
+        for product in Product.objects.select_for_update()
+        .filter(id__in=product_ids)
+        .order_by("id")
+    }
+    variants_by_product: dict[int, list[ProductVariant]] = {}
+    for variant in (
+        ProductVariant.objects.select_for_update()
+        .filter(product_id__in=product_ids)
+        .order_by("id")
+    ):
+        variants_by_product.setdefault(variant.product_id, []).append(variant)
+    return locked_products, variants_by_product
+
+
 def lock_available_products(lines, *, exclude_order=None):
     """Lock demanded products then variants (both id-ascending) and enforce
     canonical per-variant ATS plus the product-level safety aggregate.
@@ -236,22 +262,10 @@ def lock_available_products(lines, *, exclude_order=None):
     """
     required = required_quantities(lines)
     product_ids = {product_id for product_id, _variant_id in required}
-    locked_products = {
-        product.id: product
-        for product in Product.objects.select_for_update()
-        .filter(id__in=product_ids)
-        .order_by("id")
-    }
-    # All variant rows of demanded products, locked in id order after the
+    # All variant rows of demanded products are locked in id order after the
     # products: the aggregate check reads every active variant, and the
     # shared hierarchy (product -> variant) keeps writers deadlock-free.
-    variants_by_product: dict[int, list[ProductVariant]] = {}
-    for variant in (
-        ProductVariant.objects.select_for_update()
-        .filter(product_id__in=product_ids)
-        .order_by("id")
-    ):
-        variants_by_product.setdefault(variant.product_id, []).append(variant)
+    locked_products, variants_by_product = lock_product_rows(lines)
 
     now = timezone.now()
     holds_qs = StockReservation.objects.filter(

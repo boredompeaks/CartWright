@@ -45,6 +45,20 @@ Rules every change is held to. Much of the tree predates them: when you touch a 
 - A money-path change is mutation-proven with mutmut (pinned in `backend/requirements.lock`) before merge. The weekly job (`.github/workflows/mutation-weekly.yml`) is not a PR gate yet (#76), so the evidence belongs in the PR body.
 - Money tests are literal oracles: expected amounts are hand-written literals, never recomputed from the constant or helper under test - a recomputed oracle agrees with a wrong constant from both sides.
 
+## Lock order
+
+Money-path writers acquire row locks left to right, never a left row while holding a right one:
+
+`User -> Cart -> Order -> cart items -> Product -> ProductVariant -> Coupon -> ShippingRate -> ShippingMethod`
+
+Order-owned children follow their order: `Order -> Refund / ReturnRequest`. The `Shipment` pair runs the other way: every parcel writer locks `Shipment` before `Order` (`shipping.lifecycle.sync_order_status`, `shipping.admin`), because a carrier scan is driven by the parcel and only then syncs its order - never take `Order` and then wait for a `Shipment` row.
+
+- A newly inserted row is not an existing-row lock, but every row its foreign keys reference is locked before the insert. PostgreSQL runs Django's deferred FK checks at COMMIT and takes KEY SHARE on the parent, so an unheld parent becomes a lock acquired after every row lock the transaction already took.
+- Lock product sets by ascending pk, products before variants (`orders.inventory.lock_product_rows`).
+- A joined `select_for_update()` locks every joined table; pass `of=("self",)` when only the driving row is protected (`shipping.pricing`).
+- The user row is outermost when a transaction locks it (`orders.locking.lock_user`), because idempotency writers hold it while they probe orders and captures check their audit rows' user FK at COMMIT.
+- Retries (`orders._deadlock.with_deadlock_retries`) are a backstop for a violation, never the ordering itself.
+
 ## Security
 
 - No secrets in code or docs. `.env` is git-ignored; `.env.example` documents the keys.

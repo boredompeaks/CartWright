@@ -90,7 +90,12 @@ def _candidate_rates(*, region, postal_code, method_code=None, lock=False):
     if method_code is not None:
         rates = rates.filter(method__code=method_code)
     if lock:
-        rates = rates.select_for_update()
+        # Only the rate rows this quote reads are locked. The joined method
+        # row is read-only here, and FOR UPDATE on the join also locked it:
+        # every checkout then serialized on the hot method row and a
+        # capture's deferred FK check on that row could invert against a
+        # checkout holding it (docs/conventions.md, "Lock order").
+        rates = rates.select_for_update(of=("self",))
     # Deterministic input order so the winner never depends on the database's
     # freedom to return rows in any order it likes.
     return list(rates.order_by("pk"))
