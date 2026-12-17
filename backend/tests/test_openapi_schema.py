@@ -60,14 +60,17 @@ import sys
 import tempfile
 from html.parser import HTMLParser
 from pathlib import Path
+from unittest import mock
 
 import yaml
 from django.conf import settings
 from django.test import SimpleTestCase
+from drf_spectacular.generators import SchemaGenerator
 
 import config.settings as config_settings
 from common.testing import ApiTestCase
 from config.openapi import only_v1_endpoints
+from config.schema_views import CachedSchemaAPIView
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -206,6 +209,110 @@ class OpenApiAccessTests(ApiTestCase):
             {"disableSearch": True},
         )
         self.assertIn(b"disableSearch", res.content)
+
+
+class OpenApiAuthErrorTests(ApiTestCase):
+    """L1: an auth failure is answered as 401/403 for every Accept header.
+
+    The UIs are HTML-only, so DRF's content negotiation runs before
+    authentication; an ``Accept`` it cannot satisfy used to reach template
+    rendering with an unresolved ``request.user``, and re-running the failed
+    authenticator there turned the intended 401 into a 500.
+    """
+
+    def test_invalid_bearer_with_any_accept_is_401_not_500_on_both_uis(self):
+        client = self.fresh_client()
+        for url in (SWAGGER_URL, REDOC_URL):
+            for accept in (
+                "application/json",
+                "*/*",
+                "text/html",
+                "application/xml",
+            ):
+                with self.subTest(url=url, accept=accept):
+                    res = client.get(
+                        url,
+                        HTTP_AUTHORIZATION="Bearer not-a-jwt",
+                        HTTP_ACCEPT=accept,
+                    )
+                    self.assertEqual(res.status_code, 401, res.content[:300])
+
+    def test_json_accept_auth_failure_carries_the_json_envelope_and_challenge(self):
+        client = self.fresh_client()
+        for url in (SWAGGER_URL, REDOC_URL):
+            with self.subTest(url=url):
+                res = client.get(
+                    url,
+                    HTTP_AUTHORIZATION="Bearer not-a-jwt",
+                    HTTP_ACCEPT="application/json",
+                )
+                self.assertEqual(res.status_code, 401, res.content[:300])
+                self.assertIn("application/json", res["Content-Type"])
+                body = res.json()
+                self.assertEqual(body["code"], "not_authenticated")
+                self.assertTrue(body["error"])
+                self.assertIsInstance(body["details"], dict)
+                self.assertTrue(
+                    res["WWW-Authenticate"].startswith("Bearer"),
+                    res["WWW-Authenticate"],
+                )
+
+
+class OpenApiSchemaCacheTests(ApiTestCase):
+    """A2: repeated schema loads reuse one generated document per process."""
+
+    def setUp(self):
+        self.staff = self.make_staff("cache-staff")
+        self.assertTrue(
+            self.client.login(username="cache-staff", password=TEST_PASSWORD)
+        )
+
+    def _count_generator_calls(self, requests):
+        real = SchemaGenerator.get_schema
+        calls = []
+
+        def counting(generator, *args, **kwargs):
+            calls.append(1)
+            return real(generator, *args, **kwargs)
+
+        responses = []
+        with mock.patch.object(SchemaGenerator, "get_schema", counting):
+            for _ in range(requests):
+                responses.append(
+                    self.client.get(SCHEMA_URL, HTTP_ACCEPT="application/json")
+                )
+        return calls, responses
+
+    def test_second_schema_request_does_not_regenerate(self):
+        calls, responses = self._count_generator_calls(2)
+        first, second = responses
+        for response in responses:
+            self.assertEqual(response.status_code, 200, response.content[:300])
+        self.assertEqual(len(calls), 1, "the second request regenerated the schema")
+        self.assertEqual(first.content, second.content)
+
+    def test_cached_bytes_match_a_fresh_generation(self):
+        cached = self.client.get(SCHEMA_URL, HTTP_ACCEPT="application/json")
+        self.assertEqual(cached.status_code, 200, cached.content[:300])
+
+        class _NeverStores(dict):
+            def __setitem__(self, key, value):
+                pass
+
+        with mock.patch.object(CachedSchemaAPIView, "_schema_cache", _NeverStores()):
+            fresh = self.client.get(SCHEMA_URL, HTTP_ACCEPT="application/json")
+        self.assertEqual(fresh.status_code, 200, fresh.content[:300])
+        self.assertEqual(cached.content, fresh.content)
+
+    def test_permission_change_is_not_served_from_the_cache(self):
+        calls, _responses = self._count_generator_calls(1)
+        self.assertEqual(len(calls), 1)
+        # The generator filters operations through each view's permission
+        # classes, so a cache key that ignored the user's roles could leak
+        # one role's document to another.
+        self.staff.groups.clear()
+        calls, _responses = self._count_generator_calls(1)
+        self.assertEqual(len(calls), 1, "stale document served after a role change")
 
 
 class OpenApiContentTests(ApiTestCase):
