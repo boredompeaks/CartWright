@@ -12,10 +12,13 @@ from datetime import date
 from decimal import Decimal
 from unittest import mock
 
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
 from common.money import quantize_money
+from tax import regimes as regimes_module
+from tax.models import TaxPolicy as TaxPolicyRow
+from tax.models import TaxRate
 from tax.policy import (
     InvalidTaxInput,
     NoMatchingTaxRule,
@@ -31,6 +34,16 @@ from tax.policy import (
     resolve_place_of_supply,
     select_policy,
     tax_share_for_return,
+)
+from tax.rates import effective_policy_rows, load_policy
+from tax.regimes import (
+    GSTRegime,
+    TaxRegime,
+    VATRegime,
+    get_regime,
+    is_registered,
+    register_regime,
+    standard_rule,
 )
 
 
@@ -671,13 +684,197 @@ class SelectPolicyTests(SimpleTestCase):
             )
 
 
+class RegimeRegistryValueTests(SimpleTestCase):
+    """The policy-object hooks: downstream extension needs these stable."""
+
+    def test_tax_code_prefers_variant_then_product_then_standard(self):
+        regime = GSTRegime()
+        self.assertEqual(
+            regime.resolve_tax_code(
+                variant_tax_code="luxury", product_tax_code="standard"
+            ),
+            "luxury",
+        )
+        self.assertEqual(regime.resolve_tax_code(product_tax_code="reduced"), "reduced")
+        self.assertEqual(regime.resolve_tax_code(), "standard")
+        self.assertEqual(regime.resolve_tax_code(variant_tax_code="  "), "standard")
+
+    def test_hsn_prefers_variant_then_product(self):
+        regime = GSTRegime()
+        self.assertEqual(
+            regime.resolve_hsn_code(variant_hsn_code="3304", product_hsn_code="1111"),
+            "3304",
+        )
+        self.assertEqual(regime.resolve_hsn_code(product_hsn_code="1111"), "1111")
+        self.assertEqual(regime.resolve_hsn_code(), "")
+
+    def test_gst_policy_builder_takes_regime_defaults(self):
+        policy = GSTRegime().build_policy(
+            code="in-gst",
+            version="1",
+            place_of_supply="IN-KA",
+            rules=[standard_rule("cgst", Decimal("9"), "IN")],
+        )
+        self.assertEqual(policy.currency, "INR")
+        self.assertTrue(policy.inclusive)
+        self.assertEqual(policy.rounding, RoundingPolicy(scope="line", mode="half_up"))
+        self.assertEqual(policy.price_display, "inclusive")
+        self.assertEqual(policy.shipping_taxability, "same_as_dominant_line")
+        self.assertEqual(policy.regime, "IN-GST")
+
+    def test_vat_policy_builder_is_inclusive_euro_by_default(self):
+        policy = VATRegime().build_policy(
+            code="eu-vat",
+            version="1",
+            place_of_supply="DE",
+            rules=[standard_rule("vat", Decimal("19"), "DE")],
+        )
+        self.assertEqual(policy.currency, "EUR")
+        self.assertTrue(policy.inclusive)
+        self.assertEqual(policy.shipping_taxability, "always")
+
+    def test_gst_components_split_by_state(self):
+        gst = GSTRegime()
+        self.assertEqual(
+            gst.gst_components(place_of_supply="IN-KA", seller_jurisdiction="IN-KA"),
+            ("cgst", "sgst"),
+        )
+        self.assertEqual(
+            gst.gst_components(place_of_supply="IN-MH", seller_jurisdiction="IN-KA"),
+            ("igst",),
+        )
+        self.assertEqual(
+            gst.gst_components(place_of_supply="", seller_jurisdiction=""),
+            ("igst",),
+        )
+
+    def test_standard_rule_targets_and_inclusive_flag(self):
+        rule = standard_rule("cgst", Decimal("9"), "IN", shipping=True)
+        self.assertEqual(rule.applies_to, frozenset({"merchandise", "shipping"}))
+        self.assertTrue(rule.inclusive)
+        self.assertEqual(
+            standard_rule("vat", Decimal("19"), "DE").applies_to,
+            frozenset({"merchandise"}),
+        )
+
+    def test_registering_another_regime_extends_the_registry(self):
+        class ProbeRegime(TaxRegime):
+            code = "PROBE-TEST"
+
+        register_regime(ProbeRegime())
+        try:
+            self.assertIsInstance(get_regime("PROBE-TEST"), ProbeRegime)
+            self.assertTrue(is_registered("PROBE-TEST"))
+        finally:
+            regimes_module._REGISTRY.pop("PROBE-TEST", None)
+        with self.assertRaises(KeyError):
+            get_regime("PROBE-TEST")
+
+    def test_a_regime_needs_a_code(self):
+        with self.assertRaises(ValueError):
+            register_regime(TaxRegime())
+
+
+class RateTableLoaderTests(TestCase):
+    """The one ORM read: effective rows -> policy value (no network, no clock)."""
+
+    def _policy(self, **overrides):
+        values = {
+            "regime": "IN-GST",
+            "code": "in-gst",
+            "version": "2026-04-01",
+            "place_of_supply": "",
+            "currency": "INR",
+            "inclusive": True,
+            "rounding_scope": "line",
+            "rounding_mode": "half_up",
+            "discount_basis": "before_tax",
+            "shipping_taxability": "same_as_dominant_line",
+            "price_display": "inclusive",
+            "reverse_charge_enabled": False,
+            "effective_from": date(2026, 1, 1),
+        }
+        values.update(overrides)
+        return TaxPolicyRow.objects.create(**values)
+
+    def _rate(self, policy, **overrides):
+        values = {
+            "tax_kind": "cgst",
+            "rate": Decimal("9"),
+            "jurisdiction": "IN",
+            "inclusive": True,
+            "applies_to": ["merchandise", "shipping"],
+            "tax_code": "standard",
+        }
+        values.update(overrides)
+        return TaxRate.objects.create(policy=policy, **values)
+
+    def test_load_maps_rows_and_rules_into_the_pure_value(self):
+        policy = self._policy(place_of_supply="IN")
+        self._rate(
+            policy,
+            hsn_code="3304",
+            reverse_charge=True,
+            exempt=True,
+            exemption_reason="x",
+        )
+        loaded = load_policy(
+            place_of_supply="IN-KA", currency="INR", as_of=date(2026, 6, 1)
+        )
+        self.assertEqual(loaded.code, "in-gst")
+        self.assertEqual(loaded.version, "2026-04-01")
+        self.assertEqual(loaded.currency, "INR")
+        self.assertEqual(loaded.regime, "IN-GST")
+        rule = loaded.rules[0]
+        self.assertEqual(rule.tax_kind, "cgst")
+        self.assertEqual(rule.rate, Decimal("9.000"))
+        self.assertEqual(rule.applies_to, frozenset({"merchandise", "shipping"}))
+        self.assertEqual(rule.hsn_code, "3304")
+        self.assertTrue(rule.reverse_charge)
+        self.assertTrue(rule.exempt)
+        self.assertEqual(rule.exemption_reason, "x")
+
+    def test_the_effective_window_filters_rows(self):
+        self._policy(effective_from=date(2027, 1, 1))
+        self.assertEqual(
+            effective_policy_rows(currency="INR", as_of=date(2026, 6, 1)), []
+        )
+        with self.assertRaises(TaxRateUnavailable):
+            load_policy(place_of_supply="IN-KA", currency="INR", as_of=date(2026, 6, 1))
+
+    def test_the_currency_filters_rows(self):
+        self._policy(currency="EUR")
+        self.assertEqual(
+            effective_policy_rows(currency="INR", as_of=date(2026, 6, 1)), []
+        )
+
+    def test_the_regime_filter_narrows_rows(self):
+        self._policy(regime="IN-GST")
+        self.assertEqual(
+            len(
+                effective_policy_rows(
+                    currency="INR", as_of=date(2026, 6, 1), regime="EU-VAT"
+                )
+            ),
+            0,
+        )
+
+    def test_the_most_specific_place_wins_through_the_loader(self):
+        country = self._policy(place_of_supply="IN", version="country")
+        self._rate(country)
+        state = self._policy(place_of_supply="IN-KA", version="state")
+        self._rate(state)
+        loaded = load_policy(
+            place_of_supply="IN-KA", currency="INR", as_of=date(2026, 6, 1)
+        )
+        self.assertEqual(loaded.version, "state")
+
+
 class PurityTests(SimpleTestCase):
     def test_quote_tax_needs_no_socket_no_clock_and_no_tax_setting(self):
         with (
             mock.patch.object(socket, "socket", side_effect=AssertionError("network")),
-            mock.patch.object(
-                timezone, "now", side_effect=AssertionError("clock")
-            ),
+            mock.patch.object(timezone, "now", side_effect=AssertionError("clock")),
             mock.patch.object(
                 timezone, "localdate", side_effect=AssertionError("clock")
             ),

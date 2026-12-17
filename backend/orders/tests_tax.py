@@ -10,12 +10,14 @@ from datetime import date, timedelta
 from decimal import Decimal
 from unittest import mock
 
+from django.core.exceptions import ValidationError
 from django.test import override_settings
 from django.utils import timezone
 
 from common.testing import ApiTestCase
 from orders import tax as orders_tax_module
 from orders.models import (
+    Coupon,
     Order,
     OrderTaxLine,
     Refund,
@@ -24,7 +26,9 @@ from orders.models import (
 )
 from orders.returns import refund_amount_for_return
 from orders.tax import assert_order_tax_reconciles
+from shipping.models import ShippingMethod, ShippingRate
 from tax import policy as tax_policy_module
+from tax import regimes as tax_regimes_module
 from tax.models import TaxPolicy, TaxRate
 from tax.regimes import TaxRegime, register_regime, registered_regimes
 
@@ -148,8 +152,6 @@ class InclusiveGstCheckoutTests(TaxTestCase):
         )
 
     def test_discount_is_allocated_pro_rata_before_tax(self):
-        from orders.models import Coupon
-
         coupon = Coupon.objects.create(
             code="TENOFF",
             discount_type="fixed",
@@ -171,8 +173,6 @@ class InclusiveGstCheckoutTests(TaxTestCase):
         self.assertEqual(order.tax_amount, Decimal("137.28"))
 
     def test_shipping_taxability_always_taxes_the_delivery_charge(self):
-        from shipping.models import ShippingMethod, ShippingRate
-
         method = ShippingMethod.objects.create(code="flat", name="Flat")
         ShippingRate.objects.create(
             method=method, amount=Decimal("118.00"), region="", postal_code_prefix=""
@@ -192,8 +192,6 @@ class InclusiveGstCheckoutTests(TaxTestCase):
         assert_order_tax_reconciles(order)
 
     def test_shipping_never_taxable_adds_no_shipping_line(self):
-        from shipping.models import ShippingMethod, ShippingRate
-
         method = ShippingMethod.objects.create(code="flat", name="Flat")
         ShippingRate.objects.create(
             method=method, amount=Decimal("118.00"), region="", postal_code_prefix=""
@@ -429,13 +427,9 @@ class RegimeRegistryTests(ApiTestCase):
                 effective_from=EFFECTIVE,
             ).full_clean()
         finally:
-            from tax import regimes
-
-            regimes._REGISTRY.pop("GCC-VAT", None)
+            tax_regimes_module._REGISTRY.pop("GCC-VAT", None)
 
     def test_an_unregistered_regime_is_refused_by_the_table(self):
-        from django.core.exceptions import ValidationError
-
         policy = TaxPolicy(
             regime="NOT-A-REGIME",
             code="x",
@@ -447,8 +441,6 @@ class RegimeRegistryTests(ApiTestCase):
             policy.full_clean()
 
     def test_a_rate_must_name_a_known_target(self):
-        from django.core.exceptions import ValidationError
-
         policy = TaxPolicy.objects.create(
             regime="IN-GST",
             code="x",
@@ -463,8 +455,6 @@ class RegimeRegistryTests(ApiTestCase):
             rate.full_clean()
 
     def test_an_exempt_rate_must_say_why(self):
-        from django.core.exceptions import ValidationError
-
         policy = TaxPolicy.objects.create(
             regime="IN-GST",
             code="x",
