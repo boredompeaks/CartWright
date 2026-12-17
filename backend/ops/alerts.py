@@ -8,10 +8,11 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.cache import caches
+from django.db.models import Q
 from django.utils import timezone
 
 from common import notifications
-from common.models import AuditEvent
+from common.models import AuditEvent, NotificationIntent, NotificationOutbox
 from orders.models import PaymentEvent
 from orders.state import WEBHOOK_EVENT_CAPTURED
 
@@ -27,6 +28,11 @@ SECURITY_ALERT = "security_alert"
 INTEGRATION_OUTAGE = "integration_outage"
 BACKGROUND_JOB_FAILURE = "background_job_failure"
 RECORDED_CAPTURE_BACKLOG = "recorded_capture_backlog"
+NOTIFICATION_BACKLOG = "notification_backlog"
+
+# The counts in a backlog alert are exact; the per-section listing is a
+# bounded sample so one huge backlog cannot build an unbounded mail body.
+NOTIFICATION_BACKLOG_LINE_LIMIT = 20
 
 
 def _recipients():
@@ -304,6 +310,202 @@ def check_recorded_capture_backlog(now=None):
         ).order_by("created_at", "id")
     )
     return notify_recorded_capture_backlog(stale)
+
+
+def _drain_interval_seconds():
+    """Cadence of the scheduler running the drain, mirroring the S2 health rule.
+
+    Kept as a local copy instead of importing ``ops.services``: ``ops.services``
+    already imports this module, and a function-level back-import would add a
+    third cycle to the pinned import graph (#70 ratchet). A test pins that the
+    two definitions agree.
+    """
+    for value in (
+        getattr(settings, "NOTIFICATION_DRAIN_INTERVAL_SECONDS", None),
+        getattr(settings, "CELERY_BEAT_DRAIN_OUTBOX_SECONDS", 60),
+    ):
+        if value is None:
+            continue
+        try:
+            seconds = int(value)
+        except (TypeError, ValueError):
+            continue
+        if seconds > 0:
+            return seconds
+    return 60
+
+
+def _notification_stale_seconds():
+    """Five drain ticks, the same window the S2 health gate calls stale."""
+    return 5 * _drain_interval_seconds()
+
+
+def _outbox_lines(rows, stamp_field):
+    """Bounded operator lines for outbox rows; never the payload (it can hold
+    customer data and one-time token material)."""
+    return [
+        f"- outbox pk={row['pk']} {row['event_type']} status={row['status']} "
+        f"{stamp_field}={row[stamp_field]:%Y-%m-%d %H:%M:%S}"
+        for row in rows
+    ]
+
+
+def _intent_lines(rows):
+    """Bounded operator lines for pending intents, same payload rule."""
+    return [
+        f"- intent pk={row['pk']} {row['event_type']} attempts={row['attempts']} "
+        f"created={row['created_at']:%Y-%m-%d %H:%M:%S}"
+        for row in rows
+    ]
+
+
+def notify_notification_backlog(
+    *,
+    stale_seconds=0,
+    claimable_stale=0,
+    claimable_lines=(),
+    pending_intent_stale=0,
+    intent_lines=(),
+    expired_undelivered=0,
+    expired_lines=(),
+    dead_outbox=0,
+    dead_intents=0,
+    dead_lines=(),
+    purged_undelivered=0,
+    purged_lines=(),
+    cooldown_key=None,
+):
+    """One summary mail for stuck/owed notification rows.
+
+    Callers are the drain tick (aged claimable, aged unleased intent,
+    expired-undelivered, dead-lettered summary) and the retention purge
+    (undelivered rows it deleted). Counts are exact, lines are a bounded
+    sample. DEAD rows stay in the summary until an operator retries or removes
+    them, deliberately: DEAD is unresolved, and the transition alert can be
+    cooldown-suppressed or lost with a rolled-back intent transaction (H4).
+    Returns True when at least one mail left.
+    """
+    if not (
+        claimable_stale
+        or pending_intent_stale
+        or expired_undelivered
+        or dead_outbox
+        or dead_intents
+        or purged_undelivered
+    ):
+        return False
+    if not _recipients():
+        return False
+    return _send(
+        NOTIFICATION_BACKLOG,
+        {
+            "stale_seconds": stale_seconds,
+            "claimable_stale": claimable_stale,
+            "claimable_lines": claimable_lines,
+            "pending_intent_stale": pending_intent_stale,
+            "intent_lines": intent_lines,
+            "expired_undelivered": expired_undelivered,
+            "expired_lines": expired_lines,
+            "dead_outbox": dead_outbox,
+            "dead_intents": dead_intents,
+            "dead_lines": dead_lines,
+            "purged_undelivered": purged_undelivered,
+            "purged_lines": purged_lines,
+            "line_limit": NOTIFICATION_BACKLOG_LINE_LIMIT,
+        },
+        "Notification backlog alert",
+        cooldown_key=cooldown_key,
+    )
+
+
+def check_notification_backlog(now=None):
+    """Worker-tick backlog rule for the notification pipeline (#110 S3).
+
+    Fires on the first of: a claimable outbox row still unclaimed five drain
+    intervals after it came due, an unleased PENDING intent that old, an
+    expired-undelivered row, or any DEAD outbox/intent row. Cooldown-deduped
+    through ``_send`` under its own key. Never raises for the no-recipient
+    case; returns True when a mail left.
+    """
+    if not _recipients():
+        return False
+    now = now or timezone.now()
+    stale_seconds = _notification_stale_seconds()
+    stale_before = now - timedelta(seconds=stale_seconds)
+    outbox_status = NotificationOutbox.Status
+    undelivered = Q(status__in=(outbox_status.PENDING, outbox_status.FAILED))
+    claimable_stale = NotificationOutbox.objects.filter(
+        undelivered, next_attempt_at__lt=stale_before, expires_at__gt=now
+    )
+    expired = NotificationOutbox.objects.filter(undelivered, expires_at__lte=now)
+    dead_outbox = NotificationOutbox.objects.filter(status=outbox_status.DEAD)
+    intent_status = NotificationIntent.Status
+    intent_stale = NotificationIntent.objects.filter(
+        Q(status=intent_status.PENDING),
+        Q(claimed_until__isnull=True) | Q(claimed_until__lte=now),
+        created_at__lt=stale_before,
+    )
+    dead_intents = NotificationIntent.objects.filter(status=intent_status.DEAD)
+
+    claimable_count = claimable_stale.count()
+    intent_count = intent_stale.count()
+    expired_count = expired.count()
+    dead_outbox_count = dead_outbox.count()
+    dead_intent_count = dead_intents.count()
+    dead_lines = []
+    if dead_outbox_count:
+        dead_lines += _outbox_lines(
+            dead_outbox.order_by("-created_at", "-pk").values(
+                "pk", "event_type", "status", "created_at"
+            )[:NOTIFICATION_BACKLOG_LINE_LIMIT],
+            "created_at",
+        )
+    if dead_intent_count:
+        dead_lines += [
+            f"- dead intent pk={row['pk']} {row['event_type']} "
+            f"attempts={row['attempts']} created={row['created_at']:%Y-%m-%d %H:%M:%S}"
+            for row in dead_intents.order_by("-created_at", "-pk").values(
+                "pk", "event_type", "attempts", "created_at"
+            )[:NOTIFICATION_BACKLOG_LINE_LIMIT]
+        ]
+    return notify_notification_backlog(
+        stale_seconds=stale_seconds,
+        claimable_stale=claimable_count,
+        claimable_lines=(
+            _outbox_lines(
+                claimable_stale.order_by("next_attempt_at", "pk").values(
+                    "pk", "event_type", "status", "next_attempt_at"
+                )[:NOTIFICATION_BACKLOG_LINE_LIMIT],
+                "next_attempt_at",
+            )
+            if claimable_count
+            else ()
+        ),
+        pending_intent_stale=intent_count,
+        intent_lines=(
+            _intent_lines(
+                intent_stale.order_by("created_at", "pk").values(
+                    "pk", "event_type", "attempts", "created_at"
+                )[:NOTIFICATION_BACKLOG_LINE_LIMIT]
+            )
+            if intent_count
+            else ()
+        ),
+        expired_undelivered=expired_count,
+        expired_lines=(
+            _outbox_lines(
+                expired.order_by("expires_at", "pk").values(
+                    "pk", "event_type", "status", "expires_at"
+                )[:NOTIFICATION_BACKLOG_LINE_LIMIT],
+                "expires_at",
+            )
+            if expired_count
+            else ()
+        ),
+        dead_outbox=dead_outbox_count,
+        dead_intents=dead_intent_count,
+        dead_lines=dead_lines,
+    )
 
 
 def notify_background_job_failure(detail_text):

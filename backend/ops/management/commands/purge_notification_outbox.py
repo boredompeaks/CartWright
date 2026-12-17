@@ -3,6 +3,7 @@
 The outbox payload deliberately keeps unscrubbed one-time token material, so every row past ``expires_at`` is deleted; rows inside their window are never touched. A terminal intent's payload is scrubbed, but its ``dedup_key`` still embeds the payload, so terminal intents past the same TTL from creation are deleted too (PR225-delta2).
 """
 
+import logging
 from datetime import timedelta
 
 from django.conf import settings
@@ -14,6 +15,9 @@ from common.models import (
     NotificationIntent,
     NotificationOutbox,
 )
+from ops import alerts
+
+logger = logging.getLogger(__name__)
 
 
 class Command(BaseCommand):
@@ -76,10 +80,41 @@ class Command(BaseCommand):
             doomed = spent.count()
             intent_doomed = spent_intents.count()
         else:
+            # Rows past expiry that never reached a terminal delivery state are
+            # deleted here without ever being marked DEAD; summarize them loudly
+            # (log + one alert mail) before the delete, because afterwards the
+            # only evidence is gone (#110 R4 alert half).
+            undelivered = spent.filter(
+                status__in=(
+                    NotificationOutbox.Status.PENDING,
+                    NotificationOutbox.Status.FAILED,
+                )
+            )
+            undelivered_count = undelivered.count()
+            undelivered_lines = [
+                f"- outbox pk={row['pk']} {row['event_type']} "
+                f"status={row['status']} "
+                f"expires_at={row['expires_at']:%Y-%m-%d %H:%M:%S}"
+                for row in undelivered.order_by("expires_at", "pk").values(
+                    "pk", "event_type", "status", "expires_at"
+                )[: alerts.NOTIFICATION_BACKLOG_LINE_LIMIT]
+            ]
             # The deletes are single statements and need no atomic block:
             # the predicates are re-evaluated in the database.
             doomed, _ = spent.delete()
             intent_doomed, _ = spent_intents.delete()
+            if undelivered_count:
+                logger.error(
+                    "purge_notification_outbox: deleted %d expired undelivered "
+                    "notification outbox row(s) at or before %s",
+                    undelivered_count,
+                    cutoff.isoformat(),
+                )
+                alerts.notify_notification_backlog(
+                    purged_undelivered=undelivered_count,
+                    purged_lines=undelivered_lines,
+                    cooldown_key=f"{alerts.NOTIFICATION_BACKLOG}:purge",
+                )
         if options.get("verbosity", 1) >= 1:
             verb = "would delete" if options.get("dry_run") else "deleted"
             self.stdout.write(

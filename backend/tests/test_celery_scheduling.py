@@ -14,6 +14,7 @@ from common import notifications, tasks
 from common.models import AuditEvent, NotificationOutbox
 from common.testing import ApiTestCase
 from config import celery_app
+from ops import alerts
 from orders.models import Order
 from products.models import StockMovement, StockReservation
 
@@ -190,6 +191,29 @@ class TaskInvokesCommandTests(SimpleTestCase):
         ):
             with self.assertRaises(RuntimeError):
                 tasks.drain_notification_outbox()
+
+
+class DrainTaskBacklogAlertTests(SimpleTestCase):
+    def test_the_drain_task_checks_the_backlog_after_draining(self):
+        # S3: the worker tick is the alert surface now that /health/ is
+        # side-effect-free; the recorded-capture drain is the precedent.
+        order = []
+
+        def drain(*args, **kwargs):
+            order.append("drain")
+
+        def check():
+            order.append("check")
+            return False
+
+        with mock.patch.object(tasks, "call_command", side_effect=drain) as command:
+            with mock.patch.object(
+                alerts, "check_notification_backlog", side_effect=check
+            ) as check_mock:
+                tasks.drain_notification_outbox()
+        command.assert_called_once_with("drain_notification_outbox", verbosity=0)
+        check_mock.assert_called_once_with()
+        self.assertEqual(order, ["drain", "check"])
 
 
 class EagerDispatchTests(SimpleTestCase):

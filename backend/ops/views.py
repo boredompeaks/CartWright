@@ -16,7 +16,6 @@ from config.openapi import ERROR_ENVELOPE_REF
 from orders.models import Order
 from products.models import StockMovement
 
-from . import alerts
 from .alerts import check_payment_failure_spike
 from .models import SiteSettings
 from .services import (
@@ -69,19 +68,13 @@ def _public_health(health):
 
 
 def health(request):
-    """Public health endpoint: deploy-relevant checks only, no network calls; 200 ok / 503 degraded is the contract release waiters poll."""
+    """Public health endpoint: deploy-relevant checks only, no network calls; 200 ok / 503 degraded is the contract release waiters poll.
+
+    Deliberately side-effect-free: alerting for a degraded pipeline runs from
+    the worker tick (``common.tasks.drain_notification_outbox``), never from a
+    probe that may be polled by every release waiter and blackbox check.
+    """
     health = get_health()
-    # Integration-outage alert beside the existing detection; log-only
-    # dispatch cannot alter the response.
-    if health["status"] != "ok":
-        # Best-effort detail: render whatever keys are present rather than
-        # assuming `checks`, so an alert never 500s the probe that tripped it.
-        # The full payload is deliberate: the mailbox is the staff surface.
-        checks = health.get("checks") or {}
-        checks_text = " ".join(f"{key}={value}" for key, value in checks.items())
-        alerts.notify_integration_outage(
-            f"status={health.get('status')} {checks_text}".rstrip()
-        )
     return JsonResponse(
         _public_health(health), status=200 if health["status"] == "ok" else 503
     )
