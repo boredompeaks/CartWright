@@ -62,7 +62,9 @@ FULFILMENT_QUEUE_STATUSES = tuple(ADMIN_FULFILMENT_NEXT)
 TRANSITION_PRECONDITIONS: dict[str, list[Callable[["Order"], list[str]]]] = {}
 
 
-def register_transition_preconditions(status, *checks):
+def register_transition_preconditions(
+    status: str, *checks: Callable[["Order"], list[str]]
+) -> None:
     """Attach precondition callables to a status.
 
     Appending, not replacing, is deliberate: the built-ins and the shipment
@@ -70,12 +72,12 @@ def register_transition_preconditions(status, *checks):
     TRANSITION_PRECONDITIONS.setdefault(status, []).extend(checks)
 
 
-def precondition_failures(order, new_status):
+def precondition_failures(order: "Order", new_status: str) -> list[str]:
     """Every unmet-precondition reason for moving ``order`` to ``new_status``.
 
     Writers call this beside transition_allowed: the machine gate says the edge
     exists, this says the row qualifies. Empty list = clear to proceed."""
-    failures = []
+    failures: list[str] = []
     for check in TRANSITION_PRECONDITIONS.get(new_status, ()):
         failures.extend(check(order) or [])
     return failures
@@ -250,7 +252,7 @@ def fulfilment_for_status(status: str) -> str:
 PAYMENT_CAPTURED = "captured"
 
 
-def _reachable_payment_values(root: str) -> set:
+def _reachable_payment_values(root: str) -> set[str]:
     """Every payment value reachable from ``root`` along declared edges.
 
     Breadth-first over ``PAYMENT_ALLOWED_TRANSITIONS``, so the answer is
@@ -376,8 +378,13 @@ JOINT_GUARD_RULES = {
 
 
 def joint_guard_failures(
-    status, payment_status, fulfilment_status, stored=None, *, held_for_refund=False
-):
+    status: str,
+    payment_status: str,
+    fulfilment_status: str,
+    stored: tuple[str, str, str] | None = None,
+    *,
+    held_for_refund: bool = False,
+) -> list[str]:
     """Every NEW joint-combination reason for proposing this tuple.
 
     Each dimension's edge table says a move is legal on its own; this says the

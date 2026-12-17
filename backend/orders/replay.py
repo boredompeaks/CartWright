@@ -8,6 +8,8 @@ same idempotent handlers, and the same per-event isolation.
 
 import logging
 
+from django.db.models import QuerySet
+
 from .maintenance import maintenance_active
 from .models import PaymentEvent
 from .state import WEBHOOK_EVENT_CAPTURED, WEBHOOK_REFUND_EVENTS
@@ -16,7 +18,7 @@ from .webhooks import replay_recorded_event
 logger = logging.getLogger(__name__)
 
 
-def recorded_capture_events():
+def recorded_capture_events() -> QuerySet[PaymentEvent]:
     """The durable queue: captures recorded but not yet applied or refused."""
     return PaymentEvent.objects.filter(
         event_type=WEBHOOK_EVENT_CAPTURED,
@@ -24,7 +26,7 @@ def recorded_capture_events():
     ).order_by("id")
 
 
-def recorded_refund_events():
+def recorded_refund_events() -> QuerySet[PaymentEvent]:
     """The durable queue: refund deliveries recorded but not booked.
 
     A refund delivery that arrives before its payment is bound cannot find
@@ -38,7 +40,7 @@ def recorded_refund_events():
     ).order_by("id")
 
 
-def replay_recorded_captures(*, respect_maintenance=True):
+def replay_recorded_captures(*, respect_maintenance: bool = True) -> dict[str, int]:
     """Replay one pass of recorded captures; return outcome counts.
 
     ``respect_maintenance`` is the scheduled drain's no-op switch: while the
@@ -74,7 +76,7 @@ def replay_recorded_captures(*, respect_maintenance=True):
     return counts
 
 
-def replay_recorded_refunds():
+def replay_recorded_refunds() -> dict[str, int]:
     """Book one pass of recorded refund deliveries; return pass counts.
 
     Deliberately not maintenance-gated: a refund is money the provider
