@@ -9,13 +9,17 @@ wiring-integrity failure side effects.
 
 import base64
 import json
-from datetime import timedelta
+from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import (
     SimpleTestCase,
     TestCase,
@@ -338,6 +342,27 @@ class PureHelperTests(SimpleTestCase):
             with self.assertRaises((ValueError, TypeError)):
                 ent.load_public_key(bad)
 
+    def test_parse_period_variants_and_errors(self):
+        self.assertEqual(ent.parse_period("2026-12")[0], "2026-12")
+        self.assertEqual(ent.parse_period("2026-12")[2].year, 2027)
+        self.assertEqual(ent.parse_period((2026, 3))[0], "2026-03")
+        self.assertEqual(
+            ent.parse_period(
+                datetime(2026, 5, 9, tzinfo=timezone.get_current_timezone())
+            )[0],
+            "2026-05",
+        )
+
+        self.assertEqual(ent.parse_period(date(2026, 6, 1))[0], "2026-06")
+        for bad in ("2026-13", "nope", (2026, 13), 42):
+            with self.assertRaises(ValueError):
+                ent.parse_period(bad)
+
+    def test_decimal_to_minor_units_clamps_and_rounds(self):
+        self.assertEqual(ent.decimal_to_minor_units(Decimal("-5.00")), 0)
+        self.assertEqual(ent.decimal_to_minor_units(Decimal("1.005")), 101)
+        self.assertEqual(ent.decimal_to_minor_units("2.50"), 250)
+
     def test_compute_deployment_id_nonhex_salt_and_bytes_msg(self):
         digest = ent.compute_deployment_id("not-hex-salt", b"\x01\x02")
         self.assertRegex(digest, r"^[0-9a-f]{64}$")
@@ -597,6 +622,367 @@ class RestackS2APolicyTests(LicenseOverrideMixin, TestCase):
         self.assertEqual(proc.stdout.strip().splitlines()[-1], raw)
 
 
+class CurrencyRateCommandTests(TestCase):
+    URL = "https://rates.example/v1/latest"
+
+    def _response(self, payload):
+        body = json.dumps(payload).encode()
+
+        def iter_content(chunk_size=None):
+            return iter([body])
+
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            iter_content=iter_content,
+            close=lambda: None,
+            json=lambda: payload,
+        )
+
+    def _run(self, payload):
+        from ops.management.commands import refresh_currency_rates as refresh
+
+        with mock.patch.object(
+            refresh.requests, "get", return_value=self._response(payload)
+        ) as get:
+            call_command("refresh_currency_rates", url=self.URL)
+        return get
+
+    def test_refresh_writes_rate_with_source_and_timestamp(self):
+        from ops.models import CurrencyRate
+
+        as_of = timezone.now().replace(microsecond=0)
+        get = self._run(
+            {
+                "base": "INR",
+                "as_of": as_of.isoformat(),
+                "rates": {"INR": 1, "USD": "83.25"},
+            }
+        )
+        get.assert_called_once()
+        row = CurrencyRate.objects.get(currency="USD")
+        self.assertEqual(row.rate_to_inr, Decimal("83.25"))
+        self.assertEqual(row.source, self.URL)
+        self.assertEqual(row.as_of, as_of)
+
+    def test_bad_payload_writes_nothing(self):
+        from ops.models import CurrencyRate
+
+        payloads = (
+            {"base": "USD", "as_of": "2026-12-16T00:00:00Z", "rates": {"USD": 83}},
+            {"base": "INR", "rates": {"USD": 83}},
+            {"base": "INR", "as_of": "2026-12-16T00:00:00Z", "rates": {"USD": 0}},
+            {"base": "INR", "as_of": "2026-12-16T00:00:00Z", "rates": {"USD": -1}},
+            {"base": "INR", "as_of": "2026-12-16T00:00:00Z", "rates": {"USD": "abc"}},
+            {"base": "INR", "as_of": "2026-12-16T00:00:00Z", "rates": {}},
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                with self.assertRaises(CommandError):
+                    self._run(payload)
+                self.assertFalse(CurrencyRate.objects.exists())
+
+    def test_oversized_source_body_is_refused_before_parsing(self):
+        # PR332: the source body is streamed with a hard byte cap, never read
+        # whole into memory. A response that has already exceeded the cap is
+        # refused even though its json() would parse.
+        from ops.management.commands import refresh_currency_rates as refresh
+        from ops.models import CurrencyRate
+
+        class HugeResponse:
+            def __init__(self):
+                self.json_called = False
+
+            def raise_for_status(self):
+                pass
+
+            def iter_content(self, chunk_size=8192):
+                # Two megabytes: well past any sane cap for a handful of quotes.
+                remaining = 2 * 1024 * 1024
+                while remaining > 0:
+                    chunk = b"x" * min(chunk_size, remaining)
+                    remaining -= len(chunk)
+                    yield chunk
+
+            def json(self):
+                self.json_called = True
+                return {
+                    "base": "INR",
+                    "as_of": "2026-12-16T00:00:00Z",
+                    "rates": {"USD": 83},
+                }
+
+            def close(self):
+                pass
+
+        huge = HugeResponse()
+        with mock.patch.object(refresh.requests, "get", return_value=huge):
+            with self.assertRaises(CommandError):
+                call_command("refresh_currency_rates", url=self.URL)
+        self.assertFalse(huge.json_called)
+        self.assertFalse(CurrencyRate.objects.exists())
+
+    def test_unstorable_later_rate_leaves_every_row_untouched(self):
+        # PR332: a payload that is valid until one rate overflows the column
+        # must not leave a mix of old and new quotes behind.
+        from ops.models import CurrencyRate
+
+        existing = CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("83.25"),
+            as_of=timezone.now(),
+            source="old",
+        )
+        payload = {
+            "base": "INR",
+            "as_of": "2026-12-16T00:00:00Z",
+            "rates": {"EUR": "90.10", "USD": "10000000000"},
+        }
+        with self.assertRaises(CommandError):
+            self._run(payload)
+        existing.refresh_from_db()
+        self.assertEqual(existing.rate_to_inr, Decimal("83.25"))
+        self.assertEqual(existing.source, "old")
+        self.assertFalse(CurrencyRate.objects.filter(currency="EUR").exists())
+
+    def test_unusable_source_timestamps_never_overwrite_live_rates(self):
+        # #336 thread: a stale or far-future batch must be refused before any
+        # write - the reader would reject the replacement and metering would
+        # be left with no usable quote.
+        from ops.currency import rate_to_inr
+        from ops.models import CurrencyRate
+
+        existing = CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("83.25"),
+            as_of=timezone.now(),
+            source="old",
+        )
+        stamps = {
+            "stale": (timezone.now() - timedelta(days=2)).isoformat(),
+            "future": (timezone.now() + timedelta(days=365)).isoformat(),
+        }
+        for label, as_of in stamps.items():
+            with self.subTest(label):
+                with self.assertRaises(CommandError):
+                    self._run(
+                        {
+                            "base": "INR",
+                            "as_of": as_of,
+                            "rates": {"USD": "84.00"},
+                        }
+                    )
+                existing.refresh_from_db()
+                self.assertEqual(existing.rate_to_inr, Decimal("83.25"))
+                self.assertEqual(rate_to_inr("USD"), Decimal("83.25"))
+
+    def test_plain_http_remote_source_is_refused(self):
+        # #336 thread: quotes fetched over cleartext HTTP are tamperable by an
+        # on-path party; a remote feed must be HTTPS. Loopback stays allowed
+        # for local development.
+        from ops.management.commands import refresh_currency_rates as refresh
+
+        with mock.patch.object(refresh.requests, "get") as get:
+            with self.assertRaises(CommandError):
+                call_command("refresh_currency_rates", url="http://rates.example/v1")
+        get.assert_not_called()
+        payload = {
+            "base": "INR",
+            "as_of": timezone.now().isoformat(),
+            "rates": {"USD": "83.25"},
+        }
+        with mock.patch.object(
+            refresh.requests, "get", return_value=self._response(payload)
+        ) as get:
+            call_command("refresh_currency_rates", url="http://127.0.0.1:8000/rates")
+        get.assert_called_once()
+
+    def test_unconfigured_source_is_a_command_error(self):
+        with override_settings(CURRENCY_RATE_SOURCE_URL=""):
+            with self.assertRaises(CommandError):
+                call_command("refresh_currency_rates")
+
+
+class RestackS2BMeteringTests(TestCase):
+    """DRM policy: one currency-independent limit, live rates only, and
+    "completed orders" is the grant text."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+
+        from ops.models import CurrencyRate
+
+        CurrencyRate.objects.all().delete()
+        self.user = get_user_model().objects.create_user("meter-buyer")
+
+    def _order(self, total, currency="INR", **overrides):
+        from decimal import Decimal
+
+        from orders.models import Order
+
+        fields = {
+            "user": self.user,
+            "full_name": "Meter Buyer",
+            "phone": "1",
+            "address": "a",
+            "city": "c",
+            "state": "s",
+            "pincode": "1",
+            "total_amount": Decimal(str(total)),
+            "currency": currency,
+            "status": "delivered",
+            "fulfilment_status": "fulfilled",
+        }
+        fields.update(overrides)
+        return Order.objects.create(**fields)
+
+    def _window(self):
+        now = timezone.now()
+        return now - timedelta(days=1), now + timedelta(days=1)
+
+    def _limits(self, currency, gmv):
+        return {
+            "currency": currency,
+            "max_monthly_gmv": gmv,
+            "max_monthly_orders": 500,
+            "max_deployments": 1,
+            "max_order_gmv": None,
+        }
+
+    def test_one_threshold_shared_by_inr_and_usd_denominations(self):
+        from decimal import Decimal
+
+        from ops.models import CurrencyRate
+
+        # USD 2,500 at the equivalence rate is INR 2,00,000: the same threshold.
+        CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("80"),
+            as_of=timezone.now(),
+            source="test",
+        )
+        now = timezone.now()
+        at_limit = 20000000
+        for limits in (self._limits("INR", at_limit), self._limits("USD", 250000)):
+            breaches, _warn, _near, config = ent._meter_problems(
+                limits, at_limit, 0, now
+            )
+            self.assertEqual(breaches, [], limits["currency"])
+            self.assertFalse(config, limits["currency"])
+            breaches, _warn, _near, _config = ent._meter_problems(
+                limits, at_limit + 1, 0, now
+            )
+            self.assertEqual(breaches, ["GMV_EXCEEDED"], limits["currency"])
+
+    def test_missing_rate_is_a_config_warning_not_a_breach(self):
+        now = timezone.now()
+        breaches, warnings, _near, config = ent._meter_problems(
+            self._limits("USD", 250000), 10**12, 0, now
+        )
+        self.assertEqual(breaches, [])
+        self.assertTrue(config)
+        self.assertTrue(any("Currency rate unavailable" in w for w in warnings))
+
+    def test_missing_rate_keeps_the_mask_and_marks_config_error(self):
+        from dataclasses import replace
+
+        parsed = replace(ent._free_license(), limits=self._limits("USD", 250000))
+        context = ent.evaluate_entitlement(
+            parsed=parsed, exact_gmv=10**12, exact_orders=0, active_nodes=0
+        )
+        self.assertEqual(context.error_class, ent.ERROR_CONFIG)
+        self.assertEqual(context.feature_mask, ent.FEATURE_ALL)
+        self.assertFalse(context.integrity_failed)
+
+    def test_refunded_order_nets_out_and_is_not_completed(self):
+        self._order("100.00", payment_status="refunded")
+        start, end = self._window()
+        _gmv, orders = ent.compute_monthly_metered(start, end)
+        self.assertEqual(orders, 0)
+
+    def test_non_terminal_order_does_not_count_as_completed(self):
+        self._order("100.00", status="shipped", fulfilment_status="unfulfilled")
+        start, end = self._window()
+        _gmv, orders = ent.compute_monthly_metered(start, end)
+        self.assertEqual(orders, 0)
+
+    def test_expired_past_renewal_grace_degrades_even_without_breaches(self):
+        # Expiry grace is its own window: no breach list may keep the paid
+        # mask alive after the 30 days.
+        now = timezone.now()
+        token = mint_token(
+            iat=int((now - timedelta(days=60)).timestamp()),
+            exp=int((now - timedelta(days=31)).timestamp()),
+        )
+        with override_settings(LICENSE_KEY=token, LICENSE_PUBLIC_KEY=PUB_PEM):
+            context = ent.evaluate_entitlement(
+                parsed=ent.parse_license(),
+                exact_gmv=0,
+                exact_orders=0,
+                active_nodes=0,
+            )
+        self.assertEqual(context.status, ent.STATUS_EXPIRED)
+        self.assertEqual(context.feature_mask, ent.DEGRADED_MASK)
+
+    def test_recurring_breach_starts_a_fresh_grace_window(self):
+        from dataclasses import replace
+
+        from ops.models import DeploymentIdentity
+
+        identity = DeploymentIdentity.load()
+        identity.breach_first_seen = {}
+        identity.save(update_fields=["breach_first_seen", "updated_at"])
+        parsed = replace(ent._free_license(), limits=self._limits("INR", 100))
+
+        first = ent.evaluate_entitlement(
+            parsed=parsed, exact_gmv=1000, exact_orders=0, active_nodes=0
+        )
+        self.assertIn("GMV_EXCEEDED", first.breach_reasons)
+        self.assertTrue(first.feature_mask & ent.FEATURE_EXPORTS)
+        # Age the durable first-seen past the 14-day breach grace.
+        identity.refresh_from_db()
+        past = (timezone.now() - timedelta(days=15)).isoformat()
+        identity.breach_first_seen = dict.fromkeys(identity.breach_first_seen, past)
+        identity.save(update_fields=["breach_first_seen", "updated_at"])
+        self.assertEqual(
+            ent.evaluate_entitlement(
+                parsed=parsed, exact_gmv=1000, exact_orders=0, active_nodes=0
+            ).feature_mask,
+            ent.DEGRADED_MASK,
+        )
+        # A compliant evaluation clears the record...
+        ent.evaluate_entitlement(
+            parsed=parsed, exact_gmv=0, exact_orders=0, active_nodes=0
+        )
+        identity.refresh_from_db()
+        self.assertEqual(identity.breach_first_seen, {})
+        # ...so the next breach gets its own full window.
+        again = ent.evaluate_entitlement(
+            parsed=parsed, exact_gmv=1000, exact_orders=0, active_nodes=0
+        )
+        self.assertIn("GMV_EXCEEDED", again.breach_reasons)
+        self.assertTrue(again.feature_mask & ent.FEATURE_EXPORTS)
+
+    def test_historical_evaluation_reads_but_never_clears_the_live_record(self):
+        from dataclasses import replace
+
+        from ops.models import DeploymentIdentity
+
+        identity = DeploymentIdentity.load()
+        stamp = (timezone.now() - timedelta(days=3)).isoformat()
+        identity.breach_first_seen = {"GMV_EXCEEDED": stamp}
+        identity.save(update_fields=["breach_first_seen", "updated_at"])
+        parsed = replace(ent._free_license(), limits=self._limits("INR", 100))
+        ent.evaluate_entitlement(
+            parsed=parsed,
+            exact_gmv=0,
+            exact_orders=0,
+            active_nodes=0,
+            record_breach_grace=False,
+        )
+        identity.refresh_from_db()
+        self.assertEqual(identity.breach_first_seen, {"GMV_EXCEEDED": stamp})
+
+
 class SeatNoticeTests(LicenseOverrideMixin, TestCase):
     def setUp(self):
         SeatOverageNotice.objects.all().delete()
@@ -670,6 +1056,7 @@ class SeatNoticeTests(LicenseOverrideMixin, TestCase):
     def test_explicit_empty_seat_key_is_missing_not_licence_fallback(self):
         # Simulate a boot where a seat key WAS configured (baselines),
         # then both seat settings are explicitly emptied at runtime.
+        from unittest import mock
 
         notice = make_notice()
         sig = sign_seat_notice(PRIVATE, notice)

@@ -575,6 +575,19 @@ SEAT_NOTICE_PUBLIC_KEY = (
 NODE_HEARTBEAT_FRESH_SECONDS = _env_positive_int("NODE_HEARTBEAT_FRESH_SECONDS", 1800)
 SERVING_NODE_ID = (os.getenv("SERVING_NODE_ID") or "").strip()
 
+# --- Live INR conversion for metering (ops/currency.py) -----------------------
+# GMV is metered in one canonical unit (INR paise), so every non-INR order is
+# converted with a rate stored in ops.CurrencyRate and refreshed by
+# `manage.py refresh_currency_rates` from this source. Unset means the command
+# refuses to run; metering then fails LOUDLY for any non-INR order instead of
+# counting it as zero (never a hardcoded rate table).
+CURRENCY_RATE_SOURCE_URL = (os.getenv("CURRENCY_RATE_SOURCE_URL") or "").strip()
+# A rate older than this is stale and refused by metering. Rates are live
+# market data; a day is the outer bound, not a target.
+CURRENCY_RATE_MAX_AGE_SECONDS = _env_positive_int(
+    "CURRENCY_RATE_MAX_AGE_SECONDS", 24 * 60 * 60
+)
+
 
 # Cadence values are settings so an operator can read them and a test can
 # override them.

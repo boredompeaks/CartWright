@@ -67,11 +67,16 @@ import re
 import socket
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 
 import jwt
 from django.conf import settings
 from django.db import connection, transaction
+from django.db.models import F, OuterRef, Subquery, Sum, Value
+from django.db.models.functions import Coalesce, Greatest
 from django.utils import timezone
+
+from . import currency as fx
 
 logger = logging.getLogger(__name__)
 
@@ -784,6 +789,128 @@ class KpiAndEntitlementContext:
         return mapping[key]
 
 
+def decimal_to_minor_units(value):
+    """Decimal major units -> integer minor units (paise for INR)."""
+    amount = value if isinstance(value, Decimal) else Decimal(str(value))
+    if amount < 0:
+        amount = Decimal("0")
+    return int((amount * 100).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def _period_from_str(period):
+    match = _PERIOD_RE.fullmatch(period.strip())
+    if not match:
+        raise ValueError(f"period must be YYYY-MM, got {period!r}")
+    return int(match.group(1)), int(match.group(2))
+
+
+def _period_from_datetime(value):
+    local = value.astimezone(timezone.get_current_timezone())
+    return local.year, local.month
+
+
+def _period_from_pair(period):
+    year, month = int(period[0]), int(period[1])
+    if not 1 <= month <= 12:
+        raise ValueError(f"period month out of range: {period!r}")
+    return year, month
+
+
+def parse_period(period, now=None):
+    """Return ``(period_str, start_dt, end_dt)`` for a monthly period."""
+    current = _now(now)
+    if period is None:
+        year, month = _period_from_datetime(current)
+    elif isinstance(period, str):
+        year, month = _period_from_str(period)
+    elif isinstance(period, datetime):
+        year, month = _period_from_datetime(period)
+    elif hasattr(period, "year") and hasattr(period, "month"):
+        year, month = int(period.year), int(period.month)
+    elif isinstance(period, (tuple, list)) and len(period) == 2:
+        year, month = _period_from_pair(period)
+    else:
+        raise ValueError(f"unsupported period: {period!r}")
+    tz = timezone.get_current_timezone()
+    start = datetime(year, month, 1, tzinfo=tz)
+    if month == 12:
+        end = datetime(year + 1, 1, 1, tzinfo=tz)
+    else:
+        end = datetime(year, month + 1, 1, tzinfo=tz)
+    return f"{year:04d}-{month:02d}", start, end
+
+
+def _net_paid_orders(queryset):
+    """Per-order net revenue: captured minus PROCESSED refunds, clamped >= 0.
+
+    Identical convention to ``ops.services._net_paid_orders`` (kept local
+    to avoid an import cycle back into services); attribution is by the
+    order's created_at via the caller's window filter.
+    """
+    from orders.models import Refund
+
+    refunded_subquery = (
+        Refund.objects.filter(order=OuterRef("pk"), status=Refund.Status.PROCESSED)
+        .values("order")
+        .annotate(total=Sum("amount"))
+        .values("total")[:1]
+    )
+    return queryset.annotate(
+        _refunded_total=Coalesce(Subquery(refunded_subquery), Decimal("0.00"))
+    ).annotate(
+        _net_revenue=Greatest(
+            F("total_amount") - F("_refunded_total"), Value(Decimal("0.00"))
+        )
+    )
+
+
+def compute_monthly_metered(start, end, *, now=None):
+    """Metered monthly GMV (INR minor units) + paid-order count for a window.
+
+    Every paid order in the window counts exactly once, converted from its own
+    currency to the ONE canonical unit (INR paise) at a live rate
+    (:mod:`ops.currency`); a missing/stale/non-positive rate raises instead of
+    metering zero. Each order contributes its FULL net value under the
+    existing ``_net_paid_orders`` convention (total minus PROCESSED refunds,
+    clamped >= 0): ``max_order_gmv`` stays in the licence claim contract but
+    never clamps what is metered (owner ruling, PR332) - a per-order cap hid
+    real monthly GMV from the monthly cap.
+    """
+    from orders.models import Order
+
+    default_currency = getattr(settings, "DEFAULT_CURRENCY", "INR")
+    queryset = _net_paid_orders(
+        Order.objects.filter(
+            status__in=REVENUE_STATUSES,
+            created_at__gte=start,
+            created_at__lt=end,
+        )
+    )
+    total = 0
+    orders = 0
+    rows = queryset.values_list(
+        "currency",
+        "_net_revenue",
+        "_refunded_total",
+        "status",
+        "fulfilment_status",
+        "payment_status",
+    )
+    for currency, value, refunded, status, fulfilment, payment_status in rows:
+        net = value or Decimal("0.00")
+        total += fx.to_inr_minor(net, currency or default_currency, now=now)
+        # "Completed orders" is the grant text: a terminal fulfilled (or the
+        # legacy delivered) order, counted once. A refunded order nets out of
+        # GMV and no longer counts as completed.
+        completed = fulfilment == "fulfilled" or status == "delivered"
+        fully_refunded = payment_status == "refunded" or (
+            refunded and net <= 0
+        )
+        if completed and not fully_refunded:
+            orders += 1
+    return total, orders
+
+
 def _deployment_identity():
     from ops.models import DeploymentIdentity
 
@@ -1174,3 +1301,234 @@ def get_cached_seat_overage_notice(now=None):
     if verified is None:
         return None
     return verified
+
+
+def _near_limit(value, limit):
+    return limit is not None and limit > 0 and value * 10 >= limit * 9
+
+
+def _meter_problems(limits, exact_gmv, exact_orders, now):
+    """(breaches, warnings, near_cap, config_error) in INR minor units."""
+    breaches = []
+    warnings = []
+    near_cap = False
+    config_error = False
+    gmv_limit = limits.get("max_monthly_gmv")
+    if gmv_limit is not None:
+        # Metered GMV is canonical INR minor units; a cap quoted in the
+        # licence currency is converted at the same live rate for EQUIVALENCE
+        # only - FX never creates a second limit. An unusable quote is a
+        # configuration warning, never a breach, a zero meter or a downgrade.
+        try:
+            gmv_limit = fx.minor_to_inr_minor(
+                gmv_limit, limits.get("currency") or fx.INR, now=now
+            )
+        except Exception as exc:
+            logger.warning("GMV cap not evaluated: unusable currency rate: %s", exc)
+            warnings.append(
+                f"Currency rate unavailable; GMV limit not evaluated: {exc}"
+            )
+            gmv_limit = None
+            config_error = True
+    if gmv_limit is not None and exact_gmv > gmv_limit:
+        breaches.append(BREACH_GMV)
+    elif _near_limit(exact_gmv, gmv_limit):
+        near_cap = True
+        warnings.append("Monthly GMV is at or above 90% of the cap.")
+
+    orders_limit = limits.get("max_monthly_orders")
+    if orders_limit is not None and exact_orders > orders_limit:
+        breaches.append(BREACH_ORDERS)
+    elif _near_limit(exact_orders, orders_limit):
+        near_cap = True
+        warnings.append("Monthly orders are at or above 90% of the cap.")
+    return breaches, warnings, near_cap, config_error
+
+
+def _seat_over(seat_notice, parsed, deployments_limit):
+    """Commercial seat/deployment breach from a verified signed notice.
+
+    Seats are human user PKs and deployments are installations with
+    continuity: a notice only breaches when the *human* seat count truly
+    exceeds the allowed count on the notice. Non-production never counts.
+    """
+    if not counts_for_production_cap():
+        return False
+    if not (
+        seat_notice
+        and seat_notice.get("over_cap") is True
+        and seat_notice.get("lic_id") == parsed.lic_id
+        and parsed.tier != "studio"
+        and deployments_limit is not None
+    ):
+        return False
+    allowed = seat_notice.get("allowed")
+    if isinstance(allowed, int) and allowed >= 0:
+        return human_seat_count() > allowed
+    return True
+
+
+def _entitlement_status(parsed, breaches):
+    if parsed.is_expired:
+        return STATUS_EXPIRED
+    if BREACH_MULTI_DEPLOYMENT in breaches:
+        return STATUS_BREACH_SEAT_CAP
+    if breaches:
+        return STATUS_BREACH_FREE_CAP
+    return STATUS_COMPLIANT
+
+
+def _renewal_grace(parsed, current):
+    """(in_grace, warning) for an expired or expiring token."""
+    if parsed.is_expired:
+        in_grace = False
+        if parsed.exp is not None:
+            grace_end = datetime.fromtimestamp(
+                parsed.exp, tz=current.tzinfo
+            ) + timedelta(days=RENEWAL_GRACE_DAYS)
+            in_grace = current <= grace_end
+        if in_grace:
+            return True, "License expired; renewal grace preserves paid features."
+        return False, "License expired; renew to restore paid features."
+    if parsed.exp is not None:
+        expires = datetime.fromtimestamp(parsed.exp, tz=current.tzinfo)
+        if expires - current <= timedelta(days=EXPIRY_NOTICE_DAYS):
+            return False, "License renewal is due within 30 days."
+    return False, ""
+
+
+def _breach_grace(reasons, current, *, grace_days, record=True):
+    """Durable first-seen per breach reason; True while inside the grace.
+
+    A restart never resets the window, and a compliant evaluation clears the
+    stored reasons so a later breach starts a fresh window. Historical
+    period reports pass ``record=False``: they must read the live record
+    without clearing or aging it. If the store is unreadable the caller
+    fails open (grace) rather than degrading a merchant on a storage error.
+    """
+    reasons = sorted(set(reasons))
+    if not reasons:
+        if record:
+            try:
+                identity = _deployment_identity()
+                if identity.breach_first_seen:
+                    identity.breach_first_seen = {}
+                    identity.save(
+                        update_fields=["breach_first_seen", "updated_at"]
+                    )
+            except Exception:
+                logger.debug("breach grace could not be cleared", exc_info=True)
+        return True
+    try:
+        identity = _deployment_identity()
+        stored = dict(identity.breach_first_seen or {})
+    except Exception:
+        return True
+    now_iso = current.isoformat()
+    current_map = {reason: stored.get(reason) or now_iso for reason in reasons}
+    if current_map != stored and record:
+        try:
+            identity.breach_first_seen = current_map
+            identity.save(update_fields=["breach_first_seen", "updated_at"])
+        except Exception:
+            logger.debug("breach grace could not be stored", exc_info=True)
+    try:
+        earliest = min(datetime.fromisoformat(v) for v in current_map.values())
+    except Exception:
+        return True
+    return current <= earliest + timedelta(days=grace_days)
+
+
+def _mask_for(status, in_grace, integrity_failed):
+    """Subtractive only: convenience bits may clear; RBAC (0x04) never does.
+
+    A config error never reaches here with a downgrade (the safe builder keeps
+    the last-known-good mask). Integrity failure and breach-after-grace degrade
+    to :data:`DEGRADED_MASK` (core + reserved 0x04), never to RBAC removal.
+    """
+    if integrity_failed:
+        return DEGRADED_MASK
+    if status == STATUS_COMPLIANT or in_grace:
+        return FEATURE_ALL
+    return DEGRADED_MASK
+
+
+def evaluate_entitlement(
+    *,
+    parsed,
+    exact_gmv,
+    exact_orders,
+    active_nodes,
+    seat_notice=None,
+    now=None,
+    integrity_failed=False,
+    record_breach_grace=True,
+):
+    current = _effective_now(now)
+    limits = dict(parsed.limits)
+    breaches, warnings, near_cap, config_error = _meter_problems(
+        limits, exact_gmv, exact_orders, current
+    )
+    # The local serving-node count is a telemetry metric only — a single
+    # stack's workers/restarts must never self-breach, and unlimited
+    # (null-cap) tiers never seat-breach.
+    if (
+        _seat_over(seat_notice, parsed, limits.get("max_deployments"))
+        and BREACH_MULTI_DEPLOYMENT not in breaches
+    ):
+        breaches.append(BREACH_MULTI_DEPLOYMENT)
+    status = _entitlement_status(parsed, breaches)
+    renewal_grace, grace_warning = _renewal_grace(parsed, current)
+    if grace_warning:
+        warnings.append(grace_warning)
+    grace_days = (
+        SEAT_OVERAGE_GRACE_DAYS
+        if BREACH_MULTI_DEPLOYMENT in breaches
+        else FREE_OVERLIMIT_GRACE_DAYS
+    )
+    # Always reconcile the durable record: an empty breach list is a
+    # compliant evaluation that clears it, so a recurring breach gets a
+    # fresh window instead of inheriting an old deadline. Historical
+    # period reports pass record=False and only read it.
+    breach_grace = _breach_grace(
+        breaches, current, grace_days=grace_days, record=record_breach_grace
+    )
+    if breaches and not breach_grace:
+        warnings.append(
+            "The over-limit grace period has ended; convenience "
+            "features are degraded. Commerce, money and staff "
+            "management remain available."
+        )
+    # Expiry grace is its own window: a separate breach grace never extends
+    # the paid mask past the 30-day expiry grace.
+    in_grace = renewal_grace if parsed.is_expired else (renewal_grace or breach_grace)
+    if integrity_failed:
+        error_class = ERROR_INTEGRITY
+    elif config_error:
+        error_class = ERROR_CONFIG
+    elif clock_skew_detected(now):
+        error_class = ERROR_CLOCK_SKEW
+    elif parsed.is_expired:
+        error_class = ERROR_EXPIRED
+    elif BREACH_MULTI_DEPLOYMENT in breaches:
+        error_class = ERROR_OVER_SEAT_COMMERCIAL
+    elif breaches:
+        error_class = ERROR_OVER_LIMIT_FREE
+    elif parsed.error_class in (ERROR_MISSING_LICENSE, ERROR_INVALID_TOKEN):
+        error_class = parsed.error_class
+    else:
+        error_class = ERROR_COMPLIANT
+    return EntitlementContext(
+        lic_id=parsed.lic_id,
+        tier=parsed.tier,
+        status=status,
+        breach_reasons=breaches,
+        feature_mask=_mask_for(status, in_grace, integrity_failed),
+        warning=bool(near_cap or warnings),
+        near_cap=near_cap,
+        limits=limits,
+        strict_privacy=parsed.strict_privacy,
+        warnings=warnings,
+        integrity_failed=integrity_failed,
+        error_class=error_class,
+    )
