@@ -736,6 +736,14 @@ class _ExpiredRowChanged(Exception):
     """The expired row moved between provider verification and recovery."""
 
 
+class _EchoNotAdoptable(Exception):
+    """The echo candidate cannot be proven to belong to the expired attempt.
+
+    Raised under the order lock: the echo vanished, or another attempt could
+    have issued it. The caller reopens under the row-derived key instead.
+    """
+
+
 def _echo_candidate(order, expired):
     """The keyless PROCESSED webhook echo a lost response may have left.
 
@@ -788,13 +796,27 @@ def _raise_if_settle_overdrawn(receipt):
 
 
 def _recover_and_settle(
-    *, expired, order, echo_pk, gateway_refund_id, request, source, on_settled
+    *,
+    expired,
+    order,
+    echo_pk,
+    gateway_refund_id,
+    request,
+    source,
+    on_settled,
+    echo_owned_by_note=False,
 ):
     """Coalesce a verified echo and settle the attempt in one transaction.
 
     A crash or deadlock anywhere rolls the echo delete back, so the
     PROCESSED ledger row accounting for moved money can never vanish
     alone; the order lock is taken first (reserve_refund's lock order).
+
+    The echo ownership decision is re-made HERE, under that lock: the
+    candidate was read before the provider call, so it may have been
+    coalesced away or another attempt may have since become its plausible
+    owner. A vanished or unowned echo raises :class:`_EchoNotAdoptable`
+    before any write, and the caller reopens under the row-derived key.
     """
 
     def _once():
@@ -802,6 +824,13 @@ def _recover_and_settle(
             locked_order = Order.objects.select_for_update().get(pk=order.pk)
             expired.refresh_from_db()
             if echo_pk is not None:
+                echo = Refund.objects.select_for_update().filter(pk=echo_pk).first()
+                if echo is None:
+                    raise _EchoNotAdoptable("the echo row vanished")
+                if not echo_owned_by_note and _echo_may_belong_to_another(
+                    locked_order, echo, exclude_pk=expired.pk
+                ):
+                    raise _EchoNotAdoptable("another attempt could have issued it")
                 logger.info(
                     "Refund %s recovery coalescing webhook echo %s "
                     "(gateway %s) onto the expired attempt.",
@@ -931,28 +960,6 @@ def _verify_expired_reopen(
         raise RefundGatewayError(f"{type(exc).__name__}: {exc}") from exc
 
     gateway_refund_id = record.id or expired.gateway_refund_id or echo_gateway_id
-    if echo_gateway_id is not None and not _record_is_owned_by(record, expired):
-        # task: PR299-r5-ownership -- the echo candidate was matched on amount
-        # and window only. The provider record's attempt note is the exact
-        # ownership proof; without it, an echo another attempt could have
-        # produced must not be adopted: this row would settle with that
-        # attempt's money and the held intent would read PROCESSED without
-        # ever paying its own remainder. Ignore the echo; the reopen rides
-        # the row-derived idempotency key, which the provider dedupes if this
-        # attempt already paid.
-        echo = Refund.objects.filter(pk=echo_pk).first()
-        if echo is not None and _echo_may_belong_to_another(
-            order, echo, exclude_pk=expired.pk
-        ):
-            logger.info(
-                "Refund %s (order %s): echo %s cannot be attributed to this "
-                "attempt (note %r); reopening under the row-derived key.",
-                expired.pk,
-                order.pk,
-                echo_gateway_id,
-                _record_attempt_note(record),
-            )
-            return None, True
     try:
         clean = (
             bool(gateway_refund_id)
@@ -984,6 +991,12 @@ def _verify_expired_reopen(
                 expired=expired,
                 order=order,
                 echo_pk=echo_pk,
+                # The provider record's attempt note is the exact ownership
+                # proof; without it the echo is adopted only when no other
+                # attempt could have issued it (decided under the order lock).
+                echo_owned_by_note=(
+                    echo_gateway_id is not None and _record_is_owned_by(record, expired)
+                ),
                 gateway_refund_id=gateway_refund_id,
                 request=request,
                 source=source,
@@ -993,6 +1006,22 @@ def _verify_expired_reopen(
             detail = "the expired row changed concurrently during verification"
             _audit_expired_reopen_blocked(request, expired, order, detail, source)
             raise RefundGatewayError(detail) from None
+        except _EchoNotAdoptable as exc:
+            # task: PR299-r5-ownership -- the echo is not this attempt's (or is
+            # gone): adopting it would settle this row with another attempt's
+            # money and mark the held intent PROCESSED without paying its own
+            # remainder. Reopen under the row-derived key, which the provider
+            # dedupes if this attempt already paid.
+            logger.info(
+                "Refund %s (order %s): echo %s cannot be attributed to this "
+                "attempt (%s; note %r); reopening under the row-derived key.",
+                expired.pk,
+                order.pk,
+                echo_gateway_id,
+                exc,
+                _record_attempt_note(record),
+            )
+            return None, True
         return receipt, True
 
     # Exists at the provider but not cleanly settleable from this fetch
@@ -1052,20 +1081,27 @@ def _record_is_owned_by(record, refund):
 def _echo_may_belong_to_another(order, echo, *, exclude_pk):
     """True when another attempt on ``order`` could be the refund ``echo`` names.
 
-    Without the provider's attempt note the echo is only a candidate; a
-    PENDING row that committed a gateway call of the same amount before the
-    echo landed is a plausible owner, so the echo must not be attributed to
-    the expired row.
+    Any attempt that committed a gateway call may own it - not only a live
+    PENDING row: a FAILED ``reconcile_required`` attempt (swept) may have
+    moved money exactly like a pending call, and its echo must not be
+    credited to a different row. Rows with a known gateway id are decided by
+    that id; the rest use amount plus the committed attempt time. A PROCESSED
+    row settled under a different id cannot own the echo.
     """
     others = (
-        Refund.objects.filter(order=order, status=Refund.Status.PENDING)
-        .exclude(pk=exclude_pk)
+        Refund.objects.filter(order=order)
+        .exclude(pk__in=[exclude_pk, echo.pk])
+        .filter(
+            Q(gateway_refund_id__isnull=False) | Q(gateway_attempted_at__isnull=False)
+        )
         .order_by("pk")
     )
     for other in others:
         if other.gateway_refund_id:
             if other.gateway_refund_id == echo.gateway_refund_id:
                 return True
+            continue
+        if other.status == Refund.Status.PROCESSED:
             continue
         if other.gateway_attempted_at is None:
             continue

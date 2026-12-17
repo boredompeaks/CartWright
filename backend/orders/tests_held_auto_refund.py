@@ -2208,6 +2208,84 @@ class ClampPairingTests(WebhookTestCase):
         self.assertEqual(CountingAdapter.create_calls(), [])
         self.assertFalse(Refund.objects.filter(pk=echo.pk).exists())
 
+    def test_expired_held_intent_does_not_adopt_a_swept_staff_echo(self):
+        # r6 finding A: once the real sweep marks the staff attempt FAILED
+        # reconcile_required, it must still count as a possible echo owner -
+        # a FAILED attempt with gateway evidence may have moved money too.
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        order, held, staff, echo = self._lapsed_held_and_staff_with_echo()
+        Refund.objects.filter(pk__in=[held.pk, staff.pk]).update(
+            reserved_until=timezone.now() - timedelta(seconds=1)
+        )
+        call_command("sweep_refund_reservations", stdout=StringIO())
+        staff.refresh_from_db()
+        self.assertEqual(staff.status, Refund.Status.FAILED)
+        self.assertEqual(staff.failure_code, Refund.FailureCode.RECONCILE_REQUIRED)
+
+        CountingAdapter.reset()
+        CountingAdapter.fetch_record = RefundRecord(
+            id="rfnd_STAFF",
+            payment_id="pay_TEST9",
+            amount_minor=60025,
+            currency="INR",
+            status="processed",
+            raw={},
+        )
+        with override_settings(
+            PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER,
+            PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
+        ):
+            execute_held_capture_refund(order.pk, "pay_TEST9")
+
+        held.refresh_from_db()
+        self.assertEqual(held.status, Refund.Status.FAILED)
+        self.assertIsNone(held.gateway_refund_id)
+        self.assertTrue(Refund.objects.filter(pk=echo.pk).exists())
+        self.assertEqual(CountingAdapter.create_calls(), [])
+
+    def test_echo_vanishing_between_candidate_and_guard_is_not_adopted(self):
+        # r6 finding B: a concurrent coalescer can delete the echo after
+        # _echo_candidate read it and before the ownership check re-reads it.
+        # The check runs under the order lock with the echo locked, and a
+        # vanished echo is never adoptable.
+        from orders import held_auto_refund as held_module
+
+        order, held, staff, echo = self._lapsed_held_and_staff_with_echo()
+        Refund.objects.filter(pk__in=[held.pk, staff.pk]).update(
+            reserved_until=timezone.now() - timedelta(seconds=1)
+        )
+        CountingAdapter.reset()
+
+        def fetch_and_consume(_adapter, payment_id, refund_id):
+            # The racing coalescer's delete lands between the candidate read
+            # and the guard.
+            Refund.objects.filter(pk=echo.pk).delete()
+            return RefundRecord(
+                id="rfnd_STAFF",
+                payment_id="pay_TEST9",
+                amount_minor=60025,
+                currency="INR",
+                status="processed",
+                raw={},
+            )
+
+        with patch.object(CountingAdapter, "fetch_refund", fetch_and_consume):
+            with override_settings(
+                PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER,
+                PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
+            ):
+                with patch.object(held_module, "_enqueue"):
+                    reconcile_held_capture_refunds()
+                execute_held_capture_refund(order.pk, "pay_TEST9")
+
+        held.refresh_from_db()
+        self.assertEqual(held.status, Refund.Status.FAILED)
+        self.assertIsNone(held.gateway_refund_id)
+        self.assertFalse(Refund.objects.filter(pk=echo.pk).exists())
+
 
 @tag("orders")
 @override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
