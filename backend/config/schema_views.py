@@ -29,6 +29,7 @@ from urllib.parse import quote
 
 from django.http import HttpResponse, JsonResponse
 from django.utils import translation
+from django.utils.html import escape
 from drf_spectacular.views import (
     SpectacularAPIView,
     SpectacularRedocView,
@@ -123,7 +124,9 @@ def _error_page(request, status):
     if status == 401:
         title = "401 Unauthorized"
         message = "Authentication is required to view the API documentation."
-        next_url = quote(request.get_full_path())
+        # URL-encode for the next= parameter, then HTML-escape for the
+        # attribute: the request path/query is caller-controlled.
+        next_url = escape(quote(request.get_full_path()))
         action = f'<p><a href="/admin/login/?next={next_url}">Log in</a></p>'
     else:
         title = f"{status} Forbidden"

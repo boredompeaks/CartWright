@@ -237,6 +237,17 @@ class OpenApiAuthErrorTests(ApiTestCase):
                     )
                     self.assertEqual(res.status_code, 401, res.content[:300])
 
+    def test_html_auth_failure_links_to_login_without_reflecting_raw_query(self):
+        client = self.fresh_client()
+        res = client.get(
+            SWAGGER_URL + '?next="><script>alert(1)</script>',
+            HTTP_AUTHORIZATION="Bearer not-a-jwt",
+            HTTP_ACCEPT="text/html",
+        )
+        self.assertEqual(res.status_code, 401, res.content[:300])
+        self.assertIn(b"/admin/login/?next=", res.content)
+        self.assertNotIn(b"<script>", res.content)
+
     def test_json_accept_auth_failure_carries_the_json_envelope_and_challenge(self):
         client = self.fresh_client()
         for url in (SWAGGER_URL, REDOC_URL):
