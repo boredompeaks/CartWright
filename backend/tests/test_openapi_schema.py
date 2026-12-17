@@ -64,7 +64,7 @@ from unittest import mock
 
 import yaml
 from django.conf import settings
-from django.test import SimpleTestCase
+from django.test import RequestFactory, SimpleTestCase
 from drf_spectacular.generators import SchemaGenerator
 
 import config.settings as config_settings
@@ -123,7 +123,29 @@ class _InlineTagCollector(HTMLParser):
                 self.asset_urls.append(parsed[key])
 
 
-class OpenApiAccessTests(ApiTestCase):
+class _SchemaCacheIsolatedTestCase(ApiTestCase):
+    """Reset the process-wide schema cache around every test.
+
+    ``CachedSchemaAPIView._schema_cache`` outlives the per-test database
+    rollback, and sqlite reuses rolled-back primary keys, so a later test's
+    user fingerprint can collide with an earlier test's entry and be served
+    a cached document (observed as 0 generations where 1 is expected).
+    Clearing on both sides keeps every test order isolated on either
+    backend.
+    """
+
+    def _pre_setup(self):
+        super()._pre_setup()
+        CachedSchemaAPIView._schema_cache.clear()
+
+    def _post_teardown(self):
+        try:
+            CachedSchemaAPIView._schema_cache.clear()
+        finally:
+            super()._post_teardown()
+
+
+class OpenApiAccessTests(_SchemaCacheIsolatedTestCase):
     def setUp(self):
         self.staff = self.make_staff("openapi-staff")
         self.buyer = self.make_user("openapi-buyer")
@@ -211,7 +233,7 @@ class OpenApiAccessTests(ApiTestCase):
         self.assertIn(b"disableSearch", res.content)
 
 
-class OpenApiAuthErrorTests(ApiTestCase):
+class OpenApiAuthErrorTests(_SchemaCacheIsolatedTestCase):
     """L1: an auth failure is answered as 401/403 for every Accept header.
 
     The UIs are HTML-only, so DRF's content negotiation runs before
@@ -269,7 +291,7 @@ class OpenApiAuthErrorTests(ApiTestCase):
                 )
 
 
-class OpenApiSchemaCacheTests(ApiTestCase):
+class OpenApiSchemaCacheTests(_SchemaCacheIsolatedTestCase):
     """A2: repeated schema loads reuse one generated document per process."""
 
     def setUp(self):
@@ -278,7 +300,7 @@ class OpenApiSchemaCacheTests(ApiTestCase):
             self.client.login(username="cache-staff", password=TEST_PASSWORD)
         )
 
-    def _count_generator_calls(self, requests):
+    def _count_generator_calls(self, requests, url=SCHEMA_URL):
         real = SchemaGenerator.get_schema
         calls = []
 
@@ -289,9 +311,7 @@ class OpenApiSchemaCacheTests(ApiTestCase):
         responses = []
         with mock.patch.object(SchemaGenerator, "get_schema", counting):
             for _ in range(requests):
-                responses.append(
-                    self.client.get(SCHEMA_URL, HTTP_ACCEPT="application/json")
-                )
+                responses.append(self.client.get(url, HTTP_ACCEPT="application/json"))
         return calls, responses
 
     def test_second_schema_request_does_not_regenerate(self):
@@ -325,8 +345,47 @@ class OpenApiSchemaCacheTests(ApiTestCase):
         calls, _responses = self._count_generator_calls(1)
         self.assertEqual(len(calls), 1, "stale document served after a role change")
 
+    def test_version_and_lang_each_get_a_distinct_cache_entry(self):
+        # ?version= and ?lang= are client-mintable variants: the first
+        # request for a variant must miss the plain entry and a repeat must
+        # hit the variant's own entry, or one variant's document could be
+        # served for another.
+        for query in ("?version=2", "?lang=fr"):
+            with self.subTest(query=query):
+                CachedSchemaAPIView._schema_cache.clear()
+                calls, _responses = self._count_generator_calls(1)
+                self.assertEqual(len(calls), 1)
+                for attempt, expected in ((1, 1), (2, 0)):
+                    calls, responses = self._count_generator_calls(
+                        1, SCHEMA_URL + query
+                    )
+                    self.assertEqual(
+                        len(calls),
+                        expected,
+                        f"{query} attempt {attempt} generated {len(calls)} docs",
+                    )
+                    self.assertEqual(responses[0].status_code, 200)
 
-class OpenApiContentTests(ApiTestCase):
+    def test_version_and_lang_are_read_into_the_cache_key(self):
+        # The request-level test above cannot see the raw ?lang= component:
+        # the generator activates it via translation.override, so the
+        # effective language alone would already split the entries. Pin the
+        # key itself so deleting either component is caught.
+        view = CachedSchemaAPIView()
+        factory = RequestFactory()
+        plain_key = view._schema_cache_key(factory.get(SCHEMA_URL), "")
+        for query in ("?version=2", "?lang=fr"):
+            with self.subTest(query=query):
+                request = factory.get(SCHEMA_URL + query)
+                version = view._get_version_parameter(request) or ""
+                self.assertNotEqual(
+                    view._schema_cache_key(request, version),
+                    plain_key,
+                    f"{query} is not part of the cache key",
+                )
+
+
+class OpenApiContentTests(_SchemaCacheIsolatedTestCase):
     _schema_cache = None
 
     def setUp(self):
@@ -384,7 +443,7 @@ class OpenApiContentTests(ApiTestCase):
         self.assertEqual(properties["details"]["type"], "object")
 
 
-class OpenApiSidecarSurfaceTests(ApiTestCase):
+class OpenApiSidecarSurfaceTests(_SchemaCacheIsolatedTestCase):
     """The UI assets are pinned local files, never a floating CDN dist."""
 
     def setUp(self):
@@ -451,7 +510,7 @@ class RepoVersionStampTests(SimpleTestCase):
                 config_settings._version_from(first, second)
 
 
-class OnlyV1EndpointsHookTests(ApiTestCase):
+class OnlyV1EndpointsHookTests(_SchemaCacheIsolatedTestCase):
     def test_keeps_only_v1_endpoints_from_a_mixed_list(self):
         endpoints = [
             ("/api/products/", None, "GET", None),
