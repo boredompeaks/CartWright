@@ -305,6 +305,17 @@ class SnapshotImmutabilityTests(TaxTestCase):
         line.refresh_from_db()
         self.assertEqual(line.tax_amount, Decimal("76.27"))
 
+    def test_bulk_update_and_delete_are_refused_too(self):
+        self.make_policy()
+        line = self.order().tax_lines.first()
+        line.tax_amount = Decimal("0.00")
+        with self.assertRaises(TypeError):
+            OrderTaxLine.objects.bulk_update([line], ["tax_amount"])
+        with self.assertRaises(TypeError):
+            OrderTaxLine.objects.filter(pk=line.pk).delete()
+        line.refresh_from_db()
+        self.assertEqual(line.tax_amount, Decimal("76.27"))
+
 
 @TAX_ON
 class ReturnTaxTests(TaxTestCase):
