@@ -245,9 +245,11 @@ Before any extension, re-read the fail-open matrix and the non-goals.
 4. Tests: threshold boundary, refund/netting, missing input, grace first-seen.
 
 **New jurisdiction / currency**
-1. Add the currency to the rate source and verify its ISO 4217 exponent in
-   `common.money.currency_exponent`; an unknown exponent is an explicit error,
-   never a silent two-decimal assumption.
+1. Add the currency to the rate source and check that its ISO 4217 code is
+   listed in `CURRENCY_EXPONENTS` (`common.money.currency_exponent`): an
+   unlisted code silently gets the two-decimal default, so a zero- or
+   three-decimal currency must be added explicitly. Only a no-minor-unit code
+   returns `None`, and the conversion raises for that.
 2. Do not add a per-jurisdiction cap table or rate constant. One limit set.
 3. Tests: zero-, two- and three-decimal currencies against the same cap; stale
    and future quotes; no hardcoded rate.

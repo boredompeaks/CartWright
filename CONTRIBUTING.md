@@ -6,6 +6,8 @@ source of truth for the code rules (money, imports, monkey patching, naming,
 comments). Release promotion lives in `RELEASING.md`; this file is how to
 work and submit.
 
+DRM/licensing work: read `backend/docs/drm-guide.md` before touching entitlement, metering, telemetry or the admin guard.
+
 ## Setup
 
 From `backend/` (Python 3.12+ per `pyproject.toml`; CI runs 3.14):
