@@ -18,3 +18,17 @@ def reconcile_payments():
     failing tick stays a failing task rather than a silent clean sweep.
     """
     call_command("reconcile_payments", verbosity=_VERBOSITY)
+
+
+@shared_task(name="ops.tasks.node_heartbeat_sweep")
+def node_heartbeat_sweep():
+    """Prune stale serving-node heartbeats (beat tick, ~15m).
+
+    This worker-side sweep never records a heartbeat for itself: only
+    serving app nodes (web replicas) write ``NodeHeartbeat`` rows, so
+    Celery worker/beat are never counted as extra seats.
+    """
+    from .entitlement import active_node_count, prune_stale_heartbeats
+
+    prune_stale_heartbeats()
+    return active_node_count()

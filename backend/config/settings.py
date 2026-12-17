@@ -544,6 +544,37 @@ CELERY_TASK_DEFAULT_QUEUE = os.getenv("CELERY_TASK_DEFAULT_QUEUE", "cartwright_s
 # off by default.
 CELERY_TASK_ALWAYS_EAGER = _env_bool("CELERY_TASK_ALWAYS_EAGER", False)
 
+# --- Entitlement / telemetry (fused into ops; see ops/entitlement.py) ----------
+# LICENSE_KEY is the paid EdDSA JWT; absent/malformed/badly-signed falls
+# back to the free tier and never errors. The public key is embedded by
+# default (a vendor Ed25519 key) and overridable per deployment; the seat
+# notice key is a DISTINCT key (see the seat block below), never the
+# license key. The telemetry endpoint defaults
+# to the reserved .invalid host, so an unconfigured deployment is silent
+# (air-gap fail-open) rather than phoning a real host.
+LICENSE_KEY = (os.getenv("LICENSE_KEY") or "").strip()
+LICENSE_PUBLIC_KEY = (os.getenv("LICENSE_PUBLIC_KEY") or "").strip() or (
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MCowBQYDK2VwAyEA/xkmznl/2GbtBCJ1N+64N8lhjrHhn+9rjUcedjqKDhU=\n"
+    "-----END PUBLIC KEY-----"
+)
+# Key rotation: a JSON object {kid: {"public_key": ..., "tier": ...}}, parsed
+# by ops.entitlement. Empty keeps the single-key compatibility path above.
+LICENSE_PUBLIC_KEYS = (os.getenv("LICENSE_PUBLIC_KEYS") or "").strip()
+# Seat-notice key is SEPARATE from the license key and kept verbatim:
+# an explicitly configured seat key (either env alias) is stored as-is
+# (never replaced by the license key at import). Empty means "truly
+# unset" at boot; ops.entitlement then uses its distinct embedded
+# fallback seat key. Runtime explicit-empty is integrity failure.
+SEAT_OVERAGE_PUBLIC_KEY = (
+    os.getenv("SEAT_OVERAGE_PUBLIC_KEY") or os.getenv("SEAT_NOTICE_PUBLIC_KEY") or ""
+).strip()
+SEAT_NOTICE_PUBLIC_KEY = (
+    os.getenv("SEAT_NOTICE_PUBLIC_KEY") or os.getenv("SEAT_OVERAGE_PUBLIC_KEY") or ""
+).strip()
+NODE_HEARTBEAT_FRESH_SECONDS = _env_positive_int("NODE_HEARTBEAT_FRESH_SECONDS", 1800)
+SERVING_NODE_ID = (os.getenv("SERVING_NODE_ID") or "").strip()
+
 
 # Cadence values are settings so an operator can read them and a test can
 # override them.
@@ -738,6 +769,18 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
         "schedule": crontab(
             minute="37",
             hour=CELERY_BEAT_PURGE_HOUR,
+            day_of_week="*",
+            day_of_month="*",
+            month_of_year="*",
+        ),
+    },
+    # Serving-node heartbeat sweep (~15m, wall-clock anchored): prunes
+    # stale rows only; the sweep itself never records a seat.
+    "node_heartbeat_sweep": {
+        "task": "ops.tasks.node_heartbeat_sweep",
+        "schedule": crontab(
+            minute="*/15",
+            hour="*",
             day_of_week="*",
             day_of_month="*",
             month_of_year="*",

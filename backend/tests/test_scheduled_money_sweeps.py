@@ -42,6 +42,7 @@ EXPECTED_EXTRA_KEYS = {
     "reconcile_held_capture_refunds",  # task: PR193-delta2 (was delta1 omission)
     "sweep_refund_reservations",
     "purge_payment_events",
+    "node_heartbeat_sweep",  # entitlement: serving-node heartbeat (~15m)
 }
 EXPECTED_EXTRA_TASKS = {
     "drain_recorded_captures": "orders.tasks.drain_recorded_captures",
@@ -49,6 +50,7 @@ EXPECTED_EXTRA_TASKS = {
     "reconcile_held_capture_refunds": "orders.tasks.reconcile_held_capture_refunds",
     "sweep_refund_reservations": "orders.tasks.sweep_refund_reservations",
     "purge_payment_events": "orders.tasks.purge_payment_events",
+    "node_heartbeat_sweep": "ops.tasks.node_heartbeat_sweep",
 }
 
 

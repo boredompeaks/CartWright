@@ -210,6 +210,14 @@ once variant stock becomes enforceable end to end.
   GMV and 100 orders per calendar month; agency/client deployment, hosted or
   multi-tenant SaaS, and production above those limits require a commercial
   license (contact in `LICENSE`).
+  > **Superseded for later versions (historical entry — do not rely on the
+  > limits above).** The grant quoted here is the original 2026-12-12 grant
+  > and remains the record for versions first distributed under it. For
+  > versions first distributed under the subsequently amended `LICENSE`,
+  > the free limits are INR 2,00,000 / 500 completed orders per calendar
+  > month (whichever reached first), one live storefront, plus a
+  > Production-Use metering/telemetry-integrity condition — see `LICENSE`,
+  > `LICENSING.md`, and the Unreleased entry in `CHANGELOG.md`.
 - **Change Date:** four years from each version's first public availability
   under BSL, after which that version is Apache 2.0.
 - **Not OSI open source** until the Change Date. Public messaging must say
