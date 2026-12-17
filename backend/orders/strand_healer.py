@@ -45,7 +45,7 @@ from ops import alerts
 
 from ._deadlock import with_deadlock_retries
 from .maintenance import maintenance_active
-from .models import Order, PaymentEvent
+from .models import Order, PaymentEvent, Refund
 from .provider import (
     ProviderPaymentNotFound,
     ProviderUnavailable,
@@ -441,7 +441,7 @@ def _retry_refused_capture(order, event, summary):
         return
     if _already_refunded(record):
         refunded_minor, _refund_status = _refunded_minor(record)
-        recorded_minor = _recorded_refund_minor(event.gateway_payment_id)
+        recorded_minor = _recorded_refund_minor(order, event.gateway_payment_id)
         # A cancelled order can never be sold, so the held bind is its only
         # disposition - and the bind books every recorded refund under the
         # order lock before the auto-refund hook sizes the remainder. Bind
@@ -653,25 +653,44 @@ def _already_refunded(record):
     )
 
 
-def _recorded_refund_minor(gateway_payment_id):
-    """Sum of bare recorded refund deliveries for a payment, or ``None``.
+def _recorded_refund_minor(order, gateway_payment_id):
+    """Sum of the bare recorded refunds the ledger can actually book, or None.
 
     These are provider refunds the store received but could not book because
-    the payment was never attached to its order. ``None`` means at least one
-    delivery carries no usable amount, so nothing can be proven.
+    the payment was never attached to its order. Both refund event spellings
+    can report one refund, so deliveries are deduped by the provider refund id
+    and a later complete notice fills in a missing amount. ``None`` means some
+    delivery cannot be booked (no id, no amount, oversized id, wrong currency,
+    amount the ledger cannot store): the gateway figure is then unprovable and
+    the caller must fail closed rather than expose a balance it cannot back.
     """
-    total = 0
+    from .recorded_refunds import _store_money
+
+    seen = {}
     events = PaymentEvent.objects.filter(
         event_type__in=WEBHOOK_REFUND_EVENTS,
         gateway_payment_id=gateway_payment_id,
         outcome=PaymentEvent.Outcome.RECORDED,
     ).order_by("id")
     for event in events:
-        amount = _entity(event.payload, "refund").get("amount")
-        if isinstance(amount, bool) or not isinstance(amount, int):
+        entity = _entity(event.payload, "refund")
+        refund_id = str(entity.get("id") or "")
+        amount = entity.get("amount")
+        currency = entity.get("currency")
+        if not refund_id:
             return None
-        total += amount
-    return total
+        if len(refund_id) > Refund._meta.get_field("gateway_refund_id").max_length:
+            return None
+        if currency and currency != order.currency:
+            return None
+        # The reconciler's own storage rule decides bookability; the sum
+        # stays in the provider's minor units the gateway figure is in.
+        storable = _store_money(amount, order.currency) is not None
+        if refund_id not in seen or (seen[refund_id] is None and storable):
+            seen[refund_id] = amount if storable else None
+    if not seen or any(amount is None for amount in seen.values()):
+        return None
+    return sum(seen.values())
 
 
 def _apply_record(order, record):

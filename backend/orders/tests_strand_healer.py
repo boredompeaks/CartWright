@@ -988,6 +988,108 @@ class StrandHealerHeldTests(WebhookTestCase):
         self.assertEqual(sum(row.amount for row in booked), Decimal("200.00"))
         self.assertEqual(order.refundable_remaining, Decimal("1000.50"))
 
+    def _refused_partial_capture(self, username, payment_id):
+        order = self.make_pending_order(username=username)
+        order.status = "cancelled"
+        order.save(update_fields=["status"])
+        body = self.capture_event(order, payment_id=payment_id)
+        _recorded_event(
+            order,
+            body,
+            event_id=f"evt_CAP_{username}",
+            outcome=PaymentEvent.Outcome.REFUSED,
+        )
+        client = self.razorpay_mock(order_id=order.razorpay_order_id)
+        item = _payment_item(payment_id=payment_id, order_id=order.razorpay_order_id)
+        item.update(amount_refunded=20000, refund_status="partial")
+        client.payment.fetch.return_value = item
+        return order
+
+    def _record_refund(self, payment_id, refund_id, amount, event_id, event_type):
+        body = {
+            "entity": "event",
+            "event": event_type,
+            "payload": {
+                "refund": {
+                    "entity": {
+                        "entity": "refund",
+                        "id": refund_id,
+                        "payment_id": payment_id,
+                        "amount": amount,
+                        "currency": "INR",
+                    }
+                }
+            },
+        }
+        return PaymentEvent.objects.create(
+            event_id=event_id,
+            dedup_key=event_id.ljust(64, "x"),
+            event_type=event_type,
+            payload=_minimised_payload(body),
+            gateway_payment_id=payment_id,
+            amount=Decimal("200.00"),
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+
+    def test_repeat_and_amountless_refund_notices_still_account(self):
+        order = self._refused_partial_capture("dup-notices", "pay_DUP1")
+        # One gateway refund, reported by both spellings, one notice without
+        # an amount: it is still one bookable 200.00 refund.
+        self._record_refund(
+            "pay_DUP1", "rfnd_DUP1", None, "evt_DUP_A", "payment.refunded"
+        )
+        self._record_refund(
+            "pay_DUP1", "rfnd_DUP1", 20000, "evt_DUP_B", "refund.processed"
+        )
+        self._record_refund(
+            "pay_DUP1", "rfnd_DUP1", 20000, "evt_DUP_C", "payment.refunded"
+        )
+
+        summary = heal_stranded_captures()
+
+        self.assertEqual(summary.held, 1)
+        order.refresh_from_db()
+        self.assertEqual(order.razorpay_payment_id, "pay_DUP1")
+        self.assertIsNotNone(order.held_for_refund_at)
+        self.assertEqual(Refund.objects.filter(order=order).count(), 1)
+        self.assertEqual(order.refundable_remaining, Decimal("1000.50"))
+
+    def test_refund_delivery_without_an_id_is_not_accountable(self):
+        order = self._refused_partial_capture("no-id", "pay_NOID1")
+        body = {
+            "entity": "event",
+            "event": "payment.refunded",
+            "payload": {
+                "refund": {
+                    "entity": {
+                        "entity": "refund",
+                        "payment_id": "pay_NOID1",
+                        "amount": 20000,
+                        "currency": "INR",
+                    }
+                }
+            },
+        }
+        PaymentEvent.objects.create(
+            event_id="evt_NOID_A",
+            dedup_key="n" * 64,
+            event_type="payment.refunded",
+            payload=_minimised_payload(body),
+            gateway_payment_id="pay_NOID1",
+            amount=Decimal("200.00"),
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+
+        with override_settings(ALERT_RECIPIENTS="staff@x.com"):
+            summary = heal_stranded_captures()
+
+        self.assertEqual(summary.held, 0)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+        self.assertIsNone(order.razorpay_payment_id)
+        self.assertEqual(Refund.objects.count(), 0)
+        self.assertEqual(len(mail.outbox), 1)
+
     def test_flag_off_held_capture_still_alerts(self):
         self._stranded_stockout()
         with override_settings(ALERT_RECIPIENTS="staff@x.com"):
