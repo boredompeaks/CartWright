@@ -12,7 +12,6 @@ from decimal import Decimal
 from functools import wraps
 
 from django.conf import settings
-from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, connection, transaction
@@ -58,9 +57,11 @@ from ..inventory import (
     StockUnavailable,
     coupon_committed_uses,
     lock_available_products,
+    lock_product_rows,
     valid_coupon_hold_count,
     with_deadlock_retries,
 )
+from ..locking import lock_user
 from ..maintenance import maintenance_active
 from ..models import Coupon, Order, OrderItem, OrderStatusEvent
 from ..serializers import CouponPreviewSerializer, OrderSerializer, money_string
@@ -76,6 +77,9 @@ logger = logging.getLogger(__name__)
 
 # task: PR215-delta1 -- sentinel: no carrier amount pre-resolved by the caller.
 _ADAPTER_NOT_RESOLVED = object()
+# The pre-lock cart snapshot no longer matches the locked cart: re-resolve
+# instead of placing an order from lines another request already cleared.
+_STALE_CART = object()
 
 
 def _maintenance_active():
@@ -468,6 +472,23 @@ def _resolve_checkout_cart(request):
         )
 
     return cart, cart_items, None
+
+
+def _cart_snapshot_changed(cart, cart_items):
+    """Whether the locked cart no longer holds the lines read before it.
+
+    ``cart_items`` is the evaluated pre-lock snapshot; a capture may have
+    cleared or repriced it while this request waited for its locks. Compared
+    as sorted tuples because neither queryset carries an explicit order.
+    """
+    locked_lines = sorted(
+        cart.items.values_list("id", "product_id", "variant_id", "quantity")
+    )
+    snapshot_lines = sorted(
+        (item.id, item.product_id, item.variant_id, item.quantity)
+        for item in cart_items
+    )
+    return locked_lines != snapshot_lines
 
 
 def _validate_checkout_payload(body):
@@ -1049,6 +1070,51 @@ def _guest_replay_refused(user, request, order, cart):
     return user is None and not _guest_replay_proof(user, request, order, cart)
 
 
+def _replay_stale_cart(
+    request, user, owner, idempotency_key, cart, cart_items, coupon, body
+):
+    """Answer a keyed replay after a capture changed the cart under us.
+
+    The snapshot passed here is the purchase this submission validated;
+    re-reading the cart would lose the comparison that proves the replay is
+    that same purchase. The user row is locked first and the cart row second,
+    both as the canonical order says, and the LOCKED cart instance (not the
+    pre-lock one) is what the guest proof reads - its order binding may have
+    been written after preflight. Nothing is disclosed on guest email and key
+    alone: ``_replay_by_key`` still requires ``_guest_replay_proof`` and the
+    whole-purchase match.
+
+    A sign-in merge may delete the session cart between the stale detection
+    and this transaction. That is not an error: the replay runs with the cart
+    absent (its token/session proofs still apply), and with no replay the
+    answer is the ordinary empty-cart refusal, never a 500.
+    """
+    if idempotency_key is None:
+        return None
+    with transaction.atomic():
+        lock_user(user)
+        locked_cart = cart
+        if cart is not None:
+            locked_cart = Cart.objects.select_for_update().filter(pk=cart.pk).first()
+        replay = _replay_by_key(
+            user,
+            owner,
+            idempotency_key,
+            cart_items,
+            coupon,
+            body,
+            request=request,
+            cart=locked_cart,
+        )
+        if replay is not None:
+            return replay
+        if locked_cart is None:
+            return Response(
+                {"error": "Cart is empty"}, status=status.HTTP_400_BAD_REQUEST
+            )
+        return None
+
+
 def _bind_key_if_keyless(duplicate, idempotency_key):
     """Conditional UPDATE that binds a key only while the row is keyless.
 
@@ -1132,8 +1198,7 @@ def _collapse_onto_duplicate(
         # user row to lock (and must never lock one anonymously); its cart row
         # is already locked, while the (guest_email, key) unique constraint is
         # the cross-session authority.
-        if user is not None:
-            User.objects.select_for_update().get(pk=user.pk)
+        lock_user(user)
 
         duplicate.refresh_from_db(fields=["idempotency_key"])
 
@@ -1177,8 +1242,7 @@ def _replay_by_key(
     if idempotency_key is None:
         return None
 
-    if user is not None:
-        User.objects.select_for_update().get(pk=user.pk)
+    lock_user(user)
 
     replay = (
         Order.objects.filter(**owner, idempotency_key=idempotency_key)
@@ -1702,7 +1766,7 @@ def create_order(request):
     return with_deadlock_retries(_place_order, request, idempotency_key, attempts=3)
 
 
-def _place_order(request, idempotency_key):
+def _place_order(request, idempotency_key, _stale_retried=False):
     """Read and validate the submission, then hand it to the atomic writer."""
 
     body = _object_body(request.data)
@@ -1778,7 +1842,7 @@ def _place_order(request, idempotency_key):
         body, cart_items, merchandise_total, line_variants
     )
 
-    return _create_order_atomically(
+    result = _create_order_atomically(
         user,
         guest_email,
         owner,
@@ -1795,6 +1859,24 @@ def _place_order(request, idempotency_key):
         payment_method,
         adapter_amount=adapter_amount,
     )
+    if result is not _STALE_CART:
+        return result
+    # The cart changed under this submission (typically a capture settled the
+    # order it belongs to). Answer the keyed replay from the purchase this
+    # attempt already validated before the snapshot is lost; a guest still
+    # needs the session/token proof and the whole-purchase match.
+    replay = _replay_stale_cart(
+        request, user, owner, idempotency_key, cart, cart_items, coupon, body
+    )
+    if replay is not None:
+        return replay
+    if _stale_retried:
+        return Response(
+            {"error": "Cart changed while placing the order; retry"},
+            status=status.HTTP_409_CONFLICT,
+        )
+    # Re-resolve and reprice the cart as it is now. One retry, then the 409.
+    return _place_order(request, idempotency_key, _stale_retried=True)
 
 
 def _create_order_atomically(
@@ -1826,9 +1908,23 @@ def _create_order_atomically(
     """
     try:
         with transaction.atomic():
+            # Canonical order (docs/conventions.md, "Lock order"): the user
+            # row outermost. The idempotency writers below hold it while they
+            # probe/bind an order; a capture checks its audit rows' user FK at
+            # COMMIT, so acquiring it first turns that into one wait, not a
+            # cycle.
+            lock_user(user)
+
             # Serialize same-session submissions on the cart row, so the loser
             # re-runs dedup after the winner commits; no new lock-order cycle.
             cart = Cart.objects.select_for_update().get(pk=cart.pk)
+
+            # The lines were read before this transaction and a capture may
+            # have cleared them while this request waited. The locked cart is
+            # the authority: never place an order from a snapshot it no longer
+            # matches (the caller re-resolves once).
+            if _cart_snapshot_changed(cart, cart_items):
+                return _STALE_CART
 
             if (
                 user is None
@@ -1869,6 +1965,28 @@ def _create_order_atomically(
             )
             if rejection is not None:
                 return rejection
+
+            # Re-check AFTER the probes: a capture that committed between the
+            # first check and the pending-order probe is no longer pending, so
+            # the probe cannot be the authority on a cart that changed under
+            # it. Returning _STALE_CART routes the caller through the keyed
+            # replay with this validated purchase before re-resolving.
+            if _cart_snapshot_changed(cart, cart_items):
+                return _STALE_CART
+
+            # Canonical lock order (docs/conventions.md, "Lock order"):
+            # product rows before shipping rows. A capture locks products
+            # first and its deferred FKs can ask for a shipping row at
+            # COMMIT; pricing first would hold shipping while waiting for
+            # the product the capture holds.
+            lock_product_rows(cart_items)
+
+            if coupon is not None:
+                # Coupon before shipping (docs/conventions.md, "Lock order"):
+                # _reserve_coupon locks it only after the order row, by which
+                # time the shipping quote is already held. Re-locking here is
+                # the same row, earlier.
+                Coupon.objects.select_for_update().get(pk=coupon.pk)
 
             shipping = _price_delivery(
                 user,
