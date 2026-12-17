@@ -213,13 +213,9 @@ class StrandHealerProviderProbeTests(WebhookTestCase):
         order, _product = self._stranded()
         now = timezone.now()
         Order.objects.filter(pk=order.pk).update(created_at=now - timedelta(days=8))
-        self.assertNotIn(
-            order.pk, list(_candidate_orders(now).values_list("pk", flat=True))
-        )
+        self.assertNotIn(order.pk, [row.pk for row in _candidate_orders(now)])
         Order.objects.filter(pk=order.pk).update(created_at=now - timedelta(days=1))
-        self.assertIn(
-            order.pk, list(_candidate_orders(now).values_list("pk", flat=True))
-        )
+        self.assertIn(order.pk, [row.pk for row in _candidate_orders(now)])
 
     def test_one_missing_gateway_key_disables_the_probe(self):
         self._stranded()
@@ -269,6 +265,82 @@ class StrandHealerProviderProbeTests(WebhookTestCase):
         order.refresh_from_db()
         self.assertEqual((order.status, order.payment_status), ("pending", "pending"))
         self.assertEqual(PaymentEvent.objects.count(), 0)
+
+    def test_partial_refund_at_gateway_is_not_sold(self):
+        order, _product = self._stranded()
+        item = _payment_item()
+        item.update(amount_refunded=30000, refund_status="partial")
+        self._gateway(item)
+
+        with override_settings(ALERT_RECIPIENTS="staff@x.com"):
+            summary = heal_stranded_captures()
+
+        self.assertEqual((summary.sold, summary.unresolved), (0, 1))
+        order.refresh_from_db()
+        self.assertEqual((order.status, order.payment_status), ("pending", "pending"))
+        self.assertEqual(PaymentEvent.objects.count(), 0)
+        self.assertEqual(StockMovement.objects.count(), 0)
+        self.assertEqual(len(mail.outbox), 1)
+
+    @override_settings(STRAND_HEAL_SCAN_BATCH=2, STRAND_HEAL_PROBE_BATCH=2)
+    def test_cursor_rotates_past_a_page_of_cooled_orders(self):
+        first = self.make_pending_order(username="rot1", gateway_order="order_ROT1")
+        second = self.make_pending_order(username="rot2", gateway_order="order_ROT2")
+        third = self.make_pending_order(username="rot3", gateway_order="order_ROT3")
+        product = self.add_item(third, quantity=2)
+        self.hold_for(third, product, quantity=2)
+        client = self.razorpay_mock()
+
+        def payments(gateway_order_id, *_args, **_kwargs):
+            if gateway_order_id == "order_ROT3":
+                return _collection(_payment_item(order_id="order_ROT3"))
+            return _collection()
+
+        client.order.payments.side_effect = payments
+
+        first_pass = heal_stranded_captures()
+        third.refresh_from_db()
+        self.assertEqual(first_pass.scanned, 2)
+        self.assertEqual(third.status, "pending")
+
+        second_pass = heal_stranded_captures()
+        third.refresh_from_db()
+        self.assertEqual(second_pass.sold, 1)
+        self.assertEqual(third.status, "confirmed")
+        self.assertEqual(
+            StockMovement.objects.filter(order=third).count(),
+            1,
+        )
+        self.assertEqual(StockMovement.objects.filter(order=first).count(), 0)
+        self.assertEqual(StockMovement.objects.filter(order=second).count(), 0)
+
+    @override_settings(STRAND_HEAL_MAX_PAYMENTS_PER_ORDER=1)
+    def test_captured_payments_beyond_the_cap_are_reported_not_dropped(self):
+        order, _product = self._stranded()
+        self._gateway(
+            _payment_item(payment_id="pay_CAP_A"),
+            _payment_item(payment_id="pay_CAP_B"),
+        )
+
+        with override_settings(ALERT_RECIPIENTS="staff@x.com"):
+            summary = heal_stranded_captures()
+
+        self.assertEqual((summary.sold, summary.unresolved), (1, 1))
+        order.refresh_from_db()
+        self.assertEqual(order.razorpay_payment_id, "pay_CAP_A")
+        self.assertEqual(StockMovement.objects.filter(order=order).count(), 1)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_metrics_line_names_the_counts(self):
+        self._stranded()
+        self._gateway(_payment_item())
+
+        with self.assertLogs("orders.strand_healer", level="INFO") as logs:
+            heal_stranded_captures()
+
+        metrics = [line for line in logs.output if "strand healer metrics" in line]
+        self.assertEqual(len(metrics), 1)
+        self.assertIn("'sold': 1", metrics[0])
 
     def test_authorized_money_is_not_sold(self):
         order, _product = self._stranded()
@@ -405,6 +477,64 @@ class StrandHealerLocalEvidenceTests(WebhookTestCase):
         self.assertEqual((order.status, order.payment_status), ("pending", "pending"))
         self.assertEqual(StockMovement.objects.count(), 0)
         self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("pay_REFUSED1", mail.outbox[0].body)
+
+    def test_two_local_evidence_orders_count_twice(self):
+        for index in (1, 2):
+            order = self.make_pending_order(
+                username=f"local{index}", gateway_order=f"order_LOCAL{index}"
+            )
+            body = self.capture_event(order, payment_id=f"pay_LOCAL{index}")
+            _recorded_event(
+                order,
+                body,
+                event_id=f"evt_LOCAL{index}",
+                outcome=PaymentEvent.Outcome.REFUSED,
+            )
+
+        with override_settings(ALERT_RECIPIENTS="staff@x.com"):
+            summary = heal_stranded_captures()
+
+        self.assertEqual((summary.local_events, summary.unresolved), (2, 2))
+
+    def test_applied_event_on_a_pending_order_is_unresolved(self):
+        order, _product = self._order_with_item()
+        self.razorpay_mock(order_id=order.razorpay_order_id)
+        PaymentEvent.objects.create(
+            event_id="evt_APPLIED1",
+            dedup_key="a" * 64,
+            event_type="payment.captured",
+            payload={},
+            order=order,
+            gateway_payment_id="pay_APPLIED1",
+            amount=Decimal("1200.50"),
+            outcome=PaymentEvent.Outcome.APPLIED,
+        )
+
+        with override_settings(ALERT_RECIPIENTS="staff@x.com"):
+            summary = heal_stranded_captures()
+
+        self.assertEqual(summary.unresolved, 1)
+        order.refresh_from_db()
+        self.assertEqual((order.status, order.payment_status), ("pending", "pending"))
+        self.assertEqual(StockMovement.objects.count(), 0)
+
+    def test_partial_refund_for_a_bound_payment_is_not_sold(self):
+        order, _product = self._order_with_item()
+        Order.objects.filter(pk=order.pk).update(razorpay_payment_id="pay_BOUND3")
+        order.refresh_from_db()
+        client = self.razorpay_mock(order_id=order.razorpay_order_id)
+        item = _payment_item(payment_id="pay_BOUND3", order_id=order.razorpay_order_id)
+        item.update(amount_refunded=30000, refund_status="partial")
+        client.payment.fetch.return_value = item
+
+        with override_settings(ALERT_RECIPIENTS="staff@x.com"):
+            summary = heal_stranded_captures()
+
+        self.assertEqual((summary.sold, summary.unresolved), (0, 1))
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "pending")
+        self.assertEqual(StockMovement.objects.count(), 0)
 
     def test_resolution_classifies_the_committed_shapes(self):
         order, _product = self._order_with_item()
@@ -634,6 +764,23 @@ class StrandHealerHeldTests(WebhookTestCase):
         self.assertEqual(product.sellable_stock(), 10)
         self.assertEqual(StockMovement.objects.count(), 0)
 
+    def test_replayed_cancelled_capture_alerts_with_the_order(self):
+        order = self.make_pending_order(username="replayed")
+        order.status = "cancelled"
+        order.save(update_fields=["status"])
+        body = self.capture_event(order, payment_id="pay_REPLAY1")
+        _recorded_event(order, body, event_id="evt_REPLAY1")
+
+        with override_settings(ALERT_RECIPIENTS="staff@x.com"):
+            summary = heal_stranded_captures()
+
+        self.assertEqual(summary.held, 1)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        self.assertIsNotNone(order.held_for_refund_at)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn(f"order {order.pk}", mail.outbox[0].subject)
+
     def test_flag_off_held_capture_still_alerts(self):
         self._stranded_stockout()
         with override_settings(ALERT_RECIPIENTS="staff@x.com"):
@@ -668,8 +815,7 @@ class StrandHealerUnitPins(SimpleTestCase):
         ):
             out = StringIO()
             call_command("heal_stranded_captures", stdout=out)
-        self.assertIn("sold=2", out.getvalue())
-        self.assertIn("held=1", out.getvalue())
+        self.assertEqual(out.getvalue().strip(), "heal_stranded_captures sold=2 held=1")
 
     def test_beat_task_runs_the_command(self):
         with patch.object(orders_tasks, "call_command") as called:

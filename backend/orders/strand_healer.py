@@ -71,6 +71,9 @@ logger = logging.getLogger(__name__)
 # overflow the column), so one payment can only ever own one row.
 HEALER_EVENT_PREFIX = "healer:"
 PROBE_CACHE_PREFIX = "strand-healer:probe:"
+# Restart-safe rotation over the eligible window: without it a full page of
+# cooled abandoned checkouts would hide newer captures forever.
+PROBE_CURSOR_KEY = "strand-healer:cursor"
 
 # Statuses the capture handler can legally move to a sale/captured state from.
 STRANDED_PAYMENT_STATUSES = ("pending", "failed")
@@ -201,7 +204,7 @@ def _candidate_orders(now):
     """
     newest = now - timedelta(seconds=settings.STRAND_HEAL_MIN_AGE_SECONDS)
     oldest = now - timedelta(seconds=settings.STRAND_HEAL_MAX_AGE_SECONDS)
-    return (
+    eligible = (
         Order.objects.filter(
             status__in=STRANDED_ORDER_STATUSES,
             payment_status__in=STRANDED_PAYMENT_STATUSES,
@@ -211,8 +214,20 @@ def _candidate_orders(now):
         )
         .exclude(razorpay_order_id__isnull=True)
         .exclude(razorpay_order_id="")
-        .order_by("created_at", "pk")[: settings.STRAND_HEAL_SCAN_BATCH]
+        .order_by("pk")
     )
+    limit = settings.STRAND_HEAL_SCAN_BATCH
+    cursor = cache.get(PROBE_CURSOR_KEY)
+    if cursor:
+        page = list(eligible.filter(pk__gt=cursor)[:limit])
+        if page:
+            cache.set(PROBE_CURSOR_KEY, page[-1].pk, timeout=None)
+            return page
+        # The window moved past the cursor (healed or aged out): wrap.
+    page = list(eligible[:limit])
+    if page:
+        cache.set(PROBE_CURSOR_KEY, page[-1].pk, timeout=None)
+    return page
 
 
 def _local_evidence(order):
@@ -449,6 +464,16 @@ def _heal_known_payment(order, payment_id, summary):
     return _apply_record(order, record)
 
 
+def _refunded_minor(record):
+    """Provider-reported refunded minor units and refund status, bounded."""
+    raw = record.raw if isinstance(record.raw, dict) else {}
+    amount = raw.get("amount_refunded")
+    if isinstance(amount, bool) or not isinstance(amount, int):
+        amount = 0
+    status = raw.get("refund_status")
+    return amount, status if isinstance(status, str) else ""
+
+
 def _apply_record(order, record):
     """Run one provider payment record through the shared capture path."""
     if str(record.gateway_order_id or "") != str(order.razorpay_order_id or ""):
@@ -456,6 +481,18 @@ def _apply_record(order, record):
             RESOLUTION_UNRESOLVED,
             str(record.id or ""),
             "provider payment belongs to another order",
+        )
+    refunded_minor, refund_status = _refunded_minor(record)
+    if refunded_minor > 0 or refund_status in ("partial", "full"):
+        # The gross amount still reads "captured", but part of it is already
+        # back with the customer: committing the sale would sell goods the
+        # customer no longer paid for, and the local refund ledger may not
+        # even know about the gateway refund yet.
+        return Resolution(
+            RESOLUTION_UNRESOLVED,
+            str(record.id or ""),
+            f"gateway payment already refunded (amount_refunded={refunded_minor}, "
+            f"refund_status={refund_status!r})",
         )
     if record.status != CAPTURED_GATEWAY_STATUS:
         return Resolution(
@@ -488,10 +525,23 @@ def _probe_order(order, adapter, summary):
         return
     captured = [
         record for record in records if record.status == CAPTURED_GATEWAY_STATUS
-    ][: settings.STRAND_HEAL_MAX_PAYMENTS_PER_ORDER]
+    ]
     summary.probe_payments += len(captured)
-    for record in captured:
+    capped = settings.STRAND_HEAL_MAX_PAYMENTS_PER_ORDER
+    for record in captured[:capped]:
         _record_and_alert(summary, _apply_record(order, record), order.pk)
+    for record in captured[capped:]:
+        # Never silently drop a capture: the cap bounds the work, not the
+        # report. A human decides what the extra gateway money is.
+        _record_and_alert(
+            summary,
+            Resolution(
+                RESOLUTION_UNRESOLVED,
+                str(record.id or ""),
+                "captured payment beyond the per-order cap; not driven",
+            ),
+            order.pk,
+        )
     # A payment already refunded while the order is unpaid is not a future
     # sale; say so rather than ignore it (a captured one above still heals).
     for record in records:

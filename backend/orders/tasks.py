@@ -46,7 +46,7 @@ def reconcile_held_capture_refunds() -> None:
 
 
 @shared_task(name="orders.tasks.heal_stranded_captures")
-def heal_stranded_captures():
+def heal_stranded_captures() -> None:
     """Resolve captured money stuck on a pending order (one pass, D2)."""
     call_command("heal_stranded_captures", verbosity=_VERBOSITY)
 

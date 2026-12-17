@@ -582,16 +582,19 @@ def _apply_captured(event, body):
                 order.status,
                 order.payment_status,
             )
-            if (
+            bindable = (
                 order.payment_method != PAYMENT_METHOD_COD
                 and payment_transition_allowed(order.payment_status, PAYMENT_CAPTURED)
-                # A closed store defers writes (Devin #299), and a deferred
-                # capture must not stay queued on a terminal order
-                # (Devin #199-1 pin), so under maintenance this branch keeps
-                # the plain refusal: the gateway-side held detector reports
-                # the money until an operator acts after reopening.
-                and not maintenance_active()
-            ):
+            )
+            if bindable and maintenance_active():
+                # A closed store defers writes (Devin #299). The bind is the
+                # only thing maintenance blocks here, so record the delivery
+                # instead of a terminal refusal: the replay queue binds the
+                # capture once the store reopens, and the healer/drain own that
+                # replay (Devin review on #350: a refused row would leave the
+                # money unbound forever).
+                return PaymentEvent.Outcome.RECORDED
+            if bindable:
                 AuditEvent.record(
                     AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
                     order=order,
