@@ -61,19 +61,19 @@ def only_v1_endpoints(endpoints, **kwargs):
     ]
 
 
-def fold_blank_string_alternatives(result, generator, request, public):
-    """OAS 3.0: fold blank-string ``oneOf`` alternatives into a typed string.
+def type_blank_string_alternatives(result, generator, request, public):
+    """OAS 3.0: give blank-string ``oneOf`` alternatives a top-level type.
 
     drf-spectacular renders a blank-able, format/pattern-constrained string as
-    ``oneOf[<typed string>, {type: string, maxLength: 0}]``. Beside
-    ``nullable: true`` that leaves no top-level ``type``, which OAS 3.0 clients
-    read as "anything" (the product ``slug`` fields, ``Register.email``). The
-    empty branch only restates DRF's ``allow_blank`` runtime allowance, so keep
-    the typed contract (and the null flag when present) instead.
+    ``oneOf[<typed string>, {type: string, maxLength: 0}]``. The alternative is
+    accurate (DRF really accepts the empty string), but without a top-level
+    ``type`` OAS 3.0 clients read the property as untyped and a sibling
+    ``nullable: true`` is a no-op (the product ``slug`` fields, ``Register.email``).
+    Declare the shared string type and keep both alternatives.
     """
     blank = {"type": "string", "maxLength": 0}
 
-    def fold(node):
+    def type_node(node):
         if isinstance(node, dict):
             alternatives = node.get("oneOf")
             if (
@@ -83,14 +83,12 @@ def fold_blank_string_alternatives(result, generator, request, public):
                 and alternatives[0].get("type") == "string"
                 and alternatives[1] == blank
             ):
-                typed = node.pop("oneOf")[0]
-                for key, value in typed.items():
-                    node.setdefault(key, value)
+                node.setdefault("type", "string")
             for value in node.values():
-                fold(value)
+                type_node(value)
         elif isinstance(node, list):
             for value in node:
-                fold(value)
+                type_node(value)
 
-    fold(result)
+    type_node(result)
     return result

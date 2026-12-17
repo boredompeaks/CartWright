@@ -4234,9 +4234,13 @@ components:
           maxLength: 100
         slug:
           nullable: true
+          oneOf:
+          - type: string
+            maxLength: 100
+            pattern: ^[-a-zA-Z0-9_]+$
+          - type: string
+            maxLength: 0
           type: string
-          maxLength: 100
-          pattern: ^[-a-zA-Z0-9_]+$
         description:
           type: string
         price:
@@ -4317,9 +4321,13 @@ components:
           maxLength: 100
         slug:
           nullable: true
+          oneOf:
+          - type: string
+            maxLength: 100
+            pattern: ^[-a-zA-Z0-9_]+$
+          - type: string
+            maxLength: 0
           type: string
-          maxLength: 100
-          pattern: ^[-a-zA-Z0-9_]+$
         description:
           type: string
         price:
@@ -4564,9 +4572,13 @@ components:
           maxLength: 150
         email:
           title: Email address
+          oneOf:
+          - type: string
+            format: email
+            maxLength: 254
+          - type: string
+            maxLength: 0
           type: string
-          format: email
-          maxLength: 254
         password:
           type: string
           writeOnly: true
@@ -5134,9 +5146,13 @@ components:
           maxLength: 100
         slug:
           nullable: true
+          oneOf:
+          - type: string
+            maxLength: 100
+            pattern: ^[-a-zA-Z0-9_]+$
+          - type: string
+            maxLength: 0
           type: string
-          maxLength: 100
-          pattern: ^[-a-zA-Z0-9_]+$
         description:
           type: string
         price:

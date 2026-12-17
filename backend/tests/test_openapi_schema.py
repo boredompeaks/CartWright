@@ -67,7 +67,7 @@ from django.test import SimpleTestCase
 
 import config.settings as config_settings
 from common.testing import ApiTestCase
-from config.openapi import fold_blank_string_alternatives, only_v1_endpoints
+from config.openapi import only_v1_endpoints, type_blank_string_alternatives
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -354,8 +354,8 @@ class OnlyV1EndpointsHookTests(ApiTestCase):
         )
 
 
-class FoldBlankStringAlternativesHookTests(SimpleTestCase):
-    def test_folds_only_the_blank_alternative_and_keeps_siblings(self):
+class TypeBlankStringAlternativesHookTests(SimpleTestCase):
+    def test_types_only_the_blank_alternative_and_keeps_it(self):
         result = {
             "components": {
                 "schemas": {
@@ -398,19 +398,28 @@ class FoldBlankStringAlternativesHookTests(SimpleTestCase):
                 }
             }
         }
-        fold_blank_string_alternatives(result, None, None, True)
+        type_blank_string_alternatives(result, None, None, True)
         schemas = result["components"]["schemas"]
         self.assertEqual(
             schemas["WithNull"]["properties"]["slug"],
-            {"nullable": True, "type": "string", "maxLength": 5},
+            {
+                "nullable": True,
+                "type": "string",
+                "oneOf": [
+                    {"type": "string", "maxLength": 5},
+                    {"type": "string", "maxLength": 0},
+                ],
+            },
         )
         self.assertEqual(
             schemas["WithTitle"]["properties"]["email"],
             {
                 "title": "Email address",
                 "type": "string",
-                "format": "email",
-                "maxLength": 254,
+                "oneOf": [
+                    {"type": "string", "format": "email", "maxLength": 254},
+                    {"type": "string", "maxLength": 0},
+                ],
             },
         )
         self.assertEqual(
@@ -960,19 +969,34 @@ class S12UndefinedStateTests(SimpleTestCase):
             ["sale", "restock", "correction", "damage", "returned", "other"],
         )
 
-    def test_nullable_product_slugs_declare_a_type(self):
+    def test_nullable_product_slugs_declare_a_type_and_keep_blank(self):
         for component in ("Product", "_ProductWrite", "Patched_ProductWrite"):
             with self.subTest(component=component):
                 slug = self.schemas[component]["properties"]["slug"]
                 self.assertEqual(slug["type"], "string")
                 self.assertTrue(slug["nullable"])
-                self.assertEqual(slug["maxLength"], 100)
+                self.assertEqual(
+                    slug["oneOf"],
+                    [
+                        {
+                            "type": "string",
+                            "maxLength": 100,
+                            "pattern": "^[-a-zA-Z0-9_]+$",
+                        },
+                        {"type": "string", "maxLength": 0},
+                    ],
+                )
 
-    def test_register_email_declares_a_type(self):
+    def test_register_email_declares_a_type_and_keeps_blank(self):
         email = self.schemas["Register"]["properties"]["email"]
         self.assertEqual(email["type"], "string")
-        self.assertEqual(email["format"], "email")
-        self.assertEqual(email["maxLength"], 254)
+        self.assertEqual(
+            email["oneOf"],
+            [
+                {"type": "string", "format": "email", "maxLength": 254},
+                {"type": "string", "maxLength": 0},
+            ],
+        )
 
     def test_product_facets_publish_their_three_keys(self):
         facets = self.schemas["ProductPage"]["properties"]["facets"]
