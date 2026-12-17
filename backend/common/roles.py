@@ -99,6 +99,21 @@ MFA_REQUIRED_CAPABILITIES = frozenset(
 # surface (see ``common.permissions.user_may_assign_role``).
 ROLE_GRANT_CAPABILITY = {ROLE_SUPERADMIN: "platform.configure"}
 
+# Entitlement feature bits (ops.entitlement is the authority; mirrored here
+# as plain ints so this module stays importable without touching the DB).
+# A cleared bit degrades a convenience surface: exports/cohorts and >7-day
+# date ranges (0x02) and bulk mutations beyond one item per request (0x08).
+# 0x04 is RESERVED: no capability maps to it and no mask path clears it
+# (RBAC/staff management is never entitlement-gated). 0x10 is reserved.
+FEATURE_EXPORTS = 0x02
+FEATURE_STAFF_MANAGEMENT = 0x04
+FEATURE_BULK = 0x08
+
+# Capability -> feature bit a caller must hold to exercise it under the
+# current entitlement. Deliberately EMPTY: every RBAC capability, including
+# staff.manage and platform.configure, is core and never entitlement-gated.
+CAPABILITY_FEATURE_BITS = {}
+
 
 def sync_role_groups():
     """Create the staff role groups, keyed by role name; idempotent via

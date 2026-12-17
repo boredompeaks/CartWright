@@ -1,6 +1,8 @@
 import contextlib
+from datetime import timedelta
 from decimal import Decimal
 
+from django.conf import settings as dj_settings
 from django.contrib.auth.models import User
 from django.core.paginator import Paginator
 from django.http import HttpResponse, JsonResponse
@@ -32,6 +34,7 @@ from .services import (
 # literal fallbacks): removing a constant/guard in ops.entitlement must
 # not crash URLconf/admin boot, and integrity tamper degrades the
 # dashboard to an alarm + mask 0x01 instead of a 500.
+FEATURE_EXPORTS = 0x02
 
 
 def _entitlement_module():
@@ -51,17 +54,23 @@ def _record_serving_heartbeat():
             recorder()
 
 
-def _kpi_context(ent_module):
-    """Monthly KPI context; degrades to the safe builder on integrity tamper."""
-    try:
-        from .services import get_monthly_kpi_summary
+def _feature_bit(module, name, fallback):
+    resolver = getattr(module, "resolve_feature_bit", None)
+    if resolver is not None:
+        try:
+            return int(resolver(name))
+        except Exception:
+            pass
+    return fallback
 
-        return get_monthly_kpi_summary()
-    except Exception:
-        safe_builder = getattr(ent_module, "build_monthly_kpi_context_safe", None)
-        if safe_builder is None:
-            raise
-        return safe_builder()
+
+def _entitlement_mask(context):
+    entitlement = getattr(context, "entitlement", context)
+    mask = getattr(entitlement, "feature_mask", None)
+    try:
+        return int(mask or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 # Page size for the audit-log table (presentation constant, not deployment
@@ -189,14 +198,145 @@ def compliance_snapshot(request):
     return JsonResponse(snapshot)
 
 
+def _parse_dashboard_range(request):
+    """(start, end) inclusive dates from ?start/?end, or (None, None)."""
+    raw_start = request.GET.get("start")
+    raw_end = request.GET.get("end")
+    if not raw_start or not raw_end:
+        return None, None
+    try:
+        start = parse_date(raw_start)
+        end = parse_date(raw_end)
+    except ValueError:
+        return None, None
+    if start is None or end is None or end < start:
+        return None, None
+    return start, end
+
+
+def _requested_days(request):
+    """?days as a positive int, or None when absent/malformed."""
+    raw_days = request.GET.get("days")
+    if not raw_days:
+        return None
+    try:
+        return max(1, int(raw_days))
+    except (TypeError, ValueError):
+        return None
+
+
+def _range_blocked(kpi_context, ent_module, range_start, range_end, exports_allowed):
+    """Whether an explicit range needs the exports bit and lacks it."""
+    if (range_end - range_start).days < 7:
+        return False
+    range_blocker = getattr(ent_module, "date_range_blocked", None)
+    if range_blocker is None:
+        return not exports_allowed
+    with contextlib.suppress(Exception):
+        return bool(range_blocker(kpi_context.entitlement, range_start, range_end))
+    return not exports_allowed
+
+
+def _dashboard_sales_window(request, kpi_context, ent_module, exports_allowed):
+    """(sales_days, range_start, range_end, blocked) for the sales series.
+
+    Explicit ?start/?end are kept as a real inclusive range (the series and
+    its label use them); ?days stays a trailing window. Ranges over 7 days
+    need the exports bit, never a silent truncation. Whatever the licence
+    allows, the rendered window is clamped to DASHBOARD_SALES_WINDOW_DAYS:
+    the setting - not a staff-supplied number - bounds the chart allocation
+    (#PR332; the chart includes BOTH endpoints, so a Nov 1..Nov 8 range is
+    eight days even when ?days says seven).
+    """
+    requested_days = _requested_days(request)
+    range_start, range_end = _parse_dashboard_range(request)
+    window_days = max(1, int(dj_settings.DASHBOARD_SALES_WINDOW_DAYS))
+    if range_start is not None:
+        if _range_blocked(
+            kpi_context, ent_module, range_start, range_end, exports_allowed
+        ):
+            return None, None, None, True
+        # The series renders the range whenever one is valid, so the range's
+        # inclusive length - not the submitted ?days - is the real window.
+        range_days = (range_end - range_start).days + 1
+        if range_days > window_days:
+            range_start = range_end - timedelta(days=window_days - 1)
+            range_days = window_days
+        requested_days = range_days
+    elif requested_days is not None:
+        if requested_days > 7 and not exports_allowed:
+            return None, None, None, True
+        requested_days = min(requested_days, window_days)
+    if requested_days is not None:
+        return requested_days, range_start, range_end, False
+    if exports_allowed:
+        return (
+            window_days,
+            range_start,
+            range_end,
+            False,
+        )
+    # The bare dashboard is the same window as ?days=7: both are bounded by
+    # the setting, so a deployment configured below seven days agrees.
+    return min(7, window_days), range_start, range_end, False
+
+
+def _kpi_context(ent_module):
+    """Monthly KPI context; degrades to the safe builder on integrity tamper."""
+    try:
+        from .services import get_monthly_kpi_summary
+
+        return get_monthly_kpi_summary()
+    except Exception:
+        safe_builder = getattr(ent_module, "build_monthly_kpi_context_safe", None)
+        if safe_builder is None:
+            raise
+        return safe_builder()
+
+
+def _sales_chart_context(sales_series, range_start, range_end):
+    """Chart label, aria summary and bar scale for the sales series."""
+    total_revenue = sum((day["revenue"] for day in sales_series), Decimal("0.00"))
+    total_orders = sum(day["orders"] for day in sales_series)
+    if range_start is not None:
+        label = f"{range_start.isoformat()} to {range_end.isoformat()}"
+        summary_prefix = f"Sales over time for {label}"
+    else:
+        label = f"Last {len(sales_series)} days"
+        summary_prefix = f"Sales over time for the last {len(sales_series)} days"
+    return {
+        "sales_max_revenue": max(day["revenue"] for day in sales_series),
+        "sales_summary": (
+            f"{summary_prefix}: {total_orders} paid orders, "
+            f"total revenue ₹{total_revenue}"
+        ),
+        "sales_window_label": label,
+    }
+
+
 @capability_required("reports.read")
 def dashboard(request):
     """Store dashboard: revenue, order and inventory aggregates, gated by ``reports.read`` (finance, marketing, admin) rather than blanket staff access."""
+    # A dashboard hit is proof this process is a serving app node.
+    _record_serving_heartbeat()
+    # KPI surface: direct helper raises on integrity tamper; the dashboard
+    # itself must not 500 the whole admin — degrade to mask 0x01 + alarm.
     ent_module = _entitlement_module()
     kpi_context = _kpi_context(ent_module)
+    exports_bit = _feature_bit(ent_module, "EXPORTS", FEATURE_EXPORTS)
+    exports_allowed = bool(_entitlement_mask(kpi_context) & exports_bit)
+    # Date-range entitlement: explicit ranges over 7 days need the exports
+    # bit; without it the answer is 402, never a silent truncation. A valid
+    # explicit range is passed through to the series (historical report),
+    # not collapsed to a trailing day count.
+    sales_days, range_start, range_end, range_blocked = _dashboard_sales_window(
+        request, kpi_context, ent_module, exports_allowed
+    )
+    if range_blocked:
+        return HttpResponse("Payment Required", status=402)
     health = get_health()
     stats = get_stats()
-    sales_series = get_sales_series()
+    sales_series = get_sales_series(days=sales_days, start=range_start, end=range_end)
     # The dashboard load is a natural alert poll for stock breaches; log-only
     # and cooldown-deduped, so page views cannot mail-bomb anyone.
     check_stock_alerts()
@@ -206,13 +346,7 @@ def dashboard(request):
 
     # Chart helpers: bar heights scale against the busiest day, and the aria
     # summary gives screen readers the real totals.
-    sales_max_revenue = max(day["revenue"] for day in sales_series)
-    sales_total_revenue = sum((day["revenue"] for day in sales_series), Decimal("0.00"))
-    sales_total_orders = sum(day["orders"] for day in sales_series)
-    sales_summary = (
-        f"Sales over time for the last {len(sales_series)} days: "
-        f"{sales_total_orders} paid orders, total revenue ₹{sales_total_revenue}"
-    )
+    chart = _sales_chart_context(sales_series, range_start, range_end)
 
     # One batched pk -> username fetch (no N+1); a user that vanishes between
     # get_stats() and here degrades to a dash, never a 500.
@@ -246,11 +380,12 @@ def dashboard(request):
             "low_stock_items": low_stock_items,
             "out_of_stock_items": out_of_stock_items,
             "status_choices": Order.STATUS_CHOICES,
+            "sales_series": sales_series,
+            "sales_max_revenue": chart["sales_max_revenue"],
+            "sales_summary": chart["sales_summary"],
+            "sales_window_label": chart["sales_window_label"],
             "kpi_context": kpi_context,
             "entitlement": kpi_context.entitlement,
-            "sales_series": sales_series,
-            "sales_max_revenue": sales_max_revenue,
-            "sales_summary": sales_summary,
         },
     )
 

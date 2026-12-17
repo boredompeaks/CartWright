@@ -11,6 +11,14 @@
   hand-maintained list of either.
 </p>
 
+{% if new_staff_enrollment_locked %}
+<p>
+  <strong>New staff enrollment is paused under the current licence</strong>
+  (status {{ entitlement.status }}, tier {{ entitlement.tier }}):
+  {{ new_staff_enrollment_message }}
+</p>
+{% endif %}
+
 <p>
   {{ surface_count }} registered admin surface{{ surface_count|pluralize }} declare
   RBAC metadata. Capabilities the current account holds are marked

@@ -13,6 +13,29 @@ anonymous callers get no box, so the login page is unchanged.{% endcomment %}
 
 {% block nav-global %}
   {{ block.super }}
+  {% if entitlement_banner %}
+    <div id="entitlement-banner" role="status" style="margin:6px 0;padding:6px 10px;border-left:4px solid {% if entitlement_banner.kind == 'integrity' %}#b91c1c{% elif entitlement_banner.kind == 'config' %}#b45309{% else %}#1d4ed8{% endif %};background:{% if entitlement_banner.kind == 'integrity' %}#fee2e2{% elif entitlement_banner.kind == 'config' %}#fef3c7{% else %}#dbeafe{% endif %};font-size:13px">
+      <strong>{{ entitlement_banner.tier|capfirst }} license</strong>
+      <span>{{ entitlement_banner.lic_id }}</span>
+      <span>· {{ entitlement_banner.status }}</span>
+      {% if entitlement_banner.error_class %}<span>· {{ entitlement_banner.error_class }}</span>{% endif %}
+      {% if entitlement_banner.expires_at %}<span>· expires {{ entitlement_banner.expires_at|date:"Y-m-d" }}</span>{% endif %}
+      {% if entitlement_banner.grace_days != None %}<span>· grace {{ entitlement_banner.grace_days }} day(s) left</span>{% endif %}
+      {% if entitlement_banner.breach %}<span>· breach: {{ entitlement_banner.breach }}</span>{% endif %}
+      {% if entitlement_banner.kind == 'integrity' %}
+        <span>· Integrity problem: convenience features may be limited; commerce, refunds and staff management are unaffected.</span>
+      {% elif entitlement_banner.kind == 'config' %}
+        <span>· Configuration problem: no feature has been downgraded; fix the setting.</span>
+      {% elif entitlement_banner.degraded %}
+        <span>· Convenience features are limited; commerce, refunds and staff management are unaffected.</span>
+      {% endif %}
+      <form method="post" action="{% url 'dismiss-entitlement-banner' %}" style="display:inline">
+        {% csrf_token %}
+        <input type="hidden" name="next" value="{{ request.get_full_path }}">
+        <button type="submit" style="border:0;background:none;text-decoration:underline;cursor:pointer">Dismiss</button>
+      </form>
+    </div>
+  {% endif %}
   {% if user.is_staff and user.is_active %}
     <form id="global-search" action="{% url 'admin-global-search' %}" method="get" role="search">
       <label for="global-search-q" class="visually-hidden">Search orders, products and customers</label>

@@ -5,6 +5,7 @@ from django import forms
 from django.contrib import admin, messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Count
 from django.http import HttpResponse, HttpResponseRedirect
 from django.shortcuts import render
 from django.urls import reverse
@@ -16,10 +17,10 @@ from common.saved_filters import SavedFilterMixin
 from .models import Product, ProductVariant, StockMovement
 from .serializers import ProductSerializer
 
-# Entitlement bits are resolved lazily inside guarded paths (RoleAware
-# helpers, literal fallbacks here) so removing a constant/guard in
-# ops.entitlement cannot crash admin autodiscovery or boot.
+# Entitlement bits resolved lazily in guarded paths (RoleAware helpers);
+# local literals are the boot-safe fallbacks if a constant is removed.
 FEATURE_EXPORTS = 0x02
+FEATURE_BULK = 0x08
 
 INLINE_STOCK_FIELD = "stock"
 INLINE_STOCK_REASON = StockMovement.Reason.CORRECTION
@@ -87,6 +88,74 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
             "Confirm to continue."
         ),
     }
+
+    def _entitlement_context(self, request=None):
+        return self._entitlement_context_safe(request)
+
+    def _bulk_limit(self, request=None):
+        mask = self._entitlement_mask(self._entitlement_context_safe(request))
+        if mask & self._entitlement_bit("BULK", FEATURE_BULK):
+            return None
+        return 1
+
+    # bulk_limit naming kept for the consumer-guard sentinel/readability.
+    bulk_limit = _bulk_limit
+
+    def _throttle_queryset(self, request, queryset):
+        """First-row-only queryset when 0x08 is cleared (bulk delete)."""
+        if self._bulk_limit(request) is None:
+            return queryset
+        first_pk = queryset.order_by("pk").values_list("pk", flat=True).first()
+        self.message_user(
+            request,
+            "Bulk mutations are limited to 1 product per request "
+            "under the current license.",
+            messages.WARNING,
+        )
+        return queryset.filter(pk=first_pk) if first_pk is not None else queryset.none()
+
+    def delete_queryset(self, request, queryset):
+        return super().delete_queryset(
+            request, self._throttle_queryset(request, queryset)
+        )
+
+    # Only a row the action can really change is eligible for the one-item
+    # throttle (owner ruling, PR332): delist targets on-sale rows, relist
+    # off-sale, and a stock adjustment needs an unambiguous variant target.
+    action_eligibility_filters = {
+        "delist_products": "_eligible_on_sale_products",
+        "relist_products": "_eligible_on_sale_products",
+        "adjust_stock": "_eligible_stock_products",
+    }
+
+    def _eligible_on_sale_products(self, request, queryset, action_name):
+        # Delist flips on-sale rows off; relist flips off-sale rows back on.
+        return queryset.filter(is_active=action_name != "relist_products")
+
+    def _eligible_stock_products(self, request, queryset, action_name):
+        """Rows adjust_stock can write without an explicit variant.
+
+        ``Product.adjust_stock`` refuses a multi-variant product (no
+        unambiguous target); letting such a row take the one-item slot made
+        the whole action a no-op with an error message.
+        """
+        return queryset.annotate(_admin_variant_count=Count("variants")).filter(
+            _admin_variant_count__lte=1
+        )
+
+    def _throttle_products(self, request, products):
+        """With 0x08 cleared, bulk product mutations throttle to 1/request."""
+        items = list(products)
+        limit = self._bulk_limit(request)
+        if limit is not None and len(items) > limit:
+            self.message_user(
+                request,
+                "Bulk mutations are limited to 1 product per request "
+                "under the current license.",
+                messages.WARNING,
+            )
+            return items[:limit]
+        return items
 
     def render_action_confirmation(self, request, action, queryset):
         return super().render_confirmation(
@@ -226,7 +295,7 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 reason = form.cleaned_data["reason"]
                 note = form.cleaned_data["note"]
                 adjusted, failed = [], []
-                for product in queryset:
+                for product in self._throttle_products(request, queryset):
                     try:
                         product.adjust_stock(request.user, delta, reason, note)
                         adjusted.append(product)
@@ -300,7 +369,9 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         StockMovement ledger stay untouched. Targets are captured before the
         bulk ``update()`` so the LogEntry names exactly the rows that moved.
         """
-        targets = list(queryset.filter(is_active=not on_sale))
+        targets = self._throttle_products(
+            request, queryset.filter(is_active=not on_sale)
+        )
         if not targets:
             # Idempotent rest state, not an error: a no-op writes no LogEntry,
             # which would claim a mutation that did not happen.
@@ -380,7 +451,24 @@ class ProductVariantAdmin(RoleAwareModelAdmin):
         self._guard_not_last_variant(obj)
         return super().delete_model(request, obj)
 
+    def _throttle_variant_queryset(self, request, queryset):
+        """With 0x08 cleared, a bulk variant delete keeps only one row."""
+        mask = self._entitlement_mask(self._entitlement_context_safe(request))
+        if mask & self._entitlement_bit("BULK", FEATURE_BULK):
+            return queryset
+        first_pk = queryset.order_by("pk").values_list("pk", flat=True).first()
+        self.message_user(
+            request,
+            "Bulk mutations are limited to 1 variant per request "
+            "under the current license.",
+            messages.WARNING,
+        )
+        if first_pk is None:
+            return queryset.none()
+        return queryset.filter(pk=first_pk)
+
     def delete_queryset(self, request, queryset):
+        queryset = self._throttle_variant_queryset(request, queryset)
         by_product = {}
         for variant in queryset:
             by_product.setdefault(variant.product_id, []).append(variant.id)

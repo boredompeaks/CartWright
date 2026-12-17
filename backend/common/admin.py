@@ -405,6 +405,22 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
         eligible = method(request, queryset, action_name)
         return queryset if eligible is None else eligible
 
+    def _throttled_selection(self, action_name, request, queryset):
+        """``(rows, narrowed)``: what the one-item throttle hands the action.
+
+        Shared by the guard and the confirmation preview so the interstitial
+        can never promise more than the commit will attempt (PR338 F4).
+        ``narrowed`` is False when nothing is eligible - the action then gets
+        the original selection and reports its own reasons for every row.
+        """
+        eligible = self._action_eligibility(action_name, request, queryset)
+        first_pk = None
+        with contextlib.suppress(Exception):
+            first_pk = eligible.order_by("pk").values_list("pk", flat=True).first()
+        if first_pk is None:
+            return queryset, False
+        return eligible.filter(pk=first_pk), True
+
     def _entitlement_bit(self, name, fallback):
         try:
             from ops import entitlement as _ent
@@ -494,16 +510,10 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
                 # Eligibility first: the one allowed mutation goes to a row
                 # the action can actually change, never to an ineligible
                 # lowest-pk row that would consume the slot.
-                eligible = admin_self._action_eligibility(
+                queryset, throttled = admin_self._throttled_selection(
                     action.name, request, queryset
                 )
-                first_pk = None
-                with contextlib.suppress(Exception):
-                    first_pk = (
-                        eligible.order_by("pk").values_list("pk", flat=True).first()
-                    )
-                if first_pk is not None:
-                    queryset = eligible.filter(pk=first_pk)
+                if throttled:
                     with contextlib.suppress(Exception):
                         admin_self.message_user(
                             request,
@@ -559,11 +569,12 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
             preview = queryset
             if admin_self._bulk_throttled(action, request):
                 # Under the one-item throttle the preview shows exactly the
-                # eligible subset the execution will pick from - the
-                # interstitial can only promise what will run. With the full
-                # bulk allowance the preview keeps every row (and its
-                # per-row skip reasons).
-                preview = admin_self._action_eligibility(action.name, request, preview)
+                # selection the execution will receive - the interstitial can
+                # only promise what will run. With the full bulk allowance the
+                # preview keeps every row (and its per-row skip reasons).
+                preview, _narrowed = admin_self._throttled_selection(
+                    action.name, request, preview
+                )
             return admin_self.render_action_confirmation(request, action, preview)
 
         return confirmed_first

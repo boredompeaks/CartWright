@@ -914,9 +914,7 @@ def compute_monthly_metered(start, end, *, now=None):
         # legacy delivered) order, counted once. A refunded order nets out of
         # GMV and no longer counts as completed.
         completed = fulfilment == "fulfilled" or status == "delivered"
-        fully_refunded = payment_status == "refunded" or (
-            refunded and net <= 0
-        )
+        fully_refunded = payment_status == "refunded" or (refunded and net <= 0)
         if completed and not fully_refunded:
             orders += 1
     return total, orders
@@ -1438,9 +1436,7 @@ def _breach_grace(reasons, current, *, grace_days, record=True):
                 identity = _deployment_identity()
                 if identity.breach_first_seen:
                     identity.breach_first_seen = {}
-                    identity.save(
-                        update_fields=["breach_first_seen", "updated_at"]
-                    )
+                    identity.save(update_fields=["breach_first_seen", "updated_at"])
             except Exception:
                 logger.debug("breach grace could not be cleared", exc_info=True)
         return True
@@ -1587,7 +1583,7 @@ def _identity_integrity_failed():
 CONSUMER_GUARD_SENTINELS = {
     "orders/admin.py": ("def export_csv", "FEATURE_EXPORTS", "throttle_pks"),
     "products/admin.py": ("def export_csv", "FEATURE_EXPORTS", "bulk_limit"),
-    "accounts/admin.py": ("_staff_management_locked", "def has_delete_permission"),
+    "accounts/admin.py": ("_new_enrollment_blocked", "def has_add_permission"),
     "common/admin.py": ("_entitlement_guard",),
     "ops/views.py": ("def compliance_snapshot", "get_monthly_kpi_summary"),
     "ops/services.py": ("def get_monthly_kpi_summary",),
@@ -1661,8 +1657,17 @@ def _guard_products_admin(tree):
 
 
 def _guard_accounts_admin(tree):
-    method = _ast_method(_ast_class(tree, "StoreUserAdmin"), "has_delete_permission")
-    return bool(method) and _ast_has_call(method, "_staff_management_locked")
+    klass = _ast_class(tree, "StoreUserAdmin")
+    add = _ast_method(klass, "has_add_permission")
+    delete = _ast_method(klass, "has_delete_permission")
+    return (
+        bool(add)
+        and _ast_has_call(add, "_new_enrollment_blocked")
+        and bool(delete)
+        # RBAC is never licence-gated: deleting a staff user must not
+        # consult an entitlement lock.
+        and not _ast_has_call(delete, "_staff_management_locked")
+    )
 
 
 def _guard_common_admin(tree):
@@ -1933,6 +1938,16 @@ def throttle_pks(context_or_mask, pks):
     return values[:limit], len(values) > limit
 
 
+def new_staff_enrollment_allowed(context_or_mask):
+    """Whether a NEW staff user may be created (its own narrow guard).
+
+    Deliberately NOT ``staff.manage``: existing staff keep every RBAC
+    operation in every licence state, while a degraded licence may pause only
+    the creation of new staff users.
+    """
+    return bool(_mask_of(context_or_mask) & CONVENIENCE_FEATURES)
+
+
 def payment_required_response(message="Payment Required"):
     return HttpResponse(message, status=402)
 
@@ -2029,9 +2044,7 @@ def build_monthly_kpi_context_safe(period=None, *, now=None):
         # A detected wiring failure is the one fail-closed verdict: a later
         # metering/config error in the retry must never erase it.
         integrity_failed = error_class == ERROR_INTEGRITY
-        parsed = _free_license(
-            ERROR_INTEGRITY if integrity_failed else ERROR_CONFIG
-        )
+        parsed = _free_license(ERROR_INTEGRITY if integrity_failed else ERROR_CONFIG)
         entitlement = EntitlementContext(
             lic_id=parsed.lic_id,
             tier=parsed.tier,
@@ -2223,6 +2236,11 @@ def _post_telemetry(payload, *, poster=None, url=None):
         # reason in last_error and the wiring check raises the alarm.
         logger.warning("refusing invalid or cleartext telemetry endpoint: %s", endpoint)
         return False, "invalid or cleartext telemetry endpoint refused", None
+    return _post_telemetry_secure(endpoint, payload, poster=poster)
+
+
+def _post_telemetry_secure(endpoint, payload, *, poster=None):
+    """The transport half of :func:`_post_telemetry` (endpoint already vetted)."""
     timeout = _telemetry_timeout_seconds()
     try:
         if poster is not None:

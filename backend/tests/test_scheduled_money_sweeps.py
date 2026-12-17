@@ -72,7 +72,7 @@ class ExtraScheduleShapeTests(SimpleTestCase):
             "common.tasks.purge_notification_outbox",
         )
 
-    def test_extra_schedule_is_exactly_the_five_money_path_entries(self):
+    def test_extra_schedule_is_exactly_the_money_path_entries(self):
         self.assertEqual(set(settings.CELERY_BEAT_EXTRA_SCHEDULE), EXPECTED_EXTRA_KEYS)
         self.assertEqual(
             set(settings.CELERY_BEAT_EXTRA_SCHEDULE) - EXPECTED_BASE_KEYS,
