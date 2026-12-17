@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import threading
 from datetime import timedelta
 from decimal import Decimal
 from io import StringIO
@@ -9,11 +10,13 @@ from unittest.mock import patch
 import razorpay
 from django.apps import apps
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.core import mail
+from django.core.cache import cache
 from django.core.management import call_command
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models.query import QuerySet
-from django.test import override_settings
+from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 from rest_framework.permissions import AllowAny
 
@@ -39,7 +42,13 @@ from orders.state import (
     TRIGGER_PAYMENT_WEBHOOK,
     status_for_payment,
 )
-from orders.webhooks import razorpay_webhook
+from orders.webhooks import (
+    _apply_captured,
+    _apply_refunded,
+    _dedup_key,
+    _minimised_payload,
+    razorpay_webhook,
+)
 from products.models import Product, StockMovement, StockReservation
 
 WEBHOOK_URL = "/api/v1/webhooks/razorpay/"
@@ -1285,10 +1294,15 @@ class CaptureReconciliationTests(WebhookTestCase):
         self.assertIsNone(order.paid_at)
 
     def test_capture_of_a_cancelled_order_is_recorded_and_refused(self):
+        # #86 S2/G4: the amount/currency/entity gates prove this cancelled
+        # order's captured money, so the capture is refused as a sale but
+        # bound held-for-refund (status unmoved, no sale) instead of
+        # vanishing unbound.
         order = self.make_pending_order()
         order.status = "cancelled"
         order.cancelled_at = order.created_at
         order.save(update_fields=["status", "cancelled_at"])
+        hold = self.hold_stock(order)
 
         response = self.deliver(self.capture_event(order))
 
@@ -1297,7 +1311,233 @@ class CaptureReconciliationTests(WebhookTestCase):
             PaymentEvent.objects.get().outcome, PaymentEvent.Outcome.REFUSED
         )
         order.refresh_from_db()
+        self.assertEqual(order.status, "cancelled")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        self.assertIsNotNone(order.paid_at)
+        self.assertIsNotNone(order.held_for_refund_at)
+        self.assertEqual(order.razorpay_order_minor_units, 120050)
+        self.assertEqual(order.refundable_remaining, Decimal("1200.50"))
+        self.assertFalse(OrderStatusEvent.objects.exists())
+        self.assertEqual(StockMovement.objects.count(), 0)
+        hold.refresh_from_db()
+        self.assertEqual(hold.status, StockReservation.Status.RELEASED)
+        audit = AuditEvent.objects.get(
+            event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH
+        )
+        self.assertEqual(audit.order, order)
+        self.assertEqual(audit.detail["reason"], "capture_transition_refused")
+        self.assertEqual(audit.detail["settlement"], "held_for_refund")
+        self.assertEqual(audit.detail["order_status"], "cancelled")
+        self.assertEqual(audit.detail["payment_status"], "pending")
+        self.assertEqual(audit.detail["razorpay_payment_id"], "pay_TEST9")
+
+        # The bound held money is compensatable through the existing seam:
+        # a staff reservation for the full captured balance succeeds.
+        from django.test import RequestFactory
+
+        from orders.refunds import reserve_refund
+
+        staff = self.make_user("cancelled-refund-staff")
+        staff.is_staff = True
+        staff.save(update_fields=["is_staff"])
+        request = RequestFactory().post("/")
+        request.user = staff
+        reservation = reserve_refund(
+            request,
+            order_id=order.pk,
+            reason="Cancelled held capture",
+            idempotency_key="g4-cancelled-held",
+        )
+        self.assertEqual(reservation.refund.status, Refund.Status.PENDING)
+        self.assertEqual(reservation.refund.amount, Decimal("1200.50"))
+
+    def test_capture_of_an_advanced_order_binds_held_without_moving_it(self):
+        # #86 S2/G4: shipped/delivered are equally un-transitionable to
+        # confirmed; a provably-this-order capture binds held there too
+        # and the order's status/fulfilment do not move.
+        # Created in the advanced state: the save guards rightly refuse a
+        # pending -> delivered shortcut after the fact.
+        order = Order.objects.create(
+            user=self.make_user(username="advanced-buyer"),
+            full_name="Buyer Person",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("1200.50"),
+            status="delivered",
+            fulfilment_status="fulfilled",
+            razorpay_order_id="order_TEST9",
+        )
+        order.order_number = f"ORD-2026-{order.pk:08d}"
+        order.save(update_fields=["order_number"])
+
+        response = self.deliver(self.capture_event(order))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            PaymentEvent.objects.get().outcome, PaymentEvent.Outcome.REFUSED
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.status, "delivered")
+        self.assertEqual(order.fulfilment_status, "fulfilled")
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        self.assertIsNotNone(order.held_for_refund_at)
+        self.assertFalse(OrderStatusEvent.objects.exists())
+
+    def test_cancelled_capture_during_maintenance_binds_nothing(self):
+        # Devin #299 x #199-1: a closed store defers writes, and a deferred
+        # capture must not stay queued on a terminal order, so the
+        # transition-refused capture keeps the plain refusal and binds
+        # nothing; the gateway-side held detector covers the money until an
+        # operator acts after reopening. Guard pin: same shape on base.
+        row = apps.get_model("ops", "SiteSettings").load()
+        row.maintenance_mode = True
+        row.save()
+        self.addCleanup(self._reopen_store)
+        order = self.make_pending_order()
+        order.status = "cancelled"
+        order.cancelled_at = order.created_at
+        order.save(update_fields=["status", "cancelled_at"])
+
+        response = self.deliver(self.capture_event(order), event_id="evt_G4MAINT")
+
+        self.assertEqual(response.status_code, 200)
+        event = PaymentEvent.objects.get(event_id="evt_G4MAINT")
+        self.assertEqual(event.outcome, PaymentEvent.Outcome.REFUSED)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "cancelled")
         self.assertEqual(order.payment_status, "pending")
+        self.assertIsNone(order.razorpay_payment_id)
+        self.assertIsNone(order.held_for_refund_at)
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH
+            ).exists()
+        )
+
+    def _reopen_store(self):
+        row = apps.get_model("ops", "SiteSettings").load()
+        row.maintenance_mode = False
+        row.save()
+
+    def test_cod_capture_transition_refusal_binds_nothing(self):
+        # #86 S2/G4 guard: COD money declares no captured edge and the
+        # refund seam refuses COD outright, so a gateway capture naming a
+        # COD order keeps the log-only refusal (its detector alert stays
+        # gateway-side) and binds nothing.
+        # Created in the COD state: cod_pending is an initial value, not
+        # a payment edge an existing pending row may move along.
+        order = Order.objects.create(
+            user=self.make_user(username="cod-buyer"),
+            full_name="Buyer Person",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("1200.50"),
+            status="cancelled",
+            payment_method="cod",
+            payment_status="cod_pending",
+            razorpay_order_id="order_TEST9",
+        )
+        order.order_number = f"ORD-2026-{order.pk:08d}"
+        order.save(update_fields=["order_number"])
+
+        response = self.deliver(self.capture_event(order))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            PaymentEvent.objects.get().outcome, PaymentEvent.Outcome.REFUSED
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "cod_pending")
+        self.assertIsNone(order.razorpay_payment_id)
+        self.assertIsNone(order.held_for_refund_at)
+        self.assertIsNone(order.paid_at)
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                detail__settlement="held_for_refund",
+            ).exists()
+        )
+
+    def test_early_refund_reconciles_when_a_cancelled_capture_binds_held(self):
+        # #86 S2/G4: bind_held_capture reconciles refunds recorded before
+        # the payment was bound, on the transition-refused site too.
+        order = self.make_pending_order()
+        early = self.deliver(
+            {
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": "rfnd_G4EARLY",
+                            "payment_id": "pay_TEST9",
+                            "amount": 20000,
+                            "status": "processed",
+                        }
+                    }
+                },
+            },
+            event_id="evt_REFUND_G4",
+        )
+        self.assertEqual(early.status_code, 200)
+        self.assertFalse(Refund.objects.exists())
+        order.status = "cancelled"
+        order.cancelled_at = order.created_at
+        order.save(update_fields=["status", "cancelled_at"])
+
+        response = self.deliver(self.capture_event(order))
+
+        self.assertEqual(response.status_code, 200)
+        refund = Refund.objects.get(gateway_refund_id="rfnd_G4EARLY")
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.amount, Decimal("200.00"))
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "cancelled")
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertIsNotNone(order.held_for_refund_at)
+        self.assertEqual(order.refundable_remaining, Decimal("1000.50"))
+
+    def test_duplicate_capture_after_transition_bind_moves_nothing_twice(self):
+        # #86 S2/G4 idempotency: a second delivery (new event id) of the
+        # same captured payment lands on the already-captured branch; the
+        # bind, stamp and single settlement audit are unchanged.
+        order = self.make_pending_order()
+        order.status = "cancelled"
+        order.cancelled_at = order.created_at
+        order.save(update_fields=["status", "cancelled_at"])
+
+        first = self.deliver(self.capture_event(order))
+        self.assertEqual(first.status_code, 200)
+        order.refresh_from_db()
+        held_at = order.held_for_refund_at
+        self.assertIsNotNone(held_at)
+
+        second = self.deliver(self.capture_event(order), event_id="evt_TEST0002_DUP")
+
+        self.assertEqual(second.status_code, 200)
+        # Same signed payload collapses on the dedup_key: one recorded
+        # delivery, replayed without a second effect.
+        self.assertEqual(PaymentEvent.objects.count(), 1)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "captured")
+        self.assertEqual(order.razorpay_payment_id, "pay_TEST9")
+        self.assertEqual(order.held_for_refund_at, held_at)
+        self.assertEqual(Refund.objects.count(), 0)
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                event_type=AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                detail__settlement="held_for_refund",
+            ).count(),
+            1,
+        )
 
     def test_capture_with_a_malformed_entity_is_recorded_and_refused(self):
         order = self.make_pending_order()
@@ -4039,3 +4279,426 @@ class SaleCommitServiceTests(WebhookTestCase):
         self.assertEqual(
             len(order_locks), 1, f"expected one locked order read: {order_locks}"
         )
+
+
+@tag("orders")
+@override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
+class RefundCaptureOverlapRaceTests(TransactionTestCase):
+    """Devin #299: a refund delivery overlapping the capture bind.
+
+    The refund handler looks its order up before the capture has committed
+    the payment reference (finds none) and commits after the capture's
+    in-transaction reconcile has already run. Left unhealed, the refund event
+    stays bare (order NULL, no Refund row) while the local balance still
+    shows the pre-refund amount. Two connections and a commit ordering are
+    the proof, so only PostgreSQL makes it real.
+    """
+
+    reset_sequences = True
+
+    def setUp(self):
+        cache.clear()
+
+    def sign(self, raw_body):
+        return hmac.new(
+            WEBHOOK_SECRET.encode("utf-8"), raw_body, hashlib.sha256
+        ).hexdigest()
+
+    def deliver(self, body, event_id):
+        raw = json.dumps(body).encode("utf-8")
+        return self.client.post(
+            WEBHOOK_URL,
+            data=raw,
+            content_type="application/json",
+            HTTP_X_RAZORPAY_EVENT_ID=event_id,
+            HTTP_X_RAZORPAY_SIGNATURE=self.sign(raw),
+        )
+
+    def _pending_order(self):
+        User = get_user_model()
+        buyer = User.objects.create_user(
+            username="overlap-buyer", password="S3cure-Passphrase!"
+        )
+        order = Order.objects.create(
+            user=buyer,
+            full_name="Buyer Person",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("1200.50"),
+            razorpay_order_id="order_OVERLAP",
+        )
+        order.order_number = f"ORD-2026-{order.pk:08d}"
+        order.save(update_fields=["order_number"])
+        return order
+
+    def test_a_refund_racing_the_capture_bind_is_reconciled(self):
+        if connection.vendor != "postgresql":
+            self.skipTest(
+                "overlap race is a two-connection commit-ordering proof; "
+                "only PostgreSQL makes it real"
+            )
+        order = self._pending_order()
+        refund_body = {
+            "event": "payment.refunded",
+            "payload": {
+                "refund": {
+                    "entity": {
+                        "id": "rfnd_OVERLAP",
+                        "payment_id": "pay_OVERLAP",
+                        "amount": 20000,
+                        "currency": "INR",
+                        "status": "processed",
+                    }
+                }
+            },
+        }
+        capture_body = {
+            "event": "payment.captured",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": "pay_OVERLAP",
+                        "order_id": order.razorpay_order_id,
+                        "amount": 120050,
+                        "currency": "INR",
+                        "status": "captured",
+                    }
+                }
+            },
+        }
+        refund_in_flight = threading.Event()
+        capture_delivered = threading.Event()
+        errors = {}
+
+        def run_refund():
+            # The endpoint's shape: insert the delivery, apply the handler,
+            # save the outcome, commit -- the commit is the window we hold.
+            try:
+                with transaction.atomic():
+                    event = PaymentEvent.objects.create(
+                        event_id="evt_OVERLAP_REFUND",
+                        dedup_key=_dedup_key(refund_body),
+                        event_type="payment.refunded",
+                        payload=_minimised_payload(refund_body),
+                    )
+                    event.outcome = _apply_refunded(event, refund_body)
+                    event.save(
+                        update_fields=[
+                            "outcome",
+                            "order",
+                            "amount",
+                            "gateway_payment_id",
+                        ]
+                    )
+                    refund_in_flight.set()
+                    if not capture_delivered.wait(30):
+                        raise AssertionError("capture delivery never completed")
+            except Exception as exc:  # noqa: BLE001 - re-raised in the main thread
+                errors["refund"] = exc
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=run_refund)
+        thread.start()
+        try:
+            self.assertTrue(
+                refund_in_flight.wait(30), "refund never reached its commit window"
+            )
+            captured = self.deliver(capture_body, "evt_OVERLAP_CAPTURE")
+            self.assertEqual(captured.status_code, 200)
+        finally:
+            capture_delivered.set()
+            thread.join(30)
+        self.assertFalse(thread.is_alive(), "refund thread hung")
+        self.assertEqual(errors, {})
+
+        refund_event = PaymentEvent.objects.get(event_id="evt_OVERLAP_REFUND")
+        self.assertEqual(refund_event.order, order)
+        self.assertEqual(refund_event.outcome, PaymentEvent.Outcome.APPLIED)
+        refund = Refund.objects.get(gateway_refund_id="rfnd_OVERLAP")
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.amount, Decimal("200.00"))
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("1000.50"))
+
+    def test_a_capture_racing_a_refund_commit_reconciles_after_commit(self):
+        if connection.vendor != "postgresql":
+            self.skipTest(
+                "overlap race is a two-connection commit-ordering proof; "
+                "only PostgreSQL makes it real"
+            )
+        order = self._pending_order()
+        refund_body = {
+            "event": "payment.refunded",
+            "payload": {
+                "refund": {
+                    "entity": {
+                        "id": "rfnd_OVERLAP",
+                        "payment_id": "pay_OVERLAP",
+                        "amount": 20000,
+                        "currency": "INR",
+                        "status": "processed",
+                    }
+                }
+            },
+        }
+        capture_body = {
+            "event": "payment.captured",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": "pay_OVERLAP",
+                        "order_id": order.razorpay_order_id,
+                        "amount": 120050,
+                        "currency": "INR",
+                        "status": "captured",
+                    }
+                }
+            },
+        }
+        capture_in_flight = threading.Event()
+        refund_committed = threading.Event()
+        errors = {}
+
+        def run_capture():
+            # Mirror of the refund window above, on the binding side: the
+            # capture binds and reconciles, then its commit is held until
+            # the refund delivery has committed its bare row.
+            try:
+                with transaction.atomic():
+                    event = PaymentEvent.objects.create(
+                        event_id="evt_OVERLAP_CAPTURE_INFLIGHT",
+                        dedup_key=_dedup_key(capture_body),
+                        event_type="payment.captured",
+                        payload=_minimised_payload(capture_body),
+                    )
+                    event.outcome = _apply_captured(event, capture_body)
+                    event.save(
+                        update_fields=[
+                            "outcome",
+                            "order",
+                            "amount",
+                            "gateway_payment_id",
+                        ]
+                    )
+                    capture_in_flight.set()
+                    if not refund_committed.wait(30):
+                        raise AssertionError("refund delivery never completed")
+            except Exception as exc:  # noqa: BLE001 - re-raised in the main thread
+                errors["capture"] = exc
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=run_capture)
+        thread.start()
+        try:
+            self.assertTrue(
+                capture_in_flight.wait(30), "capture never reached its commit window"
+            )
+            refunded = self.deliver(refund_body, "evt_OVERLAP_REFUND_LATE")
+            self.assertEqual(refunded.status_code, 200)
+        finally:
+            refund_committed.set()
+            thread.join(30)
+        self.assertFalse(thread.is_alive(), "capture thread hung")
+        self.assertEqual(errors, {})
+
+        refund_event = PaymentEvent.objects.get(event_id="evt_OVERLAP_REFUND_LATE")
+        self.assertEqual(refund_event.order, order)
+        self.assertEqual(refund_event.outcome, PaymentEvent.Outcome.APPLIED)
+        refund = Refund.objects.get(gateway_refund_id="rfnd_OVERLAP")
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.amount, Decimal("200.00"))
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("1000.50"))
+
+
+@tag("orders")
+@override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
+class BareRefundHealingTests(WebhookTestCase):
+    """Devin #299: a bare refund is healed on redelivery, exactly once.
+
+    ``_captured_order_with_bare_refund`` builds the durable aftermath of the
+    overlap race without threads: the capture is already applied, and the
+    refund delivery exists only as its bare event row -- exactly what the
+    racing delivery committed before the fix.
+    """
+
+    REFUND_BODY = {
+        "event": "payment.refunded",
+        "payload": {
+            "refund": {
+                "entity": {
+                    "id": "rfnd_HEAL",
+                    "payment_id": "pay_HEAL",
+                    "amount": 20000,
+                    "currency": "INR",
+                    "status": "processed",
+                }
+            }
+        },
+    }
+
+    def _captured_order_with_bare_refund(self):
+        order = self.make_pending_order(
+            total="1200.50", gateway_order="order_HEAL", gateway_payment=None
+        )
+        capture_body = self.capture_event(
+            order, payment_id="pay_HEAL", amount_minor=120050
+        )
+        captured = self.deliver(capture_body, event_id="evt_HEAL_CAPTURE")
+        self.assertEqual(captured.status_code, 200)
+        bare = PaymentEvent.objects.create(
+            event_id="evt_HEAL_REFUND",
+            dedup_key=_dedup_key(self.REFUND_BODY),
+            event_type="payment.refunded",
+            gateway_payment_id="pay_HEAL",
+            amount=Decimal("200.00"),
+            payload=_minimised_payload(self.REFUND_BODY),
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+        self.assertFalse(Refund.objects.exists())
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("1200.50"))
+        return order, capture_body, bare
+
+    def _assert_healed(self, order):
+        self.assertEqual(
+            Refund.objects.filter(gateway_refund_id="rfnd_HEAL").count(), 1
+        )
+        refund = Refund.objects.get(gateway_refund_id="rfnd_HEAL")
+        self.assertEqual(refund.order, order)
+        self.assertEqual(refund.amount, Decimal("200.00"))
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.refundable_remaining, Decimal("1000.50"))
+
+    def test_a_capture_redelivery_heals_a_bare_refund(self):
+        order, capture_body, bare = self._captured_order_with_bare_refund()
+
+        redelivery = self.deliver(capture_body, event_id="evt_HEAL_CAPTURE")
+
+        self.assertEqual(redelivery.status_code, 200)
+        self.assertEqual(redelivery.json()["status"], "duplicate")
+        self._assert_healed(order)
+        bare.refresh_from_db()
+        self.assertEqual(bare.order, order)
+        self.assertEqual(bare.outcome, PaymentEvent.Outcome.APPLIED)
+
+    def test_the_refund_drain_heals_a_bare_refund_without_any_redelivery(self):
+        # Devin #299 thread 2: the post-commit reconcile is best-effort, so
+        # the committed refund event row is the durable retry -- the
+        # scheduled drain books it with no provider redelivery at all.
+        order, _capture_body, bare = self._captured_order_with_bare_refund()
+        out = StringIO()
+
+        call_command("drain_recorded_refunds", stdout=out)
+
+        self._assert_healed(order)
+        bare.refresh_from_db()
+        self.assertEqual(bare.order, order)
+        self.assertEqual(bare.outcome, PaymentEvent.Outcome.APPLIED)
+        self.assertIn("booked 1", out.getvalue())
+        # Idempotent second pass: the queue is empty, the ledger unchanged.
+        out = StringIO()
+        call_command("drain_recorded_refunds", stdout=out)
+        self.assertIn("examined 0 recorded refund(s)", out.getvalue())
+        self.assertEqual(
+            Refund.objects.filter(gateway_refund_id="rfnd_HEAL").count(), 1
+        )
+
+    def test_the_refund_drain_counts_and_isolates_failures(self):
+        # Hand-written counts: one booked, one unbound, one poison row; the
+        # poison row must not stop the pass and is named in the log.
+        order, _capture_body, _bare = self._captured_order_with_bare_refund()
+        PaymentEvent.objects.create(
+            event_id="evt_DRAIN_UNBOUND",
+            dedup_key="drain-unbound",
+            event_type="payment.refunded",
+            outcome=PaymentEvent.Outcome.RECORDED,
+            payload={},
+        )
+        # A refund whose payment is not bound yet counts as unbound via the
+        # reconcile answer, not only via a missing payment reference.
+        PaymentEvent.objects.create(
+            event_id="evt_DRAIN_UNBOUND_GW",
+            dedup_key="drain-unbound-gw",
+            event_type="payment.refunded",
+            gateway_payment_id="pay_NOORDER",
+            outcome=PaymentEvent.Outcome.RECORDED,
+            payload={},
+        )
+        # A recorded capture is not a refund delivery: the queue filter
+        # must leave it alone (it is the maintenance drain's row).
+        PaymentEvent.objects.create(
+            event_id="evt_DRAIN_CAPTURE",
+            dedup_key="drain-capture",
+            event_type="payment.captured",
+            gateway_payment_id="pay_CAPT",
+            outcome=PaymentEvent.Outcome.RECORDED,
+            payload={},
+        )
+        # Two poison rows: the counter accumulates, it is not pinned to one.
+        for suffix in ("FAIL", "FAIL2"):
+            PaymentEvent.objects.create(
+                event_id=f"evt_DRAIN_{suffix}",
+                dedup_key=f"drain-{suffix.lower()}",
+                event_type="payment.refunded",
+                gateway_payment_id=f"pay_{suffix}",
+                outcome=PaymentEvent.Outcome.RECORDED,
+                payload={},
+            )
+        from orders import recorded_refunds as recorded_module
+
+        real = recorded_module._reconcile_bound_refunds
+
+        def flaky(payment_id):
+            if payment_id in ("pay_FAIL", "pay_FAIL2"):
+                raise RuntimeError("lock timeout")
+            return real(payment_id)
+
+        out = StringIO()
+        with patch.object(
+            recorded_module, "_reconcile_bound_refunds", side_effect=flaky
+        ):
+            with self.assertLogs("orders.replay", level="ERROR") as logs:
+                call_command("drain_recorded_refunds", stdout=out)
+
+        self.assertEqual(
+            out.getvalue().strip(),
+            "drain_recorded_refunds: examined 5 recorded refund(s); "
+            "booked 1; unbound 2; failed 2.",
+        )
+        self.assertEqual(
+            [record.getMessage() for record in logs.records],
+            [
+                "recorded refund reconcile failed for event evt_DRAIN_FAIL; continuing",
+                "recorded refund reconcile failed for event evt_DRAIN_FAIL2; "
+                "continuing",
+            ],
+        )
+        self._assert_healed(order)
+
+    def test_a_replayed_refund_keeps_one_ledger_row(self):
+        order, capture_body, _bare = self._captured_order_with_bare_refund()
+        # The capture redelivery is the only durable trigger left: the
+        # provider already got its 200 for the refund.
+        self.deliver(capture_body, event_id="evt_HEAL_CAPTURE")
+        self._assert_healed(order)
+
+        replay = self.deliver(self.REFUND_BODY, event_id="evt_HEAL_REFUND")
+
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.json()["status"], "duplicate")
+        self.assertEqual(
+            Refund.objects.filter(gateway_refund_id="rfnd_HEAL").count(), 1
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.refundable_remaining, Decimal("1000.50"))

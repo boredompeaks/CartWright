@@ -274,13 +274,18 @@ class Command(BaseCommand):
         only compares refunds that exist, so without this class the charge
         needs a refund that no sweep ever asks for. The durable shape is
         pending plus a captured-money payment status (``captured`` /
-        ``partially_refunded``), and the outstanding balance is the total
-        less settled (PROCESSED) refunds: a successful capture is not
-        pending, and a fully refunded hold has no balance left, so neither
+        ``partially_refunded``) -- or, since #86 S2/G4, any status carrying
+        the retained held stamp -- and the outstanding balance is the total
+        less settled (PROCESSED) refunds: a successful capture carries no
+        stamp, and a fully refunded hold has no balance left, so neither
         alerts here.
         """
         for order in local_orders:
-            if order.status != "pending":
+            # #86 S2/G4: a transition-refused capture binds held on a
+            # non-pending (e.g. cancelled) order; the retained held stamp
+            # is its durable shape, so it alerts here just like the
+            # pending shape instead of going silent once bound.
+            if order.status != "pending" and order.held_for_refund_at is None:
                 continue
             if order.payment_status not in CAPTURED_MONEY_PAYMENT_STATUSES:
                 continue
@@ -293,7 +298,7 @@ class Command(BaseCommand):
                 continue
             held_order_ids.add(order.id)
             divergences[HELD_CAPTURE_WITHOUT_REFUND].append(
-                f"order #{order.id} is pending locally with payment "
+                f"order #{order.id} is {order.status} locally with payment "
                 f"{order.payment_status} ({order.razorpay_payment_id}); "
                 f"held capture of {quantize_money(outstanding)} "
                 f"{order.currency} has not been refunded"

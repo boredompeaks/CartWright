@@ -61,7 +61,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.contrib.admin.models import ADDITION
 from django.db import transaction
-from django.db.models import Q, Sum
+from django.db.models import Q
 from django.utils import timezone
 
 from common import notifications
@@ -81,6 +81,7 @@ from ._deadlock import with_deadlock_retries
 from .lifecycle import REFUND_SETTLED, LifecycleEvent, emit
 from .models import REFUND_ALLOWED_TRANSITIONS, Order, Refund
 from .provider import (
+    REFUND_ATTEMPT_NOTE,
     ProviderRefundNotFound,
     ProviderRefundRefused,
     ProviderUnavailable,
@@ -368,6 +369,25 @@ def _has_legacy_capture_scale(order):
     return order.razorpay_order_minor_units != to_minor_units(
         order.total_amount, order.currency
     )
+
+
+# Post-book reconciliation seam: the ledger cannot import the subscribers
+# that reserve money against it (held capture, ...), so they register a hook
+# that runs inside the booking transaction, under the order lock, once a
+# refund is booked. Idempotent per hook, in registration order.
+_REFUND_BOOKED_HOOKS: list = []
+
+
+def register_refund_booked_hook(hook):
+    """Register ``hook(order)`` to run after a refund is booked."""
+    if hook not in _REFUND_BOOKED_HOOKS:
+        _REFUND_BOOKED_HOOKS.append(hook)
+
+
+def run_refund_booked_hooks(order):
+    """Run the post-book hooks; the caller holds the order lock."""
+    for hook in tuple(_REFUND_BOOKED_HOOKS):
+        hook(order)
 
 
 def reserve_refund(
@@ -716,6 +736,14 @@ class _ExpiredRowChanged(Exception):
     """The expired row moved between provider verification and recovery."""
 
 
+class _EchoNotAdoptable(Exception):
+    """The echo candidate cannot be proven to belong to the expired attempt.
+
+    Raised under the order lock: the echo vanished, or another attempt could
+    have issued it. The caller reopens under the row-derived key instead.
+    """
+
+
 def _echo_candidate(order, expired):
     """The keyless PROCESSED webhook echo a lost response may have left.
 
@@ -768,13 +796,27 @@ def _raise_if_settle_overdrawn(receipt):
 
 
 def _recover_and_settle(
-    *, expired, order, echo_pk, gateway_refund_id, request, source, on_settled
+    *,
+    expired,
+    order,
+    echo_pk,
+    gateway_refund_id,
+    request,
+    source,
+    on_settled,
+    echo_owned_by_note=False,
 ):
     """Coalesce a verified echo and settle the attempt in one transaction.
 
     A crash or deadlock anywhere rolls the echo delete back, so the
     PROCESSED ledger row accounting for moved money can never vanish
     alone; the order lock is taken first (reserve_refund's lock order).
+
+    The echo ownership decision is re-made HERE, under that lock: the
+    candidate was read before the provider call, so it may have been
+    coalesced away or another attempt may have since become its plausible
+    owner. A vanished or unowned echo raises :class:`_EchoNotAdoptable`
+    before any write, and the caller reopens under the row-derived key.
     """
 
     def _once():
@@ -782,6 +824,13 @@ def _recover_and_settle(
             locked_order = Order.objects.select_for_update().get(pk=order.pk)
             expired.refresh_from_db()
             if echo_pk is not None:
+                echo = Refund.objects.select_for_update().filter(pk=echo_pk).first()
+                if echo is None:
+                    raise _EchoNotAdoptable("the echo row vanished")
+                if not echo_owned_by_note and _echo_may_belong_to_another(
+                    locked_order, echo, exclude_pk=expired.pk
+                ):
+                    raise _EchoNotAdoptable("another attempt could have issued it")
                 logger.info(
                     "Refund %s recovery coalescing webhook echo %s "
                     "(gateway %s) onto the expired attempt.",
@@ -838,7 +887,12 @@ def _verify_expired_reopen(
     FAILED with the gateway id attached where possible, and an unavailable
     lookup leaves the row expired. (No gateway id recorded answers
     NotFound — nothing to find — and the reopen rides the row-derived
-    provider idempotency key, the pre-existing dedupe for that shape.)
+    provider idempotency key, the pre-existing dedupe for that shape.) An
+    echo candidate whose provider record is not attributable to this row
+    (its attempt note names another attempt or is absent) is ignored the same
+    way: ``(None, True)``, because the row-derived key makes the reopen
+    idempotent if this attempt already paid, while adopting the echo would
+    settle this row with another attempt's money.
     """
     order = Order.objects.filter(pk=order_id).first()
     if order is None:
@@ -937,6 +991,12 @@ def _verify_expired_reopen(
                 expired=expired,
                 order=order,
                 echo_pk=echo_pk,
+                # The provider record's attempt note is the exact ownership
+                # proof; without it the echo is adopted only when no other
+                # attempt could have issued it (decided under the order lock).
+                echo_owned_by_note=(
+                    echo_gateway_id is not None and _record_is_owned_by(record, expired)
+                ),
                 gateway_refund_id=gateway_refund_id,
                 request=request,
                 source=source,
@@ -946,6 +1006,22 @@ def _verify_expired_reopen(
             detail = "the expired row changed concurrently during verification"
             _audit_expired_reopen_blocked(request, expired, order, detail, source)
             raise RefundGatewayError(detail) from None
+        except _EchoNotAdoptable as exc:
+            # task: PR299-r5-ownership -- the echo is not this attempt's (or is
+            # gone): adopting it would settle this row with another attempt's
+            # money and mark the held intent PROCESSED without paying its own
+            # remainder. Reopen under the row-derived key, which the provider
+            # dedupes if this attempt already paid.
+            logger.info(
+                "Refund %s (order %s): echo %s cannot be attributed to this "
+                "attempt (%s; note %r); reopening under the row-derived key.",
+                expired.pk,
+                order.pk,
+                echo_gateway_id,
+                exc,
+                _record_attempt_note(record),
+            )
+            return None, True
         return receipt, True
 
     # Exists at the provider but not cleanly settleable from this fetch
@@ -982,6 +1058,58 @@ def _gateway_refund_key(refund):
     alphabet floor (>=10 chars of [A-Za-z0-9_-]) for low row numbers.
     """
     return f"refund-{refund.pk}-order-{refund.order_id}"
+
+
+def _record_attempt_note(record):
+    """The attempt note the provider stored on a refund record, if any."""
+    raw = getattr(record, "raw", None)
+    notes = raw.get("notes") if isinstance(raw, dict) else None
+    note = notes.get(REFUND_ATTEMPT_NOTE) if isinstance(notes, dict) else None
+    return note if isinstance(note, str) else None
+
+
+def _record_is_owned_by(record, refund):
+    """True only when the provider record's attempt note names ``refund``.
+
+    The note is the row-derived key sent with the refund call; it is the one
+    provider-side identity that tells two same-amount attempts apart, so an
+    absent or different note means the record cannot be attributed here.
+    """
+    return _record_attempt_note(record) == _gateway_refund_key(refund)
+
+
+def _echo_may_belong_to_another(order, echo, *, exclude_pk):
+    """True when another attempt on ``order`` could be the refund ``echo`` names.
+
+    Any attempt that committed a gateway call may own it - not only a live
+    PENDING row: a FAILED ``reconcile_required`` attempt (swept) may have
+    moved money exactly like a pending call, and its echo must not be
+    credited to a different row. Rows with a known gateway id are decided by
+    that id; the rest use amount plus the committed attempt time. A PROCESSED
+    row settled under a different id cannot own the echo.
+    """
+    others = (
+        Refund.objects.filter(order=order)
+        .exclude(pk__in=[exclude_pk, echo.pk])
+        .filter(
+            Q(gateway_refund_id__isnull=False) | Q(gateway_attempted_at__isnull=False)
+        )
+        .order_by("pk")
+    )
+    for other in others:
+        if other.gateway_refund_id:
+            if other.gateway_refund_id == echo.gateway_refund_id:
+                return True
+            continue
+        if other.status == Refund.Status.PROCESSED:
+            continue
+        if other.gateway_attempted_at is None:
+            continue
+        if quantize_money(other.amount) != quantize_money(echo.amount):
+            continue
+        if echo.created_at >= other.gateway_attempted_at:
+            return True
+    return False
 
 
 def _execute_reservation(reservation, request, *, source, on_settled):
@@ -1324,6 +1452,27 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
                 "unknown; reconcile it before refunding again",
                 code="conflict",
             )
+        # task: PR299-pair-identity -- an echo that may belong to another live
+        # reservation has no identity: crediting it over-sizes this call (and
+        # the competing attempt is then refused with nothing left to retry),
+        # while ignoring it shrinks this intent for money already counted.
+        # Defer instead of guessing; it is retried once that reservation
+        # settles or this intent lapses (the sweep owns the lapsed case).
+        others, unattributable = _echo_pairing(
+            order,
+            exclude_pks={row.pk},
+            now=now,
+            require_attempt_evidence=True,
+        )
+        if unattributable:
+            logger.info(
+                "Refund %s admission deferred for order %s: a keyless echo "
+                "cannot be attributed to its reservation; retried once the "
+                "reservation settles or this intent lapses.",
+                row.pk,
+                order.pk,
+            )
+            return None
         # PR193-delta3: one lease covering the gateway call, never shortened.
         lease_until = max(
             row.reserved_until or now,
@@ -1334,16 +1483,17 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
         ).update(claim_token=token, reserved_until=lease_until, updated_at=now)
         if claimed != 1:
             return None  # another executor owns the row (live claim)
-        others = (
-            Refund.objects.filter(order=order, status=Refund.Status.PENDING)
-            .exclude(pk=row.pk)
-            .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
-            .aggregate(total=Sum("amount"))["total"]
-        )
+        # task: PR299-worker -- an echo is already in refunded_total, so
+        # subtracting both the echo and its reservation would resize this call
+        # below the true remaining balance (the residual then waits for an
+        # operator). An echo that commits after this admission is not seen:
+        # the gateway call runs outside the lock, so the settle recheck
+        # (_settle_refund) can still refuse an overdraw but cannot
+        # top this attempt back up. An intent reserved while a paired echo was
+        # live is still sized by Order.refundable_remaining (models.py:698),
+        # which does not pair; this path only clamps down, never grows.
         available = (
-            quantize_money(order.total_amount)
-            - Refund.refunded_total(order)
-            - quantize_money(others or Decimal("0.00"))
+            quantize_money(order.total_amount) - Refund.refunded_total(order) - others
         )
         if available <= Decimal("0.00"):
             raise RefundRefused("Order has no refundable balance left")
@@ -1395,6 +1545,104 @@ def apply_refund_to_payment(order, *, now=None):
     order.payment_status = target
     order.refunded_at = order.refunded_at or now or timezone.now()
     return ["payment_status", "refunded_at"]
+
+
+def _echo_pairing(order, *, exclude_pks=(), now=None, require_attempt_evidence=False):
+    """Pair active PENDING reservations with the keyless echoes of their money.
+
+    A webhook echo and the local reservation it echoes are the SAME provider
+    money: the echo is a PROCESSED row counted by ``refunded_total`` while the
+    reservation still sits in ``reserved_total``. Only provider identity may
+    release a reservation:
+
+    * an exact ``gateway_refund_id`` match always pairs;
+    * a reservation carrying a gateway refund id is never paired with a
+      different echo - its identity contradicts it;
+    * with ``require_attempt_evidence`` (worker admission, where a wrong pair
+      over-sizes a call and starves the competing attempt), a reservation that
+      never committed a gateway attempt (``gateway_attempted_at`` NULL) cannot
+      own an echo - the provider has nothing of its to report - so it is never
+      paired and never deferred on; an attempted call with no recorded id and
+      an equal amount booked after it is *possible* but unprovable, so it
+      pairs for accounting while ``unattributable`` says admission must defer.
+
+    Settlement keeps the lenient default: the money already moved there, so
+    an echo of equal amount is the best local attribution and a false
+    overdraw refusal is worse than the guess (the settle recheck is loud).
+
+    Returns ``(unrepresented_total, unattributable)`` where the total sums
+    the reservations no echo represents.
+    """
+    now = now or timezone.now()
+    pending = list(
+        Refund.objects.filter(order=order, status=Refund.Status.PENDING)
+        .exclude(pk__in=exclude_pks)
+        .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
+        .order_by("pk")
+    )
+    echoes = list(
+        Refund.objects.filter(
+            order=order,
+            status=Refund.Status.PROCESSED,
+            idempotency_key__isnull=True,
+            gateway_refund_id__isnull=False,
+        ).order_by("pk")
+    )
+    represented_pks: set[int] = set()
+    used_echo_pks: set[int] = set()
+    # task: PR299-pair-identity -- exact provider id first, before any amount
+    # heuristic can consume the echo it names.
+    for reservation in pending:
+        if not reservation.gateway_refund_id:
+            continue
+        for echo in echoes:
+            if echo.pk in used_echo_pks:
+                continue
+            if echo.gateway_refund_id == reservation.gateway_refund_id:
+                represented_pks.add(reservation.pk)
+                used_echo_pks.add(echo.pk)
+                break
+    unattributable = False
+    for reservation in pending:
+        if reservation.pk in represented_pks or reservation.gateway_refund_id:
+            continue
+        for echo in echoes:
+            if echo.pk in used_echo_pks:
+                continue
+            if quantize_money(echo.amount) != quantize_money(reservation.amount):
+                continue
+            if echo.created_at < reservation.created_at:
+                continue
+            if require_attempt_evidence:
+                if reservation.gateway_attempted_at is None:
+                    # No provider call was ever committed for this
+                    # reservation: the echo cannot be its money.
+                    continue
+                if echo.created_at < reservation.gateway_attempted_at:
+                    continue
+                unattributable = True
+            represented_pks.add(reservation.pk)
+            used_echo_pks.add(echo.pk)
+            break
+    unrepresented = sum(
+        (
+            quantize_money(reservation.amount)
+            for reservation in pending
+            if reservation.pk not in represented_pks
+        ),
+        Decimal("0.00"),
+    )
+    return unrepresented, unattributable
+
+
+def _unrepresented_reserved_total(order, *, exclude_pks=(), now=None):
+    """Active PENDING reservations whose money is not already in refunded_total.
+
+    Thin reader over :func:`_echo_pairing` for callers that only need the
+    number: an echo and its reservation are one provider money, so only the
+    unpaired reservations deduct.
+    """
+    return _echo_pairing(order, exclude_pks=exclude_pks, now=now)[0]
 
 
 def _settle_refund(
@@ -1482,59 +1730,12 @@ def _settle_refund(
         ).exists()
         available = None
         if is_pending:
-            pending_others = list(
-                Refund.objects.filter(order=order, status=Refund.Status.PENDING)
-                .exclude(pk=refund.pk)
-                .exclude(pk=echoed.pk if echoed is not None else refund.pk)
-                .filter(Q(reserved_until__isnull=True) | Q(reserved_until__gt=now))
-                .order_by("pk")
-            )
-            echoes = list(
-                Refund.objects.filter(
-                    order=order,
-                    status=Refund.Status.PROCESSED,
-                    idempotency_key__isnull=True,
-                    gateway_refund_id__isnull=False,
-                ).order_by("pk")
-            )
-            processed_gw = set(
-                Refund.objects.filter(
-                    order=order,
-                    status=Refund.Status.PROCESSED,
-                    gateway_refund_id__isnull=False,
-                ).values_list("gateway_refund_id", flat=True)
-            )
-            # task: PR193-delta4 -- one-to-one pairing: a gateway-id match,
-            # else a keyless echo of equal amount created while the
-            # reservation was live (the _echo_candidate lineage window).
-            used_echo_pks: set[int] = set()
-            represented_pks = set()
-            for pending in pending_others:
-                gw = pending.gateway_refund_id or None
-                if gw is not None and gw in processed_gw:
-                    represented_pks.add(pending.pk)
-                    processed_gw.discard(gw)
-                    used_echo_pks.update(
-                        e.pk for e in echoes if e.gateway_refund_id == gw
-                    )
-                    continue
-                for echo in echoes:
-                    if echo.pk in used_echo_pks:
-                        continue
-                    if (
-                        quantize_money(echo.amount) == quantize_money(pending.amount)
-                        and echo.created_at >= pending.created_at
-                    ):
-                        used_echo_pks.add(echo.pk)
-                        represented_pks.add(pending.pk)
-                        break
-            reserved_others = sum(
-                (
-                    quantize_money(p.amount)
-                    for p in pending_others
-                    if p.pk not in represented_pks
+            reserved_others = _unrepresented_reserved_total(
+                order,
+                exclude_pks=(
+                    {refund.pk, echoed.pk} if echoed is not None else {refund.pk}
                 ),
-                Decimal("0.00"),
+                now=now,
             )
             available = (
                 quantize_money(order.total_amount)

@@ -13,21 +13,26 @@ import logging
 import threading
 import time
 import unittest
+import uuid
 from decimal import Decimal
 from unittest import mock
 
 from django.contrib.auth.models import User
-from django.db import OperationalError, connection, transaction
-from django.test import RequestFactory, TransactionTestCase, tag
+from django.db import OperationalError, connection, connections, transaction
+from django.test import RequestFactory, TransactionTestCase, override_settings, tag
 from django.utils import timezone
 
 from cart.models import CartItem
+from orders import held_auto_refund
 from orders import refunds as refund_module
-from orders.models import Order, Refund
+from orders.inventory import bind_held_capture
+from orders.models import Order, PaymentEvent, Refund
 from orders.refunds import issue_refund
+from orders.state import WEBHOOK_EVENT_CAPTURED, WEBHOOK_EVENT_REFUND_DONE
 from orders.tests import OrderTestBase
 from orders.tests_refunds import RefundTestBase
 from orders.views import checkout as checkout_module
+from orders.webhooks import replay_recorded_event
 from products.models import StockReservation
 
 
@@ -428,3 +433,304 @@ class RealSettleDeadlockRetryTests(TransactionTestCase):
         self.assertEqual(Refund.refunded_total(self.order), Decimal("300.00"))
         self.order.refresh_from_db()
         self.assertEqual(self.order.payment_status, "partially_refunded")
+
+
+@tag("orders")
+@unittest.skipUnless(
+    connection.vendor == "postgresql", "real PG deadlock (40P01) proof"
+)
+class HeldIntentDeadlockTests(TransactionTestCase):
+    """PR299-deadlock-fix: a deadlocked reconcile callback keeps the held intent.
+
+    Lock cycle: the after-commit reconcile locks Order then updates its
+    PaymentEvent row; a recorded refund replay locks PaymentEvent then Order.
+    Execute-wrapper barriers force both wait orderings -- PG aborts the first
+    waiter, whose deadlock_timeout fires first -- and the on_commit callbacks
+    captured from a real ``bind_held_capture`` run sequentially exactly as
+    Django's commit runner does, so a raising one stops the rest.
+    """
+
+    def setUp(self):
+        held_auto_refund.register()
+
+    def _make_case(self):
+        user = User.objects.create_user(
+            f"held-dl-{uuid.uuid4().hex[:10]}",
+            "held-dl@example.com",
+            "S3cure-Passphrase!",
+        )
+        order = Order.objects.create(
+            user=user,
+            full_name="Deadlock Buyer",
+            phone="9876543210",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("1200.50"),
+        )
+        order.order_number = f"ORD-2026-{order.pk:08d}"
+        order.razorpay_order_id = f"order_HLDDL{order.pk}"
+        order.save(update_fields=["order_number", "razorpay_order_id"])
+        returned = Refund.objects.create(
+            order=order,
+            amount=Decimal("1.00"),
+            reason="earlier provider refund",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id=f"rfnd_HLDDL{order.pk}",
+        )
+        return order, returned
+
+    def _bind_and_capture(self, order, payment_id):
+        """Run the real bind in a committed atomic; capture its on_commit chain."""
+        captured = []
+
+        def capture(func, robust=False):
+            captured.append((func, robust))
+
+        # Same target identity through the imported module, not its string
+        # path: the #74 ratchet forbids new string-path patches.
+        # task: PR299-delta4
+        with mock.patch.object(transaction, "on_commit", side_effect=capture):
+            with transaction.atomic():
+                locked = Order.objects.select_for_update().get(pk=order.pk)
+                bind_held_capture(
+                    locked,
+                    gateway_payment_id=payment_id,
+                    amount_minor=120050,
+                    source="deadlock_test",
+                )
+        return captured
+
+    def _make_recorded_event(self, order, payment_id, gateway_refund_id):
+        return PaymentEvent.objects.create(
+            event_id=f"evt_HLDDL{order.pk}",
+            event_type=WEBHOOK_EVENT_REFUND_DONE,
+            gateway_payment_id=payment_id,
+            amount=Decimal("1.00"),
+            payload={
+                "event": WEBHOOK_EVENT_REFUND_DONE,
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "id": gateway_refund_id,
+                            "payment_id": payment_id,
+                            "amount": 100,
+                            "currency": "INR",
+                        }
+                    }
+                },
+            },
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+
+    @staticmethod
+    def _wait_blocked(pid, timeout=15):
+        """Wait until ``pid`` waits on a transaction id (a row lock), PG sees it."""
+        conn = connections["default"]
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT COUNT(*) FROM pg_locks WHERE pid = %s "
+                    "AND locktype = 'transactionid' AND NOT granted",
+                    [pid],
+                )
+                if cursor.fetchone()[0]:
+                    return True
+            time.sleep(0.005)
+        return False
+
+    def _run_case(self, callback_victim):
+        order, prior_refund = self._make_case()
+        payment_id = f"pay_HLDDL{order.pk}"
+        captured = self._bind_and_capture(order, payment_id)
+        event = self._make_recorded_event(
+            order, payment_id, prior_refund.gateway_refund_id
+        )
+        self.assertEqual(len(captured), 2, captured)
+
+        enqueued = []
+        out = {}
+        state = {}
+        b_event_locked = threading.Event()
+        a_update_issued = threading.Event()
+        fired = {"b_event": False, "b_order": False, "a_update": False}
+
+        def wrap_b(execute, sql, params, many, context):
+            if (
+                "FOR UPDATE" in sql
+                and "orders_paymentevent" in sql
+                and not fired["b_event"]
+            ):
+                fired["b_event"] = True
+                result = execute(sql, params, many, context)
+                b_event_locked.set()
+                return result
+            if "FOR UPDATE" in sql and "orders_order" in sql and not fired["b_order"]:
+                fired["b_order"] = True
+                assert a_update_issued.wait(15), "callback never reached its update"
+                if callback_victim:
+                    assert self._wait_blocked(state["a_pid"]), (
+                        "callback never blocked on the event row"
+                    )
+                return execute(sql, params, many, context)
+            return execute(sql, params, many, context)
+
+        def wrap_a(execute, sql, params, many, context):
+            if (
+                sql.lstrip().upper().startswith("UPDATE")
+                and "orders_paymentevent" in sql
+                and not fired["a_update"]
+            ):
+                fired["a_update"] = True
+                a_update_issued.set()
+                if not callback_victim:
+                    assert self._wait_blocked(state["b_pid"]), (
+                        "replay never blocked on the order row"
+                    )
+                return execute(sql, params, many, context)
+            return execute(sql, params, many, context)
+
+        def thread_b():
+            conn = connections["default"]
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    state["b_pid"] = cursor.fetchone()[0]
+                    if callback_victim:
+                        # Victim choice by design, not by timing: PG aborts
+                        # the first waiter whose deadlock_timeout fires, and
+                        # only the callback may be that here.
+                        cursor.execute("SET deadlock_timeout = '10s'")
+                with conn.execute_wrapper(wrap_b):
+                    row = PaymentEvent.objects.get(pk=event.pk)
+                    replay_recorded_event(row)
+                out["b"] = "ok"
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                out["b"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                conn.close()
+
+        with connections["default"].cursor() as cursor:
+            cursor.execute("SELECT pg_backend_pid()")
+            state["a_pid"] = cursor.fetchone()[0]
+            cursor.execute(
+                "SET deadlock_timeout = '%s'" % ("1s" if callback_victim else "10s")
+            )
+
+        retry_messages = []
+
+        class _RetryLog(logging.Handler):
+            def emit(self, record):
+                retry_messages.append(record.getMessage())
+
+        inventory_logger = logging.getLogger("orders.inventory")
+        handler = _RetryLog(level=logging.INFO)
+        inventory_logger.addHandler(handler)
+        tb = threading.Thread(target=thread_b)
+        tb.start()
+        try:
+            self.assertTrue(
+                b_event_locked.wait(20), "replay never locked the event row"
+            )
+            out["a"] = "ok"
+            intent_after_first = None
+            with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
+                with mock.patch.object(
+                    held_auto_refund,
+                    "_enqueue",
+                    side_effect=lambda opk, gw: enqueued.append((opk, gw)),
+                ):
+                    with connections["default"].execute_wrapper(wrap_a):
+                        for index, (func, robust) in enumerate(captured):
+                            try:
+                                func()
+                            except Exception as exc:  # noqa: BLE001
+                                out["a"] = f"{type(exc).__name__}: {exc}"
+                                if robust:
+                                    continue
+                                break
+                            if index == 0:
+                                intent_after_first = Refund.objects.filter(
+                                    order_id=order.pk,
+                                    idempotency_key=(
+                                        f"held-capture-{order.pk}-{payment_id}"
+                                    ),
+                                ).exists()
+        finally:
+            inventory_logger.removeHandler(handler)
+            tb.join(30)
+
+        self.assertFalse(tb.is_alive(), "replay thread hung")
+        order.refresh_from_db()
+        event.refresh_from_db()
+        intent = Refund.objects.filter(
+            order_id=order.pk,
+            idempotency_key=f"held-capture-{order.pk}-{payment_id}",
+        ).first()
+        return {
+            "out": out,
+            "intent": intent,
+            "intent_after_first": intent_after_first,
+            "enqueued": enqueued,
+            "event": event,
+            "retry_messages": retry_messages,
+            "payment_id": payment_id,
+        }
+
+    def test_either_deadlock_victim_still_reserves_and_enqueues_the_held_intent(self):
+        for callback_victim in (True, False):
+            with self.subTest(callback_victim=callback_victim):
+                result = self._run_case(callback_victim)
+                out = result["out"]
+                if callback_victim:
+                    # The callback was aborted by PG, then retried to success.
+                    self.assertEqual(out.get("a"), "ok", out)
+                    self.assertTrue(
+                        any(
+                            "deadlocked (attempt 1/3)" in message
+                            for message in result["retry_messages"]
+                        ),
+                        result["retry_messages"],
+                    )
+                    self.assertEqual(out.get("b"), "ok", out)
+                else:
+                    self.assertEqual(out.get("a"), "ok", out)
+                    self.assertIn("deadlock", str(out.get("b", "")).lower(), out)
+                intent = result["intent"]
+                self.assertIsNotNone(intent, "held intent missing")
+                # The held emit is registered first: the intent is durable
+                # before the best-effort reconcile callback even runs.
+                self.assertTrue(
+                    result["intent_after_first"],
+                    "held intent was not reserved by the first on_commit callback",
+                )
+                self.assertEqual(intent.status, Refund.Status.PENDING)
+                self.assertEqual(
+                    result["enqueued"], [(intent.order_id, result["payment_id"])]
+                )
+                self.assertEqual(result["event"].outcome, PaymentEvent.Outcome.APPLIED)
+
+    def test_replaying_a_terminal_capture_cannot_duplicate_the_held_intent(self):
+        # The heal path of a terminal capture replay reconciles again; it must
+        # never reserve a second intent or enqueue a second task.
+        result = self._run_case(callback_victim=True)
+        order_id = result["intent"].order_id
+        terminal = PaymentEvent.objects.create(
+            event_id=f"evt_HLDTERM{order_id}",
+            event_type=WEBHOOK_EVENT_CAPTURED,
+            gateway_payment_id=result["payment_id"],
+            outcome=PaymentEvent.Outcome.APPLIED,
+            payload={},
+        )
+        with mock.patch.object(held_auto_refund, "_enqueue") as enqueue:
+            replay_recorded_event(terminal)
+            enqueue.assert_not_called()
+        self.assertEqual(
+            Refund.objects.filter(
+                order_id=order_id, idempotency_key__startswith="held-capture-"
+            ).count(),
+            1,
+        )

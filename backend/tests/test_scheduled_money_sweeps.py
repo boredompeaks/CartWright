@@ -38,6 +38,8 @@ EXPECTED_BASE_KEYS = {
 }
 EXPECTED_EXTRA_KEYS = {
     "drain_recorded_captures",
+    # Devin #299 thread 2: the recorded refund event is the durable retry.
+    "drain_recorded_refunds",
     "reconcile_payments",
     "reconcile_held_capture_refunds",  # task: PR193-delta2 (was delta1 omission)
     "sweep_refund_reservations",
@@ -45,6 +47,7 @@ EXPECTED_EXTRA_KEYS = {
 }
 EXPECTED_EXTRA_TASKS = {
     "drain_recorded_captures": "orders.tasks.drain_recorded_captures",
+    "drain_recorded_refunds": "orders.tasks.drain_recorded_refunds",
     "reconcile_payments": "ops.tasks.reconcile_payments",
     "reconcile_held_capture_refunds": "orders.tasks.reconcile_held_capture_refunds",
     "sweep_refund_reservations": "orders.tasks.sweep_refund_reservations",
@@ -68,7 +71,7 @@ class ExtraScheduleShapeTests(SimpleTestCase):
             "common.tasks.purge_notification_outbox",
         )
 
-    def test_extra_schedule_is_exactly_the_five_money_path_entries(self):
+    def test_extra_schedule_is_exactly_the_money_path_entries(self):
         self.assertEqual(set(settings.CELERY_BEAT_EXTRA_SCHEDULE), EXPECTED_EXTRA_KEYS)
         self.assertEqual(
             set(settings.CELERY_BEAT_EXTRA_SCHEDULE) - EXPECTED_BASE_KEYS,
@@ -103,6 +106,10 @@ class ExtraScheduleShapeTests(SimpleTestCase):
         )
         self.assertEqual(
             extra["reconcile_held_capture_refunds"]["schedule"].run_every,
+            timedelta(seconds=60),
+        )
+        self.assertEqual(
+            extra["drain_recorded_refunds"]["schedule"].run_every,
             timedelta(seconds=60),
         )
 

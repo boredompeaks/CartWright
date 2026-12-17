@@ -25,6 +25,12 @@ def drain_recorded_captures():
     alerts.check_recorded_capture_backlog()
 
 
+@shared_task(name="orders.tasks.drain_recorded_refunds")
+def drain_recorded_refunds():
+    """Book refund deliveries recorded but never reconciled (one pass)."""
+    call_command("drain_recorded_refunds", verbosity=_VERBOSITY)
+
+
 @shared_task(name="orders.tasks.issue_held_capture_refund")
 def issue_held_capture_refund(order_pk, gateway_payment_id):
     """Settle one reserved held-capture auto-refund intent (worker side)."""

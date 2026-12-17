@@ -78,7 +78,7 @@ from ..state import (
     payment_for_status,
     payment_transition_allowed,
 )
-from ..webhooks import _reconcile_recorded_refunds
+from ..webhooks import _reconcile_after_commit, _reconcile_recorded_refunds
 
 # Checkout owns the HTTP adapter for the shared maintenance policy.
 from .checkout import _maintenance_gated, _maintenance_refusal
@@ -1443,6 +1443,7 @@ def verify_payment(request):
         # capture transaction, exactly as the webhook success path does, so
         # no recorded refund stays invisible to the refundable balance.
         _reconcile_recorded_refunds(order, razorpay_payment_id)
+        _reconcile_after_commit(razorpay_payment_id)
 
     return Response(
         {

@@ -61,14 +61,17 @@ from .recorded_refunds import (
     _bindable_refund,
     _currency_matches,
     _entity,
+    _reconcile_after_commit,
+    _reconcile_bound_refunds,
     _reconcile_recorded_refunds,
     _store_money,
     _upsert_refund,
 )
-from .refunds import apply_refund_to_payment
+from .refunds import apply_refund_to_payment, run_refund_booked_hooks
 from .state import (
     CAPTURED_SALE_PAYMENT_STATUSES,
     PAYMENT_CAPTURED,
+    PAYMENT_METHOD_COD,
     TRIGGER_PAYMENT_WEBHOOK,
     WEBHOOK_EVENT_CAPTURED,
     WEBHOOK_EVENT_REFUND_DONE,
@@ -554,13 +557,23 @@ def _apply_captured(event, body):
             # The capture fact is a duplicate, but a refund recorded before
             # any capture bound this payment may still be unreconciled.
             _reconcile_recorded_refunds(order, gateway_payment_id)
+            _reconcile_after_commit(gateway_payment_id)
             return PaymentEvent.Outcome.REFUSED
 
         if not transition_allowed(order.status, target_status) or (
             not payment_transition_allowed(order.payment_status, PAYMENT_CAPTURED)
         ):
             # Both machine gates, asked rather than restated; a cancelled or
-            # already advanced order is out of scope for a capture.
+            # already advanced order is out of scope for a capture. #86 S2/G4:
+            # every gate above has already proved this is this order's
+            # captured money (gateway order id, exact amount/currency,
+            # captured entity, no different payment bound), so where the
+            # payment dimension itself may still move to captured the money
+            # is bound held-for-refund exactly like the stock/coupon refusal
+            # sites below: visible, refundable through the seam, and the
+            # order status does not move. A COD-money row declares no
+            # captured edge and the seam refuses COD outright, so it keeps
+            # the log-only refusal and its gateway-side detector alert.
             logger.warning(
                 "Payment webhook %s: order %s cannot be captured from "
                 "status %s / payment %s; nothing applied",
@@ -569,6 +582,34 @@ def _apply_captured(event, body):
                 order.status,
                 order.payment_status,
             )
+            if (
+                order.payment_method != PAYMENT_METHOD_COD
+                and payment_transition_allowed(order.payment_status, PAYMENT_CAPTURED)
+                # A closed store defers writes (Devin #299), and a deferred
+                # capture must not stay queued on a terminal order
+                # (Devin #199-1 pin), so under maintenance this branch keeps
+                # the plain refusal: the gateway-side held detector reports
+                # the money until an operator acts after reopening.
+                and not maintenance_active()
+            ):
+                AuditEvent.record(
+                    AuditEvent.EventType.PAYMENT_REFERENCE_MISMATCH,
+                    order=order,
+                    detail={
+                        "event_id": event.event_id,
+                        "razorpay_payment_id": gateway_payment_id,
+                        "order_status": order.status,
+                        "payment_status": order.payment_status,
+                        "reason": "capture_transition_refused",
+                        "settlement": "held_for_refund",
+                    },
+                )
+                bind_held_capture(
+                    order,
+                    gateway_payment_id=gateway_payment_id,
+                    amount_minor=payment.get("amount"),
+                    source="webhook_transition_refused",
+                )
             return PaymentEvent.Outcome.REFUSED
 
         if maintenance_active():
@@ -727,6 +768,7 @@ def _apply_captured(event, body):
         # capture transaction, so the refundable balance is already true
         # when the next writer (a return approval) reads it.
         _reconcile_recorded_refunds(order, gateway_payment_id)
+        _reconcile_after_commit(gateway_payment_id)
 
     return PaymentEvent.Outcome.APPLIED
 
@@ -782,6 +824,12 @@ def _apply_refunded(event, body):
                 gateway_payment_id,
                 gateway_refund_id,
             )
+            # A capture bind may be racing this delivery: it can commit after
+            # this lookup but before this event commits, and its reconcile
+            # then cannot see the uncommitted row. Reconcile once committed;
+            # the bind schedules the same callback, so the last commit sees
+            # the other side (Devin #299).
+            _reconcile_after_commit(event.gateway_payment_id)
             return PaymentEvent.Outcome.RECORDED
 
         # C6 (mirror of the capture currency gate): a present entity
@@ -824,6 +872,10 @@ def _apply_refunded(event, body):
         payment_fields = apply_refund_to_payment(order, now=timezone.now())
         if payment_fields:
             order.save(update_fields=payment_fields)
+        # task: PR299-overreserve -- the booked refund may have consumed money
+        # an active held intent already promised; subscribers clamp it under
+        # this order lock.
+        run_refund_booked_hooks(order)
         # Issue #110 (Devin #194): webhook-recorded refunds mail too; the
         # gateway id occurrence dedups against the seam's own settlement.
         notifications.enqueue_durable(
@@ -894,33 +946,44 @@ def replay_recorded_event(event):
     already applied or refused is left as it is. The stored payload is the
     authority, so the caller supplies none.
     """
+    heal_payment_id = ""
     with transaction.atomic():
         locked = PaymentEvent.objects.select_for_update().get(pk=event.pk)
         if locked.outcome != PaymentEvent.Outcome.RECORDED:
-            return locked.outcome
-        payload = locked.payload
-        if locked.event_type == WEBHOOK_EVENT_CAPTURED:
-            # Pre-C4 skeleton payloads (oversized deliveries stored before
-            # status joined _SKELETON_ENTITY_FIELDS) carry no entity status.
-            # They were signature-verified and passed every other capture
-            # gate before the maintenance deferral, so on REPLAY ONLY a
-            # missing status reads as the captured it was validated as; a
-            # live delivery without status still refuses in _apply_captured.
-            entity = _entity(payload, "payment")
-            if entity and "status" not in entity:
-                payload = {
-                    **payload,
-                    "payload": {
-                        **payload.get("payload", {}),
-                        "payment": {
-                            **payload["payload"]["payment"],
-                            "entity": {**entity, "status": "captured"},
+            # A redelivery of a terminal capture is still the provider's
+            # durable evidence that this payment was captured: heal a refund
+            # recorded bare while the bind was in flight (Devin #299). Done
+            # below, after this event row lock is released.
+            if locked.event_type == WEBHOOK_EVENT_CAPTURED:
+                heal_payment_id = locked.gateway_payment_id
+        else:
+            payload = locked.payload
+            if locked.event_type == WEBHOOK_EVENT_CAPTURED:
+                # Pre-C4 skeleton payloads (oversized deliveries stored before
+                # status joined _SKELETON_ENTITY_FIELDS) carry no entity status.
+                # They were signature-verified and passed every other capture
+                # gate before the maintenance deferral, so on REPLAY ONLY a
+                # missing status reads as the captured it was validated as; a
+                # live delivery without status still refuses in _apply_captured.
+                entity = _entity(payload, "payment")
+                if entity and "status" not in entity:
+                    payload = {
+                        **payload,
+                        "payload": {
+                            **payload.get("payload", {}),
+                            "payment": {
+                                **payload["payload"]["payment"],
+                                "entity": {**entity, "status": "captured"},
+                            },
                         },
-                    },
-                }
-        locked.outcome = _apply_event(locked, payload)
-        locked.save(update_fields=["outcome", "order", "amount", "gateway_payment_id"])
-        return locked.outcome
+                    }
+            locked.outcome = _apply_event(locked, payload)
+            locked.save(
+                update_fields=["outcome", "order", "amount", "gateway_payment_id"]
+            )
+    if heal_payment_id:
+        _reconcile_bound_refunds(heal_payment_id)
+    return locked.outcome
 
 
 _RAZORPAY_WEBHOOK_REQUEST = inline_serializer(

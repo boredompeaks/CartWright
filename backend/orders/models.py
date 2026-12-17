@@ -1088,6 +1088,9 @@ class Refund(models.Model):
         # The gateway may have moved money but its answer was never applied:
         # admission stays blocked until reconciliation (or a late settle).
         RECONCILE_REQUIRED = "reconcile_required", "Reconcile required"
+        # task: PR299-overreserve -- the reservation was resized to zero by a
+        # refund booked afterwards; terminal, so no sweep re-issues it.
+        SUPERSEDED = "superseded", "Superseded"
 
     class Kind(models.TextChoices):
         FULL = "full", "Full"
