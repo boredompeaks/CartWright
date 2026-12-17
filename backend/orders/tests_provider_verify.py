@@ -13,6 +13,7 @@ from orders import provider, webhooks
 from orders.inventory import _is_deadlock, with_deadlock_retries
 from orders.state import CAPTURED_SALE_PAYMENT_STATUSES
 from orders.tests import OrderTestBase
+from orders.views import payment as payment_views
 from products.models import StockMovement
 
 
@@ -374,7 +375,7 @@ class ProviderVerifyMismatchTests(OrderTestBase):
                 raise OperationalError("deadlock detected")
             return real_commit(candidate)
 
-        with mock.patch("orders.views.payment.commit_order_sale", side_effect=flaky):
+        with mock.patch.object(payment_views, "commit_order_sale", side_effect=flaky):
             res = self._verify(payload)
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(len(attempts), 2)
@@ -392,8 +393,9 @@ class ProviderVerifyMismatchTests(OrderTestBase):
     def test_non_deadlock_operational_error_is_not_retried_at_endpoint(self):
         client_mock, order, payload = self._prepare()
         self._stub_fetch(client_mock, _fetched(order))
-        with mock.patch(
-            "orders.views.payment.commit_order_sale",
+        with mock.patch.object(
+            payment_views,
+            "commit_order_sale",
             side_effect=OperationalError("connection refused"),
         ) as writer:
             with self.assertRaises(OperationalError):

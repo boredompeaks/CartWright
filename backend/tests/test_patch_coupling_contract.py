@@ -9,12 +9,12 @@ patch site, and neither are ``patch.object``/``patch.dict`` nor DRF test
 client ``.patch(`` HTTP calls.
 
 The baselines below enumerate every remaining string-patch site as
-``"<test file>::<target>": count`` after the tests/ slice
-of #74 (slice 5; the ops pilot, shipping, products and accounts slices merged as
-#287/#296/#306/#307). They are
+``"<test file>::<target>": count``. They are
 closed in both directions: a new site, or a silently removed baseline site,
-fails here. Each follow-up slice converts sites and shrinks its baseline;
-the final slice deletes both. Internal roots are the backend apps; the
+fails here. Each slice of #74 converted sites and shrank its baseline; the
+orders slice (slice 6, the final one) removed the last entries, so both
+allowlists are now empty and the ratchet asserts zero string patches.
+Internal roots are the backend apps; the
 ``COMMAND`` f-string targets are resolved through the module-level string
 constant that defines them, exactly as at runtime.
 """
@@ -40,48 +40,11 @@ _INTERNAL_ROOTS = frozenset(
     }
 )
 
-EXPECTED_INTERNAL_TOTAL = 62
-EXPECTED_EXTERNAL_TOTAL = 9
+EXPECTED_INTERNAL_TOTAL = 0
+EXPECTED_EXTERNAL_TOTAL = 0
 
-INTERNAL_BASELINE = {
-    "orders/tests.py::orders.events.notifications.enqueue": 8,
-    "orders/tests.py::orders.views.payment.commit_order_sale": 1,
-    "orders/tests_cod_states.py::orders.views.payment.get_provider_adapter": 2,
-    "orders/tests_cod_states.py::shipping.lifecycle.cancel_shipment_booking": 1,
-    "orders/tests_gate0_refund_race.py::orders.refunds.refund_payment": 2,
-    "orders/tests_guest_claim.py::orders.views.guest_claim.notifications.enqueue_durable": 1,
-    "orders/tests_guest_complete.py::common.notifications.send_email": 1,
-    "orders/tests_held_capture.py::orders.inventory.timezone.now": 1,
-    "orders/tests_held_capture.py::orders.views.payment.commit_order_sale": 1,
-    "orders/tests_provider_verify.py::orders.views.payment.commit_order_sale": 2,
-    "orders/tests_refund_fsm.py::orders.refunds.get_provider_adapter": 12,
-    "orders/tests_refund_fsm.py::orders.refunds.refund_payment": 1,
-    "orders/tests_refund_reconcile.py::orders.management.commands.reconcile_refund_attempts.get_provider_adapter": 3,
-    "orders/tests_refund_reconcile.py::orders.management.commands.reconcile_refund_attempts.timezone.now": 1,
-    "orders/tests_refund_reconcile.py::orders.refunds._execute_reservation": 1,
-    "orders/tests_refund_reconcile.py::orders.refunds.get_provider_adapter": 3,
-    "orders/tests_refund_reconcile.py::orders.refunds.refund_payment": 6,
-    "orders/tests_refund_requests.py::orders.refunds.refund_payment": 1,
-    "orders/tests_refunds.py::orders.refunds.get_provider_adapter": 2,
-    "orders/tests_refunds.py::orders.refunds.log_api_action": 3,
-    "orders/tests_refunds.py::orders.refunds.refund_payment": 2,
-    "orders/tests_returns.py::orders.admin.ensure_refund_capability": 1,
-    "orders/tests_returns.py::orders.returns.hooks_for": 3,
-    "orders/tests_variant_authority.py::orders.inventory.Cart": 1,
-    "orders/tests_webhooks.py::orders.views.payment._reconcile_recorded_refunds": 1,
-    "orders/tests_webhooks.py::orders.webhooks.notifications.enqueue": 1,
-}
-
-EXTERNAL_BASELINE = {
-    "orders/tests.py::razorpay.Client": 2,
-    "orders/tests_mint_sentinel.py::razorpay.Client": 1,
-    "orders/tests_provider_adapter.py::razorpay.Client": 1,
-    "orders/tests_provider_adapter.py::razorpay.client.requests.Session": 1,
-    "orders/tests_refunds.py::razorpay.Client": 1,
-    "orders/tests_refunds.py::razorpay.client.requests.Session": 1,
-    "orders/tests_variant_authority.py::razorpay.Client": 1,
-    "orders/tests_webhooks.py::celery.beat.Scheduler.tick": 1,
-}
+INTERNAL_BASELINE = {}
+EXTERNAL_BASELINE = {}
 
 
 def _call_parts(func):
@@ -232,12 +195,12 @@ class RatchetTests(SimpleTestCase):
     def test_scan_reaches_the_whole_test_tree(self):
         files, internal, external = _scan_tree()
         self.assertGreaterEqual(len(files), 141)
-        self.assertGreater(sum(internal.values()), 0)
-        self.assertGreater(sum(external.values()), 0)
+        self.assertEqual(sum(internal.values()), 0)
+        self.assertEqual(sum(external.values()), 0)
 
     def test_no_new_internal_string_patches_beyond_the_baseline(self):
         _files, internal, _external = _scan_tree()
-        self.assertEqual(sum(internal.values()), 62)
+        self.assertEqual(sum(internal.values()), 0)
         self.assertEqual(
             dict(internal),
             dict(INTERNAL_BASELINE),
@@ -246,7 +209,7 @@ class RatchetTests(SimpleTestCase):
 
     def test_no_new_external_string_patches_beyond_the_baseline(self):
         _files, _internal, external = _scan_tree()
-        self.assertEqual(sum(external.values()), 9)
+        self.assertEqual(sum(external.values()), 0)
         self.assertEqual(
             dict(external),
             dict(EXTERNAL_BASELINE),

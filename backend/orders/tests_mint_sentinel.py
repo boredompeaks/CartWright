@@ -13,6 +13,7 @@ from datetime import timedelta
 from decimal import Decimal
 from unittest import mock
 
+import razorpay
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
@@ -678,7 +679,7 @@ class MintSentinelTests(TransactionTestCase):
 @tag("orders")
 class RazorpayReceiptFetchTests(SimpleTestCase):
     def setUp(self):
-        patcher = mock.patch("razorpay.Client")
+        patcher = mock.patch.object(razorpay, "Client")
         self.client_cls = patcher.start()
         self.addCleanup(patcher.stop)
         self.client = self.client_cls.return_value

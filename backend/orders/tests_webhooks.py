@@ -8,6 +8,7 @@ from io import StringIO
 from unittest.mock import patch
 
 import razorpay
+from celery.beat import Scheduler
 from django.apps import apps
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -42,6 +43,7 @@ from orders.state import (
     TRIGGER_PAYMENT_WEBHOOK,
     status_for_payment,
 )
+from orders.views import payment as payment_views
 from orders.webhooks import (
     _apply_captured,
     _apply_refunded,
@@ -1133,7 +1135,7 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
             # Keep the scheduler open after the interrupted start so the
             # persisted entries can be read, then close it explicitly.
             with patch.object(service, "sync"):
-                with patch("celery.beat.Scheduler.tick", side_effect=StopBeat):
+                with patch.object(Scheduler, "tick", side_effect=StopBeat):
                     with self.assertRaises(StopBeat):
                         service.start()
                 scheduled = dict(service.scheduler.schedule)
@@ -1658,8 +1660,9 @@ class CaptureReconciliationTests(WebhookTestCase):
     def test_an_enqueue_failure_never_breaks_the_capture(self):
         order = self.make_pending_order()
 
-        with patch(
-            "orders.webhooks.notifications.enqueue",
+        with patch.object(
+            notifications,
+            "enqueue",
             side_effect=RuntimeError("outbox unavailable"),
         ):
             response = self.deliver(self.capture_event(order))
@@ -2938,8 +2941,9 @@ class RefundEventTests(WebhookTestCase):
         self.client.raise_request_exception = False
         self.addCleanup(setattr, self.client, "raise_request_exception", True)
 
-        with patch(
-            "orders.views.payment._reconcile_recorded_refunds",
+        with patch.object(
+            payment_views,
+            "_reconcile_recorded_refunds",
             side_effect=RuntimeError("reconcile down"),
         ):
             res = self._verify(order)
