@@ -1005,10 +1005,12 @@ _RAZORPAY_WEBHOOK_REQUEST = inline_serializer(
 _RAZORPAY_WEBHOOK_RESPONSE = inline_serializer(
     name="RazorpayWebhookResponse",
     fields={
-        "status": serializers.CharField(),
+        "status": serializers.ChoiceField(choices=["ok", "duplicate"]),
         "event_id": serializers.CharField(),
         "event_type": serializers.CharField(required=False),
-        "outcome": serializers.CharField(required=False),
+        "outcome": serializers.ChoiceField(
+            choices=PaymentEvent.Outcome.choices, required=False
+        ),
     },
 )
 

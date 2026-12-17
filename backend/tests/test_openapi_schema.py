@@ -67,7 +67,7 @@ from django.test import SimpleTestCase
 
 import config.settings as config_settings
 from common.testing import ApiTestCase
-from config.openapi import only_v1_endpoints
+from config.openapi import only_v1_endpoints, type_blank_string_alternatives
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -351,6 +351,85 @@ class OnlyV1EndpointsHookTests(ApiTestCase):
                 "/api/v1/store/orders/checkout/",
                 "/api/v1/schema/",
             ],
+        )
+
+
+class TypeBlankStringAlternativesHookTests(SimpleTestCase):
+    def test_types_only_the_blank_alternative_and_keeps_it(self):
+        result = {
+            "components": {
+                "schemas": {
+                    "WithNull": {
+                        "properties": {
+                            "slug": {
+                                "nullable": True,
+                                "oneOf": [
+                                    {"type": "string", "maxLength": 5},
+                                    {"type": "string", "maxLength": 0},
+                                ],
+                            }
+                        }
+                    },
+                    "WithTitle": {
+                        "properties": {
+                            "email": {
+                                "title": "Email address",
+                                "oneOf": [
+                                    {
+                                        "type": "string",
+                                        "format": "email",
+                                        "maxLength": 254,
+                                    },
+                                    {"type": "string", "maxLength": 0},
+                                ],
+                            }
+                        }
+                    },
+                    "Untouched": {
+                        "properties": {
+                            "pair": {
+                                "oneOf": [
+                                    {"type": "string", "maxLength": 5},
+                                    {"type": "string", "maxLength": 1},
+                                ]
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        type_blank_string_alternatives(result, None, None, True)
+        schemas = result["components"]["schemas"]
+        self.assertEqual(
+            schemas["WithNull"]["properties"]["slug"],
+            {
+                "nullable": True,
+                "type": "string",
+                "oneOf": [
+                    {"type": "string", "maxLength": 5},
+                    {"type": "string", "maxLength": 0},
+                ],
+            },
+        )
+        self.assertEqual(
+            schemas["WithTitle"]["properties"]["email"],
+            {
+                "title": "Email address",
+                "type": "string",
+                "oneOf": [
+                    {"type": "string", "format": "email", "maxLength": 254},
+                    {"type": "string", "maxLength": 0},
+                ],
+            },
+        )
+        self.assertEqual(
+            schemas["Untouched"]["properties"]["pair"],
+            {
+                "oneOf": [
+                    {"type": "string", "maxLength": 5},
+                    {"type": "string", "maxLength": 1},
+                ]
+            },
         )
 
 
@@ -763,6 +842,206 @@ class S12AnnotationContractTests(SimpleTestCase):
         self.assertEqual(params["X-Guest-Order-Token"]["in"], "header")
         self.assertTrue(params["X-Guest-Order-Token"]["required"])
         self.assertEqual(_ref_schema(op["responses"], 200), {"$ref": REF + "Order"})
+
+
+class S12UndefinedStateTests(SimpleTestCase):
+    """S12(d): lifecycle fields carry their real vocabulary, not bare strings.
+
+    Read off the committed document: every order/payment/fulfilment/refund/
+    return/shipment lifecycle value is a reference to a named enum (or a
+    ChoiceField-minted component), and the two knowable payload maps publish
+    their keys instead of ``additionalProperties: {}``.
+    """
+
+    LIFECYCLE_ENUMS = {
+        "OrderStatusEnum": [
+            "pending",
+            "confirmed",
+            "shipped",
+            "delivered",
+            "cancelled",
+        ],
+        "PaymentStatusEnum": [
+            "pending",
+            "captured",
+            "failed",
+            "partially_refunded",
+            "refunded",
+            "cod_pending",
+            "cod_collected",
+            "cod_refused",
+        ],
+        "FulfilmentStatusEnum": ["unfulfilled", "partially_fulfilled", "fulfilled"],
+        "ReturnRequestStatusEnum": [
+            "requested",
+            "approved",
+            "rejected",
+            "received",
+            "inspected",
+            "closed",
+        ],
+        "ReturnRequestReasonCodeEnum": [
+            "damaged",
+            "defective",
+            "wrong_item",
+            "not_as_described",
+            "changed_mind",
+        ],
+        "ShipmentTrackingStatusEnum": [
+            "label_created",
+            "dispatched",
+            "in_transit",
+            "delivered",
+            "exception",
+        ],
+        "RefundKindEnum": ["full", "partial"],
+        "RefundStatusEnum": ["pending", "processed", "failed"],
+        "PaymentEventOutcomeEnum": ["applied", "refused", "recorded"],
+        "RazorpayWebhookStatusEnum": ["ok", "duplicate"],
+    }
+
+    # Money/order/payment/fulfilment lifecycle fields that were bare strings.
+    COMPONENT_ENUMS = {
+        ("AdminOrderTransition", "status"): "OrderStatusEnum",
+        ("AdminRefundReceipt", "status"): "OrderStatusEnum",
+        ("AdminRefundReceipt", "payment_status"): "PaymentStatusEnum",
+        ("AdminRefundRow", "kind"): "RefundKindEnum",
+        ("AdminRefundRow", "status"): "RefundStatusEnum",
+        ("ShipmentEvent", "status"): "ShipmentTrackingStatusEnum",
+        ("VerifyPaymentResponse", "status"): "OrderStatusEnum",
+        ("RazorpayWebhookResponse", "status"): "RazorpayWebhookStatusEnum",
+        ("RazorpayWebhookResponse", "outcome"): "PaymentEventOutcomeEnum",
+    }
+
+    def setUp(self):
+        self.assertTrue(COMMITTED_OPENAPI.is_file())
+        self.document = yaml.safe_load(COMMITTED_OPENAPI.read_text(encoding="utf-8"))
+        self.schemas = self.document["components"]["schemas"]
+
+    def _export_order_properties(self):
+        operation = self.document["paths"]["/api/v1/account/account/export/"]["get"]
+        schema = operation["responses"]["200"]["content"]["application/json"]["schema"]
+        return schema["properties"]["orders"]["items"]["properties"]
+
+    def test_lifecycle_enum_components_keep_their_literal_vocabulary(self):
+        for name, values in self.LIFECYCLE_ENUMS.items():
+            with self.subTest(enum=name):
+                self.assertEqual(self.schemas[name]["type"], "string")
+                self.assertEqual(self.schemas[name]["enum"], values)
+
+    def test_lifecycle_component_fields_reference_their_enum(self):
+        for (component, prop), enum in self.COMPONENT_ENUMS.items():
+            with self.subTest(field=f"{component}.{prop}"):
+                self.assertEqual(
+                    self.schemas[component]["properties"][prop],
+                    {"$ref": REF + enum},
+                )
+
+    def test_account_export_lifecycle_fields_reference_their_enum(self):
+        order = self._export_order_properties()
+        refund = order["refunds"]["items"]["properties"]
+        returned = order["returns"]["items"]["properties"]
+        expected = {
+            "status": "OrderStatusEnum",
+            "payment_status": "PaymentStatusEnum",
+            "fulfilment_status": "FulfilmentStatusEnum",
+        }
+        for prop, enum in expected.items():
+            with self.subTest(field=f"orders[].{prop}"):
+                self.assertEqual(order[prop], {"allOf": [{"$ref": REF + enum}]})
+        for prop, enum in (("kind", "RefundKindEnum"), ("status", "RefundStatusEnum")):
+            with self.subTest(field=f"refunds[].{prop}"):
+                self.assertEqual(refund[prop], {"allOf": [{"$ref": REF + enum}]})
+        for prop, enum in (
+            ("status", "ReturnRequestStatusEnum"),
+            ("reason_code", "ReturnRequestReasonCodeEnum"),
+        ):
+            with self.subTest(field=f"returns[].{prop}"):
+                self.assertEqual(returned[prop], {"allOf": [{"$ref": REF + enum}]})
+
+    def test_inventory_adjust_response_reason_is_the_request_vocabulary(self):
+        self.assertEqual(
+            self.schemas["InventoryAdjustResponse"]["properties"]["reason"],
+            {"$ref": REF + "ReasonEnum"},
+        )
+        self.assertEqual(
+            self.schemas["ReasonEnum"]["enum"],
+            ["sale", "restock", "correction", "damage", "returned", "other"],
+        )
+
+    def test_nullable_product_slugs_declare_a_type_and_keep_blank(self):
+        for component in ("Product", "_ProductWrite", "Patched_ProductWrite"):
+            with self.subTest(component=component):
+                slug = self.schemas[component]["properties"]["slug"]
+                self.assertEqual(slug["type"], "string")
+                self.assertTrue(slug["nullable"])
+                self.assertEqual(
+                    slug["oneOf"],
+                    [
+                        {
+                            "type": "string",
+                            "maxLength": 100,
+                            "pattern": "^[-a-zA-Z0-9_]+$",
+                        },
+                        {"type": "string", "maxLength": 0},
+                    ],
+                )
+
+    def test_register_email_declares_a_type_and_keeps_blank(self):
+        email = self.schemas["Register"]["properties"]["email"]
+        self.assertEqual(email["type"], "string")
+        self.assertEqual(
+            email["oneOf"],
+            [
+                {"type": "string", "format": "email", "maxLength": 254},
+                {"type": "string", "maxLength": 0},
+            ],
+        )
+
+    def test_product_facets_publish_their_three_keys(self):
+        facets = self.schemas["ProductPage"]["properties"]["facets"]
+        self.assertEqual(
+            set(facets["properties"]), {"categories", "price_bounds", "sizes"}
+        )
+        category = facets["properties"]["categories"]["items"]
+        self.assertEqual(set(category["properties"]), {"value", "count"})
+        self.assertEqual(category["properties"]["count"]["type"], "integer")
+        self.assertEqual(
+            facets["properties"]["price_bounds"]["properties"],
+            {
+                "min": {"type": "string", "nullable": True},
+                "max": {"type": "string", "nullable": True},
+            },
+        )
+        self.assertEqual(facets["properties"]["sizes"]["items"], {"type": "integer"})
+
+    def test_admin_health_payload_is_typed(self):
+        operation = self.document["paths"]["/api/v1/admin/health/"]["get"]
+        schema = operation["responses"]["200"]["content"]["application/json"]["schema"]
+        self.assertEqual(schema["type"], "object")
+        self.assertEqual(
+            schema["properties"]["status"],
+            {"type": "string", "enum": ["ok", "degraded"]},
+        )
+        self.assertEqual(
+            schema["properties"]["checks"]["additionalProperties"],
+            {"oneOf": [{"type": "boolean"}, {"type": "integer"}, {"type": "string"}]},
+        )
+        self.assertEqual(
+            schema["properties"]["pending_orders"],
+            {"type": "integer", "nullable": True},
+        )
+
+    def test_documented_opaque_payloads_stay_opaque(self):
+        # Deliberate by design (recon 2026-12-15): the signature-verified
+        # Razorpay entity bag and the dynamic error details are not knowable.
+        payload = self.schemas["RazorpayWebhookRequest"]["properties"]["payload"]
+        self.assertEqual(payload["type"], "object")
+        self.assertEqual(payload["additionalProperties"], {})
+        self.assertEqual(
+            self.schemas["ErrorEnvelope"]["properties"]["details"],
+            {"type": "object", "additionalProperties": True},
+        )
 
 
 class S12ReleaseAssetTests(SimpleTestCase):

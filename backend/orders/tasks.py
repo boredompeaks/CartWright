@@ -10,11 +10,13 @@ from django.core.management import call_command
 
 from ops import alerts
 
+from .held_refund_worker import execute_held_capture_refund
+
 _VERBOSITY = 0
 
 
 @shared_task(name="orders.tasks.drain_recorded_captures")
-def drain_recorded_captures():
+def drain_recorded_captures() -> None:
     """Replay captures recorded during maintenance (one pass).
 
     Afterwards, any capture still recorded past the backlog threshold (a
@@ -26,33 +28,31 @@ def drain_recorded_captures():
 
 
 @shared_task(name="orders.tasks.drain_recorded_refunds")
-def drain_recorded_refunds():
+def drain_recorded_refunds() -> None:
     """Book refund deliveries recorded but never reconciled (one pass)."""
     call_command("drain_recorded_refunds", verbosity=_VERBOSITY)
 
 
 @shared_task(name="orders.tasks.issue_held_capture_refund")
-def issue_held_capture_refund(order_pk, gateway_payment_id):
+def issue_held_capture_refund(order_pk: int | None, gateway_payment_id: str) -> None:
     """Settle one reserved held-capture auto-refund intent (worker side)."""
-    from .held_auto_refund import execute_held_capture_refund
-
     execute_held_capture_refund(order_pk, gateway_payment_id)
 
 
 @shared_task(name="orders.tasks.reconcile_held_capture_refunds")
-def reconcile_held_capture_refunds():
+def reconcile_held_capture_refunds() -> None:
     """Re-enqueue stranded held-capture intents (one pass, heal tick)."""
     call_command("reconcile_held_capture_refunds", verbosity=_VERBOSITY)
 
 
 @shared_task(name="orders.tasks.sweep_refund_reservations")
-def sweep_refund_reservations():
+def sweep_refund_reservations() -> None:
     """Settle lapsed PENDING refund reservations as FAILED (one pass)."""
     call_command("sweep_refund_reservations", verbosity=_VERBOSITY)
 
 
 @shared_task(name="orders.tasks.purge_payment_events")
-def purge_payment_events():
+def purge_payment_events() -> None:
     """Delete payment events past the configured retention window."""
     call_command(
         "purge_payment_events",

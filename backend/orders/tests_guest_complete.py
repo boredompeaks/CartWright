@@ -367,8 +367,9 @@ class DurableClaimCodeMailTests(GuestOrderRowTestBase):
         order = self.make_guest_order()
         self._recover(order)
         row = NotificationOutbox.objects.get(event_type="guest.claim_code")
-        with mock.patch(
-            "common.notifications.send_email",
+        with mock.patch.object(
+            notifications,
+            "send_email",
             side_effect=RuntimeError("smtp down"),
         ):
             result = notifications.drain_notifications()

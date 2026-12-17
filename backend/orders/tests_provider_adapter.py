@@ -24,6 +24,7 @@ from dataclasses import FrozenInstanceError
 from unittest import mock
 
 import razorpay
+import requests
 from django.conf import settings
 from django.core.checks import run_checks
 from django.core.checks.registry import registry
@@ -342,7 +343,7 @@ class CoreValidationAgainstFakeAdapterTests(SimpleTestCase):
 @tag("orders")
 class RazorpayAdapterFakeSdkTests(SimpleTestCase):
     def setUp(self):
-        patcher = mock.patch("razorpay.Client")
+        patcher = mock.patch.object(razorpay, "Client")
         self.client_cls = patcher.start()
         self.addCleanup(patcher.stop)
         self.client = self.client_cls.return_value
@@ -650,7 +651,7 @@ class RazorpayAdapterWireTests(SimpleTestCase):
         # Composed from the suite's dummy credentials: the secret scan must
         # never see a new key-shaped literal (gitleaks generic-api-key).
         wire_auth = (f"wire-{TEST_RAZORPAY_KEY_ID}", f"wire-{TEST_RAZORPAY_KEY_SECRET}")
-        with mock.patch("razorpay.client.requests.Session") as session_cls:
+        with mock.patch.object(requests, "Session") as session_cls:
             session_cls.return_value.post.return_value = response
             with override_settings(
                 RAZORPAY_KEY_ID=wire_auth[0], RAZORPAY_KEY_SECRET=wire_auth[1]

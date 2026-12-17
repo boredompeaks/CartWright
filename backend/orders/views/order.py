@@ -9,6 +9,7 @@ from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serial
 from rest_framework import serializers, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.request import Request
 from rest_framework.response import Response
 
 from config.openapi import ERROR_ENVELOPE_REF
@@ -23,16 +24,20 @@ logger = logging.getLogger(__name__)
 HISTORY_PAGE_SIZE_QUERY_PARAM = "page_size"
 
 
-def _history_page_size(raw):
+def _history_page_size(raw: str | None) -> int:
     """Resolve ``?page_size`` to an integer in [1, ORDER_HISTORY_MAX_PAGE_SIZE],
     falling back to the configured default and clamping over-cap values."""
+    default: int = settings.ORDER_HISTORY_PAGE_SIZE
+    if raw is None:
+        return default
     try:
         value = int(raw)
     except (TypeError, ValueError):
-        return settings.ORDER_HISTORY_PAGE_SIZE
+        return default
     if value < 1:
-        return settings.ORDER_HISTORY_PAGE_SIZE
-    return min(value, settings.ORDER_HISTORY_MAX_PAGE_SIZE)
+        return default
+    cap: int = settings.ORDER_HISTORY_MAX_PAGE_SIZE
+    return min(value, cap)
 
 
 _ORDER_HISTORY_PAGE = inline_serializer(
@@ -65,7 +70,7 @@ _ORDER_HISTORY_PAGE = inline_serializer(
 )
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
-def order_list(request):
+def order_list(request: Request) -> Response:
 
     orders = Order.objects.filter(user=request.user).order_by("-created_at")
 
@@ -104,7 +109,7 @@ def order_list(request):
 )
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
-def order_detail(request, order_id):
+def order_detail(request: Request, order_id: int) -> Response:
     """GET /account/orders/:id — the caller's OWN order only. Ownership is part
     of the lookup, so a foreign order and an unknown id get the same uniform
     404 (never a 403 that would leak the id's existence)."""
