@@ -183,6 +183,22 @@ class StrandHealerProviderProbeTests(WebhookTestCase):
         self.assertEqual(len(mail.outbox), 1)
         self.assertIn("stranded", mail.outbox[0].subject.lower())
 
+    def test_maintenance_defers_the_pass_and_probes_nothing(self):
+        from django.apps import apps
+
+        row = apps.get_model("ops", "SiteSettings").load()
+        row.maintenance_mode = True
+        row.save()
+        order, _product = self._stranded()
+        client = self._gateway(_payment_item())
+
+        summary = heal_stranded_captures()
+
+        self.assertEqual(summary.deferred, 1)
+        self.assertEqual(client.order.payments.call_count, 0)
+        order.refresh_from_db()
+        self.assertEqual((order.status, order.payment_status), ("pending", "pending"))
+
     def test_authorized_money_is_not_sold(self):
         order, _product = self._stranded()
         self._gateway(_payment_item(status="authorized"))
