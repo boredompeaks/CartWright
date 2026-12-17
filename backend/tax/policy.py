@@ -598,7 +598,7 @@ def quote_tax(*, policy, lines, shipping_amount):
 
     # Reconcile per tax kind, so each kind's emitted lines sum exactly and the
     # grand total is their sum by construction.
-    by_kind = {}
+    by_kind: dict[str, list] = {}
     for component in components:
         by_kind.setdefault(component[1].tax_kind, []).append(component)
     amounts = {}

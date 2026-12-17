@@ -126,7 +126,7 @@ def record_tax_snapshot(*, order, quote, items_by_key, customer_tax_id=""):
     and the return refund share, with the snapshot as the authority. The order
     row's own tax columns are written at insert by checkout.
     """
-    per_item = {}
+    per_item: dict[int, Decimal] = {}
     rows = []
     for line in quote.lines:
         order_item = None if line.is_shipping else items_by_key.get(line.line_key)

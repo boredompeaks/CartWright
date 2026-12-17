@@ -54,30 +54,29 @@ class TaxRegime:
         currency="",
         inclusive=None,
         rounding=None,
-        **overrides,
+        seller_jurisdiction="",
+        discount_basis=None,
+        shipping_taxability=None,
+        price_display=None,
     ):
         """Compose a :class:`TaxPolicy` with this regime's defaults.
 
         Downstream code builds a policy by calling this on its registered
         regime; the engine only ever sees the resulting value.
         """
-        base = {
-            "seller_jurisdiction": "",
-            "discount_basis": self.discount_basis,
-            "shipping_taxability": self.shipping_taxability,
-            "price_display": self.price_display,
-        }
-        base.update(overrides)
         return TaxPolicy(
             code=code,
             version=str(version),
+            seller_jurisdiction=seller_jurisdiction,
             place_of_supply=place_of_supply,
             currency=currency or self.default_currency,
             inclusive=self.inclusive if inclusive is None else inclusive,
             rules=tuple(rules),
             rounding=rounding or self.rounding,
+            discount_basis=discount_basis or self.discount_basis,
+            shipping_taxability=shipping_taxability or self.shipping_taxability,
+            price_display=price_display or self.price_display,
             regime=self.code,
-            **base,
         )
 
 
@@ -133,7 +132,7 @@ class VATRegime(TaxRegime):
         return ""
 
 
-_REGISTRY = {}
+_REGISTRY: dict[str, TaxRegime] = {}
 
 
 def register_regime(regime):
