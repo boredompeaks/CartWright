@@ -40,6 +40,7 @@ from shipping.pricing import (
     adapter_shipping_amount,
     quote_shipping,
 )
+from tax.policy import InvalidTaxInput, NoMatchingTaxRule, TaxRateUnavailable
 
 from ..access import (
     GUEST_TOKEN_HEADER as GUEST_TOKEN_HEADER,
@@ -72,6 +73,16 @@ from ..state import (
     PAYMENT_METHOD_PREPAID,
     TRIGGER_ORDER_CREATE,
 )
+from ..tax import (
+    TaxUnavailable,
+    assert_order_tax_reconciles,
+    quote_order_tax,
+    record_tax_snapshot,
+    regime_for,
+    resolve_policy,
+    taxable_lines,
+)
+from ..tax import enabled as tax_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -1475,7 +1486,14 @@ def _price_delivery(
 
 
 def _create_order_row(
-    user, guest_email, body, coupon, discount_amount, shipping, payment_method
+    user,
+    guest_email,
+    body,
+    coupon,
+    discount_amount,
+    shipping,
+    payment_method,
+    tax=None,
 ):
     """Mint the order row, retrying lost number/token races in savepoints.
 
@@ -1530,6 +1548,8 @@ def _create_order_row(
                     shipping_method_code=shipping_method_code,
                     shipping_amount=shipping_amount,
                     total_amount=total_amount,
+                    tax_amount=tax.tax_total if tax is not None else Decimal("0.00"),
+                    tax_inclusive=tax.inclusive if tax is not None else True,
                     order_number=candidate,
                 )
         except IntegrityError:
@@ -1596,7 +1616,11 @@ def _snapshot_order_items(order, cart_items, unit_prices, line_variants=None):
     ``unit_prices`` is the scan's resolved price per cart line: the line is
     frozen at the price the total charged, even if the catalogue moved
     between the scan and this snapshot.
+
+    Returns the created rows keyed by the cart line id (as a string, the tax
+    quote's line key), so the tax snapshot can attach to them.
     """
+    items_by_key = {}
     for cart_item in cart_items:
         product = cart_item.product
         if line_variants is not None:
@@ -1614,7 +1638,7 @@ def _snapshot_order_items(order, cart_items, unit_prices, line_variants=None):
 
         item_subtotal = price * quantity
 
-        OrderItem.objects.create(
+        item = OrderItem.objects.create(
             order=order,
             product=product,
             product_name=product.name,
@@ -1629,6 +1653,8 @@ def _snapshot_order_items(order, cart_items, unit_prices, line_variants=None):
             quantity=quantity,
             subtotal=item_subtotal,
         )
+        items_by_key[str(cart_item.id)] = item
+    return items_by_key
 
 
 def _record_order_trail(user, order, cart_items, coupon, shipping):
@@ -1841,6 +1867,37 @@ def _place_order(request, idempotency_key, _stale_retried=False):
 
     merchandise_total = subtotal_amount - discount_amount
 
+    # The tax policy is resolved HERE, pre-lock: the only tax I/O in checkout is
+    # this plain read, and the pure quote runs later inside the transaction.
+    # Off by default: an unconfigured store sells exactly as before.
+    tax_policy = None
+    tax_lines = None
+    if tax_enabled():
+        regime = regime_for()
+        tax_lines = taxable_lines(
+            cart_items=cart_items,
+            unit_prices=unit_prices,
+            line_variants=line_variants,
+            regime=regime,
+        )
+        try:
+            tax_policy = resolve_policy(
+                body=body,
+                lines=tax_lines,
+                currency=settings.DEFAULT_CURRENCY,
+                as_of=timezone.localdate(),
+            )
+        except (TaxRateUnavailable, TaxUnavailable, InvalidTaxInput) as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        if tax_policy.regime and tax_policy.regime != regime.code:
+            regime = regime_for(tax_policy.regime)
+            tax_lines = taxable_lines(
+                cart_items=cart_items,
+                unit_prices=unit_prices,
+                line_variants=line_variants,
+                regime=regime,
+            )
+
     # PR215-delta1: carrier HTTP (login+serviceability) resolves HERE, before
     # the cart-row lock; inputs are this same pre-lock scan the order snapshots.
     adapter_amount = _resolve_adapter_amount(
@@ -1863,6 +1920,8 @@ def _place_order(request, idempotency_key, _stale_retried=False):
         line_variants,
         payment_method,
         adapter_amount=adapter_amount,
+        tax_policy=tax_policy,
+        tax_lines=tax_lines,
     )
     if result is not _STALE_CART:
         return result
@@ -1900,6 +1959,8 @@ def _create_order_atomically(
     line_variants=None,
     payment_method=PAYMENT_METHOD_PREPAID,
     adapter_amount=_ADAPTER_NOT_RESOLVED,
+    tax_policy=None,
+    tax_lines=None,
     _race_retried=False,
 ):
     """Create the order and its rows, or return the collapse/refusal response.
@@ -2026,6 +2087,22 @@ def _create_order_atomically(
                 adapter_amount=adapter_amount,
             )
 
+            # Pure quote (no I/O, no lock of its own) after the shipping amount
+            # is final and before any order row exists. An inclusive policy
+            # leaves the payable total untouched; an exclusive one adds only
+            # its exclusive components. A refusal rolls back whole.
+            tax_quote = None
+            if tax_policy is not None:
+                tax_quote = quote_order_tax(
+                    policy=tax_policy,
+                    lines=tax_lines,
+                    discount_amount=discount_amount,
+                    shipping_amount=shipping[1],
+                )
+                shipping = shipping[:4] + (
+                    quantize_money(shipping[4] + tax_quote.tax_payable),
+                )
+
             # F3 cap: judged on the priced total (shipping[4]) inside the
             # block, so a refusal rolls back whole like a shipping refusal.
             # At the cap is allowed; above it is a 400, never a partial row.
@@ -2042,6 +2119,7 @@ def _create_order_atomically(
                 discount_amount,
                 shipping,
                 payment_method,
+                tax=tax_quote,
             )
 
             # Bind the cart to the order in the same transaction so the capture
@@ -2058,7 +2136,17 @@ def _create_order_atomically(
 
             _bind_order_key(order, idempotency_key)
 
-            _snapshot_order_items(order, cart_items, unit_prices, line_variants)
+            items_by_key = _snapshot_order_items(
+                order, cart_items, unit_prices, line_variants
+            )
+
+            if tax_quote is not None:
+                record_tax_snapshot(
+                    order=order,
+                    quote=tax_quote,
+                    items_by_key=items_by_key,
+                )
+                assert_order_tax_reconciles(order)
 
             # Lock the products in id order and enforce the canonical ATS
             # figure before any hold exists. This is the oversell gate:
@@ -2124,6 +2212,8 @@ def _create_order_atomically(
                 adapter_amount=adapter_amount,
                 _race_retried=True,
                 payment_method=payment_method,
+                tax_policy=tax_policy,
+                tax_lines=tax_lines,
             )
         return Response(
             {"error": "idempotency_key_conflict"},
@@ -2143,6 +2233,13 @@ def _create_order_atomically(
     except ShippingUnavailable as exc:
         # The transaction rolled back whole: 400 with the reason, never a 500 and
         # never a silent free shipment.
+        return Response(
+            {"error": str(exc)},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    except (NoMatchingTaxRule, InvalidTaxInput) as exc:
+        # Same failure policy as shipping: refuse, never charge zero. The
+        # transaction rolled back whole, so no order row survives.
         return Response(
             {"error": str(exc)},
             status=status.HTTP_400_BAD_REQUEST,

@@ -123,8 +123,12 @@ ORDER_SENTINEL_FIELDS = (
 # above, plus paid_at and held_for_refund_at -- every writer of those stamps
 # uses update_fields on a locked row, so excluding them makes the stale-save
 # erasure race impossible instead of relying on the preservation SELECT.
+# The frozen tax columns join them for the same reason: checkout writes them
+# once beside total_amount and no later full save may rewrite a snapshot.
 ORDER_FULL_SAVE_EXCLUDED_FIELDS = (
-    ORDER_GATEWAY_FIELDS + ORDER_SENTINEL_FIELDS + ("paid_at", "held_for_refund_at")
+    ORDER_GATEWAY_FIELDS
+    + ORDER_SENTINEL_FIELDS
+    + ("paid_at", "held_for_refund_at", "tax_amount", "tax_inclusive")
 )
 
 # The three lifecycle columns a queryset write cannot machine-check (#66
@@ -298,6 +302,17 @@ class Order(models.Model):
         decimal_places=2,
         default=Decimal("0.00"),
     )
+
+    # Denormalized copies of the frozen tax snapshot (OrderTaxLine below is
+    # the authority): written once at checkout, read by display, the refund
+    # share and reconciliation. ``tax_inclusive`` says whether tax_amount is
+    # already inside total_amount (inclusive prices) or additional to it.
+    tax_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    tax_inclusive = models.BooleanField(default=True)
 
     # total_amount and discount_amount are denominated in this code; the
     # gateway payload and serializers read it here instead of assuming INR.
@@ -839,6 +854,14 @@ class OrderItem(models.Model):
 
     subtotal = models.DecimalField(max_digits=10, decimal_places=2, default=0)
 
+    # This line's share of the frozen tax snapshot (all components), for
+    # display and the return refund share. The tax lines are the authority.
+    tax_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+
     # Denomination of price/subtotal, set once beside the amounts it labels.
     currency = models.CharField(
         max_length=3,  # ISO 4217 code width
@@ -1025,6 +1048,79 @@ class OrderStatusEvent(models.Model):
 
     def __str__(self):
         return f"{self.order_id}: {self.from_status}->{self.to_status} ({self.trigger})"
+
+
+class OrderTaxLineQuerySet(models.QuerySet):
+    """Refuse bulk rewrites: the tax snapshot is append-only.
+
+    ``save()`` guards the instance path; a queryset ``update``/``bulk_update``/
+    ``delete`` bypasses it, so it is refused here too.
+    """
+
+    def update(self, **kwargs):
+        raise TypeError("OrderTaxLine rows are append-only")
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        raise TypeError("OrderTaxLine rows are append-only")
+
+    def delete(self):
+        raise TypeError("OrderTaxLine rows are append-only")
+
+
+class OrderTaxLine(models.Model):
+    """One immutable tax component of an order, frozen at checkout.
+
+    This row set is the authority for every historical tax document: the
+    denormalized ``Order.tax_amount`` / ``OrderItem.tax_amount`` are copies,
+    and invoices, credit notes and return tax shares read only these rows.
+    ``save()`` refuses any re-save (the ``OrderStatusEvent`` guard) and the
+    admin is view-only, so editing a live ``TaxRate`` can never move an
+    existing order.
+
+    ``order_item`` NULL means the shipping charge's tax. ``rate`` records the
+    full rate even for a reverse-charged or exempt line, so an invoice can
+    print what was not charged; ``hsn_code`` is the GST HSN/SAC as resolved at
+    sale time.
+    """
+
+    objects = OrderTaxLineQuerySet.as_manager()
+
+    order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="tax_lines")
+    order_item = models.ForeignKey(
+        OrderItem,
+        on_delete=models.CASCADE,
+        related_name="tax_lines",
+        null=True,
+        blank=True,
+    )
+    tax_kind = models.CharField(max_length=40)
+    jurisdiction = models.CharField(max_length=40, blank=True, default="")
+    rate = models.DecimalField(max_digits=6, decimal_places=3)
+    taxable_base = models.DecimalField(max_digits=10, decimal_places=2)
+    tax_amount = models.DecimalField(max_digits=10, decimal_places=2)
+    currency = models.CharField(max_length=3, default=default_currency)
+    inclusive = models.BooleanField(default=True)
+    reverse_charge = models.BooleanField(default=False)
+    exemption_reason = models.CharField(max_length=200, blank=True, default="")
+    tax_code = models.CharField(max_length=40, blank=True, default="")
+    hsn_code = models.CharField(max_length=12, blank=True, default="")
+    place_of_supply = models.CharField(max_length=20, blank=True, default="")
+    customer_tax_id = models.CharField(max_length=64, blank=True, default="")
+    policy_code = models.CharField(max_length=60)
+    policy_version = models.CharField(max_length=40)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("id",)
+
+    def save(self, *args, **kwargs):
+        # Append-only: a pk means an update path that would rewrite history.
+        if self.pk is not None:
+            raise TypeError("OrderTaxLine rows are append-only")
+        return super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.order_id} {self.tax_kind} {self.tax_amount} ({self.policy_code})"
 
 
 class Refund(models.Model):

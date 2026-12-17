@@ -1,0 +1,746 @@
+"""Pure tax engine: property invariants first, then literal-oracle examples.
+
+The property cases are deterministic (a seeded generator, no wall clock), and
+they run under ``SimpleTestCase``, which Django refuses to let touch the
+database - so "quote_tax does no I/O" is pinned by the harness itself, plus
+the socket/clock patches in ``PurityTests``.
+"""
+
+import random
+import socket
+from datetime import date
+from decimal import Decimal
+from unittest import mock
+
+from django.test import SimpleTestCase
+from django.utils import timezone
+
+from common.money import quantize_money
+from tax.policy import (
+    InvalidTaxInput,
+    NoMatchingTaxRule,
+    RoundingPolicy,
+    TaxableLine,
+    TaxDestination,
+    TaxLineQuote,
+    TaxPolicy,
+    TaxRateUnavailable,
+    TaxRule,
+    allocate_discount,
+    quote_tax,
+    resolve_place_of_supply,
+    select_policy,
+    tax_share_for_return,
+)
+
+
+def _gst_policy(**overrides):
+    values = {
+        "code": "in-gst-18",
+        "version": "2026-04-01",
+        "seller_jurisdiction": "IN-KA",
+        "place_of_supply": "IN-KA",
+        "currency": "INR",
+        "inclusive": True,
+        "rules": (
+            TaxRule(
+                tax_kind="cgst",
+                rate=Decimal("9"),
+                jurisdiction="IN",
+                inclusive=True,
+                applies_to=frozenset({"merchandise", "shipping"}),
+            ),
+            TaxRule(
+                tax_kind="sgst",
+                rate=Decimal("9"),
+                jurisdiction="IN",
+                inclusive=True,
+                applies_to=frozenset({"merchandise", "shipping"}),
+            ),
+        ),
+    }
+    values.update(overrides)
+    return TaxPolicy(**values)
+
+
+def _vat_policy(**overrides):
+    values = {
+        "code": "eu-vat-de-19",
+        "version": "2026-01-01",
+        "seller_jurisdiction": "DE",
+        "place_of_supply": "DE",
+        "currency": "EUR",
+        "inclusive": True,
+        "rules": (
+            TaxRule(
+                tax_kind="vat",
+                rate=Decimal("19"),
+                jurisdiction="DE",
+                inclusive=True,
+                applies_to=frozenset({"merchandise", "shipping"}),
+            ),
+        ),
+    }
+    values.update(overrides)
+    return TaxPolicy(**values)
+
+
+def _line(key="a", price="1000.00", quantity=1, tax_code="standard", hsn=""):
+    return TaxableLine(
+        key=key,
+        tax_code=tax_code,
+        unit_price=Decimal(price),
+        quantity=quantity,
+        hsn_code=hsn,
+    )
+
+
+def _amounts(quote, kind=None):
+    return [
+        line.amount for line in quote.lines if kind is None or line.tax_kind == kind
+    ]
+
+
+class QuoteTaxPropertyTests(SimpleTestCase):
+    """Seeded property cases over the invariants the money path relies on."""
+
+    CASES = 250
+
+    def _random_case(self, rng):
+        rules = []
+        for kind in ("cgst", "sgst", "cess"):
+            if rng.random() < 0.7:
+                rules.append(
+                    TaxRule(
+                        tax_kind=kind,
+                        rate=Decimal(
+                            rng.choice(["0", "2.5", "5", "9", "12", "18", "28"])
+                        ),
+                        jurisdiction="IN",
+                        inclusive=rng.random() < 0.5,
+                        applies_to=frozenset(
+                            {"merchandise", "shipping"}
+                            if rng.random() < 0.5
+                            else {"merchandise"}
+                        ),
+                        tax_code=rng.choice(["standard", "reduced"]),
+                    )
+                )
+        if not rules:
+            rules.append(
+                TaxRule(
+                    tax_kind="vat",
+                    rate=Decimal("19"),
+                    jurisdiction="DE",
+                    inclusive=True,
+                    applies_to=frozenset({"merchandise", "shipping"}),
+                )
+            )
+        policy = TaxPolicy(
+            code="prop",
+            version="1",
+            seller_jurisdiction="IN-KA",
+            place_of_supply="IN-KA",
+            currency=rng.choice(["INR", "USD", "EUR"]),
+            inclusive=rng.random() < 0.5,
+            rules=tuple(rules),
+            rounding=RoundingPolicy(
+                scope=rng.choice(["line", "invoice"]),
+                mode=rng.choice(["half_up", "half_even"]),
+            ),
+            discount_basis=rng.choice(["before_tax", "after_tax"]),
+            shipping_taxability=rng.choice(
+                ["never", "always", "same_as_dominant_line"]
+            ),
+        )
+        tax_codes = sorted({rule.tax_code for rule in rules})
+        lines = tuple(
+            _line(
+                key=f"L{index}",
+                price=Decimal(rng.randrange(0, 500000)) / 100,
+                quantity=rng.randrange(1, 5),
+                tax_code=rng.choice(tax_codes),
+            )
+            for index in range(rng.randrange(1, 5))
+        )
+        gross = sum((line.gross for line in lines), Decimal("0.00"))
+        discount = Decimal("0.00")
+        if gross > 0:
+            discount = quantize_money(
+                gross * Decimal(rng.randrange(0, 30)) / Decimal("100")
+            )
+        shares = allocate_discount(lines, discount, currency=policy.currency)
+        lines = tuple(
+            TaxableLine(
+                key=line.key,
+                tax_code=line.tax_code,
+                unit_price=line.unit_price,
+                quantity=line.quantity,
+                discount_share=shares[line.key],
+            )
+            for line in lines
+        )
+        shipping = Decimal(rng.randrange(0, 20000)) / 100
+        dominant = sorted(lines, key=lambda line: (-line.gross, line.key))[0]
+        if not any(
+            "shipping" in rule.applies_to
+            and rule.tax_code == dominant.tax_code
+            and (
+                not rule.hsn_code
+                or str(dominant.hsn_code or "").startswith(rule.hsn_code)
+            )
+            for rule in rules
+        ):
+            shipping = Decimal("0.00")
+        return policy, lines, discount, shipping
+
+    def test_line_tax_sums_reconcile_to_quote_total(self):
+        rng = random.Random(20261217)
+        for _ in range(self.CASES):
+            policy, lines, _discount, shipping = self._random_case(rng)
+            quote = quote_tax(policy=policy, lines=lines, shipping_amount=shipping)
+            self.assertEqual(sum(_amounts(quote), Decimal("0.00")), quote.tax_total)
+            self.assertEqual(
+                quote.merchandise_tax + quote.shipping_tax, quote.tax_total
+            )
+            self.assertTrue(all(amount >= 0 for amount in _amounts(quote)))
+
+    def test_quote_is_deterministic(self):
+        rng = random.Random(7)
+        for _ in range(self.CASES):
+            policy, lines, _discount, shipping = self._random_case(rng)
+            first = quote_tax(policy=policy, lines=lines, shipping_amount=shipping)
+            second = quote_tax(policy=policy, lines=lines, shipping_amount=shipping)
+            self.assertEqual(first, second)
+
+    def test_inclusive_payable_is_the_merchandise_plus_shipping(self):
+        rng = random.Random(11)
+        for _ in range(self.CASES):
+            policy, lines, _discount, shipping = self._random_case(rng)
+            if not policy.inclusive:
+                continue
+            if any(not rule.inclusive for rule in policy.rules):
+                continue
+            quote = quote_tax(policy=policy, lines=lines, shipping_amount=shipping)
+            net = sum(
+                (line.gross - line.discount_share for line in lines), Decimal("0.00")
+            )
+            self.assertEqual(quote.payable_total, net + shipping)
+
+    def test_exclusive_payable_adds_exactly_the_exclusive_tax(self):
+        rng = random.Random(13)
+        for _ in range(self.CASES):
+            policy, lines, _discount, shipping = self._random_case(rng)
+            quote = quote_tax(policy=policy, lines=lines, shipping_amount=shipping)
+            net = sum(
+                (line.gross - line.discount_share for line in lines), Decimal("0.00")
+            )
+            self.assertEqual(quote.payable_total, net + shipping + quote.tax_payable)
+
+    def test_no_amount_depends_on_the_currency_beyond_its_exponent(self):
+        # Two 2-dp currencies with identical policy numbers must price
+        # identically: no conversion, no currency-specific rate.
+        rng = random.Random(17)
+        for _ in range(self.CASES // 5):
+            policy, lines, _discount, shipping = self._random_case(rng)
+            policy = TaxPolicy(
+                code=policy.code,
+                version=policy.version,
+                seller_jurisdiction=policy.seller_jurisdiction,
+                place_of_supply=policy.place_of_supply,
+                currency="USD",
+                inclusive=policy.inclusive,
+                rules=policy.rules,
+                rounding=policy.rounding,
+                discount_basis=policy.discount_basis,
+                shipping_taxability=policy.shipping_taxability,
+            )
+            other = TaxPolicy(
+                code=policy.code,
+                version=policy.version,
+                seller_jurisdiction=policy.seller_jurisdiction,
+                place_of_supply=policy.place_of_supply,
+                currency="EUR",
+                inclusive=policy.inclusive,
+                rules=policy.rules,
+                rounding=policy.rounding,
+                discount_basis=policy.discount_basis,
+                shipping_taxability=policy.shipping_taxability,
+            )
+            first = quote_tax(policy=policy, lines=lines, shipping_amount=shipping)
+            second = quote_tax(policy=other, lines=lines, shipping_amount=shipping)
+            self.assertEqual(_amounts(first), _amounts(second))
+            self.assertEqual(first.tax_total, second.tax_total)
+            self.assertEqual(first.payable_total, second.payable_total)
+
+    def test_per_line_totals_do_not_depend_on_input_order(self):
+        rng = random.Random(23)
+        for _ in range(self.CASES // 5):
+            policy, lines, _discount, shipping = self._random_case(rng)
+            quote = quote_tax(policy=policy, lines=lines, shipping_amount=shipping)
+            shuffled = list(lines)
+            rng.shuffle(shuffled)
+            other = quote_tax(
+                policy=policy, lines=tuple(shuffled), shipping_amount=shipping
+            )
+            self.assertEqual(quote.tax_total, other.tax_total)
+            for line in lines:
+                self.assertEqual(
+                    sum(
+                        (q.amount for q in quote.lines if q.line_key == line.key),
+                        Decimal("0.00"),
+                    ),
+                    sum(
+                        (q.amount for q in other.lines if q.line_key == line.key),
+                        Decimal("0.00"),
+                    ),
+                )
+
+    def test_discount_allocation_sums_exactly_across_random_splits(self):
+        rng = random.Random(29)
+        for _ in range(self.CASES):
+            lines = tuple(
+                _line(key=f"L{index}", price=Decimal(rng.randrange(0, 100000)) / 100)
+                for index in range(rng.randrange(1, 6))
+            )
+            gross = sum((line.gross for line in lines), Decimal("0.00"))
+            discount = quantize_money(
+                gross * Decimal(rng.randrange(0, 100)) / Decimal("100")
+            )
+            shares = allocate_discount(lines, discount, currency="INR")
+            self.assertEqual(sum(shares.values(), Decimal("0.00")), discount)
+            for line in lines:
+                self.assertLessEqual(shares[line.key], line.gross)
+                self.assertEqual(
+                    shares[line.key], shares[line.key].quantize(Decimal("0.01"))
+                )
+
+
+class GstExampleTests(SimpleTestCase):
+    """GST: HSN-keyed lines, inclusive split, and the snapshot's literal numbers."""
+
+    def test_inclusive_18_percent_splits_into_two_9_percent_components(self):
+        quote = quote_tax(
+            policy=_gst_policy(), lines=[_line(price="1000.00")], shipping_amount=0
+        )
+        self.assertEqual(_amounts(quote, "cgst"), [Decimal("76.27")])
+        self.assertEqual(_amounts(quote, "sgst"), [Decimal("76.27")])
+        self.assertEqual(quote.tax_total, Decimal("152.54"))
+        # Inclusive: the customer pays the same 1000.00.
+        self.assertEqual(quote.payable_total, Decimal("1000.00"))
+
+    def test_exclusive_18_percent_adds_nine_plus_nine(self):
+        policy = _gst_policy(
+            inclusive=False,
+            rules=(
+                TaxRule("cgst", Decimal("9"), "IN", False),
+                TaxRule("sgst", Decimal("9"), "IN", False),
+            ),
+        )
+        quote = quote_tax(
+            policy=policy, lines=[_line(price="1000.00")], shipping_amount=0
+        )
+        self.assertEqual(_amounts(quote, "cgst"), [Decimal("90.00")])
+        self.assertEqual(_amounts(quote, "sgst"), [Decimal("90.00")])
+        self.assertEqual(quote.tax_total, Decimal("180.00"))
+        self.assertEqual(quote.payable_total, Decimal("1180.00"))
+
+    def test_hsn_prefix_selects_a_more_specific_rate(self):
+        policy = _gst_policy(
+            rules=(
+                TaxRule("gst", Decimal("18"), "IN", True, hsn_code="3304"),
+                TaxRule("gst", Decimal("28"), "IN", True),
+            )
+        )
+        quote = quote_tax(
+            policy=policy,
+            lines=[_line(price="118.00", hsn="33049910")],
+            shipping_amount=0,
+        )
+        self.assertEqual(_amounts(quote, "gst"), [Decimal("18.00")])
+        other = quote_tax(
+            policy=policy, lines=[_line(price="118.00", hsn="1111")], shipping_amount=0
+        )
+        self.assertEqual(_amounts(other, "gst"), [Decimal("25.81")])
+
+    def test_shipping_is_taxed_at_the_dominant_lines_rate(self):
+        policy = _gst_policy(
+            rules=(
+                TaxRule(
+                    "gst",
+                    Decimal("5"),
+                    "IN",
+                    True,
+                    applies_to=frozenset({"merchandise", "shipping"}),
+                    tax_code="reduced",
+                ),
+                TaxRule(
+                    "gst",
+                    Decimal("18"),
+                    "IN",
+                    True,
+                    applies_to=frozenset({"merchandise", "shipping"}),
+                    tax_code="standard",
+                ),
+            )
+        )
+        lines = [
+            _line(key="small", price="100.00", tax_code="reduced"),
+            _line(key="big", price="1000.00", tax_code="standard"),
+        ]
+        quote = quote_tax(policy=policy, lines=lines, shipping_amount=Decimal("118.00"))
+        shipping = [line for line in quote.lines if line.is_shipping]
+        self.assertEqual(len(shipping), 1)
+        self.assertEqual(shipping[0].base, Decimal("118.00"))
+        self.assertEqual(shipping[0].amount, Decimal("18.00"))
+
+    def test_shipping_never_taxable_emits_no_shipping_line(self):
+        policy = _gst_policy(shipping_taxability="never")
+        quote = quote_tax(
+            policy=policy, lines=[_line()], shipping_amount=Decimal("50.00")
+        )
+        self.assertFalse([line for line in quote.lines if line.is_shipping])
+        self.assertEqual(quote.shipping_tax, Decimal("0.00"))
+
+
+class RoundingTests(SimpleTestCase):
+    def _policy(self, scope="line", mode="half_up"):
+        return TaxPolicy(
+            code="r",
+            version="1",
+            seller_jurisdiction="",
+            place_of_supply="",
+            currency="INR",
+            inclusive=False,
+            rules=(TaxRule("t", Decimal("0.125"), "IN", False),),
+            rounding=RoundingPolicy(scope=scope, mode=mode),
+        )
+
+    def test_half_up_and_half_even_differ_on_an_exact_half(self):
+        line = _line(price="100.00")
+        up = quote_tax(
+            policy=self._policy(mode="half_up"), lines=[line], shipping_amount=0
+        )
+        even = quote_tax(
+            policy=self._policy(mode="half_even"), lines=[line], shipping_amount=0
+        )
+        self.assertEqual(up.tax_total, Decimal("0.13"))
+        self.assertEqual(even.tax_total, Decimal("0.12"))
+
+    def test_line_scope_hands_the_residual_to_the_largest_line(self):
+        policy = self._policy(scope="line")
+        lines = [
+            _line(key="a", price="6.00"),
+            _line(key="b", price="5.00"),
+            _line(key="c", price="4.00"),
+        ]
+        quote = quote_tax(policy=policy, lines=lines, shipping_amount=0)
+        # exact 0.006 / 0.005 / 0.004 -> target 0.02; each rounds to 0.01 and
+        # the -0.01 residual comes off the largest base first.
+        self.assertEqual(
+            _amounts(quote), [Decimal("0.00"), Decimal("0.01"), Decimal("0.01")]
+        )
+
+    def test_invoice_scope_distributes_by_largest_remainder(self):
+        policy = self._policy(scope="invoice")
+        lines = [
+            _line(key="a", price="6.00"),
+            _line(key="b", price="5.00"),
+            _line(key="c", price="4.00"),
+        ]
+        quote = quote_tax(policy=policy, lines=lines, shipping_amount=0)
+        # target 0.02, floors 0; remainders 0.006 > 0.005 > 0.004.
+        self.assertEqual(
+            _amounts(quote), [Decimal("0.01"), Decimal("0.01"), Decimal("0.00")]
+        )
+
+    def test_refuses_a_currency_with_no_minor_unit(self):
+        policy = TaxPolicy(
+            code="x",
+            version="1",
+            seller_jurisdiction="",
+            place_of_supply="",
+            currency="XAU",
+            inclusive=True,
+            rules=(TaxRule("vat", Decimal("19"), "DE", True),),
+        )
+        with self.assertRaises(InvalidTaxInput):
+            quote_tax(policy=policy, lines=[_line()], shipping_amount=0)
+
+
+class RefusalTests(SimpleTestCase):
+    def test_a_line_with_no_matching_rule_refuses(self):
+        with self.assertRaises(NoMatchingTaxRule):
+            quote_tax(
+                policy=_gst_policy(),
+                lines=[_line(tax_code="luxury")],
+                shipping_amount=0,
+            )
+
+    def test_a_policy_with_no_rules_refuses_at_construction(self):
+        with self.assertRaises(TaxRateUnavailable):
+            TaxPolicy(
+                code="empty",
+                version="1",
+                seller_jurisdiction="",
+                place_of_supply="",
+                currency="INR",
+                inclusive=True,
+                rules=(),
+            )
+
+    def test_taxable_shipping_with_no_shipping_rule_refuses(self):
+        policy = _gst_policy(
+            rules=(TaxRule("gst", Decimal("18"), "IN", True),),
+            shipping_taxability="always",
+        )
+        with self.assertRaises(NoMatchingTaxRule):
+            quote_tax(policy=policy, lines=[_line()], shipping_amount=Decimal("10.00"))
+
+    def test_a_negative_discount_share_refuses(self):
+        line = TaxableLine(
+            key="a",
+            tax_code="standard",
+            unit_price=Decimal("10.00"),
+            quantity=1,
+            discount_share=Decimal("-0.01"),
+        )
+        with self.assertRaises(InvalidTaxInput):
+            quote_tax(policy=_gst_policy(), lines=[line], shipping_amount=0)
+
+
+class ZeroOutcomeTests(SimpleTestCase):
+    def test_exempt_rule_is_an_explicit_zero_with_a_reason(self):
+        policy = _vat_policy(
+            rules=(
+                TaxRule(
+                    "vat",
+                    Decimal("19"),
+                    "DE",
+                    True,
+                    exempt=True,
+                    exemption_reason="zero-rated export",
+                ),
+            )
+        )
+        quote = quote_tax(policy=policy, lines=[_line()], shipping_amount=0)
+        self.assertEqual(quote.tax_total, Decimal("0.00"))
+        self.assertEqual(quote.lines[0].exemption_reason, "zero-rated export")
+
+    def test_reverse_charge_records_the_rate_and_charges_zero(self):
+        policy = _vat_policy(
+            reverse_charge_enabled=True,
+            rules=(TaxRule("vat", Decimal("19"), "DE", True, reverse_charge=True),),
+        )
+        quote = quote_tax(policy=policy, lines=[_line()], shipping_amount=0)
+        self.assertEqual(quote.lines[0].rate, Decimal("19"))
+        self.assertEqual(quote.lines[0].amount, Decimal("0.00"))
+        self.assertTrue(quote.lines[0].reverse_charge)
+        self.assertEqual(quote.tax_total, Decimal("0.00"))
+
+    def test_reverse_charge_hook_off_charges_normally(self):
+        policy = _vat_policy(
+            reverse_charge_enabled=False,
+            rules=(TaxRule("vat", Decimal("19"), "DE", True, reverse_charge=True),),
+        )
+        quote = quote_tax(policy=policy, lines=[_line()], shipping_amount=0)
+        self.assertEqual(quote.lines[0].amount, Decimal("159.66"))
+        self.assertFalse(quote.lines[0].reverse_charge)
+
+
+class DiscountBasisTests(SimpleTestCase):
+    def test_before_tax_reduces_the_base(self):
+        policy = _gst_policy()
+        lines = [
+            TaxableLine(
+                key="a",
+                tax_code="standard",
+                unit_price=Decimal("1180.00"),
+                quantity=1,
+                discount_share=Decimal("180.00"),
+            )
+        ]
+        quote = quote_tax(policy=policy, lines=lines, shipping_amount=0)
+        self.assertEqual(quote.lines[0].base, Decimal("1000.00"))
+        self.assertEqual(quote.tax_total, Decimal("152.54"))
+
+    def test_after_tax_keeps_the_base_and_only_reduces_payable(self):
+        policy = _gst_policy(discount_basis="after_tax")
+        lines = [
+            TaxableLine(
+                key="a",
+                tax_code="standard",
+                unit_price=Decimal("1180.00"),
+                quantity=1,
+                discount_share=Decimal("180.00"),
+            )
+        ]
+        quote = quote_tax(policy=policy, lines=lines, shipping_amount=0)
+        self.assertEqual(quote.lines[0].base, Decimal("1180.00"))
+        self.assertEqual(quote.tax_total, Decimal("180.00"))
+        self.assertEqual(quote.payable_total, Decimal("1000.00"))
+
+
+class PlaceOfSupplyTests(SimpleTestCase):
+    def test_goods_use_the_ship_to_destination(self):
+        place = resolve_place_of_supply(
+            TaxDestination(country="IN", region="Karnataka", postal_code="560001"),
+            seller_jurisdiction="IN-KA",
+            lines=[_line()],
+        )
+        self.assertEqual(place, "IN-KARNATAKA")
+
+    def test_b2b_services_use_the_registration_jurisdiction(self):
+        place = resolve_place_of_supply(
+            TaxDestination(country="IN", region="Karnataka"),
+            seller_jurisdiction="IN-KA",
+            lines=[TaxableLine("s", "standard", Decimal("10.00"), 1, kind="service")],
+            customer_tax_id="DE123",
+            customer_jurisdiction="DE-BE",
+        )
+        self.assertEqual(place, "DE-BE")
+
+    def test_an_empty_destination_refuses(self):
+        with self.assertRaises(TaxRateUnavailable):
+            resolve_place_of_supply(
+                TaxDestination(), seller_jurisdiction="IN-KA", lines=[_line()]
+            )
+
+
+class SelectPolicyTests(SimpleTestCase):
+    def _row(self, **overrides):
+        values = {
+            "code": "in-gst",
+            "version": "2026-04-01",
+            "currency": "INR",
+            "place_of_supply": "IN",
+            "effective_from": date(2026, 4, 1),
+            "effective_to": None,
+            "inclusive": True,
+            "rounding_scope": "line",
+            "rounding_mode": "half_up",
+            "discount_basis": "before_tax",
+            "shipping_taxability": "same_as_dominant_line",
+            "price_display": "inclusive",
+            "reverse_charge_enabled": False,
+            "regime": "IN-GST",
+            "rules": [TaxRule("cgst", Decimal("9"), "IN", True)],
+        }
+        values.update(overrides)
+        return type("Row", (), values)()
+
+    def test_the_most_specific_place_wins(self):
+        country = self._row(place_of_supply="IN", version="country")
+        state = self._row(place_of_supply="IN-KA", version="state")
+        policy = select_policy(
+            place_of_supply="IN-KA",
+            currency="INR",
+            as_of=date(2026, 12, 17),
+            rates=[country, state],
+        )
+        self.assertEqual(policy.version, "state")
+
+    def test_the_latest_effective_version_wins_a_tie(self):
+        old = self._row(version="old", effective_from=date(2026, 1, 1))
+        new = self._row(version="new", effective_from=date(2026, 6, 1))
+        policy = select_policy(
+            place_of_supply="IN-KA",
+            currency="INR",
+            as_of=date(2026, 12, 17),
+            rates=[new, old],
+        )
+        self.assertEqual(policy.version, "new")
+
+    def test_no_effective_row_refuses(self):
+        row = self._row(effective_to=date(2026, 1, 1))
+        with self.assertRaises(TaxRateUnavailable):
+            select_policy(
+                place_of_supply="IN-KA",
+                currency="INR",
+                as_of=date(2026, 12, 17),
+                rates=[row],
+            )
+
+    def test_a_row_in_another_currency_does_not_match(self):
+        with self.assertRaises(TaxRateUnavailable):
+            select_policy(
+                place_of_supply="IN-KA",
+                currency="EUR",
+                as_of=date(2026, 12, 17),
+                rates=[self._row()],
+            )
+
+
+class PurityTests(SimpleTestCase):
+    def test_quote_tax_needs_no_socket_no_clock_and_no_tax_setting(self):
+        with (
+            mock.patch.object(socket, "socket", side_effect=AssertionError("network")),
+            mock.patch.object(
+                timezone, "now", side_effect=AssertionError("clock")
+            ),
+            mock.patch.object(
+                timezone, "localdate", side_effect=AssertionError("clock")
+            ),
+            self.settings(TAX_POLICY_ENABLED=False, TAX_REGIME="EU-VAT"),
+        ):
+            quote = quote_tax(
+                policy=_gst_policy(), lines=[_line()], shipping_amount=Decimal("5.00")
+            )
+        self.assertEqual(quote.tax_total, Decimal("153.30"))
+
+    def test_quote_carries_only_the_order_currency(self):
+        quote = quote_tax(
+            policy=_gst_policy(), lines=[_line()], shipping_amount=Decimal("5.00")
+        )
+        self.assertEqual(quote.currency, "INR")
+        self.assertTrue(all(isinstance(line, TaxLineQuote) for line in quote.lines))
+
+
+class ReturnTaxShareTests(SimpleTestCase):
+    def _snapshot(self, item_pk, amount, inclusive):
+        return type(
+            "Snapshot",
+            (),
+            {
+                "order_item_id": item_pk,
+                "tax_amount": Decimal(amount),
+                "inclusive": inclusive,
+            },
+        )()
+
+    def _item(self, pk=1, quantity=10):
+        return type("Item", (), {"pk": pk, "quantity": quantity})()
+
+    def test_partial_return_takes_the_quantity_share(self):
+        snapshot = [self._snapshot(1, "90.00", False)]
+        self.assertEqual(
+            tax_share_for_return(snapshot, self._item(quantity=10), 3),
+            Decimal("27.00"),
+        )
+
+    def test_inclusive_tax_is_not_added_again(self):
+        snapshot = [self._snapshot(1, "152.54", True)]
+        self.assertEqual(
+            tax_share_for_return(snapshot, self._item(quantity=10), 3),
+            Decimal("0.00"),
+        )
+
+    def test_full_return_keeps_the_whole_exact_share(self):
+        snapshot = [self._snapshot(1, "90.00", False)]
+        self.assertEqual(
+            tax_share_for_return(snapshot, self._item(quantity=3), 3),
+            Decimal("90.00"),
+        )
+
+    def test_another_items_snapshot_is_ignored(self):
+        snapshot = [self._snapshot(2, "90.00", False)]
+        self.assertEqual(
+            tax_share_for_return(snapshot, self._item(pk=1, quantity=3), 1),
+            Decimal("0.00"),
+        )
+
+    def test_returning_more_than_ordered_refuses(self):
+        with self.assertRaises(InvalidTaxInput):
+            tax_share_for_return(
+                [self._snapshot(1, "90.00", False)], self._item(quantity=3), 4
+            )

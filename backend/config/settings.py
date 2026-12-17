@@ -159,6 +159,8 @@ INSTALLED_APPS = [
     # Shipping methods/rates and the server-side pricing both estimate and
     # checkout read.
     "shipping",
+    # The policy-driven tax engine and its owner-maintained rate table.
+    "tax",
     "ops",
     "common",
     "corsheaders",
@@ -1255,6 +1257,18 @@ def _env_currency(name, default):
 # The store currency orders are minted and charged in. Env-driven, not
 # merchant-editable, because changing it would reprice historical rows.
 DEFAULT_CURRENCY = _env_currency("DEFAULT_CURRENCY", "INR")
+
+# Tax quoting is OFF until a policy is configured: an unconfigured store keeps
+# selling exactly as before (no tax rows, no total change). Once ON, a missing
+# or ambiguous rate REFUSES checkout - it never falls back to zero tax.
+TAX_POLICY_ENABLED = _env_bool("TAX_POLICY_ENABLED", False)
+# The registered regime used when a policy row does not name one; GST is the
+# launch regime, VAT the second shipped one, downstream registers more.
+TAX_REGIME = (os.getenv("TAX_REGIME") or "IN-GST").strip().upper()
+# Seller's own jurisdiction (e.g. IN-KA) and the destination country used when
+# the checkout address has only a state; both feed place-of-supply resolution.
+TAX_SELLER_JURISDICTION = (os.getenv("TAX_SELLER_JURISDICTION") or "").strip().upper()
+TAX_DEFAULT_COUNTRY = (os.getenv("TAX_DEFAULT_COUNTRY") or "").strip().upper()
 
 REST_FRAMEWORK = {
     # Fail closed: DRF's own default is AllowAny, so an endpoint that forgets
