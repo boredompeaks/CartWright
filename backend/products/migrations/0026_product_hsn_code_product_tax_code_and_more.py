@@ -4,30 +4,29 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('products', '0025_rename_products_product'),
+        ("products", "0025_rename_products_product"),
     ]
 
     operations = [
         migrations.AddField(
-            model_name='product',
-            name='hsn_code',
-            field=models.CharField(blank=True, default='', max_length=12),
+            model_name="product",
+            name="hsn_code",
+            field=models.CharField(blank=True, default="", max_length=12),
         ),
         migrations.AddField(
-            model_name='product',
-            name='tax_code',
-            field=models.CharField(blank=True, default='', max_length=40),
+            model_name="product",
+            name="tax_code",
+            field=models.CharField(blank=True, default="", max_length=40),
         ),
         migrations.AddField(
-            model_name='productvariant',
-            name='hsn_code',
-            field=models.CharField(blank=True, default='', max_length=12),
+            model_name="productvariant",
+            name="hsn_code",
+            field=models.CharField(blank=True, default="", max_length=12),
         ),
         migrations.AddField(
-            model_name='productvariant',
-            name='tax_code',
-            field=models.CharField(blank=True, default='', max_length=40),
+            model_name="productvariant",
+            name="tax_code",
+            field=models.CharField(blank=True, default="", max_length=40),
         ),
     ]

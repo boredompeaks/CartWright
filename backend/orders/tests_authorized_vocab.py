@@ -99,4 +99,7 @@ class AuthorizedVocabRemovalTests(SimpleTestCase):
         loader = MigrationLoader(None)
         leaves = loader.graph.leaf_nodes()
         orders_leaves = [node for node in leaves if node[0] == "orders"]
-        self.assertEqual(orders_leaves, [("orders", "0039_order_tax_amount_order_tax_inclusive_and_more")])
+        self.assertEqual(
+            orders_leaves,
+            [("orders", "0039_order_tax_amount_order_tax_inclusive_and_more")],
+        )

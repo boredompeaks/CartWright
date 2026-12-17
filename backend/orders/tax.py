@@ -179,12 +179,9 @@ def assert_order_tax_reconciles(order):
     merchandise = (
         order.items.aggregate(total=Sum("subtotal"))["total"] or Decimal("0.00")
     ) - order.discount_amount
-    exclusive_tax = (
-        order.tax_lines.filter(inclusive=False).aggregate(total=Sum("tax_amount"))[
-            "total"
-        ]
-        or Decimal("0.00")
-    )
+    exclusive_tax = order.tax_lines.filter(inclusive=False).aggregate(
+        total=Sum("tax_amount")
+    )["total"] or Decimal("0.00")
     expected = merchandise + order.shipping_amount + exclusive_tax
     if expected != order.total_amount:
         raise TaxNotReconciled(
