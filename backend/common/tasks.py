@@ -23,7 +23,8 @@ def drain_notification_outbox():
     """Run the outbox drain (one pass): claim, send, retry, dead-letter.
 
     No ``--retry-dead`` or ``--purge-expired``: both are operator decisions that
-    should not run unattended.
+    should not run unattended. The command owns the post-drain alert hooks, so
+    a cron deployment running the command directly gets them too.
     """
     call_command("drain_notification_outbox", verbosity=_VERBOSITY)
 

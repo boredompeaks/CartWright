@@ -35,7 +35,12 @@ from orders.models import Order, Refund
 from products.models import Product
 from shipping.pricing import shipping_configured
 
-from .alerts import _recipients, notify_low_stock, notify_out_of_stock
+from .alerts import (
+    _recipients,
+    notify_integration_outage,
+    notify_low_stock,
+    notify_out_of_stock,
+)
 from .models import SiteSettings
 
 logger = logging.getLogger(__name__)
@@ -492,6 +497,26 @@ def get_health() -> dict:
         # outage.
         "stock_alert_checked": False,
     }
+
+
+def check_integration_health():
+    """General degraded-health alert, from the worker-driven drain tick (#110 S3).
+
+    Replaces the /health/ probe's inline SMTP (a probe polled by release
+    waiters must stay side-effect-free). ``get_health`` is DB-local and catches
+    its own database failure, so this still reports a DB outage as degraded.
+    Never raises; returns True when an alert mail left. The worker-alive caveat
+    is inherent: a dead worker ticks nothing, which is why /health/ still
+    reports the condition and release checks worker liveness separately.
+    """
+    health = get_health()
+    if health["status"] == "ok":
+        return False
+    checks = health.get("checks") or {}
+    checks_text = " ".join(f"{key}={value}" for key, value in checks.items())
+    return notify_integration_outage(
+        f"status={health.get('status')} {checks_text}".rstrip()
+    )
 
 
 def _alert_rows(queryset):

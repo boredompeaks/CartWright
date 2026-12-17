@@ -1,0 +1,20 @@
+The notification pipeline has rows that are stuck or still owed{% if stale_seconds %} past {{ stale_seconds }} seconds (five drain ticks){% endif %}:
+
+{% if claimable_stale %}Stale claimable outbox rows: {{ claimable_stale }}
+{% for line in claimable_lines %}{{ line }}
+{% endfor %}{% endif %}{% if pending_intent_stale %}Stale unleased pending intents: {{ pending_intent_stale }}
+{% for line in intent_lines %}{{ line }}
+{% endfor %}{% endif %}{% if expired_undelivered %}Expired undelivered outbox rows: {{ expired_undelivered }}
+{% for line in expired_lines %}{{ line }}
+{% endfor %}{% endif %}{% if dead_outbox or dead_intents %}Dead-lettered rows still present: outbox {{ dead_outbox }}, intents {{ dead_intents }}
+{% for line in dead_lines %}{{ line }}
+{% endfor %}{% endif %}{% if purged_undelivered %}The retention purge deleted {{ purged_undelivered }} expired undelivered outbox row(s):
+{% for line in purged_lines %}{{ line }}
+{% endfor %}{% endif %}
+Each section lists up to {{ line_limit }} rows; the counts are exact.
+
+An expired or aged row is mail still owed that the drain can no longer
+send. A dead-lettered row needs an operator decision. Inspect the current
+queue with:
+
+  manage.py drain_notification_outbox --status-only
