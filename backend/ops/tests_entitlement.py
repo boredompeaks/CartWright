@@ -905,6 +905,83 @@ class RestackS2BMeteringTests(TestCase):
         _gmv, orders = ent.compute_monthly_metered(start, end)
         self.assertEqual(orders, 0)
 
+    def test_expired_past_renewal_grace_degrades_even_without_breaches(self):
+        # Expiry grace is its own window: no breach list may keep the paid
+        # mask alive after the 30 days.
+        now = timezone.now()
+        token = mint_token(
+            iat=int((now - timedelta(days=60)).timestamp()),
+            exp=int((now - timedelta(days=31)).timestamp()),
+        )
+        with override_settings(LICENSE_KEY=token, LICENSE_PUBLIC_KEY=PUB_PEM):
+            context = ent.evaluate_entitlement(
+                parsed=ent.parse_license(),
+                exact_gmv=0,
+                exact_orders=0,
+                active_nodes=0,
+            )
+        self.assertEqual(context.status, ent.STATUS_EXPIRED)
+        self.assertEqual(context.feature_mask, ent.DEGRADED_MASK)
+
+    def test_recurring_breach_starts_a_fresh_grace_window(self):
+        from dataclasses import replace
+
+        from ops.models import DeploymentIdentity
+
+        identity = DeploymentIdentity.load()
+        identity.breach_first_seen = {}
+        identity.save(update_fields=["breach_first_seen", "updated_at"])
+        parsed = replace(ent._free_license(), limits=self._limits("INR", 100))
+
+        first = ent.evaluate_entitlement(
+            parsed=parsed, exact_gmv=1000, exact_orders=0, active_nodes=0
+        )
+        self.assertIn("GMV_EXCEEDED", first.breach_reasons)
+        self.assertTrue(first.feature_mask & ent.FEATURE_EXPORTS)
+        # Age the durable first-seen past the 14-day breach grace.
+        identity.refresh_from_db()
+        past = (timezone.now() - timedelta(days=15)).isoformat()
+        identity.breach_first_seen = dict.fromkeys(identity.breach_first_seen, past)
+        identity.save(update_fields=["breach_first_seen", "updated_at"])
+        self.assertEqual(
+            ent.evaluate_entitlement(
+                parsed=parsed, exact_gmv=1000, exact_orders=0, active_nodes=0
+            ).feature_mask,
+            ent.DEGRADED_MASK,
+        )
+        # A compliant evaluation clears the record...
+        ent.evaluate_entitlement(
+            parsed=parsed, exact_gmv=0, exact_orders=0, active_nodes=0
+        )
+        identity.refresh_from_db()
+        self.assertEqual(identity.breach_first_seen, {})
+        # ...so the next breach gets its own full window.
+        again = ent.evaluate_entitlement(
+            parsed=parsed, exact_gmv=1000, exact_orders=0, active_nodes=0
+        )
+        self.assertIn("GMV_EXCEEDED", again.breach_reasons)
+        self.assertTrue(again.feature_mask & ent.FEATURE_EXPORTS)
+
+    def test_historical_evaluation_reads_but_never_clears_the_live_record(self):
+        from dataclasses import replace
+
+        from ops.models import DeploymentIdentity
+
+        identity = DeploymentIdentity.load()
+        stamp = (timezone.now() - timedelta(days=3)).isoformat()
+        identity.breach_first_seen = {"GMV_EXCEEDED": stamp}
+        identity.save(update_fields=["breach_first_seen", "updated_at"])
+        parsed = replace(ent._free_license(), limits=self._limits("INR", 100))
+        ent.evaluate_entitlement(
+            parsed=parsed,
+            exact_gmv=0,
+            exact_orders=0,
+            active_nodes=0,
+            record_breach_grace=False,
+        )
+        identity.refresh_from_db()
+        self.assertEqual(identity.breach_first_seen, {"GMV_EXCEEDED": stamp})
+
 
 class SeatNoticeTests(LicenseOverrideMixin, TestCase):
     def setUp(self):

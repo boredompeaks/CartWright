@@ -1393,14 +1393,17 @@ def _renewal_grace(parsed, current):
     if parsed.exp is not None:
         expires = datetime.fromtimestamp(parsed.exp, tz=current.tzinfo)
         if expires - current <= timedelta(days=EXPIRY_NOTICE_DAYS):
-            return True, "License renewal is due within 30 days."
-    return True, ""
+            return False, "License renewal is due within 30 days."
+    return False, ""
 
 
 def _breach_grace(reasons, current, *, grace_days, record=True):
     """Durable first-seen per breach reason; True while inside the grace.
 
-    A restart never resets the window. If the store is unreadable the caller
+    A restart never resets the window, and a compliant evaluation clears the
+    stored reasons so a later breach starts a fresh window. Historical
+    period reports pass ``record=False``: they must read the live record
+    without clearing or aging it. If the store is unreadable the caller
     fails open (grace) rather than degrading a merchant on a storage error.
     """
     reasons = sorted(set(reasons))
@@ -1459,6 +1462,7 @@ def evaluate_entitlement(
     seat_notice=None,
     now=None,
     integrity_failed=False,
+    record_breach_grace=True,
 ):
     current = _effective_now(now)
     limits = dict(parsed.limits)
@@ -1477,21 +1481,27 @@ def evaluate_entitlement(
     renewal_grace, grace_warning = _renewal_grace(parsed, current)
     if grace_warning:
         warnings.append(grace_warning)
-    breach_grace = True
-    if breaches:
-        grace_days = (
-            SEAT_OVERAGE_GRACE_DAYS
-            if BREACH_MULTI_DEPLOYMENT in breaches
-            else FREE_OVERLIMIT_GRACE_DAYS
+    grace_days = (
+        SEAT_OVERAGE_GRACE_DAYS
+        if BREACH_MULTI_DEPLOYMENT in breaches
+        else FREE_OVERLIMIT_GRACE_DAYS
+    )
+    # Always reconcile the durable record: an empty breach list is a
+    # compliant evaluation that clears it, so a recurring breach gets a
+    # fresh window instead of inheriting an old deadline. Historical
+    # period reports pass record=False and only read it.
+    breach_grace = _breach_grace(
+        breaches, current, grace_days=grace_days, record=record_breach_grace
+    )
+    if breaches and not breach_grace:
+        warnings.append(
+            "The over-limit grace period has ended; convenience "
+            "features are degraded. Commerce, money and staff "
+            "management remain available."
         )
-        breach_grace = _breach_grace(breaches, current, grace_days=grace_days)
-        if not breach_grace:
-            warnings.append(
-                "The over-limit grace period has ended; convenience "
-                "features are degraded. Commerce, money and staff "
-                "management remain available."
-            )
-    in_grace = renewal_grace or breach_grace
+    # Expiry grace is its own window: a separate breach grace never extends
+    # the paid mask past the 30-day expiry grace.
+    in_grace = renewal_grace if parsed.is_expired else (renewal_grace or breach_grace)
     if integrity_failed:
         error_class = ERROR_INTEGRITY
     elif config_error:
