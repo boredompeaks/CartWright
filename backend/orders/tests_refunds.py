@@ -43,6 +43,7 @@ from django.utils import timezone
 from common.money import UnsupportedCurrencyError
 from common.roles import ROLE_FINANCE, ROLE_SUPPORT
 from common.testing import TEST_RAZORPAY_KEY_ID, TEST_RAZORPAY_KEY_SECRET, ApiTestCase
+from orders import refunds as refunds_module
 from orders.models import Order, OrderItem, Refund
 from orders.provider import (
     ProviderRefundNotFound,
@@ -64,7 +65,7 @@ from orders.returns import _exact_return_amount
 class RefundGatewaySeamTests(SimpleTestCase):
     @staticmethod
     def _patched_client(**response):
-        patcher = mock.patch("razorpay.Client")
+        patcher = mock.patch.object(razorpay, "Client")
         client_cls = patcher.start()
         client = client_cls.return_value
         client.refund.create.return_value = response or {"id": "rfnd_ENV1"}
@@ -98,7 +99,7 @@ class RefundGatewaySeamTests(SimpleTestCase):
         response = mock.Mock(status_code=200)
         response.json.return_value = {"id": "rfnd_REALSESSION"}
 
-        with mock.patch("razorpay.client.requests.Session") as session_cls:
+        with mock.patch.object(requests, "Session") as session_cls:
             session_cls.return_value.post.return_value = response
 
             with override_settings(
@@ -260,7 +261,7 @@ class RefundGatewaySeamTests(SimpleTestCase):
         # An adapter bug/outage shape the core taxonomy does not name is
         # still ambiguous (money state unknown), never definitive and
         # never raw: the reservation must stay untouched downstream.
-        with mock.patch("orders.refunds.get_provider_adapter") as resolve:
+        with mock.patch.object(refunds_module, "get_provider_adapter") as resolve:
             resolve.return_value.create_refund.side_effect = RuntimeError("boom")
 
             with self.assertRaises(RefundGatewayError) as caught:
@@ -1104,8 +1105,9 @@ class RefundTwoPhaseTests(RefundTestBase):
     def test_a_gateway_failure_leaves_exactly_one_pending_row_and_raises(self):
         order = self.captured_order()
 
-        with mock.patch(
-            "orders.refunds.refund_payment",
+        with mock.patch.object(
+            refunds_module,
+            "refund_payment",
             side_effect=RefundGatewayError("gateway down"),
         ):
             with self.assertRaises(RefundGatewayError):
@@ -1235,8 +1237,8 @@ class TwoPhaseGatewayIsolationTests(TransactionTestCase):
         request = RequestFactory().post("/")
         request.user = self.finance
 
-        with mock.patch(
-            "orders.refunds.refund_payment", side_effect=fake_refund_payment
+        with mock.patch.object(
+            refunds_module, "refund_payment", side_effect=fake_refund_payment
         ):
             receipt = issue_refund(
                 request,
@@ -1311,7 +1313,9 @@ class RefundExpiredReopenTests(RefundTestBase):
         return RefundRecord(**fields)
 
     def attempt(self, adapter, order):
-        with mock.patch("orders.refunds.get_provider_adapter", return_value=adapter):
+        with mock.patch.object(
+            refunds_module, "get_provider_adapter", return_value=adapter
+        ):
             return issue_refund(
                 self.request_by(self.finance),
                 order_id=order.pk,
@@ -1456,8 +1460,9 @@ class RefundExpiredReopenTests(RefundTestBase):
         adapter = _ReopenStubAdapter(fetch_error=ProviderUnavailable("gateway down"))
 
         with (
-            mock.patch(
-                "orders.refunds.log_api_action",
+            mock.patch.object(
+                refunds_module,
+                "log_api_action",
                 side_effect=RuntimeError("audit down"),
             ),
             self.assertLogs("orders.refunds", level="WARNING") as logs,
@@ -1960,7 +1965,7 @@ class SettlementSavepointTests(RefundTestBase):
         def bad_audit(*_args, **_kwargs):
             self.failing_sql()
 
-        with mock.patch("orders.refunds.log_api_action", bad_audit):
+        with mock.patch.object(refunds_module, "log_api_action", bad_audit):
             receipt = issue_refund(
                 self.writer_request(),
                 order_id=order.id,
@@ -1990,7 +1995,7 @@ class SettlementSavepointTests(RefundTestBase):
         def bad_audit(*_args, **_kwargs):
             self.failing_sql()
 
-        with mock.patch("orders.refunds.log_api_action", bad_audit):
+        with mock.patch.object(refunds_module, "log_api_action", bad_audit):
             with self.assertRaises(RefundGatewayError):
                 issue_refund(
                     self.writer_request(),

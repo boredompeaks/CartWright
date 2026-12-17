@@ -13,6 +13,7 @@ from rest_framework.test import APIClient
 from common.admin import RoleAwareModelAdmin
 from common.roles import ROLE_FINANCE, ROLE_SUPPORT
 from common.testing import ApiTestCase
+from orders import refunds as refunds_module
 from orders.admin import RefundRequestAdmin
 from orders.models import Order, OrderItem, Refund, RefundRequest
 from orders.serializers import RefundRequestSerializer
@@ -1020,7 +1021,9 @@ class ApprovalTransactionBoundaryTests(TransactionTestCase):
         request = RequestFactory().post("/")
         request.user = self.finance
 
-        with patch("orders.refunds.refund_payment", side_effect=fake_refund_payment):
+        with patch.object(
+            refunds_module, "refund_payment", side_effect=fake_refund_payment
+        ):
             model_admin._approve_refund_request(
                 request, self.request_record, "Approved after inspection"
             )

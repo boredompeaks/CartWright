@@ -15,7 +15,9 @@ from common.testing import ApiTestCase
 from orders import state as order_state
 from orders.models import Order, OrderItem
 from orders.refunds import RefundRefused, issue_refund, reserve_refund
+from orders.views import payment as payment_views
 from products.models import ProductVariant, StockMovement
+from shipping import lifecycle as shipping_lifecycle
 from shipping.fake import FakeShippingAdapter
 from shipping.lifecycle import (
     _restock_cod_rto_intact,
@@ -356,7 +358,7 @@ class CodCheckoutTests(ApiTestCase):
     def test_verify_payment_refuses_cod_before_provider_work(self):
         res = self.checkout(payment_method="cod")
         self.assertEqual(res.status_code, 201, res.data)
-        with mock.patch("orders.views.payment.get_provider_adapter") as adapter_for:
+        with mock.patch.object(payment_views, "get_provider_adapter") as adapter_for:
             verify = self.client.post(
                 "/api/orders/payment/verify/",
                 {
@@ -379,7 +381,7 @@ class CodCheckoutTests(ApiTestCase):
     def test_create_payment_refuses_cod_without_provider_call(self):
         res = self.checkout(payment_method="cod")
         self.assertEqual(res.status_code, 201, res.data)
-        with mock.patch("orders.views.payment.get_provider_adapter") as adapter_for:
+        with mock.patch.object(payment_views, "get_provider_adapter") as adapter_for:
             pay = self.client.post(
                 "/api/orders/payment/", {"order_id": res.data["id"]}, format="json"
             )
@@ -1510,7 +1512,9 @@ class CodCancelTests(ApiTestCase):
             status=Shipment.Status.LABEL_CREATED,
             cod_amount=cod.total_amount,
         )
-        with mock.patch("shipping.lifecycle.cancel_shipment_booking") as cancel_booking:
+        with mock.patch.object(
+            shipping_lifecycle, "cancel_shipment_booking"
+        ) as cancel_booking:
             res = self._staff_client().post(f"/api/admin/orders/{cod.id}/cancel/")
         cancel_booking.assert_called_once_with(booked)
         self.assertEqual(res.status_code, 200, res.data)
