@@ -474,13 +474,18 @@ def _resolve_checkout_cart(request):
     return cart, cart_items, None
 
 
-def _cart_snapshot_changed(cart, cart_items):
-    """Whether the locked cart no longer holds the lines read before it.
+def _cart_snapshot_changed(cart, cart_items, coupon_id):
+    """Whether the locked cart no longer holds what was read before it.
 
-    ``cart_items`` is the evaluated pre-lock snapshot; a capture may have
-    cleared or repriced it while this request waited for its locks. Compared
-    as sorted tuples because neither queryset carries an explicit order.
+    ``cart_items`` is the evaluated pre-lock snapshot and ``coupon_id`` its
+    coupon; a capture may have cleared or repriced the lines while this
+    request waited, and the coupon endpoints apply/remove a coupon under the
+    same cart-row lock. Item lines are the priced merchandise and the coupon
+    is the priced discount, so both are part of the snapshot. Compared as
+    sorted tuples because neither queryset carries an explicit order.
     """
+    if cart.coupon_id != coupon_id:
+        return True
     locked_lines = sorted(
         cart.items.values_list("id", "product_id", "variant_id", "quantity")
     )
@@ -1917,13 +1922,36 @@ def _create_order_atomically(
 
             # Serialize same-session submissions on the cart row, so the loser
             # re-runs dedup after the winner commits; no new lock-order cycle.
-            cart = Cart.objects.select_for_update().get(pk=cart.pk)
+            # A sign-in merge can delete this cart while we wait for its row:
+            # then answer the keyed replay from the validated purchase, else
+            # the ordinary empty-cart refusal - never a DoesNotExist 500
+            # (_replay_stale_cart documents the same answer).
+            snapshot_coupon_id = cart.coupon_id
+            locked_cart = Cart.objects.select_for_update().filter(pk=cart.pk).first()
+            if locked_cart is None:
+                replay = _replay_stale_cart(
+                    request,
+                    user,
+                    owner,
+                    idempotency_key,
+                    cart,
+                    cart_items,
+                    coupon,
+                    body,
+                )
+                if replay is not None:
+                    return replay
+                return Response(
+                    {"error": "Cart is empty"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            cart = locked_cart
 
             # The lines were read before this transaction and a capture may
             # have cleared them while this request waited. The locked cart is
             # the authority: never place an order from a snapshot it no longer
             # matches (the caller re-resolves once).
-            if _cart_snapshot_changed(cart, cart_items):
+            if _cart_snapshot_changed(cart, cart_items, snapshot_coupon_id):
                 return _STALE_CART
 
             if (
@@ -1971,7 +1999,7 @@ def _create_order_atomically(
             # the probe cannot be the authority on a cart that changed under
             # it. Returning _STALE_CART routes the caller through the keyed
             # replay with this validated purchase before re-resolving.
-            if _cart_snapshot_changed(cart, cart_items):
+            if _cart_snapshot_changed(cart, cart_items, snapshot_coupon_id):
                 return _STALE_CART
 
             # Canonical lock order (docs/conventions.md, "Lock order"):

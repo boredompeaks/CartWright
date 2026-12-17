@@ -38,6 +38,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from cart.models import Cart, CartItem
+from orders.locking import lock_user
 from orders.models import Coupon, Order
 from orders.views import checkout as checkout_module
 from orders.views import payment as payment_module
@@ -291,6 +292,63 @@ class LockOrderDeadlockTests(TransactionTestCase):
         print(f"\nLOCK_ORDER elapsed={elapsed:.1f}s responses={self.responses}")
         self.assertEqual(counter.total, 0, "PostgreSQL reported a deadlock")
         self.assertEqual(self.responses.get("verify"), 200)
+
+    def _attempt_in_thread(self, attempt):
+        """Run ``attempt(outcome)`` on its own connection; return its outcome."""
+        outcome = {}
+
+        def runner():
+            try:
+                close_old_connections()
+                attempt(outcome)
+            except Exception as exc:  # noqa: BLE001 - the refusal is the result
+                outcome["error"] = exc
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=runner)
+        thread.start()
+        thread.join(timeout=30)
+        self.assertFalse(thread.is_alive(), "the lock attempt hung")
+        return outcome
+
+    def test_user_lock_admits_key_share_and_still_serializes_writers(self):
+        """The user lock is FOR NO KEY UPDATE, never a plain FOR UPDATE.
+
+        A capture's deferred FK checks take KEY SHARE on the user row at
+        COMMIT while a checkout holds it: under FOR UPDATE that is the ABBA
+        cycle D1 describes (the probe records a deadlock), under NO KEY
+        UPDATE KEY SHARE passes. The same lock must still serialize the
+        idempotency writers, so a second NO KEY UPDATE is refused.
+        """
+
+        def key_share(outcome):
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT id FROM auth_user WHERE id = %s FOR KEY SHARE NOWAIT",
+                        [self.buyer.pk],
+                    )
+                    outcome["rows"] = cursor.fetchall()
+
+        def second_writer(outcome):
+            with transaction.atomic():
+                User.objects.select_for_update(no_key=True, nowait=True).get(
+                    pk=self.buyer.pk
+                )
+                outcome["locked"] = True
+
+        with transaction.atomic():
+            lock_user(self.buyer)
+            admitted = self._attempt_in_thread(key_share)
+            refused = self._attempt_in_thread(second_writer)
+
+        self.assertNotIn("error", admitted, admitted.get("error"))
+        self.assertEqual(admitted.get("rows"), [(self.buyer.pk,)])
+        self.assertNotIn(
+            "locked", refused, "a second writer must not pass the user lock"
+        )
+        self.assertIn("error", refused)
 
     def test_checkout_locks_rows_in_canonical_order(self):
         client = APIClient()
@@ -816,3 +874,112 @@ class LockOrderDeadlockTests(TransactionTestCase):
             )
         self.assertEqual(response.status_code, 400, response.data)
         self.assertEqual(response.data["error"], "Cart is empty")
+
+    def _wait_until_backend_waits(self, backend_pid, timeout=30):
+        """Block until ``backend_pid`` is waiting on a lock, then return."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT count(*) FROM pg_locks WHERE pid = %s AND NOT granted",
+                    [backend_pid],
+                )
+                if cursor.fetchone()[0]:
+                    return
+            time.sleep(0.01)
+        self.fail("the checkout never waited on the cart row")
+
+    def test_coupon_applied_while_checkout_waits_is_not_dropped(self):
+        client = APIClient()
+        client.force_authenticate(user=self.buyer)
+        added = client.post(
+            "/api/cart/", {"product_id": self.product.id}, format="json"
+        )
+        self.assertEqual(added.status_code, 201, added.data)
+        cart = Cart.objects.get(user=self.buyer)
+        coupon = Coupon.objects.create(
+            code="WAITCOUPON",
+            discount_type="percentage",
+            discount_value=Decimal("10"),
+            minimum_order_amount=Decimal("0"),
+            active=True,
+            valid_from=timezone.now() - timedelta(days=1),
+            valid_until=timezone.now() + timedelta(days=1),
+            usage_limit=10,
+            used_count=0,
+        )
+        responses = {}
+        started = threading.Event()
+
+        def checkout_worker():
+            try:
+                close_old_connections()
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    responses["pid"] = cursor.fetchone()[0]
+                started.set()
+                responses["checkout"] = client.post(
+                    "/api/orders/checkout/",
+                    self._payload(),
+                    format="json",
+                    HTTP_IDEMPOTENCY_KEY=uuid.uuid4().hex,
+                )
+            except Exception as exc:  # noqa: BLE001 - recorded and asserted below
+                responses["checkout"] = exc
+            finally:
+                connection.close()
+
+        with transaction.atomic():
+            locked = Cart.objects.select_for_update().get(pk=cart.pk)
+            thread = threading.Thread(target=checkout_worker)
+            thread.start()
+            self.assertTrue(started.wait(timeout=30))
+            self._wait_until_backend_waits(responses["pid"])
+            # The coupon writer takes this same row lock (cart.views.cart_coupon),
+            # so this is the state checkout meets when it finally gets the row.
+            locked.coupon = coupon
+            locked.save(update_fields=["coupon"])
+        thread.join(timeout=120)
+        self.assertFalse(thread.is_alive(), "the checkout thread hung")
+        response = responses.get("checkout")
+        self.assertEqual(
+            getattr(response, "status_code", response),
+            201,
+            getattr(response, "data", response),
+        )
+        order = Order.objects.get(user=self.buyer)
+        self.assertEqual(
+            order.coupon_id, coupon.pk, "the coupon applied while waiting was dropped"
+        )
+        self.assertEqual(order.total_amount, Decimal("139.00"))
+
+    def test_sign_in_merge_deleting_the_cart_before_its_lock_is_not_a_500(self):
+        client = APIClient()
+        client.force_authenticate(user=self.buyer)
+        added = client.post(
+            "/api/cart/", {"product_id": self.product.id}, format="json"
+        )
+        self.assertEqual(added.status_code, 201, added.data)
+        cart = Cart.objects.get(user=self.buyer)
+        real_lock = checkout_module.lock_user
+
+        def merge_then_lock(user):
+            # A sign-in merge deletes the session cart while checkout waits.
+            Cart.objects.filter(pk=cart.pk).delete()
+            return real_lock(user)
+
+        with mock.patch.object(checkout_module, "lock_user", merge_then_lock):
+            try:
+                response = client.post(
+                    "/api/orders/checkout/",
+                    self._payload(),
+                    format="json",
+                    HTTP_IDEMPOTENCY_KEY=uuid.uuid4().hex,
+                )
+            except Cart.DoesNotExist:
+                self.fail(
+                    "a cart deleted while checkout waited raised Cart.DoesNotExist"
+                )
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(response.data["error"], "Cart is empty")
+        self.assertFalse(Order.objects.filter(user=self.buyer).exists())
