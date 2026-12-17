@@ -39,6 +39,7 @@ from orders.admin import OrderAdmin
 from orders.inventory import CouponUsageExceeded, commit_order_sale
 from orders.models import Coupon, Order, OrderItem, OrderStatusEvent, PaymentEvent
 from orders.serializers import OrderItemSerializer, OrderSerializer
+from orders.views import payment as payment_views
 from orders.views.checkout import _mint_order_reservations, apply_coupon
 from orders.views.payment import create_payment
 from products.models import Product, StockMovement, StockReservation
@@ -1597,8 +1598,9 @@ class VerifyPaymentTests(OrderTestBase):
             "razorpay_payment_id": "pay_RACED",
             "razorpay_signature": "sig",
         }
-        with mock.patch(
-            "orders.views.payment.commit_order_sale",
+        with mock.patch.object(
+            payment_views,
+            "commit_order_sale",
             side_effect=CouponUsageExceeded(coupon.pk, 1, 1),
         ):
             res = self.client.post(
@@ -4192,7 +4194,7 @@ class ShippedPreconditionTests(OrderTestBase):
     def test_cod_ship_fires_the_shipped_notification_hook(self):
         order = self._cod_row()
 
-        with mock.patch("orders.events.notifications.enqueue") as enqueue_mock:
+        with mock.patch.object(notifications, "enqueue") as enqueue_mock:
             res = self._run_admin_action("mark_shipped", [order])
 
         self.assertEqual(res.status_code, 200)
@@ -4323,7 +4325,7 @@ class TransitionNotificationTests(OrderTestBase):
     def test_bulk_writers_fire_shipped_then_delivered_hooks(self):
         order = self._paid_itemful_confirmed()
 
-        with mock.patch("orders.events.notifications.enqueue") as enqueue_mock:
+        with mock.patch.object(notifications, "enqueue") as enqueue_mock:
             res = self._run_admin_action("mark_shipped", [order])
             self.assertEqual(res.status_code, 200)
             enqueue_mock.assert_called_once_with("order.shipped", {"order": order})
@@ -4338,7 +4340,7 @@ class TransitionNotificationTests(OrderTestBase):
         order = self._paid_itemful_confirmed()
         self._admin_login()
 
-        with mock.patch("orders.events.notifications.enqueue") as enqueue_mock:
+        with mock.patch.object(notifications, "enqueue") as enqueue_mock:
             res = self._change_form_post(order, "shipped")
             self.assertEqual(res.status_code, 200)
             enqueue_mock.assert_called_once_with("order.shipped", {"order": order})
@@ -4349,7 +4351,7 @@ class TransitionNotificationTests(OrderTestBase):
         order = self._paid_itemful_confirmed()
         support = self._staff_client("notifyfulfil")
 
-        with mock.patch("orders.events.notifications.enqueue") as enqueue_mock:
+        with mock.patch.object(notifications, "enqueue") as enqueue_mock:
             res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
             self.assertEqual(res.status_code, 200, res.data)
             enqueue_mock.assert_called_once_with("order.shipped", {"order": order})
@@ -4364,7 +4366,7 @@ class TransitionNotificationTests(OrderTestBase):
         seam_order = self.create_order()
         support = self._staff_client("notifycancel")
 
-        with mock.patch("orders.events.notifications.enqueue") as enqueue_mock:
+        with mock.patch.object(notifications, "enqueue") as enqueue_mock:
             res = self._run_admin_action("cancel_pending", [bulk_order])
             self.assertEqual(res.status_code, 200)
             enqueue_mock.assert_called_once_with(
@@ -4373,7 +4375,7 @@ class TransitionNotificationTests(OrderTestBase):
         bulk_order.refresh_from_db()
         self.assertEqual(bulk_order.status, "cancelled")
 
-        with mock.patch("orders.events.notifications.enqueue") as enqueue_mock:
+        with mock.patch.object(notifications, "enqueue") as enqueue_mock:
             res = support.post(f"/api/admin/orders/{seam_order.id}/cancel/")
             self.assertEqual(res.status_code, 200, res.data)
             enqueue_mock.assert_called_once_with(
@@ -4386,8 +4388,9 @@ class TransitionNotificationTests(OrderTestBase):
         """The notify site sits inside the writer's transaction but is failure-swallowing: an enqueue that raises fails neither the request, the transition, nor its audit row."""
         order = self._paid_itemful_confirmed()
 
-        with mock.patch(
-            "orders.events.notifications.enqueue",
+        with mock.patch.object(
+            notifications,
+            "enqueue",
             side_effect=RuntimeError("outbox down"),
         ):
             res = self._run_admin_action("mark_shipped", [order])
@@ -4404,7 +4407,7 @@ class TransitionNotificationTests(OrderTestBase):
     def test_non_hooked_transitions_fire_nothing(self):
         confirmed = self.create_order()
 
-        with mock.patch("orders.events.notifications.enqueue") as enqueue_mock:
+        with mock.patch.object(notifications, "enqueue") as enqueue_mock:
             res = self._run_admin_action("mark_confirmed", [confirmed])
             self.assertEqual(res.status_code, 200)
             confirmed.refresh_from_db()
@@ -5429,7 +5432,7 @@ class CouponUsageReservationTests(OrderTestBase):
         )
         self.assertEqual(admitted.status_code, 201, admitted.data)
 
-        with mock.patch("razorpay.Client") as gateway:
+        with mock.patch.object(razorpay, "Client") as gateway:
             res = self.client.post(
                 "/api/orders/payment/", {"order_id": expired.id}, format="json"
             )
@@ -5459,7 +5462,7 @@ class CouponUsageReservationTests(OrderTestBase):
         )
         self.assertEqual(admitted.status_code, 201, admitted.data)
 
-        with mock.patch("razorpay.Client") as gateway:
+        with mock.patch.object(razorpay, "Client") as gateway:
             res = self.client.post(
                 "/api/orders/payment/", {"order_id": order.id}, format="json"
             )

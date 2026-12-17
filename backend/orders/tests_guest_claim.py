@@ -387,8 +387,9 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
     def test_a_mail_failure_still_answers_the_uniform_200(self):
         order = self.make_guest_order()
         with (
-            mock.patch(
-                "orders.views.guest_claim.notifications.enqueue_durable",
+            mock.patch.object(
+                notifications,
+                "enqueue_durable",
                 side_effect=RuntimeError("smtp down"),
             ),
             self.assertLogs("orders.views.guest_claim", "WARNING") as logs,

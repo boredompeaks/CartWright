@@ -199,10 +199,11 @@ strict_equality = true
 #   the module already has. Entries are removed only by an explicit
 #   ratchet-release diff, never quietly.
 #
-# The list is empty today: no module in scope is fully annotated yet. Fill it
-# as the annotation slices land, never pre-populate it. The mechanism is the
-# `disallow_untyped_defs` override at the bottom; `module = []` is inert and
-# mypy accepts it (measured), so the empty state is a real config, not prose.
+# The list started empty and grows one fully annotated module at a time: #87
+# S1 added the nine orders modules below. Fill it as the annotation slices
+# land, never pre-populate it. The mechanism is the
+# `disallow_untyped_defs` override at the bottom; an empty list is inert and
+# mypy accepts it (measured), so starting empty was a real config, not prose.
 
 # Two per-module suppressions, and each is a MEASURED absence of stubs rather
 # than a tolerated defect. Both were checked against the runtime before being
@@ -255,7 +256,17 @@ disallow_incomplete_defs = false
 # The ratchet. Keep this list sorted and only ever add to it; a removal is a
 # ratchet release and needs its own reviewed diff. See the rule above `files`.
 [[tool.mypy.overrides]]
-module = []
+module = [
+    "orders.access",
+    "orders.checks",
+    "orders.events",
+    "orders.lifecycle",
+    "orders.maintenance",
+    "orders.replay",
+    "orders.state",
+    "orders.tasks",
+    "orders.views.order",
+]
 disallow_untyped_defs = true
 
 [tool.mutmut]

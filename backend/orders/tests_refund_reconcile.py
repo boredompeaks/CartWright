@@ -21,6 +21,10 @@ from django.utils import timezone
 
 from common.models import AuditEvent
 from common.testing import ApiTestCase
+from orders import refunds as refunds_module
+from orders.management.commands import (
+    reconcile_refund_attempts as command_module,
+)
 from orders.models import Order, Refund
 from orders.provider import (
     REFUND_ATTEMPT_NOTE,
@@ -143,7 +147,9 @@ class AttemptEvidenceTests(RefundInFlightBase):
             seen["marker"] = row.gateway_attempted_at
             return "rfnd_M1"
 
-        with mock.patch("orders.refunds.refund_payment", side_effect=fake_gateway):
+        with mock.patch.object(
+            refunds_module, "refund_payment", side_effect=fake_gateway
+        ):
             receipt = issue_refund(
                 self.request_by(),
                 order_id=order.pk,
@@ -158,8 +164,9 @@ class AttemptEvidenceTests(RefundInFlightBase):
 
     def test_crash_after_call_sweeps_to_reconcile_required_and_blocks_next(self):
         order = self.captured_order()
-        with mock.patch(
-            "orders.refunds.refund_payment",
+        with mock.patch.object(
+            refunds_module,
+            "refund_payment",
             side_effect=RefundGatewayError("timeout"),
         ):
             with self.assertRaises(RefundGatewayError):
@@ -182,7 +189,7 @@ class AttemptEvidenceTests(RefundInFlightBase):
         self.assertEqual(row.status, "failed")
         self.assertEqual(row.failure_code, "reconcile_required")
 
-        with mock.patch("orders.refunds.refund_payment") as gateway:
+        with mock.patch.object(refunds_module, "refund_payment") as gateway:
             with self.assertRaises(RefundRefused) as caught:
                 issue_refund(
                     self.request_by(),
@@ -267,11 +274,12 @@ class AttemptEvidenceTests(RefundInFlightBase):
 
         # The retry reopens the row (provider lookup with no gateway id is
         # NotFound by construction) and then dies before the next attempt.
-        with mock.patch(
-            "orders.refunds.get_provider_adapter", return_value=_NotFound()
+        with mock.patch.object(
+            refunds_module, "get_provider_adapter", return_value=_NotFound()
         ):
-            with mock.patch(
-                "orders.refunds._execute_reservation",
+            with mock.patch.object(
+                refunds_module,
+                "_execute_reservation",
                 side_effect=RuntimeError("process died"),
             ):
                 with self.assertRaises(RuntimeError):
@@ -306,7 +314,7 @@ class AttemptEvidenceTests(RefundInFlightBase):
         self.lapse(reservation.refund)
         call_command("sweep_refund_reservations", stdout=StringIO())
 
-        with mock.patch("orders.refunds.refund_payment") as gateway:
+        with mock.patch.object(refunds_module, "refund_payment") as gateway:
             with self.assertRaises(RefundRefused) as caught:
                 _execute_reservation(
                     reservation, self.request_by(), source="test", on_settled=None
@@ -332,7 +340,7 @@ class AttemptEvidenceTests(RefundInFlightBase):
             reserved_until=timezone.now() + timedelta(minutes=5),
             actor=self.staff,
         )
-        with mock.patch("orders.refunds.refund_payment") as gateway:
+        with mock.patch.object(refunds_module, "refund_payment") as gateway:
             with self.assertRaises(RefundRefused) as caught:
                 execute_reserved_refund(
                     self.request_by(), refund_id=pending.pk, source="test"
@@ -345,7 +353,9 @@ class AttemptEvidenceTests(RefundInFlightBase):
 class ReconcileCommandTests(RefundInFlightBase):
     def run_command(self, adapter, *args):
         out = StringIO()
-        with mock.patch(f"{COMMAND}.get_provider_adapter", return_value=adapter):
+        with mock.patch.object(
+            command_module, "get_provider_adapter", return_value=adapter
+        ):
             call_command("reconcile_refund_attempts", *args, stdout=out)
         return out.getvalue()
 
@@ -461,8 +471,9 @@ class ReconcileCommandTests(RefundInFlightBase):
                         return []
 
                 out = StringIO()
-                with mock.patch(
-                    f"{COMMAND}.get_provider_adapter",
+                with mock.patch.object(
+                    command_module,
+                    "get_provider_adapter",
                     return_value=_RetryingAdapter(),
                 ):
                     call_command(
@@ -543,7 +554,9 @@ class ReconcileCommandTests(RefundInFlightBase):
                 return "rfnd_REISSUED"
 
         adapter = _RetryAdapter()
-        with mock.patch("orders.refunds.get_provider_adapter", return_value=adapter):
+        with mock.patch.object(
+            refunds_module, "get_provider_adapter", return_value=adapter
+        ):
             receipt = issue_refund(
                 self.request_by(),
                 order_id=order.pk,
@@ -614,7 +627,9 @@ class ReconcileCommandTests(RefundInFlightBase):
                 return "rfnd_A_NEW"
 
         adapter = _Adapter()
-        with mock.patch("orders.refunds.get_provider_adapter", return_value=adapter):
+        with mock.patch.object(
+            refunds_module, "get_provider_adapter", return_value=adapter
+        ):
             receipt = issue_refund(
                 self.request_by(),
                 order_id=order.pk,
@@ -695,10 +710,12 @@ class ReconcileCommandTests(RefundInFlightBase):
                     gateway_attempted_at=fixed_now - timedelta(seconds=age)
                 )
                 out = StringIO()
-                with mock.patch(
-                    f"{COMMAND}.get_provider_adapter", return_value=_ListAdapter([])
+                with mock.patch.object(
+                    command_module,
+                    "get_provider_adapter",
+                    return_value=_ListAdapter([]),
                 ):
-                    with mock.patch(f"{COMMAND}.timezone.now", return_value=fixed_now):
+                    with mock.patch.object(timezone, "now", return_value=fixed_now):
                         call_command(
                             "reconcile_refund_attempts",
                             "--order",
@@ -927,8 +944,8 @@ class SweepVersusInFlightRaceTests(TransactionTestCase):
 
         def run():
             try:
-                with mock.patch(
-                    "orders.refunds.refund_payment", side_effect=fake_gateway
+                with mock.patch.object(
+                    refunds_module, "refund_payment", side_effect=fake_gateway
                 ):
                     _execute_reservation(
                         reservation, self.request, source="test", on_settled=None
