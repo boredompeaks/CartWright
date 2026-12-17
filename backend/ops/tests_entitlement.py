@@ -531,6 +531,70 @@ class RestackS2APolicyTests(LicenseOverrideMixin, TestCase):
         with override_settings(LICENSE_PUBLIC_KEYS=keys, LICENSE_KEY=unknown):
             self.assertEqual(ent.parse_license().tier, "free")
 
+    def test_kid_key_set_accepts_the_environment_json_string(self):
+        # The deployment setting is a JSON string (config.settings reads
+        # LICENSE_PUBLIC_KEYS from the environment); parsing it must select
+        # the rotated key exactly like the dict form above.
+        other_private, _other_priv_pem, other_pub_pem = _keypair()
+        token = jwt.encode(
+            {
+                "lic_id": "lic_kid_env",
+                "tier": "studio",
+                "limits": {
+                    "currency": "INR",
+                    "max_monthly_gmv": None,
+                    "max_monthly_orders": None,
+                    "max_deployments": None,
+                    "max_order_gmv": None,
+                },
+                "iat": int(timezone.now().timestamp()) - 60,
+                "exp": int(timezone.now().timestamp()) + 3600,
+            },
+            other_private,
+            algorithm="EdDSA",
+            headers={"kid": "studio-env"},
+        )
+        raw = json.dumps(
+            {"studio-env": {"tier": "studio", "public_key": other_pub_pem}}
+        )
+        with override_settings(LICENSE_PUBLIC_KEYS=raw, LICENSE_KEY=token):
+            self.assertEqual(ent.parse_license().tier, "studio")
+        # Without the key set, a kid token is invalid, never a silent
+        # fallback to another key (fail open to free, not to a wrong tier).
+        with override_settings(
+            LICENSE_PUBLIC_KEYS="", LICENSE_KEY=token, LICENSE_PUBLIC_KEY=PUB_PEM
+        ):
+            self.assertEqual(ent.parse_license().tier, "free")
+
+    def test_environment_key_set_reaches_the_settings_module(self):
+        # Deployment boot path: the env var must land on the Django setting,
+        # not only in an override_settings call. Import in a subprocess so
+        # this module's settings are untouched.
+        import os
+        import subprocess
+        import sys
+
+        from django.conf import settings as django_settings
+
+        raw = '{"studio-env": "pem"}'
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import config.settings as s; print(s.LICENSE_PUBLIC_KEYS)",
+            ],
+            cwd=django_settings.BASE_DIR,
+            env={
+                **os.environ,
+                "DJANGO_DEBUG": "true",
+                "LICENSE_PUBLIC_KEYS": raw,
+            },
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip().splitlines()[-1], raw)
+
 
 class SeatNoticeTests(LicenseOverrideMixin, TestCase):
     def setUp(self):

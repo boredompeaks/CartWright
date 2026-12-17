@@ -558,6 +558,9 @@ LICENSE_PUBLIC_KEY = (os.getenv("LICENSE_PUBLIC_KEY") or "").strip() or (
     "MCowBQYDK2VwAyEA/xkmznl/2GbtBCJ1N+64N8lhjrHhn+9rjUcedjqKDhU=\n"
     "-----END PUBLIC KEY-----"
 )
+# Key rotation: a JSON object {kid: {"public_key": ..., "tier": ...}}, parsed
+# by ops.entitlement. Empty keeps the single-key compatibility path above.
+LICENSE_PUBLIC_KEYS = (os.getenv("LICENSE_PUBLIC_KEYS") or "").strip()
 # Seat-notice key is SEPARATE from the license key and kept verbatim:
 # an explicitly configured seat key (either env alias) is stored as-is
 # (never replaced by the license key at import). Empty means "truly
