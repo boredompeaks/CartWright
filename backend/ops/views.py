@@ -276,7 +276,7 @@ def _dashboard_sales_window(request, kpi_context, ent_module, exports_allowed):
             range_end,
             False,
         )
-    return 7, range_start, range_end, False
+    return min(7, window_days), range_start, range_end, False
 
 
 def _kpi_context(ent_module):

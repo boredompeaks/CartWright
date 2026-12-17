@@ -497,7 +497,12 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
                         eligible.order_by("pk").values_list("pk", flat=True).first()
                     )
                 if first_pk is not None:
-                    queryset = eligible.filter(pk=first_pk)
+                    # Filter the ORIGINAL queryset, not the eligibility
+                    # queryset: eligibility filters are re-evaluated lazily,
+                    # so after the action mutates the row an eligibility
+                    # queryset would shrink and the action's skip count goes
+                    # negative. The original selection stays stable.
+                    queryset = queryset.filter(pk=first_pk)
                     with contextlib.suppress(Exception):
                         admin_self.message_user(
                             request,

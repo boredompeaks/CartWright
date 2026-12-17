@@ -1207,12 +1207,14 @@ def evaluate_entitlement(
     active_nodes,
     seat_notice=None,
     now=None,
+    fx_now=None,
     integrity_failed=False,
 ):
     current = _now(now)
+    fx_current = _now(fx_now) if fx_now is not None else current
     limits = dict(parsed.limits)
     breaches, warnings, near_cap = _meter_problems(
-        limits, exact_gmv, exact_orders, current
+        limits, exact_gmv, exact_orders, fx_current
     )
     # The local serving-node count is a telemetry metric only — a single
     # stack's workers/restarts must never self-breach, and unlimited
@@ -1598,22 +1600,33 @@ def payment_required_response(message="Payment Required"):
 
 
 def build_monthly_kpi_context(
-    period=None, *, now=None, _assert_integrity=True, parsed_license=None
+    period=None,
+    *,
+    now=None,
+    fx_now=None,
+    _assert_integrity=True,
+    parsed_license=None,
 ):
     """Build the KPI + entitlement context for a monthly period.
 
     ``parsed_license`` overrides the live ``LICENSE_KEY`` parse; the closed
     period finalizer uses it to report a month under the terms that applied
-    to that month.
+    to that month. ``now`` is the evaluation instant (period, expiry, grace,
+    seat freshness); ``fx_now`` defaults to it and is the instant whose live
+    FX freshness governs BOTH the per-order conversion and the cap
+    conversion. The closed-month finalizer evaluates the licence at month-end
+    but passes the beat time as ``fx_now``, so a quote refreshed after
+    midnight is accepted consistently by both conversions.
     """
     if _assert_integrity:
         assert_wiring_integrity()
     current = _now(now)
+    fx_current = _now(fx_now) if fx_now is not None else current
     parsed = (
         parsed_license if parsed_license is not None else parse_license(now=current)
     )
     period_str, start, end = parse_period(period, current)
-    exact_gmv, exact_orders = compute_monthly_metered(start, end)
+    exact_gmv, exact_orders = compute_monthly_metered(start, end, now=fx_current)
     deployment_id = get_deployment_id()
     seat_notice = get_cached_seat_overage_notice(current)
     active = active_node_count(current)
@@ -1624,6 +1637,7 @@ def build_monthly_kpi_context(
         active_nodes=active,
         seat_notice=seat_notice,
         now=current,
+        fx_now=fx_current,
         integrity_failed=_identity_integrity_failed()
         if not _assert_integrity
         else False,
@@ -2005,6 +2019,11 @@ def _finalize_closed_period(identity, current):
             context = build_monthly_kpi_context(
                 previous,
                 now=closed_at,
+                # Evaluate the licence at month-end, but convert BOTH order
+                # GMV and a non-INR monthly cap with quotes fresh as of the
+                # beat: a post-midnight refresh must not strand the closed
+                # month forever (Devin PR332).
+                fx_now=current,
                 _assert_integrity=False,
                 parsed_license=closed_license,
             )

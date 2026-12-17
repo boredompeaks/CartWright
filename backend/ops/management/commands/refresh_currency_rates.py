@@ -26,6 +26,7 @@ from django.db import DatabaseError, transaction
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
+from ops.currency import MeteringRateUnavailable, validate_rate_as_of
 from ops.models import CurrencyRate
 
 MAX_SOURCE_LENGTH = 128
@@ -127,6 +128,10 @@ class Command(BaseCommand):
 
     def _write_rates(self, data, *, source):
         as_of, parsed = self._parse(data)
+        try:
+            validate_rate_as_of(as_of)
+        except MeteringRateUnavailable as exc:
+            raise CommandError(str(exc)) from exc
         try:
             # One transaction for the whole refresh: a failure on any row
             # rolls back the rows already written, so metering never sees a

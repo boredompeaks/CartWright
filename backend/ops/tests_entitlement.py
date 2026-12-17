@@ -1018,7 +1018,7 @@ class TelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
         CurrencyRate.objects.create(
             currency="USD",
             rate_to_inr=Decimal("83.00"),
-            as_of=timezone.now(),
+            as_of=aware(2026, 12, 1, 3, 0),
             source="test",
         )
         self.make_order("100.00", currency="USD", when=aware(2026, 11, 30, 23, 0))
@@ -1034,7 +1034,7 @@ class TelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
         CurrencyRate.objects.create(
             currency="USD",
             rate_to_inr=Decimal("83.00"),
-            as_of=timezone.now(),
+            as_of=aware(2026, 12, 1, 6, 0),
             source="test",
         )
         identity.telemetry_next_due_at = None
@@ -1073,6 +1073,54 @@ class TelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
             november.payload["metrics"]["gmv_exact_reported"],
             ent.round_privacy_gmv(2500000),
         )
+
+    def test_closed_period_accepts_post_midnight_fx_refresh(self):
+        # PR332: a non-INR monthly cap was converted at month-end while the
+        # quote was refreshed after midnight; that rejected the live quote
+        # and left the closed month unfinalised forever. Both the orders and
+        # the cap must convert with the beat-time quote.
+        from ops.models import CurrencyRate
+
+        def aware(*args):
+            return timezone.make_aware(datetime(*args))
+
+        def poster(url, payload, timeout=None):
+            return FakeResponse(200, {"ack": True})
+
+        token = mint_token(
+            limits={
+                "currency": "USD",
+                "max_monthly_gmv": 1000000,
+                "max_monthly_orders": None,
+                "max_deployments": None,
+                "max_order_gmv": None,
+            },
+            iat=int(aware(2026, 11, 1).timestamp()),
+            exp=int(aware(2027, 1, 1).timestamp()),
+        )
+        self.use_license(token)
+        CurrencyRate.objects.update_or_create(
+            currency="USD",
+            defaults={
+                "rate_to_inr": Decimal("83.00"),
+                "as_of": aware(2026, 11, 30, 20, 0),
+                "source": "test",
+            },
+        )
+        ent.run_telemetry_beat(now=aware(2026, 11, 30, 21, 0), poster=poster)
+        self.make_order("100.00", currency="USD", when=aware(2026, 11, 30, 23, 0))
+        # Quote refreshed after midnight (future relative to month-end).
+        CurrencyRate.objects.filter(currency="USD").update(
+            rate_to_inr=Decimal("83.50"), as_of=aware(2026, 12, 1, 1, 0)
+        )
+        ent.run_telemetry_beat(now=aware(2026, 12, 1, 4, 0), poster=poster)
+        identity = DeploymentIdentity.load()
+        self.assertEqual(identity.telemetry_enqueued_period, "2026-12")
+        november = TelemetryOutbox.objects.get(period="2026-11")
+        self.assertEqual(november.payload["lic_id"], "lic_test_1")
+        # 100 USD * 83.50 = 8350 INR = 835000 paise.
+        self.assertEqual(november.payload["metrics"]["gmv_exact_reported"], 835000)
+        self.assertEqual(november.payload["state"]["status"], "COMPLIANT")
 
     def test_closed_period_never_falls_back_to_free_on_renewal(self):
         # PR332: a token ISSUED after the closed period is invisible when the
@@ -1266,6 +1314,28 @@ class CurrencyRateCommandTests(TestCase):
         self.assertEqual(row.rate_to_inr, Decimal("83.25"))
         self.assertEqual(row.source, self.URL)
         self.assertEqual(row.as_of.isoformat(), "2026-12-16T00:00:00+00:00")
+
+    def test_future_dated_refresh_is_refused_without_overwrite(self):
+        from ops.models import CurrencyRate
+
+        existing = CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("83.25"),
+            as_of=timezone.now(),
+            source="old",
+        )
+        future = (timezone.now() + timedelta(days=1)).isoformat()
+        with self.assertRaises(CommandError):
+            self._run(
+                {
+                    "base": "INR",
+                    "as_of": future,
+                    "rates": {"USD": "99.00"},
+                }
+            )
+        existing.refresh_from_db()
+        self.assertEqual(existing.rate_to_inr, Decimal("83.25"))
+        self.assertEqual(existing.source, "old")
 
     def test_bad_payload_writes_nothing(self):
         from ops.models import CurrencyRate
@@ -1693,6 +1763,19 @@ class GatingTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
         self.assertEqual(len(series), 7)
         self.assertEqual(series[-1]["date"], date(2026, 11, 20))
 
+    def test_dashboard_default_respects_window_below_seven_days(self):
+        self.client.force_login(self.staff)
+        with override_settings(LICENSE_KEY="", DASHBOARD_SALES_WINDOW_DAYS=3):
+            default = self.client.get("/admin/dashboard/")
+            explicit = self.client.get("/admin/dashboard/?days=7")
+        self.assertEqual(default.status_code, 200)
+        self.assertEqual(explicit.status_code, 200)
+        self.assertEqual(len(default.context["sales_series"]), 3)
+        self.assertEqual(
+            len(default.context["sales_series"]),
+            len(explicit.context["sales_series"]),
+        )
+
     def test_dashboard_exports_holder_gets_the_full_explicit_range(self):
         self.client.force_login(self.staff)
         with override_settings(LICENSE_KEY=""):
@@ -1744,6 +1827,28 @@ class GatingTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
             pk__in=[t.pk for t in targets], status="confirmed"
         ).count()
         self.assertEqual(confirmed, 1)
+
+    def test_bulk_order_throttle_reports_no_negative_skips(self):
+        from orders.admin import OrderAdmin
+
+        targets = [self.make_order("5.00", status="pending") for _ in range(3)]
+        model_admin = OrderAdmin(Order, admin.site)
+        request = admin_request(self.staff)
+        action = model_admin.get_actions(request)["mark_confirmed"]
+        action[0](
+            model_admin,
+            request,
+            Order.objects.filter(pk__in=[t.pk for t in targets]),
+        )
+        messages = " ".join(str(message) for message in request._messages)
+        self.assertNotIn("-1", messages)
+        self.assertNotIn("−1", messages)
+        self.assertEqual(
+            Order.objects.filter(
+                pk__in=[t.pk for t in targets], status="confirmed"
+            ).count(),
+            1,
+        )
 
     def test_bulk_product_delist_throttled_to_one(self):
         from products.admin import ProductAdmin

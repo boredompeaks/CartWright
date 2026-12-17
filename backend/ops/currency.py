@@ -49,6 +49,18 @@ def _future_skew_seconds():
     return value if value >= 0 else DEFAULT_FUTURE_SKEW_SECONDS
 
 
+def validate_rate_as_of(as_of, *, now=None):
+    """Refuse a missing or too-future quote timestamp (shared by reader+refresh)."""
+    if as_of is None:
+        raise MeteringRateUnavailable("rate quote has no as_of timestamp")
+    current = now or timezone.now()
+    lead = (as_of - current).total_seconds()
+    if lead > _future_skew_seconds():
+        raise MeteringRateUnavailable(
+            f"rate quote is timestamped in the future: as_of={as_of}"
+        )
+
+
 def rate_to_inr(currency, *, now=None):
     """INR per one major unit of ``currency``; raises when unusable."""
     code = str(currency or INR).strip().upper() or INR
@@ -65,15 +77,10 @@ def rate_to_inr(currency, *, now=None):
         raise MeteringRateUnavailable(f"non-positive INR rate for {code}: {rate}")
     if row.as_of is None:
         raise MeteringRateUnavailable(f"stale INR rate for {code}: as_of=None")
+    validate_rate_as_of(row.as_of, now=current)
     age = (current - row.as_of).total_seconds()
     if age > _max_age_seconds():
         raise MeteringRateUnavailable(f"stale INR rate for {code}: as_of={row.as_of}")
-    if -age > _future_skew_seconds():
-        # One-sided staleness would accept a far-future timestamp as fresh
-        # forever; beyond clock skew it is rejected.
-        raise MeteringRateUnavailable(
-            f"INR rate for {code} is timestamped in the future: as_of={row.as_of}"
-        )
     return rate
 
 
