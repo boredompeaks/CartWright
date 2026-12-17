@@ -49,7 +49,7 @@ class Migration(migrations.Migration):
                         blank=True,
                         default="",
                         help_text="ISO country or country-region this policy prices; blank = any.",
-                        max_length=20,
+                        max_length=64,
                     ),
                 ),
                 (

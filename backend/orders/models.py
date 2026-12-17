@@ -1104,7 +1104,7 @@ class OrderTaxLine(models.Model):
     exemption_reason = models.CharField(max_length=200, blank=True, default="")
     tax_code = models.CharField(max_length=40, blank=True, default="")
     hsn_code = models.CharField(max_length=12, blank=True, default="")
-    place_of_supply = models.CharField(max_length=20, blank=True, default="")
+    place_of_supply = models.CharField(max_length=64, blank=True, default="")
     customer_tax_id = models.CharField(max_length=64, blank=True, default="")
     policy_code = models.CharField(max_length=60)
     policy_version = models.CharField(max_length=40)

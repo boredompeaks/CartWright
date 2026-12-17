@@ -56,7 +56,7 @@ class TaxPolicy(models.Model):
     )
     seller_jurisdiction = models.CharField(max_length=20, blank=True, default="")
     place_of_supply = models.CharField(
-        max_length=20,
+        max_length=64,
         blank=True,
         default="",
         help_text="ISO country or country-region this policy prices; blank = any.",
