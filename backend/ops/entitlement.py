@@ -3,7 +3,7 @@
 The commercial contract implemented here:
 
 * Free fallback (missing / malformed / badly-signed ``LICENSE_KEY``):
-  ``lic_id="free_bsl_community"``, ``tier="free"``, currency INR, limits in
+  ``lic_id="bsl-community-tier"``, ``tier="free"``, currency INR, limits in
   integer minor units (paise): ``max_monthly_gmv=20000000`` (Rs 2,00,000),
   ``max_monthly_orders=500``, ``max_deployments=1``,
   ``max_order_gmv=500000`` (Rs 5,000; carried in the claim but never applied
@@ -16,13 +16,17 @@ The commercial contract implemented here:
   Studio tokens carry null caps and never breach caps/seats (they still
   report telemetry).
 * Expired-but-valid token: status ``EXPIRED``, limits fall back to the free
-  limits, and a 14-day renewal grace after ``exp`` preserves the paid
-  feature mask (with a warning); after grace the non-core bits clear.
-* Feature mask: ``0x01`` core always; ``0x02`` exports/cohorts/date-ranges
-  > 7 days; ``0x04`` staff/RBAC management; ``0x08`` bulk mutations;
-  ``0x10`` reserved (no consumer yet). Compliant = ``0x1F``; non-compliant
-  (``BREACH_FREE_CAP`` / ``BREACH_SEAT_CAP`` / expired-past-grace /
-  integrity failure) clears to ``0x01``. 90% caps warn without clearing.
+  limits, and a 30-day renewal grace after ``exp`` preserves the paid
+  feature mask (with a warning); a renewal notice is due 30 days before
+  ``exp``. Free-tier over-limit breaches get a 14-day grace from first
+  recorded breach. The free tier itself never expires.
+* Feature mask: ``0x01`` core commerce **plus all RBAC** always; ``0x02``
+  exports/cohorts/date-ranges > 7 days; ``0x04`` **reserved, no consumer**
+  (staff/RBAC management is never entitlement-gated); ``0x08`` bulk
+  mutations; ``0x10`` reserved. Compliant = ``0x1F``; after the applicable
+  grace only convenience bits (``0x02|0x08|0x10``) clear, giving ``0x05``.
+  A config error never changes the mask; an integrity error never clears
+  RBAC. 90% caps warn without clearing.
 * Status precedence: ``EXPIRED > BREACH_SEAT_CAP > BREACH_FREE_CAP >
   COMPLIANT``. Breach reasons: ``GMV_EXCEEDED``, ``ORDERS_EXCEEDED``,
   ``MULTI_DEPLOYMENT``.
@@ -73,7 +77,7 @@ logger = logging.getLogger(__name__)
 
 REVENUE_STATUSES = ("confirmed", "shipped", "delivered")
 
-FREE_LIC_ID = "free_bsl_community"
+FREE_LIC_ID = "bsl-community-tier"
 
 FREE_TIER = "free"
 
@@ -114,7 +118,13 @@ FEATURE_RESERVED = 0x10
 
 FEATURE_ALL = 0x1F
 
-NON_CORE_FEATURES = 0x02 | 0x04 | 0x08 | 0x10
+# Only convenience features can degrade. 0x04 is reserved: no capability maps
+# to it, and no mask path may clear it (RBAC is never entitlement-gated).
+CONVENIENCE_FEATURES = 0x02 | 0x08 | 0x10
+
+NON_CORE_FEATURES = CONVENIENCE_FEATURES
+
+DEGRADED_MASK = FEATURE_ALL & ~CONVENIENCE_FEATURES  # 0x05: core + reserved 0x04
 
 STATUS_COMPLIANT = "COMPLIANT"
 
@@ -124,13 +134,33 @@ STATUS_BREACH_SEAT_CAP = "BREACH_SEAT_CAP"
 
 STATUS_EXPIRED = "EXPIRED"
 
+# The exact primary-class taxonomy (see contracts/README.md). One class per
+# evaluation result; classes never collapse into one integrity bucket.
+ERROR_MISSING_LICENSE = "MISSING_LICENSE"
+ERROR_INVALID_TOKEN = "INVALID_TOKEN"
+ERROR_CONFIG = "CONFIG_ERROR"
+ERROR_INTEGRITY = "INTEGRITY_ERROR"
+ERROR_EXPIRED = "EXPIRED"
+ERROR_CLOCK_SKEW = "CLOCK_SKEW"
+ERROR_OVER_LIMIT_FREE = "OVER_LIMIT_FREE"
+ERROR_OVER_SEAT_COMMERCIAL = "OVER_SEAT_COMMERCIAL"
+ERROR_COMPLIANT = "COMPLIANT"
+
 BREACH_GMV = "GMV_EXCEEDED"
 
 BREACH_ORDERS = "ORDERS_EXCEEDED"
 
 BREACH_MULTI_DEPLOYMENT = "MULTI_DEPLOYMENT"
 
-RENEWAL_GRACE_DAYS = 14
+RENEWAL_GRACE_DAYS = 30
+
+FREE_OVERLIMIT_GRACE_DAYS = 14
+
+SEAT_OVERAGE_GRACE_DAYS = 14
+
+EXPIRY_NOTICE_DAYS = 30
+
+CLOCK_SKEW_TOLERANCE_SECONDS = 300
 
 SEAT_NOTICE_CACHE_SECONDS = 72 * 60 * 60
 
@@ -314,6 +344,62 @@ def _now(now=None):
     return now or timezone.now()
 
 
+def deployment_environment():
+    """The validated deployment environment (settings.DJANGO_ENV)."""
+    raw = getattr(settings, "DJANGO_ENV", "") or "local"
+    return str(raw).strip().lower()
+
+
+def counts_for_production_cap():
+    """Only a production deployment counts against a production cap.
+
+    Staging/dev/test are non-production under the BSL and never count.
+    """
+    return deployment_environment() == "production"
+
+
+def _effective_now(now=None):
+    """``max(system now, persisted monotonic last-seen watermark)``.
+
+    A clock rollback can therefore never extend ``exp`` or a grace window.
+    The watermark only advances; a rollback beyond tolerance warns (banner +
+    log) but never hard-locks. When the caller passes an explicit ``now``
+    (tests, closed-period finalisation) it is still clamped but not stored.
+    """
+    current = _now(now)
+    try:
+        identity = _deployment_identity()
+        watermark = identity.clock_last_seen_at
+    except Exception:
+        return current
+    if watermark is not None and current < watermark:
+        if (watermark - current).total_seconds() > CLOCK_SKEW_TOLERANCE_SECONDS:
+            logger.warning(
+                "system clock moved backwards by %ss; clamping to the "
+                "persisted last-seen watermark",
+                int((watermark - current).total_seconds()),
+            )
+        return watermark
+    if now is None:
+        try:
+            identity.clock_last_seen_at = current
+            identity.save(update_fields=["clock_last_seen_at", "updated_at"])
+        except Exception:
+            logger.debug("clock watermark could not be stored", exc_info=True)
+    return current
+
+
+def clock_skew_detected(now=None):
+    """True when the system clock sits behind the persisted watermark."""
+    try:
+        watermark = _deployment_identity().clock_last_seen_at
+    except Exception:
+        return False
+    if watermark is None:
+        return False
+    return _now(now) < watermark - timedelta(seconds=CLOCK_SKEW_TOLERANCE_SECONDS)
+
+
 @dataclass
 class ParsedLicense:
     lic_id: str
@@ -325,6 +411,7 @@ class ParsedLicense:
     is_paid: bool = False
     is_expired: bool = False
     paid_limits: dict | None = None
+    error_class: str = ERROR_MISSING_LICENSE
 
     @property
     def in_renewal_grace(self):
@@ -333,16 +420,17 @@ class ParsedLicense:
         grace_end = datetime.fromtimestamp(
             self.exp, tz=timezone.get_current_timezone()
         ) + timedelta(days=RENEWAL_GRACE_DAYS)
-        return timezone.now() <= grace_end
+        return _effective_now() <= grace_end
 
 
-def _free_license():
+def _free_license(error_class=ERROR_MISSING_LICENSE):
     return ParsedLicense(
         lic_id=FREE_LIC_ID,
         tier=FREE_TIER,
         limits=dict(FREE_LIMITS),
         strict_privacy=False,
         is_paid=False,
+        error_class=error_class,
     )
 
 
@@ -378,19 +466,76 @@ def _license_token_setting():
     return ""
 
 
+def _license_public_keys():
+    """Configured ``kid`` -> key entry map (rotation, one key per tier)."""
+    raw = getattr(settings, "LICENSE_PUBLIC_KEYS", None)
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+        except Exception:
+            logger.warning("LICENSE_PUBLIC_KEYS is not valid JSON; ignoring it")
+            return {}
+        if isinstance(data, dict):
+            return data
+        logger.warning("LICENSE_PUBLIC_KEYS must be a JSON object; ignoring it")
+    return {}
+
+
+def _key_entry(kid):
+    entry = _license_public_keys().get(str(kid))
+    if isinstance(entry, str):
+        return {"public_key": entry}
+    if isinstance(entry, dict):
+        return entry
+    return None
+
+
+def _public_key_for_kid(kid):
+    """The key a token header selects; ``kid`` rotation is key-set based.
+
+    With no key set configured, only a token without ``kid`` is accepted
+    against the single ``LICENSE_PUBLIC_KEY`` (back-compatible). Once a key
+    set exists, a token must name a known ``kid``: an unknown kid is an
+    invalid token, never a silent fallback to another key.
+    """
+    keys = _license_public_keys()
+    if not keys:
+        return _license_public_key_setting() if kid is None else None
+    if kid is None:
+        return None
+    entry = _key_entry(kid)
+    if not entry:
+        return None
+    return entry.get("public_key") or entry.get("key") or ""
+
+
+def _tier_for_kid(kid):
+    entry = _key_entry(kid) if kid is not None else None
+    if not entry:
+        return None
+    tier = entry.get("tier")
+    return str(tier) if tier else None
+
+
 def _decode_license_claims(token):
-    """Verified claims, or None for a bad header/alg/signature."""
-    # Header pin: alg must be EdDSA and typ JWT, whatever PyJWT's
-    # decode-time defaults would tolerate.
+    """Verified claims, or None for a bad header/alg/signature/kid binding."""
+    # Header pin: alg must be EdDSA and typ JWT, plus an optional kid for
+    # rotation, whatever PyJWT's decode-time defaults would tolerate.
     header = jwt.get_unverified_header(token)
     if (
-        set(header) != {"alg", "typ"}
+        set(header) - {"kid"} != {"alg", "typ"}
         or header.get("alg") != "EdDSA"
         or header.get("typ") != "JWT"
     ):
         return None
-    key = load_public_key(_license_public_key_setting())
-    return jwt.decode(
+    kid = header.get("kid")
+    public_key = _public_key_for_kid(kid)
+    if not public_key:
+        return None
+    key = load_public_key(public_key)
+    payload = jwt.decode(
         token,
         key=key,
         algorithms=["EdDSA"],
@@ -400,6 +545,12 @@ def _decode_license_claims(token):
             "verify_aud": False,
         },
     )
+    # A key is bound to the tier it signs for: a lower-tier key can never
+    # mint a higher tier even if its holder controls the signing key.
+    bound_tier = _tier_for_kid(kid)
+    if bound_tier is not None and payload.get("tier") != bound_tier:
+        return None
+    return payload
 
 
 def _claim_shape_ok(lic_id, tier, exp, iat, strict, now_ts):
@@ -454,22 +605,22 @@ def parse_license(token=None, *, now=None):
     the paid ``lic_id``/``tier`` preserved and free limits applied.
     Never raises: entitlement fails open to the free tier, never errors.
     """
-    current = _now(now)
+    current = _effective_now(now)
     if token is None:
         token = _license_token_setting()
     if not isinstance(token, str) or not token.strip():
-        return _free_license()
+        return _free_license(ERROR_MISSING_LICENSE)
     token = token.strip()
     try:
         payload = _decode_license_claims(token)
     except Exception:
-        return _free_license()
+        return _free_license(ERROR_INVALID_TOKEN)
     if payload is None:
-        return _free_license()
+        return _free_license(ERROR_INVALID_TOKEN)
     now_ts = int(current.timestamp())
     validated = _validated_license_claims(payload, now_ts)
     if validated is None:
-        return _free_license()
+        return _free_license(ERROR_INVALID_TOKEN)
     lic_id, tier, exp, iat, strict, limits = validated
     paid_limits = dict(limits)
     if exp <= now_ts:
@@ -485,6 +636,7 @@ def parse_license(token=None, *, now=None):
             is_paid=True,
             is_expired=True,
             paid_limits=paid_limits,
+            error_class=ERROR_EXPIRED,
         )
     return ParsedLicense(
         lic_id=lic_id,
@@ -496,6 +648,7 @@ def parse_license(token=None, *, now=None):
         is_paid=True,
         is_expired=False,
         paid_limits=paid_limits,
+        error_class=ERROR_COMPLIANT,
     )
 
 
@@ -512,6 +665,7 @@ class EntitlementContext:
     strict_privacy: bool = False
     warnings: list = field(default_factory=list)
     integrity_failed: bool = False
+    error_class: str = ERROR_COMPLIANT
 
     @property
     def licId(self):
@@ -550,6 +704,7 @@ class EntitlementContext:
             "limits": dict(self.limits),
             "strict_privacy": self.strict_privacy,
             "integrity_failed": self.integrity_failed,
+            "error_class": self.error_class,
         }
 
     def __getitem__(self, key):
@@ -569,6 +724,7 @@ class EntitlementContext:
             "limits": self.limits,
             "strict_privacy": self.strict_privacy,
             "integrity_failed": self.integrity_failed,
+            "error_class": self.error_class,
         }
         if key not in mapping:
             raise KeyError(key)
@@ -739,7 +895,18 @@ record_node_heartbeat = record_serving_heartbeat
 
 
 def active_node_count(now=None):
-    """Distinct serving nodes seen inside the freshness window (>= 1 caller)."""
+    """Live **deployments** of this installation (0 or 1), not node rows.
+
+    A fresh serving heartbeat proves the installation is live. HPA replicas,
+    gunicorn/Celery workers, multi-zone pods, rolling updates and blue-green
+    cutovers all share one deployment identity, so they count once; a
+    staging/dev/test deployment (validated ``DJANGO_ENV``) never counts
+    against a production cap. A genuinely separate long-lived installation
+    is detected by the signed seat notice, never by hostnames or pods.
+
+    The name is kept for wire/telemetry compatibility: ``active_nodes`` is a
+    metric, and ``max_deployments`` is a deployment count, not this number.
+    """
     from ops.models import NodeHeartbeat
 
     fresh = getattr(settings, "NODE_HEARTBEAT_FRESH_SECONDS", HEARTBEAT_FRESH_SECONDS)
@@ -754,9 +921,29 @@ def active_node_count(now=None):
         roles = NodeHeartbeat.objects.filter(last_seen_at__gte=cutoff).values_list(
             "role", flat=True
         )
-        return sum(1 for role in roles if is_serving_role(role))
+        serving = any(is_serving_role(role) for role in roles)
     except Exception:
         logger.debug("node heartbeat count failed", exc_info=True)
+        return 0
+    if not serving:
+        return 0
+    return 1 if counts_for_production_cap() else 0
+
+
+def human_seat_count():
+    """Distinct human user PKs (active staff). Never processes or pods."""
+    from django.contrib.auth import get_user_model
+
+    User = get_user_model()
+    try:
+        return (
+            User.objects.filter(is_active=True, is_staff=True)
+            .values_list("pk", flat=True)
+            .distinct()
+            .count()
+        )
+    except Exception:
+        logger.debug("human seat count failed", exc_info=True)
         return 0
 
 

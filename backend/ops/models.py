@@ -150,6 +150,12 @@ class DeploymentIdentity(models.Model):
     )
     telemetry_next_due_at = models.DateTimeField(null=True, blank=True)
     telemetry_last_sent_at = models.DateTimeField(null=True, blank=True)
+    # Monotonic last-seen clock watermark: effective now is max(now, this),
+    # so a system clock rollback can never extend exp or a grace window.
+    clock_last_seen_at = models.DateTimeField(null=True, blank=True)
+    # Durable first-seen timestamp per breach reason (JSON {reason: iso}),
+    # so a restart never resets a 14-day grace window.
+    breach_first_seen = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

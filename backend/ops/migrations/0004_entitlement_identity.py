@@ -52,6 +52,8 @@ class Migration(migrations.Migration):
                 ),
                 ("telemetry_next_due_at", models.DateTimeField(blank=True, null=True)),
                 ("telemetry_last_sent_at", models.DateTimeField(blank=True, null=True)),
+                ("clock_last_seen_at", models.DateTimeField(blank=True, null=True)),
+                ("breach_first_seen", models.JSONField(blank=True, default=dict)),
                 ("created_at", models.DateTimeField(auto_now_add=True)),
                 ("updated_at", models.DateTimeField(auto_now=True)),
             ],

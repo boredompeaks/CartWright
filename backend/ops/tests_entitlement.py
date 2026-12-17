@@ -124,7 +124,7 @@ class LicenseParsingTests(SimpleTestCase, LicenseOverrideMixin):
     def test_missing_key_falls_back_to_free(self):
         with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
             parsed = ent.parse_license()
-        self.assertEqual(parsed.lic_id, "free_bsl_community")
+        self.assertEqual(parsed.lic_id, "bsl-community-tier")
         self.assertEqual(parsed.tier, "free")
         self.assertEqual(
             parsed.limits,
@@ -142,7 +142,7 @@ class LicenseParsingTests(SimpleTestCase, LicenseOverrideMixin):
         with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
             self.assertEqual(ent.parse_license("not-a-jwt").tier, "free")
             forged = mint_token(OTHER_PRIV_PEM)
-            self.assertEqual(ent.parse_license(forged).lic_id, "free_bsl_community")
+            self.assertEqual(ent.parse_license(forged).lic_id, "bsl-community-tier")
 
     def test_valid_paid_token(self):
         token = mint_token()
@@ -367,6 +367,7 @@ class PureHelperTests(SimpleTestCase):
         self.assertFalse(ent.is_serving_role("beat"))
 
 
+@override_settings(DJANGO_ENV="production")
 class HeartbeatTests(TestCase):
     def setUp(self):
         NodeHeartbeat.objects.all().delete()
@@ -407,6 +408,128 @@ class HeartbeatTests(TestCase):
         )
         node_heartbeat_sweep()
         self.assertFalse(NodeHeartbeat.objects.filter(pk=stale.pk).exists())
+
+
+class RestackS2APolicyTests(LicenseOverrideMixin, TestCase):
+    """DRM policy: seats are humans, deployments are installations, the
+    clock is monotonic, and 0x04 is never in a degrading mask."""
+
+    def setUp(self):
+        NodeHeartbeat.objects.all().delete()
+        from ops.models import DeploymentIdentity
+
+        identity = DeploymentIdentity.load()
+        identity.clock_last_seen_at = None
+        identity.breach_first_seen = {}
+        identity.save()
+
+    def test_free_tier_never_expires_and_has_no_exp(self):
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            parsed = ent.parse_license()
+        self.assertIsNone(parsed.exp)
+        self.assertFalse(parsed.is_expired)
+        self.assertFalse(parsed.in_renewal_grace)
+        self.assertEqual(parsed.lic_id, "bsl-community-tier")
+
+    def test_renewal_grace_is_thirty_days(self):
+        exp = int(timezone.now().timestamp()) - 20 * 24 * 3600
+        token = mint_token(iat=exp - 120, exp=exp)
+        with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
+            parsed = ent.parse_license(token)
+        self.assertTrue(parsed.is_expired)
+        self.assertTrue(parsed.in_renewal_grace)
+
+    def test_expired_past_thirty_days_is_out_of_grace(self):
+        exp = int(timezone.now().timestamp()) - 31 * 24 * 3600
+        token = mint_token(iat=exp - 120, exp=exp)
+        with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
+            parsed = ent.parse_license(token)
+        self.assertFalse(parsed.in_renewal_grace)
+
+    def test_clock_rollback_never_extends_expiry(self):
+        from ops.models import DeploymentIdentity
+
+        identity = DeploymentIdentity.load()
+        exp = int(timezone.now().timestamp()) + 3600
+        token = mint_token(iat=exp - 7200, exp=exp)
+        identity.clock_last_seen_at = timezone.now() + timedelta(days=2)
+        identity.save()
+        with override_settings(LICENSE_PUBLIC_KEY=PUB_PEM):
+            parsed = ent.parse_license(token)
+        self.assertTrue(parsed.is_expired, "rollback must not extend exp")
+        self.assertTrue(ent.clock_skew_detected())
+
+    def test_hpa_replicas_and_workers_collapse_to_one_deployment(self):
+        for name in ("web-a", "web-b", "web-c", "worker", "beat"):
+            role = "web" if name.startswith("web") else "worker"
+            ent.record_serving_heartbeat(name, role=role)
+        with override_settings(DJANGO_ENV="production"):
+            self.assertEqual(ent.active_node_count(), 1)
+
+    def test_staging_never_counts_against_a_production_cap(self):
+        ent.record_serving_heartbeat("staging-web", role="web")
+        with override_settings(DJANGO_ENV="staging"):
+            self.assertEqual(ent.active_node_count(), 0)
+
+    def test_human_seats_are_distinct_user_pks(self):
+        from django.contrib.auth import get_user_model
+
+        User = get_user_model()
+        before = ent.human_seat_count()
+        User.objects.create_user("seat-new-staff", is_staff=True)
+        User.objects.create_user("seat-new-customer")
+        self.assertEqual(ent.human_seat_count(), before + 1)
+
+    def test_rbac_bit_is_not_in_the_degrading_feature_set(self):
+        self.assertFalse(ent.NON_CORE_FEATURES & 0x04)
+        self.assertTrue(ent.DEGRADED_MASK & 0x04, "no mask path may clear 0x04")
+        self.assertTrue(ent.DEGRADED_MASK & ent.FEATURE_CORE)
+
+    def test_kid_selects_a_tier_bound_key(self):
+        other_private, _other_priv_pem, other_pub_pem = _keypair()
+        token = jwt.encode(
+            {
+                "lic_id": "lic_kid",
+                "tier": "studio",
+                "limits": {
+                    "currency": "INR",
+                    "max_monthly_gmv": None,
+                    "max_monthly_orders": None,
+                    "max_deployments": None,
+                    "max_order_gmv": None,
+                },
+                "iat": int(timezone.now().timestamp()) - 60,
+                "exp": int(timezone.now().timestamp()) + 3600,
+            },
+            other_private,
+            algorithm="EdDSA",
+            headers={"kid": "studio-2026"},
+        )
+        keys = {"studio-2026": {"tier": "studio", "public_key": other_pub_pem}}
+        with override_settings(LICENSE_PUBLIC_KEYS=keys, LICENSE_KEY=token):
+            self.assertEqual(ent.parse_license().tier, "studio")
+        # The same key may never mint a higher tier.
+        wrong = jwt.encode(
+            jwt.decode(token, options={"verify_signature": False}) | {"tier": "enterprise"},
+            other_private,
+            algorithm="EdDSA",
+            headers={"kid": "studio-2026"},
+        )
+        with override_settings(LICENSE_PUBLIC_KEYS=keys, LICENSE_KEY=wrong):
+            self.assertEqual(ent.parse_license().tier, "free")
+        # An unknown kid never falls back to another key.
+        with override_settings(
+            LICENSE_PUBLIC_KEYS=keys, LICENSE_KEY=token, LICENSE_PUBLIC_KEY=PUB_PEM
+        ):
+            self.assertEqual(ent.parse_license().tier, "studio")
+        unknown = jwt.encode(
+            jwt.decode(token, options={"verify_signature": False}),
+            other_private,
+            algorithm="EdDSA",
+            headers={"kid": "nope"},
+        )
+        with override_settings(LICENSE_PUBLIC_KEYS=keys, LICENSE_KEY=unknown):
+            self.assertEqual(ent.parse_license().tier, "free")
 
 
 class SeatNoticeTests(LicenseOverrideMixin, TestCase):
