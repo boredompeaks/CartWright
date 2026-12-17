@@ -59,12 +59,15 @@ def resolve_policy(*, body, lines, currency, as_of=None, customer_tax_id=""):
         lines=lines,
         customer_tax_id=customer_tax_id,
     )
-    return load_policy(
+    policy = load_policy(
         place_of_supply=place,
         currency=currency,
         as_of=as_of,
         regime=None,
     )
+    # Snapshot the RESOLVED place, not the row's match scope ("IN" or ""):
+    # a historical order must say where it was actually taxed.
+    return replace(policy, place_of_supply=place)
 
 
 def taxable_lines(*, cart_items, unit_prices, line_variants, regime):
