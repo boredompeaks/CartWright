@@ -137,6 +137,7 @@ class InclusiveGstCheckoutTests(TaxTestCase):
         item = order.items.get()
         self.assertEqual(item.tax_amount, Decimal("152.54"))
         self.assertIsNotNone(item.variant_id)
+        self.assertEqual(item.product_name, self.product.name)
         assert_order_tax_reconciles(order)
 
     def test_the_snapshot_sums_to_the_order_tax_and_total(self):
@@ -1187,3 +1188,146 @@ class CheckoutFieldPinsTests(TaxTestCase):
         order = Order.objects.get(pk=res.data["id"])
         self.assertEqual(order.payment_method, "cod")
         self.assertEqual(order.payment_status, "cod_pending")
+
+
+class ReturnCumulativeTaxTests(TaxTestCase):
+    def _return(self, order, item, quantity, status="requested"):
+        request = ReturnRequest.objects.create(
+            order=order, reason_code="changed_mind", status=status
+        )
+        ReturnRequestLine.objects.create(
+            return_request=request, order_item=item, quantity_returned=quantity
+        )
+        return request
+
+    def test_split_returns_of_one_item_never_over_refund_its_tax(self):
+        from orders.tax import refund_tax_share
+
+        order = Order.objects.create(
+            user=self.buyer,
+            full_name="B",
+            phone="1",
+            address="a",
+            city="c",
+            state="s",
+            pincode="1",
+            total_amount=Decimal("0.05"),
+        )
+        item = OrderItem.objects.create(
+            order=order,
+            product=self.product,
+            product_name=self.product.name,
+            price=Decimal("0.01"),
+            quantity=3,
+            subtotal=Decimal("0.03"),
+        )
+        OrderTaxLine.objects.create(
+            order=order,
+            order_item=item,
+            tax_kind="gst",
+            jurisdiction="IN",
+            rate=Decimal("18.000"),
+            taxable_base=Decimal("0.03"),
+            tax_amount=Decimal("0.02"),
+            currency="INR",
+            inclusive=False,
+            policy_code="p",
+            policy_version="1",
+        )
+        request = self._return(order, item, 1)
+        line = request.lines.get()
+        self.assertEqual(
+            refund_tax_share(order=order, lines=[line], prior_by_item={}),
+            Decimal("0.01"),
+        )
+        # The same line re-read after one unit was already returned: the
+        # rounded cumulative share adds nothing for the second unit.
+        self.assertEqual(
+            refund_tax_share(order=order, lines=[line], prior_by_item={item.pk: 1}),
+            Decimal("0.00"),
+        )
+
+    def test_refund_amount_for_return_reads_prior_returns(self):
+        order = Order.objects.create(
+            user=self.buyer,
+            full_name="B",
+            phone="1",
+            address="a",
+            city="c",
+            state="s",
+            pincode="1",
+            total_amount=Decimal("0.05"),
+        )
+        item = OrderItem.objects.create(
+            order=order,
+            product=self.product,
+            product_name=self.product.name,
+            price=Decimal("0.01"),
+            quantity=3,
+            subtotal=Decimal("0.03"),
+        )
+        OrderTaxLine.objects.create(
+            order=order,
+            order_item=item,
+            tax_kind="gst",
+            jurisdiction="IN",
+            rate=Decimal("18.000"),
+            taxable_base=Decimal("0.03"),
+            tax_amount=Decimal("0.02"),
+            currency="INR",
+            inclusive=False,
+            policy_code="p",
+            policy_version="1",
+        )
+        first = self._return(order, item, 1, status="closed")
+        self.assertEqual(refund_amount_for_return(first), Decimal("0.02"))
+        second = self._return(order, item, 1)
+        # The closed prior return already took its rounded paisa: this one
+        # adds none.
+        self.assertEqual(refund_amount_for_return(second), Decimal("0.01"))
+
+
+class RetryFieldPinsTests(TaxTestCase):
+    def setUp(self):
+        super().setUp()
+        self.make_policy()
+
+    def _flaky_row(self, failures):
+        from orders.views import checkout as checkout_views
+
+        real = checkout_views._create_order_row
+        calls = []
+
+        def flaky(*args, **kwargs):
+            calls.append(1)
+            if len(calls) <= failures:
+                from django.db import IntegrityError
+
+                raise IntegrityError("simulated order-number race")
+            return real(*args, **kwargs)
+
+        return checkout_views, flaky, calls
+
+    def test_the_retry_keeps_the_idempotency_key(self):
+        checkout_views, flaky, calls = self._flaky_row(1)
+        with TAX_ON:
+            with mock.patch.object(
+                checkout_views, "_create_order_row", side_effect=flaky
+            ):
+                res = self.checkout(idempotency_key="retry-key")
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertEqual(len(calls), 2)
+        order = Order.objects.get(pk=res.data["id"])
+        self.assertEqual(order.idempotency_key, "retry-key")
+        self.assertEqual(order.tax_amount, Decimal("152.54"))
+
+    def test_a_second_race_on_the_retry_answers_409(self):
+        checkout_views, flaky, calls = self._flaky_row(2)
+        with TAX_ON:
+            with mock.patch.object(
+                checkout_views, "_create_order_row", side_effect=flaky
+            ):
+                res = self.checkout()
+        self.assertEqual(res.status_code, 409, res.data)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(Order.objects.count(), 0)

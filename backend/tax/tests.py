@@ -480,6 +480,10 @@ class RoundingTests(SimpleTestCase):
         )
         with self.assertRaises(InvalidTaxInput):
             quote_tax(policy=policy, lines=[_line()], shipping_amount=0)
+        # With no components the guard itself must refuse: a later rounding
+        # call would not be reached, which is what this pins.
+        with self.assertRaises(InvalidTaxInput):
+            quote_tax(policy=policy, lines=[], shipping_amount=0)
 
 
 class RefusalTests(SimpleTestCase):
@@ -1906,23 +1910,34 @@ class MutationPinTests(SimpleTestCase):
             )
 
     def test_a_shipping_rule_with_a_non_matching_hsn_does_not_apply(self):
+        # The merchandise rule must price the line, or the refusal would come
+        # from the line and never exercise the shipping selector.
+        policy = self._policy(
+            [
+                TaxRule("gst", Decimal("18"), "IN", True),
+                TaxRule(
+                    "gst",
+                    Decimal("18"),
+                    "IN",
+                    True,
+                    applies_to=frozenset({"shipping"}),
+                    hsn_code="9999",
+                ),
+            ]
+        )
         with self.assertRaises(NoMatchingTaxRule):
             quote_tax(
-                policy=self._policy(
-                    [
-                        TaxRule(
-                            "gst",
-                            Decimal("18"),
-                            "IN",
-                            True,
-                            applies_to=frozenset({"shipping"}),
-                            hsn_code="9999",
-                        )
-                    ]
-                ),
+                policy=policy,
                 lines=[_line(hsn="3304")],
                 shipping_amount=Decimal("10.00"),
             )
+        # Control: the same policy prices when the shipping HSN matches.
+        quote = quote_tax(
+            policy=policy,
+            lines=[_line(hsn="9999")],
+            shipping_amount=Decimal("10.00"),
+        )
+        self.assertEqual(quote.shipping_tax, Decimal("1.53"))
 
     def test_a_rule_that_does_not_target_merchandise_is_not_a_line_rule(self):
         with self.assertRaises(NoMatchingTaxRule):
