@@ -1973,40 +1973,63 @@ def build_monthly_kpi_context(
 
 
 def build_monthly_kpi_context_safe(period=None, *, now=None):
-    """Fail-closed context for admin/core-adjacent surfaces.
+    """Fail-open context for admin/core-adjacent surfaces, by exception type.
 
-    Integrity failure (or any builder error) degrades to mask ``0x01``
-    with ``integrity_failed=True`` instead of raising, so admin index,
-    changelists and single-order fulfilment stay reachable while
-    non-core operations (exports/bulk/staff) block. Direct KPI callers
-    should still use :func:`build_monthly_kpi_context` (raising).
+    - ``ComplianceIntegrityError`` -> ``INTEGRITY_ERROR``: convenience bits may
+      clear, RBAC (0x04) and every money path are preserved.
+    - ``MeteringRateUnavailable`` or any other builder error ->
+      ``CONFIG_ERROR``: **no downgrade** (last-known-good mask kept), no
+      breach, no integrity flag.
+
+    It never raises and never converts an error into a full lock. Direct KPI
+    callers still use :func:`build_monthly_kpi_context` (raising).
     """
     try:
         return build_monthly_kpi_context(period, now=now, _assert_integrity=True)
     except ComplianceIntegrityError:
-        pass
+        error_class = ERROR_INTEGRITY
+    except fx.MeteringRateUnavailable:
+        logger.warning("entitlement metering rate unavailable", exc_info=True)
+        error_class = ERROR_CONFIG
     except Exception:
-        logger.debug("safe entitlement context fell back", exc_info=True)
+        logger.warning(
+            "entitlement context error; classified as configuration", exc_info=True
+        )
+        error_class = ERROR_CONFIG
     try:
         context = build_monthly_kpi_context(period, now=now, _assert_integrity=False)
-        context.entitlement.feature_mask = FEATURE_CORE
-        context.entitlement.integrity_failed = True
+        if error_class == ERROR_INTEGRITY:
+            context.entitlement.feature_mask = DEGRADED_MASK
+            context.entitlement.integrity_failed = True
+            context.entitlement.error_class = ERROR_INTEGRITY
+        else:
+            # A broken environment is a warning to fix, not a downgrade.
+            context.entitlement.integrity_failed = False
+            context.entitlement.error_class = ERROR_CONFIG
+            context.entitlement.warning = True
+            context.entitlement.warnings.append(
+                "Configuration error; entitlement was not downgraded."
+            )
         return context
     except Exception:
-        logger.debug("degraded entitlement context fallback", exc_info=True)
-        parsed = _free_license()
+        logger.warning("degraded entitlement context fallback", exc_info=True)
+        parsed = _free_license(ERROR_CONFIG)
         entitlement = EntitlementContext(
             lic_id=parsed.lic_id,
             tier=parsed.tier,
-            status=STATUS_BREACH_FREE_CAP,
+            status=STATUS_COMPLIANT,
             breach_reasons=[],
-            feature_mask=FEATURE_CORE,
+            feature_mask=FEATURE_ALL,
             warning=True,
             near_cap=False,
             limits=dict(FREE_LIMITS),
             strict_privacy=False,
-            warnings=["Entitlement wiring integrity failed."],
-            integrity_failed=True,
+            warnings=[
+                "Entitlement context unavailable; running with the full "
+                "mask (configuration warning, no downgrade)."
+            ],
+            integrity_failed=False,
+            error_class=ERROR_CONFIG,
         )
         try:
             period_str = parse_period(period, now)[0]
@@ -2018,7 +2041,7 @@ def build_monthly_kpi_context_safe(period=None, *, now=None):
             exact_orders=0,
             deployment_id=get_deployment_id(),
             entitlement=entitlement,
-            active_nodes=1,
+            active_nodes=0,
         )
 
 

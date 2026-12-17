@@ -433,11 +433,17 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
             logger.debug("central entitlement guard context failed", exc_info=True)
             context = None
         if context is None:
+            # A failed context read is a CONFIGURATION problem, never an
+            # integrity downgrade: keep the full mask so RBAC and money paths
+            # are untouched, and let the banner carry the warning.
             from types import SimpleNamespace
 
             context = SimpleNamespace(
                 entitlement=SimpleNamespace(
-                    feature_mask=0x01, integrity_failed=True, status="EXPIRED"
+                    feature_mask=0x1F,
+                    integrity_failed=False,
+                    status="COMPLIANT",
+                    error_class="CONFIG_ERROR",
                 )
             )
         if request is not None:

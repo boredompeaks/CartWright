@@ -482,6 +482,7 @@ class HeartbeatTests(TestCase):
         self.assertFalse(NodeHeartbeat.objects.filter(pk=stale.pk).exists())
 
 
+@override_settings(DJANGO_ENV="production")
 class RestackS2APolicyTests(LicenseOverrideMixin, TestCase):
     """DRM policy: seats are humans, deployments are installations, the
     clock is monotonic, and 0x04 is never in a degrading mask."""
@@ -603,6 +604,7 @@ class RestackS2APolicyTests(LicenseOverrideMixin, TestCase):
         )
         with override_settings(LICENSE_PUBLIC_KEYS=keys, LICENSE_KEY=unknown):
             self.assertEqual(ent.parse_license().tier, "free")
+
     def test_stale_nodes_expire_from_count_and_sweep_prunes(self):
         ent.record_serving_heartbeat("fresh", role="web")
         stale = NodeHeartbeat.objects.create(
@@ -665,10 +667,11 @@ class TelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
 
     def test_payload_matches_contract_shape(self):
         with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
-            self.make_order("100.00")
+            # Completed orders are terminal: a delivered order counts once.
+            self.make_order("100.00", status="delivered")
             payload = ent.build_telemetry_payload()
         self.assertEqual(payload["schema_v"], 1)
-        self.assertEqual(payload["lic_id"], "free_bsl_community")
+        self.assertEqual(payload["lic_id"], "bsl-community-tier")
         self.assertRegex(payload["deployment_id"], r"^[0-9a-f]{64}$")
         self.assertRegex(payload["period"], r"^\d{4}-\d{2}$")
         self.assertEqual(payload["currency"], "INR")
@@ -715,7 +718,7 @@ class TelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
         self.assertGreater(row.next_attempt_at, timezone.now())
 
     def test_post_success_marks_sent_and_consumes_seat_notice(self):
-        notice = make_notice(lic_id="free_bsl_community", over_cap=True)
+        notice = make_notice(lic_id="bsl-community-tier", over_cap=True)
         sig = sign_seat_notice(PRIVATE, notice)
 
         def poster(url, payload, timeout=None):
@@ -1523,6 +1526,51 @@ class RestackS2BMeteringTests(TestCase):
         self.assertEqual(identity.breach_first_seen, {"GMV_EXCEEDED": stamp})
 
 
+class RestackS2CDPolicyTests(TestCase):
+    """DRM policy: errors are classified, never converted to a full lock."""
+
+    def _usd_order(self):
+        from django.contrib.auth import get_user_model
+
+        user = get_user_model().objects.create_user("cfg-buyer")
+        return Order.objects.create(
+            user=user,
+            full_name="Cfg Buyer",
+            phone="1",
+            address="a",
+            city="c",
+            state="s",
+            pincode="1",
+            total_amount=Decimal("10.00"),
+            currency="USD",
+            status="delivered",
+            fulfilment_status="fulfilled",
+        )
+
+    def test_missing_rate_is_a_config_error_not_a_downgrade(self):
+        from ops.models import CurrencyRate
+
+        CurrencyRate.objects.all().delete()
+        self._usd_order()
+        context = ent.build_monthly_kpi_context_safe()
+        self.assertEqual(context.entitlement.error_class, ent.ERROR_CONFIG)
+        self.assertEqual(context.entitlement.feature_mask, ent.FEATURE_ALL)
+        self.assertFalse(context.entitlement.integrity_failed)
+
+    def test_integrity_error_never_clears_rbac_or_money(self):
+        with mock.patch.object(
+            ent,
+            "assert_wiring_integrity",
+            side_effect=ent.ComplianceIntegrityError("wiring removed"),
+        ):
+            context = ent.build_monthly_kpi_context_safe()
+        self.assertEqual(context.entitlement.error_class, ent.ERROR_INTEGRITY)
+        self.assertTrue(context.entitlement.integrity_failed)
+        self.assertTrue(context.entitlement.feature_mask & 0x04, "RBAC preserved")
+        self.assertFalse(context.entitlement.feature_mask & 0x02)
+        self.assertFalse(context.entitlement.feature_mask & 0x08)
+
+
 class SeatNoticeTests(LicenseOverrideMixin, TestCase):
     def setUp(self):
         SeatOverageNotice.objects.all().delete()
@@ -1926,7 +1974,9 @@ class WiringCouplingTests(LicenseOverrideMixin, TestCase):
             with self.assertRaises(ent.ComplianceIntegrityError):
                 ent.build_monthly_kpi_context()
             safe = ent.build_monthly_kpi_context_safe()
-        self.assertEqual(safe.entitlement.feature_mask, 0x01)
+        self.assertEqual(safe.entitlement.feature_mask, ent.DEGRADED_MASK)
+        self.assertTrue(safe.entitlement.feature_mask & 0x04, "RBAC never clears")
         self.assertTrue(safe.entitlement.integrity_failed)
+        self.assertEqual(safe.entitlement.error_class, ent.ERROR_INTEGRITY)
         # The alarm clears once the wiring is back - never a silent no-op.
         self.assertEqual(ent.wiring_problems(), [])
