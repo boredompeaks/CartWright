@@ -1587,7 +1587,7 @@ def _identity_integrity_failed():
 CONSUMER_GUARD_SENTINELS = {
     "orders/admin.py": ("def export_csv", "FEATURE_EXPORTS", "throttle_pks"),
     "products/admin.py": ("def export_csv", "FEATURE_EXPORTS", "bulk_limit"),
-    "accounts/admin.py": ("_staff_management_locked", "def has_delete_permission"),
+    "accounts/admin.py": ("_new_enrollment_blocked", "def has_add_permission"),
     "common/admin.py": ("_entitlement_guard",),
     "ops/views.py": ("def compliance_snapshot", "get_monthly_kpi_summary"),
     "ops/services.py": ("def get_monthly_kpi_summary",),
@@ -1661,8 +1661,17 @@ def _guard_products_admin(tree):
 
 
 def _guard_accounts_admin(tree):
-    method = _ast_method(_ast_class(tree, "StoreUserAdmin"), "has_delete_permission")
-    return bool(method) and _ast_has_call(method, "_staff_management_locked")
+    klass = _ast_class(tree, "StoreUserAdmin")
+    add = _ast_method(klass, "has_add_permission")
+    delete = _ast_method(klass, "has_delete_permission")
+    return (
+        bool(add)
+        and _ast_has_call(add, "_new_enrollment_blocked")
+        and bool(delete)
+        # RBAC is never licence-gated: deleting a staff user must not
+        # consult an entitlement lock.
+        and not _ast_has_call(delete, "_staff_management_locked")
+    )
 
 
 def _guard_common_admin(tree):
@@ -1931,6 +1940,16 @@ def throttle_pks(context_or_mask, pks):
     if limit is None:
         return values, False
     return values[:limit], len(values) > limit
+
+
+def new_staff_enrollment_allowed(context_or_mask):
+    """Whether a NEW staff user may be created (its own narrow guard).
+
+    Deliberately NOT ``staff.manage``: existing staff keep every RBAC
+    operation in every licence state, while a degraded licence may pause only
+    the creation of new staff users.
+    """
+    return bool(_mask_of(context_or_mask) & CONVENIENCE_FEATURES)
 
 
 def payment_required_response(message="Payment Required"):
@@ -2223,6 +2242,11 @@ def _post_telemetry(payload, *, poster=None, url=None):
         # reason in last_error and the wiring check raises the alarm.
         logger.warning("refusing invalid or cleartext telemetry endpoint: %s", endpoint)
         return False, "invalid or cleartext telemetry endpoint refused", None
+    return _post_telemetry_secure(endpoint, payload, poster=poster)
+
+
+def _post_telemetry_secure(endpoint, payload, *, poster=None):
+    """The transport half of :func:`_post_telemetry` (endpoint already vetted)."""
     timeout = _telemetry_timeout_seconds()
     try:
         if poster is not None:

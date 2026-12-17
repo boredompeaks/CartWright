@@ -159,13 +159,23 @@ def _entitlement_mask(context):
     return int(mask or 0)
 
 
+# Capabilities that are never entitlement-gated, whatever a mask says.
+# Entitlement is subtractive UX: it never removes RBAC, and it never
+# substitutes ``is_staff`` for a real capability check.
+NEVER_ENTITLEMENT_GATED = frozenset({"staff.manage", "platform.configure"})
+
+
 def entitlement_allows_capability(capability, entitlement_context):
     """Whether a capability's non-core feature bit survives entitlement.
 
-    Core capabilities (no bit in ``CAPABILITY_FEATURE_BITS``) are always
-    allowed — existing staff keep logging in during a breach. Staff
-    management capabilities need bit 0x04.
+    RBAC/staff-management capabilities are ALWAYS allowed: existing staff
+    keep login, sessions, role and permission changes, deactivation and MFA
+    in every licence state. Core capabilities (no bit in
+    ``CAPABILITY_FEATURE_BITS``) are always allowed too; only a genuine
+    convenience capability may map to a degradable bit.
     """
+    if capability in NEVER_ENTITLEMENT_GATED:
+        return True
     bit = CAPABILITY_FEATURE_BITS.get(capability)
     if bit is None:
         return True
@@ -177,14 +187,10 @@ def user_may_assign_role(user, role, *, entitlement_context=None):
 
     The escalation guard: roles in ``ROLE_GRANT_CAPABILITY`` need their own
     capability, so an Admin can never promote above its tier. The superuser
-    bypass is preserved. When an entitlement context is supplied, staff
-    management additionally requires feature bit 0x04 (adding staff /
-    modifying permissions locks during a breach).
+    bypass is preserved. ``entitlement_context`` is accepted for call
+    compatibility and DELIBERATELY ignored: entitlement never gates RBAC.
     """
-    if entitlement_context is not None and not entitlement_allows_capability(
-        "staff.manage", entitlement_context
-    ):
-        return False
+    del entitlement_context
     required = ROLE_GRANT_CAPABILITY.get(role)
     if required is None:
         return True

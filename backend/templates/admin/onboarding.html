@@ -11,12 +11,11 @@
   hand-maintained list of either.
 </p>
 
-{% if staff_management_locked %}
+{% if new_staff_enrollment_locked %}
 <p>
-  <strong>Staff management is locked under the current licence</strong>
-  (status {{ entitlement.status }}, tier {{ entitlement.tier }}): adding
-  staff or modifying permissions needs a renewal or upgrade. Existing
-  staff accounts keep working.
+  <strong>New staff enrollment is paused under the current licence</strong>
+  (status {{ entitlement.status }}, tier {{ entitlement.tier }}):
+  {{ new_staff_enrollment_message }}
 </p>
 {% endif %}
 

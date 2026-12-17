@@ -321,6 +321,9 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         # directly POSTed name is refused.
         "issue_refund": "refunds.create",
     }
+    # Money movement is never licence-throttled: refund issuance/returns and
+    # every recorded/held refund stay fully available in every licence state.
+    entitlement_exempt_actions = frozenset({"issue_refund"})
     # Irreversible status change on a financial record, so it must be explicitly
     # confirmed.
     confirmation_required_actions = frozenset({"cancel_pending"})

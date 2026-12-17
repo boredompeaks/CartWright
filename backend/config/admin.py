@@ -21,6 +21,61 @@ from django.contrib.admin import AdminSite
 from django.contrib.admin.apps import AdminConfig
 
 
+def _entitlement_banner(request):
+    """Non-blocking licence banner context for every admin page.
+
+    Never raises and never blocks: a failed read is a configuration
+    warning with the full mask, not a downgrade. Storefront/checkout never
+    render admin templates, so they never see it.
+    """
+    try:
+        from ops import entitlement as ent
+
+        cached = getattr(request, "_entitlement_safe_context", None)
+        if cached is not None:
+            entitlement = getattr(cached, "entitlement", cached)
+        else:
+            context = ent.build_monthly_kpi_context_safe()
+            entitlement = context.entitlement
+            request._entitlement_safe_context = context
+        error_class = getattr(entitlement, "error_class", ent.ERROR_COMPLIANT)
+        parsed = ent.parse_license()
+        exp = parsed.exp
+        now = ent._effective_now()
+        grace_days = None
+        if exp is not None and error_class in (
+            ent.ERROR_EXPIRED,
+            ent.ERROR_OVER_LIMIT_FREE,
+            ent.ERROR_OVER_SEAT_COMMERCIAL,
+        ):
+            from datetime import datetime, timedelta
+
+            grace_end = datetime.fromtimestamp(exp, tz=now.tzinfo) + timedelta(
+                days=ent.RENEWAL_GRACE_DAYS
+            )
+            grace_days = max(0, (grace_end - now).days)
+        kind = "info"
+        if error_class == ent.ERROR_CONFIG:
+            kind = "config"
+        elif error_class == ent.ERROR_INTEGRITY:
+            kind = "integrity"
+        mask = int(getattr(entitlement, "feature_mask", ent.FEATURE_ALL) or 0)
+        return {
+            "tier": entitlement.tier,
+            "lic_id": entitlement.lic_id,
+            "status": entitlement.status,
+            "error_class": error_class,
+            "expires_at": exp,
+            "grace_days": grace_days,
+            "breach": ", ".join(entitlement.breach_reasons),
+            "kind": kind,
+            "degraded": not bool(mask & ent.CONVENIENCE_FEATURES),
+            "warning": bool(entitlement.warning),
+        }
+    except Exception:
+        return None
+
+
 class MFAAdminSite(AdminSite):
     @property
     def login_form(self):
@@ -33,6 +88,18 @@ class MFAAdminSite(AdminSite):
     def each_context(self, request):
         context = super().each_context(request)
         context["mfa_enroll_url"] = settings.MFA_ENROLL_URL
+        # RequestFactory callers (admin method tests) have no session: the
+        # banner must never turn a context build into a 500.
+        session = getattr(request, "session", None)
+        query = getattr(request, "GET", {})
+        if session is not None and query.get("dismiss_entitlement_banner"):
+            session["entitlement_banner_dismissed"] = True
+        dismissed = bool(
+            session is not None and session.get("entitlement_banner_dismissed")
+        )
+        context["entitlement_banner"] = (
+            None if dismissed else _entitlement_banner(request)
+        )
         return context
 
     def login(self, request, extra_context=None):

@@ -11,11 +11,15 @@ from django.shortcuts import render
 from django.urls import NoReverseMatch, reverse
 
 from .permissions import (
-    entitlement_allows_capability,
     get_user_roles,
     user_has_capability,
 )
 from .roles import CAPABILITY_ROLES, STAFF_ROLES
+
+NEW_STAFF_ENROLLMENT_MESSAGE = (
+    "New staff enrollment is paused while this deployment is over its "
+    "license limits. Existing staff keep every role and permission operation."
+)
 
 
 def staff_only(view):
@@ -134,7 +138,11 @@ def onboarding(request):
     tampered) deployment sees staff management locked (0x04) instead of
     silently offering it — without 500ing the RBAC page.
     """
-    from ops.entitlement import build_monthly_kpi_context_safe, record_serving_heartbeat
+    from ops.entitlement import (
+        build_monthly_kpi_context_safe,
+        new_staff_enrollment_allowed,
+        record_serving_heartbeat,
+    )
 
     record_serving_heartbeat()
     kpi_context = build_monthly_kpi_context_safe()
@@ -159,8 +167,13 @@ def onboarding(request):
             "is_superuser": request.user.is_superuser,
             "kpi_context": kpi_context,
             "entitlement": kpi_context.entitlement,
-            "staff_management_locked": not entitlement_allows_capability(
-                "staff.manage", kpi_context.entitlement
+            # Existing staff keep every RBAC operation in every state.
+            "staff_management_locked": False,
+            # A NEW staff enrollment is the one narrow thing a degraded
+            # licence may pause, with its own message (never staff.manage).
+            "new_staff_enrollment_locked": not new_staff_enrollment_allowed(
+                kpi_context.entitlement
             ),
+            "new_staff_enrollment_message": NEW_STAFF_ENROLLMENT_MESSAGE,
         },
     )

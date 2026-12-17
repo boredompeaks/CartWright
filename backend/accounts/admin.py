@@ -280,33 +280,42 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         return self._entitlement_context_safe(request)
 
     def _staff_management_locked(self, request):
-        """True when entitlement bit 0x04 is cleared (breach/expiry/tamper)."""
-        mask = self._entitlement_mask(self._entitlement_context_safe(request))
-        bit = self._entitlement_bit("STAFF_MANAGEMENT", FEATURE_STAFF_MANAGEMENT)
-        return not mask & bit
+        """RBAC is never entitlement-gated, so this is always False.
+
+        Kept as the named seam for existing callers and templates; the
+        entitlement mask never removes staff management.
+        """
+        return False
+
+    def _new_enrollment_blocked(self, request):
+        """The one narrow licence guard: CREATING a new staff user.
+
+        It is its own predicate with its own message and never denies
+        ``staff.manage``: existing staff keep login, sessions, role and
+        permission changes, deactivation and MFA in every licence state.
+        """
+        from ops.entitlement import new_staff_enrollment_allowed
+
+        return not new_staff_enrollment_allowed(
+            self._entitlement_context_safe(request)
+        )
 
     def has_add_permission(self, request):
-        # Adding staff is staff management: locked when 0x04 is cleared,
-        # while existing staff keep logging in (login is never gated).
         if not super().has_add_permission(request):
             return False
-        return not self._staff_management_locked(request)
+        return not self._new_enrollment_blocked(request)
 
     def has_delete_permission(self, request, obj=None):
-        # Deleting staff (single delete and delete_selected alike) is
-        # staff management: locked when 0x04 is cleared.
-        if not super().has_delete_permission(request, obj):
-            return False
-        return not self._staff_management_locked(request)
+        # Deleting a staff user is an RBAC operation: never licence-gated.
+        return super().has_delete_permission(request, obj)
 
     def get_fieldsets(self, request, obj=None):
         fieldsets = super().get_fieldsets(request, obj)
         # Least privilege: the roles section exists only for staff.manage holders
         # on staff users; rebuild the tuple, never mutate class state.
-        # Entitlement lock (0x04 cleared) hides it even from holders.
-        if obj is not None and (
-            not (self._map_grants(request, "change") and obj.is_staff)
-            or self._staff_management_locked(request)
+        # Entitlement never hides it: RBAC is not licence-gated.
+        if obj is not None and not (
+            self._map_grants(request, "change") and obj.is_staff
         ):
             return tuple(
                 (
