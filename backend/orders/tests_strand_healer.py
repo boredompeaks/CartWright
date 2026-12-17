@@ -686,6 +686,7 @@ class StrandHealerLocalEvidenceTests(WebhookTestCase):
         summary = heal_stranded_captures()
 
         self.assertEqual((summary.sold, summary.local_events), (1, 1))
+        self.assertEqual(client.payment.fetch.call_args.args[0], "pay_BOUND1")
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "captured")
         product.refresh_from_db()
