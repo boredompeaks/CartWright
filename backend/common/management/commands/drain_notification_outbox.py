@@ -116,10 +116,19 @@ class Command(BaseCommand):
         if not options.get("status_only"):
             # Issue #110 R2: replay durable intents first so a failed enqueue
             # at a money site lands in the outbox before this pass sends.
-            notifications.replay_pending_notification_intents(
-                batch_size=options["batch_size"]
-            )
-            result = notifications.drain_notifications(batch_size=options["batch_size"])
+            # The post-drain hooks run in a finally: a failing drain is exactly
+            # when its backlog/degraded alert matters, and each hook is
+            # isolated by common.notifications.run_post_drain_hooks. This is
+            # the one tick both beat and a cron deployment execute.
+            try:
+                notifications.replay_pending_notification_intents(
+                    batch_size=options["batch_size"]
+                )
+                result = notifications.drain_notifications(
+                    batch_size=options["batch_size"]
+                )
+            finally:
+                notifications.run_post_drain_hooks()
 
         if options.get("verbosity", 1) >= 1:
             self.stdout.write(

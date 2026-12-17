@@ -13,6 +13,7 @@ from common import notifications
 from common.models import AuditEvent, NotificationIntent, NotificationOutbox
 from common.testing import ApiTestCase, extract_link_params
 from ops import alerts
+from ops import services as ops_services
 from ops import views as ops_views
 from ops.services import check_stock_alerts
 
@@ -320,6 +321,56 @@ class HealthProbeAlertTests(ApiTestCase):
 
 
 @tag("alerts")
+class IntegrationHealthAlertTests(ApiTestCase):
+    def setUp(self):
+        mail.outbox.clear()
+
+    def tearDown(self):
+        mail.outbox.clear()
+
+    @staticmethod
+    def _degraded():
+        return {
+            "status": "degraded",
+            "checks": {"database": False, "media_writable": True},
+            "pending_orders": None,
+            "carts": None,
+            "low_stock": 0,
+            "out_of_stock": 0,
+            "low_stock_threshold": 5,
+            "stock_alert_checked": False,
+        }
+
+    def test_degraded_health_alerts_from_the_worker_tick(self):
+        with isolated_alert_cache(ALERT_RECIPIENTS="staff@x.com"):
+            _clear_cooldowns()
+            with mock.patch.object(
+                ops_services, "get_health", return_value=self._degraded()
+            ):
+                self.assertTrue(ops_services.check_integration_health())
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].subject, "Integration outage alert")
+        self.assertIn("degraded", mail.outbox[0].body)
+
+    def test_healthy_health_is_silent_on_the_worker_tick(self):
+        healthy = {
+            "status": "ok",
+            "checks": {"database": True},
+            "pending_orders": 0,
+            "carts": 0,
+            "low_stock": 0,
+            "out_of_stock": 0,
+            "low_stock_threshold": 5,
+            "stock_alert_checked": False,
+        }
+        with isolated_alert_cache(ALERT_RECIPIENTS="staff@x.com"):
+            _clear_cooldowns()
+            with mock.patch.object(ops_services, "get_health", return_value=healthy):
+                self.assertFalse(ops_services.check_integration_health())
+        self.assertEqual(len(mail.outbox), 0)
+
+
+@tag("alerts")
 class NotificationBacklogAlertTests(ApiTestCase):
     def setUp(self):
         mail.outbox.clear()
@@ -345,11 +396,12 @@ class NotificationBacklogAlertTests(ApiTestCase):
         due_seconds_ago=0,
         expires_in=3600,
         tag="row",
+        payload=None,
     ):
         return NotificationOutbox.objects.create(
             event_type="order.paid",
             dedup_key=f"backlog-{tag}-{timezone.now().isoformat()}",
-            payload={},
+            payload=payload or {},
             status=status,
             next_attempt_at=self.now - timedelta(seconds=due_seconds_ago),
             expires_at=self.now + timedelta(seconds=expires_in),
@@ -443,6 +495,22 @@ class NotificationBacklogAlertTests(ApiTestCase):
         self.assertIn("Expired undelivered outbox rows: 1", mail.outbox[0].body)
         self.assertIn(f"outbox pk={row.pk}", mail.outbox[0].body)
 
+    def test_lines_are_bounded_and_never_carry_the_payload(self):
+        for i in range(25):
+            self._outbox(
+                due_seconds_ago=301,
+                tag=f"bounded-{i}",
+                payload={"secret_token": f"token-{i}"},
+            )
+        self.assertTrue(alerts.check_notification_backlog(now=self.now))
+        body = mail.outbox[0].body
+        self.assertIn("Stale claimable outbox rows: 25", body)
+        self.assertEqual(
+            body.count("- outbox pk="), alerts.NOTIFICATION_BACKLOG_LINE_LIMIT
+        )
+        self.assertNotIn("secret_token", body)
+        self.assertNotIn("token-", body)
+
     def test_dead_rows_are_summarized(self):
         dead_outbox = self._outbox(
             status=NotificationOutbox.Status.DEAD, tag="dead-outbox"
@@ -496,7 +564,9 @@ class PurgeNotificationBacklogTests(ApiTestCase):
         self.assertEqual(mail.outbox[0].subject, "Notification backlog alert")
         self.assertIn("retention purge deleted 1", mail.outbox[0].body)
         self.assertIn(f"outbox pk={row.pk}", mail.outbox[0].body)
-        self.assertIn("deleted 1 expired undelivered", "\n".join(logs.output))
+        log_output = "\n".join(logs.output)
+        self.assertIn("deleting 1 expired undelivered", log_output)
+        self.assertIn(f"pk={row.pk}", log_output)
 
     def test_purge_of_an_expired_sent_row_is_quiet(self):
         row = self._expired(NotificationOutbox.Status.SENT, "sent")
@@ -504,6 +574,20 @@ class PurgeNotificationBacklogTests(ApiTestCase):
             call_command("purge_notification_outbox", verbosity=0)
         self.assertFalse(NotificationOutbox.objects.filter(pk=row.pk).exists())
         self.assertEqual(len(mail.outbox), 0)
+
+    def test_the_evidence_is_logged_before_a_crashing_delete(self):
+        from django.db.models.query import QuerySet
+
+        row = self._expired(NotificationOutbox.Status.PENDING, "crash")
+        with mock.patch.object(QuerySet, "delete", side_effect=RuntimeError("crash")):
+            with self.assertLogs(self.LOGGER, level="ERROR") as logs:
+                with self.assertRaises(RuntimeError):
+                    call_command("purge_notification_outbox", verbosity=0)
+        output = "\n".join(logs.output)
+        self.assertIn("deleting 1 expired undelivered", output)
+        self.assertIn(f"pk={row.pk}", output)
+        # The atomic delete rolled back; the row is still there for the operator.
+        self.assertTrue(NotificationOutbox.objects.filter(pk=row.pk).exists())
 
 
 @tag("alerts")

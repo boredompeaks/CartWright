@@ -193,27 +193,62 @@ class TaskInvokesCommandTests(SimpleTestCase):
                 tasks.drain_notification_outbox()
 
 
-class DrainTaskBacklogAlertTests(SimpleTestCase):
-    def test_the_drain_task_checks_the_backlog_after_draining(self):
-        # S3: the worker tick is the alert surface now that /health/ is
-        # side-effect-free; the recorded-capture drain is the precedent.
-        order = []
+class PostDrainHookTests(SimpleTestCase):
+    def test_the_drain_command_runs_the_post_drain_hooks(self):
+        # S3: the command is the one tick beat and a cron deployment share, so
+        # the alert surface lives here rather than in the Celery task.
+        with mock.patch.object(notifications, "replay_pending_notification_intents"):
+            with mock.patch.object(notifications, "drain_notifications"):
+                with mock.patch.object(notifications, "run_post_drain_hooks") as hooks:
+                    call_command("drain_notification_outbox", verbosity=0)
+        hooks.assert_called_once_with()
 
-        def drain(*args, **kwargs):
-            order.append("drain")
+    def test_status_only_runs_no_post_drain_hooks(self):
+        with mock.patch.object(notifications, "run_post_drain_hooks") as hooks:
+            call_command("drain_notification_outbox", "--status-only", verbosity=0)
+        hooks.assert_not_called()
 
-        def check():
-            order.append("check")
-            return False
-
-        with mock.patch.object(tasks, "call_command", side_effect=drain) as command:
+    def test_hooks_run_even_when_the_drain_raises(self):
+        # A failing drain is exactly when the backlog/degraded alert matters;
+        # each hook isolates its own failure inside run_post_drain_hooks.
+        with mock.patch.object(notifications, "replay_pending_notification_intents"):
             with mock.patch.object(
-                alerts, "check_notification_backlog", side_effect=check
-            ) as check_mock:
-                tasks.drain_notification_outbox()
-        command.assert_called_once_with("drain_notification_outbox", verbosity=0)
-        check_mock.assert_called_once_with()
-        self.assertEqual(order, ["drain", "check"])
+                notifications,
+                "drain_notifications",
+                side_effect=RuntimeError("db gone"),
+            ):
+                with mock.patch.object(notifications, "run_post_drain_hooks") as hooks:
+                    with self.assertRaises(RuntimeError):
+                        call_command("drain_notification_outbox", verbosity=0)
+        hooks.assert_called_once_with()
+
+    def test_one_hook_failure_does_not_stop_the_next_hook(self):
+        calls = []
+
+        def bad():
+            calls.append("bad")
+            raise RuntimeError("hook down")
+
+        def good():
+            calls.append("good")
+
+        with mock.patch.object(notifications, "_POST_DRAIN_HOOKS", [bad, good]):
+            with self.assertLogs("common.notifications", level="ERROR"):
+                notifications.run_post_drain_hooks()
+        self.assertEqual(calls, ["bad", "good"])
+
+    def test_ops_registers_the_backlog_and_general_health_hooks(self):
+        from ops import (
+            checks,  # noqa: F401  (import is the registration)
+            services,
+        )
+
+        self.assertIn(
+            alerts.check_notification_backlog, notifications._POST_DRAIN_HOOKS
+        )
+        self.assertIn(
+            services.check_integration_health, notifications._POST_DRAIN_HOOKS
+        )
 
 
 class EagerDispatchTests(SimpleTestCase):

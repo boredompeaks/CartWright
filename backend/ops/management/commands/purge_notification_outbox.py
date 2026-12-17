@@ -8,6 +8,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.management.base import BaseCommand
+from django.db import transaction
 from django.utils import timezone
 
 from common.models import (
@@ -81,9 +82,11 @@ class Command(BaseCommand):
             intent_doomed = spent_intents.count()
         else:
             # Rows past expiry that never reached a terminal delivery state are
-            # deleted here without ever being marked DEAD; summarize them loudly
-            # (log + one alert mail) before the delete, because afterwards the
-            # only evidence is gone (#110 R4 alert half).
+            # deleted here without ever being marked DEAD. Log the exact count
+            # and concrete ids BEFORE the delete: a crash between the delete and
+            # any later summary would otherwise leave no evidence at all
+            # (#110 R4 alert half). The two deletes share one transaction so a
+            # mid-way failure cannot leave a half-purged queue.
             undelivered = spent.filter(
                 status__in=(
                     NotificationOutbox.Status.PENDING,
@@ -99,17 +102,20 @@ class Command(BaseCommand):
                     "pk", "event_type", "status", "expires_at"
                 )[: alerts.NOTIFICATION_BACKLOG_LINE_LIMIT]
             ]
-            # The deletes are single statements and need no atomic block:
-            # the predicates are re-evaluated in the database.
-            doomed, _ = spent.delete()
-            intent_doomed, _ = spent_intents.delete()
             if undelivered_count:
                 logger.error(
-                    "purge_notification_outbox: deleted %d expired undelivered "
-                    "notification outbox row(s) at or before %s",
+                    "purge_notification_outbox: deleting %d expired undelivered "
+                    "notification outbox row(s) at or before %s (first %d listed): "
+                    "%s",
                     undelivered_count,
                     cutoff.isoformat(),
+                    len(undelivered_lines),
+                    "; ".join(line.removeprefix("- ") for line in undelivered_lines),
                 )
+            with transaction.atomic():
+                doomed, _ = spent.delete()
+                intent_doomed, _ = spent_intents.delete()
+            if undelivered_count:
                 alerts.notify_notification_backlog(
                     purged_undelivered=undelivered_count,
                     purged_lines=undelivered_lines,

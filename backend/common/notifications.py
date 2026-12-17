@@ -1143,6 +1143,28 @@ def register_dead_letter_hook(hook):
     return hook
 
 
+# Post-drain hooks: the worker-driven alert surface for the drain tick. The
+# drain command (the beat task and a cron deployment run the same one) calls
+# them after its pass; ops registers its checks at the same boot seam as the
+# dead-letter hook, so common still never imports ops.
+_POST_DRAIN_HOOKS: list[Callable[[], object]] = []
+
+
+def register_post_drain_hook(hook: Callable[[], object]) -> Callable[[], object]:
+    """Register ``hook()`` to run after every non-status drain pass."""
+    _POST_DRAIN_HOOKS.append(hook)
+    return hook
+
+
+def run_post_drain_hooks():
+    """Run every registered post-drain hook, isolating one failure from the rest."""
+    for hook in tuple(_POST_DRAIN_HOOKS):
+        try:
+            hook()
+        except Exception:
+            logger.exception("post-drain hook %r failed", hook)
+
+
 def _alert_dead_letter(pk, event_type, attempts, reason):
     """Dispatch the admin alert for one row that has just been dead-lettered.
 
