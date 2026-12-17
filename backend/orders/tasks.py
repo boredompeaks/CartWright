@@ -10,6 +10,8 @@ from django.core.management import call_command
 
 from ops import alerts
 
+from .held_refund_worker import execute_held_capture_refund
+
 _VERBOSITY = 0
 
 
@@ -34,8 +36,6 @@ def drain_recorded_refunds():
 @shared_task(name="orders.tasks.issue_held_capture_refund")
 def issue_held_capture_refund(order_pk, gateway_payment_id):
     """Settle one reserved held-capture auto-refund intent (worker side)."""
-    from .held_auto_refund import execute_held_capture_refund
-
     execute_held_capture_refund(order_pk, gateway_payment_id)
 
 

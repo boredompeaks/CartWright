@@ -28,11 +28,11 @@ from orders import lifecycle
 from orders import tasks as held_tasks
 from orders.held_auto_refund import (
     auto_refund_held_capture,
-    execute_held_capture_refund,
     reconcile_held_capture_refunds,
     reconcile_held_intent,
     register,
 )
+from orders.held_refund_worker import execute_held_capture_refund
 from orders.lifecycle import LifecycleEvent
 from orders.models import Order, PaymentEvent, Refund
 from orders.provider import (
@@ -1001,7 +1001,7 @@ class HeldAutoRefundTests(WebhookTestCase):
     def test_narrowing_skips_a_failed_row_with_another_failure_code(self):
         # Only a definitive provider refusal is safe to resize.
         from common.models import AuditEvent
-        from orders import held_auto_refund
+        from orders.held_refund_worker import _narrow_refused_intent
 
         order, _client_mock = self._stock_held_via_verify(flag=False)
         Refund.objects.create(
@@ -1022,7 +1022,7 @@ class HeldAutoRefundTests(WebhookTestCase):
             idempotency_key=f"held-capture-{order.pk}-pay_TEST9",
         )
 
-        held_auto_refund._narrow_refused_intent(refund.pk, order.pk, "pay_TEST9")
+        _narrow_refused_intent(refund.pk, order.pk, "pay_TEST9")
 
         refund.refresh_from_db()
         self.assertEqual(refund.amount, Decimal("1200.50"))
