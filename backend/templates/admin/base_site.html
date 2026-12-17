@@ -29,9 +29,9 @@ anonymous callers get no box, so the login page is unchanged.{% endcomment %}
       {% elif entitlement_banner.degraded %}
         <span>· Convenience features are limited; commerce, refunds and staff management are unaffected.</span>
       {% endif %}
-      <form method="post" action="" style="display:inline">
+      <form method="post" action="{% url 'dismiss-entitlement-banner' %}" style="display:inline">
         {% csrf_token %}
-        <input type="hidden" name="dismiss_entitlement_banner" value="1">
+        <input type="hidden" name="next" value="{{ request.get_full_path }}">
         <button type="submit" style="border:0;background:none;text-decoration:underline;cursor:pointer">Dismiss</button>
       </form>
     </div>

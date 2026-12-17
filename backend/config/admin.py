@@ -19,6 +19,32 @@ feature is untouched.
 from django.conf import settings
 from django.contrib.admin import AdminSite
 from django.contrib.admin.apps import AdminConfig
+from django.contrib.admin.views.decorators import staff_member_required
+from django.shortcuts import redirect
+from django.urls import reverse
+from django.utils.http import url_has_allowed_host_and_scheme
+from django.views.decorators.http import require_POST
+
+
+@staff_member_required
+@require_POST
+def dismiss_entitlement_banner(request):
+    """Dismiss the admin banner for this session only.
+
+    A dedicated endpoint: the banner sits on every admin page, so posting
+    it to the current URL would let a Dismiss click confirm whatever
+    mutation view is open (a delete confirmation, for example). The return
+    target is a validated local URL.
+    """
+    request.session["entitlement_banner_dismissed"] = True
+    target = request.POST.get("next") or ""
+    if not url_has_allowed_host_and_scheme(
+        target,
+        allowed_hosts={request.get_host()},
+        require_https=request.is_secure(),
+    ):
+        target = reverse("admin:index")
+    return redirect(target)
 
 
 def _entitlement_banner(request):
@@ -91,15 +117,6 @@ class MFAAdminSite(AdminSite):
         # RequestFactory callers (admin method tests) have no session: the
         # banner must never turn a context build into a 500.
         session = getattr(request, "session", None)
-        # Dismissal is a deliberate, same-site POST (the banner form carries
-        # the CSRF token). A cross-site GET must never hide the banner or a
-        # later integrity alert for the session.
-        if (
-            session is not None
-            and request.method == "POST"
-            and request.POST.get("dismiss_entitlement_banner")
-        ):
-            session["entitlement_banner_dismissed"] = True
         dismissed = bool(
             session is not None and session.get("entitlement_banner_dismissed")
         )

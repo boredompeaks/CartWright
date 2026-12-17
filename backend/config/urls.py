@@ -13,6 +13,7 @@ from drf_spectacular.views import (
 from common.admin_search import global_search
 from common.onboarding import onboarding
 from common.saved_filters import delete_saved_filter, save_saved_filter
+from config.admin import dismiss_entitlement_banner
 from ops.views import (
     api_settings,
     audit_log,
@@ -140,6 +141,11 @@ urlpatterns = [
         "api/admin/inventory/adjustments/",
         inventory_adjust,
         name="admin-inventory-adjust",
+    ),
+    path(
+        "admin/dismiss-entitlement-banner/",
+        dismiss_entitlement_banner,
+        name="dismiss-entitlement-banner",
     ),
     path("admin/", admin.site.urls),
     path("health/", health, name="health"),

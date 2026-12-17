@@ -3435,9 +3435,43 @@ class AdminLicenseBannerTests(LicenseOverrideMixin, TestCase):
         self.client.get("/admin/?dismiss_entitlement_banner=1")
         response = self.client.get("/admin/")
         self.assertContains(response, 'id="entitlement-banner"')
-        self.client.post("/admin/", {"dismiss_entitlement_banner": "1"})
+        from django.urls import reverse
+
+        self.client.post(reverse("dismiss-entitlement-banner"))
         response = self.client.get("/admin/")
         self.assertNotContains(response, 'id="entitlement-banner"')
+
+    def test_banner_dismissal_from_a_delete_preview_never_deletes(self):
+        from django.urls import reverse
+
+        self.client.force_login(self.staff)
+        product = Product.objects.create(
+            name="Banner Delete Target",
+            price=Decimal("10.00"),
+            size=50,
+            stock=1,
+            category="Floral",
+        )
+        delete_url = reverse("admin:products_product_delete", args=[product.pk])
+        preview = self.client.get(delete_url)
+        self.assertEqual(preview.status_code, 200)
+        # The form targets the dismissal endpoint, never the page it sits
+        # on: a nonempty POST to the delete view is a confirmation.
+        dismiss_url = reverse("dismiss-entitlement-banner")
+        self.assertContains(preview, f'action="{dismiss_url}"')
+        response = self.client.post(dismiss_url, {"next": delete_url})
+        self.assertRedirects(response, delete_url)
+        self.assertTrue(Product.objects.filter(pk=product.pk).exists())
+        self.assertNotContains(self.client.get("/admin/"), 'id="entitlement-banner"')
+
+    def test_dismissal_endpoint_is_post_only_and_stays_local(self):
+        from django.urls import reverse
+
+        self.client.force_login(self.staff)
+        url = reverse("dismiss-entitlement-banner")
+        self.assertEqual(self.client.get(url).status_code, 405)
+        response = self.client.post(url, {"next": "https://evil.example/"})
+        self.assertRedirects(response, "/admin/")
 
     def test_integrity_wording_differs_from_config(self):
         self.client.force_login(self.staff)
