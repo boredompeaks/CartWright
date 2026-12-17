@@ -1017,6 +1017,36 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(intent.amount, Decimal("1200.50"))
         self.assertEqual(CountingAdapter.create_calls(), [])
 
+    def test_narrowing_proceeds_past_an_expired_reservation_with_attempt_evidence(self):
+        # Attempt evidence only defers while reserved_until is NULL: a lapsed
+        # reservation is the sweep's to settle, not this retry's to wait on.
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("200.00"),
+            reason="Early partial",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_EARLYPART2",
+        )
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="Expired attempt",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=timezone.now() - timedelta(minutes=1),
+            gateway_attempted_at=timezone.now() - timedelta(minutes=2),
+            idempotency_key="expired-attempt-evidence",
+        )
+        intent = self._refused_held_intent(order)
+
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            self._drain(order.pk)
+
+        intent.refresh_from_db()
+        self.assertEqual(intent.amount, Decimal("1000.50"))
+
     def test_narrowing_claim_horizon_is_exactly_the_claim_lease(self):
         # The legacy-NULL fallback horizon is 2*timeout+60s: a row half a
         # second past it is not competing, while a horizon one second longer
