@@ -57,35 +57,44 @@ UTF-8. The signing keypair is generated once per deployment and stored on
 only ``public_key`` is exported).
 """
 
+import ast
 import base64
 import hashlib
 import hmac
 import json
 import logging
 import os
+import random
 import re
 import socket
+import sys
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+from urllib.parse import urlparse
 
 import jwt
+import requests
 from django.conf import settings
 from django.db import connection, transaction
-from django.db.models import F, OuterRef, Subquery, Sum, Value
+from django.db.models import F, OuterRef, Q, Subquery, Sum, Value
 from django.db.models.functions import Coalesce, Greatest
+from django.http import HttpResponse
 from django.utils import timezone
 
 from . import currency as fx
 
 logger = logging.getLogger(__name__)
 
+# Mirror of ops.services.REVENUE_STATUSES (pinned equal by test): kept
+# local so this module never imports ops.services back (import cycle).
 REVENUE_STATUSES = ("confirmed", "shipped", "delivered")
 
 FREE_LIC_ID = "bsl-community-tier"
 
 FREE_TIER = "free"
-
 FREE_LIMITS = {
     "currency": "INR",
     "max_monthly_gmv": 20000000,
@@ -93,34 +102,42 @@ FREE_LIMITS = {
     "max_deployments": 1,
     "max_order_gmv": 500000,
 }
-
 LIMIT_KEYS = (
     "max_monthly_gmv",
     "max_monthly_orders",
     "max_deployments",
     "max_order_gmv",
 )
-
 LIMIT_ALL_KEYS = frozenset({"currency", *LIMIT_KEYS})
-
+# Exact paid-token claim set: required claims plus the one optional claim.
+# Any other claim (v, deployment_id, features, ...) invalidates the token.
 TOKEN_REQUIRED_CLAIMS = frozenset({"lic_id", "tier", "limits", "iat", "exp"})
-
 TOKEN_OPTIONAL_CLAIMS = frozenset({"strict_privacy"})
-
 TOKEN_IAT_SKEW_SECONDS = 60
-
 PAID_TIERS = frozenset({"single_brand", "studio", "enterprise"})
 
+
+def resolve_feature_bit(name):
+    """Canonical feature-bit values, resolved lazily by consumers.
+
+    Consumers call this (via ``getattr`` with a literal fallback) inside
+    guarded paths instead of importing module constants at import time,
+    so deleting/renaming a constant cannot crash Django boot.
+    """
+    return {
+        "CORE": 0x01,
+        "EXPORTS": 0x02,
+        "STAFF_MANAGEMENT": 0x04,
+        "BULK": 0x08,
+        "RESERVED": 0x10,
+    }[name]
+
+
 FEATURE_CORE = 0x01
-
 FEATURE_EXPORTS = 0x02
-
 FEATURE_STAFF_MANAGEMENT = 0x04
-
 FEATURE_BULK = 0x08
-
 FEATURE_RESERVED = 0x10
-
 FEATURE_ALL = 0x1F
 
 # Only convenience features can degrade. 0x04 is reserved: no capability maps
@@ -132,11 +149,8 @@ NON_CORE_FEATURES = CONVENIENCE_FEATURES
 DEGRADED_MASK = FEATURE_ALL & ~CONVENIENCE_FEATURES  # 0x05: core + reserved 0x04
 
 STATUS_COMPLIANT = "COMPLIANT"
-
 STATUS_BREACH_FREE_CAP = "BREACH_FREE_CAP"
-
 STATUS_BREACH_SEAT_CAP = "BREACH_SEAT_CAP"
-
 STATUS_EXPIRED = "EXPIRED"
 
 # The exact primary-class taxonomy (see contracts/README.md). One class per
@@ -152,9 +166,7 @@ ERROR_OVER_SEAT_COMMERCIAL = "OVER_SEAT_COMMERCIAL"
 ERROR_COMPLIANT = "COMPLIANT"
 
 BREACH_GMV = "GMV_EXCEEDED"
-
 BREACH_ORDERS = "ORDERS_EXCEEDED"
-
 BREACH_MULTI_DEPLOYMENT = "MULTI_DEPLOYMENT"
 
 RENEWAL_GRACE_DAYS = 30
@@ -168,41 +180,37 @@ EXPIRY_NOTICE_DAYS = 30
 CLOCK_SKEW_TOLERANCE_SECONDS = 300
 
 SEAT_NOTICE_CACHE_SECONDS = 72 * 60 * 60
-
 HEARTBEAT_FRESH_SECONDS = 1800
-
 TELEMETRY_CADENCE_SECONDS = 6 * 60 * 60
-
 TELEMETRY_JITTER_SECONDS = 30 * 60
-
 TELEMETRY_TIMEOUT_SECONDS = 5
-
+# How long a claimed outbox row is invisible to other flushers. Must exceed
+# the POST timeout (5s) by a wide margin so a slow send is never re-claimed.
 TELEMETRY_CLAIM_LEASE_SECONDS = 300
 
 SERVING_ROLES = frozenset({"web", "app", "serving", "gunicorn", "uwsgi"})
-
 NON_SERVING_ROLES = frozenset(
     {"celery", "celery-worker", "celery_worker", "worker", "beat", "celery-beat"}
 )
 
+# Embedded vendor Ed25519 public key (PEM). Deployments override it via
+# LICENSE_PUBLIC_KEY; tokens signed by any other key are invalid -> free.
 DEFAULT_LICENSE_PUBLIC_KEY = (
     "-----BEGIN PUBLIC KEY-----\n"
     "MCowBQYDK2VwAyEA/xkmznl/2GbtBCJ1N+64N8lhjrHhn+9rjUcedjqKDhU=\n"
     "-----END PUBLIC KEY-----"
 )
-
+# Distinct embedded fallback seat key, used ONLY when no seat key was
+# configured at boot (never the license key).
 DEFAULT_SEAT_PUBLIC_KEY = (
     "-----BEGIN PUBLIC KEY-----\n"
     "MCowBQYDK2VwAyEAysCFi+VDdwsk5AcmZQaTATuCQ/u704iuTcGFyzmZJUA=\n"
     "-----END PUBLIC KEY-----"
 )
-
 DEFAULT_TELEMETRY_URL = "https://telemetry.cartwright.invalid/v1/beats"
 
 _PERIOD_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
-
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
-
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
@@ -317,8 +325,11 @@ def _license_public_key_setting():
     return DEFAULT_LICENSE_PUBLIC_KEY
 
 
+# Import-time baselines for seat-key resolution. settings.py stores an
+# explicitly configured seat key verbatim ("" when truly unset at boot),
+# so capturing the boot values distinguishes "configured at boot" from
+# "truly unset" and from a runtime override.
 _IMPORT_SEAT_OVERAGE = getattr(settings, "SEAT_OVERAGE_PUBLIC_KEY", None)
-
 _IMPORT_SEAT_NOTICE = getattr(settings, "SEAT_NOTICE_PUBLIC_KEY", None)
 
 
@@ -1018,6 +1029,7 @@ def record_serving_heartbeat(node_id=None, role="web", *, now=None):
         return None
 
 
+# Back-compatible alias: the heartbeat writer under its generic name.
 record_node_heartbeat = record_serving_heartbeat
 
 
@@ -1118,7 +1130,6 @@ SEAT_NOTICE_KEYS = frozenset(
         "exp",
     }
 )
-
 SEAT_NOTICE_SKEW_SECONDS = 60
 
 
@@ -1301,6 +1312,20 @@ def get_cached_seat_overage_notice(now=None):
     if verified is None:
         return None
     return verified
+
+
+def process_telemetry_response(data, *, now=None):
+    """Consume a telemetry response's strict nested ``seat_overage``.
+
+    The signature must ride INSIDE the notice (``seat_overage.sig``);
+    envelope-level signature aliases are rejected.
+    """
+    if not isinstance(data, dict):
+        return False
+    notice = data.get("seat_overage")
+    if not isinstance(notice, dict):
+        return False
+    return store_seat_overage_notice(notice, now=now) is not None
 
 
 def _near_limit(value, limit):
@@ -1532,3 +1557,978 @@ def evaluate_entitlement(
         integrity_failed=integrity_failed,
         error_class=error_class,
     )
+
+
+def _mark_integrity_failed(reason):
+    try:
+        _deployment_identity().mark_integrity_failed(reason)
+    except Exception:
+        logger.debug("could not mark integrity failure", exc_info=True)
+
+
+def _clear_integrity_failure():
+    try:
+        _deployment_identity().clear_integrity_failure()
+    except Exception:
+        logger.debug("could not clear integrity failure", exc_info=True)
+
+
+def _identity_integrity_failed():
+    try:
+        return bool(_deployment_identity().integrity_failed)
+    except Exception:
+        return False
+
+
+# Static consumer-guard checks are AST-semantic (not substring): each
+# guarded consumer must keep the actual guard call/return shape, so
+# surgically deleting only the guard lines is detected here (and the
+# central admin guard still blocks the operation at runtime).
+CONSUMER_GUARD_SENTINELS = {
+    "orders/admin.py": ("def export_csv", "FEATURE_EXPORTS", "throttle_pks"),
+    "products/admin.py": ("def export_csv", "FEATURE_EXPORTS", "bulk_limit"),
+    "accounts/admin.py": ("_staff_management_locked", "def has_delete_permission"),
+    "common/admin.py": ("_entitlement_guard",),
+    "ops/views.py": ("def compliance_snapshot", "get_monthly_kpi_summary"),
+    "ops/services.py": ("def get_monthly_kpi_summary",),
+}
+
+_CONSUMER_AST_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+def _ast_class(tree, class_name):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            return node
+    return None
+
+
+def _ast_method(class_node, method_name):
+    if class_node is None:
+        return None
+    for node in class_node.body:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == method_name
+        ):
+            return node
+    return None
+
+
+def _ast_has_call(node, attr_name):
+    return any(
+        isinstance(child, ast.Call)
+        and isinstance(child.func, ast.Attribute)
+        and child.func.attr == attr_name
+        for child in ast.walk(node)
+    )
+
+
+def _ast_has_name(node, name):
+    return any(
+        isinstance(child, ast.Name) and child.id == name for child in ast.walk(node)
+    )
+
+
+def _ast_export_guard_ok(method):
+    """export_csv must gate on FEATURE_EXPORTS and answer 402."""
+    if method is None:
+        return False
+    for node in ast.walk(method):
+        if not isinstance(node, ast.If):
+            continue
+        if not _ast_has_name(node.test, "FEATURE_EXPORTS"):
+            continue
+        has_402 = any(
+            isinstance(child, ast.Constant) and child.value == 402
+            for child in ast.walk(node)
+        )
+        if has_402:
+            return True
+    return False
+
+
+def _guard_orders_admin(tree):
+    return _ast_export_guard_ok(
+        _ast_method(_ast_class(tree, "OrderAdmin"), "export_csv")
+    )
+
+
+def _guard_products_admin(tree):
+    return _ast_export_guard_ok(
+        _ast_method(_ast_class(tree, "ProductAdmin"), "export_csv")
+    )
+
+
+def _guard_accounts_admin(tree):
+    method = _ast_method(_ast_class(tree, "StoreUserAdmin"), "has_delete_permission")
+    return bool(method) and _ast_has_call(method, "_staff_management_locked")
+
+
+def _guard_common_admin(tree):
+    method = _ast_method(_ast_class(tree, "RoleAwareModelAdmin"), "get_actions")
+    return bool(method) and _ast_has_call(method, "_entitlement_guard")
+
+
+def _guard_ops_views(tree):
+    has_snapshot = any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "compliance_snapshot"
+        for node in ast.walk(tree)
+    )
+    return has_snapshot and _ast_has_name(tree, "get_monthly_kpi_summary")
+
+
+def _guard_ops_services(tree):
+    return any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "get_monthly_kpi_summary"
+        for node in ast.walk(tree)
+    )
+
+
+def _consumer_guard_problems(root):
+    problems = []
+    root = Path(root)
+    checks = {
+        "orders/admin.py": _guard_orders_admin,
+        "products/admin.py": _guard_products_admin,
+        "accounts/admin.py": _guard_accounts_admin,
+        "common/admin.py": _guard_common_admin,
+        "ops/views.py": _guard_ops_views,
+        "ops/services.py": _guard_ops_services,
+    }
+    for relative, check in checks.items():
+        path = root / relative
+        try:
+            stat = path.stat()
+            source = path.read_text(encoding="utf-8")
+        except OSError:
+            problems.append(f"consumer guard file missing: {relative}")
+            continue
+        cache_key = (str(path), stat.st_mtime_ns, stat.st_size)
+        cached = _CONSUMER_AST_CACHE.get(cache_key)
+        if cached is None:
+            try:
+                tree = ast.parse(source, filename=str(path))
+                cached = bool(check(tree))
+            except SyntaxError:
+                cached = False
+            _CONSUMER_AST_CACHE[cache_key] = cached
+        if not cached:
+            problems.append(f"consumer guard missing: {relative} (ast)")
+    return problems
+
+
+def _wiring_key_problems():
+    problems = []
+    if not hasattr(settings, "LICENSE_KEY"):
+        problems.append("LICENSE_KEY setting is missing")
+    public_key_value = getattr(settings, "LICENSE_PUBLIC_KEY", None)
+    if not public_key_value:
+        problems.append("license public key setting is missing")
+    else:
+        try:
+            load_public_key(public_key_value)
+        except Exception:
+            problems.append("license public key is unusable")
+    return problems
+
+
+def _endpoint_insecure(url):
+    """True when ``url`` is malformed or would carry telemetry in cleartext.
+
+    Loopback http stays allowed for local development; a remote collector
+    must be https - sales totals over plain HTTP are readable and its
+    acknowledgement is forgeable by an on-path party. ``urlparse`` raises
+    ``ValueError`` on an unbalanced IPv6 bracket and a missing host is not a
+    collector: both are configuration problems the callers must report, not
+    exceptions that abort a telemetry tick.
+    """
+    try:
+        parsed = urlparse(str(url or ""))
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return True
+    if parsed.scheme == "https":
+        return not host
+    return not (parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"))
+
+
+def _wiring_endpoint_problems():
+    endpoint = _telemetry_url()
+    configured = hasattr(settings, "TELEMETRY_ENDPOINT_URL") or hasattr(
+        settings, "TELEMETRY_URL"
+    )
+    if (
+        not configured
+        or not endpoint
+        or not str(endpoint).startswith(("http://", "https://"))
+    ):
+        return ["telemetry endpoint setting is missing"]
+    if _endpoint_insecure(endpoint):
+        return ["telemetry endpoint is invalid or must be https"]
+    return []
+
+
+def _wiring_seat_key_problems():
+    try:
+        load_public_key(_seat_public_key_setting())
+    except Exception:
+        return ["seat notice public key is unusable"]
+    return []
+
+
+def _wiring_model_problems():
+    try:
+        from ops.models import TelemetryOutbox  # noqa: F401
+    except Exception:
+        return ["telemetry outbox model is missing"]
+    return []
+
+
+def _wiring_task_problems():
+    try:
+        # Registered-task check via the Celery app registry (no direct
+        # ops.tasks import: that edge would cycle entitlement <-> tasks).
+        from config.celery import app as celery_app
+
+        celery_app.loader.import_default_modules()
+    except Exception:
+        return ["telemetry/heartbeat tasks are missing"]
+    problems = []
+    if "ops.tasks.send_telemetry_beat" not in celery_app.tasks:
+        problems.append("telemetry task is not registered")
+    if "ops.tasks.node_heartbeat_sweep" not in celery_app.tasks:
+        problems.append("node heartbeat task is not registered")
+    return problems
+
+
+def _wiring_service_problems():
+    from django.urls import reverse
+
+    problems = []
+    # Feature-guard integration: this module's guard plus the loaded
+    # services entrypoint. sys.modules lookup avoids importing
+    # ops.services back (cycle); every real caller loads services first.
+    if not hasattr(sys.modules.get(__name__), "require_feature"):
+        problems.append("feature guard integration is missing")
+    services_module = sys.modules.get("ops.services")
+    if services_module is None or not hasattr(
+        services_module, "get_monthly_kpi_summary"
+    ):
+        problems.append("monthly KPI service is missing")
+    try:
+        reverse("compliance-snapshot")
+    except Exception:
+        problems.append("compliance snapshot route is missing")
+    return problems
+
+
+def _wiring_schedule_problems():
+    extra_schedule = getattr(settings, "CELERY_BEAT_EXTRA_SCHEDULE", None) or {}
+    problems = []
+    if "send_telemetry_beat" not in extra_schedule:
+        problems.append("telemetry beat entry is missing")
+    if "node_heartbeat_sweep" not in extra_schedule:
+        problems.append("node heartbeat beat entry is missing")
+    return problems
+
+
+def wiring_problems(consumer_root=None):
+    """List missing/altered entitlement wiring (empty list = intact).
+
+    ``consumer_root`` overrides the backend root for the static
+    consumer-guard source checks (used by tamper-copy tests).
+    """
+    problems = []
+    problems.extend(_wiring_key_problems())
+    problems.extend(_wiring_endpoint_problems())
+    problems.extend(_wiring_seat_key_problems())
+    problems.extend(_wiring_model_problems())
+    problems.extend(_wiring_task_problems())
+    problems.extend(_wiring_service_problems())
+    problems.extend(_wiring_schedule_problems())
+    root = (
+        Path(consumer_root) if consumer_root else Path(__file__).resolve().parent.parent
+    )
+    problems.extend(_consumer_guard_problems(root))
+    return problems
+
+
+def assert_wiring_integrity():
+    """Raise ComplianceIntegrityError (and mark failed) if wiring was removed."""
+    problems = wiring_problems()
+    if problems:
+        reason = "; ".join(problems)
+        _mark_integrity_failed(reason)
+        raise ComplianceIntegrityError(f"Entitlement wiring integrity failed: {reason}")
+    _clear_integrity_failure()
+    return True
+
+
+def _mask_of(context_or_mask):
+    if isinstance(context_or_mask, int):
+        return context_or_mask
+    entitlement = getattr(context_or_mask, "entitlement", context_or_mask)
+    mask = getattr(entitlement, "feature_mask", None)
+    if mask is None and isinstance(entitlement, dict):
+        mask = entitlement.get("featureMask", entitlement.get("feature_mask"))
+    return int(mask or 0)
+
+
+def feature_allowed(context_or_mask, bit):
+    return bool(_mask_of(context_or_mask) & bit)
+
+
+def require_feature(context_or_mask, bit, *, assert_integrity=True):
+    if assert_integrity:
+        assert_wiring_integrity()
+    if not feature_allowed(context_or_mask, bit):
+        raise EntitlementBlocked(
+            "This feature is not available under the current license. "
+            "Renew or upgrade the Cartwright license."
+        )
+    return True
+
+
+def date_range_exceeds_limit(start, end, limit_days=7):
+    """True when the INCLUSIVE range start..end is longer than ``limit_days``.
+
+    Both endpoints render (the chart has a bar per day), so a span of exactly
+    ``limit_days`` is ``limit_days + 1`` days of data and exceeds the limit.
+    """
+
+    def _as_datetime(value):
+        if isinstance(value, datetime):
+            return value
+        return datetime(value.year, value.month, value.day)
+
+    try:
+        span = _as_datetime(end) - _as_datetime(start)
+    except TypeError:
+        return False
+    return span >= timedelta(days=limit_days)
+
+
+def date_range_blocked(context_or_mask, start, end):
+    """True when a >7-day range is requested with the exports bit cleared."""
+    if start is None or end is None:
+        return False
+    if feature_allowed(context_or_mask, FEATURE_EXPORTS):
+        return False
+    return date_range_exceeds_limit(start, end)
+
+
+def bulk_limit(context_or_mask):
+    """Max items per bulk request: 1 when the bulk bit is cleared, else None."""
+    return None if feature_allowed(context_or_mask, FEATURE_BULK) else 1
+
+
+def throttle_pks(context_or_mask, pks):
+    limit = bulk_limit(context_or_mask)
+    values = list(pks)
+    if limit is None:
+        return values, False
+    return values[:limit], len(values) > limit
+
+
+def payment_required_response(message="Payment Required"):
+    return HttpResponse(message, status=402)
+
+
+def build_monthly_kpi_context(
+    period=None, *, now=None, _assert_integrity=True, parsed_license=None
+):
+    """Build the KPI + entitlement context for a monthly period.
+
+    ``parsed_license`` overrides the live ``LICENSE_KEY`` parse; the closed
+    period finalizer uses it to report a month under the terms that applied
+    to that month.
+    """
+    if _assert_integrity:
+        assert_wiring_integrity()
+    current = _now(now)
+    parsed = (
+        parsed_license if parsed_license is not None else parse_license(now=current)
+    )
+    period_str, start, end = parse_period(period, current)
+    # A report for a closed or explicit past period must read the durable
+    # breach record without clearing or aging the live grace window. Compare
+    # against the same local-timezone calendar parse_period uses for
+    # metering: a UTC-formatted timestamp would call a closed month live
+    # around a rollover in a non-UTC deployment.
+    live_period = period is None or period_str == parse_period(None, current)[0]
+    exact_gmv, exact_orders = compute_monthly_metered(start, end)
+    deployment_id = get_deployment_id()
+    seat_notice = get_cached_seat_overage_notice(current)
+    active = active_node_count(current)
+    entitlement = evaluate_entitlement(
+        parsed=parsed,
+        exact_gmv=exact_gmv,
+        exact_orders=exact_orders,
+        active_nodes=active,
+        seat_notice=seat_notice,
+        now=current,
+        integrity_failed=_identity_integrity_failed()
+        if not _assert_integrity
+        else False,
+        record_breach_grace=live_period,
+    )
+    return KpiAndEntitlementContext(
+        period=period_str,
+        exact_gmv=exact_gmv,
+        exact_orders=exact_orders,
+        deployment_id=deployment_id,
+        entitlement=entitlement,
+        active_nodes=active,
+    )
+
+
+def build_monthly_kpi_context_safe(period=None, *, now=None):
+    """Fail-open context for admin/core-adjacent surfaces, by exception type.
+
+    - ``ComplianceIntegrityError`` -> ``INTEGRITY_ERROR``: convenience bits may
+      clear, RBAC (0x04) and every money path are preserved.
+    - ``MeteringRateUnavailable`` or any other builder error ->
+      ``CONFIG_ERROR``: **no downgrade** (last-known-good mask kept), no
+      breach, no integrity flag.
+
+    It never raises and never converts an error into a full lock. Direct KPI
+    callers still use :func:`build_monthly_kpi_context` (raising).
+    """
+    try:
+        return build_monthly_kpi_context(period, now=now, _assert_integrity=True)
+    except ComplianceIntegrityError:
+        error_class = ERROR_INTEGRITY
+    except fx.MeteringRateUnavailable:
+        logger.warning("entitlement metering rate unavailable", exc_info=True)
+        error_class = ERROR_CONFIG
+    except Exception:
+        logger.warning(
+            "entitlement context error; classified as configuration", exc_info=True
+        )
+        error_class = ERROR_CONFIG
+    try:
+        context = build_monthly_kpi_context(period, now=now, _assert_integrity=False)
+        if error_class == ERROR_INTEGRITY:
+            context.entitlement.feature_mask = DEGRADED_MASK
+            context.entitlement.integrity_failed = True
+            context.entitlement.error_class = ERROR_INTEGRITY
+        else:
+            # A broken environment is a warning to fix, not a downgrade.
+            context.entitlement.integrity_failed = False
+            context.entitlement.error_class = ERROR_CONFIG
+            context.entitlement.warning = True
+            context.entitlement.warnings.append(
+                "Configuration error; entitlement was not downgraded."
+            )
+        return context
+    except Exception:
+        logger.warning("degraded entitlement context fallback", exc_info=True)
+        # A detected wiring failure is the one fail-closed verdict: a later
+        # metering/config error in the retry must never erase it.
+        integrity_failed = error_class == ERROR_INTEGRITY
+        parsed = _free_license(
+            ERROR_INTEGRITY if integrity_failed else ERROR_CONFIG
+        )
+        entitlement = EntitlementContext(
+            lic_id=parsed.lic_id,
+            tier=parsed.tier,
+            status=STATUS_COMPLIANT,
+            breach_reasons=[],
+            feature_mask=DEGRADED_MASK if integrity_failed else FEATURE_ALL,
+            warning=True,
+            near_cap=False,
+            limits=dict(FREE_LIMITS),
+            strict_privacy=False,
+            warnings=[
+                (
+                    "Integrity problem; convenience features are limited and "
+                    "commerce, money and staff management remain available."
+                    if integrity_failed
+                    else "Entitlement context unavailable; running with the "
+                    "full mask (configuration warning, no downgrade)."
+                )
+            ],
+            integrity_failed=integrity_failed,
+            error_class=ERROR_INTEGRITY if integrity_failed else ERROR_CONFIG,
+        )
+        try:
+            period_str = parse_period(period, now)[0]
+        except Exception:
+            period_str = _now(now).strftime("%Y-%m")
+        return KpiAndEntitlementContext(
+            period=period_str,
+            exact_gmv=0,
+            exact_orders=0,
+            deployment_id=get_deployment_id(),
+            entitlement=entitlement,
+            active_nodes=0,
+        )
+
+
+def round_privacy_gmv(value):
+    value = max(0, int(value))
+    return ((value + 500000) // 1000000) * 1000000
+
+
+def round_privacy_orders(value):
+    value = max(0, int(value))
+    return ((value + 50) // 100) * 100
+
+
+def _app_version():
+    spectacular = getattr(settings, "SPECTACULAR_SETTINGS", None) or {}
+    version = ""
+    if isinstance(spectacular, dict):
+        version = str(spectacular.get("VERSION") or "")
+    return (version or "0.1.0")[:32]
+
+
+def _uptime_hours(now):
+    try:
+        created_at = _deployment_identity().created_at
+    except Exception:
+        return 0
+    if not created_at:
+        return 0
+    return max(0, int((_now(now) - created_at).total_seconds() // 3600))
+
+
+def build_telemetry_payload(period=None, *, now=None, context=None):
+    """The exact contracts/telemetry-v1.json payload (12 leaf fields)."""
+    current = _now(now)
+    ctx = context or build_monthly_kpi_context(
+        period, now=current, _assert_integrity=False
+    )
+    entitlement = ctx.entitlement
+    if entitlement.strict_privacy:
+        reported_gmv = round_privacy_gmv(ctx.exact_gmv)
+        reported_orders = round_privacy_orders(ctx.exact_orders)
+    else:
+        reported_gmv = int(ctx.exact_gmv)
+        reported_orders = int(ctx.exact_orders)
+    return {
+        "schema_v": 1,
+        "lic_id": entitlement.lic_id,
+        "deployment_id": ctx.deployment_id,
+        "period": ctx.period,
+        # The metered GMV is canonical INR minor units (converted at a live
+        # rate), so the payload states INR whatever the licence currency is.
+        "currency": fx.INR,
+        "metrics": {
+            "gmv_exact_reported": reported_gmv,
+            "orders_exact_reported": reported_orders,
+            "active_nodes": max(1, int(ctx.active_nodes or 1)),
+        },
+        "state": {
+            "status": entitlement.status,
+            "breaches": list(entitlement.breach_reasons),
+            "app_version": _app_version(),
+            "uptime_hours": _uptime_hours(current),
+        },
+    }
+
+
+def _telemetry_url(url=None):
+    """Effective endpoint: an explicit non-default alias override wins.
+
+    ``TELEMETRY_ENDPOINT_URL`` is primary; ``TELEMETRY_URL`` is its alias.
+    At import both hold the same value, so a runtime override of either
+    name (non-default) is honoured, while an explicitly emptied primary
+    stays empty (integrity-visible) instead of falling back silently.
+    """
+    if url:
+        return url
+    endpoint = getattr(settings, "TELEMETRY_ENDPOINT_URL", None)
+    aliased = getattr(settings, "TELEMETRY_URL", None)
+    if aliased and aliased != endpoint and aliased != DEFAULT_TELEMETRY_URL:
+        return aliased
+    if endpoint is not None:
+        return endpoint
+    return aliased or DEFAULT_TELEMETRY_URL
+
+
+def enqueue_telemetry(period=None, *, now=None, payload=None):
+    """Queue a beat, deduped to one row per (deployment_id, period).
+
+    Re-enqueueing the same period updates payload/status/attempts on
+    the existing row (the freshest metrics win) instead of appending.
+    Payloads without a deployment/period identity always create a row.
+    """
+    from ops.models import TelemetryOutbox
+
+    built = payload if payload is not None else build_telemetry_payload(period, now=now)
+    deployment_id = (
+        str(built.get("deployment_id") or "") if isinstance(built, dict) else ""
+    )
+    row_period = str(built.get("period") or "") if isinstance(built, dict) else ""
+    if deployment_id and row_period:
+        row, _created = TelemetryOutbox.objects.update_or_create(
+            deployment_id=deployment_id,
+            period=row_period,
+            defaults={
+                "payload": built,
+                # A fresh generation invalidates an acknowledgement still in
+                # flight for the payload being replaced.
+                "generation": uuid.uuid4(),
+                "status": TelemetryOutbox.Status.PENDING,
+                "attempts": 0,
+                "next_attempt_at": _now(now),
+                "last_error": "",
+                "sent_at": None,
+            },
+        )
+        return row
+    return TelemetryOutbox.objects.create(
+        payload=built,
+        status=TelemetryOutbox.Status.PENDING,
+        next_attempt_at=_now(now),
+    )
+
+
+def purge_telemetry_outbox(now=None, days=30):
+    """Delete terminal (sent/dead) outbox rows older than ``days``."""
+    from ops.models import TelemetryOutbox
+
+    cutoff = _now(now) - timedelta(days=days)
+    deleted, _details = TelemetryOutbox.objects.filter(
+        status__in=(TelemetryOutbox.Status.SENT, TelemetryOutbox.Status.DEAD),
+        created_at__lt=cutoff,
+    ).delete()
+    return deleted
+
+
+def _telemetry_timeout_seconds():
+    raw = getattr(settings, "TELEMETRY_TIMEOUT_SECONDS", TELEMETRY_TIMEOUT_SECONDS)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return TELEMETRY_TIMEOUT_SECONDS
+    return value if value > 0 else TELEMETRY_TIMEOUT_SECONDS
+
+
+def _post_telemetry(payload, *, poster=None, url=None):
+    """POST one beat; sent ONLY on a 2xx response whose JSON ack is true.
+
+    Ack forms: the bare JSON literal ``true``, or an object with
+    ``"ack": true`` (which may also carry a nested seat notice).
+    Non-2xx, non-JSON, ack false/missing, or a non-int status_code all
+    retry through the outbox. Network failure stays silent/fail-open.
+    """
+    endpoint = _telemetry_url(url)
+    if _endpoint_insecure(endpoint):
+        # Loud refusal, never a silent send: the row stays queued with the
+        # reason in last_error and the wiring check raises the alarm.
+        logger.warning("refusing invalid or cleartext telemetry endpoint: %s", endpoint)
+        return False, "invalid or cleartext telemetry endpoint refused", None
+    timeout = _telemetry_timeout_seconds()
+    try:
+        if poster is not None:
+            response = poster(endpoint, payload, timeout=timeout)
+        else:
+            response = requests.post(endpoint, json=payload, timeout=timeout)
+    except Exception as exc:  # network failure is silent/fail-open
+        logger.debug("telemetry POST failed (queued for retry): %s", exc)
+        return False, str(exc), None
+    try:
+        status_code = int(response.status_code)
+    except (TypeError, ValueError):
+        return False, "bad status_code", None
+    data = None
+    json_method = getattr(response, "json", None)
+    if callable(json_method):
+        try:
+            data = json_method()
+        except Exception:
+            data = None
+    acked = data is True or (isinstance(data, dict) and data.get("ack") is True)
+    if 200 <= status_code < 300 and acked:
+        return True, "", data
+    return False, f"HTTP {status_code} ack={acked}", data
+
+
+def _claim_outbox_row(row_pk, current):
+    """Atomically lease one due PENDING row; True only for the winner.
+
+    The conditional UPDATE is the claim: it matches only while the row is
+    still PENDING and due, and moves ``next_attempt_at`` forward inside the
+    same statement, so a concurrent flusher's identical UPDATE matches zero
+    rows after this one commits (PostgreSQL re-checks the predicate under
+    the row lock).
+    """
+    from ops.models import TelemetryOutbox
+
+    lease_until = current + timedelta(seconds=TELEMETRY_CLAIM_LEASE_SECONDS)
+    claimed = (
+        TelemetryOutbox.objects.filter(pk=row_pk, status=TelemetryOutbox.Status.PENDING)
+        .filter(Q(next_attempt_at__isnull=True) | Q(next_attempt_at__lte=current))
+        .update(next_attempt_at=lease_until)
+    )
+    return claimed == 1
+
+
+def flush_telemetry_outbox(*, now=None, limit=20, poster=None, url=None):
+    """Attempt due outbox rows once; swallow network errors, retry later.
+
+    Each row is atomically CLAIMED before the POST: a conditional UPDATE
+    moves ``next_attempt_at`` past the lease window, so two concurrent
+    flushes can never POST the same row (and each attempt increment lands
+    on exactly one row copy). A crashed flusher's row becomes due again
+    when the lease expires - at-least-once delivery, never a duplicate
+    from concurrency.
+
+    The result is written by ANOTHER conditional UPDATE keyed on the row's
+    ``generation``: re-enqueueing a row while its POST is outstanding
+    replaces the generation, so the old acknowledgement is dropped instead
+    of marking the replacement sent.
+    """
+    from ops.models import TelemetryOutbox
+
+    current = _now(now)
+    rows = list(
+        TelemetryOutbox.objects.filter(status=TelemetryOutbox.Status.PENDING)
+        .filter(Q(next_attempt_at__isnull=True) | Q(next_attempt_at__lte=current))
+        .order_by("pk")[:limit]
+    )
+    sent = 0
+    for row in rows:
+        if not _claim_outbox_row(row.pk, current):
+            continue  # another flusher owns it
+        generation = row.generation
+        ok, error, data = _post_telemetry(row.payload, poster=poster, url=url)
+        # attempts is read fresh: a re-enqueue during the POST resets it, and
+        # that replacement is not ours to account for (generation guard).
+        attempts = (
+            TelemetryOutbox.objects.filter(pk=row.pk)
+            .values_list("attempts", flat=True)
+            .first()
+        )
+        if attempts is None:
+            continue  # purged while the POST was outstanding
+        attempts += 1
+        if ok:
+            outcome = {
+                "status": TelemetryOutbox.Status.SENT,
+                "sent_at": current,
+                "last_error": "",
+            }
+        elif attempts >= 10:
+            outcome = {
+                "status": TelemetryOutbox.Status.DEAD,
+                "last_error": error[:500],
+            }
+        else:
+            backoff = min(3600, 30 * (2 ** (attempts - 1)))
+            outcome = {
+                "last_error": error[:500],
+                "next_attempt_at": current + timedelta(seconds=backoff),
+            }
+        updated = TelemetryOutbox.objects.filter(
+            pk=row.pk,
+            generation=generation,
+            status=TelemetryOutbox.Status.PENDING,
+        ).update(attempts=attempts, **outcome)
+        if not updated:
+            continue  # the payload was replaced; its own flush will deliver it
+        if ok:
+            sent += 1
+            if data is not None:
+                try:
+                    process_telemetry_response(data, now=current)
+                except Exception:
+                    logger.debug("seat notice processing failed", exc_info=True)
+    return sent
+
+
+def next_telemetry_delay_seconds():
+    base = getattr(settings, "CELERY_BEAT_TELEMETRY_SECONDS", TELEMETRY_CADENCE_SECONDS)
+    try:
+        base = int(base)
+    except (TypeError, ValueError):
+        base = TELEMETRY_CADENCE_SECONDS
+    jitter = random.randint(-TELEMETRY_JITTER_SECONDS, TELEMETRY_JITTER_SECONDS)
+    return max(60, base + jitter)
+
+
+def _finalize_closed_period(identity, current):
+    """At a month rollover, refresh the closed month's payload ONCE.
+
+    The last beat of a month can miss sales made before midnight; queueing
+    the closed period again at rollover captures them. The persisted
+    ``telemetry_enqueued_period`` makes this exactly-once per rollover
+    (idempotent across restarts) instead of re-sending every beat.
+
+    The final report describes the CLOSED month, so it is built as of that
+    month's last second: an expiring license, its limits and its
+    ``strict_privacy`` are the ones that applied while the period was open,
+    not the free fallback installed after midnight.
+
+    Returns the period the marker may advance to. A failed finalize (e.g. an
+    unavailable rate) returns the still-closed period: the current beat is
+    unaffected and a later tick retries instead of stalling forever.
+    """
+    current_period = parse_period(None, current)[0]
+    if identity is None:
+        return current_period
+    previous = identity.telemetry_enqueued_period
+    if previous and previous < current_period:
+        try:
+            _, _, closed_end = parse_period(previous)
+            closed_at = closed_end - timedelta(seconds=1)
+            closed_license = parse_license(now=closed_at)
+            if closed_license.lic_id == FREE_LIC_ID:
+                # A token ISSUED after the closed period (renewal) is
+                # invisible when evaluated at its end; the terms in force now
+                # are the only ones left. A token that merely EXPIRED is
+                # still seen at closed_at, so an expiry-at-rollover keeps the
+                # paid month's limits.
+                current_license = parse_license(now=current)
+                if current_license.lic_id != FREE_LIC_ID:
+                    closed_license = current_license
+            # The window comes from ``period``; freshness of rates and the
+            # live status are evaluated at the wall clock. Evaluating them at
+            # closed_at made a quote refreshed just after midnight look
+            # future-dated and stranded the period marker forever.
+            context = build_monthly_kpi_context(
+                previous,
+                now=current,
+                _assert_integrity=False,
+                parsed_license=closed_license,
+            )
+            payload = build_telemetry_payload(now=current, context=context)
+            enqueue_telemetry(period=previous, now=current, payload=payload)
+        except Exception:
+            logger.warning(
+                "closed-period telemetry finalize failed; will retry", exc_info=True
+            )
+            return previous
+    return current_period
+
+
+def run_telemetry_beat(*, now=None, poster=None):
+    """One telemetry tick: retry the outbox; enqueue when the ~6h due passes."""
+    current = _now(now)
+    sent = flush_telemetry_outbox(now=current, poster=poster)
+    try:
+        purge_telemetry_outbox(now=current)
+    except Exception:
+        logger.debug("telemetry outbox purge failed", exc_info=True)
+    try:
+        identity = _deployment_identity()
+    except Exception:
+        identity = None
+    if (
+        identity is not None
+        and identity.telemetry_next_due_at
+        and current < identity.telemetry_next_due_at
+    ):
+        return {"sent": sent, "queued": False}
+    current_period = _finalize_closed_period(identity, current)
+    row = enqueue_telemetry(now=current)
+    sent += flush_telemetry_outbox(now=current, poster=poster)
+    if identity is not None:
+        identity.telemetry_next_due_at = current + timedelta(
+            seconds=next_telemetry_delay_seconds()
+        )
+        row.refresh_from_db(fields=["status"])
+        if row.status == "sent":
+            identity.telemetry_last_sent_at = current
+        identity.telemetry_enqueued_period = current_period
+        identity.save(
+            update_fields=[
+                "telemetry_next_due_at",
+                "telemetry_last_sent_at",
+                "telemetry_enqueued_period",
+                "updated_at",
+            ]
+        )
+    return {"sent": sent, "queued": True}
+
+
+def ensure_snapshot_keypair(identity=None):
+    """Generate/persist the deployment-local Ed25519 snapshot keypair."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+    )
+
+    identity = identity or _deployment_identity()
+    if identity.snapshot_private_key and identity.snapshot_public_key:
+        return identity
+    private_key = Ed25519PrivateKey.generate()
+    private_pem = private_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("utf-8")
+    public_pem = (
+        private_key.public_key()
+        .public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("utf-8")
+    )
+    identity.snapshot_private_key = private_pem
+    identity.snapshot_public_key = public_pem
+    identity.save(
+        update_fields=["snapshot_private_key", "snapshot_public_key", "updated_at"]
+    )
+    return identity
+
+
+def build_compliance_snapshot(period=None, *, now=None):
+    """Build the signed air-gap compliance snapshot (see module docstring).
+
+    Format ``cartwright-compliance-snapshot-v1``: ``payload`` is the exact
+    telemetry-v1 payload; ``signature`` is base64url Ed25519 over
+    ``canonical_json_bytes(payload)``; ``public_key`` is the deployment
+    key's PEM SubjectPublicKeyInfo.
+    """
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    current = _now(now)
+    context = build_monthly_kpi_context(period, now=current, _assert_integrity=True)
+    payload = build_telemetry_payload(now=current, context=context)
+    identity = ensure_snapshot_keypair()
+    private_key = serialization.load_pem_private_key(
+        identity.snapshot_private_key.encode("utf-8"), password=None
+    )
+    # The stored key is generated as Ed25519 (ensure_snapshot_keypair); a
+    # foreign PEM in the column is refused rather than signed with.
+    if not isinstance(private_key, Ed25519PrivateKey):
+        raise ValueError("snapshot signing key is not Ed25519")
+    signature = private_key.sign(canonical_json_bytes(payload))
+    return {
+        "format": "cartwright-compliance-snapshot-v1",
+        "payload": payload,
+        "signature": _b64url_encode(signature),
+        "public_key": identity.snapshot_public_key,
+    }
+
+
+def verify_compliance_snapshot(snapshot, public_key=None):
+    """True only with an EXPLICIT trusted ``public_key`` argument.
+
+    The snapshot's embedded ``public_key`` is self-asserted and is never
+    trusted by default: a forged snapshot signed by an attacker's own
+    key verifies against that embedded key, so callers must supply the
+    deployment key they independently trust.
+    """
+    if not public_key:
+        return False
+    if not isinstance(snapshot, dict):
+        return False
+    payload = snapshot.get("payload")
+    signature = snapshot.get("signature")
+    if not isinstance(payload, dict) or not signature:
+        return False
+    try:
+        key = load_public_key(public_key)
+        key.verify(_b64url_decode(signature), canonical_json_bytes(payload))
+        return True
+    except Exception:
+        return False

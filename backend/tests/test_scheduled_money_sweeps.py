@@ -43,6 +43,7 @@ EXPECTED_EXTRA_KEYS = {
     "sweep_refund_reservations",
     "purge_payment_events",
     "node_heartbeat_sweep",  # entitlement: serving-node heartbeat (~15m)
+    "send_telemetry_beat",  # entitlement: telemetry outbox beat (~6h)
 }
 EXPECTED_EXTRA_TASKS = {
     "drain_recorded_captures": "orders.tasks.drain_recorded_captures",
@@ -51,6 +52,7 @@ EXPECTED_EXTRA_TASKS = {
     "sweep_refund_reservations": "orders.tasks.sweep_refund_reservations",
     "purge_payment_events": "orders.tasks.purge_payment_events",
     "node_heartbeat_sweep": "ops.tasks.node_heartbeat_sweep",
+    "send_telemetry_beat": "ops.tasks.send_telemetry_beat",
 }
 
 

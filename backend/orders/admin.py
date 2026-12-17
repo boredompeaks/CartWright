@@ -85,6 +85,11 @@ from .views.refund import refund_request_amount
 
 logger = logging.getLogger(__name__)
 
+# Entitlement bits are resolved lazily inside guarded paths (RoleAware
+# helpers, literal fallbacks here) so removing a constant/guard in
+# ops.entitlement cannot crash admin autodiscovery or boot.
+FEATURE_EXPORTS = 0x02
+
 # SPEC-A-ADDR: the changelist shows enough of the destination to identify a
 # parcel; the full value stays in the change form. Named once so the display
 # and its test cannot drift to different widths.
@@ -952,6 +957,10 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
 
     @admin.action(description="Export selected to CSV")
     def export_csv(self, request, queryset):
+        # Exports need bit 0x02; cleared (breach) answers 402 Payment Required.
+        mask = self._entitlement_mask(self._entitlement_context_safe(request))
+        if not mask & self._entitlement_bit("EXPORTS", FEATURE_EXPORTS):
+            return HttpResponse("Payment Required", status=402)
         response = HttpResponse(content_type="text/csv")
         response["Content-Disposition"] = 'attachment; filename="orders.csv"'
         writer = csv.writer(response)

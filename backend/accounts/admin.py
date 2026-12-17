@@ -269,6 +269,20 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
     search_fields = ("username", "email", "first_name", "last_name")
     inlines = (OrderInline,)
 
+    def _staff_management_locked(self, request):
+        """True when entitlement bit 0x04 is cleared (breach/expiry/tamper)."""
+        mask = self._entitlement_mask(self._entitlement_context_safe(request))
+        # Literal fallback keeps the lock working if the constant is removed.
+        bit = self._entitlement_bit("STAFF_MANAGEMENT", 0x04)
+        return not mask & bit
+
+    def has_delete_permission(self, request, obj=None):
+        # Deleting staff (single delete and delete_selected alike) is
+        # staff management: locked when 0x04 is cleared.
+        if not super().has_delete_permission(request, obj):
+            return False
+        return not self._staff_management_locked(request)
+
     def get_fieldsets(self, request, obj=None):
         fieldsets = super().get_fieldsets(request, obj)
         # Least privilege: the roles section exists only for staff.manage holders

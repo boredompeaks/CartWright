@@ -13,7 +13,14 @@ from drf_spectacular.views import (
 from common.admin_search import global_search
 from common.onboarding import onboarding
 from common.saved_filters import delete_saved_filter, save_saved_filter
-from ops.views import api_settings, audit_log, dashboard, health, health_detail
+from ops.views import (
+    api_settings,
+    audit_log,
+    compliance_snapshot,
+    dashboard,
+    health,
+    health_detail,
+)
 from orders.views.admin import (
     admin_order_cancel,
     admin_order_detail,
@@ -54,6 +61,7 @@ v1_account_patterns = [
 
 v1_admin_patterns = [
     path("dashboard/", dashboard, name="dashboard"),
+    path("compliance-snapshot/", compliance_snapshot, name="compliance-snapshot"),
     path("audit-log/", audit_log, name="audit-log"),
     path("health/", health_detail, name="health"),
     path("orders/", admin_order_list, name="orders-list"),
@@ -89,6 +97,11 @@ urlpatterns = [
     # These chrome routes must be registered BEFORE admin.site.urls, or the
     # admin URLconf swallows them.
     path("admin/dashboard/", dashboard, name="admin-dashboard"),
+    path(
+        "admin/compliance-snapshot/",
+        compliance_snapshot,
+        name="compliance-snapshot",
+    ),
     path("admin/audit-log/", audit_log, name="admin-audit-log"),
     path("admin/search/", global_search, name="admin-global-search"),
     path("admin/onboarding/", onboarding, name="admin-onboarding"),

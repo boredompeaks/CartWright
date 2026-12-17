@@ -4,6 +4,7 @@ Model permissions and bulk actions flow from ``CAPABILITY_ROLES``, and destructi
 actions pass through one shared confirmation interstitial.
 """
 
+import contextlib
 import json
 import logging
 from dataclasses import replace
@@ -12,8 +13,10 @@ from typing import Any
 
 from django import forms
 from django.contrib import admin
+from django.contrib import messages as admin_messages
 from django.contrib.admin.options import ActionLocation
 from django.db import transaction
+from django.http import HttpResponse
 from django.shortcuts import render
 from django.urls import reverse
 
@@ -370,6 +373,148 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
                 obj.pk,
             )
 
+    # --- Entitlement central guard (fail-closed, boot-safe) -----------------
+    # Feature bits and the safe-context builder are resolved lazily inside
+    # the guarded paths (getattr + literal fallbacks): deleting a constant
+    # or guard in ops.entitlement must never crash admin autodiscovery or
+    # boot, and a missing guard degrades to mask 0x01 (exports 402, bulk
+    # throttled to 1) instead of opening the operation.
+    #
+    # Actions listed here are NEVER entitlement-throttled: the licence gate
+    # is UX/admin-only and must never slow a money writer (owner ruling:
+    # refund decisions run at full speed in every licence state).
+    entitlement_exempt_actions: frozenset[str] = frozenset()
+
+    # Each bulk action that has its own eligibility rule declares it here:
+    # action name -> method on this ModelAdmin taking
+    # ``(request, queryset, action_name)`` and returning the eligible
+    # queryset. The filter runs BEFORE the one-item throttle and drives BOTH
+    # the confirmation preview and the execution, so the single permitted
+    # mutation is never spent on a row the action would skip (owner ruling,
+    # PR332). Actions absent here keep the generic throttle unchanged.
+    action_eligibility_filters: dict[str, str] = {}
+
+    def _action_eligibility(self, action_name, request, queryset):
+        """The action's own eligible subset, or the queryset unchanged."""
+        method_name = self.action_eligibility_filters.get(action_name)
+        if not method_name:
+            return queryset
+        method = getattr(self, method_name, None)
+        if method is None:
+            return queryset
+        eligible = method(request, queryset, action_name)
+        return queryset if eligible is None else eligible
+
+    def _entitlement_bit(self, name, fallback):
+        try:
+            from ops import entitlement as _ent
+
+            resolver = getattr(_ent, "resolve_feature_bit", None)
+            if resolver is not None:
+                return int(resolver(name))
+        except Exception:
+            pass
+        return fallback
+
+    def _entitlement_context_safe(self, request=None):
+        cached = (
+            getattr(request, "_entitlement_safe_context", None) if request else None
+        )
+        if cached is not None:
+            return cached
+        context = None
+        try:
+            from ops import entitlement as _ent
+
+            builder = getattr(_ent, "build_monthly_kpi_context_safe", None)
+            if builder is not None:
+                context = builder()
+        except Exception:
+            logger.debug("central entitlement guard context failed", exc_info=True)
+            context = None
+        if context is None:
+            # A failed context read is a CONFIGURATION problem, never an
+            # integrity downgrade: keep the full mask so RBAC and money paths
+            # are untouched, and let the banner carry the warning.
+            from types import SimpleNamespace
+
+            context = SimpleNamespace(
+                entitlement=SimpleNamespace(
+                    feature_mask=0x1F,
+                    integrity_failed=False,
+                    status="COMPLIANT",
+                    error_class="CONFIG_ERROR",
+                )
+            )
+        if request is not None:
+            with contextlib.suppress(Exception):
+                request._entitlement_safe_context = context
+        return context
+
+    @staticmethod
+    def _entitlement_mask(context):
+        entitlement = getattr(context, "entitlement", context)
+        mask = getattr(entitlement, "feature_mask", None)
+        if mask is None and isinstance(entitlement, dict):
+            mask = entitlement.get("featureMask")
+        try:
+            return int(mask or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _entitlement_guard(self, action):
+        """Central fail-closed wrapper for every changelist action.
+
+        Exports need bit 0x02 (else 402); every other bulk action is
+        throttled to the first selected row when 0x08 is cleared. This
+        holds even if a consumer's own guard was deleted (detected
+        separately by ``ops.entitlement.wiring_problems``).
+        ``issue_refund`` is exempt: it only routes to the single-order
+        refund page and core refund paths are never entitlement-gated.
+        Compliance-snapshot downloads are also exempt: they are
+        compliance evidence for air-gap true-up (available under breach
+        on both the dedicated route and this action), not analytics
+        exports — CSV exports keep the 0x02 gate.
+        """
+        if "compliance_snapshot" in action.name:
+            return action.func
+        if action.name in self.entitlement_exempt_actions:
+            return action.func
+        func = action.func
+
+        @wraps(func)
+        def guarded(admin_self, request, queryset):
+            mask = admin_self._entitlement_mask(
+                admin_self._entitlement_context_safe(request)
+            )
+            if "export" in action.name:
+                if not mask & admin_self._entitlement_bit("EXPORTS", 0x02):
+                    return HttpResponse("Payment Required", status=402)
+            elif not mask & admin_self._entitlement_bit("BULK", 0x08):
+                # Eligibility first: the one allowed mutation goes to a row
+                # the action can actually change, never to an ineligible
+                # lowest-pk row that would consume the slot.
+                eligible = admin_self._action_eligibility(
+                    action.name, request, queryset
+                )
+                first_pk = None
+                with contextlib.suppress(Exception):
+                    first_pk = (
+                        eligible.order_by("pk").values_list("pk", flat=True).first()
+                    )
+                if first_pk is not None:
+                    queryset = eligible.filter(pk=first_pk)
+                    with contextlib.suppress(Exception):
+                        admin_self.message_user(
+                            request,
+                            "Bulk mutations are limited to 1 item per "
+                            "request under the current license.",
+                            admin_messages.WARNING,
+                        )
+            return func(admin_self, request, queryset)
+
+        return guarded
+
     def get_actions(self, request, action_location=ActionLocation.CHANGE_LIST):
         # Filtering here also makes a directly POSTed action name invalid, so the
         # gate holds on both paths.
@@ -381,10 +526,23 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
                 request, capability
             ):
                 continue
+            if name != "issue_refund":
+                action = replace(action, func=self._entitlement_guard(action))
             if name in self.confirmation_required_actions:
                 action = replace(action, func=self._confirm_first(action))
             gated[name] = action
         return gated
+
+    def _bulk_throttled(self, action, request):
+        """True when the one-item bulk throttle applies to ``action`` now."""
+        if "compliance_snapshot" in action.name:
+            return False
+        if action.name in self.entitlement_exempt_actions:
+            return False
+        if "export" in action.name:
+            return False
+        mask = self._entitlement_mask(self._entitlement_context_safe(request))
+        return not mask & self._entitlement_bit("BULK", 0x08)
 
     def _confirm_first(self, action):
         """Wrap an unbound action so the first POST shows the interstitial."""
@@ -398,7 +556,15 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
                 or request.POST.get(CONFIRM_FIELD) == CONFIRMATION_YES
             ):
                 return func(admin_self, request, queryset)
-            return admin_self.render_action_confirmation(request, action, queryset)
+            preview = queryset
+            if admin_self._bulk_throttled(action, request):
+                # Under the one-item throttle the preview shows exactly the
+                # eligible subset the execution will pick from - the
+                # interstitial can only promise what will run. With the full
+                # bulk allowance the preview keeps every row (and its
+                # per-row skip reasons).
+                preview = admin_self._action_eligibility(action.name, request, preview)
+            return admin_self.render_action_confirmation(request, action, preview)
 
         return confirmed_first
 

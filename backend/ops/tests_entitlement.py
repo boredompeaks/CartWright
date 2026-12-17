@@ -8,6 +8,7 @@ wiring-integrity failure side effects.
 """
 
 import base64
+import contextlib
 import json
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -16,22 +17,30 @@ from types import SimpleNamespace
 from unittest import mock
 
 import jwt
+import requests
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from django.contrib.auth.models import User
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import connection
 from django.test import (
     SimpleTestCase,
     TestCase,
+    TransactionTestCase,
     override_settings,
 )
 from django.utils import timezone
 
+from common.testing import ApiTestCase
 from ops import entitlement as ent
 from ops.models import (
+    DeploymentIdentity,
     NodeHeartbeat,
     SeatOverageNotice,
+    TelemetryOutbox,
 )
+from orders.models import Order, Refund
 
 
 def _keypair():
@@ -380,6 +389,15 @@ class PureHelperTests(SimpleTestCase):
             ent.verify_seat_overage_notice(notice, sig, expected_lic_id="lic_test_1")
         )
 
+    def test_snapshot_verify_rejects_bad_shapes(self):
+        self.assertFalse(ent.verify_compliance_snapshot(None))
+        self.assertFalse(ent.verify_compliance_snapshot({"payload": {}}))
+        self.assertFalse(
+            ent.verify_compliance_snapshot(
+                {"payload": {"a": 1}, "signature": "x", "public_key": PUB_PEM}
+            )
+        )
+
     def test_revenue_statuses_mirror_services(self):
         from ops.services import REVENUE_STATUSES
 
@@ -390,6 +408,35 @@ class PureHelperTests(SimpleTestCase):
         self.assertTrue(ent.is_serving_role("GUNICORN"))
         self.assertFalse(ent.is_serving_role("celery"))
         self.assertFalse(ent.is_serving_role("beat"))
+
+
+class OrderFactoryMixin:
+    def make_order(
+        self, total="100.00", status="confirmed", refund=None, when=None, currency="INR"
+    ):
+        order = Order.objects.create(
+            user=self.buyer,
+            full_name="Buyer",
+            phone="9876543210",
+            address="1 Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            status=status,
+            total_amount=Decimal(total),
+            currency=currency,
+        )
+        if when is not None:
+            Order.objects.filter(pk=order.pk).update(created_at=when)
+        if refund is not None:
+            Refund.objects.create(
+                order=order,
+                amount=Decimal(refund),
+                reason="test refund",
+                kind="partial",
+                status=Refund.Status.PROCESSED,
+            )
+        return order
 
 
 @override_settings(DJANGO_ENV="production")
@@ -435,6 +482,7 @@ class HeartbeatTests(TestCase):
         self.assertFalse(NodeHeartbeat.objects.filter(pk=stale.pk).exists())
 
 
+@override_settings(DJANGO_ENV="production")
 class RestackS2APolicyTests(LicenseOverrideMixin, TestCase):
     """DRM policy: seats are humans, deployments are installations, the
     clock is monotonic, and 0x04 is never in a degrading mask."""
@@ -557,6 +605,34 @@ class RestackS2APolicyTests(LicenseOverrideMixin, TestCase):
         with override_settings(LICENSE_PUBLIC_KEYS=keys, LICENSE_KEY=unknown):
             self.assertEqual(ent.parse_license().tier, "free")
 
+    def test_stale_nodes_expire_from_count_and_sweep_prunes(self):
+        ent.record_serving_heartbeat("fresh", role="web")
+        stale = NodeHeartbeat.objects.create(
+            node_id="stale",
+            role="web",
+            last_seen_at=timezone.now() - timedelta(hours=2),
+        )
+        self.assertEqual(ent.active_node_count(), 1)
+        NodeHeartbeat.objects.filter(pk=stale.pk).update(
+            last_seen_at=timezone.now() - timedelta(days=2)
+        )
+        from ops.tasks import node_heartbeat_sweep
+
+        node_heartbeat_sweep.run()
+        self.assertFalse(NodeHeartbeat.objects.filter(node_id="stale").exists())
+        self.assertEqual(NodeHeartbeat.objects.count(), 1)
+
+    def test_beat_schedule_entries(self):
+        from django.conf import settings
+
+        self.assertIn("node_heartbeat_sweep", settings.CELERY_BEAT_EXTRA_SCHEDULE)
+        self.assertIn("send_telemetry_beat", settings.CELERY_BEAT_EXTRA_SCHEDULE)
+        self.assertEqual(
+            settings.CELERY_BEAT_EXTRA_SCHEDULE["send_telemetry_beat"]["task"],
+            "ops.tasks.send_telemetry_beat",
+        )
+
+
     def test_kid_key_set_accepts_the_environment_json_string(self):
         # The deployment setting is a JSON string (config.settings reads
         # LICENSE_PUBLIC_KEYS from the environment); parsing it must select
@@ -621,6 +697,446 @@ class RestackS2APolicyTests(LicenseOverrideMixin, TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.strip().splitlines()[-1], raw)
 
+class FakeResponse:
+    def __init__(self, status_code=200, data=None):
+        self.status_code = status_code
+        self._data = data or {}
+
+    def json(self):
+        return self._data
+
+
+class TelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
+    def setUp(self):
+        self.buyer = User.objects.create_user("tel-buyer")
+        NodeHeartbeat.objects.all().delete()
+        TelemetryOutbox.objects.all().delete()
+        identity = DeploymentIdentity.load()
+        identity.telemetry_next_due_at = None
+        identity.telemetry_last_sent_at = None
+        identity.save(
+            update_fields=[
+                "telemetry_next_due_at",
+                "telemetry_last_sent_at",
+                "updated_at",
+            ]
+        )
+
+    def _leaf_count(self, value):
+        if isinstance(value, dict):
+            return sum(self._leaf_count(v) for v in value.values())
+        if isinstance(value, list):
+            return 1
+        return 1
+
+    def test_payload_matches_contract_shape(self):
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            # Completed orders are terminal: a delivered order counts once.
+            self.make_order("100.00", status="delivered")
+            payload = ent.build_telemetry_payload()
+        self.assertEqual(payload["schema_v"], 1)
+        self.assertEqual(payload["lic_id"], "bsl-community-tier")
+        self.assertRegex(payload["deployment_id"], r"^[0-9a-f]{64}$")
+        self.assertRegex(payload["period"], r"^\d{4}-\d{2}$")
+        self.assertEqual(payload["currency"], "INR")
+        self.assertEqual(
+            set(payload["metrics"]),
+            {"gmv_exact_reported", "orders_exact_reported", "active_nodes"},
+        )
+        self.assertEqual(
+            set(payload["state"]),
+            {"status", "breaches", "app_version", "uptime_hours"},
+        )
+        self.assertEqual(self._leaf_count(payload), 12)
+        self.assertEqual(payload["metrics"]["gmv_exact_reported"], 10000)
+        self.assertEqual(payload["metrics"]["orders_exact_reported"], 1)
+        self.assertGreaterEqual(payload["metrics"]["active_nodes"], 1)
+        self.assertIsInstance(payload["state"]["uptime_hours"], int)
+
+    def test_strict_privacy_rounding(self):
+        self.assertEqual(ent.round_privacy_gmv(1234567), 1000000)
+        self.assertEqual(ent.round_privacy_gmv(1500000), 2000000)
+        self.assertEqual(ent.round_privacy_orders(149), 100)
+        self.assertEqual(ent.round_privacy_orders(150), 200)
+        token = mint_token(strict_privacy=True)
+        self.use_license(token)
+        self.make_order("12345.67")
+        payload = ent.build_telemetry_payload()
+        self.assertEqual(payload["metrics"]["gmv_exact_reported"], 1000000)
+
+    def test_post_network_failure_silent_and_queued_with_5s_timeout(self):
+        seen = {}
+
+        def poster(url, payload, timeout=None):
+            seen["timeout"] = timeout
+            raise requests.ConnectionError("air-gapped")
+
+        row = ent.enqueue_telemetry(payload={"schema_v": 1})
+        sent = ent.flush_telemetry_outbox(poster=poster)
+        self.assertEqual(sent, 0)
+        self.assertEqual(seen["timeout"], 5)
+        row.refresh_from_db()
+        self.assertEqual(row.status, TelemetryOutbox.Status.PENDING)
+        self.assertEqual(row.attempts, 1)
+        self.assertTrue(row.last_error)
+        self.assertGreater(row.next_attempt_at, timezone.now())
+
+    def test_post_success_marks_sent_and_consumes_seat_notice(self):
+        notice = make_notice(lic_id="bsl-community-tier", over_cap=True)
+        sig = sign_seat_notice(PRIVATE, notice)
+
+        def poster(url, payload, timeout=None):
+            return FakeResponse(
+                200, {"ack": True, "seat_overage": {**notice, "sig": sig}}
+            )
+
+        with override_settings(
+            SEAT_OVERAGE_PUBLIC_KEY=PUB_PEM, SEAT_NOTICE_PUBLIC_KEY=PUB_PEM
+        ):
+            row = ent.enqueue_telemetry(payload={"schema_v": 1})
+            sent = ent.flush_telemetry_outbox(poster=poster)
+            cached = ent.get_cached_seat_overage_notice()
+        self.assertEqual(sent, 1)
+        row.refresh_from_db()
+        self.assertEqual(row.status, TelemetryOutbox.Status.SENT)
+        self.assertIsNotNone(cached)
+        self.assertTrue(cached["over_cap"])
+
+    def test_flush_dead_letters_after_max_attempts(self):
+        row = ent.enqueue_telemetry(payload={"schema_v": 1})
+        row.attempts = 9
+        row.save(update_fields=["attempts"])
+
+        def poster(url, payload, timeout=None):
+            raise requests.ConnectionError("still down")
+
+        ent.flush_telemetry_outbox(poster=poster)
+        row.refresh_from_db()
+        self.assertEqual(row.status, TelemetryOutbox.Status.DEAD)
+
+    def test_run_beat_cadence_randomized_six_hours(self):
+        def poster(url, payload, timeout=None):
+            return FakeResponse(200, {"ack": True})
+
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            result = ent.run_telemetry_beat(poster=poster)
+            self.assertTrue(result["queued"])
+            identity = DeploymentIdentity.load()
+            self.assertIsNotNone(identity.telemetry_next_due_at)
+            delta = identity.telemetry_next_due_at - timezone.now()
+            self.assertGreater(delta, timedelta(hours=5, minutes=29))
+            self.assertLess(delta, timedelta(hours=6, minutes=31))
+            rows_after_first = TelemetryOutbox.objects.count()
+            result2 = ent.run_telemetry_beat(poster=poster)
+            self.assertFalse(result2["queued"])
+            self.assertEqual(TelemetryOutbox.objects.count(), rows_after_first)
+
+    def test_month_rollover_finalizes_closed_period_once(self):
+        def aware(*args):
+            return timezone.make_aware(datetime(*args))
+
+        def poster(url, payload, timeout=None):
+            return FakeResponse(200, {"ack": True})
+
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            # November's last beat queues + sends November's partial payload.
+            ent.run_telemetry_beat(now=aware(2026, 11, 30, 21, 0), poster=poster)
+            november = TelemetryOutbox.objects.get(period="2026-11")
+            self.assertEqual(november.payload["metrics"]["gmv_exact_reported"], 0)
+            # A sale after that beat, still inside November.
+            self.make_order(
+                "1234.00", when=timezone.make_aware(datetime(2026, 11, 30, 23, 59))
+            )
+            # First December beat: the closed month is finalised, then
+            # December is queued.
+            ent.run_telemetry_beat(now=aware(2026, 12, 1, 4, 0), poster=poster)
+        november.refresh_from_db()
+        self.assertEqual(november.payload["metrics"]["gmv_exact_reported"], 123400)
+        self.assertEqual(november.status, TelemetryOutbox.Status.SENT)
+        # A later December beat does not re-finalise November.
+        identity = DeploymentIdentity.load()
+        identity.telemetry_next_due_at = None
+        identity.save(update_fields=["telemetry_next_due_at", "updated_at"])
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            ent.run_telemetry_beat(now=aware(2026, 12, 1, 7, 5), poster=poster)
+        november.refresh_from_db()
+        self.assertEqual(november.status, TelemetryOutbox.Status.SENT)
+
+    def test_closed_period_rate_failure_does_not_stall_current_beat(self):
+        # PR332: a closed month whose rate vanished must not raise out of the
+        # beat (which would leave the period marker stuck forever); the
+        # current month is still queued and the closed month is retried.
+        from ops.models import CurrencyRate
+
+        def aware(*args):
+            return timezone.make_aware(datetime(*args))
+
+        def poster(url, payload, timeout=None):
+            return FakeResponse(200, {"ack": True})
+
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            ent.run_telemetry_beat(now=aware(2026, 11, 30, 21, 0), poster=poster)
+        CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("83.00"),
+            as_of=timezone.now(),
+            source="test",
+        )
+        self.make_order("100.00", currency="USD", when=aware(2026, 11, 30, 23, 0))
+        CurrencyRate.objects.filter(currency="USD").delete()
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            result = ent.run_telemetry_beat(now=aware(2026, 12, 1, 4, 0), poster=poster)
+        self.assertTrue(result["queued"])
+        identity = DeploymentIdentity.load()
+        # The failed closed period was NOT marked done: a later tick retries.
+        self.assertEqual(identity.telemetry_enqueued_period, "2026-11")
+        self.assertTrue(TelemetryOutbox.objects.filter(period="2026-12").exists())
+        # Once the rate is back, the retry finalises November and advances.
+        CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("83.00"),
+            as_of=timezone.now(),
+            source="test",
+        )
+        identity.telemetry_next_due_at = None
+        identity.save(update_fields=["telemetry_next_due_at", "updated_at"])
+        with override_settings(LICENSE_KEY="", LICENSE_PUBLIC_KEY=PUB_PEM):
+            ent.run_telemetry_beat(now=aware(2026, 12, 1, 7, 0), poster=poster)
+        identity.refresh_from_db()
+        self.assertEqual(identity.telemetry_enqueued_period, "2026-12")
+        november = TelemetryOutbox.objects.get(period="2026-11")
+        self.assertEqual(november.payload["metrics"]["gmv_exact_reported"], 830000)
+
+    def test_closed_period_reports_under_the_license_of_that_period(self):
+        # PR332: the final beat of a closed month is rebuilt at rollover; it
+        # must use the license in force for THAT month (here: a paid token
+        # that expires at midnight), not the expired/new one installed now.
+        def aware(*args):
+            return timezone.make_aware(datetime(*args))
+
+        def poster(url, payload, timeout=None):
+            return FakeResponse(200, {"ack": True})
+
+        token = mint_token(
+            strict_privacy=True,
+            iat=int(aware(2026, 11, 1).timestamp()),
+            exp=int(aware(2026, 12, 1).timestamp()),
+        )
+        self.use_license(token)
+        ent.run_telemetry_beat(now=aware(2026, 11, 30, 21, 0), poster=poster)
+        self.make_order("25000.00", when=aware(2026, 11, 30, 23, 0))
+        # The rollover beat runs after expiry: on head the rebuild falls back
+        # to the free limits (lic_id free, privacy off, exact GMV reported).
+        ent.run_telemetry_beat(now=aware(2026, 12, 1, 4, 0), poster=poster)
+        november = TelemetryOutbox.objects.get(period="2026-11")
+        self.assertEqual(november.payload["lic_id"], "lic_test_1")
+        self.assertEqual(
+            november.payload["metrics"]["gmv_exact_reported"],
+            ent.round_privacy_gmv(2500000),
+        )
+
+    def test_closed_period_never_falls_back_to_free_on_renewal(self):
+        # PR332: a token ISSUED after the closed period is invisible when the
+        # final report is evaluated at that period's end; the terms in force
+        # now must win over a free fallback.
+        def aware(*args):
+            return timezone.make_aware(datetime(*args))
+
+        def poster(url, payload, timeout=None):
+            return FakeResponse(200, {"ack": True})
+
+        token = mint_token(
+            iat=int(aware(2026, 12, 1).timestamp()),
+            exp=int(aware(2027, 1, 1).timestamp()),
+        )
+        self.use_license(token)
+        ent.run_telemetry_beat(now=aware(2026, 11, 30, 21, 0), poster=poster)
+        self.make_order("100.00", when=aware(2026, 11, 30, 23, 0))
+        ent.run_telemetry_beat(now=aware(2026, 12, 1, 4, 0), poster=poster)
+        november = TelemetryOutbox.objects.get(period="2026-11")
+        self.assertEqual(november.payload["lic_id"], "lic_test_1")
+        self.assertEqual(november.payload["state"]["status"], "COMPLIANT")
+
+    def test_FH1cm_post_midnight_refresh_does_not_block_finalize(self):
+        # delta3 P2: a rate refreshed AFTER the closed period must not make
+        # the closed-period rebuild fail at closed_at and strand the marker
+        # on the old period forever.
+        from ops.models import CurrencyRate
+
+        def aware(*args):
+            return timezone.make_aware(datetime(*args))
+
+        def poster(url, payload, timeout=None):
+            return FakeResponse(200, {"ack": True})
+
+        identity = DeploymentIdentity.load()
+        identity.telemetry_enqueued_period = "2026-11"
+        identity.telemetry_next_due_at = None
+        identity.save(
+            update_fields=[
+                "telemetry_enqueued_period",
+                "telemetry_next_due_at",
+                "updated_at",
+            ]
+        )
+        self.make_order("100.00", currency="USD", when=aware(2026, 11, 15, 12, 0))
+        # The quote is from the month AFTER the closed one, fresh at the
+        # wall clock (the reader's clock), so only closed_at-based evaluation
+        # can reject it.
+        CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("83.00"),
+            as_of=timezone.now() - timedelta(hours=1),
+            source="test",
+        )
+        # A USD-denominated licence makes the monthly-cap conversion itself
+        # need the USD quote.
+        token = mint_token(
+            limits={
+                "currency": "USD",
+                "max_monthly_gmv": 10**12,
+                "max_monthly_orders": 10**6,
+                "max_deployments": None,
+                "max_order_gmv": None,
+            },
+            iat=int(aware(2026, 11, 1).timestamp()),
+            exp=int(aware(2027, 1, 1).timestamp()),
+        )
+        self.use_license(token)
+        ent.run_telemetry_beat(poster=poster)
+        identity.refresh_from_db()
+        self.assertEqual(identity.telemetry_enqueued_period, "2026-12")
+        november = TelemetryOutbox.objects.get(period="2026-11")
+        self.assertEqual(november.payload["metrics"]["gmv_exact_reported"], 830000)
+
+    def test_next_delay_jitter(self):
+        from unittest import mock
+
+        with mock.patch.object(ent.random, "randint", return_value=1800):
+            self.assertEqual(
+                ent.next_telemetry_delay_seconds(),
+                ent.TELEMETRY_CADENCE_SECONDS + 1800,
+            )
+        with mock.patch.object(ent.random, "randint", return_value=-1800):
+            self.assertEqual(
+                ent.next_telemetry_delay_seconds(),
+                ent.TELEMETRY_CADENCE_SECONDS - 1800,
+            )
+
+
+class OutboxConcurrencyTests(TransactionTestCase):
+    """Real-PostgreSQL contention proof for the outbox flush claim.
+
+    ``TransactionTestCase`` is required: a ``TestCase`` wraps the test in a
+    transaction the worker threads cannot see, so there would be no shared
+    row to race on.
+    """
+
+    def test_concurrent_flush_posts_each_row_once(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL row locking")
+        import threading
+
+        TelemetryOutbox.objects.all().delete()
+        row = TelemetryOutbox.objects.create(
+            payload={"schema_v": 1, "period": "2026-12"},
+            status=TelemetryOutbox.Status.PENDING,
+            next_attempt_at=timezone.now(),
+        )
+        barrier = threading.Barrier(2)
+        posts = []
+        posts_lock = threading.Lock()
+
+        def poster(url, payload, timeout=None):
+            with posts_lock:
+                posts.append(payload)
+            with contextlib.suppress(threading.BrokenBarrierError):
+                # Hold both posters until either both threads read the same
+                # row (pristine head: duplicate POST) or the claim keeps the
+                # second thread away and the barrier times out (fixed).
+                barrier.wait(timeout=2)
+            return FakeResponse(200, {"ack": True})
+
+        errors = []
+
+        def worker():
+            try:
+                ent.flush_telemetry_outbox(poster=poster)
+            except Exception as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        for thread in threads:
+            self.assertFalse(thread.is_alive(), "flush thread hung")
+        self.assertEqual(errors, [])
+        self.assertEqual(len(posts), 1, "the same outbox row was POSTed twice")
+        row.refresh_from_db()
+        self.assertEqual(row.status, TelemetryOutbox.Status.SENT)
+        self.assertEqual(row.attempts, 1, "attempt accounting was lost")
+
+    def test_replaced_payload_is_not_marked_sent_by_the_old_ack(self):
+        # PR332: the acknowledgement of a leased payload must never write
+        # delivery state onto the generation that replaced it.
+        if connection.vendor != "postgresql":
+            self.skipTest("requires PostgreSQL row locking")
+        import threading
+
+        TelemetryOutbox.objects.all().delete()
+        row = TelemetryOutbox.objects.create(
+            deployment_id="dep-gen",
+            period="2026-11",
+            payload={"schema_v": 1, "marker": "old"},
+            status=TelemetryOutbox.Status.PENDING,
+            next_attempt_at=timezone.now(),
+        )
+        started = threading.Event()
+        release = threading.Event()
+
+        def poster(url, payload, timeout=None):
+            started.set()
+            release.wait(timeout=10)
+            return FakeResponse(200, {"ack": True})
+
+        errors = []
+
+        def worker():
+            try:
+                ent.flush_telemetry_outbox(poster=poster)
+            except Exception as exc:  # pragma: no cover - reported below
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        self.assertTrue(started.wait(timeout=10), "POST never started")
+        # Rollover replaces the payload while the POST is outstanding.
+        ent.enqueue_telemetry(
+            payload={
+                "schema_v": 1,
+                "marker": "new",
+                "deployment_id": "dep-gen",
+                "period": "2026-11",
+            }
+        )
+        release.set()
+        thread.join(timeout=30)
+        self.assertFalse(thread.is_alive(), "flush thread hung")
+        self.assertEqual(errors, [])
+        row.refresh_from_db()
+        self.assertEqual(row.payload["marker"], "new")
+        self.assertEqual(
+            row.status,
+            TelemetryOutbox.Status.PENDING,
+            "the stale acknowledgement marked the replacement sent",
+        )
+        self.assertEqual(row.attempts, 0, "the replacement's retries were consumed")
 
 class CurrencyRateCommandTests(TestCase):
     URL = "https://rates.example/v1/latest"
@@ -720,6 +1236,32 @@ class CurrencyRateCommandTests(TestCase):
                 call_command("refresh_currency_rates", url=self.URL)
         self.assertFalse(huge.json_called)
         self.assertFalse(CurrencyRate.objects.exists())
+
+    def test_FH1fD_future_dated_source_never_disables_metering(self):
+        # delta3 P2: a source timestamp far in the future must be refused,
+        # never stored over a usable quote (the reader would then reject it
+        # and metering would raise for every non-INR order).
+        from ops.currency import rate_to_inr
+        from ops.models import CurrencyRate
+
+        usable = CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("83.25"),
+            as_of=timezone.now(),
+            source="old",
+        )
+        future = (timezone.now() + timedelta(days=365)).isoformat()
+        with self.assertRaises(CommandError):
+            self._run(
+                {
+                    "base": "INR",
+                    "as_of": future,
+                    "rates": {"USD": "84.00"},
+                }
+            )
+        usable.refresh_from_db()
+        self.assertEqual(usable.rate_to_inr, Decimal("83.25"))
+        self.assertEqual(rate_to_inr("USD"), Decimal("83.25"))
 
     def test_unstorable_later_rate_leaves_every_row_untouched(self):
         # PR332: a payload that is valid until one rate overflows the column
@@ -982,6 +1524,84 @@ class RestackS2BMeteringTests(TestCase):
         identity.refresh_from_db()
         self.assertEqual(identity.breach_first_seen, {"GMV_EXCEEDED": stamp})
 
+    def test_historical_kpi_build_reads_but_never_clears_the_live_record(self):
+        from ops.models import DeploymentIdentity
+
+        identity = DeploymentIdentity.load()
+        stamp = (timezone.now() - timedelta(days=3)).isoformat()
+        identity.breach_first_seen = {"GMV_EXCEEDED": stamp}
+        identity.save(update_fields=["breach_first_seen", "updated_at"])
+        ent.build_monthly_kpi_context(
+            "2000-01", now=timezone.now(), _assert_integrity=False
+        )
+        identity.refresh_from_db()
+        self.assertEqual(identity.breach_first_seen, {"GMV_EXCEEDED": stamp})
+
+    def test_closed_month_snapshot_never_clears_grace_at_a_timezone_rollover(self):
+        # #337 thread: at 00:30 on Feb 1 in Kolkata it is still Jan 31 UTC.
+        # A breach-free January snapshot must not be mistaken for the live
+        # period (the guard must use the same local calendar as metering).
+        from datetime import datetime
+
+        from ops.models import DeploymentIdentity
+
+        identity = DeploymentIdentity.load()
+        stamp = (timezone.now() - timedelta(days=3)).isoformat()
+        identity.breach_first_seen = {"GMV_EXCEEDED": stamp}
+        identity.save(update_fields=["breach_first_seen", "updated_at"])
+        moment = datetime(2026, 1, 31, 19, 0, tzinfo=timezone.UTC)  # Feb 1 IST
+        with timezone.override("Asia/Kolkata"):
+            ent.build_monthly_kpi_context(
+                "2026-01", now=moment, _assert_integrity=False
+            )
+        identity.refresh_from_db()
+        self.assertEqual(identity.breach_first_seen, {"GMV_EXCEEDED": stamp})
+
+
+class RestackS2CDPolicyTests(TestCase):
+    """DRM policy: errors are classified, never converted to a full lock."""
+
+    def _usd_order(self):
+        from django.contrib.auth import get_user_model
+
+        user = get_user_model().objects.create_user("cfg-buyer")
+        return Order.objects.create(
+            user=user,
+            full_name="Cfg Buyer",
+            phone="1",
+            address="a",
+            city="c",
+            state="s",
+            pincode="1",
+            total_amount=Decimal("10.00"),
+            currency="USD",
+            status="delivered",
+            fulfilment_status="fulfilled",
+        )
+
+    def test_missing_rate_is_a_config_error_not_a_downgrade(self):
+        from ops.models import CurrencyRate
+
+        CurrencyRate.objects.all().delete()
+        self._usd_order()
+        context = ent.build_monthly_kpi_context_safe()
+        self.assertEqual(context.entitlement.error_class, ent.ERROR_CONFIG)
+        self.assertEqual(context.entitlement.feature_mask, ent.FEATURE_ALL)
+        self.assertFalse(context.entitlement.integrity_failed)
+
+    def test_integrity_error_never_clears_rbac_or_money(self):
+        with mock.patch.object(
+            ent,
+            "assert_wiring_integrity",
+            side_effect=ent.ComplianceIntegrityError("wiring removed"),
+        ):
+            context = ent.build_monthly_kpi_context_safe()
+        self.assertEqual(context.entitlement.error_class, ent.ERROR_INTEGRITY)
+        self.assertTrue(context.entitlement.integrity_failed)
+        self.assertTrue(context.entitlement.feature_mask & 0x04, "RBAC preserved")
+        self.assertFalse(context.entitlement.feature_mask & 0x02)
+        self.assertFalse(context.entitlement.feature_mask & 0x08)
+
 
 class SeatNoticeTests(LicenseOverrideMixin, TestCase):
     def setUp(self):
@@ -1143,3 +1763,293 @@ print('LIC_OK', ent.verify_seat_overage_notice(notice, sign(os.environ['LICENSE_
         notice = make_notice(deployment_id="a" * 64)
         sig = sign_seat_notice(PRIVATE, notice)
         self.assertIsNone(ent.store_seat_overage_notice(notice, sig))
+
+
+class CheckoutUntouchedTests(ApiTestCase, LicenseOverrideMixin):
+    def test_checkout_module_does_not_import_entitlement_guard(self):
+        checkout_source = (
+            Path(__file__).resolve().parent.parent / "orders" / "views" / "checkout.py"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("entitlement", checkout_source)
+        self.assertNotIn("get_monthly_kpi_summary", checkout_source)
+        self.assertNotIn("ComplianceIntegrityError", checkout_source)
+
+    def test_checkout_boots_and_posts_with_feature_constant_deleted(self):
+        # Boot-safety: deleting FEATURE_EXPORTS/feature_allowed from the
+        # entitlement module must not crash urls/admin/checkout.
+        saved = {}
+        for name in ("FEATURE_EXPORTS", "feature_allowed"):
+            saved[name] = getattr(ent, name)
+            delattr(ent, name)
+        self.addCleanup(lambda: [setattr(ent, k, v) for k, v in saved.items()])
+        self.buyer = self.make_user("boot-buyer")
+        self.api_login("boot-buyer")
+        product = self.make_product(name="Boot Rose", price="500.00", stock=10)
+        self.seed_session_cart([(product, 1)])
+        response = self.checkout()
+        self.assertEqual(response.status_code, 201, response.data)
+
+
+class AuditSeatAndTelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
+    def setUp(self):
+        self.buyer = User.objects.create_user("audit-buyer")
+        TelemetryOutbox.objects.all().delete()
+        SeatOverageNotice.objects.all().delete()
+        NodeHeartbeat.objects.all().delete()
+
+    def test_seat_strict_shapes(self):
+        self.use_license(mint_token())
+        base = make_notice()
+
+        def signed(**kw):
+            notice = {**base, **kw}
+            return notice, sign_seat_notice(PRIVATE, notice)
+
+        for kw in (
+            {"v": True},
+            {"v": "1"},
+            {"active": "3"},
+            {"active": True},
+            {"allowed": 1.5},
+            {"iat": base["exp"] + 10},  # exp <= iat
+            {
+                "iat": int(timezone.now().timestamp()) + 3600,
+                "exp": int(timezone.now().timestamp()) + 7200,
+            },
+            {"extra": 1},
+        ):
+            notice, sig = signed(**kw)
+            self.assertIsNone(ent.verify_seat_overage_notice(notice, sig), kw)
+
+    def test_wrong_lic_and_expired_store_never_overwrite_cache(self):
+        self.use_license(mint_token())
+        good = make_notice(active=2)
+        self.assertIsNotNone(
+            ent.store_seat_overage_notice(good, sign_seat_notice(PRIVATE, good))
+        )
+        wrong = make_notice(lic_id="lic_other")
+        self.assertIsNone(
+            ent.store_seat_overage_notice(wrong, sign_seat_notice(PRIVATE, wrong))
+        )
+        expired = make_notice(
+            iat=int(timezone.now().timestamp()) - 7200,
+            exp=int(timezone.now().timestamp()) - 3600,
+        )
+        self.assertIsNone(
+            ent.store_seat_overage_notice(expired, sign_seat_notice(PRIVATE, expired))
+        )
+        cached = ent.get_cached_seat_overage_notice()
+        self.assertEqual(cached["active"], 2)
+        self.assertEqual(cached["lic_id"], "lic_test_1")
+
+    def test_envelope_level_sig_rejected_nested_accepted(self):
+        self.use_license(mint_token())
+        notice = make_notice()
+        sig = sign_seat_notice(PRIVATE, notice)
+        self.assertFalse(
+            ent.process_telemetry_response(
+                {"ack": True, "seat_overage": notice, "sig": sig}
+            )
+        )
+        self.assertTrue(
+            ent.process_telemetry_response(
+                {"ack": True, "seat_overage": {**notice, "sig": sig}}
+            )
+        )
+
+    def test_insecure_telemetry_endpoint_is_refused(self):
+        # #337 thread: cleartext telemetry exposes monthly sales totals and
+        # lets an on-path party forge the acknowledgement. A remote http
+        # endpoint is an integrity problem, and nothing is posted to it.
+        with override_settings(
+            TELEMETRY_ENDPOINT_URL="http://telemetry.example.test/v1",
+            TELEMETRY_URL="http://telemetry.example.test/v1",
+        ):
+            self.assertIn(
+                "telemetry endpoint is invalid or must be https",
+                ent._wiring_endpoint_problems(),
+            )
+            posted = []
+
+            def poster(url, payload, timeout=None):
+                posted.append(url)
+                return FakeResponse(200, {"ack": True})
+
+            ok, _error, _data = ent._post_telemetry({"schema_v": 1}, poster=poster)
+        self.assertFalse(ok)
+        self.assertEqual(posted, [])
+
+    def test_malformed_collector_url_is_reported_not_raised(self):
+        # #337 thread: urlparse raises ValueError on an unbalanced IPv6
+        # bracket; both callers must keep their contracts instead.
+        malformed = "https://[::1:8443/v1/beats"
+        with override_settings(
+            TELEMETRY_ENDPOINT_URL=malformed, TELEMETRY_URL=malformed
+        ):
+            self.assertIn(
+                "telemetry endpoint is invalid or must be https",
+                ent._wiring_endpoint_problems(),
+            )
+            posted = []
+
+            def poster(url, payload, timeout=None):
+                posted.append(url)
+                return FakeResponse(200, {"ack": True})
+
+            ok, error, data = ent._post_telemetry({"schema_v": 1}, poster=poster)
+        self.assertFalse(ok)
+        self.assertIn("endpoint", error)
+        self.assertIsNone(data)
+        self.assertEqual(posted, [])
+
+    def test_metering_failure_does_not_erase_a_wiring_integrity_verdict(self):
+        # #337 thread: the retry that skips the wiring assert can still fail
+        # on a missing FX rate; that config error must not restore the full
+        # mask over an already-detected integrity failure.
+        from ops.models import CurrencyRate
+
+        CurrencyRate.objects.filter(currency="USD").delete()
+        self.make_order("900.00", currency="USD")
+        with override_settings(TELEMETRY_ENDPOINT_URL="", TELEMETRY_URL=""):
+            with self.assertRaises(ent.ComplianceIntegrityError):
+                ent.build_monthly_kpi_context()
+            safe = ent.build_monthly_kpi_context_safe()
+        self.assertTrue(safe.entitlement.integrity_failed)
+        self.assertEqual(safe.entitlement.error_class, ent.ERROR_INTEGRITY)
+        self.assertEqual(safe.entitlement.feature_mask, ent.DEGRADED_MASK)
+        self.assertTrue(safe.entitlement.feature_mask & 0x04, "RBAC preserved")
+
+    def test_poster_ack_semantics_and_settings_timeout(self):
+        seen = {}
+
+        def make_poster(response):
+            def poster(url, payload, timeout=None):
+                seen["timeout"] = timeout
+                return response
+
+            return poster
+
+        for response, label in (
+            (FakeResponse(200, {"ack": False}), "ack false"),
+            (FakeResponse(200, {}), "no ack"),
+            (FakeResponse(200, "plain"), "non-json-bool"),
+            (FakeResponse(500, True), "http 500"),
+            (FakeResponse(None, True), "bad status"),
+        ):
+            row = ent.enqueue_telemetry(payload={"schema_v": 1})
+            with override_settings(TELEMETRY_TIMEOUT_SECONDS=7):
+                sent = ent.flush_telemetry_outbox(poster=make_poster(response))
+            self.assertEqual(sent, 0, label)
+            self.assertEqual(seen["timeout"], 7.0, label)
+            row.refresh_from_db()
+            self.assertEqual(row.status, TelemetryOutbox.Status.PENDING, label)
+            row.delete()
+        row = ent.enqueue_telemetry(payload={"schema_v": 1})
+        sent = ent.flush_telemetry_outbox(poster=make_poster(FakeResponse(200, True)))
+        self.assertEqual(sent, 1)
+        row.refresh_from_db()
+        self.assertEqual(row.status, TelemetryOutbox.Status.SENT)
+
+    def test_outbox_dedupe_updates_one_row(self):
+        payload1 = {"deployment_id": "a" * 64, "period": "2026-12", "v": 1}
+        payload2 = {"deployment_id": "a" * 64, "period": "2026-12", "v": 2}
+        row1 = ent.enqueue_telemetry(payload=payload1)
+        row1.attempts = 3
+        row1.save(update_fields=["attempts"])
+        row2 = ent.enqueue_telemetry(payload=payload2)
+        self.assertEqual(row1.pk, row2.pk)
+        self.assertEqual(
+            TelemetryOutbox.objects.filter(
+                deployment_id="a" * 64, period="2026-12"
+            ).count(),
+            1,
+        )
+        row2.refresh_from_db()
+        self.assertEqual(row2.payload["v"], 2)
+        self.assertEqual(row2.attempts, 0)
+        self.assertEqual(row2.status, TelemetryOutbox.Status.PENDING)
+
+    def test_outbox_purge_old_terminal_rows_only(self):
+        old_sent = TelemetryOutbox.objects.create(
+            payload={}, status=TelemetryOutbox.Status.SENT
+        )
+        TelemetryOutbox.objects.filter(pk=old_sent.pk).update(
+            created_at=timezone.now() - timedelta(days=40)
+        )
+        fresh_sent = TelemetryOutbox.objects.create(
+            payload={}, status=TelemetryOutbox.Status.SENT
+        )
+        old_pending = TelemetryOutbox.objects.create(
+            payload={}, status=TelemetryOutbox.Status.PENDING
+        )
+        TelemetryOutbox.objects.filter(pk=old_pending.pk).update(
+            created_at=timezone.now() - timedelta(days=40)
+        )
+        deleted = ent.purge_telemetry_outbox()
+        self.assertEqual(deleted, 1)
+        self.assertFalse(TelemetryOutbox.objects.filter(pk=old_sent.pk).exists())
+        self.assertTrue(TelemetryOutbox.objects.filter(pk=fresh_sent.pk).exists())
+        self.assertTrue(TelemetryOutbox.objects.filter(pk=old_pending.pk).exists())
+
+    def test_snapshot_forged_self_asserted_key_fails(self):
+        payload = {"schema_v": 1, "lic_id": "free"}
+        forged_sig = b64url(OTHER_PRIVATE.sign(ent.canonical_json_bytes(payload)))
+        forged = {
+            "payload": payload,
+            "signature": forged_sig,
+            "public_key": OTHER_PUB_PEM,
+        }
+        self.assertFalse(ent.verify_compliance_snapshot(forged))
+        self.assertFalse(ent.verify_compliance_snapshot(forged, PUB_PEM))
+        self.assertTrue(
+            ent.verify_compliance_snapshot(forged, public_key=OTHER_PUB_PEM)
+        )
+
+
+class WiringCouplingTests(LicenseOverrideMixin, TestCase):
+    """#337 thread: the wiring guard and its consumers are one unit.
+
+    On a clean deployment the guard passes and the snapshot signs; deleting a
+    required route or endpoint makes it FAIL loudly instead of no-op.
+    """
+
+    def test_clean_install_wiring_passes_and_snapshot_verifies(self):
+        self.assertEqual(ent.wiring_problems(), [])
+        snapshot = ent.build_compliance_snapshot()
+        self.assertTrue(
+            ent.verify_compliance_snapshot(snapshot, public_key=snapshot["public_key"])
+        )
+
+    def test_snapshot_view_serves_json_on_a_clean_install(self):
+        from django.contrib.auth.models import Group
+
+        staff = User.objects.create_user("snap-clean", is_staff=True)
+        staff.groups.add(Group.objects.get_or_create(name="admin")[0])
+        self.client.force_login(staff)
+        response = self.client.get("/admin/compliance-snapshot/")
+        self.assertEqual(response.status_code, 200, response.content[:300])
+        data = response.json()
+        self.assertTrue(
+            ent.verify_compliance_snapshot(data, public_key=data["public_key"])
+        )
+
+    def test_compliance_snapshot_route_is_required_by_the_wiring_guard(self):
+        # The coupling is deliberate: no route, no clean wiring. This pins
+        # the check; the scratch-copy deletion proof lives in the slice report.
+        with mock.patch("django.urls.reverse", side_effect=Exception("deleted")):
+            self.assertIn(
+                "compliance snapshot route is missing",
+                ent._wiring_service_problems(),
+            )
+
+    def test_missing_telemetry_endpoint_is_a_loud_integrity_alarm(self):
+        with override_settings(TELEMETRY_ENDPOINT_URL="", TELEMETRY_URL=""):
+            with self.assertRaises(ent.ComplianceIntegrityError):
+                ent.build_monthly_kpi_context()
+            safe = ent.build_monthly_kpi_context_safe()
+        self.assertEqual(safe.entitlement.feature_mask, ent.DEGRADED_MASK)
+        self.assertTrue(safe.entitlement.feature_mask & 0x04, "RBAC never clears")
+        self.assertTrue(safe.entitlement.integrity_failed)
+        self.assertEqual(safe.entitlement.error_class, ent.ERROR_INTEGRITY)
+        # The alarm clears once the wiring is back - never a silent no-op.
+        self.assertEqual(ent.wiring_problems(), [])
