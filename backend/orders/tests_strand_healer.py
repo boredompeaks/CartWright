@@ -948,30 +948,33 @@ class StrandHealerHeldTests(WebhookTestCase):
         client.payment.fetch.return_value = item
         # The refund webhook arrived before the payment could be bound, so it
         # is recorded bare; the held bind is what books it.
-        refund_body = {
-            "entity": "event",
-            "event": "payment.refunded",
-            "payload": {
-                "refund": {
-                    "entity": {
-                        "entity": "refund",
-                        "id": "rfnd_PARTIAL1",
-                        "payment_id": "pay_PARTIAL1",
-                        "amount": 20000,
-                        "currency": "INR",
+        # Two deliveries, so the sum (not just the last amount) is what
+        # has to match the gateway's 20000.
+        for index, amount_minor in ((1, 5000), (2, 15000)):
+            refund_body = {
+                "entity": "event",
+                "event": "payment.refunded",
+                "payload": {
+                    "refund": {
+                        "entity": {
+                            "entity": "refund",
+                            "id": f"rfnd_PARTIAL{index}",
+                            "payment_id": "pay_PARTIAL1",
+                            "amount": amount_minor,
+                            "currency": "INR",
+                        }
                     }
-                }
-            },
-        }
-        PaymentEvent.objects.create(
-            event_id="evt_RFND_REC1",
-            dedup_key="r" * 64,
-            event_type="payment.refunded",
-            payload=_minimised_payload(refund_body),
-            gateway_payment_id="pay_PARTIAL1",
-            amount=Decimal("200.00"),
-            outcome=PaymentEvent.Outcome.RECORDED,
-        )
+                },
+            }
+            PaymentEvent.objects.create(
+                event_id=f"evt_RFND_REC{index}",
+                dedup_key=str(index) * 64,
+                event_type="payment.refunded",
+                payload=_minimised_payload(refund_body),
+                gateway_payment_id="pay_PARTIAL1",
+                amount=Decimal("200.00") / 4 * index,
+                outcome=PaymentEvent.Outcome.RECORDED,
+            )
 
         summary = heal_stranded_captures()
 
@@ -980,8 +983,9 @@ class StrandHealerHeldTests(WebhookTestCase):
         self.assertEqual(order.payment_status, "partially_refunded")
         self.assertEqual(order.razorpay_payment_id, "pay_PARTIAL1")
         self.assertIsNotNone(order.held_for_refund_at)
-        booked = Refund.objects.get(order=order, status=Refund.Status.PROCESSED)
-        self.assertEqual(booked.amount, Decimal("200.00"))
+        booked = Refund.objects.filter(order=order, status=Refund.Status.PROCESSED)
+        self.assertEqual(booked.count(), 2)
+        self.assertEqual(sum(row.amount for row in booked), Decimal("200.00"))
         self.assertEqual(order.refundable_remaining, Decimal("1000.50"))
 
     def test_flag_off_held_capture_still_alerts(self):
