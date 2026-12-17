@@ -11,7 +11,7 @@ flag or importing the web layer.
 from django.apps import apps
 
 
-def maintenance_active():
+def maintenance_active() -> bool:
     """Whether the operator has put the store into maintenance.
 
     Read on every call, never cached, so clearing the flag takes effect on the
