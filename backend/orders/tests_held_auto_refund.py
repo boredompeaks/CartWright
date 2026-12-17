@@ -24,14 +24,17 @@ from django.db import connection, transaction
 from django.test import SimpleTestCase, TransactionTestCase, override_settings, tag
 from django.utils import timezone
 
-from orders import lifecycle
+from orders import held_auto_refund, held_refund_worker, lifecycle
 from orders import tasks as held_tasks
 from orders.held_auto_refund import (
     auto_refund_held_capture,
-    execute_held_capture_refund,
     reconcile_held_capture_refunds,
     reconcile_held_intent,
     register,
+)
+from orders.held_refund_worker import (
+    _narrow_refused_intent,
+    execute_held_capture_refund,
 )
 from orders.lifecycle import LifecycleEvent
 from orders.models import Order, PaymentEvent, Refund
@@ -180,6 +183,22 @@ class RegistrationTests(WebhookTestCase):
         self.assertEqual(lifecycle.hooks_for(HELD), (auto_refund_held_capture,))
         register()  # idempotent: registry dedupes per (event, hook)
         self.assertEqual(lifecycle.hooks_for(HELD), (auto_refund_held_capture,))
+
+
+@tag("orders")
+class MovedWorkerReExportTests(SimpleTestCase):
+    def test_old_path_re_exports_the_worker_objects(self):
+        # conventions.md:7-8 -- a move keeps the old path importable, bound
+        # to the same objects, until the shim is deliberately removed.
+        self.assertIs(
+            held_auto_refund.execute_held_capture_refund,
+            held_refund_worker.execute_held_capture_refund,
+        )
+        self.assertIs(
+            held_auto_refund._narrow_refused_intent,
+            held_refund_worker._narrow_refused_intent,
+        )
+        self.assertIs(held_auto_refund.SOURCE, held_refund_worker.SOURCE)
 
 
 @tag("orders")
@@ -998,10 +1017,107 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(intent.amount, Decimal("1200.50"))
         self.assertEqual(CountingAdapter.create_calls(), [])
 
+    def test_narrowing_proceeds_past_an_expired_reservation_with_attempt_evidence(self):
+        # Attempt evidence only defers while reserved_until is NULL: a lapsed
+        # reservation is the sweep's to settle, not this retry's to wait on.
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("200.00"),
+            reason="Early partial",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_EARLYPART2",
+        )
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("300.00"),
+            reason="Expired attempt",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=timezone.now() - timedelta(minutes=1),
+            gateway_attempted_at=timezone.now() - timedelta(minutes=2),
+            idempotency_key="expired-attempt-evidence",
+        )
+        intent = self._refused_held_intent(order)
+
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            self._drain(order.pk)
+
+        intent.refresh_from_db()
+        self.assertEqual(intent.amount, Decimal("1000.50"))
+
+    def test_narrowing_claim_horizon_is_exactly_the_claim_lease(self):
+        # The legacy-NULL fallback horizon is 2*timeout+60s: a row half a
+        # second past it is not competing, while a horizon one second longer
+        # would wrongly defer this retry.
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        legacy = self._legacy_null_reservation(order)
+        Refund.objects.filter(pk=legacy.pk).update(
+            updated_at=timezone.now()
+            - timedelta(seconds=2 * dj_settings.RAZORPAY_TIMEOUT + 60.5)
+        )
+        intent = self._refused_held_intent(order)
+
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            self._drain(order.pk)
+
+        intent.refresh_from_db()
+        self.assertEqual(intent.amount, Decimal("900.50"))
+
+    def test_narrowing_ignores_another_orders_live_reservation(self):
+        # Only this order's reservations can make its balance unprovable.
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        other = self.make_pending_order(
+            username="other-buyer", gateway_order="order_OTHER9"
+        )
+        Refund.objects.create(
+            order=other,
+            amount=Decimal("100.00"),
+            reason="Other order attempt",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=timezone.now() + timedelta(minutes=5),
+            idempotency_key="other-order-live-reservation",
+        )
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("200.00"),
+            reason="Early partial",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+            gateway_refund_id="rfnd_EARLYPART",
+        )
+        intent = self._refused_held_intent(order)
+
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            self._drain(order.pk)
+
+        intent.refresh_from_db()
+        self.assertEqual(intent.amount, Decimal("1000.50"))
+
+    def test_narrowing_reports_deferral_for_a_live_reservation(self):
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        Refund.objects.create(
+            order=order,
+            amount=Decimal("200.00"),
+            reason="Staff attempt",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            reserved_until=timezone.now() + timedelta(minutes=5),
+            idempotency_key="staff-live-reservation-log",
+        )
+        intent = self._refused_held_intent(order)
+
+        with self.assertLogs("orders.held_auto_refund", level="INFO") as logs:
+            narrowed = _narrow_refused_intent(intent.pk, order.pk, "pay_TEST9")
+
+        self.assertFalse(narrowed)
+        self.assertIn("narrowing deferred", logs.output[0])
+
     def test_narrowing_skips_a_failed_row_with_another_failure_code(self):
         # Only a definitive provider refusal is safe to resize.
         from common.models import AuditEvent
-        from orders import held_auto_refund
 
         order, _client_mock = self._stock_held_via_verify(flag=False)
         Refund.objects.create(
@@ -1022,7 +1138,7 @@ class HeldAutoRefundTests(WebhookTestCase):
             idempotency_key=f"held-capture-{order.pk}-pay_TEST9",
         )
 
-        held_auto_refund._narrow_refused_intent(refund.pk, order.pk, "pay_TEST9")
+        _narrow_refused_intent(refund.pk, order.pk, "pay_TEST9")
 
         refund.refresh_from_db()
         self.assertEqual(refund.amount, Decimal("1200.50"))

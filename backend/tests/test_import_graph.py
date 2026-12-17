@@ -18,7 +18,11 @@ SCC A edges, leaving only SCCs B, C and D (orders inventory/webhooks/refunds,
 shipping lifecycle/tasks, held-auto-refund/tasks): the count falls to 3.
 Slice 5 (orders recorded-refunds, plan §4.2) breaks SCC B: the deadlock retry
 moves to the ``orders._deadlock`` leaf and the recorded-refund reconciler to
-``orders.recorded_refunds``, so the count falls to 2.
+``orders.recorded_refunds``, so the count falls to 2. Slice 6 (held-refund
+worker, plan §4.4) breaks SCC D: the worker body moves to
+``orders.held_refund_worker``, ``orders/tasks.py`` imports it at top level and
+``orders.held_auto_refund`` imports the task at top level, so the count falls
+to 1 (SCC C, shipping lifecycle/tasks, remains for slice 7).
 """
 
 import ast
@@ -179,6 +183,6 @@ class ImportGraphTests(SimpleTestCase):
         )
         self.assertEqual(
             _scc_count(universe, top_plus_func),
-            2,
+            1,
             "update only in a #70 slice PR that breaks a cycle",
         )

@@ -396,6 +396,21 @@ class HealthEndpointTests(ApiTestCase):
         staff = get_health()
         self.assertFalse(staff["checks"]["notification_outbox_healthy"])
 
+    def test_health_probe_dispatches_no_alert_mail_even_when_degraded(self):
+        # S3/H3: the probe never sends SMTP; general degraded alerting moved to
+        # the worker tick. A stale row makes the real endpoint answer 503, with
+        # recipients configured so the pre-fix code would have mailed.
+        from unittest import mock
+
+        from common import notifications
+
+        self._outbox_row(due_seconds_ago=301, tag="no-side-effect")
+        with override_settings(ALERT_RECIPIENTS="ops@example.test"):
+            with mock.patch.object(notifications, "send_email") as send:
+                res = self.client.get("/health/")
+        self.assertEqual(res.status_code, 503, res.json())
+        send.assert_not_called()
+
     def test_health_degraded_when_backlog_exceeds_one_drain_batch(self):
         with override_settings(NOTIFICATION_OUTBOX_DRAIN_BATCH_SIZE=3):
             for i in range(3):

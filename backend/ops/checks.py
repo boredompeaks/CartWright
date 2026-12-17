@@ -16,12 +16,18 @@ from django.core.checks import Error, register
 
 from common import notifications
 
-from .alerts import _recipients, dead_letter_alert
+from .alerts import _recipients, check_notification_backlog, dead_letter_alert
+from .services import check_integration_health
 
 # The dead-letter alert lives in ops (ops -> common is the layer direction);
 # common.notifications dispatches through this slot. Registered on import, the
 # same boot seam as the checks below.
 notifications.register_dead_letter_hook(dead_letter_alert)
+# Post-drain alert surface: the drain command calls these after every
+# non-status pass, so beat and a cron deployment share one tick and /health/
+# stays side-effect-free. Registration lives here, not in common.
+notifications.register_post_drain_hook(check_notification_backlog)
+notifications.register_post_drain_hook(check_integration_health)
 
 # The app's two non-deployed environment names (the same allowlist seed_demo
 # refuses outside of). Kept local: importing a management command from an app
