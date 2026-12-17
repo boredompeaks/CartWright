@@ -44,6 +44,8 @@ EXPECTED_EXTRA_KEYS = {
     "reconcile_held_capture_refunds",  # task: PR193-delta2 (was delta1 omission)
     "sweep_refund_reservations",
     "purge_payment_events",
+    # D2 (#348): the healer for captured money on a pending order.
+    "heal_stranded_captures",
 }
 EXPECTED_EXTRA_TASKS = {
     "drain_recorded_captures": "orders.tasks.drain_recorded_captures",
@@ -52,6 +54,7 @@ EXPECTED_EXTRA_TASKS = {
     "reconcile_held_capture_refunds": "orders.tasks.reconcile_held_capture_refunds",
     "sweep_refund_reservations": "orders.tasks.sweep_refund_reservations",
     "purge_payment_events": "orders.tasks.purge_payment_events",
+    "heal_stranded_captures": "orders.tasks.heal_stranded_captures",
 }
 
 
@@ -112,6 +115,10 @@ class ExtraScheduleShapeTests(SimpleTestCase):
             extra["drain_recorded_refunds"]["schedule"].run_every,
             timedelta(seconds=60),
         )
+        self.assertEqual(
+            extra["heal_stranded_captures"]["schedule"].run_every,
+            timedelta(seconds=60),
+        )
 
     def test_a_fresh_entry_still_fires_at_the_wall_clock_slot(self):
         # A beat restart installs fresh entries; crontab anchoring means
@@ -133,6 +140,9 @@ class ExtraScheduleShapeTests(SimpleTestCase):
 
     def test_setting_defaults_are_the_hand_written_literals(self):
         self.assertEqual(settings.CELERY_BEAT_HELD_CAPTURE_RECONCILE_SECONDS, 60)
+        self.assertEqual(settings.CELERY_BEAT_STRAND_HEAL_SECONDS, 60)
+        self.assertEqual(settings.STRAND_HEAL_MIN_AGE_SECONDS, 300)
+        self.assertEqual(settings.STRAND_HEAL_PROBE_BATCH, 25)
         self.assertEqual(settings.CELERY_BEAT_PURGE_HOUR, 3)
         self.assertEqual(settings.PAYMENT_EVENT_RETENTION_DAYS, 30)
         self.assertEqual(settings.RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS, 900)
