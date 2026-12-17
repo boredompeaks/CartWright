@@ -165,14 +165,6 @@ class TaxRate(models.Model):
 
     class Meta:
         ordering = ("policy", "tax_kind", "id")
-        constraints = [
-            # One component per (policy, kind, HSN, tax code): two rows with
-            # the same key would both apply and silently double the rate.
-            models.UniqueConstraint(
-                fields=("policy", "tax_kind", "hsn_code", "tax_code"),
-                name="tax_rate_unique_component",
-            ),
-        ]
 
     def __str__(self):
         return f"{self.policy.code} {self.tax_kind} {self.rate}%"
@@ -197,3 +189,25 @@ class TaxRate(models.Model):
                 raise ValidationError(
                     {"policy": f"{self.policy.regime!r} is not registered"}
                 ) from None
+            # Overlap, not equality: two rows with the same component key may
+            # coexist only when their targets are disjoint (merchandise vs
+            # shipping). Two rows that both apply to the same target would
+            # silently add both rates.
+            mine = set(self.applies_to or ())
+            siblings = TaxRate.objects.filter(
+                policy_id=self.policy_id,
+                tax_kind=self.tax_kind,
+                tax_code=self.tax_code,
+                hsn_code=self.hsn_code,
+            ).exclude(pk=self.pk)
+            for sibling in siblings:
+                shared = mine & set(sibling.applies_to or ())
+                if shared:
+                    raise ValidationError(
+                        {
+                            "applies_to": (
+                                f"overlaps rate #{sibling.pk} for the same "
+                                f"component on {', '.join(sorted(shared))}"
+                            )
+                        }
+                    )

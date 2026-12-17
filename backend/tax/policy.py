@@ -337,8 +337,9 @@ def _most_specific(rules):
     for that component, never the sum of all of them. Specificity is decided
     per ``tax_kind`` so a CGST override does not drop a generic SGST row - the
     other half of the overlap bug. A tie at the longest prefix for one
-    component is impossible in the rate table: the unique constraint on
-    (policy, tax_kind, hsn_code, tax_code) refuses two rows with the same key.
+    component is refused by the rate table's overlap validation (two rows for
+    the same component may coexist only with disjoint targets), and this
+    function fails closed if a bypassed write ever produces one.
     """
     by_kind: dict[str, list] = {}
     for rule in rules:
@@ -348,7 +349,15 @@ def _most_specific(rules):
         keyed = [rule for rule in group if rule.hsn_code]
         if keyed:
             longest = max(len(rule.hsn_code) for rule in keyed)
-            selected.extend(rule for rule in keyed if len(rule.hsn_code) == longest)
+            chosen = [rule for rule in keyed if len(rule.hsn_code) == longest]
+            if len({(rule.tax_kind, rule.hsn_code) for rule in chosen}) != len(chosen):
+                # Two rows at the same specificity would both apply and add
+                # their rates. The table validation refuses this, but a
+                # bypassed write must fail closed, never double-charge.
+                raise TaxRateUnavailable(
+                    "overlapping tax rate rows for the same component and HSN"
+                )
+            selected.extend(chosen)
         else:
             selected.extend(group)
     return selected

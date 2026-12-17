@@ -29,6 +29,7 @@ from tax.policy import (
     TaxPolicy,
     TaxRateUnavailable,
     TaxRule,
+    _reconcile,
     allocate_discount,
     build_policy,
     quote_tax,
@@ -880,7 +881,8 @@ class RateTableLoaderTests(TestCase):
         self.assertEqual(rule.exemption_reason, "x")
 
     def test_the_effective_window_filters_rows(self):
-        self._policy(effective_from=date(2027, 1, 1))
+        policy = self._policy(effective_from=date(2027, 1, 1))
+        self._rate(policy)
         self.assertEqual(
             effective_policy_rows(currency="INR", as_of=date(2026, 6, 1)), []
         )
@@ -888,7 +890,8 @@ class RateTableLoaderTests(TestCase):
             load_policy(place_of_supply="IN-KA", currency="INR", as_of=date(2026, 6, 1))
 
     def test_the_currency_filters_rows(self):
-        self._policy(currency="EUR")
+        policy = self._policy(currency="EUR")
+        self._rate(policy)
         self.assertEqual(
             effective_policy_rows(currency="INR", as_of=date(2026, 6, 1)), []
         )
@@ -978,6 +981,21 @@ class RateTableLoaderTests(TestCase):
                 as_of=date(2026, 6, 1),
                 regime="EU-VAT",
             )
+
+    def test_a_specific_policy_with_no_rates_refuses_instead_of_falling_back(self):
+        generic = self._policy(place_of_supply="", version="generic")
+        self._rate(generic)
+        self._policy(place_of_supply="IN-KA", version="specific-empty")
+        # The specific policy is the answer, and it has no rules: refuse.
+        # Silently pricing the generic 18% instead would charge a rate the
+        # table did not select.
+        with self.assertRaises(TaxRateUnavailable):
+            load_policy(place_of_supply="IN-KA", currency="INR", as_of=date(2026, 6, 1))
+        # A policy with no rows that is NOT selected does not poison the read.
+        loaded = load_policy(
+            place_of_supply="IN-MH", currency="INR", as_of=date(2026, 6, 1)
+        )
+        self.assertEqual(loaded.version, "generic")
 
     def test_the_most_specific_place_wins_through_the_loader(self):
         country = self._policy(place_of_supply="IN", version="country")
@@ -2198,6 +2216,8 @@ class GateFindingTests(SimpleTestCase):
         self.assertEqual(gst.normalise_region("MH"), "MH")
         self.assertEqual(gst.normalise_region("IN-KA"), "KA")
         self.assertEqual(gst.normalise_region("Atlantis"), "ATLANTIS")
+        # A three-letter state name is looked up, not passed through.
+        self.assertEqual(gst.normalise_region("GOA"), "GA")
         self.assertEqual(gst.normalise_region(""), "")
         self.assertEqual(TaxRegime().normalise_region("Karnataka"), "Karnataka")
 
@@ -2255,3 +2275,35 @@ class GateFindingTests(SimpleTestCase):
             tax_share_for_return(snapshot, item, 1, prior_quantity_returned=3)
         with self.assertRaises(InvalidTaxInput):
             tax_share_for_return(snapshot, item, 2, prior_quantity_returned=2)
+
+
+class ReconcileRankTests(SimpleTestCase):
+    """Direct pins for the invoice-scope ranking (base vs exact, key tiebreak)."""
+
+    def _rounding(self):
+        return RoundingPolicy(scope="invoice", mode="half_up")
+
+    def test_invoice_rank_uses_the_remainder_not_the_signed_exact(self):
+        # exact .016 (floor .01, rem .006) and .024 (floor .02, rem .004);
+        # target .04, one unit: the larger REMAINDER (a) takes it.
+        amounts = _reconcile(
+            [
+                ("a", Decimal("10.00"), Decimal("0.016")),
+                ("b", Decimal("5.00"), Decimal("0.024")),
+            ],
+            currency="INR",
+            rounding=self._rounding(),
+        )
+        self.assertEqual(amounts, {"a": Decimal("0.02"), "b": Decimal("0.02")})
+
+    def test_invoice_tiebreak_is_the_key_not_the_base(self):
+        # Equal remainders (.005): the key decides, not the larger base.
+        amounts = _reconcile(
+            [
+                ("a", Decimal("5.00"), Decimal("0.005")),
+                ("b", Decimal("15.00"), Decimal("0.015")),
+            ],
+            currency="INR",
+            rounding=self._rounding(),
+        )
+        self.assertEqual(amounts, {"a": Decimal("0.01"), "b": Decimal("0.01")})

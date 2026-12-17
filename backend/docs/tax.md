@@ -96,12 +96,16 @@ says why. The hook is present and **off by default**
 3. Matching rules for the line: `TaxRate` rows of the selected policy whose
    `tax_code` equals the line's and whose `hsn_code` is empty or a prefix of
    the line's HSN. Per tax component, only the **longest** matching HSN prefix
-   applies; components with no HSN-specific row keep their generic row.
+   applies; components with no HSN-specific row keep their generic row. Two
+   rows for one component may coexist only with disjoint targets (merchandise
+   vs shipping); overlapping rows are refused by validation and fail closed
+   in the engine.
 4. The policy itself: most specific `place_of_supply` (state over country),
    then latest `effective_from`, then highest `version`; an exact tie is
-   refused as ambiguous. Place of supply is the ship-to for goods (the
-   customer's registration jurisdiction for B2B services), with GST state
-   names normalized to state codes.
+   refused as ambiguous. A selected policy with no rate rows is refused, never
+   silently replaced by a broader policy. Place of supply is the ship-to for
+   goods (the customer's registration jurisdiction for B2B services), with GST
+   state names normalized to state codes.
 
 One order, one currency: the engine reads the order currency, never converts,
 and there is no exchange rate anywhere in the seam.

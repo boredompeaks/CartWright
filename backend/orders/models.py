@@ -1064,8 +1064,16 @@ class OrderTaxLineQuerySet(models.QuerySet):
         # bulk_create's conflict modes are the other rewrite door:
         # update_conflicts=True with unique_fields/update_fields turns an
         # insert into an UPDATE of a frozen row (probed: 76.27 -> 0.00).
+        # After ``objs`` the positional order is batch_size, ignore_conflicts,
+        # update_conflicts, update_fields, unique_fields - inspect both forms.
+        positional_conflict = (
+            (len(args) >= 3 and args[2])
+            or (len(args) >= 4 and args[3])
+            or (len(args) >= 5 and args[4])
+        )
         if (
-            kwargs.get("update_conflicts")
+            positional_conflict
+            or kwargs.get("update_conflicts")
             or kwargs.get("update_fields")
             or kwargs.get("unique_fields")
         ):

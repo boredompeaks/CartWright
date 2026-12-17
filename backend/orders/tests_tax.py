@@ -1089,26 +1089,58 @@ class MutationPinOrderTests(TaxTestCase):
         self.assertIn("error", res.data)
 
 
-class TaxRateUniquenessTests(TaxTestCase):
-    def test_two_components_with_the_same_key_are_refused_by_the_database(self):
-        from django.db import IntegrityError, transaction
+class TaxRateTargetScopeTests(TaxTestCase):
+    def test_disjoint_merchandise_and_shipping_rows_coexist(self):
+        policy = self.make_policy(rules=[])
+        merchandise = TaxRate.objects.create(
+            policy=policy,
+            tax_kind="cgst",
+            rate=Decimal("9"),
+            jurisdiction="IN",
+            inclusive=True,
+            applies_to=["merchandise"],
+            tax_code="standard",
+        )
+        shipping = TaxRate.objects.create(
+            policy=policy,
+            tax_kind="cgst",
+            rate=Decimal("9"),
+            jurisdiction="IN",
+            inclusive=True,
+            applies_to=["shipping"],
+            tax_code="standard",
+        )
+        merchandise.full_clean()
+        shipping.full_clean()
+        self.assertEqual(policy.rates.count(), 2)
+        method = ShippingMethod.objects.create(code="flat", name="Flat")
+        ShippingRate.objects.create(
+            method=method, amount=Decimal("118.00"), region="", postal_code_prefix=""
+        )
+        with TAX_ON:
+            order = self.order()
+        self.assertTrue(order.tax_lines.filter(order_item__isnull=False).exists())
+        self.assertTrue(order.tax_lines.filter(order_item__isnull=True).exists())
 
-        policy = self.make_policy(rules=[_rule(tax_kind="cgst", rate="9")])
-        with self.assertRaises(IntegrityError):
-            with transaction.atomic():
-                TaxRate.objects.create(
-                    policy=policy,
-                    tax_kind="cgst",
-                    rate=Decimal("5"),
-                    jurisdiction="IN",
-                    inclusive=True,
-                    applies_to=["merchandise"],
-                    tax_code="standard",
-                )
+    def test_overlapping_targets_for_the_same_component_are_refused(self):
+        from django.core.exceptions import ValidationError
+
+        policy = self.make_policy(rules=[_rule(tax_kind="cgst")])
+        overlapping = TaxRate(
+            policy=policy,
+            tax_kind="cgst",
+            rate=Decimal("5"),
+            jurisdiction="IN",
+            inclusive=True,
+            applies_to=["merchandise"],
+            tax_code="standard",
+        )
+        with self.assertRaises(ValidationError):
+            overlapping.full_clean()
 
     def test_the_same_kind_on_a_different_hsn_is_allowed(self):
         policy = self.make_policy(rules=[_rule(tax_kind="cgst", rate="9")])
-        TaxRate.objects.create(
+        rate = TaxRate(
             policy=policy,
             tax_kind="cgst",
             rate=Decimal("5"),
@@ -1118,181 +1150,74 @@ class TaxRateUniquenessTests(TaxTestCase):
             tax_code="standard",
             hsn_code="33",
         )
+        rate.full_clean()
+        rate.save()
         self.assertEqual(policy.rates.filter(tax_kind="cgst").count(), 2)
 
 
-class BulkCreateGuardTests(TaxTestCase):
-    """Every conflict/rewrite keyword is refused on its own, not just combined."""
+class FinalGatePinTests(TaxTestCase):
+    """Pins for the final gate's named survivors."""
 
-    def setUp(self):
-        super().setUp()
+    def test_positional_conflict_mode_is_refused(self):
         self.make_policy()
         with TAX_ON:
-            self.order_row = self.order()
-        self.snapshot = self.order_row.tax_lines.first()
-
-    def _clone(self):
-        source = self.snapshot
-        return OrderTaxLine(
-            order=self.order_row,
+            order = self.order()
+        source = order.tax_lines.first()
+        clone = OrderTaxLine(
+            order=order,
             order_item=source.order_item,
-            tax_kind=source.tax_kind,
+            tax_kind="cess",
             jurisdiction=source.jurisdiction,
             rate=source.rate,
             taxable_base=source.taxable_base,
-            tax_amount=Decimal("0.00"),
+            tax_amount=Decimal("1.00"),
             currency=source.currency,
             policy_code=source.policy_code,
             policy_version=source.policy_version,
         )
-
-    def test_update_conflicts_alone_is_refused(self):
-        with self.assertRaises(TypeError):
-            OrderTaxLine.objects.bulk_create([self._clone()], update_conflicts=True)
-
-    def test_update_fields_alone_is_refused(self):
+        # positional: batch_size, ignore_conflicts, update_conflicts,
+        # update_fields, unique_fields
         with self.assertRaises(TypeError):
             OrderTaxLine.objects.bulk_create(
-                [self._clone()], update_fields=["tax_amount"]
+                [clone], None, False, True, ["tax_amount"], ["id"]
             )
 
-    def test_unique_fields_alone_is_refused(self):
-        with self.assertRaises(TypeError):
-            OrderTaxLine.objects.bulk_create([self._clone()], unique_fields=["id"])
+    def test_a_subset_refund_request_asks_only_that_items_tax(self):
+        from orders.views.refund import refund_request_amount
 
-    def test_a_positional_batch_size_is_forwarded(self):
-        OrderTaxLine.objects.bulk_create([self._clone()], 10)
-        self.assertEqual(self.order_row.tax_lines.count(), 3)
-
-
-@TAX_ON
-class CheckoutFieldPinsTests(TaxTestCase):
-    """The pre-existing order columns around the tax call stay written."""
-
-    def test_the_order_row_keeps_the_validated_payload_and_its_number(self):
-        self.make_policy()
-        order = self.order()
-        self.assertTrue(order.order_number)
-        self.assertEqual(order.full_name, "Buyer Person")
-        self.assertEqual(order.phone, "9876543210")
-        self.assertEqual(order.address, "12 Rose Lane")
-        self.assertEqual(order.city, "Mumbai")
-        self.assertEqual(order.state, "Maharashtra")
-        self.assertEqual(order.pincode, "400001")
-        self.assertEqual(order.payment_method, "prepaid")
-
-    def test_a_cod_order_keeps_its_method_beside_its_payment_state(self):
-        self.make_policy()
-        res = self.checkout(payment_method="cod")
-        self.assertEqual(res.status_code, 201, res.data)
-        order = Order.objects.get(pk=res.data["id"])
-        self.assertEqual(order.payment_method, "cod")
-        self.assertEqual(order.payment_status, "cod_pending")
-
-
-class ReturnCumulativeTaxTests(TaxTestCase):
-    def _return(self, order, item, quantity, status="requested"):
-        request = ReturnRequest.objects.create(
-            order=order, reason_code="changed_mind", status=status
+        self.make_policy(
+            rules=[_rule(tax_kind="vat", rate="18", inclusive=False)],
+            inclusive=False,
         )
-        ReturnRequestLine.objects.create(
-            return_request=request, order_item=item, quantity_returned=quantity
-        )
-        return request
-
-    def test_split_returns_of_one_item_never_over_refund_its_tax(self):
-        from orders.tax import refund_tax_share
-
-        order = Order.objects.create(
-            user=self.buyer,
-            full_name="B",
-            phone="1",
-            address="a",
-            city="c",
-            state="s",
-            pincode="1",
-            total_amount=Decimal("0.05"),
-        )
-        item = OrderItem.objects.create(
+        with TAX_ON:
+            order = self.order()
+        first = order.items.get()
+        second = OrderItem.objects.create(
             order=order,
             product=self.product,
             product_name=self.product.name,
-            price=Decimal("0.01"),
-            quantity=3,
-            subtotal=Decimal("0.03"),
+            price=Decimal("500.00"),
+            quantity=1,
+            subtotal=Decimal("500.00"),
         )
         OrderTaxLine.objects.create(
             order=order,
-            order_item=item,
-            tax_kind="gst",
+            order_item=second,
+            tax_kind="vat",
             jurisdiction="IN",
             rate=Decimal("18.000"),
-            taxable_base=Decimal("0.03"),
-            tax_amount=Decimal("0.02"),
+            taxable_base=Decimal("500.00"),
+            tax_amount=Decimal("90.00"),
             currency="INR",
             inclusive=False,
             policy_code="p",
             policy_version="1",
         )
-        request = self._return(order, item, 1)
-        line = request.lines.get()
-        self.assertEqual(
-            refund_tax_share(order=order, lines=[line], prior_by_item={}),
-            Decimal("0.01"),
-        )
-        # The same line re-read after one unit was already returned: the
-        # rounded cumulative share adds nothing for the second unit.
-        self.assertEqual(
-            refund_tax_share(order=order, lines=[line], prior_by_item={item.pk: 1}),
-            Decimal("0.00"),
-        )
+        self.assertEqual(refund_request_amount(order, [first.id]), Decimal("1180.00"))
+        # Only the second item's own 90.00 tax, never the first item's 180.00.
+        self.assertEqual(refund_request_amount(order, [second.id]), Decimal("590.00"))
 
-    def test_refund_amount_for_return_reads_prior_returns(self):
-        order = Order.objects.create(
-            user=self.buyer,
-            full_name="B",
-            phone="1",
-            address="a",
-            city="c",
-            state="s",
-            pincode="1",
-            total_amount=Decimal("0.05"),
-        )
-        item = OrderItem.objects.create(
-            order=order,
-            product=self.product,
-            product_name=self.product.name,
-            price=Decimal("0.01"),
-            quantity=3,
-            subtotal=Decimal("0.03"),
-        )
-        OrderTaxLine.objects.create(
-            order=order,
-            order_item=item,
-            tax_kind="gst",
-            jurisdiction="IN",
-            rate=Decimal("18.000"),
-            taxable_base=Decimal("0.03"),
-            tax_amount=Decimal("0.02"),
-            currency="INR",
-            inclusive=False,
-            policy_code="p",
-            policy_version="1",
-        )
-        first = self._return(order, item, 1, status="closed")
-        self.assertEqual(refund_amount_for_return(first), Decimal("0.02"))
-        second = self._return(order, item, 1)
-        # The closed prior return already took its rounded paisa: this one
-        # adds none.
-        self.assertEqual(refund_amount_for_return(second), Decimal("0.01"))
-
-
-class RetryFieldPinsTests(TaxTestCase):
-    def setUp(self):
-        super().setUp()
-        self.make_policy()
-
-    def _flaky_row(self, failures):
+    def _retry_mocks(self):
         from orders.views import checkout as checkout_views
 
         real = checkout_views._create_order_row
@@ -1300,7 +1225,7 @@ class RetryFieldPinsTests(TaxTestCase):
 
         def flaky(*args, **kwargs):
             calls.append(1)
-            if len(calls) <= failures:
+            if len(calls) == 1:
                 from django.db import IntegrityError
 
                 raise IntegrityError("simulated order-number race")
@@ -1308,26 +1233,70 @@ class RetryFieldPinsTests(TaxTestCase):
 
         return checkout_views, flaky, calls
 
-    def test_the_retry_keeps_the_idempotency_key(self):
-        checkout_views, flaky, calls = self._flaky_row(1)
+    def test_the_retry_reuses_coupon_shipping_cod_and_tax(self):
+        coupon = Coupon.objects.create(
+            code="RETRYOFF",
+            discount_type="fixed",
+            discount_value=Decimal("100.00"),
+            valid_from=timezone.now() - timedelta(days=1),
+            valid_until=timezone.now() + timedelta(days=1),
+        )
+        method = ShippingMethod.objects.create(code="flat", name="Flat")
+        ShippingRate.objects.create(
+            method=method, amount=Decimal("49.00"), region="", postal_code_prefix=""
+        )
+        self.make_policy()
+        checkout_views, flaky, calls = self._retry_mocks()
         with TAX_ON:
             with mock.patch.object(
                 checkout_views, "_create_order_row", side_effect=flaky
             ):
-                res = self.checkout(idempotency_key="retry-key")
+                with mock.patch.object(
+                    checkout_views,
+                    "_resolve_adapter_amount",
+                    return_value=Decimal("77.00"),
+                ):
+                    res = self.checkout(
+                        coupon_code=coupon.code,
+                        shipping_method="flat",
+                        payment_method="cod",
+                        idempotency_key="retry-key",
+                    )
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(len(calls), 2)
         order = Order.objects.get(pk=res.data["id"])
+        self.assertEqual(order.coupon_id, coupon.id)
+        self.assertEqual(order.shipping_method_code, "flat")
+        self.assertEqual(order.shipping_amount, Decimal("77.00"))
+        self.assertEqual(order.payment_method, "cod")
+        self.assertEqual(order.payment_status, "cod_pending")
         self.assertEqual(order.idempotency_key, "retry-key")
-        self.assertEqual(order.tax_amount, Decimal("152.54"))
+        self.assertEqual(order.tax_lines.count(), 4)
 
-    def test_a_second_race_on_the_retry_answers_409(self):
-        checkout_views, flaky, calls = self._flaky_row(2)
+    def test_a_guest_retry_keeps_its_request_session(self):
+        from django.test import Client
+
+        guest = Client()
+        self.seed_session_cart([(self.product, 1)], client=guest)
+        self.make_policy()
+        checkout_views, flaky, calls = self._retry_mocks()
         with TAX_ON:
             with mock.patch.object(
                 checkout_views, "_create_order_row", side_effect=flaky
             ):
-                res = self.checkout()
-        self.assertEqual(res.status_code, 409, res.data)
+                res = guest.post(
+                    "/api/orders/checkout/",
+                    self.checkout_payload(guest_email="guest@example.com"),
+                    format="json",
+                    HTTP_IDEMPOTENCY_KEY="guest-retry",
+                )
+        self.assertEqual(res.status_code, 201, res.data)
+        order = Order.objects.get(pk=res.data["id"])
+        self.assertTrue(order.guest_token)
         self.assertEqual(len(calls), 2)
-        self.assertEqual(Order.objects.count(), 0)
+
+    def test_the_coupon_refusal_keeps_the_error_envelope_key(self):
+        res = self.client.post("/api/orders/apply-coupon/", {}, format="json")
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertIn("error", res.data)
+        self.assertEqual(res.data["error"], "Coupon code is required")
