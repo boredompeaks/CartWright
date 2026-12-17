@@ -369,6 +369,19 @@ class IntegrationHealthAlertTests(ApiTestCase):
                 self.assertFalse(ops_services.check_integration_health())
         self.assertEqual(len(mail.outbox), 0)
 
+    def test_stale_heartbeat_with_an_empty_outbox_still_alerts(self):
+        # Devin #345-1: a dead pipeline with nothing queued must still page.
+        from common.models import NotificationDrainHeartbeat
+
+        NotificationDrainHeartbeat.objects.all().delete()
+        with isolated_alert_cache(ALERT_RECIPIENTS="staff@x.com"):
+            _clear_cooldowns()
+            with override_settings(NOTIFICATION_DRAIN_HEARTBEAT_GRACE_SECONDS=0):
+                self.assertTrue(ops_services.check_integration_health())
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].subject, "Integration outage alert")
+        self.assertIn("notification_outbox_healthy=False", mail.outbox[0].body)
+
 
 @tag("alerts")
 class NotificationBacklogAlertTests(ApiTestCase):
