@@ -202,7 +202,8 @@ class IndiaPostBeatTests(SimpleTestCase):
             out.stdout.strip().splitlines()[-1],
             "['drain_recorded_captures', 'node_heartbeat_sweep', "
             "'purge_payment_events', 'reconcile_held_capture_refunds', "
-            "'reconcile_payments', 'sweep_refund_reservations']",
+            "'reconcile_payments', 'send_telemetry_beat', "
+            "'sweep_refund_reservations']",
         )
 
 
