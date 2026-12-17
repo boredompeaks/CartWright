@@ -510,7 +510,8 @@ class RestackS2APolicyTests(LicenseOverrideMixin, TestCase):
             self.assertEqual(ent.parse_license().tier, "studio")
         # The same key may never mint a higher tier.
         wrong = jwt.encode(
-            jwt.decode(token, options={"verify_signature": False}) | {"tier": "enterprise"},
+            jwt.decode(token, options={"verify_signature": False})
+            | {"tier": "enterprise"},
             other_private,
             algorithm="EdDSA",
             headers={"kid": "studio-2026"},

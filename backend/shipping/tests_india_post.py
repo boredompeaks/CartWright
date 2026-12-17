@@ -200,9 +200,9 @@ class IndiaPostBeatTests(SimpleTestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(
             out.stdout.strip().splitlines()[-1],
-            "['drain_recorded_captures', 'purge_payment_events', "
-            "'reconcile_held_capture_refunds', 'reconcile_payments', "
-            "'sweep_refund_reservations']",
+            "['drain_recorded_captures', 'node_heartbeat_sweep', "
+            "'purge_payment_events', 'reconcile_held_capture_refunds', "
+            "'reconcile_payments', 'sweep_refund_reservations']",
         )
 
 
