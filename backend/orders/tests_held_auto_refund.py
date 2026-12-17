@@ -24,7 +24,7 @@ from django.db import connection, transaction
 from django.test import SimpleTestCase, TransactionTestCase, override_settings, tag
 from django.utils import timezone
 
-from orders import lifecycle
+from orders import held_auto_refund, held_refund_worker, lifecycle
 from orders import tasks as held_tasks
 from orders.held_auto_refund import (
     auto_refund_held_capture,
@@ -32,7 +32,10 @@ from orders.held_auto_refund import (
     reconcile_held_intent,
     register,
 )
-from orders.held_refund_worker import execute_held_capture_refund
+from orders.held_refund_worker import (
+    _narrow_refused_intent,
+    execute_held_capture_refund,
+)
 from orders.lifecycle import LifecycleEvent
 from orders.models import Order, PaymentEvent, Refund
 from orders.provider import (
@@ -180,6 +183,22 @@ class RegistrationTests(WebhookTestCase):
         self.assertEqual(lifecycle.hooks_for(HELD), (auto_refund_held_capture,))
         register()  # idempotent: registry dedupes per (event, hook)
         self.assertEqual(lifecycle.hooks_for(HELD), (auto_refund_held_capture,))
+
+
+@tag("orders")
+class MovedWorkerReExportTests(SimpleTestCase):
+    def test_old_path_re_exports_the_worker_objects(self):
+        # conventions.md:7-8 -- a move keeps the old path importable, bound
+        # to the same objects, until the shim is deliberately removed.
+        self.assertIs(
+            held_auto_refund.execute_held_capture_refund,
+            held_refund_worker.execute_held_capture_refund,
+        )
+        self.assertIs(
+            held_auto_refund._narrow_refused_intent,
+            held_refund_worker._narrow_refused_intent,
+        )
+        self.assertIs(held_auto_refund.SOURCE, held_refund_worker.SOURCE)
 
 
 @tag("orders")
@@ -1048,8 +1067,6 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(intent.amount, Decimal("1000.50"))
 
     def test_narrowing_reports_deferral_for_a_live_reservation(self):
-        from orders.held_refund_worker import _narrow_refused_intent
-
         order, _client_mock = self._stock_held_via_verify(flag=False)
         Refund.objects.create(
             order=order,
@@ -1071,7 +1088,6 @@ class HeldAutoRefundTests(WebhookTestCase):
     def test_narrowing_skips_a_failed_row_with_another_failure_code(self):
         # Only a definitive provider refusal is safe to resize.
         from common.models import AuditEvent
-        from orders.held_refund_worker import _narrow_refused_intent
 
         order, _client_mock = self._stock_held_via_verify(flag=False)
         Refund.objects.create(

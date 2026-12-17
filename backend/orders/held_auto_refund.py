@@ -21,7 +21,14 @@ from django.utils import timezone
 
 from common.money import quantize_money
 
+# Re-exports for the pre-move path (conventions.md:7-8): same objects, and
+# the shim is not removed in this slice.
 from .held_refund_worker import KEY_PREFIX, REASON, _key
+from .held_refund_worker import SOURCE as SOURCE
+from .held_refund_worker import _narrow_refused_intent as _narrow_refused_intent
+from .held_refund_worker import (
+    execute_held_capture_refund as execute_held_capture_refund,
+)
 from .lifecycle import PAYMENT_CAPTURE_HELD, register_lifecycle_hook
 from .models import Order, Refund
 from .refunds import (
