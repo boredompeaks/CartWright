@@ -296,9 +296,7 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
         """
         from ops.entitlement import new_staff_enrollment_allowed
 
-        return not new_staff_enrollment_allowed(
-            self._entitlement_context_safe(request)
-        )
+        return not new_staff_enrollment_allowed(self._entitlement_context_safe(request))
 
     def has_add_permission(self, request):
         if not super().has_add_permission(request):
@@ -308,6 +306,20 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
     def has_delete_permission(self, request, obj=None):
         # Deleting a staff user is an RBAC operation: never licence-gated.
         return super().has_delete_permission(request, obj)
+
+    def _throttled_selection(self, action_name, request, queryset):
+        """Staff-account deletion is RBAC: never entitle-throttled.
+
+        Owner ruling (#332): RBAC is excluded from the licence blast
+        radius. A selection that also contains customer rows keeps the
+        normal one-item throttle, so the exemption stays narrow.
+        """
+        if (
+            action_name == "delete_selected"
+            and not queryset.filter(is_staff=False).exists()
+        ):
+            return queryset, False
+        return super()._throttled_selection(action_name, request, queryset)
 
     def get_fieldsets(self, request, obj=None):
         fieldsets = super().get_fieldsets(request, obj)
@@ -508,10 +520,22 @@ class StoreUserAdmin(RoleAwareModelAdmin, DjangoUserAdmin):
             raise PermissionDenied(
                 "Staff management is locked under the current license."
             )
+        # New staff enrollment is the ONE narrow licence guard (owner
+        # ruling, #332): it covers the add form and promoting an existing
+        # non-staff account. Existing staff edits, role changes,
+        # deactivation, reactivation and login are never gated.
+        was_privileged = False
+        if change:
+            stored = (
+                self.model._default_manager.filter(pk=obj.pk)
+                .values_list("is_staff", "is_superuser")
+                .first()
+            )
+            was_privileged = bool(stored and (stored[0] or stored[1]))
         if (
-            not change
-            and (obj.is_staff or obj.is_superuser)
-            and self._staff_management_locked(request)
+            (obj.is_staff or obj.is_superuser)
+            and not was_privileged
+            and self._new_enrollment_blocked(request)
         ):
             raise PermissionDenied("Adding staff is locked under the current license.")
         super().save_model(request, obj, form, change)

@@ -91,8 +91,14 @@ class MFAAdminSite(AdminSite):
         # RequestFactory callers (admin method tests) have no session: the
         # banner must never turn a context build into a 500.
         session = getattr(request, "session", None)
-        query = getattr(request, "GET", {})
-        if session is not None and query.get("dismiss_entitlement_banner"):
+        # Dismissal is a deliberate, same-site POST (the banner form carries
+        # the CSRF token). A cross-site GET must never hide the banner or a
+        # later integrity alert for the session.
+        if (
+            session is not None
+            and request.method == "POST"
+            and request.POST.get("dismiss_entitlement_banner")
+        ):
             session["entitlement_banner_dismissed"] = True
         dismissed = bool(
             session is not None and session.get("entitlement_banner_dismissed")
