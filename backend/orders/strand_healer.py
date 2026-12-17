@@ -57,6 +57,7 @@ from .state import (
     PAYMENT_CAPTURED,
     PAYMENT_METHOD_PREPAID,
     WEBHOOK_EVENT_CAPTURED,
+    WEBHOOK_REFUND_EVENTS,
     payment_transition_allowed,
 )
 from .webhooks import (
@@ -439,16 +440,31 @@ def _retry_refused_capture(order, event, summary):
         )
         return
     if _already_refunded(record):
-        _record_and_alert(
-            summary,
-            Resolution(
-                RESOLUTION_UNRESOLVED,
-                event.gateway_payment_id,
-                "gateway payment already refunded; not rebinding",
-            ),
-            order.pk,
+        refunded_minor, _refund_status = _refunded_minor(record)
+        recorded_minor = _recorded_refund_minor(event.gateway_payment_id)
+        # A cancelled order can never be sold, so the held bind is its only
+        # disposition - and the bind books every recorded refund under the
+        # order lock before the auto-refund hook sizes the remainder. Bind
+        # only when the gateway's refunded figure is exactly the recorded
+        # deliveries: otherwise the gateway returned money this store cannot
+        # account for, and rebinding would expose a false refundable balance.
+        accountable = (
+            order.status == "cancelled"
+            and refunded_minor > 0
+            and recorded_minor is not None
+            and recorded_minor == refunded_minor
         )
-        return
+        if not accountable:
+            _record_and_alert(
+                summary,
+                Resolution(
+                    RESOLUTION_UNRESOLVED,
+                    event.gateway_payment_id,
+                    "gateway payment already refunded; not rebinding",
+                ),
+                order.pk,
+            )
+            return
     if str(record.id or "") != str(event.gateway_payment_id or "") or str(
         record.gateway_order_id or ""
     ) != str(order.razorpay_order_id or ""):
@@ -635,6 +651,27 @@ def _already_refunded(record):
         or refund_status in ("partial", "full")
         or record.status in ("refunded", "partially_refunded")
     )
+
+
+def _recorded_refund_minor(gateway_payment_id):
+    """Sum of bare recorded refund deliveries for a payment, or ``None``.
+
+    These are provider refunds the store received but could not book because
+    the payment was never attached to its order. ``None`` means at least one
+    delivery carries no usable amount, so nothing can be proven.
+    """
+    total = 0
+    events = PaymentEvent.objects.filter(
+        event_type__in=WEBHOOK_REFUND_EVENTS,
+        gateway_payment_id=gateway_payment_id,
+        outcome=PaymentEvent.Outcome.RECORDED,
+    ).order_by("id")
+    for event in events:
+        amount = _entity(event.payload, "refund").get("amount")
+        if isinstance(amount, bool) or not isinstance(amount, int):
+            return None
+        total += amount
+    return total
 
 
 def _apply_record(order, record):

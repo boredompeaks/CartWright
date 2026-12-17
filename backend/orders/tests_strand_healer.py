@@ -929,6 +929,61 @@ class StrandHealerHeldTests(WebhookTestCase):
         self.assertEqual(Refund.objects.count(), 0)
         self.assertEqual(len(mail.outbox), 1)
 
+    def test_accounted_partial_refund_binds_held_and_books_the_refund(self):
+        order = self.make_pending_order(username="maint-partial")
+        order.status = "cancelled"
+        order.save(update_fields=["status"])
+        body = self.capture_event(order, payment_id="pay_PARTIAL1")
+        _recorded_event(
+            order,
+            body,
+            event_id="evt_PARTIAL1",
+            outcome=PaymentEvent.Outcome.REFUSED,
+        )
+        client = self.razorpay_mock(order_id=order.razorpay_order_id)
+        item = _payment_item(
+            payment_id="pay_PARTIAL1", order_id=order.razorpay_order_id
+        )
+        item.update(amount_refunded=20000, refund_status="partial")
+        client.payment.fetch.return_value = item
+        # The refund webhook arrived before the payment could be bound, so it
+        # is recorded bare; the held bind is what books it.
+        refund_body = {
+            "entity": "event",
+            "event": "payment.refunded",
+            "payload": {
+                "refund": {
+                    "entity": {
+                        "entity": "refund",
+                        "id": "rfnd_PARTIAL1",
+                        "payment_id": "pay_PARTIAL1",
+                        "amount": 20000,
+                        "currency": "INR",
+                    }
+                }
+            },
+        }
+        PaymentEvent.objects.create(
+            event_id="evt_RFND_REC1",
+            dedup_key="r" * 64,
+            event_type="payment.refunded",
+            payload=_minimised_payload(refund_body),
+            gateway_payment_id="pay_PARTIAL1",
+            amount=Decimal("200.00"),
+            outcome=PaymentEvent.Outcome.RECORDED,
+        )
+
+        summary = heal_stranded_captures()
+
+        self.assertEqual(summary.held, 1)
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(order.razorpay_payment_id, "pay_PARTIAL1")
+        self.assertIsNotNone(order.held_for_refund_at)
+        booked = Refund.objects.get(order=order, status=Refund.Status.PROCESSED)
+        self.assertEqual(booked.amount, Decimal("200.00"))
+        self.assertEqual(order.refundable_remaining, Decimal("1000.50"))
+
     def test_flag_off_held_capture_still_alerts(self):
         self._stranded_stockout()
         with override_settings(ALERT_RECIPIENTS="staff@x.com"):
