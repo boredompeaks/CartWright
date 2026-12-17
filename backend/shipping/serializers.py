@@ -7,6 +7,8 @@ the amount rides as a decimal string so a JSON double cannot change the price.
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
+from config.openapi import enum_ref_field
+
 from .models import Shipment, ShipmentEvent
 
 
@@ -33,7 +35,7 @@ class ShipmentEventSerializer(serializers.ModelSerializer):
     absent from the customer contract.
     """
 
-    status = serializers.CharField(source="to_status")
+    status = enum_ref_field("ShipmentTrackingStatusEnum", source="to_status")
     occurred_at = serializers.DateTimeField(source="created_at")
 
     class Meta:

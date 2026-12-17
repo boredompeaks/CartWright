@@ -1365,6 +1365,10 @@ SPECTACULAR_SETTINGS = {
         "rest_framework.authentication.SessionAuthentication",
     ],
     "PREPROCESSING_HOOKS": ["config.openapi.only_v1_endpoints"],
+    "POSTPROCESSING_HOOKS": [
+        "drf_spectacular.hooks.postprocess_schema_enums",
+        "config.openapi.type_blank_string_alternatives",
+    ],
     "SWAGGER_UI_DIST": "SIDECAR",
     "SWAGGER_UI_FAVICON_HREF": "SIDECAR",
     "REDOC_DIST": "SIDECAR",
@@ -1373,6 +1377,16 @@ SPECTACULAR_SETTINGS = {
     # nothing. Deliberate choice (Devin #251): disable the control rather
     # than ship it broken -- Swagger UI keeps its own filter/search.
     "REDOC_UI_SETTINGS": {"disableSearch": True},
+    # Stable, semantic names for enum components that have no model serializer
+    # to mint them: without an override the name depends on which serializer
+    # happened to emit the choice set first. Existing components are not
+    # listed, so their published names cannot change.
+    "ENUM_NAME_OVERRIDES": {
+        "RefundKindEnum": "orders.models.Refund.Kind",
+        "RefundStatusEnum": "orders.models.Refund.Status",
+        "PaymentEventOutcomeEnum": "orders.models.PaymentEvent.Outcome",
+        "RazorpayWebhookStatusEnum": ["ok", "duplicate"],
+    },
     "APPEND_COMPONENTS": {
         "schemas": {
             "ErrorEnvelope": {

@@ -24,6 +24,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest import mock
 
+import razorpay
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.db import close_old_connections, connection
@@ -34,6 +35,7 @@ from rest_framework.test import APIClient
 from cart.models import Cart, CartItem
 from common.money import to_minor_units
 from common.testing import ApiTestCase
+from orders import inventory as inventory_module
 from orders.inventory import (
     StockUnavailable,
     commit_order_sale,
@@ -991,7 +993,7 @@ class VariantOversellRaceTests(TransactionTestCase):
         ProductVariant.objects.filter(pk=self.variant_b.pk).update(stock=1)
 
         gateway_ids = {"alice": "order_VRACE_A", "bob": "order_VRACE_B"}
-        with mock.patch("razorpay.Client") as client_cls:
+        with mock.patch.object(razorpay, "Client") as client_cls:
             gateway = client_cls.return_value
             gateway.order.create.side_effect = [
                 {"id": gateway_ids[name]} for name in ("alice", "bob")
@@ -1149,7 +1151,7 @@ class VariantOversellRaceTests(TransactionTestCase):
         def sale_side():
             close_old_connections()
             try:
-                with mock.patch("orders.inventory.Cart", PausedCart):
+                with mock.patch.object(inventory_module, "Cart", PausedCart):
                     commit_order_sale(order)
             except Exception as exc:  # noqa: BLE001 - surfaced below
                 errors["sale"] = repr(exc)

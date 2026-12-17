@@ -33,6 +33,8 @@ from ops.models import (
     MAX_RETURN_WINDOW_DAYS,
     SiteSettings,
 )
+from orders import admin as orders_admin
+from orders import returns as returns_module
 from orders import urls as orders_urls
 from orders.admin import (
     RETURN_CAPABILITY_MAP,
@@ -1186,7 +1188,7 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
         self._require_refund_link()
         request_pk = self._file()
 
-        with patch("orders.admin.ensure_refund_capability") as capability:
+        with patch.object(orders_admin, "ensure_refund_capability") as capability:
             res = self._post_status(request_pk, ReturnRequest.Status.APPROVED)
         self.assertEqual(res.status_code, 302)
         capability.assert_called_once()
@@ -1487,7 +1489,7 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
             concurrent.status = ReturnRequest.Status.REJECTED
             concurrent.save(update_fields=["status", "updated_at"])
 
-        with patch("orders.returns.hooks_for", return_value=[race]):
+        with patch.object(returns_module, "hooks_for", return_value=[race]):
             with self.assertLogs("orders.returns", level="CRITICAL") as logged:
                 with self.assertRaises(ReturnTransitionRefused):
                     transition_return(
@@ -1523,7 +1525,7 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
             concurrent.status = ReturnRequest.Status.REJECTED
             concurrent.save(update_fields=["status", "updated_at"])
 
-        with patch("orders.returns.hooks_for", return_value=[race]):
+        with patch.object(returns_module, "hooks_for", return_value=[race]):
             with self.assertNoLogs("orders.returns", level="CRITICAL"):
                 with self.assertRaises(ReturnTransitionRefused):
                     transition_return(
@@ -1549,7 +1551,7 @@ class ReturnRefundLifecycleTests(ReturnTestCase):
             concurrent.status = ReturnRequest.Status.REJECTED
             concurrent.save(update_fields=["status", "updated_at"])
 
-        with patch("orders.returns.hooks_for", return_value=[race]):
+        with patch.object(returns_module, "hooks_for", return_value=[race]):
             with self.assertNoLogs("orders.returns", level="CRITICAL"):
                 with self.assertRaises(ReturnTransitionRefused):
                     transition_return(

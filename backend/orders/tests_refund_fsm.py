@@ -18,6 +18,7 @@ from django.utils import timezone
 
 from common.roles import ROLE_FINANCE
 from common.testing import ApiTestCase
+from orders import refunds as refunds_module
 from orders import state as order_state
 from orders.models import (
     Order,
@@ -998,7 +999,9 @@ class ExpiredReopenAmountTests(RefundFSMBase):
         order = self.captured_order()
         row = self._expired_row(order)
         adapter = self._adapter(order)
-        with mock.patch("orders.refunds.get_provider_adapter", return_value=adapter):
+        with mock.patch.object(
+            refunds_module, "get_provider_adapter", return_value=adapter
+        ):
             with self.assertRaises(RefundRefused) as caught:
                 issue_refund(
                     self.request_by(),
@@ -1023,7 +1026,9 @@ class ExpiredReopenAmountTests(RefundFSMBase):
         order = self.captured_order()
         row = self._expired_row(order)
         adapter = self._adapter(order)
-        with mock.patch("orders.refunds.get_provider_adapter", return_value=adapter):
+        with mock.patch.object(
+            refunds_module, "get_provider_adapter", return_value=adapter
+        ):
             receipt = issue_refund(
                 self.request_by(),
                 order_id=order.pk,
@@ -1566,8 +1571,8 @@ class Round2PinTests(RefundFSMBase):
             failure_code=Refund.FailureCode.RESERVATION_EXPIRED,
             idempotency_key="fsm-verify-flags",
         )
-        with mock.patch(
-            "orders.refunds.get_provider_adapter", return_value=NotFoundAdapter()
+        with mock.patch.object(
+            refunds_module, "get_provider_adapter", return_value=NotFoundAdapter()
         ):
             receipt, verified = _verify_expired_reopen(
                 request=self.request_by(),
@@ -1603,7 +1608,9 @@ class Round2PinTests(RefundFSMBase):
             )
         )
         seen = []
-        with mock.patch("orders.refunds.get_provider_adapter", return_value=adapter):
+        with mock.patch.object(
+            refunds_module, "get_provider_adapter", return_value=adapter
+        ):
             receipt = issue_refund(
                 self.request_by(),
                 order_id=order.pk,
@@ -1706,7 +1713,9 @@ class LostResponseRecoveryTests(RefundFSMBase):
                 raw={},
             )
         )
-        with mock.patch("orders.refunds.get_provider_adapter", return_value=adapter):
+        with mock.patch.object(
+            refunds_module, "get_provider_adapter", return_value=adapter
+        ):
             with self.assertLogs("orders.refunds", level="INFO") as logs:
                 receipt = issue_refund(
                     self.request_by(),
@@ -1746,8 +1755,9 @@ class LostResponseRecoveryTests(RefundFSMBase):
                     raise ProviderRefundNotFound("none")
                 raise AssertionError("echo id must not be fetched on amount mismatch")
 
-        with mock.patch(
-            "orders.refunds.get_provider_adapter",
+        with mock.patch.object(
+            refunds_module,
+            "get_provider_adapter",
             return_value=NotFoundForNoneAdapter(),
         ):
             with self.assertRaises(RefundRefused) as caught:
@@ -1782,7 +1792,9 @@ class LostResponseRecoveryTests(RefundFSMBase):
             )
         )
         with (
-            mock.patch("orders.refunds.get_provider_adapter", return_value=adapter),
+            mock.patch.object(
+                refunds_module, "get_provider_adapter", return_value=adapter
+            ),
             mock.patch.object(
                 refunds_module,
                 "_settle_refund",
@@ -1832,7 +1844,9 @@ class LostResponseRecoveryTests(RefundFSMBase):
             return real_settle(**kwargs)
 
         with (
-            mock.patch("orders.refunds.get_provider_adapter", return_value=adapter),
+            mock.patch.object(
+                refunds_module, "get_provider_adapter", return_value=adapter
+            ),
             mock.patch.object(
                 refunds_module, "_settle_refund", side_effect=flaky_settle
             ),
@@ -1897,8 +1911,8 @@ class Round3PinTests(RefundFSMBase):
                     raise ProviderRefundNotFound("none")
                 raise AssertionError("keyed echo id must never be fetched here")
 
-        with mock.patch(
-            "orders.refunds.get_provider_adapter", return_value=NotFoundAdapter()
+        with mock.patch.object(
+            refunds_module, "get_provider_adapter", return_value=NotFoundAdapter()
         ):
             with self.assertRaises(RefundRefused) as caught:
                 issue_refund(
@@ -2034,8 +2048,8 @@ class Round3PinTests(RefundFSMBase):
             def fetch_refund(self, payment_id, gateway_refund_id):
                 raise AssertionError("no expired candidate must not fetch")
 
-        with mock.patch(
-            "orders.refunds.get_provider_adapter", return_value=ExplodingAdapter()
+        with mock.patch.object(
+            refunds_module, "get_provider_adapter", return_value=ExplodingAdapter()
         ):
             receipt, verified = _verify_expired_reopen(
                 request=self.request_by(),
@@ -2095,7 +2109,9 @@ class Round3PinTests(RefundFSMBase):
             raise OperationalError("deadlock detected (40P01)")
 
         with (
-            mock.patch("orders.refunds.get_provider_adapter", return_value=adapter),
+            mock.patch.object(
+                refunds_module, "get_provider_adapter", return_value=adapter
+            ),
             mock.patch.object(
                 refunds_module, "_settle_refund", side_effect=always_deadlocked
             ),
@@ -2236,8 +2252,9 @@ class WiredRedriveBoundaryTests(RefundFSMBase):
         ret = ReturnRequest.objects.create(
             order=order, reason_code="damaged", status=ReturnRequest.Status.APPROVED
         )
-        with mock.patch(
-            "orders.refunds.refund_payment",
+        with mock.patch.object(
+            refunds_module,
+            "refund_payment",
             side_effect=RefundGatewayError("provider timed out"),
         ):
             with self.assertRaises(ReturnTransitionRefused) as caught:
@@ -2297,7 +2314,9 @@ class WiredRedriveBoundaryTests(RefundFSMBase):
                 raw={},
             )
         )
-        with mock.patch("orders.refunds.get_provider_adapter", return_value=adapter):
+        with mock.patch.object(
+            refunds_module, "get_provider_adapter", return_value=adapter
+        ):
             locked = transition_return(
                 self.request_by(),
                 ret,

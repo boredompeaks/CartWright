@@ -28,6 +28,7 @@ from common.models import AuditEvent
 from orders.inventory import CouponUsageExceeded
 from orders.models import Order, PaymentEvent, Refund
 from orders.tests_webhooks import WEBHOOK_SECRET, WebhookTestCase
+from orders.views import payment as payment_views
 from products.models import Product, StockMovement, StockReservation
 
 
@@ -223,8 +224,9 @@ class VerifyHeldBindTests(WebhookTestCase):
         hold = self.hold_for(order, product, quantity=1)
         self._login_and_mock(order)
 
-        with mock.patch(
-            "orders.views.payment.commit_order_sale",
+        with mock.patch.object(
+            payment_views,
+            "commit_order_sale",
             side_effect=CouponUsageExceeded(coupon.pk, 1, 1),
         ):
             res = self._verify(order)
@@ -434,7 +436,7 @@ class CouponEligibilityWriterTests(WebhookTestCase):
     def _deliver(self, order, event_id, frozen=None):
         if frozen is None:
             return self.deliver(self.capture_event(order), event_id=event_id)
-        with mock.patch("orders.inventory.timezone.now", return_value=frozen):
+        with mock.patch.object(timezone, "now", return_value=frozen):
             return self.deliver(self.capture_event(order), event_id=event_id)
 
     def _assert_webhook_sold(self, order, product, coupon, hold, event_id):

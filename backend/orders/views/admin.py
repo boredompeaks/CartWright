@@ -21,7 +21,7 @@ from common.permissions import (
     HasOrdersRead,
     user_has_capability,
 )
-from config.openapi import ERROR_ENVELOPE_REF
+from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
 
 # A cancelled checkout releases its holds in the same transaction.
 from products.models import StockReservation
@@ -64,7 +64,7 @@ _ORDER_TRANSITION = inline_serializer(
     fields={
         "message": serializers.CharField(),
         "order_id": serializers.IntegerField(),
-        "status": serializers.CharField(),
+        "status": enum_ref_field("OrderStatusEnum"),
     },
 )
 _PAGE_PARAMS = [
