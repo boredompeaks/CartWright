@@ -166,11 +166,10 @@ class InclusiveGstCheckoutTests(TaxTestCase):
         self.assertEqual(res.status_code, 201, res.data)
         order = Order.objects.get(pk=res.data["id"])
         self.assertEqual(order.discount_amount, Decimal("100.00"))
-        bases = sum(
-            (line.taxable_base for line in order.tax_lines.all()), Decimal("0.00")
-        )
-        # Both components share the same 900.00 discounted base.
-        self.assertEqual(bases, Decimal("1800.00"))
+        bases = {line.taxable_base for line in order.tax_lines.all()}
+        # Both inclusive components share the NET taxable value:
+        # 900.00 discounted gross - 137.29 extracted tax = 762.71.
+        self.assertEqual(bases, {Decimal("762.71")})
         # 900.00 inclusive at 18% = 137.29 (68.64 + 68.64 rounded per kind).
         self.assertEqual(order.tax_amount, Decimal("137.28"))
 
@@ -241,7 +240,7 @@ class TaxRefusalTests(TaxTestCase):
     def test_no_effective_policy_refuses_checkout(self):
         res = self.checkout()
         self.assertEqual(res.status_code, 400, res.data)
-        self.assertIn("no tax policy", str(res.data))
+        self.assertIn("Tax could not be priced", str(res.data))
         self.assertEqual(Order.objects.count(), 0)
 
     def test_a_policy_in_another_currency_refuses(self):
@@ -256,7 +255,7 @@ class TaxRefusalTests(TaxTestCase):
         self.make_policy()
         res = self.checkout()
         self.assertEqual(res.status_code, 400, res.data)
-        self.assertIn("no tax rule", str(res.data))
+        self.assertIn("Tax could not be priced", str(res.data))
         self.assertEqual(Order.objects.count(), 0)
 
     def test_an_expired_policy_refuses_checkout(self):
@@ -797,6 +796,36 @@ class TaxHelperTests(TaxTestCase):
         )
         self.assertEqual(resolved.place_of_supply, "DE-BE")
 
+    def test_destination_from_normalises_with_the_regime(self):
+        from orders.tax import destination_from
+        from tax.regimes import GSTRegime
+
+        with override_settings(TAX_DEFAULT_COUNTRY="IN"):
+            destination = destination_from({"state": "Karnataka"}, GSTRegime())
+        self.assertEqual(destination.region, "KA")
+        self.assertEqual(destination.country, "IN")
+
+    def test_refund_request_amount_includes_exclusive_tax(self):
+        from orders.views.refund import refund_request_amount
+
+        self.make_policy(
+            rules=[_rule(tax_kind="vat", rate="18", inclusive=False)],
+            inclusive=False,
+        )
+        with TAX_ON:
+            order = self.order()
+        item = order.items.get()
+        self.assertEqual(refund_request_amount(order, [item.id]), Decimal("1180.00"))
+
+    def test_refund_request_amount_is_unchanged_for_inclusive_tax(self):
+        from orders.views.refund import refund_request_amount
+
+        self.make_policy()
+        with TAX_ON:
+            order = self.order()
+        item = order.items.get()
+        self.assertEqual(refund_request_amount(order, [item.id]), Decimal("1000.00"))
+
     def test_refund_tax_share_sums_every_returned_line(self):
         self.make_policy(
             rules=[_rule(tax_kind="vat", rate="18", inclusive=False)],
@@ -974,6 +1003,14 @@ class MutationPinOrderTests(TaxTestCase):
         line = order.tax_lines.first()
         self.assertEqual(line.tax_code, "variant-code")
         self.assertEqual(line.hsn_code, "2222")
+
+    def test_state_name_resolves_to_its_gst_code(self):
+        self.make_policy(place="IN-KA")
+        with TAX_ON:
+            res = self.checkout(state="Karnataka")
+        self.assertEqual(res.status_code, 201, res.data)
+        order = Order.objects.get(pk=res.data["id"])
+        self.assertEqual(order.tax_lines.first().place_of_supply, "IN-KA")
 
     def test_the_regime_rebuild_also_uses_the_resolved_variants_codes(self):
         variant = self.product.variants.first()

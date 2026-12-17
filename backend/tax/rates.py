@@ -4,6 +4,12 @@ Checkout calls :func:`load_policy` BEFORE it takes its locks; the pure engine
 then prices the order from the returned value with no I/O. Rows are
 owner-maintained data (``TaxPolicy`` + ``TaxRate``) - there is no external tax
 service and no network call in this path.
+
+A policy and its rates are read in ONE SQL statement (a ``TaxRate`` queryset
+with ``select_related("policy")``): under PostgreSQL's read-committed default a
+parent query plus a separate prefetch query could observe the policy before an
+admin save and its rates after it, freezing a charge that matches neither
+version (Devin on #353).
 """
 
 from dataclasses import dataclass
@@ -12,7 +18,7 @@ from datetime import date
 from django.db.models import Q
 from django.utils import timezone
 
-from .models import TaxPolicy as TaxPolicyRow
+from .models import TaxRate
 from .policy import select_policy
 
 
@@ -53,50 +59,66 @@ class LoadedPolicy:
     rules: tuple
 
 
-def _loaded(row):
+def _loaded_rule(rate):
+    return LoadedRule(
+        tax_kind=rate.tax_kind,
+        rate=rate.rate,
+        jurisdiction=rate.jurisdiction,
+        inclusive=rate.inclusive,
+        applies_to=tuple(rate.applies_to or ()),
+        tax_code=rate.tax_code,
+        hsn_code=rate.hsn_code,
+        reverse_charge=rate.reverse_charge,
+        exempt=rate.exempt,
+        exemption_reason=rate.exemption_reason,
+    )
+
+
+def _loaded(policy, rates):
     return LoadedPolicy(
-        code=row.code,
-        version=str(row.version),
-        regime=row.regime,
-        place_of_supply=row.place_of_supply,
-        currency=row.currency,
-        inclusive=row.inclusive,
-        rounding_scope=row.rounding_scope,
-        rounding_mode=row.rounding_mode,
-        discount_basis=row.discount_basis,
-        shipping_taxability=row.shipping_taxability,
-        price_display=row.price_display,
-        reverse_charge_enabled=row.reverse_charge_enabled,
-        effective_from=row.effective_from,
-        effective_to=row.effective_to,
-        rules=tuple(
-            LoadedRule(
-                tax_kind=rate.tax_kind,
-                rate=rate.rate,
-                jurisdiction=rate.jurisdiction,
-                inclusive=rate.inclusive,
-                applies_to=tuple(rate.applies_to or ()),
-                tax_code=rate.tax_code,
-                hsn_code=rate.hsn_code,
-                reverse_charge=rate.reverse_charge,
-                exempt=rate.exempt,
-                exemption_reason=rate.exemption_reason,
-            )
-            for rate in row.rates.all()
-        ),
+        code=policy.code,
+        version=str(policy.version),
+        regime=policy.regime,
+        place_of_supply=policy.place_of_supply,
+        currency=policy.currency,
+        inclusive=policy.inclusive,
+        rounding_scope=policy.rounding_scope,
+        rounding_mode=policy.rounding_mode,
+        discount_basis=policy.discount_basis,
+        shipping_taxability=policy.shipping_taxability,
+        price_display=policy.price_display,
+        reverse_charge_enabled=policy.reverse_charge_enabled,
+        effective_from=policy.effective_from,
+        effective_to=policy.effective_to,
+        rules=tuple(_loaded_rule(rate) for rate in rates),
     )
 
 
 def effective_policy_rows(*, currency, as_of=None, regime=None):
-    """The policy rows effective for ``currency`` at ``as_of`` (a plain read)."""
+    """The policy rows effective for ``currency`` at ``as_of`` (one query).
+
+    A policy with no rate rows is absent: it could never be quoted anyway
+    (the pure value refuses a policy with no rules).
+    """
     as_of = as_of or timezone.localdate()
-    rows = TaxPolicyRow.objects.filter(
-        currency=currency,
-        effective_from__lte=as_of,
-    ).filter(Q(effective_to__isnull=True) | Q(effective_to__gte=as_of))
+    rates = (
+        TaxRate.objects.filter(
+            policy__currency=currency,
+            policy__effective_from__lte=as_of,
+        )
+        .filter(
+            Q(policy__effective_to__isnull=True) | Q(policy__effective_to__gte=as_of)
+        )
+        .select_related("policy")
+        .order_by("policy_id", "id")
+    )
     if regime:
-        rows = rows.filter(regime=regime)
-    return [_loaded(row) for row in rows.prefetch_related("rates")]
+        rates = rates.filter(policy__regime=regime)
+    grouped: dict[int, tuple] = {}
+    for rate in rates:
+        policy, rules = grouped.setdefault(rate.policy_id, (rate.policy, []))
+        rules.append(rate)
+    return [_loaded(policy, rules) for policy, rules in grouped.values()]
 
 
 def load_policy(*, place_of_supply, currency, as_of=None, regime=None):

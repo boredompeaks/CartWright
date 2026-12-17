@@ -315,6 +315,14 @@ def _same_purchase(order, cart_items, coupon, payload):
 # The client-supplied delivery OPTION is a method code, never an amount.
 SHIPPING_METHOD_FIELD = "shipping_method"
 
+# Public refusal text for an unpriced tax. The rate detail (place, currency,
+# policy) is logged server-side, never returned: exception text can carry
+# internals (CodeQL on #353).
+TAX_REFUSED_MESSAGE = (
+    "Tax could not be priced for this order. Please check the delivery "
+    "address and try again."
+)
+
 
 def _requested_shipping_code(payload):
     """The normalized delivery option this submission names, or None. An absent
@@ -1886,9 +1894,16 @@ def _place_order(request, idempotency_key, _stale_retried=False):
                 lines=tax_lines,
                 currency=settings.DEFAULT_CURRENCY,
                 as_of=timezone.localdate(),
+                regime=regime,
             )
         except (TaxRateUnavailable, TaxUnavailable, InvalidTaxInput) as exc:
-            return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            # The detail is for operators; the customer gets a fixed message
+            # (never exception text - CodeQL flags the exposure).
+            logger.warning("Checkout refused: tax could not be priced: %s", exc)
+            return Response(
+                {"error": TAX_REFUSED_MESSAGE},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         if tax_policy.regime and tax_policy.regime != regime.code:
             regime = regime_for(tax_policy.regime)
             tax_lines = taxable_lines(
@@ -2239,9 +2254,11 @@ def _create_order_atomically(
         )
     except (NoMatchingTaxRule, InvalidTaxInput) as exc:
         # Same failure policy as shipping: refuse, never charge zero. The
-        # transaction rolled back whole, so no order row survives.
+        # transaction rolled back whole, so no order row survives. Detail is
+        # logged, not echoed (CodeQL: exception text is not customer output).
+        logger.warning("Checkout refused: tax could not be priced: %s", exc)
         return Response(
-            {"error": str(exc)},
+            {"error": TAX_REFUSED_MESSAGE},
             status=status.HTTP_400_BAD_REQUEST,
         )
     except StockUnavailable as exc:

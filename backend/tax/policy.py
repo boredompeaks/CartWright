@@ -330,18 +330,28 @@ def _rule_matches(rule, line):
 
 
 def _most_specific(rules):
-    """Keep only the longest matching HSN prefix; generic rows lose.
+    """Keep, PER TAX COMPONENT, only the longest matching HSN prefix.
 
-    Overlapping prefixes are a table mistake if they disagree, but the
-    longest prefix is the answer a GST table means: chapter ``33`` and class
-    ``3304`` both matching ``33049910`` must price at ``3304``'s rate, never
-    the sum of both.
+    Overlapping prefixes are normal in a GST table (chapter ``33``, heading
+    ``3304``, subheading ``330499``): the most specific prefix is the answer
+    for that component, never the sum of all of them. Specificity is decided
+    per ``tax_kind`` so a CGST override does not drop a generic SGST row - the
+    other half of the overlap bug. A tie at the longest prefix for one
+    component is impossible in the rate table: the unique constraint on
+    (policy, tax_kind, hsn_code, tax_code) refuses two rows with the same key.
     """
-    keyed = [rule for rule in rules if rule.hsn_code]
-    if not keyed:
-        return rules
-    longest = max(len(rule.hsn_code) for rule in keyed)
-    return [rule for rule in keyed if len(rule.hsn_code) == longest]
+    by_kind: dict[str, list] = {}
+    for rule in rules:
+        by_kind.setdefault(rule.tax_kind, []).append(rule)
+    selected: list = []
+    for group in by_kind.values():
+        keyed = [rule for rule in group if rule.hsn_code]
+        if keyed:
+            longest = max(len(rule.hsn_code) for rule in keyed)
+            selected.extend(rule for rule in keyed if len(rule.hsn_code) == longest)
+        else:
+            selected.extend(group)
+    return selected
 
 
 def _line_rules(policy, line):
@@ -380,15 +390,25 @@ def select_policy(*, place_of_supply, currency, as_of, rates):
             f"no tax policy for {place_of_supply or 'unknown'} in {currency} "
             f"effective {as_of}"
         )
-    chosen = max(
-        candidates,
-        key=lambda row: (
+
+    def rank(row):
+        return (
             len(_normalise_jurisdiction(getattr(row, "place_of_supply", ""))),
             getattr(row, "effective_from", None) or date.min,
             str(getattr(row, "version", "")),
-        ),
-    )
-    return build_policy(chosen)
+        )
+
+    best = max(rank(row) for row in candidates)
+    winners = [row for row in candidates if rank(row) == best]
+    if len(winners) != 1:
+        # Two policies tied at the top means checkout would charge whichever
+        # the database happened to return first: refuse instead.
+        names = sorted({f"{row.code}/{row.version}" for row in winners})
+        raise TaxRateUnavailable(
+            f"ambiguous tax policy for {place_of_supply or 'unknown'} in "
+            f"{currency} effective {as_of}: " + ", ".join(names)
+        )
+    return build_policy(winners[0])
 
 
 def build_policy(row):
@@ -459,13 +479,15 @@ def _shipping_rules(policy, shipping_amount, lines):
 
 
 def _exact_components(base, rules, *, reverse_charge_enabled):
-    """Exact tax per rule for one base, inclusive components combined first.
+    """Exact tax and taxable base per rule for one base.
 
     Inclusive rates are tax INSIDE the base, so components that share a base
     must be extracted together: an 18% GST split into 9%+9% is
     ``base * 18 / 118`` shared by rate, never ``base * 9 / 109`` twice (which
-    would over-extract). Exclusive components are simply ``base * rate``.
-    Exempt and reverse-charged components record their rate but owe zero.
+    would over-extract). The taxable base of an inclusive component is the NET
+    (``base - extracted tax``), which is what an invoice shows as taxable
+    value; exclusive components are taxed on the line value itself. Exempt and
+    reverse-charged components record their rate but owe zero.
     """
     priced = [(rule, rule.reverse_charge and reverse_charge_enabled) for rule in rules]
     inclusive_rate = sum(
@@ -481,19 +503,22 @@ def _exact_components(base, rules, *, reverse_charge_enabled):
         if inclusive_rate
         else Decimal("0.00")
     )
+    net_base = base - inclusive_pool
     results = []
     for rule, reverse in priced:
         if rule.exempt or reverse:
-            exact = Decimal("0.00")
+            exact, taxable = Decimal("0.00"), base
         elif rule.inclusive:
             exact = (
                 inclusive_pool * rule.rate / inclusive_rate
                 if inclusive_rate
                 else Decimal("0.00")
             )
+            taxable = net_base
         else:
             exact = base * rule.rate / PERCENT
-        results.append((rule, exact, reverse))
+            taxable = base
+        results.append((rule, exact, reverse, taxable))
     return results
 
 
@@ -520,9 +545,11 @@ def _reconcile(entries, *, currency, rounding):
         }
         units = int((target - sum(amounts.values(), Decimal("0.00"))) / quantum)
         ranked = sorted(
-            entries,
+            (entry for entry in entries if entry[2] > 0),
             key=lambda entry: (-(entry[2] - amounts[entry[0]]), entry[0]),
         )
+        if units and not ranked:
+            raise TaxNotReconciled(f"no tax line can take {units} {currency} units")
         for index in range(units):
             amounts[ranked[index % len(ranked)][0]] += quantum
     else:
@@ -531,7 +558,18 @@ def _reconcile(entries, *, currency, rounding):
             for key, _base, exact in entries
         }
         residual = target - sum(amounts.values(), Decimal("0.00"))
-        ranked = [entry[0] for entry in sorted(entries, key=lambda e: (-e[1], e[0]))]
+        # Only a component that actually owes tax may absorb the residual: a
+        # zero-exact (exempt / reverse-charged) row must stay at zero, even when
+        # it is the largest base (Devin on #353).
+        ranked = [
+            entry[0]
+            for entry in sorted(
+                (entry for entry in entries if entry[2] > 0),
+                key=lambda e: (-e[1], e[0]),
+            )
+        ]
+        if residual and not ranked:
+            raise TaxNotReconciled(f"cannot reconcile {residual} {currency} of tax")
         skipped = 0
         index = 0
         while residual != 0:
@@ -586,18 +624,18 @@ def quote_tax(*, policy, lines, shipping_amount):
             if policy.discount_basis == "before_tax"
             else line.gross
         )
-        for rule, exact, reverse in _exact_components(
+        for rule, exact, reverse, taxable in _exact_components(
             base, rules, reverse_charge_enabled=policy.reverse_charge_enabled
         ):
-            components.append((line, rule, base, exact, reverse, False))
+            components.append((line, rule, taxable, exact, reverse, False))
 
     shipping_rules = _shipping_rules(policy, shipping_amount, lines)
-    for rule, exact, reverse in _exact_components(
+    for rule, exact, reverse, taxable in _exact_components(
         shipping_amount,
         shipping_rules,
         reverse_charge_enabled=policy.reverse_charge_enabled,
     ):
-        components.append((None, rule, shipping_amount, exact, reverse, True))
+        components.append((None, rule, taxable, exact, reverse, True))
 
     # Reconcile per tax kind, so each kind's emitted lines sum exactly and the
     # grand total is their sum by construction.
@@ -676,21 +714,29 @@ def quote_tax(*, policy, lines, shipping_amount):
     )
 
 
-def tax_share_for_return(snapshot_lines, order_item, quantity_returned):
+def tax_share_for_return(
+    snapshot_lines, order_item, quantity_returned, *, prior_quantity_returned=0
+):
     """The tax to ADD to a return's refund basis, from the frozen snapshot.
 
     ``snapshot_lines`` are the order's immutable ``OrderTaxLine`` rows. The
     tax already inside an inclusive line's price needs no addition; an
-    exclusive component does. The share is the item's exclusive tax scaled by
-    the returned quantity and quantized by the money core (HALF_EVEN) - the
-    same rounding the existing return discount allocation uses. Refunds never
-    re-run the policy, so a rate edit cannot move a historical refund.
+    exclusive component does. The share is the DIFFERENCE between the rounded
+    cumulative tax before and after this return (``prior_quantity_returned``
+    comes from other non-rejected returns), so splitting the same item across
+    returns cannot pay out more than the frozen tax by rounding each part.
+    Quantized by the money core (HALF_EVEN), the same rounding the existing
+    return discount allocation uses. Refunds never re-run the policy, so a
+    rate edit cannot move a historical refund.
     """
     quantity = order_item.quantity
     if quantity <= 0:
         raise InvalidTaxInput("order item has no quantity")
     quantity_returned = int(quantity_returned)
-    if not 0 <= quantity_returned <= quantity:
+    prior = int(prior_quantity_returned)
+    if not 0 <= prior <= quantity:
+        raise InvalidTaxInput("prior returned quantity is outside the ordered quantity")
+    if not 0 <= quantity_returned <= quantity - prior:
         raise InvalidTaxInput("returned quantity is outside the ordered quantity")
     exclusive_tax = sum(
         (
@@ -702,9 +748,8 @@ def tax_share_for_return(snapshot_lines, order_item, quantity_returned):
     )
     if quantity_returned == 0 or exclusive_tax == 0:
         return Decimal("0.00")
-    if quantity_returned == quantity:
-        return quantize_money(exclusive_tax)
-    return min(
-        quantize_money(exclusive_tax * quantity_returned / quantity),
-        quantize_money(exclusive_tax),
+    before = (
+        quantize_money(exclusive_tax * prior / quantity) if prior else Decimal("0.00")
     )
+    after = quantize_money(exclusive_tax * (prior + quantity_returned) / quantity)
+    return max(after - before, Decimal("0.00"))

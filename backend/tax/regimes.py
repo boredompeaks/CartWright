@@ -44,6 +44,15 @@ class TaxRegime:
             str(variant_hsn_code or "").strip() or str(product_hsn_code or "").strip()
         )
 
+    def normalise_region(self, region):
+        """The policy-table spelling of an address region.
+
+        Checkout accepts free-text state names; a policy table is keyed by
+        standard codes, so a regime that has a code system translates here.
+        The base regime keeps the text as entered.
+        """
+        return str(region or "").strip()
+
     def build_policy(
         self,
         *,
@@ -58,6 +67,7 @@ class TaxRegime:
         discount_basis=None,
         shipping_taxability=None,
         price_display=None,
+        reverse_charge_enabled=False,
     ):
         """Compose a :class:`TaxPolicy` with this regime's defaults.
 
@@ -76,6 +86,7 @@ class TaxRegime:
             discount_basis=discount_basis or self.discount_basis,
             shipping_taxability=shipping_taxability or self.shipping_taxability,
             price_display=price_display or self.price_display,
+            reverse_charge_enabled=reverse_charge_enabled,
             regime=self.code,
         )
 
@@ -95,6 +106,19 @@ class GSTRegime(TaxRegime):
     price_display = "inclusive"
     rounding = RoundingPolicy(scope="line", mode="half_up")
     shipping_taxability = "same_as_dominant_line"
+
+    def normalise_region(self, region):
+        """Map an Indian state name/alias to its GST state code (Karnataka -> KA).
+
+        The GST rate split is keyed by state code, while the checkout address
+        is free text. Already-coded input (``KA`` or ``IN-KA``) passes through.
+        """
+        text = str(region or "").strip().upper()
+        if text.startswith("IN-"):
+            text = text[3:]
+        if len(text) == 2:
+            return text
+        return _INDIA_STATE_CODES.get(text, text)
 
     def gst_components(self, *, place_of_supply, seller_jurisdiction):
         """Which GST components the intra/inter-state split implies.
@@ -131,6 +155,51 @@ class VATRegime(TaxRegime):
         del product_hsn_code, variant_hsn_code
         return ""
 
+
+# Indian state/UT names and common aliases -> GST state codes. This is a
+# place vocabulary, not a tax rate: rates stay in the owner-maintained table.
+_INDIA_STATE_CODES = {
+    "ANDHRA PRADESH": "AP",
+    "ARUNACHAL PRADESH": "AR",
+    "ASSAM": "AS",
+    "BIHAR": "BR",
+    "CHHATTISGARH": "CG",
+    "GOA": "GA",
+    "GUJARAT": "GJ",
+    "HARYANA": "HR",
+    "HIMACHAL PRADESH": "HP",
+    "JHARKHAND": "JH",
+    "KARNATAKA": "KA",
+    "KERALA": "KL",
+    "MADHYA PRADESH": "MP",
+    "MAHARASHTRA": "MH",
+    "MANIPUR": "MN",
+    "MEGHALAYA": "ML",
+    "MIZORAM": "MZ",
+    "NAGALAND": "NL",
+    "ODISHA": "OR",
+    "ORISSA": "OR",
+    "PUNJAB": "PB",
+    "RAJASTHAN": "RJ",
+    "SIKKIM": "SK",
+    "TAMIL NADU": "TN",
+    "TELANGANA": "TS",
+    "TRIPURA": "TR",
+    "UTTAR PRADESH": "UP",
+    "UTTARAKHAND": "UK",
+    "UTTARANCHAL": "UK",
+    "WEST BENGAL": "WB",
+    "ANDAMAN AND NICOBAR ISLANDS": "AN",
+    "CHANDIGARH": "CH",
+    "DADRA AND NAGAR HAVELI AND DAMAN AND DIU": "DH",
+    "DAMAN AND DIU": "DD",
+    "DELHI": "DL",
+    "JAMMU AND KASHMIR": "JK",
+    "LADAKH": "LA",
+    "LAKSHADWEEP": "LD",
+    "PUDUCHERRY": "PY",
+    "PONDICHERRY": "PY",
+}
 
 _REGISTRY: dict[str, TaxRegime] = {}
 

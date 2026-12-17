@@ -42,11 +42,19 @@ def regime_for(code=None):
         raise TaxUnavailable(str(exc)) from None
 
 
-def destination_from(body):
-    """The destination fields checkout already validated."""
+def destination_from(body, regime=None):
+    """The destination fields checkout already validated.
+
+    The region is passed through the regime's own normaliser: a GST table is
+    keyed by state code (``KA``) while the address is free text
+    (``Karnataka``); the base regime keeps the text as entered.
+    """
+    region = str(body.get("state") or "")
+    if regime is not None:
+        region = regime.normalise_region(region)
     return TaxDestination(
         country=settings.TAX_DEFAULT_COUNTRY,
-        region=str(body.get("state") or ""),
+        region=region,
         postal_code=str(body.get("pincode") or ""),
     )
 
@@ -59,10 +67,11 @@ def resolve_policy(
     as_of=None,
     customer_tax_id="",
     customer_jurisdiction="",
+    regime=None,
 ):
     """Resolve the effective policy for this order (a plain read, pre-lock)."""
     place = resolve_place_of_supply(
-        destination_from(body),
+        destination_from(body, regime),
         seller_jurisdiction=settings.TAX_SELLER_JURISDICTION,
         lines=lines,
         customer_tax_id=customer_tax_id,
@@ -205,16 +214,26 @@ def assert_order_tax_reconciles(order):
             )
 
 
-def refund_tax_share(*, order, lines):
+def refund_tax_share(*, order, lines, prior_by_item=None):
     """The exclusive tax to add to a partial return's refund basis.
 
     Reads only the frozen snapshot, never the live policy: a rate edit cannot
-    move a historical refund.
+    move a historical refund. ``prior_by_item`` is the quantity already
+    returned per order item by other non-rejected returns; the share is the
+    difference of the ROUNDED cumulative tax before and after this return, so
+    splitting one item across returns cannot over-refund by rounding each part
+    independently.
     """
     snapshot = list(order.tax_lines.all())
+    prior_by_item = prior_by_item or {}
     total = Decimal("0.00")
     for line in lines:
-        total += tax_share_for_return(snapshot, line.order_item, line.quantity_returned)
+        total += tax_share_for_return(
+            snapshot,
+            line.order_item,
+            line.quantity_returned,
+            prior_quantity_returned=prior_by_item.get(line.order_item_id, 0),
+        )
     return total
 
 

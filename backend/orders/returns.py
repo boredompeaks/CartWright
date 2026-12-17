@@ -473,7 +473,7 @@ def refund_amount_for_return(return_request):
         # Tax is allocated from the frozen snapshot only (never re-quoted):
         # an exclusive component is additional to the line value above, an
         # inclusive one is already inside it.
-        gross += refund_tax_share(order=order, lines=lines)
+        gross += refund_tax_share(order=order, lines=lines, prior_by_item=prior_by_item)
     amount = _exact_return_amount(gross, order.currency if order is not None else None)
     if order is None:
         return amount
