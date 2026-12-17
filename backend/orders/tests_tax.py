@@ -19,6 +19,7 @@ from orders import tax as orders_tax_module
 from orders.models import (
     Coupon,
     Order,
+    OrderItem,
     OrderTaxLine,
     Refund,
     ReturnRequest,
@@ -471,3 +472,324 @@ class RegimeRegistryTests(ApiTestCase):
         )
         with self.assertRaises(ValidationError):
             rate.full_clean()
+
+
+class TaxHelperTests(TaxTestCase):
+    """Direct pins for the order-facing helpers (outside the checkout view)."""
+
+    def test_destination_from_reads_the_validated_body(self):
+        from orders.tax import destination_from
+
+        with override_settings(TAX_DEFAULT_COUNTRY="IN"):
+            destination = destination_from({"state": "Karnataka", "pincode": "560001"})
+            empty = destination_from({"state": None, "pincode": None})
+            numbers = destination_from({"state": 12, "pincode": 34})
+        self.assertEqual(destination.country, "IN")
+        self.assertEqual(destination.region, "Karnataka")
+        self.assertEqual(destination.postal_code, "560001")
+        self.assertEqual(empty.region, "")
+        self.assertEqual(empty.postal_code, "")
+        self.assertEqual(numbers.region, "12")
+        self.assertEqual(numbers.postal_code, "34")
+
+    def test_taxable_lines_resolve_variant_then_product(self):
+        from types import SimpleNamespace
+
+        from orders.tax import taxable_lines
+        from tax.regimes import GSTRegime
+
+        product = SimpleNamespace(tax_code="product-code", hsn_code="1111")
+        variant = SimpleNamespace(tax_code="variant-code", hsn_code="2222")
+        blank = SimpleNamespace(tax_code="", hsn_code="")
+        cart_item = SimpleNamespace(id=7, product=product, variant=variant, quantity=2)
+        lines = taxable_lines(
+            cart_items=[cart_item],
+            unit_prices={7: Decimal("10.00")},
+            line_variants={7: variant},
+            regime=GSTRegime(),
+        )
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0].key, "7")
+        self.assertEqual(lines[0].tax_code, "variant-code")
+        self.assertEqual(lines[0].hsn_code, "2222")
+        self.assertEqual(lines[0].unit_price, Decimal("10.00"))
+        self.assertEqual(lines[0].quantity, 2)
+        # With no resolved variant, the cart's own variant is the fallback.
+        lines = taxable_lines(
+            cart_items=[cart_item],
+            unit_prices={7: Decimal("10.00")},
+            line_variants=None,
+            regime=GSTRegime(),
+        )
+        self.assertEqual(lines[0].tax_code, "variant-code")
+        # A blank variant falls through to the product, then to "standard".
+        cart_item.variant = blank
+        lines = taxable_lines(
+            cart_items=[cart_item],
+            unit_prices={7: Decimal("10.00")},
+            line_variants=None,
+            regime=GSTRegime(),
+        )
+        self.assertEqual(lines[0].tax_code, "product-code")
+        self.assertEqual(lines[0].hsn_code, "1111")
+        cart_item.product = blank
+        lines = taxable_lines(
+            cart_items=[cart_item],
+            unit_prices={7: Decimal("10.00")},
+            line_variants=None,
+            regime=GSTRegime(),
+        )
+        self.assertEqual(lines[0].tax_code, "standard")
+        self.assertEqual(lines[0].hsn_code, "")
+
+    def test_quote_order_tax_allocates_in_the_policy_currency(self):
+        from orders.tax import quote_order_tax
+        from tax.policy import TaxableLine, TaxRule
+        from tax.regimes import GSTRegime
+
+        policy = GSTRegime().build_policy(
+            code="jpy",
+            version="1",
+            place_of_supply="JP",
+            currency="JPY",
+            inclusive=False,
+            rules=[TaxRule("t", Decimal("0"), "JP", False)],
+        )
+        lines = [
+            TaxableLine("a", "standard", Decimal("100.00"), 1),
+            TaxableLine("b", "standard", Decimal("100.00"), 1),
+        ]
+        quote = quote_order_tax(
+            policy=policy,
+            lines=lines,
+            discount_amount=Decimal("1"),
+            shipping_amount=Decimal("0"),
+        )
+        # One whole yen goes to the first line: the 2-dp split would be 0.50 each.
+        bases = {line.line_key: line.base for line in quote.lines}
+        self.assertEqual(bases, {"a": Decimal("99"), "b": Decimal("100")})
+
+    def test_record_tax_snapshot_writes_every_frozen_field(self):
+        from orders.tax import record_tax_snapshot
+        from tax.policy import TaxLineQuote, TaxQuote
+
+        order = self.order()
+        item = order.items.get()
+        quote = TaxQuote(
+            currency="INR",
+            policy_code="in-gst",
+            policy_version="2026-04-01",
+            place_of_supply="IN-KA",
+            inclusive=True,
+            lines=(
+                TaxLineQuote(
+                    line_key="1",
+                    tax_kind="cgst",
+                    jurisdiction="IN",
+                    rate=Decimal("9.000"),
+                    base=Decimal("500.00"),
+                    amount=Decimal("41.28"),
+                    inclusive=True,
+                    reverse_charge=True,
+                    exemption_reason="why",
+                    tax_code="standard",
+                    hsn_code="3304",
+                ),
+            ),
+            merchandise_tax=Decimal("41.28"),
+            shipping_tax=Decimal("0.00"),
+            tax_total=Decimal("41.28"),
+            payable_total=Decimal("500.00"),
+        )
+        record_tax_snapshot(
+            order=order,
+            quote=quote,
+            items_by_key={"1": item},
+            customer_tax_id="GSTIN-X",
+        )
+        row = order.tax_lines.get()
+        self.assertEqual(row.order_item_id, item.pk)
+        self.assertEqual(row.tax_kind, "cgst")
+        self.assertEqual(row.jurisdiction, "IN")
+        self.assertEqual(row.rate, Decimal("9.000"))
+        self.assertEqual(row.taxable_base, Decimal("500.00"))
+        self.assertEqual(row.tax_amount, Decimal("41.28"))
+        self.assertEqual(row.currency, "INR")
+        self.assertTrue(row.inclusive)
+        self.assertTrue(row.reverse_charge)
+        self.assertEqual(row.exemption_reason, "why")
+        self.assertEqual(row.tax_code, "standard")
+        self.assertEqual(row.hsn_code, "3304")
+        self.assertEqual(row.place_of_supply, "IN-KA")
+        self.assertEqual(row.customer_tax_id, "GSTIN-X")
+        self.assertEqual(row.policy_code, "in-gst")
+        self.assertEqual(row.policy_version, "2026-04-01")
+        item.refresh_from_db()
+        self.assertEqual(item.tax_amount, Decimal("41.28"))
+
+    def test_record_tax_snapshot_defaults_the_customer_tax_id_to_empty(self):
+        from orders.tax import record_tax_snapshot
+        from tax.policy import TaxLineQuote, TaxQuote
+
+        order = self.order()
+        item = order.items.get()
+        quote = TaxQuote(
+            currency="INR",
+            policy_code="p",
+            policy_version="1",
+            place_of_supply="",
+            inclusive=True,
+            lines=(
+                TaxLineQuote(
+                    line_key="1",
+                    tax_kind="t",
+                    jurisdiction="",
+                    rate=Decimal("1"),
+                    base=Decimal("1.00"),
+                    amount=Decimal("0.01"),
+                    inclusive=True,
+                ),
+            ),
+            merchandise_tax=Decimal("0.01"),
+            shipping_tax=Decimal("0.00"),
+            tax_total=Decimal("0.01"),
+            payable_total=Decimal("1.00"),
+        )
+        record_tax_snapshot(order=order, quote=quote, items_by_key={"1": item})
+        self.assertEqual(order.tax_lines.get().customer_tax_id, "")
+
+    def test_assert_reconciles_accepts_an_order_with_no_tax(self):
+        order = Order.objects.create(
+            user=self.buyer,
+            full_name="B",
+            phone="1",
+            address="a",
+            city="c",
+            state="s",
+            pincode="1",
+            total_amount=Decimal("0.00"),
+        )
+        assert_order_tax_reconciles(order)
+
+    def test_assert_reconciles_refuses_a_tax_amount_that_disagrees(self):
+        from tax.policy import TaxNotReconciled
+
+        order = self.order()
+        order.tax_amount = order.tax_amount + Decimal("0.01")
+        with self.assertRaisesRegex(TaxNotReconciled, "tax snapshot"):
+            assert_order_tax_reconciles(order)
+
+    def test_assert_reconciles_refuses_a_total_that_disagrees(self):
+        from tax.policy import TaxNotReconciled
+
+        order = self.order()
+        order.total_amount = order.total_amount + Decimal("0.01")
+        with self.assertRaisesRegex(TaxNotReconciled, "lines reconcile"):
+            assert_order_tax_reconciles(order)
+
+    def test_regime_for_names_an_unknown_regime(self):
+        from orders.tax import TaxUnavailable, regime_for
+
+        with override_settings(TAX_REGIME="NOT-A-REGIME"):
+            with self.assertRaisesRegex(TaxUnavailable, "NOT-A-REGIME"):
+                regime_for()
+
+    def test_resolve_policy_snapshots_the_resolved_place(self):
+        from orders.tax import resolve_policy
+        from tax.policy import TaxableLine
+
+        policy = self.make_policy(place="IN-KA")
+        lines = [TaxableLine("1", "standard", Decimal("10.00"), 1)]
+        with override_settings(TAX_DEFAULT_COUNTRY="IN"):
+            resolved = resolve_policy(
+                body={"state": "KA", "pincode": "560001"},
+                lines=lines,
+                currency="INR",
+                as_of=date(2026, 6, 1),
+            )
+        self.assertEqual(resolved.place_of_supply, "IN-KA")
+        self.assertEqual(resolved.code, policy.code)
+
+    def test_resolve_policy_honours_as_of(self):
+        from orders.tax import resolve_policy
+        from tax.policy import TaxableLine
+
+        self.make_policy(
+            place="IN-KA",
+            effective_from=date(2026, 1, 1),
+            effective_to=date(2026, 6, 1),
+        )
+        lines = [TaxableLine("1", "standard", Decimal("10.00"), 1)]
+        with override_settings(TAX_DEFAULT_COUNTRY="IN"):
+            resolve_policy(
+                body={"state": "KA"},
+                lines=lines,
+                currency="INR",
+                as_of=date(2026, 6, 1),
+            )
+            with self.assertRaises(tax_policy_module.TaxRateUnavailable):
+                resolve_policy(
+                    body={"state": "KA"},
+                    lines=lines,
+                    currency="INR",
+                    as_of=date(2026, 12, 17),
+                )
+
+    def test_resolve_policy_passes_a_b2b_registration_through(self):
+        from orders.tax import resolve_policy
+        from tax.policy import TaxableLine
+
+        self.make_policy(place="")
+        service = TaxableLine("1", "standard", Decimal("10.00"), 1, kind="service")
+        resolved = resolve_policy(
+            body={"state": "KA"},
+            lines=[service],
+            currency="INR",
+            as_of=date(2026, 6, 1),
+            customer_tax_id="DE123",
+            customer_jurisdiction="DE-BE",
+        )
+        self.assertEqual(resolved.place_of_supply, "DE-BE")
+
+    def test_refund_tax_share_sums_every_returned_line(self):
+        self.make_policy(
+            rules=[_rule(tax_kind="vat", rate="18", inclusive=False)],
+            inclusive=False,
+        )
+        with TAX_ON:
+            order = self.order()
+        item = order.items.get()
+        second = OrderItem.objects.create(
+            order=order,
+            product=self.product,
+            product_name=self.product.name,
+            price=item.price,
+            quantity=1,
+            subtotal=item.price,
+        )
+        source = order.tax_lines.get()
+        OrderTaxLine.objects.create(
+            order=order,
+            order_item=second,
+            tax_kind=source.tax_kind,
+            jurisdiction=source.jurisdiction,
+            rate=source.rate,
+            taxable_base=source.taxable_base,
+            tax_amount=Decimal("180.00"),
+            currency=source.currency,
+            inclusive=False,
+            policy_code=source.policy_code,
+            policy_version=source.policy_version,
+        )
+        request = ReturnRequest.objects.create(order=order, reason_code="changed_mind")
+        ReturnRequestLine.objects.create(
+            return_request=request, order_item=item, quantity_returned=1
+        )
+        ReturnRequestLine.objects.create(
+            return_request=request, order_item=second, quantity_returned=1
+        )
+        from orders.tax import refund_tax_share
+
+        lines = list(request.lines.all())
+        # 90.00 for the half of the first item + 180.00 for the whole second.
+        self.assertEqual(refund_tax_share(order=order, lines=lines), Decimal("270.00"))

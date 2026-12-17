@@ -51,13 +51,22 @@ def destination_from(body):
     )
 
 
-def resolve_policy(*, body, lines, currency, as_of=None, customer_tax_id=""):
+def resolve_policy(
+    *,
+    body,
+    lines,
+    currency,
+    as_of=None,
+    customer_tax_id="",
+    customer_jurisdiction="",
+):
     """Resolve the effective policy for this order (a plain read, pre-lock)."""
     place = resolve_place_of_supply(
         destination_from(body),
         seller_jurisdiction=settings.TAX_SELLER_JURISDICTION,
         lines=lines,
         customer_tax_id=customer_tax_id,
+        customer_jurisdiction=customer_jurisdiction,
     )
     policy = load_policy(
         place_of_supply=place,
