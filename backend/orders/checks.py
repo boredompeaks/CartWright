@@ -31,7 +31,7 @@ _WEBHOOK_BUILTINS = (
 )
 
 
-def format_boot_errors(errors):
+def format_boot_errors(errors: list[Error]) -> str:
     """The one startup-refusal message, from the check's own errors.
 
     ``config.wsgi`` raises this verbatim on a direct web boot (system
@@ -53,9 +53,9 @@ def format_boot_errors(errors):
 
 
 @register()
-def _provider_adapter_check(app_configs, **kwargs):
+def _provider_adapter_check(app_configs: object, **kwargs: object) -> list[Error]:
     """The configured adapter must load, conform, and find its webhooks."""
-    errors = []
+    errors: list[Error] = []
 
     path = getattr(settings, "PAYMENT_PROVIDER_ADAPTER", "")
     try:
