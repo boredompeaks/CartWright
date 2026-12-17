@@ -914,9 +914,7 @@ def compute_monthly_metered(start, end, *, now=None):
         # legacy delivered) order, counted once. A refunded order nets out of
         # GMV and no longer counts as completed.
         completed = fulfilment == "fulfilled" or status == "delivered"
-        fully_refunded = payment_status == "refunded" or (
-            refunded and net <= 0
-        )
+        fully_refunded = payment_status == "refunded" or (refunded and net <= 0)
         if completed and not fully_refunded:
             orders += 1
     return total, orders
@@ -1438,9 +1436,7 @@ def _breach_grace(reasons, current, *, grace_days, record=True):
                 identity = _deployment_identity()
                 if identity.breach_first_seen:
                     identity.breach_first_seen = {}
-                    identity.save(
-                        update_fields=["breach_first_seen", "updated_at"]
-                    )
+                    identity.save(update_fields=["breach_first_seen", "updated_at"])
             except Exception:
                 logger.debug("breach grace could not be cleared", exc_info=True)
         return True
@@ -2048,9 +2044,7 @@ def build_monthly_kpi_context_safe(period=None, *, now=None):
         # A detected wiring failure is the one fail-closed verdict: a later
         # metering/config error in the retry must never erase it.
         integrity_failed = error_class == ERROR_INTEGRITY
-        parsed = _free_license(
-            ERROR_INTEGRITY if integrity_failed else ERROR_CONFIG
-        )
+        parsed = _free_license(ERROR_INTEGRITY if integrity_failed else ERROR_CONFIG)
         entitlement = EntitlementContext(
             lic_id=parsed.lic_id,
             tier=parsed.tier,

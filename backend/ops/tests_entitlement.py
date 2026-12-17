@@ -867,6 +867,7 @@ class HeartbeatTests(TestCase):
         node_heartbeat_sweep()
         self.assertFalse(NodeHeartbeat.objects.filter(pk=stale.pk).exists())
 
+
 class FakeResponse:
     def __init__(self, status_code=200, data=None):
         self.status_code = status_code
@@ -1513,6 +1514,7 @@ class CurrencyRateCommandTests(TestCase):
             call_command("refresh_currency_rates", url="http://127.0.0.1:8000/rates")
         get.assert_called_once()
 
+
 class SeatNoticeTests(LicenseOverrideMixin, TestCase):
     def setUp(self):
         SeatOverageNotice.objects.all().delete()
@@ -2017,9 +2019,7 @@ class GatingTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
                 "is_active": "on",
                 "_save": "Save",
                 "confirm": "yes",
-                "staff_roles": [
-                    str(Group.objects.get_or_create(name="support")[0].pk)
-                ],
+                "staff_roles": [str(Group.objects.get_or_create(name="support")[0].pk)],
                 "date_joined_0": "2026-01-01",
                 "date_joined_1": "00:00:00",
             },
@@ -2107,8 +2107,6 @@ class GatingTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
             User.objects.filter(pk__in=[first.pk, second.pk]),
         )
         self.assertEqual(seen["pks"], {first.pk, second.pk})
-
-
 
 
 class IntegrityTests(TestCase):
@@ -2468,9 +2466,7 @@ class MoneyPathMatrixTests(OrderFactoryMixin, ApiTestCase, LicenseOverrideMixin)
                     )
                 )
                 self.assertTrue(
-                    model_admin.has_delete_permission(
-                        admin_request(staff), target
-                    )
+                    model_admin.has_delete_permission(admin_request(staff), target)
                 )
 
 
@@ -2655,7 +2651,8 @@ class AuditSeatAndTelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCa
             TELEMETRY_URL="http://telemetry.example.test/v1",
         ):
             self.assertIn(
-                "telemetry endpoint is invalid or must be https", ent._wiring_endpoint_problems()
+                "telemetry endpoint is invalid or must be https",
+                ent._wiring_endpoint_problems(),
             )
             posted = []
 
@@ -2706,8 +2703,6 @@ class AuditSeatAndTelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCa
         self.assertEqual(safe.entitlement.error_class, ent.ERROR_INTEGRITY)
         self.assertEqual(safe.entitlement.feature_mask, ent.DEGRADED_MASK)
         self.assertTrue(safe.entitlement.feature_mask & 0x04, "RBAC preserved")
-
-
 
 
 class AuditAdminSurfaceTests(OrderFactoryMixin, LicenseOverrideMixin, TestCase):
@@ -3421,6 +3416,8 @@ class WiringCouplingTests(LicenseOverrideMixin, TestCase):
         self.assertTrue(safe.entitlement.integrity_failed)
         # The alarm clears once the wiring is back - never a silent no-op.
         self.assertEqual(ent.wiring_problems(), [])
+
+
 class AdminLicenseBannerTests(LicenseOverrideMixin, TestCase):
     """Non-blocking admin banner: present, dismissible per session, and
     distinct config vs integrity wording. Never modal, never storefront."""
@@ -3560,7 +3557,8 @@ class RestackS2APolicyTests(LicenseOverrideMixin, TestCase):
             self.assertEqual(ent.parse_license().tier, "studio")
         # The same key may never mint a higher tier.
         wrong = jwt.encode(
-            jwt.decode(token, options={"verify_signature": False}) | {"tier": "enterprise"},
+            jwt.decode(token, options={"verify_signature": False})
+            | {"tier": "enterprise"},
             other_private,
             algorithm="EdDSA",
             headers={"kid": "studio-2026"},
@@ -3671,8 +3669,6 @@ class RestackS2APolicyTests(LicenseOverrideMixin, TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.strip().splitlines()[-1], raw)
-
-
 
 
 class RestackS2BMeteringTests(TestCase):
@@ -3889,10 +3885,6 @@ class RestackS2BMeteringTests(TestCase):
         self.assertEqual(identity.breach_first_seen, {"GMV_EXCEEDED": stamp})
 
 
-
-
-
-
 class RestackS2CDPolicyTests(TestCase):
     """DRM policy: errors are classified, never converted to a full lock."""
 
@@ -3936,5 +3928,3 @@ class RestackS2CDPolicyTests(TestCase):
         self.assertTrue(context.entitlement.feature_mask & 0x04, "RBAC preserved")
         self.assertFalse(context.entitlement.feature_mask & 0x02)
         self.assertFalse(context.entitlement.feature_mask & 0x08)
-
-
