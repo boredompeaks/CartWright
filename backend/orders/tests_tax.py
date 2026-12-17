@@ -136,6 +136,7 @@ class InclusiveGstCheckoutTests(TaxTestCase):
         self.assertEqual({line.policy_version for line in snapshot}, {"2026-04-01"})
         item = order.items.get()
         self.assertEqual(item.tax_amount, Decimal("152.54"))
+        self.assertIsNotNone(item.variant_id)
         assert_order_tax_reconciles(order)
 
     def test_the_snapshot_sums_to_the_order_tax_and_total(self):
@@ -541,6 +542,28 @@ class TaxHelperTests(TaxTestCase):
         )
         self.assertEqual(lines[0].tax_code, "standard")
         self.assertEqual(lines[0].hsn_code, "")
+        # No attribute at all: still the regime's standard default, never
+        # "XXXX" and never an AttributeError.
+        cart_item.product = SimpleNamespace()
+        cart_item.variant = None
+        lines = taxable_lines(
+            cart_items=[cart_item],
+            unit_prices={7: Decimal("10.00")},
+            line_variants=None,
+            regime=GSTRegime(),
+        )
+        self.assertEqual(lines[0].tax_code, "standard")
+        self.assertEqual(lines[0].hsn_code, "")
+        # A resolved variant in the scan wins over the cart's blank one.
+        cart_item.variant = SimpleNamespace()
+        lines = taxable_lines(
+            cart_items=[cart_item],
+            unit_prices={7: Decimal("10.00")},
+            line_variants={7: variant},
+            regime=GSTRegime(),
+        )
+        self.assertEqual(lines[0].tax_code, "variant-code")
+        self.assertEqual(lines[0].hsn_code, "2222")
 
     def test_quote_order_tax_allocates_in_the_policy_currency(self):
         from orders.tax import quote_order_tax
@@ -576,7 +599,7 @@ class TaxHelperTests(TaxTestCase):
         order = self.order()
         item = order.items.get()
         quote = TaxQuote(
-            currency="INR",
+            currency="EUR",
             policy_code="in-gst",
             policy_version="2026-04-01",
             place_of_supply="IN-KA",
@@ -614,7 +637,7 @@ class TaxHelperTests(TaxTestCase):
         self.assertEqual(row.rate, Decimal("9.000"))
         self.assertEqual(row.taxable_base, Decimal("500.00"))
         self.assertEqual(row.tax_amount, Decimal("41.28"))
-        self.assertEqual(row.currency, "INR")
+        self.assertEqual(row.currency, "EUR")
         self.assertTrue(row.inclusive)
         self.assertTrue(row.reverse_charge)
         self.assertEqual(row.exemption_reason, "why")
@@ -735,6 +758,29 @@ class TaxHelperTests(TaxTestCase):
                     as_of=date(2026, 12, 17),
                 )
 
+    def test_resolve_policy_defaults_do_not_leak_into_the_place(self):
+        from orders.tax import resolve_policy
+        from tax.policy import TaxableLine
+
+        self.make_policy(place="")
+        service = TaxableLine("1", "standard", Decimal("10.00"), 1, kind="service")
+        resolved = resolve_policy(
+            body={"state": "KA"},
+            lines=[service],
+            currency="INR",
+            as_of=date(2026, 6, 1),
+        )
+        self.assertEqual(resolved.place_of_supply, "KA")
+        resolved = resolve_policy(
+            body={"state": "KA"},
+            lines=[TaxableLine("1", "standard", Decimal("10.00"), 1)],
+            currency="INR",
+            as_of=date(2026, 6, 1),
+            customer_tax_id="DE1",
+            customer_jurisdiction="DE-BE",
+        )
+        self.assertEqual(resolved.place_of_supply, "KA")
+
     def test_resolve_policy_passes_a_b2b_registration_through(self):
         from orders.tax import resolve_policy
         from tax.policy import TaxableLine
@@ -793,3 +839,70 @@ class TaxHelperTests(TaxTestCase):
         lines = list(request.lines.all())
         # 90.00 for the half of the first item + 180.00 for the whole second.
         self.assertEqual(refund_tax_share(order=order, lines=lines), Decimal("270.00"))
+
+
+@TAX_ON
+class CheckoutTaxIntegrationTests(TaxTestCase):
+    """The checkout call sites around the quote: regime hand-off and row fields."""
+
+    def test_the_policy_regime_rebuilds_line_codes(self):
+        self.make_policy(regime="IN-GST", place="")
+        with override_settings(TAX_REGIME="EU-VAT"):
+            order = self.order()
+        # The row is GST even though the store default is VAT: the rebuild
+        # uses the governed policy's regime, and GST resolves the HSN.
+        self.assertEqual(order.tax_lines.first().hsn_code, "33049910")
+
+    def test_an_empty_policy_regime_keeps_the_configured_regime(self):
+        self.make_policy(regime="", place="")
+        order = self.order()
+        self.assertEqual(order.tax_lines.first().hsn_code, "33049910")
+
+    def test_coupon_payment_method_and_key_survive_tax(self):
+        coupon = Coupon.objects.create(
+            code="TENOFF",
+            discount_type="fixed",
+            discount_value=Decimal("100.00"),
+            valid_from=timezone.now() - timedelta(days=1),
+            valid_until=timezone.now() + timedelta(days=1),
+        )
+        self.make_policy()
+        res = self.checkout(
+            coupon_code=coupon.code,
+            payment_method="cod",
+            idempotency_key="fixed-key",
+        )
+        self.assertEqual(res.status_code, 201, res.data)
+        order = Order.objects.get(pk=res.data["id"])
+        self.assertEqual(order.coupon_id, coupon.id)
+        self.assertEqual(order.payment_status, "cod_pending")
+        self.assertEqual(order.idempotency_key, "fixed-key")
+
+    def test_a_shipping_method_survives_tax(self):
+        method = ShippingMethod.objects.create(code="flat", name="Flat")
+        ShippingRate.objects.create(
+            method=method, amount=Decimal("49.00"), region="", postal_code_prefix=""
+        )
+        self.make_policy(shipping_taxability="never")
+        res = self.checkout(shipping_method="flat")
+        self.assertEqual(res.status_code, 201, res.data)
+        order = Order.objects.get(pk=res.data["id"])
+        self.assertEqual(order.shipping_method_id, method.id)
+        self.assertEqual(order.shipping_method_code, "flat")
+
+    def test_a_guest_checkout_freezes_tax_and_keeps_its_token(self):
+        from django.test import Client
+
+        guest = Client()
+        self.seed_session_cart([(self.product, 1)], client=guest)
+        self.make_policy()
+        res = guest.post(
+            "/api/orders/checkout/",
+            self.checkout_payload(guest_email="guest@example.com"),
+            format="json",
+            HTTP_IDEMPOTENCY_KEY="guest-key",
+        )
+        self.assertEqual(res.status_code, 201, res.data)
+        order = Order.objects.get(pk=res.data["id"])
+        self.assertTrue(order.guest_token)
+        self.assertTrue(order.tax_lines.exists())

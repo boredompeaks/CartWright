@@ -116,7 +116,8 @@ class VATRegime(TaxRegime):
     """EU-style VAT: a country rate by place of supply, inclusive for B2C.
 
     B2B reverse charge is the same policy with the rule flipped; the engine
-    records the rate and charges zero when the policy enables it.
+    records the rate and charges zero when the policy enables it. HSN/SAC is a
+    GST concept, so VAT lines carry no HSN.
     """
 
     code = "EU-VAT"
@@ -126,6 +127,10 @@ class VATRegime(TaxRegime):
     price_display = "inclusive"
     rounding = RoundingPolicy(scope="line", mode="half_up")
     shipping_taxability = "always"
+
+    def resolve_hsn_code(self, *, product_hsn_code="", variant_hsn_code=""):
+        del product_hsn_code, variant_hsn_code
+        return ""
 
 
 _REGISTRY = {}
