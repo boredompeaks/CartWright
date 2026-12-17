@@ -1537,6 +1537,26 @@ class RestackS2BMeteringTests(TestCase):
         identity.refresh_from_db()
         self.assertEqual(identity.breach_first_seen, {"GMV_EXCEEDED": stamp})
 
+    def test_closed_month_snapshot_never_clears_grace_at_a_timezone_rollover(self):
+        # #337 thread: at 00:30 on Feb 1 in Kolkata it is still Jan 31 UTC.
+        # A breach-free January snapshot must not be mistaken for the live
+        # period (the guard must use the same local calendar as metering).
+        from datetime import datetime
+
+        from ops.models import DeploymentIdentity
+
+        identity = DeploymentIdentity.load()
+        stamp = (timezone.now() - timedelta(days=3)).isoformat()
+        identity.breach_first_seen = {"GMV_EXCEEDED": stamp}
+        identity.save(update_fields=["breach_first_seen", "updated_at"])
+        moment = datetime(2026, 1, 31, 19, 0, tzinfo=timezone.UTC)  # Feb 1 IST
+        with timezone.override("Asia/Kolkata"):
+            ent.build_monthly_kpi_context(
+                "2026-01", now=moment, _assert_integrity=False
+            )
+        identity.refresh_from_db()
+        self.assertEqual(identity.breach_first_seen, {"GMV_EXCEEDED": stamp})
+
 
 class RestackS2CDPolicyTests(TestCase):
     """DRM policy: errors are classified, never converted to a full lock."""

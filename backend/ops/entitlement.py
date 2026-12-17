@@ -1954,10 +1954,11 @@ def build_monthly_kpi_context(
     )
     period_str, start, end = parse_period(period, current)
     # A report for a closed or explicit past period must read the durable
-    # breach record without clearing or aging the live grace window.
-    live_period = period is None or period_str == _effective_now(now).strftime(
-        "%Y-%m"
-    )
+    # breach record without clearing or aging the live grace window. Compare
+    # against the same local-timezone calendar parse_period uses for
+    # metering: a UTC-formatted timestamp would call a closed month live
+    # around a rollover in a non-UTC deployment.
+    live_period = period is None or period_str == parse_period(None, current)[0]
     exact_gmv, exact_orders = compute_monthly_metered(start, end)
     deployment_id = get_deployment_id()
     seat_notice = get_cached_seat_overage_notice(current)
