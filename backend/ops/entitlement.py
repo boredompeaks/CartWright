@@ -1736,16 +1736,22 @@ def _wiring_key_problems():
 
 
 def _endpoint_insecure(url):
-    """True when ``url`` would carry telemetry in cleartext to a remote host.
+    """True when ``url`` is malformed or would carry telemetry in cleartext.
 
     Loopback http stays allowed for local development; a remote collector
     must be https - sales totals over plain HTTP are readable and its
-    acknowledgement is forgeable by an on-path party.
+    acknowledgement is forgeable by an on-path party. ``urlparse`` raises
+    ``ValueError`` on an unbalanced IPv6 bracket and a missing host is not a
+    collector: both are configuration problems the callers must report, not
+    exceptions that abort a telemetry tick.
     """
-    parsed = urlparse(str(url or ""))
+    try:
+        parsed = urlparse(str(url or ""))
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return True
     if parsed.scheme == "https":
-        return False
-    host = (parsed.hostname or "").lower()
+        return not host
     return not (parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"))
 
 
@@ -1761,7 +1767,7 @@ def _wiring_endpoint_problems():
     ):
         return ["telemetry endpoint setting is missing"]
     if _endpoint_insecure(endpoint):
-        return ["telemetry endpoint must be https"]
+        return ["telemetry endpoint is invalid or must be https"]
     return []
 
 
@@ -1947,6 +1953,11 @@ def build_monthly_kpi_context(
         parsed_license if parsed_license is not None else parse_license(now=current)
     )
     period_str, start, end = parse_period(period, current)
+    # A report for a closed or explicit past period must read the durable
+    # breach record without clearing or aging the live grace window.
+    live_period = period is None or period_str == _effective_now(now).strftime(
+        "%Y-%m"
+    )
     exact_gmv, exact_orders = compute_monthly_metered(start, end)
     deployment_id = get_deployment_id()
     seat_notice = get_cached_seat_overage_notice(current)
@@ -1961,6 +1972,7 @@ def build_monthly_kpi_context(
         integrity_failed=_identity_integrity_failed()
         if not _assert_integrity
         else False,
+        record_breach_grace=live_period,
     )
     return KpiAndEntitlementContext(
         period=period_str,
@@ -2013,23 +2025,33 @@ def build_monthly_kpi_context_safe(period=None, *, now=None):
         return context
     except Exception:
         logger.warning("degraded entitlement context fallback", exc_info=True)
-        parsed = _free_license(ERROR_CONFIG)
+        # A detected wiring failure is the one fail-closed verdict: a later
+        # metering/config error in the retry must never erase it.
+        integrity_failed = error_class == ERROR_INTEGRITY
+        parsed = _free_license(
+            ERROR_INTEGRITY if integrity_failed else ERROR_CONFIG
+        )
         entitlement = EntitlementContext(
             lic_id=parsed.lic_id,
             tier=parsed.tier,
             status=STATUS_COMPLIANT,
             breach_reasons=[],
-            feature_mask=FEATURE_ALL,
+            feature_mask=DEGRADED_MASK if integrity_failed else FEATURE_ALL,
             warning=True,
             near_cap=False,
             limits=dict(FREE_LIMITS),
             strict_privacy=False,
             warnings=[
-                "Entitlement context unavailable; running with the full "
-                "mask (configuration warning, no downgrade)."
+                (
+                    "Integrity problem; convenience features are limited and "
+                    "commerce, money and staff management remain available."
+                    if integrity_failed
+                    else "Entitlement context unavailable; running with the "
+                    "full mask (configuration warning, no downgrade)."
+                )
             ],
-            integrity_failed=False,
-            error_class=ERROR_CONFIG,
+            integrity_failed=integrity_failed,
+            error_class=ERROR_INTEGRITY if integrity_failed else ERROR_CONFIG,
         )
         try:
             period_str = parse_period(period, now)[0]
@@ -2198,8 +2220,8 @@ def _post_telemetry(payload, *, poster=None, url=None):
     if _endpoint_insecure(endpoint):
         # Loud refusal, never a silent send: the row stays queued with the
         # reason in last_error and the wiring check raises the alarm.
-        logger.warning("refusing cleartext telemetry endpoint: %s", endpoint)
-        return False, "cleartext telemetry endpoint refused", None
+        logger.warning("refusing invalid or cleartext telemetry endpoint: %s", endpoint)
+        return False, "invalid or cleartext telemetry endpoint refused", None
     timeout = _telemetry_timeout_seconds()
     try:
         if poster is not None:

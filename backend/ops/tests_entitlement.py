@@ -1525,6 +1525,19 @@ class RestackS2BMeteringTests(TestCase):
         identity.refresh_from_db()
         self.assertEqual(identity.breach_first_seen, {"GMV_EXCEEDED": stamp})
 
+    def test_historical_kpi_build_reads_but_never_clears_the_live_record(self):
+        from ops.models import DeploymentIdentity
+
+        identity = DeploymentIdentity.load()
+        stamp = (timezone.now() - timedelta(days=3)).isoformat()
+        identity.breach_first_seen = {"GMV_EXCEEDED": stamp}
+        identity.save(update_fields=["breach_first_seen", "updated_at"])
+        ent.build_monthly_kpi_context(
+            "2000-01", now=timezone.now(), _assert_integrity=False
+        )
+        identity.refresh_from_db()
+        self.assertEqual(identity.breach_first_seen, {"GMV_EXCEEDED": stamp})
+
 
 class RestackS2CDPolicyTests(TestCase):
     """DRM policy: errors are classified, never converted to a full lock."""
@@ -1834,7 +1847,8 @@ class AuditSeatAndTelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCa
             TELEMETRY_URL="http://telemetry.example.test/v1",
         ):
             self.assertIn(
-                "telemetry endpoint must be https", ent._wiring_endpoint_problems()
+                "telemetry endpoint is invalid or must be https",
+                ent._wiring_endpoint_problems(),
             )
             posted = []
 
@@ -1845,6 +1859,46 @@ class AuditSeatAndTelemetryTests(OrderFactoryMixin, LicenseOverrideMixin, TestCa
             ok, _error, _data = ent._post_telemetry({"schema_v": 1}, poster=poster)
         self.assertFalse(ok)
         self.assertEqual(posted, [])
+
+    def test_malformed_collector_url_is_reported_not_raised(self):
+        # #337 thread: urlparse raises ValueError on an unbalanced IPv6
+        # bracket; both callers must keep their contracts instead.
+        malformed = "https://[::1:8443/v1/beats"
+        with override_settings(
+            TELEMETRY_ENDPOINT_URL=malformed, TELEMETRY_URL=malformed
+        ):
+            self.assertIn(
+                "telemetry endpoint is invalid or must be https",
+                ent._wiring_endpoint_problems(),
+            )
+            posted = []
+
+            def poster(url, payload, timeout=None):
+                posted.append(url)
+                return FakeResponse(200, {"ack": True})
+
+            ok, error, data = ent._post_telemetry({"schema_v": 1}, poster=poster)
+        self.assertFalse(ok)
+        self.assertIn("endpoint", error)
+        self.assertIsNone(data)
+        self.assertEqual(posted, [])
+
+    def test_metering_failure_does_not_erase_a_wiring_integrity_verdict(self):
+        # #337 thread: the retry that skips the wiring assert can still fail
+        # on a missing FX rate; that config error must not restore the full
+        # mask over an already-detected integrity failure.
+        from ops.models import CurrencyRate
+
+        CurrencyRate.objects.filter(currency="USD").delete()
+        self.make_order("900.00", currency="USD")
+        with override_settings(TELEMETRY_ENDPOINT_URL="", TELEMETRY_URL=""):
+            with self.assertRaises(ent.ComplianceIntegrityError):
+                ent.build_monthly_kpi_context()
+            safe = ent.build_monthly_kpi_context_safe()
+        self.assertTrue(safe.entitlement.integrity_failed)
+        self.assertEqual(safe.entitlement.error_class, ent.ERROR_INTEGRITY)
+        self.assertEqual(safe.entitlement.feature_mask, ent.DEGRADED_MASK)
+        self.assertTrue(safe.entitlement.feature_mask & 0x04, "RBAC preserved")
 
     def test_poster_ack_semantics_and_settings_timeout(self):
         seen = {}
