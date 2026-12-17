@@ -33,6 +33,7 @@ NOTIFICATION_BACKLOG = "notification_backlog"
 # The counts in a backlog alert are exact; the per-section listing is a
 # bounded sample so one huge backlog cannot build an unbounded mail body.
 NOTIFICATION_BACKLOG_LINE_LIMIT = 20
+STRANDED_CAPTURE = "stranded_capture"
 
 
 def _recipients():
@@ -207,6 +208,31 @@ def notify_payment_reconciliation(
         },
         f"Payment reconciliation divergence: {label}",
         cooldown_key=f"{PAYMENT_RECONCILIATION}:{divergence_class}",
+    )
+
+
+def notify_stranded_capture(order_id, gateway_payment_id, resolution, reason):
+    """Captured money a healer could not turn into a clean sale.
+
+    Trigger site: ``orders.strand_healer`` (D2). ``held`` means the capture is
+    bound refundable, ``unresolved`` means even that failed - both need a
+    human. Cooldown is per order/payment/resolution so one stranded item does
+    not mail on every tick, while a different item still does.
+    """
+    if not _recipients():
+        return False
+    return _send(
+        STRANDED_CAPTURE,
+        {
+            "order_id": order_id,
+            "gateway_payment_id": gateway_payment_id or "(unknown)",
+            "resolution": resolution,
+            "reason": reason or "(none)",
+        },
+        f"Stranded capture {resolution}: order {order_id}",
+        cooldown_key=(
+            f"{STRANDED_CAPTURE}:{order_id}:{gateway_payment_id}:{resolution}"
+        ),
     )
 
 

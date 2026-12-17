@@ -610,6 +610,34 @@ CELERY_BEAT_DRAIN_RECORDED_REFUNDS_SECONDS = _env_positive_int(
     "CELERY_BEAT_DRAIN_RECORDED_REFUNDS_SECONDS", 60
 )
 
+# Stranded-capture healer (D2, parent #86). It drives the same locked capture
+# path as the webhook, so the cadence only decides how long captured money sits
+# on a pending order when the webhook was missed.
+CELERY_BEAT_STRAND_HEAL_SECONDS = _env_positive_int(
+    "CELERY_BEAT_STRAND_HEAL_SECONDS", 60
+)
+# A just-paid order is still being handled by verify/webhook: judge nothing
+# inside the reservation window's first minutes.
+STRAND_HEAL_MIN_AGE_SECONDS = _env_positive_int("STRAND_HEAL_MIN_AGE_SECONDS", 300)
+# Past this age the local-evidence path still heals, but the provider probe
+# stops: reconcile_payments and an operator own older divergences.
+STRAND_HEAL_MAX_AGE_SECONDS = _env_positive_int("STRAND_HEAL_MAX_AGE_SECONDS", 604800)
+# Orders examined per pass (local evidence is then read per order).
+STRAND_HEAL_SCAN_BATCH = _env_positive_int("STRAND_HEAL_SCAN_BATCH", 500)
+# Gateway reads per pass: the hard bound on provider cost for orders with no
+# local capture row at all.
+STRAND_HEAL_PROBE_BATCH = _env_positive_int("STRAND_HEAL_PROBE_BATCH", 25)
+# One gateway read per order per window; without it an abandoned payment page
+# would be re-read on every tick.
+STRAND_HEAL_PROBE_COOLDOWN_SECONDS = _env_positive_int(
+    "STRAND_HEAL_PROBE_COOLDOWN_SECONDS", 3600
+)
+# One order can legitimately have several payment attempts; only this many
+# captured ones are driven per pass.
+STRAND_HEAL_MAX_PAYMENTS_PER_ORDER = _env_positive_int(
+    "STRAND_HEAL_MAX_PAYMENTS_PER_ORDER", 3
+)
+
 # Shiprocket (F2, mock-first): default OFF. Credentials are env-only API-user
 # credentials (never the panel login); enabling without them fails the
 # shipping boot check. Live sandbox verification is a PRE-ENABLE gate.
@@ -722,6 +750,12 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
     "reconcile_held_capture_refunds": {
         "task": "orders.tasks.reconcile_held_capture_refunds",
         "schedule": _interval_schedule(CELERY_BEAT_HELD_CAPTURE_RECONCILE_SECONDS),
+    },
+    # D2 (#86): captured money on a pending order whose verify and webhook
+    # both died. Drives the shared capture handler, never a second writer.
+    "heal_stranded_captures": {
+        "task": "orders.tasks.heal_stranded_captures",
+        "schedule": _interval_schedule(CELERY_BEAT_STRAND_HEAL_SECONDS),
     },
     # Read-only detector only (#86/#115 residual): no compensation writer is
     # scheduled or implied; divergences alert via ops.alerts as before.

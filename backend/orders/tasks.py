@@ -45,6 +45,12 @@ def reconcile_held_capture_refunds() -> None:
     call_command("reconcile_held_capture_refunds", verbosity=_VERBOSITY)
 
 
+@shared_task(name="orders.tasks.heal_stranded_captures")
+def heal_stranded_captures():
+    """Resolve captured money stuck on a pending order (one pass, D2)."""
+    call_command("heal_stranded_captures", verbosity=_VERBOSITY)
+
+
 @shared_task(name="orders.tasks.sweep_refund_reservations")
 def sweep_refund_reservations() -> None:
     """Settle lapsed PENDING refund reservations as FAILED (one pass)."""
