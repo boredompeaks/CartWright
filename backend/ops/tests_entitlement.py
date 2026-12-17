@@ -650,10 +650,11 @@ class CurrencyRateCommandTests(TestCase):
     def test_refresh_writes_rate_with_source_and_timestamp(self):
         from ops.models import CurrencyRate
 
+        as_of = timezone.now().replace(microsecond=0)
         get = self._run(
             {
                 "base": "INR",
-                "as_of": "2026-12-16T00:00:00Z",
+                "as_of": as_of.isoformat(),
                 "rates": {"INR": 1, "USD": "83.25"},
             }
         )
@@ -661,7 +662,7 @@ class CurrencyRateCommandTests(TestCase):
         row = CurrencyRate.objects.get(currency="USD")
         self.assertEqual(row.rate_to_inr, Decimal("83.25"))
         self.assertEqual(row.source, self.URL)
-        self.assertEqual(row.as_of.isoformat(), "2026-12-16T00:00:00+00:00")
+        self.assertEqual(row.as_of, as_of)
 
     def test_bad_payload_writes_nothing(self):
         from ops.models import CurrencyRate
@@ -799,6 +800,110 @@ class CurrencyRateCommandTests(TestCase):
         with override_settings(CURRENCY_RATE_SOURCE_URL=""):
             with self.assertRaises(CommandError):
                 call_command("refresh_currency_rates")
+
+
+class RestackS2BMeteringTests(TestCase):
+    """DRM policy: one currency-independent limit, live rates only, and
+    "completed orders" is the grant text."""
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+
+        from ops.models import CurrencyRate
+
+        CurrencyRate.objects.all().delete()
+        self.user = get_user_model().objects.create_user("meter-buyer")
+
+    def _order(self, total, currency="INR", **overrides):
+        from decimal import Decimal
+
+        from orders.models import Order
+
+        fields = {
+            "user": self.user,
+            "full_name": "Meter Buyer",
+            "phone": "1",
+            "address": "a",
+            "city": "c",
+            "state": "s",
+            "pincode": "1",
+            "total_amount": Decimal(str(total)),
+            "currency": currency,
+            "status": "delivered",
+            "fulfilment_status": "fulfilled",
+        }
+        fields.update(overrides)
+        return Order.objects.create(**fields)
+
+    def _window(self):
+        now = timezone.now()
+        return now - timedelta(days=1), now + timedelta(days=1)
+
+    def _limits(self, currency, gmv):
+        return {
+            "currency": currency,
+            "max_monthly_gmv": gmv,
+            "max_monthly_orders": 500,
+            "max_deployments": 1,
+            "max_order_gmv": None,
+        }
+
+    def test_one_threshold_shared_by_inr_and_usd_denominations(self):
+        from decimal import Decimal
+
+        from ops.models import CurrencyRate
+
+        # USD 2,500 at the equivalence rate is INR 2,00,000: the same threshold.
+        CurrencyRate.objects.create(
+            currency="USD",
+            rate_to_inr=Decimal("80"),
+            as_of=timezone.now(),
+            source="test",
+        )
+        now = timezone.now()
+        at_limit = 20000000
+        for limits in (self._limits("INR", at_limit), self._limits("USD", 250000)):
+            breaches, _warn, _near, config = ent._meter_problems(
+                limits, at_limit, 0, now
+            )
+            self.assertEqual(breaches, [], limits["currency"])
+            self.assertFalse(config, limits["currency"])
+            breaches, _warn, _near, _config = ent._meter_problems(
+                limits, at_limit + 1, 0, now
+            )
+            self.assertEqual(breaches, ["GMV_EXCEEDED"], limits["currency"])
+
+    def test_missing_rate_is_a_config_warning_not_a_breach(self):
+        now = timezone.now()
+        breaches, warnings, _near, config = ent._meter_problems(
+            self._limits("USD", 250000), 10**12, 0, now
+        )
+        self.assertEqual(breaches, [])
+        self.assertTrue(config)
+        self.assertTrue(any("Currency rate unavailable" in w for w in warnings))
+
+    def test_missing_rate_keeps_the_mask_and_marks_config_error(self):
+        from dataclasses import replace
+
+        parsed = replace(ent._free_license(), limits=self._limits("USD", 250000))
+        context = ent.evaluate_entitlement(
+            parsed=parsed, exact_gmv=10**12, exact_orders=0, active_nodes=0
+        )
+        self.assertEqual(context.error_class, ent.ERROR_CONFIG)
+        self.assertEqual(context.feature_mask, ent.FEATURE_ALL)
+        self.assertFalse(context.integrity_failed)
+
+    def test_refunded_order_nets_out_and_is_not_completed(self):
+        self._order("100.00", payment_status="refunded")
+        start, end = self._window()
+        _gmv, orders = ent.compute_monthly_metered(start, end)
+        self.assertEqual(orders, 0)
+
+    def test_non_terminal_order_does_not_count_as_completed(self):
+        self._order("100.00", status="shipped", fulfilment_status="unfulfilled")
+        start, end = self._window()
+        _gmv, orders = ent.compute_monthly_metered(start, end)
+        self.assertEqual(orders, 0)
 
 
 class SeatNoticeTests(LicenseOverrideMixin, TestCase):
