@@ -584,6 +584,7 @@ class ProductVariantQuerySet(models.QuerySet):
         objs = list(objs)
         product_ids = {obj.product_id for obj in objs if obj.product_id is not None}
         with transaction.atomic():
+            lock_catalogue_aggregates()
             ids = self._lock_products(product_ids)
             created = super().bulk_create(objs, *args, **kwargs)
             Product.refresh_aggregate_rows(ids)

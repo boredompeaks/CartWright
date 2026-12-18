@@ -1089,3 +1089,36 @@ class CatalogueLockOrderTests(ApiTestCase):
             min(product_locks),
             "the advisory lock must precede every product row lock",
         )
+
+    def test_bulk_create_takes_the_advisory_lock_before_product_locks(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("the catalogue advisory lock is PostgreSQL-only")
+        with CaptureQueriesContext(connection) as captured:
+            ProductVariant.objects.bulk_create(
+                [
+                    ProductVariant(
+                        product=self.product,
+                        name="Bulk Third",
+                        sku="bulk-third",
+                        price=Decimal("3.00"),
+                    )
+                ]
+            )
+        statements = [query["sql"] for query in captured.captured_queries]
+        advisory = [
+            index
+            for index, sql in enumerate(statements)
+            if "pg_advisory_xact_lock" in sql
+        ]
+        product_locks = [
+            index
+            for index, sql in enumerate(statements)
+            if "FOR UPDATE" in sql and "products_products" in sql
+        ]
+        self.assertTrue(advisory, "bulk_create took no advisory lock")
+        self.assertTrue(product_locks, "bulk_create locked no product row")
+        self.assertLess(
+            min(advisory),
+            min(product_locks),
+            "the advisory lock must precede every product row lock",
+        )
