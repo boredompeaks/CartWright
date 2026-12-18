@@ -1,8 +1,8 @@
 """Admin site wiring for SPEC-17-05 [R-17.9]: staff MFA at the admin door.
 
-``MFAAdminConfig`` replaces ``django.contrib.admin`` in INSTALLED_APPS and
-swaps the (lazily built) default site for ``MFAAdminSite``, whose login
-form demands a valid TOTP code from the MFA population
+``MFAAdminConfig`` (``config.apps``) replaces ``django.contrib.admin`` in
+INSTALLED_APPS and swaps the (lazily built) default site for ``MFAAdminSite``,
+whose login form demands a valid TOTP code from the MFA population
 (:func:`common.permissions.requires_mfa`). Registration, URLs and the
 ``admin:`` namespace are untouched — every ``@admin.register`` and
 ``admin.site._registry`` pin in the suite keeps working because this
@@ -18,16 +18,14 @@ feature is untouched.
 
 from django.conf import settings
 from django.contrib.admin import AdminSite
-from django.contrib.admin.apps import AdminConfig
+
+from accounts.mfa_form import MFAAdminAuthenticationForm
+from accounts.mfa_messages import MFA_ENROLLMENT_REQUIRED
 
 
 class MFAAdminSite(AdminSite):
     @property
     def login_form(self):
-        # Lazy import: this module loads as an AppConfig before the app registry is
-        # ready, and accounts.admin imports models.
-        from accounts.admin import MFAAdminAuthenticationForm
-
         return MFAAdminAuthenticationForm
 
     def each_context(self, request):
@@ -42,14 +40,8 @@ class MFAAdminSite(AdminSite):
         context = getattr(response, "context_data", None)
         if context is None:
             return response
-        from accounts.models import MFA_ENROLLMENT_REQUIRED
-
         form = context.get("form")
         context["mfa_enrollment_blocked"] = any(
             MFA_ENROLLMENT_REQUIRED in error for error in form.non_field_errors()
         )
         return response
-
-
-class MFAAdminConfig(AdminConfig):
-    default_site = "config.admin.MFAAdminSite"
