@@ -13,7 +13,12 @@ from django.utils.html import format_html, mark_safe
 from common.admin import DEFAULT_CONFIRM_WARNING, RoleAwareModelAdmin
 from common.saved_filters import SavedFilterMixin
 
-from .models import Product, ProductVariant, StockMovement
+from .models import (
+    Product,
+    ProductVariant,
+    StockMovement,
+    lock_catalogue_aggregates,
+)
 from .serializers import ProductSerializer
 
 INLINE_STOCK_FIELD = "stock"
@@ -385,6 +390,12 @@ class ProductVariantAdmin(RoleAwareModelAdmin):
         # Bulk delete bypasses ProductVariant.delete(), so the sellout
         # re-arm runs here under the parent product locks (#241 gate).
         with transaction.atomic():
+            # The advisory lock is the catalogue aggregate-writer order and
+            # must precede every product row lock: the queryset delete below
+            # takes it anyway, and a concurrent catalogue edit takes it
+            # before Product.save()'s row lock, so locking rows first here
+            # is an ABBA deadlock (#355 P2).
+            lock_catalogue_aggregates()
             locked = {
                 product.pk: product
                 for product in Product.objects.select_for_update()

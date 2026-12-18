@@ -7,7 +7,12 @@ from rest_framework.exceptions import PermissionDenied
 from common.money import quantize_money
 from common.permissions import user_has_capability
 
-from .models import Product, ProductVariant, StockMovement
+from .models import (
+    Product,
+    ProductVariant,
+    StockMovement,
+    lock_catalogue_aggregates,
+)
 
 
 # task: T-20261120-009 — products may not import orders.serializers.MoneyField
@@ -286,6 +291,10 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         variants = validated_data.pop("variants", None)
+        if variants is not None or "price" in validated_data:
+            # Before the product row lock taken by Product.save(): the nested
+            # variant writes below re-enter this same transaction-scoped lock.
+            lock_catalogue_aggregates()
         # Post-flip the legacy price column is frozen (the model guard
         # refuses moving it on a variant product), so a submitted price
         # is routed to the sole variant row instead of the column. A

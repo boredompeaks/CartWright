@@ -2,7 +2,6 @@ from django.test import tag
 
 from cart.models import Cart
 from common.testing import ApiTestCase
-from products.models import ProductVariant
 
 
 @tag("cart")
@@ -113,7 +112,8 @@ class BlankVariantParityTests(ApiTestCase):
         add = self._add(self.variant_b.id, 1)
         self.assertEqual(add.status_code, 201, add.data)
         item_id = add.data["items"][0]["id"]
-        ProductVariant.objects.filter(pk=self.variant_b.pk).update(is_active=False)
+        self.variant_b.is_active = False
+        self.variant_b.save(update_fields=["is_active"])
         res = self.client.patch(
             f"/api/cart/{item_id}/",
             {"quantity": 2, "variant_id": ""},

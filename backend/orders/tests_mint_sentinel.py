@@ -20,10 +20,11 @@ from django.core.cache import cache
 from django.db import connection, transaction
 from django.test import SimpleTestCase, TransactionTestCase, override_settings, tag
 from django.utils import timezone
+from rest_framework import status
 from rest_framework.test import APIClient
 
 from common.models import AuditEvent
-from orders.models import Order
+from orders.models import Coupon, Order
 from orders.provider import ProviderUnavailable, RazorpayAdapter
 from orders.views import payment as payment_views
 
@@ -674,6 +675,168 @@ class MintSentinelTests(TransactionTestCase):
         # task: PR178-delta6 -- kills the started_at CAS: dropping its
         # condition mints instead of the 409 asserted here.
         self._assert_renewal_during_fetch_blocks_takeover(2)
+
+    # -- #86 G7: the locked mint re-asks the unlocked pre-check's gates ----
+
+    def _attach_coupon(self, **overrides):
+        fields = {
+            "code": f"MINT{self.order.pk}",
+            "discount_type": "percentage",
+            "discount_value": Decimal("10"),
+            "minimum_order_amount": Decimal("0"),
+            "active": True,
+            "valid_from": timezone.now() - timedelta(days=1),
+            "valid_until": timezone.now() + timedelta(days=1),
+            "usage_limit": 1,
+            "used_count": 0,
+        }
+        fields.update(overrides)
+        coupon = Coupon.objects.create(**fields)
+        Order.objects.filter(pk=self.order.pk).update(coupon=coupon)
+        return coupon
+
+    def _phase_a(self):
+        return payment_views._mint_phase_a(
+            order_pk=self.order.pk,
+            amount=EXPECTED_MINOR,
+            receipt=self.receipt,
+            token="phase-a-token",
+        )
+
+    def _reset_payable_row(self, coupon):
+        Coupon.objects.filter(pk=coupon.pk).update(
+            active=True,
+            used_count=0,
+            valid_from=timezone.now() - timedelta(days=1),
+            valid_until=timezone.now() + timedelta(days=1),
+        )
+        Order.objects.filter(pk=self.order.pk).update(
+            payment_method="prepaid",
+            currency="INR",
+            total_amount=Decimal("10.00"),
+            payment_mint_token=None,
+            payment_mint_receipt=None,
+            payment_mint_started_at=None,
+        )
+
+    def test_mint_phase_a_refuses_every_unpayable_shape(self):
+        coupon = self._attach_coupon()
+        cases = (
+            (
+                "inactive coupon",
+                {"coupon": {"active": False}, "order": {}},
+                status.HTTP_409_CONFLICT,
+                "The coupon is no longer valid",
+            ),
+            (
+                "lapsed coupon",
+                {
+                    "coupon": {"valid_until": timezone.now() - timedelta(minutes=1)},
+                    "order": {},
+                },
+                status.HTTP_409_CONFLICT,
+                "The coupon is no longer valid",
+            ),
+            (
+                "exhausted coupon",
+                {"coupon": {"used_count": 1}, "order": {}},
+                status.HTTP_409_CONFLICT,
+                "The coupon is no longer valid",
+            ),
+            (
+                "COD order",
+                {"coupon": {}, "order": {"payment_method": "cod"}},
+                status.HTTP_400_BAD_REQUEST,
+                "This order is cash on delivery and needs no online payment",
+            ),
+            (
+                "fractional total",
+                {
+                    "coupon": {},
+                    "order": {"currency": "JPY", "total_amount": Decimal("10.50")},
+                },
+                status.HTTP_400_BAD_REQUEST,
+                "Order total is not a whole number of minor units; "
+                "reprice it before payment",
+            ),
+        )
+        for label, changes, expected_status, expected_error in cases:
+            with self.subTest(label):
+                if changes["coupon"]:
+                    Coupon.objects.filter(pk=coupon.pk).update(**changes["coupon"])
+                if changes["order"]:
+                    Order.objects.filter(pk=self.order.pk).update(**changes["order"])
+                action, value = self._phase_a()
+                self.assertEqual(action, "refuse", label)
+                self.assertEqual(value.status_code, expected_status, label)
+                self.assertEqual(value.data["error"], expected_error, label)
+                self.assertIsNone(
+                    Order.objects.get(pk=self.order.pk).payment_mint_token, label
+                )
+                self._reset_payable_row(coupon)
+
+        action, value = self._phase_a()
+        self.assertEqual(action, "holder")
+        self.assertEqual(value, "phase-a-token")
+        Order.objects.filter(pk=self.order.pk).update(
+            payment_mint_token=None,
+            payment_mint_receipt=None,
+            payment_mint_started_at=None,
+        )
+
+    def test_mint_phase_a_refuses_a_cancelled_order(self):
+        # Lifecycle columns move through a locked instance save, not a bulk
+        # write; a cancel between the pre-check and the claim is refused.
+        with transaction.atomic():
+            order = Order.objects.select_for_update().get(pk=self.order.pk)
+            order.status = "cancelled"
+            order.cancelled_at = timezone.now()
+            order.save(update_fields=["status", "cancelled_at"])
+        action, value = self._phase_a()
+        self.assertEqual(action, "refuse")
+        self.assertEqual(value.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(value.data["error"], "This order cannot be paid")
+        self.assertIsNone(Order.objects.get(pk=self.order.pk).payment_mint_token)
+
+    @unittest.skipUnless(connection.vendor == "postgresql", "row-lock proof")
+    def test_coupon_exhausted_while_the_mint_waits_is_refused(self):
+        # A capture commits the coupon's last slot between the unlocked
+        # pre-check and the locked claim: the mint must wait for the coupon
+        # row and then refuse, never hand out a payable intent.
+        coupon = self._attach_coupon()
+        held, release = threading.Event(), threading.Event()
+
+        def hold_coupon():
+            try:
+                with transaction.atomic():
+                    locked = Coupon.objects.select_for_update().get(pk=coupon.pk)
+                    Coupon.objects.filter(pk=coupon.pk).update(
+                        used_count=locked.usage_limit
+                    )
+                    held.set()
+                    release.wait(timeout=20)
+            finally:
+                connection.close()
+
+        holder = threading.Thread(target=hold_coupon, daemon=True)
+        holder.start()
+        self.assertTrue(held.wait(timeout=5))
+        results = {}
+        with self._adapter_ctx():
+            poster = self._post_thread(results, "buyer")
+            poster.start()
+            time.sleep(0.5)  # the poster is inside the locked claim here
+            minted_while_locked = list(SentinelAdapter.calls)
+            release.set()
+            poster.join(timeout=20)
+        holder.join(timeout=20)
+        self.assertEqual(
+            minted_while_locked, [], "minted while the coupon row was locked"
+        )
+        self.assertEqual(results["buyer"][0], 409, results)
+        self.assertEqual(results["buyer"][1]["error"], "The coupon is no longer valid")
+        self.assertEqual(SentinelAdapter.calls, [])
+        self.assertIsNone(Order.objects.get(pk=self.order.pk).payment_mint_token)
 
 
 @tag("orders")

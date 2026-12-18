@@ -172,6 +172,19 @@ class ApiTestCase(TestCase):
         fields.update(overrides)
         return ProductVariant.objects.create(**fields)
 
+    def update_variants(self, product, **fields):
+        """Set variant fields through save(), not queryset update().
+
+        save() refreshes the parent Product's catalogue aggregates (#354);
+        ProductVariantQuerySet refuses price/is_active bulk updates.
+        """
+        variants = list(product.variants.all())
+        for variant in variants:
+            for name, value in fields.items():
+                setattr(variant, name, value)
+            variant.save(update_fields=list(fields))
+        return variants
+
     def make_coupon(
         self,
         code="SAVE10",
