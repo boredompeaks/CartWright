@@ -877,13 +877,44 @@ def _attempt_intent(intent, context):
         )
 
 
+def _alert_intent_persist_failure(event_type, error):
+    """R3: a persist failure has no durable row, so it must not stay log-only.
+
+    Dispatches through the ops-registered hook (never a direct import), and
+    defers out of the caller's transaction so alert SMTP never runs inside a
+    money block. Never raises: the ERROR log at the call site is the floor.
+    """
+    hook = _PERSIST_FAILURE_HOOK
+    reason = _error_text(error)
+
+    def send_alert():
+        if hook is None:
+            logger.warning(
+                "notification intent persist failed with no alert hook event=%s",
+                event_type,
+            )
+            return
+        try:
+            hook(str(event_type), reason)
+        except Exception:
+            logger.exception(
+                "notification intent persist-failure alert failed event=%s",
+                event_type,
+            )
+
+    if connection.in_atomic_block:
+        transaction.on_commit(send_alert)
+    else:
+        send_alert()
+
+
 def enqueue_durable(event_type, context=None, occurrence=None):
     """Persist intent, then enqueue; never raises for an enqueue failure.
 
     Returns the intent row, or None only when the intent write itself fails
-    (logged critical: the DB that must hold both rows is refusing writes).
-    Callers inside money transactions rely on this to commit the operation
-    while the notification stays replayable.
+    (logged at ERROR and alerted: the DB that must hold both rows is refusing
+    writes). Callers inside money transactions rely on this to commit the
+    operation while the notification stays replayable.
     """
     context = context or {}
     try:
@@ -912,10 +943,11 @@ def enqueue_durable(event_type, context=None, occurrence=None):
                     },
                 )
                 intents.append(intent)
-    except Exception:
+    except Exception as exc:
         logger.exception(
             "notification intent could not be persisted event=%s", event_type
         )
+        _alert_intent_persist_failure(event_type, exc)
         return None
     if poison:
         for intent in intents:
@@ -1140,6 +1172,20 @@ def register_dead_letter_hook(hook):
     """Register ``hook(pk, event_type, attempts, reason_text)`` for dead letters."""
     global _DEAD_LETTER_HOOK
     _DEAD_LETTER_HOOK = hook
+    return hook
+
+
+# Same seam for an intent write that failed before any row existed: the hook
+# queues the alert (the request path must never send SMTP inline), and only
+# the ops boot registration knows whether that queue is Celery or something
+# else. Never imported back from common.
+_PERSIST_FAILURE_HOOK = None
+
+
+def register_persist_failure_hook(hook):
+    """Register ``hook(event_type, reason_text)`` for failed intent writes."""
+    global _PERSIST_FAILURE_HOOK
+    _PERSIST_FAILURE_HOOK = hook
     return hook
 
 

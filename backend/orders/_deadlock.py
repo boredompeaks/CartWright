@@ -1,15 +1,19 @@
-"""Bounded retry for PostgreSQL deadlocks on the sale-commit path.
+"""Bounded retry for PostgreSQL deadlocks and the HTTP answer at exhaustion.
 
-A dependency-free leaf: ``orders.inventory`` re-exports this block and
-``orders.refunds`` imports it directly, so the refund writer no longer has to
-import the inventory module to retry a deadlocked write.
+A leaf: ``orders.inventory`` re-exports the retry block and ``orders.refunds``
+imports it directly, so the refund writer no longer has to import the
+inventory module to retry a deadlocked write. The view-boundary mapping lives
+here too, so every endpoint answers exhausted contention the same way.
 """
 
 import logging
 import random
 import time
+from functools import wraps
 
 from django.db import OperationalError
+from rest_framework import status
+from rest_framework.response import Response
 
 # Historical channel, kept on purpose: this block moved out of
 # orders.inventory and operators/tests pin that logger name for the retry
@@ -22,10 +26,22 @@ SALE_COMMIT_ATTEMPTS = 3
 _DEADLOCK_CODES = frozenset({"40P01", "40001"})
 
 
+def _sqlstate(exc):
+    """The driver SQLSTATE carried by ``exc`` or its cause chain, if any.
+
+    psycopg 3 exposes ``sqlstate``; psycopg2-style wrappers expose
+    ``pgcode``. Read before any message text: driver messages are localized.
+    """
+    while exc is not None:
+        state = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+        if state:
+            return state
+        exc = getattr(exc, "__cause__", None)
+    return None
+
+
 def _is_deadlock(exc):
-    cause = getattr(exc, "__cause__", None)
-    pgcode = getattr(exc, "pgcode", None) or getattr(cause, "pgcode", None)
-    if pgcode in _DEADLOCK_CODES:
+    if _sqlstate(exc) in _DEADLOCK_CODES:
         return True
     text = str(exc).lower()
     return "deadlock" in text or "40p01" in text or "40001" in text
@@ -68,3 +84,39 @@ def with_deadlock_retries(fn, /, *args, attempts=SALE_COMMIT_ATTEMPTS, **kwargs)
                 delay,
             )
             time.sleep(delay)
+
+
+def map_deadlock_exhaustion(view):
+    """Answer a deadlock that outlived its retries as 503 + Retry-After.
+
+    Applied under ``@api_view`` so it wraps the view body: every atomic the
+    body opened has rolled back by the time the error reaches here, which is
+    what makes the 503 truthful (nothing partial committed) and retryable.
+    Non-deadlock OperationalErrors keep their 500.
+    """
+
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        try:
+            return view(*args, **kwargs)
+        except OperationalError as exc:
+            if not _is_deadlock(exc):
+                raise
+            logger.warning(
+                "Deadlock retries exhausted at the %s boundary: %s",
+                view.__name__,
+                exc,
+            )
+            # The standard envelope, not an ad-hoc body: ERROR_ENVELOPE_STRICT
+            # must accept this 503 rather than turn it into a 500.
+            return Response(
+                {
+                    "error": "The store is busy; retry shortly",
+                    "code": "server_error",
+                    "details": {},
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                headers={"Retry-After": "1"},
+            )
+
+    return wrapper
