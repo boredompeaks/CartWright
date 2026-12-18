@@ -22,7 +22,7 @@ from orders.views.checkout import validate_redeemable_coupon
 from products.models import Product, ProductVariant
 
 from .models import Cart, CartItem
-from .serializers import CartSerializer
+from .serializers import CartSerializer, serialize_cart
 from .services import resolve_cart
 
 
@@ -153,9 +153,7 @@ def cart_detail(request):
     cart = resolve_cart(request)
 
     if request.method == "GET":
-        serializer = CartSerializer(cart)
-
-        return Response(serializer.data)
+        return Response(serialize_cart(cart))
 
     elif request.method == "POST":
         body = _object_body(request.data)
@@ -357,9 +355,7 @@ def cart_detail(request):
                     else:
                         break
 
-        serializer = CartSerializer(cart)
-
-        return Response(serializer.data, status=status.HTTP_201_CREATED)
+        return Response(serialize_cart(cart), status=status.HTTP_201_CREATED)
 
 
 @extend_schema_view(
@@ -467,18 +463,14 @@ def cart_item_detail(request, item_id):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        serializer = CartSerializer(cart_item.cart)
-
-        return Response(serializer.data)
+        return Response(serialize_cart(cart_item.cart))
 
     elif request.method == "DELETE":
         cart = cart_item.cart
 
         cart_item.delete()
 
-        serializer = CartSerializer(cart)
-
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        return Response(serialize_cart(cart), status=status.HTTP_200_OK)
 
 
 @extend_schema_view(
@@ -517,9 +509,9 @@ def cart_coupon(request):
             if locked.coupon_id:
                 locked.coupon = None
                 locked.save(update_fields=["coupon"])
-            serializer = CartSerializer(locked)
+            data = serialize_cart(locked)
 
-        return Response(serializer.data)
+        return Response(data)
 
     code = _object_body(request.data).get("code")
 
@@ -541,6 +533,6 @@ def cart_coupon(request):
         locked = Cart.objects.select_for_update().get(pk=cart.pk)
         locked.coupon = coupon
         locked.save(update_fields=["coupon"])
-        serializer = CartSerializer(locked)
+        data = serialize_cart(locked)
 
-    return Response(serializer.data, status=status.HTTP_200_OK)
+    return Response(data, status=status.HTTP_200_OK)
