@@ -6,6 +6,7 @@ identity is the session itself; this gate covers it.
 
 from django.conf import settings
 from rest_framework.authentication import SessionAuthentication
+from rest_framework.request import Request
 
 
 class SessionCartCSRFAuthentication(SessionAuthentication):
@@ -16,7 +17,7 @@ class SessionCartCSRFAuthentication(SessionAuthentication):
     authentication source.
     """
 
-    def authenticate(self, request):
+    def authenticate(self, request: Request) -> None:
         user = getattr(request._request, "user", None)
         if user is not None and user.is_active:
             self.enforce_csrf(request)
