@@ -41,6 +41,14 @@ def validate_image_size(image):
         )
 
 
+_AGGREGATE_CHUNK = 500
+
+
+def _aggregate_chunks(values, size=_AGGREGATE_CHUNK):
+    for start in range(0, len(values), size):
+        yield values[start : start + size]
+
+
 class Product(models.Model):
     name = models.CharField(max_length=100)
 
@@ -148,8 +156,7 @@ class Product(models.Model):
             .annotate(value=models.Min("price"))
             .values("value")
         )
-        for start in range(0, len(ids), 500):
-            chunk = ids[start : start + 500]
+        for chunk in _aggregate_chunks(ids):
             cls.objects.filter(pk__in=chunk).update(
                 has_variants=models.Exists(variant_rows),
                 has_active_variants=models.Exists(active_rows),
@@ -533,10 +540,10 @@ class ProductVariantQuerySet(models.QuerySet):
 
     def _lock_products(self, product_ids):
         ids = sorted(set(product_ids))
-        for start in range(0, len(ids), 500):
+        for chunk in _aggregate_chunks(ids):
             list(
                 Product.objects.select_for_update()
-                .filter(pk__in=ids[start : start + 500])
+                .filter(pk__in=chunk)
                 .order_by("id")
             )
         return ids

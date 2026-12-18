@@ -16,7 +16,7 @@ from django.test import TransactionTestCase, tag
 from django.test.utils import CaptureQueriesContext
 
 from common.testing import ApiTestCase
-from products.models import Product, ProductVariant
+from products.models import Product, ProductVariant, _aggregate_chunks
 from products.views import _catalogue_queryset
 
 
@@ -290,6 +290,14 @@ class CatalogueAggregateConcurrencyTests(TransactionTestCase):
 
 @tag("products")
 class ProductVariantBulkUpdateGuardTests(ApiTestCase):
+    def test_aggregate_chunks_are_bounded_and_complete(self):
+        self.assertEqual(list(_aggregate_chunks([])), [])
+        chunks = list(_aggregate_chunks(range(1200)))
+        self.assertEqual([len(chunk) for chunk in chunks], [500, 500, 200])
+        self.assertEqual(
+            [value for chunk in chunks for value in chunk], list(range(1200))
+        )
+
     def test_queryset_update_of_derived_columns_is_refused(self):
         product = self.make_product()
         other = self.make_product(name="Other Rose")
@@ -299,7 +307,11 @@ class ProductVariantBulkUpdateGuardTests(ApiTestCase):
             {"product": other},
         ):
             with self.subTest(kwargs=kwargs):
-                with self.assertRaises(ValueError):
+                with self.assertRaisesMessage(
+                    ValueError,
+                    "ProductVariant product/price/is_active updates must go "
+                    "through save()",
+                ):
                     product.variants.update(**kwargs)
 
     def test_queryset_update_of_other_columns_still_works(self):
