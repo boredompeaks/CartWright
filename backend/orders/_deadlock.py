@@ -107,8 +107,14 @@ def map_deadlock_exhaustion(view):
                 view.__name__,
                 exc,
             )
+            # The standard envelope, not an ad-hoc body: ERROR_ENVELOPE_STRICT
+            # must accept this 503 rather than turn it into a 500.
             return Response(
-                {"error": "The store is busy; retry shortly"},
+                {
+                    "error": "The store is busy; retry shortly",
+                    "code": "server_error",
+                    "details": {},
+                },
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
                 headers={"Retry-After": "1"},
             )

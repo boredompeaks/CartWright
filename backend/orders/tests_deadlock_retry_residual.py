@@ -200,6 +200,32 @@ class CheckoutDeadlockRetryTests(OrderTestBase):
                     StockReservation.objects.filter(owner=self.buyer).count(), 0
                 )
 
+    def test_deadlock_exhaustion_503_is_envelope_clean_under_strict_mode(self):
+        def always_deadlocked(order, lines, user):
+            exc = OperationalError("Sperre erkannt")
+            exc.sqlstate = "40P01"
+            raise exc
+
+        with (
+            mock.patch.object(
+                checkout_module,
+                "_mint_order_reservations",
+                side_effect=always_deadlocked,
+            ),
+            override_settings(ERROR_ENVELOPE_STRICT=True),
+        ):
+            res = self.checkout()
+        self.assertEqual(res.status_code, 503, res.data)
+        self.assertEqual(res.headers.get("Retry-After"), "1")
+        self.assertEqual(
+            res.data,
+            {
+                "error": "The store is busy; retry shortly",
+                "code": "server_error",
+                "details": {},
+            },
+        )
+
 
 @tag("orders")
 class RefundSettleDeadlockRetryTests(RefundTestBase):
