@@ -1300,3 +1300,85 @@ class FinalGatePinTests(TaxTestCase):
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("error", res.data)
         self.assertEqual(res.data["error"], "Coupon code is required")
+
+
+class OverlapRefusalTests(TaxTestCase):
+    def test_overlapping_generic_rates_refuse_with_400_not_500(self):
+        policy = self.make_policy(rules=[_rule(tax_kind="cgst", rate="9")])
+        TaxRate.objects.create(
+            policy=policy,
+            tax_kind="cgst",
+            rate=Decimal("5"),
+            jurisdiction="IN",
+            inclusive=True,
+            applies_to=["merchandise"],
+            tax_code="standard",
+        )
+        with TAX_ON:
+            res = self.checkout()
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(Order.objects.count(), 0)
+
+    def test_tied_hsn_rates_refuse_with_400_not_500(self):
+        policy = self.make_policy(rules=[])
+        for rate in ("9", "6"):
+            TaxRate.objects.create(
+                policy=policy,
+                tax_kind="cgst",
+                rate=Decimal(rate),
+                jurisdiction="IN",
+                inclusive=True,
+                applies_to=["merchandise"],
+                tax_code="standard",
+                hsn_code="3304",
+            )
+        with TAX_ON:
+            res = self.checkout()
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(Order.objects.count(), 0)
+
+    def test_the_admin_formset_refuses_two_unsaved_overlapping_rows(self):
+        import json
+
+        from django.forms.models import inlineformset_factory
+
+        from tax.admin import TaxRateFormSet
+
+        policy = self.make_policy(rules=[])
+        factory = inlineformset_factory(
+            TaxPolicy,
+            TaxRate,
+            formset=TaxRateFormSet,
+            fields=(
+                "tax_kind",
+                "rate",
+                "jurisdiction",
+                "inclusive",
+                "applies_to",
+                "tax_code",
+                "hsn_code",
+                "reverse_charge",
+                "exempt",
+                "exemption_reason",
+            ),
+            extra=2,
+        )
+        data = {
+            "rates-TOTAL_FORMS": "2",
+            "rates-INITIAL_FORMS": "0",
+            "rates-MIN_NUM_FORMS": "0",
+            "rates-MAX_NUM_FORMS": "1000",
+        }
+        for index in range(2):
+            data.update(
+                {
+                    f"rates-{index}-tax_kind": "cgst",
+                    f"rates-{index}-rate": "9.00",
+                    f"rates-{index}-jurisdiction": "IN",
+                    f"rates-{index}-tax_code": "standard",
+                    f"rates-{index}-applies_to": json.dumps(["merchandise"]),
+                }
+            )
+        formset = factory(data, instance=policy)
+        self.assertFalse(formset.is_valid())
+        self.assertIn("overlap", str(formset.non_form_errors()))

@@ -350,16 +350,21 @@ def _most_specific(rules):
         if keyed:
             longest = max(len(rule.hsn_code) for rule in keyed)
             chosen = [rule for rule in keyed if len(rule.hsn_code) == longest]
-            if len({(rule.tax_kind, rule.hsn_code) for rule in chosen}) != len(chosen):
+        else:
+            chosen = group
+        seen = set()
+        for rule in chosen:
+            key = (rule.tax_kind, rule.hsn_code)
+            if key in seen:
                 # Two rows at the same specificity would both apply and add
                 # their rates. The table validation refuses this, but a
-                # bypassed write must fail closed, never double-charge.
+                # bypassed write (or a racing inline save) must fail closed,
+                # never double-charge.
                 raise TaxRateUnavailable(
-                    "overlapping tax rate rows for the same component and HSN"
+                    "overlapping tax rate rows for the same component"
                 )
-            selected.extend(chosen)
-        else:
-            selected.extend(group)
+            seen.add(key)
+        selected.extend(chosen)
     return selected
 
 

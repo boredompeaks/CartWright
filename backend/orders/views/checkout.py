@@ -2252,7 +2252,7 @@ def _create_order_atomically(
             {"error": str(exc)},
             status=status.HTTP_400_BAD_REQUEST,
         )
-    except (NoMatchingTaxRule, InvalidTaxInput) as exc:
+    except (NoMatchingTaxRule, InvalidTaxInput, TaxRateUnavailable) as exc:
         # Same failure policy as shipping: refuse, never charge zero. The
         # transaction rolled back whole, so no order row survives. Detail is
         # logged, not echoed (CodeQL: exception text is not customer output).
