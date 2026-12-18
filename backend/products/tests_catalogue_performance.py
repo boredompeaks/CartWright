@@ -7,16 +7,27 @@ variant scans per list page (report: 13,354 seq scans / 267M tuples over the
 bench run); the SQL-shape pin below fails on it.
 """
 
+import io
+import json
+import os
 import random
+import tempfile
 import threading
 from decimal import Decimal
+from unittest import mock
 
+from django.core.management import call_command
 from django.db import close_old_connections, connection
 from django.test import TransactionTestCase, tag
 from django.test.utils import CaptureQueriesContext
 
 from common.testing import ApiTestCase
-from products.models import Product, ProductVariant, _aggregate_chunks
+from products.models import (
+    Product,
+    ProductVariant,
+    ProductVariantQuerySet,
+    _aggregate_chunks,
+)
 from products.views import _catalogue_queryset
 
 
@@ -550,3 +561,286 @@ class QuerysetMaintenanceTests(ApiTestCase):
         self.assertFalse(first.has_variants)
         self.assertTrue(second.has_variants)
         self.assertEqual(second.variant_min_price, Decimal("20.00"))
+
+
+@tag("products")
+class RawWriterDriftTests(ApiTestCase):
+    """Writers that bypass or race ``save()`` still leave the columns exact.
+
+    The migration's ``_stale`` check runs once, during the migration; this is
+    the permanent scan (#355 F5): each supported writer is applied and the
+    stored columns are compared with the live aggregate in one statement.
+    """
+
+    def _assert_no_drift(self, *product_ids):
+        for product_id in product_ids:
+            for field, (stored, live) in _aggregate_snapshot(product_id).items():
+                self.assertEqual(
+                    stored, live, f"product {product_id} drifted on {field}"
+                )
+
+    def test_fk_attname_save_reparents_both_sides(self):
+        source = self.make_product(name="Attname Source", price="10.00", stock=0)
+        target = self.make_product(name="Attname Target", price="20.00", stock=0)
+        variant = source.variants.get()
+        variant.name = "Attname Mover"
+        variant.save(update_fields=["name"])
+        variant.product_id = target.pk
+        variant.save(update_fields=["product_id"])
+        self._assert_no_drift(source.pk, target.pk)
+
+    def test_stale_instance_delete_refreshes_the_rows_product(self):
+        source = self.make_product(name="Stale Source", price="10.00", stock=0)
+        destination = self.make_product(
+            name="Stale Destination", price="20.00", stock=0
+        )
+        stale = source.variants.get()
+        stale.name = "Stale Mover"
+        stale.save(update_fields=["name"])
+        mover = ProductVariant.objects.get(pk=stale.pk)
+        mover.product = destination
+        mover.save(update_fields=["product"])
+        stale.delete()
+        self._assert_no_drift(source.pk, destination.pk)
+
+    def test_loaddata_keeps_the_columns_exact(self):
+        product = self.make_product(name="Fixture Drift Rose", price="10.00", stock=0)
+        variant = product.variants.get()
+        out = io.StringIO()
+        call_command(
+            "dumpdata", "products.ProductVariant", pks=str(variant.pk), stdout=out
+        )
+        payload = json.loads(out.getvalue())
+        payload[0]["fields"]["price"] = "2.50"
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8"
+        ) as handle:
+            json.dump(payload, handle)
+            path = handle.name
+        try:
+            call_command("loaddata", path, verbosity=0)
+        finally:
+            os.unlink(path)
+        self._assert_no_drift(product.pk)
+
+    def test_fuzz_matrix_keeps_the_columns_exact(self):
+        rng = random.Random(20261218)
+        products = [
+            self.make_product(name=f"Drift Fuzz {index}", price="10.00", stock=0)
+            for index in range(3)
+        ]
+        # Distinct variant names across products: a re-parent must not trip
+        # the per-product case-insensitive name key.
+        for index, product in enumerate(products):
+            product.variants.all().delete()
+            self.make_variant(
+                product=product, name=f"Seed {index}", price="10.00", stock=1
+            )
+        actions = [
+            "create",
+            "price",
+            "flip",
+            "full_save",
+            "delete",
+            "bulk_create",
+            "qs_delete",
+            "reparent",
+            "reparent_attname",
+            "stale_delete",
+            "product_save",
+        ]
+        for step in range(40):
+            product = rng.choice(products)
+            rows = list(product.variants.all())
+            action = rng.choice(actions)
+            if action == "create":
+                ProductVariant.objects.create(
+                    product=product,
+                    name=f"Step {step}",
+                    price=rng.choice([None, Decimal("2.00"), Decimal("9.00")]),
+                    is_active=rng.choice([True, False]),
+                    stock=1,
+                )
+            elif action == "price" and rows:
+                row = rng.choice(rows)
+                row.price = rng.choice([None, Decimal("1.00"), Decimal("75.50")])
+                row.save(update_fields=["price"])
+            elif action == "flip" and rows:
+                row = rng.choice(rows)
+                row.is_active = not row.is_active
+                row.save(update_fields=["is_active"])
+            elif action == "full_save" and rows:
+                row = rng.choice(rows)
+                row.stock += 1
+                row.save()
+            elif action == "delete" and rows:
+                rng.choice(rows).delete()
+            elif action == "bulk_create":
+                ProductVariant.objects.bulk_create(
+                    [
+                        ProductVariant(
+                            product=product,
+                            name=f"Bulk {step}",
+                            sku=f"DRIFT-BULK-{step}",
+                            price=Decimal("6.00"),
+                            is_active=True,
+                        )
+                    ]
+                )
+            elif action == "qs_delete" and rows:
+                ProductVariant.objects.filter(pk=rng.choice(rows).pk).delete()
+            elif action == "reparent" and rows:
+                row = rng.choice(rows)
+                row.product = rng.choice(
+                    [candidate for candidate in products if candidate.pk != product.pk]
+                )
+                row.save(update_fields=["product"])
+            elif action == "reparent_attname" and rows:
+                row = rng.choice(rows)
+                row.product_id = rng.choice(
+                    [
+                        candidate.pk
+                        for candidate in products
+                        if candidate.pk != product.pk
+                    ]
+                )
+                row.save(update_fields=["product_id"])
+            elif action == "stale_delete" and rows:
+                stale = ProductVariant.objects.get(pk=rng.choice(rows).pk)
+                mover = ProductVariant.objects.get(pk=stale.pk)
+                mover.product = rng.choice(
+                    [candidate for candidate in products if candidate.pk != product.pk]
+                )
+                mover.save(update_fields=["product"])
+                stale.delete()
+            elif action == "product_save":
+                stale = Product.objects.get(pk=product.pk)
+                stale.name = f"{stale.name}*"
+                stale.save()
+            self._assert_no_drift(*(candidate.pk for candidate in products))
+
+
+@tag("products", "e2e")
+class QuerysetDeleteReparentRaceTests(TransactionTestCase):
+    def test_queryset_delete_vs_reparent(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("the advisory lock this pins is PostgreSQL-only")
+        source = Product.objects.create(
+            name="Delete Race Source",
+            description="d",
+            price=Decimal("100.00"),
+            size=50,
+            stock=0,
+            category="Floral",
+        )
+        destination = Product.objects.create(
+            name="Delete Race Destination",
+            description="d",
+            price=Decimal("100.00"),
+            size=50,
+            stock=0,
+            category="Floral",
+        )
+        variant = ProductVariant.objects.create(
+            product=source,
+            name="Racing",
+            sku="racing-one",
+            price=Decimal("10.00"),
+            stock=1,
+        )
+        variant_id = variant.pk
+        reparented = threading.Event()
+        original_lock = ProductVariantQuerySet._lock_products
+
+        def holds_catalogue_lock():
+            # Under the fix the delete serializes on the advisory lock before
+            # locking products, so the re-parent cannot finish; waiting for it
+            # would only burn the timeout. At the unfixed head nothing is held
+            # and the re-parent is allowed to complete inside the window.
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' "
+                    "AND pid = pg_backend_pid()"
+                )
+                return cursor.fetchone()[0] > 0
+
+        def slow_lock(queryset, product_ids):
+            if not holds_catalogue_lock():
+                reparented.wait(timeout=10)
+            return original_lock(queryset, product_ids)
+
+        def reparent():
+            close_old_connections()
+            try:
+                row = ProductVariant.objects.get(pk=variant_id)
+                row.product = destination
+                row.save(update_fields=["product"])
+            except ProductVariant.NotUpdated:
+                # The delete won the race; the row is already gone.
+                pass
+            except Exception as exc:  # pragma: no cover - surfaced below
+                errors.append(repr(exc))
+            finally:
+                reparented.set()
+                close_old_connections()
+
+        errors = []
+        with mock.patch.object(ProductVariantQuerySet, "_lock_products", slow_lock):
+            thread = threading.Thread(target=reparent)
+            thread.start()
+            ProductVariant.objects.filter(pk=variant_id).delete()
+            thread.join(timeout=30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        for product in (source, destination):
+            for field, (stored, live) in _aggregate_snapshot(product.pk).items():
+                self.assertEqual(
+                    stored,
+                    live,
+                    f"product {product.pk} drifted on {field}",
+                )
+
+
+@tag("products")
+class CatalogueLockOrderTests(ApiTestCase):
+    def setUp(self):
+        self.make_staff()
+        self.api_login("staff")
+        self.product = self.make_product(
+            name="Lock Order Rose", price="10.00", stock=10
+        )
+        self.make_variant(product=self.product, name="Second", price="4.00", stock=1)
+
+    def test_catalogue_update_takes_the_advisory_lock_before_product_locks(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("the catalogue advisory lock is PostgreSQL-only")
+        with CaptureQueriesContext(connection) as captured:
+            response = self.client.patch(
+                f"/api/products/{self.product.slug}/",
+                {
+                    "variants": [
+                        {"name": "Default", "price": "10.00", "stock": 10},
+                        {"name": "Second", "price": "5.00", "stock": 1},
+                    ]
+                },
+                format="json",
+            )
+        self.assertEqual(response.status_code, 200, response.data)
+        statements = [query["sql"] for query in captured.captured_queries]
+        advisory = [
+            index
+            for index, sql in enumerate(statements)
+            if "pg_advisory_xact_lock" in sql
+        ]
+        product_locks = [
+            index
+            for index, sql in enumerate(statements)
+            if "FOR UPDATE" in sql and "products_products" in sql
+        ]
+        self.assertTrue(advisory, "the catalogue update took no advisory lock")
+        self.assertTrue(product_locks, "the catalogue update locked no product row")
+        self.assertLess(
+            min(advisory),
+            min(product_locks),
+            "the advisory lock must precede every product row lock",
+        )
