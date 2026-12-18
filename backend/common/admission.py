@@ -2,10 +2,10 @@
 
 One controller per process. A request that cannot take a slot within its short
 wait is shed at once with 503 + ``Retry-After`` instead of queueing behind a
-saturated worker. Health is exempt; money and auth are protected classes: they
-bypass the class budgets and may use the reserved slots, but still take a
-global slot, so the process total stays bounded. The degradation ladder and
-the catalogue breaker are later slices; this one only bounds concurrency.
+saturated worker. Health is exempt; money is a protected class: it bypasses the
+class budgets and may use the reserved slots, but still takes a global slot, so
+the process total stays bounded. The degradation ladder and the catalogue
+breaker are later slices; this one only bounds concurrency.
 """
 
 import logging
@@ -52,8 +52,10 @@ CLASS_RANKS = {
     MONEY: 6,
 }
 
-# Never shed by a class budget. The global cap still bounds them.
-PROTECTED_CLASSES = frozenset({AUTH, MONEY})
+# Never shed by a class budget. The global cap still bounds them. Auth keeps
+# its own 2-slot budget rather than a protected bypass: a login burst must not
+# crowd payments out of the reserved slot.
+PROTECTED_CLASSES = frozenset({MONEY})
 
 # Canonical /api/v1/ paths; legacy /api/ aliases are mapped before matching.
 HEALTH_PATHS = ("/health/", "/api/v1/admin/health/")
@@ -130,7 +132,9 @@ class AdmissionController:
         self.global_limit = int(global_limit)
         if self.global_limit < 1:
             raise ValueError("global_limit must be positive")
-        self.reserved = min(max(int(reserved), 0), self.global_limit)
+        self.reserved = max(int(reserved), 0)
+        if self.reserved >= self.global_limit:
+            raise ValueError("reserved must leave at least one ordinary slot")
         self.class_limits = {
             cls: int(limit)
             for cls, limit in (class_limits or {}).items()
@@ -182,6 +186,14 @@ class AdmissionController:
             if self._can_grant_locked(cls):
                 self._grant_locked(cls)
                 return True
+            # Ordinary waiters never park in the threads reserved for
+            # protected classes and health entry.
+            if (
+                cls not in PROTECTED_CLASSES
+                and self._inflight + len(self._waiters) >= self.ordinary_limit
+            ):
+                self._rejected[cls] += 1
+                return False
             if len(self._waiters) >= self.max_waiters:
                 self._rejected[cls] += 1
                 return False

@@ -1353,8 +1353,14 @@ REST_FRAMEWORK = {
 # pins the mechanism and the defaults directly.
 ADMISSION_ENABLED = _env_bool("ADMISSION_ENABLED", not _is_test_run())
 ADMISSION_GLOBAL_SLOTS = _env_positive_int("ADMISSION_GLOBAL_SLOTS", 4)
-# Kept free for the protected classes (money/auth).
+# Kept free for the protected class (money).
 ADMISSION_RESERVED_SLOTS = _env_int("ADMISSION_RESERVED_SLOTS", 1)
+if ADMISSION_RESERVED_SLOTS >= ADMISSION_GLOBAL_SLOTS:
+    raise ImproperlyConfigured(
+        f"ADMISSION_RESERVED_SLOTS ({ADMISSION_RESERVED_SLOTS}) must be smaller "
+        f"than ADMISSION_GLOBAL_SLOTS ({ADMISSION_GLOBAL_SLOTS}); otherwise "
+        "every ordinary request is shed even when idle."
+    )
 ADMISSION_WAIT_MS = _env_int("ADMISSION_WAIT_MS", 50)
 ADMISSION_PROTECTED_WAIT_MS = _env_int("ADMISSION_PROTECTED_WAIT_MS", 100)
 ADMISSION_RETRY_AFTER_SECONDS = max(1, _env_int("ADMISSION_RETRY_AFTER_SECONDS", 2))
@@ -1364,6 +1370,7 @@ ADMISSION_CLASS_LIMITS = {
     "catalogue_search": 1,
     "catalogue_list": 2,
     "cart": 2,
+    "auth": 2,
     "admin": 1,
     "default": 2,
 }

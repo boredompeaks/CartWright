@@ -18,6 +18,8 @@ const loginForm = read(join(authDir, "LoginForm.tsx"));
 const registerForm = read(join(authDir, "RegisterForm.tsx"));
 const loginPage = read(join(appDir, "login/page.tsx"));
 const registerPage = read(join(appDir, "register/page.tsx"));
+const authProvider = read(join(authDir, "../../lib/auth.tsx"));
+const tokenStore = read(join(authDir, "../../lib/tokens.ts"));
 
 /** Files swept by the no-motion and no-hex checks. */
 const ownedSources = [authShell, loginForm, registerForm, loginPage, registerPage];
@@ -122,6 +124,17 @@ describe("RegisterForm (§5.9)", () => {
     expect(panel).not.toContain('role="alert"');
   });
 
+  it("keeps the form on a shed (503 overloaded), resend only after creation", () => {
+    expect(registerForm).toContain("isOverload(err)");
+    expect(registerForm).toContain("setFormError(err.message)");
+    expect(registerForm).toContain("err.status === 503");
+    const overloadIdx = registerForm.indexOf("isOverload(err)");
+    const emailFailIdx = registerForm.indexOf(
+      "setRegistered({ emailFailed: true",
+    );
+    expect(emailFailIdx).toBeGreaterThan(overloadIdx);
+  });
+
   it("keeps the live username-availability debounce wired to the hint", () => {
     expect(registerForm).toContain("usernameAvailable(trimmed)");
     expect(registerForm).toContain('id="reg-username-hint"');
@@ -132,6 +145,19 @@ describe("RegisterForm (§5.9)", () => {
     // Password-policy messages render per message.
     expect(registerForm).toContain("fieldErrors.password?.map");
     expect(registerPage).toContain("<RegisterForm />");
+  });
+});
+
+describe("shed responses keep the session", () => {
+  it("refresh clears the session only on a definitive rejection", () => {
+    expect(tokenStore).toContain("res.status === 401 || res.status === 403");
+    expect(tokenStore).toContain("res.status === 503");
+    expect(tokenStore).toContain('res.headers.get("Retry-After")');
+  });
+
+  it("the boot refresh retries after Retry-After instead of logging out", () => {
+    expect(authProvider).toContain("refreshRetryAfterMs()");
+    expect(authProvider).toContain("attempt(retriesLeft - 1)");
   });
 });
 

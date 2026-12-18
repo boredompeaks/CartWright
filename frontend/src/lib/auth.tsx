@@ -16,6 +16,7 @@ import {
   decodeJwtUserId,
   hasSessionHint,
   refreshAccessToken,
+  refreshRetryAfterMs,
   setTokens,
 } from "./tokens";
 
@@ -47,15 +48,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setStatus("anonymous");
       return;
     }
-    refreshAccessToken().then((access) => {
-      if (access) {
-        setUserId(decodeJwtUserId(access));
-        setStatus("authenticated");
-      } else {
-        clearTokens();
-        setStatus("anonymous");
-      }
-    });
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const attempt = (retriesLeft: number) => {
+      refreshAccessToken().then((access) => {
+        if (cancelled) return;
+        if (access) {
+          setUserId(decodeJwtUserId(access));
+          setStatus("authenticated");
+        } else if (retriesLeft > 0 && hasSessionHint()) {
+          // A shed refresh is not a logout: retry once after Retry-After.
+          timer = setTimeout(() => attempt(retriesLeft - 1), refreshRetryAfterMs());
+        } else {
+          setStatus("anonymous");
+        }
+      });
+    };
+    attempt(1);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   }, []);
 
   const login = useCallback(

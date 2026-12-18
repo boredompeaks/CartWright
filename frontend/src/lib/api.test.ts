@@ -132,6 +132,47 @@ describe("apiFetch silent refresh", () => {
     expect(storage.size).toBe(0);
   });
 
+  it("shed refresh: keeps the session, surfaces the 401, no retry", async () => {
+    let orderCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes("/token/refresh/")) {
+          return new Response(JSON.stringify({ error: "busy" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json", "Retry-After": "2" },
+          });
+        }
+        orderCalls++;
+        return jsonResponse({ detail: "gone" }, 401);
+      }),
+    );
+
+    await seedSession();
+    const { fetchOrders } = await import("./orders-api");
+    const tokens = await import("./tokens");
+
+    await expect(fetchOrders()).rejects.toMatchObject({ status: 401 });
+
+    expect(orderCalls).toBe(1);
+    expect(tokens.getAccessToken()).toBe("access-1");
+    expect(tokens.hasSessionHint()).toBe(true);
+  });
+
+  it("isOverload flags only the 503 overloaded envelope", async () => {
+    const { ApiError, isOverload } = await import("./api");
+
+    expect(isOverload(new ApiError(503, "busy", undefined, { code: "overloaded" }))).toBe(
+      true,
+    );
+    expect(isOverload(new ApiError(503, "email failed", undefined, {}))).toBe(false);
+    expect(
+      isOverload(new ApiError(429, "slow down", undefined, { code: "overloaded" })),
+    ).toBe(false);
+    expect(isOverload(new Error("busy"))).toBe(false);
+  });
+
   it("4xx responses surface field errors and scalar extras", async () => {
     vi.stubGlobal(
       "fetch",

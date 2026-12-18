@@ -95,6 +95,31 @@ describe("token store", () => {
     expect(tokens.hasSessionHint()).toBe(false);
   });
 
+  it("a shed refresh keeps the session and records Retry-After", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ error: "busy" }), {
+            status: 503,
+            headers: {
+              "Content-Type": "application/json",
+              "Retry-After": "3",
+            },
+          }),
+      ),
+    );
+    const tokens = await import("./tokens");
+
+    tokens.setTokens("access-1");
+    const refreshed = await tokens.refreshAccessToken();
+
+    expect(refreshed).toBeNull();
+    expect(tokens.getAccessToken()).toBe("access-1");
+    expect(tokens.hasSessionHint()).toBe(true);
+    expect(tokens.refreshRetryAfterMs()).toBe(3000);
+  });
+
   it("a transient network failure keeps the session hint", async () => {
     vi.stubGlobal(
       "fetch",

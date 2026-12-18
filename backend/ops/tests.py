@@ -660,6 +660,30 @@ class StaffHealthEndpointTests(ApiTestCase):
             with self.subTest(leaked=leaked):
                 self.assertNotIn(leaked, str(res.data))
 
+    def test_admission_counters_are_reported(self):
+        from common.admission import CLASSES
+
+        client = self.fresh_client()
+        client.force_authenticate(self._role_user("admission-reader", ROLE_FINANCE))
+        res = client.get(self.URL)
+        self.assertEqual(res.status_code, 200, res.data)
+        admission = res.data["admission"]
+        self.assertEqual(
+            set(admission),
+            {
+                "global_limit",
+                "reserved",
+                "inflight",
+                "waiters",
+                "max_waiters",
+                "by_class",
+                "rejected",
+            },
+        )
+        self.assertEqual(set(admission["by_class"]), set(CLASSES))
+        self.assertEqual(set(admission["rejected"]), set(CLASSES))
+        self.assertIsInstance(admission["inflight"], int)
+
     def test_health_counts_pending_orders_and_carts(self):
         from cart.models import Cart
 

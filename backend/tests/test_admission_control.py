@@ -1,7 +1,11 @@
 import json
+import os
 import random
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 from unittest import mock
 
 from django.http import HttpResponse
@@ -206,9 +210,21 @@ class SheddingTests(SimpleTestCase):
         self.assertEqual(snapshot["inflight"], 1)
         self.assertEqual(snapshot["by_class"][MONEY], 0)
 
-    def test_auth_is_admitted_under_the_same_load(self):
-        self._start_holder()
-        self.assertEqual(self._call("/api/v1/account/login/", "POST").status_code, 200)
+    def test_auth_keeps_its_own_budget_and_never_takes_the_reserved_slot(self):
+        controller = AdmissionController(
+            global_limit=4,
+            reserved=1,
+            class_limits={AUTH: 2},
+            wait_seconds=0,
+            max_waiters=4,
+        )
+        self.assertTrue(controller.acquire(AUTH))
+        self.assertTrue(controller.acquire(AUTH))
+        self.assertFalse(controller.acquire(AUTH))
+        # Money still enters: auth never consumed the reserved slot.
+        self.assertTrue(controller.acquire(MONEY))
+        for cls in (AUTH, AUTH, MONEY):
+            controller.release(cls)
 
     def test_class_budget_rejects_before_the_global_cap_is_full(self):
         controller = AdmissionController(
@@ -243,59 +259,54 @@ class SheddingTests(SimpleTestCase):
 
 
 class PriorityTests(SimpleTestCase):
-    def test_a_freed_slot_goes_to_the_higher_priority_waiter(self):
+    def test_ordinary_waiters_never_park_in_the_reserved_thread(self):
         controller = AdmissionController(
-            global_limit=2,
-            reserved=0,
-            class_limits={ADMIN: 1, CART: 2},
+            global_limit=4,
+            reserved=1,
+            class_limits={CATALOGUE_SEARCH: 1, CART: 1},
             wait_seconds=2,
-            protected_wait_seconds=2,
             max_waiters=4,
         )
+        self.assertTrue(controller.acquire(CATALOGUE_SEARCH))
         self.assertTrue(controller.acquire(CART))
-        self.assertTrue(controller.acquire(CART))
-        order = []
-        order_lock = threading.Lock()
-        done = threading.Event()
 
-        def waiter(cls):
-            if controller.acquire(cls):
-                with order_lock:
-                    order.append(cls)
-                done.wait(5)
-                controller.release(cls)
+        def waiter():
+            if controller.acquire(CATALOGUE_SEARCH):
+                controller.release(CATALOGUE_SEARCH)
 
-        # Admin is enqueued first; money has the higher rank.
-        threads = [
-            threading.Thread(target=waiter, args=(cls,), daemon=True)
-            for cls in (ADMIN, MONEY)
-        ]
-        for thread in threads:
-            thread.start()
-        self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 2))
+        thread = threading.Thread(target=waiter, daemon=True)
+        thread.start()
+        # The search budget is full, so the waiter parks; entries 2 < 3.
+        self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 1))
 
+        # A second waiter would take the reserved thread: refused at once.
+        started = time.monotonic()
+        self.assertFalse(controller.acquire(CART))
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(controller.snapshot()["waiters"], 1)
+
+        # The reserved slot still admits money while the waiter is parked.
+        self.assertTrue(controller.acquire(MONEY))
+        controller.release(CATALOGUE_SEARCH)
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
         controller.release(CART)
-        self.assertTrue(wait_until(lambda: len(order) == 1))
-        self.assertEqual(order, [MONEY])
-
-        controller.release(CART)
-        self.assertTrue(wait_until(lambda: len(order) == 2))
-        done.set()
-        for thread in threads:
-            thread.join(5)
-        self.assertEqual(order, [MONEY, ADMIN])
+        controller.release(MONEY)
 
     def test_waiters_are_capped_so_the_queue_is_bounded(self):
         controller = AdmissionController(
-            global_limit=1,
-            reserved=0,
+            global_limit=4,
+            reserved=1,
+            class_limits={CATALOGUE_SEARCH: 1},
             wait_seconds=2,
             max_waiters=1,
         )
-        self.assertTrue(controller.acquire(CART))
+        self.assertTrue(controller.acquire(CATALOGUE_SEARCH))
         thread = threading.Thread(
             target=lambda: (
-                controller.release(CART) if controller.acquire(CART) else None
+                controller.release(CATALOGUE_SEARCH)
+                if controller.acquire(CATALOGUE_SEARCH)
+                else None
             ),
             daemon=True,
         )
@@ -303,12 +314,12 @@ class PriorityTests(SimpleTestCase):
         self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 1))
 
         started = time.monotonic()
-        self.assertFalse(controller.acquire(CART))
+        self.assertFalse(controller.acquire(CATALOGUE_SEARCH))
         self.assertLess(time.monotonic() - started, 0.5)
         self.assertEqual(controller.snapshot()["waiters"], 1)
-        self.assertEqual(controller.snapshot()["rejected"][CART], 1)
+        self.assertEqual(controller.snapshot()["rejected"][CATALOGUE_SEARCH], 1)
 
-        controller.release(CART)
+        controller.release(CATALOGUE_SEARCH)
         thread.join(5)
         self.assertFalse(thread.is_alive())
 
@@ -335,7 +346,7 @@ class PermitTests(SimpleTestCase):
                     200,
                 )
 
-    def test_protected_classes_bypass_a_full_class_budget(self):
+    def test_money_bypasses_a_full_class_budget_but_auth_does_not(self):
         controller = AdmissionController(
             global_limit=4,
             reserved=0,
@@ -343,12 +354,12 @@ class PermitTests(SimpleTestCase):
             wait_seconds=0,
             protected_wait_seconds=0,
         )
-        for cls in (AUTH, MONEY):
-            with self.subTest(cls=cls):
-                self.assertTrue(controller.acquire(cls))
-                self.assertTrue(controller.acquire(cls))
-                controller.release(cls)
-                controller.release(cls)
+        self.assertTrue(controller.acquire(AUTH))
+        self.assertFalse(controller.acquire(AUTH))
+        self.assertTrue(controller.acquire(MONEY))
+        self.assertTrue(controller.acquire(MONEY))
+        for cls in (AUTH, MONEY, MONEY):
+            controller.release(cls)
 
     def test_release_without_a_permit_is_loud(self):
         controller = AdmissionController(global_limit=1, reserved=0)
@@ -375,18 +386,27 @@ class GateBudgetTests(SimpleTestCase):
 
         clamped = AdmissionController(
             global_limit=4,
-            reserved=99,
+            reserved=-5,
             wait_seconds=-1,
             protected_wait_seconds=-1,
             max_waiters=0,
         )
-        self.assertEqual(clamped.reserved, 4)
+        self.assertEqual(clamped.reserved, 0)
+        self.assertEqual(clamped.ordinary_limit, 4)
         self.assertEqual(clamped.wait_seconds, 0.0)
         self.assertEqual(clamped.protected_wait_seconds, 0.0)
         self.assertEqual(clamped.max_waiters, 0)
 
         explicit = AdmissionController(global_limit=4, max_waiters=1)
         self.assertEqual(explicit.max_waiters, 1)
+
+    def test_a_reserve_that_leaves_no_ordinary_slot_is_refused(self):
+        for global_limit, reserved in ((1, 1), (4, 4), (2, 3)):
+            with self.subTest(global_limit=global_limit, reserved=reserved):
+                with self.assertRaisesRegex(
+                    ValueError, r"\Areserved must leave at least one ordinary slot\Z"
+                ):
+                    AdmissionController(global_limit=global_limit, reserved=reserved)
 
     def test_non_positive_global_limit_is_refused(self):
         with self.assertRaisesRegex(ValueError, r"\Aglobal_limit must be positive\Z"):
@@ -396,8 +416,9 @@ class GateBudgetTests(SimpleTestCase):
         controller = AdmissionController(
             global_limit=2, wait_seconds=0.01, protected_wait_seconds=0.02
         )
-        self.assertEqual(controller._wait_seconds_for(CART), 0.01)
-        self.assertEqual(controller._wait_seconds_for(AUTH), 0.02)
+        for cls in (CART, AUTH, ADMIN, CATALOGUE_LIST):
+            with self.subTest(cls=cls):
+                self.assertEqual(controller._wait_seconds_for(cls), 0.01)
         self.assertEqual(controller._wait_seconds_for(MONEY), 0.02)
 
     def test_protected_wait_uses_the_protected_budget(self):
@@ -483,7 +504,11 @@ class GateBudgetTests(SimpleTestCase):
 
     def test_equal_priority_waiters_are_granted_in_arrival_order(self):
         controller = AdmissionController(
-            global_limit=1, reserved=0, wait_seconds=2, max_waiters=3
+            global_limit=4,
+            reserved=0,
+            class_limits={CART: 1},
+            wait_seconds=2,
+            max_waiters=3,
         )
         self.assertTrue(controller.acquire(CART))
         order = []
@@ -513,7 +538,11 @@ class GateBudgetTests(SimpleTestCase):
 
     def test_a_waiter_never_waits_past_its_deadline(self):
         controller = AdmissionController(
-            global_limit=1, reserved=0, wait_seconds=1, max_waiters=1
+            global_limit=2,
+            reserved=0,
+            class_limits={CART: 1},
+            wait_seconds=1,
+            max_waiters=1,
         )
         self.assertTrue(controller.acquire(CART))
         waits = []
@@ -546,7 +575,11 @@ class GateBudgetTests(SimpleTestCase):
 
     def test_a_grant_at_the_wait_boundary_is_returned(self):
         controller = AdmissionController(
-            global_limit=1, reserved=0, wait_seconds=0.01, max_waiters=1
+            global_limit=2,
+            reserved=0,
+            class_limits={CART: 1},
+            wait_seconds=0.01,
+            max_waiters=1,
         )
         self.assertTrue(controller.acquire(CART))
 
@@ -575,6 +608,7 @@ class CounterInvariantTests(SimpleTestCase):
         CATALOGUE_LIST: 2,
         DEFAULT: 2,
         CART: 2,
+        AUTH: 2,
     }
 
     def _assert_invariant(self, controller, global_limit, reserved):
@@ -704,12 +738,32 @@ class SettingsWiringTests(SimpleTestCase):
         self.assertEqual(limits["catalogue_search"], 1)
         self.assertEqual(limits["catalogue_list"], 2)
         self.assertEqual(limits["cart"], 2)
+        self.assertEqual(limits["auth"], 2)
         self.assertEqual(limits["admin"], 1)
         self.assertGreaterEqual(config_settings.ADMISSION_GLOBAL_SLOTS, 1)
         self.assertLess(
             config_settings.ADMISSION_RESERVED_SLOTS,
             config_settings.ADMISSION_GLOBAL_SLOTS,
         )
+
+    def test_settings_refuse_a_reserve_that_blocks_ordinary_traffic(self):
+        backend_dir = Path(__file__).resolve().parents[1]
+        env = {
+            **os.environ,
+            "ADMISSION_GLOBAL_SLOTS": "1",
+            "ADMISSION_RESERVED_SLOTS": "1",
+            "DJANGO_DEBUG": "true",
+        }
+        result = subprocess.run(
+            [sys.executable, "-c", "import config.settings"],
+            cwd=backend_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ADMISSION_RESERVED_SLOTS", result.stderr)
 
     @override_settings(
         ADMISSION_GLOBAL_SLOTS=6,

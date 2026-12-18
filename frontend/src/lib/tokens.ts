@@ -10,6 +10,7 @@ const SESSION_HINT_KEY = "aurel.session";
 
 let accessToken: string | null = null;
 let refreshInFlight: Promise<string | null> | null = null;
+let retryAfterMs = 0;
 
 export function getAccessToken(): string | null {
   return accessToken;
@@ -47,6 +48,11 @@ function markSession(): void {
   }
 }
 
+/** Server-requested delay before retrying a shed refresh (default 2 s). */
+export function refreshRetryAfterMs(): number {
+  return retryAfterMs > 0 ? retryAfterMs : 2000;
+}
+
 /** Single-flight: concurrent 401s share one refresh call. */
 export function refreshAccessToken(): Promise<string | null> {
   if (!refreshInFlight) {
@@ -73,17 +79,22 @@ async function doRefresh(): Promise<string | null> {
       body: JSON.stringify({}),
     });
     if (!res.ok) {
-      // The server rejected the session: the hint is stale. Transient
-      // network failures keep state.
-      clearTokens();
+      // Only a definitive rejection clears the session. A shed refresh (503)
+      // never reached the view, so the HttpOnly cookie may still be valid.
+      const retrySeconds = Number(res.headers.get("Retry-After"));
+      retryAfterMs =
+        res.status === 503 && retrySeconds > 0 ? retrySeconds * 1000 : 0;
+      if (res.status === 401 || res.status === 403) clearTokens();
       return null;
     }
+    retryAfterMs = 0;
     const data = (await res.json()) as { access?: string };
     if (!data.access) return null;
     accessToken = data.access;
     markSession();
     return data.access;
   } catch {
+    // Network failure: keep the session for the next attempt.
     return null;
   }
 }
