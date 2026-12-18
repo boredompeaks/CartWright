@@ -7,7 +7,6 @@ milliseconds.
 """
 
 import functools
-import re
 from contextlib import contextmanager
 
 from django.http import JsonResponse
@@ -46,20 +45,79 @@ READ_METHODS = frozenset({"GET", "HEAD"})
 SQLSTATE_QUERY_CANCELED = "57014"
 SQLSTATE_LOCK_NOT_AVAILABLE = "55P03"
 
-_PG_OPTION_PAIR = re.compile(
-    r"(?:^|\s)-c\s*([A-Za-z_][A-Za-z0-9_]*)=(\S+)", re.IGNORECASE
-)
+
+def _option_tokens(options_string):
+    """Split a libpq options string into tokens, shell-like.
+
+    Whitespace separates options, but a backslash escape or a quoted run
+    keeps a value with spaces together -- ``PGOPTIONS`` commonly carries
+    ``-c application_name=Cartwright\\ Worker`` -- and the raw spelling is
+    preserved: the server, not this parser, interprets the escapes.
+    """
+    tokens = []
+    current = []
+    quote = None
+    escaped = False
+    for char in options_string or "":
+        if escaped:
+            current.append(char)
+            escaped = False
+        elif char == "\\" and quote != "'":
+            current.append(char)
+            escaped = True
+        elif quote is not None:
+            current.append(char)
+            if char == quote:
+                quote = None
+        elif char in ("'", '"'):
+            current.append(char)
+            quote = char
+        elif char.isspace():
+            if current:
+                tokens.append("".join(current))
+                current = []
+        else:
+            current.append(char)
+    if current:
+        tokens.append("".join(current))
+    return tokens
+
+
+def _option_pairs(tokens):
+    """``(name, value, token indexes)`` for every ``-c`` pair, in order.
+
+    Both libpq spellings are accepted: ``-c name=value`` (two tokens) and
+    ``-cname=value`` (one). The value is returned verbatim, so an escaped or
+    quoted space stays part of it.
+    """
+    pairs = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token.lower() == "-c" and index + 1 < len(tokens):
+            name, sep, value = tokens[index + 1].partition("=")
+            if sep and name:
+                pairs.append((name.lower(), value, (index, index + 1)))
+                index += 2
+                continue
+        elif token[:2].lower() == "-c":
+            name, sep, value = token[2:].partition("=")
+            if sep and name:
+                pairs.append((name.lower(), value, (index,)))
+        index += 1
+    return pairs
 
 
 def option_settings(options_string):
     """``{name: value}`` from a libpq options string's ``-c name=value`` pairs.
 
     Names are lowercased: Postgres GUC names are case-insensitive, so a URL
-    pair ``-c STATEMENT_TIMEOUT=...`` sets ``statement_timeout``.
+    pair ``-c STATEMENT_TIMEOUT=...`` sets ``statement_timeout``. Values are
+    the token text as written (escapes and quotes intact).
     """
     return {
-        name.lower(): value
-        for name, value in _PG_OPTION_PAIR.findall(options_string or "")
+        name: value
+        for name, value, _indexes in _option_pairs(_option_tokens(options_string))
     }
 
 
@@ -86,20 +144,21 @@ def merge_session_options(url_options, pgoptions=""):
     Precedence is URL pair > PGOPTIONS > global default. libpq applies the
     last ``-c`` for a name, so PGOPTIONS stays appended after the defaults
     (``scripts/release.sh`` lifts the migrate caps with it), but a pair the
-    URL already names is dropped: an explicit DATABASE_URL setting is the
-    deployment's value, not a value a one-off command may override.
+    URL already names is dropped whole from PGOPTIONS: an explicit
+    DATABASE_URL setting is the deployment's value, not a value a one-off
+    command may override. Pairs are matched as tokens, so an escaped or
+    quoted space never splits a value.
     """
     url_supplied = option_settings(url_options)
-    pgoptions = (pgoptions or "").strip()
-    if pgoptions and url_supplied:
-        pgoptions = _PG_OPTION_PAIR.sub(
-            lambda match: (
-                "" if match.group(1).lower() in url_supplied else match.group(0)
-            ),
-            pgoptions,
-        ).strip()
+    tokens = _option_tokens(pgoptions)
+    if tokens and url_supplied:
+        dropped = set()
+        for name, _value, indexes in _option_pairs(tokens):
+            if name in url_supplied:
+                dropped.update(indexes)
+        tokens = [token for index, token in enumerate(tokens) if index not in dropped]
     merged = with_session_timeout_defaults(url_options)
-    return " ".join(filter(None, [merged, pgoptions]))
+    return " ".join(filter(None, [merged, " ".join(tokens)]))
 
 
 def timeouts_for_request(path, method):

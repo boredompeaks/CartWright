@@ -158,6 +158,40 @@ class TimeoutPolicyTests(SimpleTestCase):
         # ...and the untouched names keep the global defaults.
         self.assertEqual(parsed["idle_in_transaction_session_timeout"], "60000")
 
+    def test_an_escaped_space_in_pgoptions_is_one_value(self):
+        from common.db_timeouts import merge_session_options
+
+        merged = merge_session_options(
+            "-c application_name=cartwright",
+            r"-c application_name=Cartwright\ Worker -c lock_timeout=0",
+        )
+        # The pinned pair is removed whole, never just its first word.
+        self.assertNotIn("Worker", merged)
+        self.assertEqual(option_settings(merged)["application_name"], "cartwright")
+        self.assertEqual(option_settings(merged)["lock_timeout"], "0")
+
+    def test_a_quoted_pgoptions_value_is_not_cut(self):
+        from common.db_timeouts import merge_session_options
+
+        merged = merge_session_options(
+            "-c application_name=cartwright",
+            '-c application_name="Cartwright Worker" -c lock_timeout=0',
+        )
+        self.assertNotIn("Worker", merged)
+        self.assertEqual(option_settings(merged)["lock_timeout"], "0")
+
+    def test_escaped_pgoptions_values_survive_without_a_url_pin(self):
+        from common.db_timeouts import merge_session_options
+
+        merged = merge_session_options(
+            None,
+            r"-c application_name=Cartwright\ Worker -c search_path=public",
+        )
+        self.assertEqual(
+            option_settings(merged)["application_name"], r"Cartwright\ Worker"
+        )
+        self.assertEqual(option_settings(merged)["search_path"], "public")
+
     def test_pgoptions_stays_last_for_the_release_migrate_lift(self):
         from common.db_timeouts import merge_session_options
 
@@ -442,6 +476,33 @@ class DatabaseTimeoutMiddlewareLiveTests(TransactionTestCase):
         task()
         self.assertEqual(seen["inside"], (15000, 3000))
         self.assertEqual(self.session_timeouts(), (5000, 1000))
+
+    def test_merged_options_with_an_escaped_pgoptions_value_still_connect(self):
+        import psycopg
+
+        from common.db_timeouts import merge_session_options
+
+        merged = merge_session_options(
+            "-c application_name=cartwright",
+            r"-c application_name=Cartwright\ Worker",
+        )
+        params = connection.get_connection_params()
+        params["options"] = merged
+        with psycopg.connect(**params) as other:
+            shown = other.execute("SHOW application_name").fetchone()[0]
+        self.assertEqual(shown, "cartwright")
+
+    def test_an_escaped_pgoptions_value_reaches_the_server_intact(self):
+        import psycopg
+
+        from common.db_timeouts import merge_session_options
+
+        merged = merge_session_options(None, r"-c application_name=Cartwright\ Worker")
+        params = connection.get_connection_params()
+        params["options"] = merged
+        with psycopg.connect(**params) as other:
+            shown = other.execute("SHOW application_name").fetchone()[0]
+        self.assertEqual(shown, "Cartwright Worker")
 
     def test_dead_pooled_connection_is_replaced_and_the_request_served(self):
         import psycopg

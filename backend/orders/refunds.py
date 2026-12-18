@@ -60,7 +60,7 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.contrib.admin.models import ADDITION
-from django.db import transaction
+from django.db import DatabaseError, OperationalError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -129,6 +129,17 @@ class RefundGatewayRefused(RefundGatewayError):
     subclass of :class:`RefundGatewayError`, so every caller that surfaces a
     gateway failure keeps working; the writer catches it first to tell a
     definitive refusal from an ambiguous outcome.
+    """
+
+
+class RefundRecoveryPending(Exception):
+    """The gateway settled but neither the settle nor its recovery marker committed.
+
+    The provider id is known only in memory, so the row is left to its lease:
+    the sweep records it ``reconcile_required`` and
+    ``reconcile_refund_attempts`` binds the provider's answer. Raised instead
+    of the retryable timeout so a task fails loudly rather than retrying into
+    a no-op success.
     """
 
 
@@ -632,6 +643,11 @@ def reserve_refund(
                 attestation=attestation,
                 reserved_until=reserved_until,
                 failure_code=None,
+                # The retry calls the gateway again, and any id left on the
+                # FAILED row is stale (verified absent at the provider, or
+                # refused): keeping it would let the executor mistake it for
+                # a known gateway result and skip the new call.
+                gateway_refund_id=None,
                 # gateway_attempted_at is deliberately KEPT: a provider
                 # lookup with no refund id is NotFound by construction, so the
                 # retry carries the earlier evidence until a call actually
@@ -1147,12 +1163,19 @@ def _execute_reservation(reservation, request, *, source, on_settled):
         # lost, and the provider can collapse it rather than pay twice. It
         # also rides the request as a note, so reconciliation can attribute a
         # provider refund to this attempt without guessing from its amount.
-        gateway_refund_id = refund_payment(
-            payment_id=order.razorpay_payment_id,
-            amount=amount,
-            idempotency_key=_gateway_refund_key(refund),
-            currency=order.currency,
-        )
+        if refund.gateway_refund_id:
+            # A prior execution already received the provider's refund id but
+            # could not settle (the marker written by the settle handler
+            # below); finish that settlement instead of calling the provider
+            # a second time.
+            gateway_refund_id = refund.gateway_refund_id
+        else:
+            gateway_refund_id = refund_payment(
+                payment_id=order.razorpay_payment_id,
+                amount=amount,
+                idempotency_key=_gateway_refund_key(refund),
+                currency=order.currency,
+            )
     except RefundGatewayRefused as exc:
         # Definitive provider refusal: no money moved, so release the
         # reservation in its own committed transaction (never a rollback of
@@ -1296,15 +1319,70 @@ def _execute_reservation(reservation, request, *, source, on_settled):
 
     # Deadlock retry (#115) wraps only the settlement txn — placed after the
     # gateway call above, so a settle retry never re-calls the gateway.
-    return with_deadlock_retries(
-        _settle_refund,
-        reservation=reservation,
-        gateway_refund_id=gateway_refund_id,
-        request=request,
-        source=source,
-        on_settled=on_settled,
-        attempts=3,
-    )
+    try:
+        return with_deadlock_retries(
+            _settle_refund,
+            reservation=reservation,
+            gateway_refund_id=gateway_refund_id,
+            request=request,
+            source=source,
+            on_settled=on_settled,
+            attempts=3,
+        )
+    except OperationalError as exc:
+        # The provider moved the money and its id is known; only the local
+        # settle failed. Keep the id on the row and release the claim so a
+        # retry (or the webhook/sweep) can finish without a second gateway
+        # call, and never let the caller report success for a PENDING row.
+        if not _mark_settle_pending(refund, gateway_refund_id, reservation.claim_token):
+            # Not even the marker could be kept: a retry cannot settle this
+            # without the provider id, so fail loudly instead of retrying
+            # into a no-op success; the lease+sweep reconciles the attempt.
+            raise RefundRecoveryPending(
+                f"refund {refund.pk} settled at the gateway "
+                f"({gateway_refund_id}) but could not be recorded locally"
+            ) from exc
+        raise
+
+
+def _mark_settle_pending(refund, gateway_refund_id, claim_token):
+    """Keep a gateway-settled attempt recoverable after its settle failed.
+
+    The provider moved the money and answered with ``gateway_refund_id``;
+    only the local settlement transaction did not commit. The id on the
+    PENDING row is the durable marker the refund webhook (it adopts the row
+    by provider id) and the lease+sweep reconciliation read, and releasing
+    our claim lets a retry finish the settlement without a second provider
+    call. Best effort: when this write fails too, the claim and lease stay,
+    so the sweep still owns the row.
+    """
+    try:
+        with transaction.atomic():
+            updated = Refund.objects.filter(
+                pk=refund.pk,
+                status=Refund.Status.PENDING,
+                claim_token=claim_token,
+            ).update(
+                gateway_refund_id=gateway_refund_id,
+                claim_token=None,
+                updated_at=timezone.now(),
+            )
+    except DatabaseError:
+        logger.exception(
+            "Refund %s: the gateway settled (%s) but neither the settle nor "
+            "the recovery marker could be written; the lease+sweep owns it.",
+            refund.pk,
+            gateway_refund_id,
+        )
+        return False
+    if updated == 1:
+        logger.warning(
+            "Refund %s: the gateway settled (%s) but the local settle failed; "
+            "kept the provider id on the PENDING row for recovery.",
+            refund.pk,
+            gateway_refund_id,
+        )
+    return updated == 1
 
 
 def issue_refund(
