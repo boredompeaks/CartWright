@@ -785,7 +785,9 @@ class GuestSessionSaveFailureTests(GuestCheckoutTestBase):
             raise OperationalError("canceling statement due to statement timeout")
 
         with mock.patch.object(SessionStore, "save", failing_save):
-            res = self.guest_post(idempotency_key="guest-session-save-timeout")
+            res = self.guest_post(
+                idempotency_key="guest-session-save-timeout", guest_email=GUEST_EMAIL
+            )
 
         # No 500 replacing the 201, and the token still reaches the client.
         self.assertEqual(res.status_code, 201, res.data)
