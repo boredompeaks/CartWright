@@ -711,6 +711,13 @@ class RegimeRegistryValueTests(SimpleTestCase):
 
     def test_hsn_prefers_variant_then_product(self):
         regime = GSTRegime()
+        # VAT has no HSN concept and never invents one.
+        self.assertEqual(
+            VATRegime().resolve_hsn_code(
+                product_hsn_code="1111", variant_hsn_code="2222"
+            ),
+            "",
+        )
         self.assertEqual(
             regime.resolve_hsn_code(variant_hsn_code="3304", product_hsn_code="1111"),
             "3304",
@@ -820,6 +827,9 @@ class RegimeRegistryValueTests(SimpleTestCase):
     def test_a_regime_needs_a_code(self):
         with self.assertRaises(ValueError):
             register_regime(TaxRegime())
+        # An object with no code attribute at all is still a ValueError.
+        with self.assertRaises(ValueError):
+            register_regime(object())
 
 
 class RateTableLoaderTests(TestCase):
@@ -2221,6 +2231,7 @@ class GateFindingTests(SimpleTestCase):
         self.assertEqual(gst.normalise_region("Atlantis"), "ATLANTIS")
         # A three-letter state name is looked up, not passed through.
         self.assertEqual(gst.normalise_region("GOA"), "GA")
+        self.assertEqual(TaxRegime().normalise_region(""), "")
         self.assertEqual(gst.normalise_region(""), "")
         self.assertEqual(TaxRegime().normalise_region("Karnataka"), "Karnataka")
 
