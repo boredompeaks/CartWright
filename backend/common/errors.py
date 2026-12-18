@@ -34,6 +34,7 @@ _STATUS_CODE_LABELS = {
     405: "method_not_allowed",
     409: "conflict",
     429: "throttled",
+    503: "unavailable",
 }
 
 

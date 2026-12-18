@@ -180,6 +180,10 @@ MIDDLEWARE = [
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "corsheaders.middleware.CorsMiddleware",
+    # Bounded per-process admission (backpressure slice 2): sheds excess with
+    # 503 + Retry-After before auth/DB work. After CORS so shed responses keep
+    # their CORS headers; before the CSRF/auth stack so shedding is cheap.
+    "common.admission.AdmissionControlMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
@@ -1337,6 +1341,31 @@ REST_FRAMEWORK = {
     # client -> Cloudflare edge -> nginx -> gunicorn, so compose sets 2 and
     # nginx resolves the client (backend/deploy/nginx/perfume-api.conf).
     "NUM_PROXIES": max(0, _env_int("NUM_PROXIES", 0)),
+}
+
+# Admission control (backpressure slice 2, #357): per-process bounded
+# concurrency. A request that cannot take a slot within its few-ms wait is shed
+# with 503 + Retry-After; /health/ is exempt, and money/auth classes bypass the
+# class budgets but not the global cap. Per-process budgets multiply by the
+# gunicorn worker count, so state them per process.
+# Off under the test runner: the suite's deliberate multi-thread races would
+# otherwise be shed by the production budgets. tests/test_admission_control.py
+# pins the mechanism and the defaults directly.
+ADMISSION_ENABLED = _env_bool("ADMISSION_ENABLED", not _is_test_run())
+ADMISSION_GLOBAL_SLOTS = _env_positive_int("ADMISSION_GLOBAL_SLOTS", 4)
+# Kept free for the protected classes (money/auth).
+ADMISSION_RESERVED_SLOTS = _env_int("ADMISSION_RESERVED_SLOTS", 1)
+ADMISSION_WAIT_MS = _env_int("ADMISSION_WAIT_MS", 50)
+ADMISSION_PROTECTED_WAIT_MS = _env_int("ADMISSION_PROTECTED_WAIT_MS", 100)
+ADMISSION_RETRY_AFTER_SECONDS = max(1, _env_int("ADMISSION_RETRY_AFTER_SECONDS", 2))
+# Shed-first order is the inverse of the grant ranks in common.admission; auth
+# and money have no class budget (protected).
+ADMISSION_CLASS_LIMITS = {
+    "catalogue_search": 1,
+    "catalogue_list": 2,
+    "cart": 2,
+    "admin": 1,
+    "default": 2,
 }
 
 
