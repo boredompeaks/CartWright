@@ -137,7 +137,7 @@ CSRF_COOKIE_HTTPONLY = _env_bool("CSRF_COOKIE_HTTPONLY", False)
 INSTALLED_APPS = [
     # Swaps the default admin site for one whose login form requires a TOTP code
     # from privileged staff.
-    "config.admin.MFAAdminConfig",
+    "config.apps.MFAAdminConfig",
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "django.contrib.sessions",

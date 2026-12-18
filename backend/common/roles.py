@@ -100,7 +100,7 @@ MFA_REQUIRED_CAPABILITIES = frozenset(
 ROLE_GRANT_CAPABILITY = {ROLE_SUPERADMIN: "platform.configure"}
 
 
-def sync_role_groups():
+def sync_role_groups() -> dict[str, Group]:
     """Create the staff role groups, keyed by role name; idempotent via
     ``get_or_create``."""
     return {role: Group.objects.get_or_create(name=role)[0] for role in STAFF_ROLES}
