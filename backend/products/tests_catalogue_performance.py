@@ -416,6 +416,32 @@ class ProductVariantBulkUpdateGuardTests(ApiTestCase):
         product.variants.update(position=7)
         self.assertEqual(product.variants.get().position, 7)
 
+    def test_queryset_bulk_update_of_derived_columns_is_refused(self):
+        product = self.make_product()
+        other = self.make_product(name="Other Rose")
+        for field, value in (
+            ("price", None),
+            ("is_active", False),
+            ("product", other),
+            ("product_id", other.pk),
+        ):
+            variant = product.variants.get()
+            setattr(variant, field, value)
+            with self.subTest(field=field):
+                with self.assertRaisesMessage(
+                    ValueError,
+                    "ProductVariant product/price/is_active bulk updates must go "
+                    "through save()",
+                ):
+                    ProductVariant.objects.bulk_update([variant], [field])
+
+    def test_queryset_bulk_update_of_other_columns_still_works(self):
+        product = self.make_product()
+        variant = product.variants.get()
+        variant.position = 7
+        ProductVariant.objects.bulk_update([variant], ["position"])
+        self.assertEqual(product.variants.get().position, 7)
+
 
 @tag("products")
 class StaleInstanceAggregateTests(ApiTestCase):
