@@ -108,6 +108,53 @@ class CartDeadlockRetryTests(ApiTestCase):
 
 
 @tag("cart")
+class CartMergeWriteUnitTests(ApiTestCase):
+    """The locked merge unit gates and applies against the locked row only."""
+
+    def setUp(self):
+        self.product = self.make_product(stock=10)
+        self.variant = self.product.variants.get()
+        self.cart = Cart.objects.create(user=self.make_user("merge-unit"))
+        self.line = CartItem.objects.create(
+            cart=self.cart,
+            product=self.product,
+            variant=self.variant,
+            quantity=1,
+        )
+
+    def _merge(self, quantity, explicit=False):
+        return cart_views._merge_locked_line(
+            self.line, self.product, self.variant, explicit, quantity
+        )
+
+    def test_successful_merge_increments_the_locked_row(self):
+        self.assertEqual(self._merge(2), cart_views._MERGE_APPLIED)
+        self.line.refresh_from_db()
+        self.assertEqual(self.line.quantity, 3)
+
+    def test_same_variant_is_merged_not_retargeted(self):
+        self.assertEqual(self._merge(1, explicit=True), cart_views._MERGE_APPLIED)
+
+    def test_exact_stock_boundary_is_allowed(self):
+        self.variant.stock = 3
+        self.variant.save(update_fields=["stock"])
+        self.assertEqual(self._merge(2), cart_views._MERGE_APPLIED)
+        self.line.refresh_from_db()
+        self.assertEqual(self.line.quantity, 3)
+
+    def test_over_stock_refusal_is_a_400_with_the_stock_error(self):
+        self.variant.stock = 2
+        self.variant.save(update_fields=["stock"])
+        refusal = self._merge(2)
+        self.assertEqual(refusal.status_code, 400)
+        self.assertEqual(refusal.data["error"], "Not enough stock")
+
+    def test_deleted_line_is_reported_missing(self):
+        CartItem.objects.filter(pk=self.line.pk).delete()
+        self.assertEqual(self._merge(1), cart_views._MERGE_MISSING)
+
+
+@tag("cart")
 @unittest.skipUnless(
     connection.vendor == "postgresql", "real PG deadlock (40P01) proof"
 )
