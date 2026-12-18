@@ -2,10 +2,12 @@ import json
 import random
 import threading
 import time
+from unittest import mock
 
 from django.http import HttpResponse
 from django.test import RequestFactory, SimpleTestCase, override_settings
 
+import common.admission as admission_module
 import config.settings as config_settings
 from common.admission import (
     ADMIN,
@@ -13,6 +15,7 @@ from common.admission import (
     CART,
     CATALOGUE_LIST,
     CATALOGUE_SEARCH,
+    CLASS_RANKS,
     CLASSES,
     DEFAULT,
     HEALTH,
@@ -23,6 +26,7 @@ from common.admission import (
     AdmissionRejected,
     admission_snapshot,
     classify_request,
+    get_admission_controller,
     reset_admission_controller,
 )
 
@@ -41,6 +45,13 @@ def wait_until(predicate, timeout=5):
 
 def request_for(path, method="GET"):
     return getattr(RequestFactory(), method.lower())(path)
+
+
+def ok_view(request):
+    """A view that answers 200 only when it gets the real request."""
+    if request is None:
+        raise AssertionError("middleware passed no request to the view")
+    return HttpResponse("ok")
 
 
 class RecordingController:
@@ -92,11 +103,23 @@ class ClassificationTests(SimpleTestCase):
             with self.subTest(path=path, query=query):
                 self.assertEqual(classify_request(path, method, query), expected)
 
+    def test_class_ranks_are_the_documented_priority(self):
+        self.assertEqual(
+            CLASS_RANKS,
+            {
+                ADMIN: 1,
+                CATALOGUE_SEARCH: 2,
+                CATALOGUE_LIST: 3,
+                DEFAULT: 3,
+                CART: 4,
+                AUTH: 5,
+                MONEY: 6,
+            },
+        )
+
     def test_legacy_aliases_map_to_the_same_class(self):
         recorder = RecordingController()
-        middleware = AdmissionControlMiddleware(
-            lambda request: HttpResponse("ok"), controller=recorder
-        )
+        middleware = AdmissionControlMiddleware(ok_view, controller=recorder)
         middleware(request_for(LEGACY_PRODUCTS, "GET"))
         middleware(request_for(LEGACY_ORDERS_PAYMENT, "POST"))
         middleware(request_for("/api/accounts/login/", "POST"))
@@ -106,9 +129,7 @@ class ClassificationTests(SimpleTestCase):
         for path in ("/health/", "/api/v1/admin/health/"):
             with self.subTest(path=path):
                 recorder = RecordingController()
-                middleware = AdmissionControlMiddleware(
-                    lambda request: HttpResponse("ok"), controller=recorder
-                )
+                middleware = AdmissionControlMiddleware(ok_view, controller=recorder)
                 self.assertEqual(middleware(request_for(path)).status_code, 200)
                 self.assertEqual(recorder.acquired, [])
 
@@ -147,21 +168,32 @@ class SheddingTests(SimpleTestCase):
         self.assertTrue(self.entered.wait(5))
 
     def _call(self, path, method="GET"):
-        middleware = AdmissionControlMiddleware(
-            lambda request: HttpResponse("ok"), controller=self.controller
-        )
+        middleware = AdmissionControlMiddleware(ok_view, controller=self.controller)
         return middleware(request_for(path, method))
 
     @override_settings(ADMISSION_RETRY_AFTER_SECONDS=2)
     def test_saturation_sheds_503_with_retry_after_but_admits_money_and_health(self):
         self._start_holder()
-        shed = self._call("/api/v1/store/products/")
+        with self.assertLogs("common.admission", level="WARNING") as captured:
+            shed = self._call("/api/v1/store/products/")
+        self.assertEqual(
+            captured.output,
+            [
+                "WARNING:common.admission:admission_rejected "
+                "class=catalogue_list path=/api/v1/store/products/ "
+                "inflight=1 global_limit=2"
+            ],
+        )
         self.assertEqual(shed.status_code, 503)
         self.assertEqual(shed["Retry-After"], "2")
-        body = json.loads(shed.content)
-        self.assertEqual(body["code"], "overloaded")
-        self.assertEqual(body["details"], {"class": CATALOGUE_LIST})
-        self.assertIsInstance(body["error"], str)
+        self.assertEqual(
+            json.loads(shed.content),
+            {
+                "error": "The server is busy. Retry shortly.",
+                "code": "overloaded",
+                "details": {"class": CATALOGUE_LIST},
+            },
+        )
 
         # The reserved slot keeps checkout/payment admitted under the same load.
         self.assertEqual(
@@ -187,9 +219,7 @@ class SheddingTests(SimpleTestCase):
             max_waiters=4,
         )
         self.assertTrue(controller.acquire(CATALOGUE_SEARCH))
-        middleware = AdmissionControlMiddleware(
-            lambda request: HttpResponse("ok"), controller=controller
-        )
+        middleware = AdmissionControlMiddleware(ok_view, controller=controller)
         self.assertEqual(
             middleware(request_for("/api/v1/store/products/?search=x")).status_code,
             503,
@@ -287,16 +317,190 @@ class PermitTests(SimpleTestCase):
                     middleware(request_for(path, "POST"))
                 self.assertEqual(controller.snapshot()["inflight"], 0)
                 self.assertEqual(
-                    AdmissionControlMiddleware(
-                        lambda request: HttpResponse("ok"), controller=controller
-                    )(request_for(path, "POST")).status_code,
+                    AdmissionControlMiddleware(ok_view, controller=controller)(
+                        request_for(path, "POST")
+                    ).status_code,
                     200,
                 )
 
+    def test_protected_classes_bypass_a_full_class_budget(self):
+        controller = AdmissionController(
+            global_limit=4,
+            reserved=0,
+            class_limits={AUTH: 1, MONEY: 1},
+            wait_seconds=0,
+            protected_wait_seconds=0,
+        )
+        for cls in (AUTH, MONEY):
+            with self.subTest(cls=cls):
+                self.assertTrue(controller.acquire(cls))
+                self.assertTrue(controller.acquire(cls))
+                controller.release(cls)
+                controller.release(cls)
+
     def test_release_without_a_permit_is_loud(self):
         controller = AdmissionController(global_limit=1, reserved=0)
-        with self.assertRaises(AdmissionRejected):
+        with self.assertRaisesMessage(AdmissionRejected, "release without a permit"):
             controller.release(CART)
+
+    def test_releasing_another_class_is_loud(self):
+        controller = AdmissionController(global_limit=2)
+        self.assertTrue(controller.acquire(CART))
+        with self.assertRaisesMessage(AdmissionRejected, "release without a permit"):
+            controller.release(AUTH)
+        controller.release(CART)
+        self.assertEqual(controller.snapshot()["inflight"], 0)
+
+
+class GateBudgetTests(SimpleTestCase):
+    def test_constructor_defaults_and_clamps(self):
+        controller = AdmissionController(global_limit=4)
+        self.assertEqual(controller.reserved, 0)
+        self.assertEqual(controller.wait_seconds, 0.05)
+        self.assertEqual(controller.protected_wait_seconds, 0.1)
+        self.assertEqual(controller.max_waiters, 4)
+        self.assertEqual(controller.ordinary_limit, 4)
+
+        clamped = AdmissionController(
+            global_limit=4,
+            reserved=99,
+            wait_seconds=-1,
+            protected_wait_seconds=-1,
+            max_waiters=0,
+        )
+        self.assertEqual(clamped.reserved, 4)
+        self.assertEqual(clamped.wait_seconds, 0.0)
+        self.assertEqual(clamped.protected_wait_seconds, 0.0)
+        self.assertEqual(clamped.max_waiters, 0)
+
+        explicit = AdmissionController(global_limit=4, max_waiters=1)
+        self.assertEqual(explicit.max_waiters, 1)
+
+    def test_non_positive_global_limit_is_refused(self):
+        with self.assertRaisesMessage(ValueError, "global_limit must be positive"):
+            AdmissionController(global_limit=0)
+
+    def test_wait_seconds_are_class_specific(self):
+        controller = AdmissionController(
+            global_limit=2, wait_seconds=0.01, protected_wait_seconds=0.02
+        )
+        self.assertEqual(controller._wait_seconds_for(CART), 0.01)
+        self.assertEqual(controller._wait_seconds_for(AUTH), 0.02)
+        self.assertEqual(controller._wait_seconds_for(MONEY), 0.02)
+
+    def test_protected_wait_uses_the_protected_budget(self):
+        controller = AdmissionController(
+            global_limit=1, reserved=0, wait_seconds=2, protected_wait_seconds=0
+        )
+        self.assertTrue(controller.acquire(CART))
+        started = time.monotonic()
+        self.assertFalse(controller.acquire(MONEY))
+        self.assertLess(time.monotonic() - started, 0.5)
+        controller.release(CART)
+
+    def test_a_zero_class_limit_is_no_budget(self):
+        controller = AdmissionController(global_limit=2, class_limits={CART: 0})
+        self.assertEqual(controller.class_limits, {})
+        self.assertTrue(controller.acquire(CART))
+        self.assertTrue(controller.acquire(CART))
+
+    def test_an_unknown_class_is_accounted_as_default(self):
+        controller = AdmissionController(global_limit=2)
+        self.assertTrue(controller.acquire("bogus"))
+        self.assertEqual(controller.snapshot()["by_class"][DEFAULT], 1)
+        controller.release("bogus")
+        self.assertEqual(controller.snapshot()["by_class"][DEFAULT], 0)
+        self.assertEqual(controller.snapshot()["inflight"], 0)
+
+    def test_every_fast_path_rejection_is_counted(self):
+        controller = AdmissionController(
+            global_limit=1, reserved=0, wait_seconds=0, max_waiters=0
+        )
+        self.assertTrue(controller.acquire(CART))
+        self.assertFalse(controller.acquire(CART))
+        self.assertFalse(controller.acquire(CART))
+        self.assertEqual(controller.snapshot()["rejected"][CART], 2)
+
+    def test_a_timed_out_wait_is_bounded_and_counted(self):
+        controller = AdmissionController(
+            global_limit=1, reserved=0, wait_seconds=0.01, max_waiters=1
+        )
+        self.assertTrue(controller.acquire(CART))
+        outcome = []
+
+        def attempt():
+            started = time.monotonic()
+            outcome.append((controller.acquire(CART), time.monotonic() - started))
+
+        thread = threading.Thread(target=attempt)
+        thread.start()
+        thread.join(0.2)
+        still_waiting = thread.is_alive()
+        # Unblocks a mutant that waits past its deadline; a no-op when correct.
+        controller.release(CART)
+        thread.join(1)
+        self.assertFalse(still_waiting)
+        self.assertEqual(outcome[0][0], False)
+        self.assertLess(outcome[0][1], 0.5)
+
+        self.assertTrue(controller.acquire(CART))
+        started = time.monotonic()
+        self.assertFalse(controller.acquire(CART))
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(controller.snapshot()["rejected"][CART], 2)
+        controller.release(CART)
+
+    def test_equal_priority_waiters_are_granted_in_arrival_order(self):
+        controller = AdmissionController(
+            global_limit=1, reserved=0, wait_seconds=2, max_waiters=3
+        )
+        self.assertTrue(controller.acquire(CART))
+        order = []
+        order_lock = threading.Lock()
+        done = threading.Event()
+
+        def waiter(tag):
+            if controller.acquire(CART):
+                with order_lock:
+                    order.append(tag)
+                done.wait(5)
+                controller.release(CART)
+
+        threads = [threading.Thread(target=waiter, args=(tag,)) for tag in (0, 1)]
+        for thread in threads:
+            thread.start()
+        self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 2))
+
+        controller.release(CART)
+        self.assertTrue(wait_until(lambda: len(order) == 1))
+        self.assertEqual(order, [0])
+        done.set()
+        for thread in threads:
+            thread.join(5)
+
+    def test_a_grant_at_the_wait_boundary_is_returned(self):
+        controller = AdmissionController(
+            global_limit=1, reserved=0, wait_seconds=0.01, max_waiters=1
+        )
+        self.assertTrue(controller.acquire(CART))
+
+        class BoundaryEvent:
+            def wait(self, timeout):
+                # The grant lands after the deadline, before the final check.
+                controller.release(CART)
+                time.sleep(timeout)
+                return False
+
+            def set(self):
+                pass
+
+        class BoundaryWaiter(admission_module._Waiter):
+            def __init__(self, cls, rank, seq, event=None, granted=False):
+                super().__init__(cls, rank, seq, BoundaryEvent(), granted)
+
+        with mock.patch.object(admission_module, "_Waiter", BoundaryWaiter):
+            self.assertTrue(controller.acquire(CART))
+        controller.release(CART)
 
 
 class CounterInvariantTests(SimpleTestCase):
@@ -311,6 +515,19 @@ class CounterInvariantTests(SimpleTestCase):
 
     def _assert_invariant(self, controller, global_limit, reserved):
         snapshot = controller.snapshot()
+        self.assertEqual(
+            set(snapshot),
+            {
+                "global_limit",
+                "reserved",
+                "inflight",
+                "waiters",
+                "max_waiters",
+                "by_class",
+                "rejected",
+            },
+        )
+        self.assertEqual(snapshot["reserved"], reserved)
         self.assertEqual(snapshot["inflight"], sum(snapshot["by_class"].values()))
         self.assertGreaterEqual(snapshot["inflight"], 0)
         self.assertLessEqual(snapshot["inflight"], global_limit)
@@ -416,6 +633,25 @@ class SettingsWiringTests(SimpleTestCase):
             config_settings.ADMISSION_GLOBAL_SLOTS,
         )
 
+    @override_settings(
+        ADMISSION_GLOBAL_SLOTS=6,
+        ADMISSION_RESERVED_SLOTS=2,
+        ADMISSION_WAIT_MS=123,
+        ADMISSION_PROTECTED_WAIT_MS=456,
+        ADMISSION_CLASS_LIMITS={CART: 1},
+    )
+    def test_process_gate_reads_the_settings_budgets(self):
+        reset_admission_controller()
+        try:
+            controller = get_admission_controller()
+            self.assertEqual(controller.global_limit, 6)
+            self.assertEqual(controller.reserved, 2)
+            self.assertEqual(controller.class_limits, {CART: 1})
+            self.assertEqual(controller.wait_seconds, 0.123)
+            self.assertEqual(controller.protected_wait_seconds, 0.456)
+        finally:
+            reset_admission_controller()
+
     def test_snapshot_is_the_process_gate(self):
         custom = AdmissionController(global_limit=7, reserved=0)
         reset_admission_controller(custom)
@@ -426,7 +662,7 @@ class SettingsWiringTests(SimpleTestCase):
 
     @override_settings(ADMISSION_ENABLED=False)
     def test_disabled_gate_passes_through(self):
-        middleware = AdmissionControlMiddleware(lambda request: HttpResponse("ok"))
+        middleware = AdmissionControlMiddleware(ok_view)
         self.assertIsNone(middleware.controller)
         self.assertEqual(
             middleware(request_for("/api/v1/store/products/")).status_code, 200
@@ -436,7 +672,7 @@ class SettingsWiringTests(SimpleTestCase):
     def test_enabled_gate_uses_the_process_controller(self):
         reset_admission_controller(AdmissionController(global_limit=1, reserved=0))
         try:
-            middleware = AdmissionControlMiddleware(lambda request: HttpResponse("ok"))
+            middleware = AdmissionControlMiddleware(ok_view)
             self.assertEqual(
                 middleware(request_for("/api/v1/store/products/")).status_code, 200
             )
