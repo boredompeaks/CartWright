@@ -59,7 +59,7 @@ from ..lifecycle import (
     LifecycleEvent,
     emit,
 )
-from ..models import Order, OrderStatusEvent
+from ..models import Coupon, Order, OrderStatusEvent
 from ..provider import (
     ProviderMismatch,
     ProviderPaymentNotFound,
@@ -369,16 +369,61 @@ def _sentinel_is_stale(locked):
     )
 
 
+def _payable_refusal(order, *, lock_coupon=False):
+    """The refusal for an order that cannot start payment, or ``None``.
+
+    One definition for the unlocked pre-check and the locked mint phase: a
+    concurrent capture can exhaust the coupon between them, so the mint
+    re-asks the same questions on the locked row before it claims a sentinel
+    or hands out an intent. ``lock_coupon`` serializes the eligibility read
+    with the capture writers' coupon lock; the caller already holds the
+    order lock, so the canonical Order -> Coupon order holds.
+    """
+    if order.status != "pending":
+        return Response(
+            {"error": "This order cannot be paid"}, status=status.HTTP_400_BAD_REQUEST
+        )
+    if order.payment_method == PAYMENT_METHOD_COD:
+        return Response(
+            {"error": "This order is cash on delivery and needs no online payment"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if order.coupon_id is not None:
+        if lock_coupon:
+            coupon = (
+                Coupon.objects.select_for_update().filter(pk=order.coupon_id).first()
+            )
+        else:
+            coupon = order.coupon
+        if coupon is not None and not coupon_capture_eligible(coupon, order):
+            return Response(
+                {"error": "The coupon is no longer valid"},
+                status=status.HTTP_409_CONFLICT,
+            )
+    if not is_exact_minor_units(order.total_amount, order.currency):
+        return Response(
+            {
+                "error": "Order total is not a whole number of minor units; "
+                "reprice it before payment"
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    return None
+
+
 def _mint_phase_a(*, order_pk, amount, receipt, token):
-    """Short locked decision: reuse / holder / wait / stale / unpayable.
+    """Short locked decision: refuse / reuse / holder / wait / stale.
 
     task: PR178-delta3 -- the row lock is held only for this claim check,
-    never across the provider call in ``_create_and_finalize_mint``.
+    never across the provider call in ``_create_and_finalize_mint``. #86 G7:
+    the unlocked pre-check can race a capture, so every payable gate is
+    re-asked on the locked row first.
     """
     with transaction.atomic():
         locked = Order.objects.select_for_update().get(pk=order_pk)
-        if locked.status != "pending":
-            return ("unpayable", None)
+        refusal = _payable_refusal(locked, lock_coupon=True)
+        if refusal is not None:
+            return ("refuse", refusal)
         if locked.razorpay_order_id and _legacy_intent_minor_units(locked) == amount:
             return ("reuse", locked.razorpay_order_id)
         if locked.payment_mint_token:
@@ -706,43 +751,9 @@ def create_payment(request):
     except Order.DoesNotExist:
         return order_not_found()
 
-    if order.status != "pending":
-        return Response(
-            {"error": "This order cannot be paid"}, status=status.HTTP_400_BAD_REQUEST
-        )
-
-    # F3: a COD order never mints a gateway intent - the cash is collected
-    # at the door, so there is no provider charge to attempt here.
-    if order.payment_method == PAYMENT_METHOD_COD:
-        return Response(
-            {"error": "This order is cash on delivery and needs no online payment"},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    # Do not let a buyer pay an order whose coupon can no longer be captured
-    # (a lapsed hold whose slot another checkout took, an exhausted limit, or
-    # a coupon that is no longer valid). The capture gate remains the
-    # authority; this keeps the gateway from taking money the store would
-    # have to refuse and reconcile.
-    if order.coupon_id is not None:
-        coupon = order.coupon
-        if coupon is not None and not coupon_capture_eligible(coupon, order):
-            return Response(
-                {"error": "The coupon is no longer valid"},
-                status=status.HTTP_409_CONFLICT,
-            )
-
-    # A zero-decimal currency cannot charge a fractional total. Rounding it
-    # would take a different amount than the order records and leave the
-    # payment impossible to refund exactly, so the order needs repricing.
-    if not is_exact_minor_units(order.total_amount, order.currency):
-        return Response(
-            {
-                "error": "Order total is not a whole number of minor units; "
-                "reprice it before payment"
-            },
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+    refusal = _payable_refusal(order)
+    if refusal is not None:
+        return refusal
 
     adapter = get_provider_adapter()
 
@@ -767,11 +778,8 @@ def create_payment(request):
         if action == "reuse":
             razorpay_order_id = value
             break
-        if action == "unpayable":
-            return Response(
-                {"error": "This order cannot be paid"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        if action == "refuse":
+            return value
         if action == "holder":
             outcome = _create_and_finalize_mint(
                 request,
