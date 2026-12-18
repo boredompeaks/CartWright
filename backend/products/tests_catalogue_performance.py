@@ -292,7 +292,12 @@ class CatalogueAggregateConcurrencyTests(TransactionTestCase):
 class ProductVariantBulkUpdateGuardTests(ApiTestCase):
     def test_queryset_update_of_derived_columns_is_refused(self):
         product = self.make_product()
-        for kwargs in ({"price": None}, {"is_active": False}):
+        other = self.make_product(name="Other Rose")
+        for kwargs in (
+            {"price": None},
+            {"is_active": False},
+            {"product": other},
+        ):
             with self.subTest(kwargs=kwargs):
                 with self.assertRaises(ValueError):
                     product.variants.update(**kwargs)
@@ -301,3 +306,74 @@ class ProductVariantBulkUpdateGuardTests(ApiTestCase):
         product = self.make_product()
         product.variants.update(position=7)
         self.assertEqual(product.variants.get().position, 7)
+
+
+@tag("products")
+class StaleInstanceAggregateTests(ApiTestCase):
+    def test_a_stale_full_product_save_cannot_clobber_fresher_aggregates(self):
+        product = self.make_product(name="Clobber Rose", price="50.00")
+        stale = Product.objects.get(pk=product.pk)
+        variant = product.variants.get()
+        variant.price = Decimal("1.00")
+        variant.save(update_fields=["price"])
+
+        stale.name = "Renamed Rose"
+        stale.save()
+
+        stale.refresh_from_db()
+        self.assertEqual(stale.name, "Renamed Rose")
+        self.assertEqual(stale.variant_min_price, Decimal("1.00"))
+        self.assertTrue(stale.has_variants)
+        self.assertTrue(stale.has_active_variants)
+
+    def test_a_stale_partial_save_of_an_aggregate_cannot_clobber_it(self):
+        product = self.make_product(name="Partial Rose", price="50.00")
+        stale = Product.objects.get(pk=product.pk)
+        variant = product.variants.get()
+        variant.price = Decimal("2.00")
+        variant.save(update_fields=["price"])
+
+        stale.save(update_fields=["has_variants"])
+
+        stale.refresh_from_db()
+        self.assertEqual(stale.variant_min_price, Decimal("2.00"))
+
+
+@tag("products")
+class QuerysetMaintenanceTests(ApiTestCase):
+    def test_bulk_create_refreshes_the_aggregates(self):
+        product = self.make_product(name="Bulk Rose", price="50.00")
+        ProductVariant.objects.bulk_create(
+            [
+                ProductVariant(
+                    product=product,
+                    name="Bulk Cheap",
+                    price=Decimal("3.00"),
+                    is_active=True,
+                )
+            ]
+        )
+        product.refresh_from_db()
+        self.assertEqual(product.variant_min_price, Decimal("3.00"))
+        self.assertTrue(product.has_active_variants)
+
+    def test_queryset_delete_restores_the_legacy_fallback(self):
+        product = self.make_product(name="Drained Rose", price="12.34")
+        product.variants.all().delete()
+
+        product.refresh_from_db()
+        self.assertFalse(product.has_variants)
+        self.assertFalse(product.has_active_variants)
+        self.assertIsNone(product.variant_min_price)
+        row = _catalogue_queryset().filter(pk=product.pk).values("from_price").first()
+        self.assertEqual(row["from_price"], Decimal("12.34"))
+
+    def test_queryset_delete_of_one_product_leaves_its_sibling_exact(self):
+        first = self.make_product(name="First Rose", price="10.00")
+        second = self.make_product(name="Second Rose", price="20.00")
+        ProductVariant.objects.filter(product=first).delete()
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertFalse(first.has_variants)
+        self.assertTrue(second.has_variants)
+        self.assertEqual(second.variant_min_price, Decimal("20.00"))

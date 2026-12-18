@@ -151,23 +151,6 @@ class Command(BaseCommand):
         with connection.cursor() as cursor:
             cursor.execute("ANALYZE products_products")
             cursor.execute("ANALYZE products_productvariant")
-            # Same derivation as migration 0027, over the just-seeded rows.
-            cursor.execute(
-                """
-                UPDATE products_products p SET
-                    has_variants = v.total > 0,
-                    has_active_variants = v.active > 0,
-                    variant_min_price = v.min_price
-                FROM (
-                    SELECT product_id,
-                           COUNT(*) AS total,
-                           COUNT(*) FILTER (WHERE is_active) AS active,
-                           MIN(price) FILTER (WHERE is_active) AS min_price
-                      FROM products_productvariant GROUP BY product_id
-                ) v
-                WHERE v.product_id = p.id
-                """
-            )
 
     def _measure(self, shape, request_kind, queryset):
         paginator = Paginator(

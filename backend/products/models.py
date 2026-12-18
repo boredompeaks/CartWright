@@ -76,12 +76,11 @@ class Product(models.Model):
     # Variant-derived catalogue state (#354). The list/search query used to
     # re-aggregate the whole variant table for every page and count; these
     # columns answer the same questions with a product-row read. Kept exact by
-    # ProductVariant.save()/delete() under the product row lock (lock order:
-    # product before variant), and backfilled by migration 0027.
-    has_variants = models.BooleanField(default=False)
-    has_active_variants = models.BooleanField(default=False)
+    # ProductVariant writes under the product row lock (product before variant).
+    has_variants = models.BooleanField(default=False, editable=False)
+    has_active_variants = models.BooleanField(default=False, editable=False)
     variant_min_price = models.DecimalField(
-        max_digits=10, decimal_places=2, null=True, blank=True
+        max_digits=10, decimal_places=2, null=True, blank=True, editable=False
     )
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -131,6 +130,31 @@ class Product(models.Model):
             **{field: getattr(self, field) for field in self._VARIANT_AGGREGATE_FIELDS}
         )
         return self
+
+    @classmethod
+    def refresh_aggregate_rows(cls, product_ids):
+        """Recompute the aggregates for many products in bulk.
+
+        One UPDATE per chunk, so a variant bulk write does not turn into one
+        aggregate query per product. Callers hold the product row locks.
+        """
+        ids = sorted(set(product_ids))
+        if not ids:
+            return
+        variant_rows = ProductVariant.objects.filter(product=models.OuterRef("pk"))
+        active_rows = variant_rows.filter(is_active=True)
+        min_price = (
+            active_rows.values("product")
+            .annotate(value=models.Min("price"))
+            .values("value")
+        )
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            cls.objects.filter(pk__in=chunk).update(
+                has_variants=models.Exists(variant_rows),
+                has_active_variants=models.Exists(active_rows),
+                variant_min_price=models.Subquery(min_price),
+            )
 
     def _slug_candidates(self):
         """Yield slug candidates for a row that arrived without one.
@@ -213,9 +237,13 @@ class Product(models.Model):
             # Materialize once: the guard and the write both consume it.
             update_fields = list(update_fields)
             kwargs["update_fields"] = update_fields
+        aggregates_at_stake = update_fields is not None and bool(
+            set(update_fields).intersection(self._VARIANT_AGGREGATE_FIELDS)
+        )
         frozen_at_stake = self.pk is not None and (
             update_fields is None
             or bool(set(update_fields).intersection(self._LEGACY_FROZEN_FIELDS))
+            or aggregates_at_stake
         )
         if not frozen_at_stake:
             # Creation, or a partial save that cannot move a frozen column:
@@ -235,9 +263,15 @@ class Product(models.Model):
         with transaction.atomic():
             persisted = Product.objects.select_for_update().filter(pk=self.pk).first()
             self._guard_legacy_frozen(update_fields, persisted=persisted)
-            if update_fields is None and persisted is not None:
-                self.restock_cycle = persisted.restock_cycle
-                self.stock = persisted.stock
+            if persisted is not None:
+                if update_fields is None:
+                    self.restock_cycle = persisted.restock_cycle
+                    self.stock = persisted.stock
+                if update_fields is None or aggregates_at_stake:
+                    # A stale instance must never overwrite aggregates a
+                    # variant write committed after it was loaded.
+                    for name in self._VARIANT_AGGREGATE_FIELDS:
+                        setattr(self, name, getattr(persisted, name))
             self._save_with_generated_slug(*args, **kwargs)
 
     def _save_with_generated_slug(self, *args, **kwargs):
@@ -490,23 +524,49 @@ class Product(models.Model):
 
 
 class ProductVariantQuerySet(models.QuerySet):
-    """Bulk writes that would bypass the Product catalogue aggregates (#354).
+    """Bulk writes keep Product's variant aggregates exact or are refused.
 
-    ``ProductVariant.save()``/``delete()`` keep ``has_variants``,
-    ``has_active_variants`` and ``variant_min_price`` exact. ``update()`` does
-    not call them, so the two columns those aggregates derive from are
-    refused here rather than left stale; stock/size edits stay allowed.
+    ``update()`` cannot maintain them, so the columns they derive from are
+    refused; ``bulk_create()`` and ``delete()`` refresh the affected products
+    under the product row locks (product before variant).
     """
 
+    def _lock_products(self, product_ids):
+        ids = sorted(set(product_ids))
+        for start in range(0, len(ids), 500):
+            list(
+                Product.objects.select_for_update()
+                .filter(pk__in=ids[start : start + 500])
+                .order_by("id")
+            )
+        return ids
+
     def update(self, **kwargs):
-        derived = {"price", "is_active"}.intersection(kwargs)
+        derived = {"product", "price", "is_active"}.intersection(kwargs)
         if derived:
             raise ValueError(
-                "ProductVariant price/is_active updates must go through "
-                "save(): the Product catalogue aggregates are maintained "
-                f"there (fields: {', '.join(sorted(derived))})."
+                "ProductVariant product/price/is_active updates must go "
+                "through save(): the Product catalogue aggregates are "
+                f"maintained there (fields: {', '.join(sorted(derived))})."
             )
         return super().update(**kwargs)
+
+    def bulk_create(self, objs, *args, **kwargs):
+        objs = list(objs)
+        product_ids = {obj.product_id for obj in objs if obj.product_id is not None}
+        with transaction.atomic():
+            ids = self._lock_products(product_ids)
+            created = super().bulk_create(objs, *args, **kwargs)
+            Product.refresh_aggregate_rows(ids)
+        return created
+
+    def delete(self):
+        product_ids = set(self.values_list("product_id", flat=True))
+        with transaction.atomic():
+            ids = self._lock_products(product_ids)
+            result = super().delete()
+            Product.refresh_aggregate_rows(ids)
+        return result
 
 
 class ProductVariant(models.Model):
