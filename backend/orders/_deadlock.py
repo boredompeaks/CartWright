@@ -26,10 +26,22 @@ SALE_COMMIT_ATTEMPTS = 3
 _DEADLOCK_CODES = frozenset({"40P01", "40001"})
 
 
+def _sqlstate(exc):
+    """The driver SQLSTATE carried by ``exc`` or its cause chain, if any.
+
+    psycopg 3 exposes ``sqlstate``; psycopg2-style wrappers expose
+    ``pgcode``. Read before any message text: driver messages are localized.
+    """
+    while exc is not None:
+        state = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+        if state:
+            return state
+        exc = getattr(exc, "__cause__", None)
+    return None
+
+
 def _is_deadlock(exc):
-    cause = getattr(exc, "__cause__", None)
-    pgcode = getattr(exc, "pgcode", None) or getattr(cause, "pgcode", None)
-    if pgcode in _DEADLOCK_CODES:
+    if _sqlstate(exc) in _DEADLOCK_CODES:
         return True
     text = str(exc).lower()
     return "deadlock" in text or "40p01" in text or "40001" in text
