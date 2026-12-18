@@ -21,6 +21,7 @@ from django.contrib.admin import AdminSite
 
 from accounts.mfa_form import MFAAdminAuthenticationForm
 from accounts.mfa_messages import MFA_ENROLLMENT_REQUIRED
+from config.apps import MFAAdminConfig  # noqa: F401
 
 
 class MFAAdminSite(AdminSite):
