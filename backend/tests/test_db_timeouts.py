@@ -183,6 +183,27 @@ class DatabaseTimeoutMappingTests(SimpleTestCase):
         self.assertEqual(body["code"], "unavailable")
         self.assertEqual(body["details"], {"sqlstate": "55P03"})
 
+    def test_middleware_wires_money_lock_timeouts_to_a_retryable_503(self):
+        # The wiring, not just the mapper: retryable=is_money_request(...)
+        # must reach database_timeout_response from the middleware.
+        from psycopg.errors import LockNotAvailable
+
+        middleware = DatabaseTimeoutMiddleware(lambda request: None)
+        factory = RequestFactory()
+        error = self._wrapped(
+            LockNotAvailable("canceling statement due to lock timeout")
+        )
+        money = middleware.process_exception(
+            factory.post("/api/v1/store/orders/payment/verify/"), error
+        )
+        self.assertEqual(money.status_code, 503)
+        self.assertEqual(money["Retry-After"], "2")
+        other = middleware.process_exception(
+            factory.post("/api/v1/store/products/"), error
+        )
+        self.assertEqual(other.status_code, 409)
+        self.assertEqual(other["Retry-After"], "1")
+
     def test_other_database_errors_are_left_alone(self):
         from psycopg.errors import UniqueViolation
 

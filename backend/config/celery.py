@@ -35,7 +35,6 @@ def install_money_path_beat_schedule(sender, **kwargs):
 
 beat_init.connect(install_money_path_beat_schedule)
 
-
 # Autodiscovery is lazy: task modules import at worker boot, not on every management
 # command, and an import error surfaces there rather than mid-migration.
 app.autodiscover_tasks()

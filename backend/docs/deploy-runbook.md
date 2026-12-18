@@ -219,16 +219,19 @@ safe). Catalogue reads get the least time; money paths keep the most:
 | Admin order pages and order API (refund approve/reject) | 15000 ms | 3000 ms |
 | Anything else (health, inventory admin, config) | global default | global default |
 
-The Celery worker has no HTTP middleware, so each worker process sets the
-money budget (15000/3000 ms) on its connection at boot
-(`config/celery.py`). A one-off command can lift the caps: `PGOPTIONS` is
-appended after the URL and defaults (last `-c` wins), and the release
-scripts use that for `manage.py migrate` with all three timeouts at 0 -
-index and backfill migrations legitimately outlive request budgets.
+The Celery worker has no HTTP middleware, so the money tasks in
+`orders/tasks.py` are wrapped with `@money_path_budget`: the budget
+(15000/3000 ms) is applied per task and the session defaults are restored
+in a `finally` (`common/db_timeouts.py`). A one-off command can lift the
+caps: `PGOPTIONS` is appended after the URL and defaults (last `-c` wins),
+and the release scripts use that for `manage.py migrate` with all three
+timeouts at 0 - index and backfill migrations legitimately outlive request
+budgets.
 
 A statement over its budget raises SQLSTATE `57014` and a lock wait
-`55P03`; the middleware answers them as `503`/`409` with the standard
-error envelope and `Retry-After` (2 s / 1 s), never a 500. Compose's
+`55P03`; the middleware answers them with the standard error envelope and
+`Retry-After`, never a 500: `57014` is a 503, `55P03` is a 503 on money
+paths (retryable) and a 409 elsewhere (2 s / 1 s). Compose's
 `DATABASE_URL` anchor carries only `sslmode=disable`, and CI's and the
 local test `DATABASE_URL` carry no `options` pair, so the committed
 defaults are the values in force there; a staging/production host that
