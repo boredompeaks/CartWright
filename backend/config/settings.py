@@ -179,7 +179,7 @@ MIDDLEWARE = [
     # Serves STATIC_ROOT from the app process so DEBUG=false still returns admin
     # assets; its documented slot is below SecurityMiddleware.
     "whitenoise.middleware.WhiteNoiseMiddleware",
-    "django.contrib.sessions.middleware.SessionMiddleware",
+    "common.middleware.ResilientSessionMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",

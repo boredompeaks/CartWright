@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 from decimal import Decimal
+from unittest import mock
 
 from django.contrib.auth.models import Group, User
 from django.core import mail
@@ -769,3 +770,33 @@ class GuestOrderModelInvariantTests(GuestOrderRowTestBase):
         self.assertTrue(Order._meta.get_field("user").null)
         self.assertEqual(StockReservation._meta.get_field("owner").null, True)
         self.assertEqual(Order._meta.get_field("guest_token").unique, True)
+
+
+@tag("orders")
+class GuestSessionSaveFailureTests(GuestCheckoutTestBase):
+    def test_committed_checkout_keeps_a_usable_token_when_the_session_write_fails(self):
+        from django.contrib.sessions.backends.db import SessionStore
+        from django.db import OperationalError
+
+        calls = []
+
+        def failing_save(store, must_create=False):
+            calls.append(must_create)
+            raise OperationalError("canceling statement due to statement timeout")
+
+        with mock.patch.object(SessionStore, "save", failing_save):
+            res = self.guest_post(idempotency_key="guest-session-save-timeout")
+
+        # No 500 replacing the 201, and the token still reaches the client.
+        self.assertEqual(res.status_code, 201, res.data)
+        order = Order.objects.get(id=res.data["id"])
+        self.assertTrue(order.guest_token)
+        self.assertEqual(res.data["guest_token"], order.guest_token)
+        # One retry on a fresh connection was attempted.
+        self.assertEqual(len(calls), 2, calls)
+        # The token alone reads the committed order.
+        detail = self.guest.get(
+            "/api/orders/guest/", **{TOKEN_HEADER: order.guest_token}
+        )
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertEqual(detail.data["id"], order.id)

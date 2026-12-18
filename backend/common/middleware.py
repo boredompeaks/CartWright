@@ -12,8 +12,10 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from email.utils import format_datetime
 
+from django.contrib.sessions.exceptions import SessionInterrupted
+from django.contrib.sessions.middleware import SessionMiddleware
 from django.core.handlers.exception import response_for_exception
-from django.db import connection
+from django.db import DatabaseError, connection
 
 from common.db_timeouts import (
     database_timeout_response,
@@ -293,10 +295,11 @@ class DatabaseTimeoutMiddleware:
         statement_ms, lock_ms = timeouts
         try:
             set_session_timeouts(statement_ms, lock_ms)
-        except Exception:
-            # A dead pooled connection must not be retried forever.
+        except DatabaseError:
+            # A pooled connection can be dead after a database restart; one
+            # retry on a fresh connection is idempotent.
             connection.close()
-            raise
+            set_session_timeouts(statement_ms, lock_ms)
         try:
             return self.get_response(request)
         except Exception as exc:
@@ -331,3 +334,31 @@ class DatabaseTimeoutMiddleware:
                 log_safe(request.path),
             )
         return response
+
+
+class ResilientSessionMiddleware(SessionMiddleware):
+    """SessionMiddleware that never drops a guest checkout on a failed save.
+
+    The order and its guest token commit before the response-time session
+    write; Django would replace the token-bearing 201 with a 500 when that
+    write hits a saturated database. The save is retried once on a fresh
+    connection, and a response the checkout view marked as carrying the guest
+    credential is returned even if the retry fails - the token is the
+    credential. Other session writes keep Django's loud failure.
+    """
+
+    def process_response(self, request, response):
+        try:
+            return super().process_response(request, response)
+        except (DatabaseError, SessionInterrupted):
+            if not connection.in_atomic_block:
+                connection.close()
+            try:
+                return super().process_response(request, response)
+            except (DatabaseError, SessionInterrupted):
+                if not getattr(response, "guest_credential", False):
+                    raise
+                logger.exception(
+                    "session save failed; keeping the guest checkout response"
+                )
+                return response

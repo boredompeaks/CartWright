@@ -156,8 +156,9 @@ def raw_session_sql(sql, params=None):
     from django.db import connection
 
     connection.ensure_connection()
-    with connection.connection.cursor() as cursor:
-        cursor.execute(sql, params)
+    with connection.wrap_database_errors:
+        with connection.connection.cursor() as cursor:
+            cursor.execute(sql, params)
 
 
 def set_session_timeouts(statement_ms, lock_ms):

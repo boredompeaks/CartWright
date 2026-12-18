@@ -2168,11 +2168,16 @@ def _create_order_atomically(
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    return _checkout_response(
+    response = _checkout_response(
         order,
         status.HTTP_201_CREATED,
         include_guest_token=user is None,
     )
+    if user is None:
+        # A failed post-commit session write must not replace this response:
+        # the guest token in it is the only credential for the order.
+        response.guest_credential = True
+    return response
 
 
 @extend_schema(

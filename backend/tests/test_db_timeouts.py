@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 
 from django.db import OperationalError, connection
 from django.http import HttpResponse
@@ -304,6 +305,32 @@ class DatabaseTimeoutMiddlewareLiveTests(TransactionTestCase):
         task()
         self.assertEqual(seen["inside"], (15000, 3000))
         self.assertEqual(self.session_timeouts(), (5000, 1000))
+
+    def test_dead_pooled_connection_is_replaced_and_the_request_served(self):
+        import psycopg
+
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_backend_pid()")
+            dead_pid = cursor.fetchone()[0]
+        with psycopg.connect(**connection.get_connection_params()) as admin:
+            admin.execute("SELECT pg_terminate_backend(%s)", [dead_pid])
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                rows = admin.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE pid = %s",
+                    [dead_pid],
+                ).fetchone()[0]
+                if rows == 0:
+                    break
+
+        response = DatabaseTimeoutMiddleware(lambda request: HttpResponse("ok"))(
+            self.factory.get("/api/v1/store/products/")
+        )
+
+        self.assertEqual(response.status_code, 200)
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_backend_pid()")
+            self.assertNotEqual(cursor.fetchone()[0], dead_pid)
 
     def test_global_default_cancels_a_six_second_statement(self):
         # The documented global 5000 ms default, with no path tightening:

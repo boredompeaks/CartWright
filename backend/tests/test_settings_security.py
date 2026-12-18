@@ -992,7 +992,7 @@ class StaticFilesProductionTests(SimpleTestCase):
         )
         self.assertLess(
             middleware.index("whitenoise.middleware.WhiteNoiseMiddleware"),
-            middleware.index("django.contrib.sessions.middleware.SessionMiddleware"),
+            middleware.index("common.middleware.ResilientSessionMiddleware"),
         )
 
     def test_static_serving_is_not_gated_on_debug(self):
