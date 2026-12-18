@@ -5,10 +5,17 @@ migration is non-atomic and each index builds under ``SHARE UPDATE
 EXCLUSIVE`` instead of ``SHARE``: webhook/capture writes keep flowing while it
 runs. The lock-order deadlock with the webhook writer is therefore gone.
 
-An interrupted concurrent build leaves an INVALID index under the same name
-and PostgreSQL refuses to rebuild it: drop it with ``DROP INDEX CONCURRENTLY
-IF EXISTS <name>`` before re-running the migration. The migration is not
-recorded until every index is built, so a retry re-runs the remaining ones.
+An interrupted run is retried from the top: a non-atomic migration commits
+each completed operation but records the migration only after all of them, so
+a retry re-runs every ``CREATE INDEX CONCURRENTLY`` and fails with "relation
+already exists" if any index survived. Recovery (preferred): drop all three
+indexes concurrently - each ``DROP INDEX CONCURRENTLY IF EXISTS <name>`` in its
+own transaction - and re-run; they are new and unused by the serving code, and
+the concurrent rebuild never blocks writes. Alternative when rebuild time
+matters: create only the missing index manually with the exact definition and
+``migrate --fake`` after verifying all three exist; not preferred because a
+wrong definition or an unverified fake records the migration without the
+index.
 """
 
 from django.conf import settings
