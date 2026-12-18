@@ -384,15 +384,11 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
         self.assertNotIn(old_token, joined)
         self.assertNotIn(claimed.data["guest_token"], joined)
 
-    def test_a_mail_failure_still_answers_the_uniform_200(self):
+    def test_a_mail_persist_failure_still_answers_the_uniform_200(self):
         order = self.make_guest_order()
         with (
-            mock.patch.object(
-                notifications,
-                "enqueue_durable",
-                side_effect=RuntimeError("smtp down"),
-            ),
-            self.assertLogs("orders.views.guest_claim", "WARNING") as logs,
+            mock.patch.object(notifications, "enqueue_durable", return_value=None),
+            self.assertLogs("orders.views.guest_claim", "ERROR") as logs,
         ):
             res = self.guest.post(
                 RECOVERY_URL,
@@ -401,8 +397,8 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
             )
         # Exact phrase (the XX-wrapped mutant fails this), pk is the only var.
         self.assertIn(
-            "WARNING:orders.views.guest_claim:"
-            f"guest claim email could not be sent for order {order.pk}",
+            "ERROR:orders.views.guest_claim:"
+            f"guest claim email could not be queued for order {order.pk}",
             logs.output,
         )
         self.assertEqual(res.status_code, 200, res.data)

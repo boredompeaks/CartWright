@@ -877,13 +877,36 @@ def _attempt_intent(intent, context):
         )
 
 
+def _alert_intent_persist_failure(event_type, error):
+    """R3: a persist failure has no durable row, so it must not stay log-only.
+
+    Reuses the dead-letter alert with no pk (nothing was written), deferred
+    out of the caller's transaction so alert SMTP never runs inside a money
+    block. Never raises: the ERROR log at the call site is the floor.
+    """
+
+    def send_alert():
+        try:
+            _alert_dead_letter(None, event_type, 0, error)
+        except Exception:
+            logger.exception(
+                "notification intent persist-failure alert failed event=%s",
+                event_type,
+            )
+
+    if connection.in_atomic_block:
+        transaction.on_commit(send_alert)
+    else:
+        send_alert()
+
+
 def enqueue_durable(event_type, context=None, occurrence=None):
     """Persist intent, then enqueue; never raises for an enqueue failure.
 
     Returns the intent row, or None only when the intent write itself fails
-    (logged critical: the DB that must hold both rows is refusing writes).
-    Callers inside money transactions rely on this to commit the operation
-    while the notification stays replayable.
+    (logged at ERROR and alerted: the DB that must hold both rows is refusing
+    writes). Callers inside money transactions rely on this to commit the
+    operation while the notification stays replayable.
     """
     context = context or {}
     try:
@@ -912,10 +935,11 @@ def enqueue_durable(event_type, context=None, occurrence=None):
                     },
                 )
                 intents.append(intent)
-    except Exception:
+    except Exception as exc:
         logger.exception(
             "notification intent could not be persisted event=%s", event_type
         )
+        _alert_intent_persist_failure(event_type, exc)
         return None
     if poison:
         for intent in intents:

@@ -1283,6 +1283,63 @@ class DeadLetterAlertTransactionTests(TransactionTestCase):
                 )
                 self.assertEqual(send.call_count, 1)
 
+    def test_intent_persist_failure_alerts_once_after_commit(self):
+        # R3: the persist failure has no durable row, so the alert is the only
+        # signal beside the ERROR log; it fires once, after the money commits.
+        buyer = User.objects.create_user(
+            "p194-persist", "p194persist@example.com", "S3cure-Passphrase!"
+        )
+        order = self._captured(buyer, "ORD-194-PERSIST")
+        in_atomic_at_alert = []
+
+        def fake_alert(*args, **kwargs):
+            in_atomic_at_alert.append(connection.in_atomic_block)
+
+        with mock.patch.object(
+            NotificationIntent.objects,
+            "get_or_create",
+            side_effect=RuntimeError("db write refused"),
+        ):
+            with mock.patch.object(
+                alerts, "notify_background_job_failure", side_effect=fake_alert
+            ) as alert:
+                with self.assertLogs("common.notifications", level="ERROR") as logs:
+                    receipt = self._settle(order, "rfnd_P194_PERSIST")
+        receipt.refund.refresh_from_db()
+        self.assertEqual(receipt.refund.status, "processed")
+        self.assertEqual(alert.call_count, 1)
+        self.assertEqual(in_atomic_at_alert, [False])
+        text = alert.call_args.args[0]
+        self.assertIn("refund.settled", text)
+        self.assertIn("db write refused", text)
+        self.assertRegex(
+            "\n".join(logs.output),
+            r"(?m)^ERROR:common\.notifications:notification intent could not "
+            r"be persisted event=",
+        )
+
+    def test_intent_persist_failure_outside_transaction_alerts_immediately(self):
+        in_atomic_at_alert = []
+
+        def fake_alert(*args, **kwargs):
+            in_atomic_at_alert.append(connection.in_atomic_block)
+
+        with mock.patch.object(
+            NotificationIntent.objects,
+            "get_or_create",
+            side_effect=RuntimeError("db write refused"),
+        ):
+            with mock.patch.object(
+                alerts, "notify_background_job_failure", side_effect=fake_alert
+            ) as alert:
+                with self.assertLogs("common.notifications", level="ERROR"):
+                    result = notifications.enqueue_durable(
+                        AuditEvent.EventType.ORDER_SHIPPED, {}
+                    )
+        self.assertIsNone(result)
+        self.assertEqual(alert.call_count, 1)
+        self.assertEqual(in_atomic_at_alert, [False])
+
 
 @tag("notifications")
 class ConcurrentReplayClaimTests(TransactionTestCase):
