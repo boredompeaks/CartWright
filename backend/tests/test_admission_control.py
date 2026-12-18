@@ -220,11 +220,22 @@ class SheddingTests(SimpleTestCase):
         )
         self.assertTrue(controller.acquire(AUTH))
         self.assertTrue(controller.acquire(AUTH))
-        self.assertFalse(controller.acquire(AUTH))
+        outcome = []
+        thread = threading.Thread(
+            target=lambda: outcome.append(controller.acquire(AUTH)), daemon=True
+        )
+        thread.start()
+        thread.join(0.2)
+        still_waiting = thread.is_alive()
+        # Unblocks a mutant that waits past its deadline; a no-op when correct.
+        controller.release(AUTH)
+        thread.join(1)
+        self.assertFalse(still_waiting)
+        self.assertEqual(outcome, [False])
         # Money still enters: auth never consumed the reserved slot.
         self.assertTrue(controller.acquire(MONEY))
-        for cls in (AUTH, AUTH, MONEY):
-            controller.release(cls)
+        controller.release(AUTH)
+        controller.release(MONEY)
 
     def test_class_budget_rejects_before_the_global_cap_is_full(self):
         controller = AdmissionController(
@@ -259,6 +270,55 @@ class SheddingTests(SimpleTestCase):
 
 
 class PriorityTests(SimpleTestCase):
+    def test_a_freed_slot_prefers_money_over_an_ordinary_waiter(self):
+        # reserved=0 keeps both waiters grantable after one release; with the
+        # production reserve the ordinary one would still be capped.
+        controller = AdmissionController(
+            global_limit=4,
+            reserved=0,
+            class_limits={CART: 1},
+            wait_seconds=2,
+            max_waiters=4,
+        )
+        self.assertTrue(controller.acquire(CART))
+        self.assertTrue(controller.acquire(DEFAULT))
+        cart_done = threading.Event()
+        money_done = threading.Event()
+        hold = threading.Event()
+
+        def waiter(cls, done):
+            if controller.acquire(cls):
+                done.set()
+                hold.wait(5)
+                controller.release(cls)
+
+        cart_thread = threading.Thread(
+            target=waiter, args=(CART, cart_done), daemon=True
+        )
+        cart_thread.start()
+        self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 1))
+
+        self.assertTrue(controller.acquire(DEFAULT))
+        self.assertTrue(controller.acquire(MONEY))
+        money_thread = threading.Thread(
+            target=waiter, args=(MONEY, money_done), daemon=True
+        )
+        money_thread.start()
+        self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 2))
+
+        # Both become grantable at once; money has the higher rank.
+        controller.release(CART)
+        self.assertTrue(wait_until(money_done.is_set))
+        self.assertFalse(cart_done.is_set())
+
+        controller.release(DEFAULT)
+        self.assertTrue(wait_until(cart_done.is_set))
+        hold.set()
+        cart_thread.join(5)
+        money_thread.join(5)
+        controller.release(DEFAULT)
+        controller.release(MONEY)
+
     def test_ordinary_waiters_never_park_in_the_reserved_thread(self):
         controller = AdmissionController(
             global_limit=4,
@@ -316,8 +376,9 @@ class PriorityTests(SimpleTestCase):
         started = time.monotonic()
         self.assertFalse(controller.acquire(CATALOGUE_SEARCH))
         self.assertLess(time.monotonic() - started, 0.5)
+        self.assertFalse(controller.acquire(CATALOGUE_SEARCH))
         self.assertEqual(controller.snapshot()["waiters"], 1)
-        self.assertEqual(controller.snapshot()["rejected"][CATALOGUE_SEARCH], 1)
+        self.assertEqual(controller.snapshot()["rejected"][CATALOGUE_SEARCH], 2)
 
         controller.release(CATALOGUE_SEARCH)
         thread.join(5)
@@ -355,10 +416,20 @@ class PermitTests(SimpleTestCase):
             protected_wait_seconds=0,
         )
         self.assertTrue(controller.acquire(AUTH))
-        self.assertFalse(controller.acquire(AUTH))
+        outcome = []
+        thread = threading.Thread(
+            target=lambda: outcome.append(controller.acquire(AUTH)), daemon=True
+        )
+        thread.start()
+        thread.join(0.2)
+        still_waiting = thread.is_alive()
+        controller.release(AUTH)
+        thread.join(1)
+        self.assertFalse(still_waiting)
+        self.assertEqual(outcome, [False])
         self.assertTrue(controller.acquire(MONEY))
         self.assertTrue(controller.acquire(MONEY))
-        for cls in (AUTH, MONEY, MONEY):
+        for cls in (MONEY, MONEY):
             controller.release(cls)
 
     def test_release_without_a_permit_is_loud(self):
@@ -464,7 +535,11 @@ class GateBudgetTests(SimpleTestCase):
 
     def test_a_timed_out_wait_is_bounded_and_counted(self):
         controller = AdmissionController(
-            global_limit=1, reserved=0, wait_seconds=0.01, max_waiters=1
+            global_limit=4,
+            reserved=1,
+            class_limits={CART: 1},
+            wait_seconds=0.01,
+            max_waiters=2,
         )
         self.assertTrue(controller.acquire(CART))
         outcome = []
@@ -473,7 +548,7 @@ class GateBudgetTests(SimpleTestCase):
             started = time.monotonic()
             outcome.append((controller.acquire(CART), time.monotonic() - started))
 
-        thread = threading.Thread(target=attempt)
+        thread = threading.Thread(target=attempt, daemon=True)
         thread.start()
         thread.join(0.2)
         still_waiting = thread.is_alive()
@@ -485,21 +560,20 @@ class GateBudgetTests(SimpleTestCase):
         self.assertLess(outcome[0][1], 0.5)
 
         self.assertTrue(controller.acquire(CART))
-        second = []
-
-        def attempt_again():
-            started = time.monotonic()
-            second.append((controller.acquire(CART), time.monotonic() - started))
-
-        thread = threading.Thread(target=attempt_again, daemon=True)
-        thread.start()
-        thread.join(1)
-        still_waiting = thread.is_alive()
+        started = time.monotonic()
+        self.assertFalse(controller.acquire(CART))
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(controller.snapshot()["rejected"][CART], 2)
         controller.release(CART)
-        thread.join(1)
-        self.assertFalse(still_waiting)
-        self.assertEqual(second[0][0], False)
-        self.assertLess(second[0][1], 0.5)
+
+    def test_every_thread_cap_rejection_is_counted(self):
+        controller = AdmissionController(
+            global_limit=4, reserved=1, wait_seconds=0.01, max_waiters=4
+        )
+        for _ in range(3):
+            self.assertTrue(controller.acquire(CART))
+        self.assertFalse(controller.acquire(CART))
+        self.assertFalse(controller.acquire(CART))
         self.assertEqual(controller.snapshot()["rejected"][CART], 2)
 
     def test_equal_priority_waiters_are_granted_in_arrival_order(self):
