@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, models, transaction
+from django.db import IntegrityError, connection, models, transaction
 from django.db.models.functions import Lower
 from django.utils import timezone
 from django.utils.text import slugify
@@ -43,11 +43,31 @@ def validate_image_size(image):
 
 # Well below PostgreSQL's 65,535 bind-parameter limit.
 _AGGREGATE_CHUNK = 500
+# Single advisory-lock key for catalogue aggregate maintenance.
+_CATALOGUE_LOCK_KEY = 354
 
 
 def _aggregate_chunks(values, size=_AGGREGATE_CHUNK):
     for start in range(0, len(values), size):
         yield values[start : start + size]
+
+
+def lock_catalogue_aggregates():
+    """Serialize variant aggregate maintenance, transaction-scoped.
+
+    A re-parent's source product is only known after reading the variant, and
+    locking the variant row first would invert the documented
+    product -> variant order (a sale holds the product and waits for the
+    variant). This advisory lock sits outside the row hierarchy: aggregate
+    writers take it before any product row lock, so the source read and the
+    product locks that follow see one stable state. Reentrant inside one
+    transaction; no-op on engines without advisory locks (SQLite serializes
+    writers).
+    """
+    if connection.vendor != "postgresql":
+        return
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_xact_lock(%s)", [_CATALOGUE_LOCK_KEY])
 
 
 class Product(models.Model):
@@ -696,12 +716,16 @@ class ProductVariant(models.Model):
                 self._refresh_product_aggregates()
             return
 
-        if not self._derived_state_at_stake(kwargs) and self.is_active:
+        derived_at_stake = self._derived_state_at_stake(kwargs)
+        if not derived_at_stake and self.is_active:
             # Stock-only save (the sale decrement): no aggregate can move.
             self._save_with_generated_sku(*args, **kwargs)
             return
 
         with transaction.atomic():
+            if derived_at_stake:
+                # Before any product row lock: see lock_catalogue_aggregates.
+                lock_catalogue_aggregates()
             persisted = (
                 ProductVariant.objects.filter(pk=self.pk)
                 .values("is_active", "product_id")

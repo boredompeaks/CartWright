@@ -287,6 +287,87 @@ class CatalogueAggregateConcurrencyTests(TransactionTestCase):
         self.assertEqual(failures, [])
         self.assertEqual(mismatches, [])
 
+    def test_concurrent_reparents_leave_every_product_exact(self):
+        if not connection.features.has_select_for_update:
+            self.skipTest("requires row-level locking to prove the re-parent race")
+
+        source = Product.objects.create(
+            name="Re-parent Source",
+            description="d",
+            price=Decimal("100.00"),
+            size=50,
+            stock=0,
+            category="Floral",
+        )
+        destinations = [
+            Product.objects.create(
+                name=f"Re-parent Destination {index}",
+                description="d",
+                price=Decimal("100.00"),
+                size=50,
+                stock=0,
+                category="Floral",
+            )
+            for index in range(2)
+        ]
+
+        for round_number in range(5):
+            variant = ProductVariant.objects.create(
+                product=source,
+                name=f"Round {round_number}",
+                price=Decimal("10.00"),
+                stock=1,
+            )
+            barrier = threading.Barrier(2)
+            errors = []
+
+            def move(target_id, barrier=barrier, variant_pk=variant.pk, errors=errors):
+                close_old_connections()
+                try:
+                    barrier.wait(timeout=10)
+                    row = ProductVariant.objects.get(pk=variant_pk)
+                    row.product_id = target_id
+                    row.save(update_fields=["product"])
+                except Exception as exc:  # pragma: no cover - surfaced below
+                    errors.append(repr(exc))
+                finally:
+                    close_old_connections()
+
+            threads = [
+                threading.Thread(target=move, args=(destination.pk,))
+                for destination in destinations
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+
+            self.assertFalse(
+                [thread for thread in threads if thread.is_alive()],
+                "a re-parent thread hung",
+            )
+            self.assertEqual(errors, [])
+            for product in (source, *destinations):
+                product.refresh_from_db()
+                expected = _expected_aggregates(product)
+                self.assertEqual(
+                    (
+                        product.has_variants,
+                        product.has_active_variants,
+                        product.variant_min_price,
+                    ),
+                    (
+                        expected["has_variants"],
+                        expected["has_active_variants"],
+                        expected["variant_min_price"],
+                    ),
+                    f"round {round_number}: {product.name}",
+                )
+            variant.refresh_from_db()
+            variant.product = source
+            variant.save(update_fields=["product"])
+            variant.delete()
+
 
 @tag("products")
 class ProductVariantBulkUpdateGuardTests(ApiTestCase):
