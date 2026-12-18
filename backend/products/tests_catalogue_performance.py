@@ -426,7 +426,15 @@ class QuerysetMaintenanceTests(ApiTestCase):
         self.assertEqual(row["from_price"], Decimal("12.34"))
 
     def test_reparenting_a_variant_refreshes_both_products(self):
-        source = self.make_product(name="Source Rose", price="10.00")
+        source = Product.objects.create(
+            name="Source Rose",
+            description="d",
+            price=Decimal("10.00"),
+            size=50,
+            stock=0,
+            category="Floral",
+        )
+        self.make_variant(product=source, name="Moved", price="10.00")
         destination = self.make_product(name="Destination Rose", price="20.00")
         variant = source.variants.get()
 
