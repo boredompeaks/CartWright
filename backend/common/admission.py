@@ -3,13 +3,13 @@
 One controller per process. A request that cannot take a slot within its short
 wait is shed at once with 503 + ``Retry-After`` instead of queueing behind a
 saturated worker. The public health probe is exempt and the staff health detail
-has its own small budget. Money is a protected class: it bypasses the class
-budgets and may use the reserved slots, but still takes a global slot, so the
-process total stays bounded, and a money lease expires after a bounded hold so
-one stuck payment cannot pin a slot forever. The gate is sized below the
-gunicorn thread pool so one thread always stays free to run the shed path and
-health. The degradation ladder and the catalogue breaker are later slices; this
-one only bounds concurrency.
+keeps one ordinary slot of its own, so a catalogue burst cannot shed it. Money
+is a protected class: it bypasses the class budgets and may use the reserved
+slots, but still takes a global slot, so the process total stays bounded, and a
+money lease expires after a bounded hold so one stuck payment cannot pin a slot
+forever. The gate is sized below the gunicorn thread pool so one thread always
+stays free to run the shed path and health. The degradation ladder and the
+catalogue breaker are later slices; this one only bounds concurrency.
 """
 
 import logging
@@ -64,6 +64,12 @@ CLASS_RANKS = {
 # cannot pin its slot. Auth keeps its own 2-slot budget rather than a protected
 # bypass: a login burst must not crowd payments out of the reserved slot.
 PROTECTED_CLASSES = frozenset({MONEY})
+
+# The staff health detail reads the counters during a burst, so the ordinary
+# pool keeps one slot only it may use; every other shed-able class is bounded
+# below that slot. It stays inside ordinary_limit, so it never reaches the
+# money reserve or the thread kept outside the gate.
+DIAGNOSTIC_CLASSES = frozenset({HEALTH_DETAIL})
 
 # Canonical /api/v1/ paths; legacy /api/ aliases are mapped before matching.
 # The public probe is exempt; the staff detail does DB counts behind auth and
@@ -181,6 +187,9 @@ class AdmissionController:
         self.reserved = max(int(reserved), 0)
         if self.reserved >= self.global_limit:
             raise ValueError("reserved must leave at least one ordinary slot")
+        # The detail keeps one ordinary slot of its own when the pool can
+        # spare it; a one-slot pool cannot be split and the detail shares it.
+        self.diagnostic_reserve = 1 if self.ordinary_limit >= 2 else 0
         self.class_limits = {
             cls: int(limit)
             for cls, limit in (class_limits or {}).items()
@@ -215,12 +224,37 @@ class AdmissionController:
             return self.global_limit
         return self.class_limits.get(cls, self.global_limit)
 
+    def _ordinary_inflight_locked(self):
+        """Slots held in the ordinary pool, outside the protected reserve."""
+        return self._inflight - sum(self._by_class[cls] for cls in PROTECTED_CLASSES)
+
+    def _general_inflight_locked(self):
+        """Ordinary slots held by everything but the staff diagnostics."""
+        return self._ordinary_inflight_locked() - sum(
+            self._by_class[cls] for cls in DIAGNOSTIC_CLASSES
+        )
+
+    def _pool_full_locked(self, cls, extra=0):
+        """The ordinary pool, or this class's lane in it, cannot fit another.
+
+        ``extra`` lets the waiter bound apply the same lanes, so a parked
+        ordinary waiter can never occupy the diagnostic slot.
+        """
+        if self._ordinary_inflight_locked() + extra >= self.ordinary_limit:
+            return True
+        if cls in DIAGNOSTIC_CLASSES:
+            return False
+        return (
+            self._general_inflight_locked() + extra
+            >= self.ordinary_limit - self.diagnostic_reserve
+        )
+
     def _can_grant_locked(self, cls):
         if self._inflight >= self.global_limit:
             return False
         if self._by_class[cls] >= self._class_limit(cls):
             return False
-        return cls in PROTECTED_CLASSES or self._inflight < self.ordinary_limit
+        return cls in PROTECTED_CLASSES or not self._pool_full_locked(cls)
 
     def _grant_locked(self, cls):
         self._inflight += 1
@@ -251,10 +285,9 @@ class AdmissionController:
             if self._can_grant_locked(cls):
                 return self._grant_locked(cls)
             # Ordinary waiters never park in the threads reserved for
-            # protected classes and health entry.
-            if (
-                cls not in PROTECTED_CLASSES
-                and self._inflight + len(self._waiters) >= self.ordinary_limit
+            # protected classes and health entry, nor in the detail's slot.
+            if cls not in PROTECTED_CLASSES and self._pool_full_locked(
+                cls, len(self._waiters)
             ):
                 self._rejected[cls] += 1
                 return False
@@ -397,7 +430,15 @@ def get_admission_controller():
                     class_limits=settings.ADMISSION_CLASS_LIMITS,
                     wait_seconds=settings.ADMISSION_WAIT_MS / 1000,
                     protected_wait_seconds=settings.ADMISSION_PROTECTED_WAIT_MS / 1000,
-                    thread_limit=settings.GUNICORN_THREADS,
+                    # PR364-r2: the thread bound only guards the live gate.
+                    # With admission off no request enters it, but staff
+                    # health still snapshots it, and settings deliberately
+                    # allows a disabled cap at or above the pool.
+                    thread_limit=(
+                        settings.GUNICORN_THREADS
+                        if settings.ADMISSION_ENABLED
+                        else None
+                    ),
                     money_hold_seconds=settings.ADMISSION_MONEY_HOLD_MS / 1000,
                 )
     return _controller

@@ -1360,6 +1360,9 @@ GUNICORN_THREADS = _env_positive_int("GUNICORN_THREADS", 4)
 ADMISSION_GLOBAL_SLOTS = _env_positive_int(
     "ADMISSION_GLOBAL_SLOTS", max(1, min(4, GUNICORN_THREADS - 1))
 )
+# Only the live gate needs a thread outside it: with admission disabled no
+# request enters the gate, but the staff health detail still snapshots it, so a
+# disabled cap at or above the pool must boot and render instead of 500ing.
 if ADMISSION_ENABLED and ADMISSION_GLOBAL_SLOTS >= GUNICORN_THREADS:
     raise ImproperlyConfigured(
         f"ADMISSION_GLOBAL_SLOTS ({ADMISSION_GLOBAL_SLOTS}) must be smaller than "
@@ -1386,8 +1389,10 @@ ADMISSION_RETRY_AFTER_SECONDS = max(1, _env_int("ADMISSION_RETRY_AFTER_SECONDS",
 # designed 10 s checkout/payment and 20 s webhook budgets.
 ADMISSION_MONEY_HOLD_MS = _env_positive_int("ADMISSION_MONEY_HOLD_MS", 30000)
 # Shed-first order is the inverse of the grant ranks in common.admission;
-# money has no class budget (protected), and the staff health detail has its
-# own one so admin or catalogue load cannot shed it.
+# money has no class budget (protected). The staff health detail keeps one
+# ordinary slot of its own (a one-slot budget) so admin or catalogue load
+# cannot shed it; the cost is one fewer concurrent ordinary request, and a
+# one-slot ordinary pool cannot split and shares with it.
 ADMISSION_CLASS_LIMITS = {
     "catalogue_search": 1,
     "catalogue_list": 2,

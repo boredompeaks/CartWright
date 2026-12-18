@@ -346,12 +346,11 @@ class PriorityTests(SimpleTestCase):
         controller = AdmissionController(
             global_limit=4,
             reserved=1,
-            class_limits={CATALOGUE_SEARCH: 1, CART: 1},
+            class_limits={CATALOGUE_SEARCH: 1},
             wait_seconds=2,
             max_waiters=4,
         )
         self.assertTrue(controller.acquire(CATALOGUE_SEARCH))
-        self.assertTrue(controller.acquire(CART))
 
         def waiter():
             if controller.acquire(CATALOGUE_SEARCH):
@@ -359,12 +358,13 @@ class PriorityTests(SimpleTestCase):
 
         thread = threading.Thread(target=waiter, daemon=True)
         thread.start()
-        # The search budget is full, so the waiter parks; entries 2 < 3.
+        # The search budget is full, so the waiter parks; general entries 1 < 2
+        # (the ordinary pool keeps one slot for the staff detail).
         self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 1))
 
-        # A second waiter would take the reserved thread: refused at once.
+        # A second waiter would take a reserved thread: refused at once.
         started = time.monotonic()
-        self.assertFalse(controller.acquire(CART))
+        self.assertFalse(controller.acquire(CATALOGUE_SEARCH))
         self.assertLess(time.monotonic() - started, 0.5)
         self.assertEqual(controller.snapshot()["waiters"], 1)
 
@@ -373,7 +373,6 @@ class PriorityTests(SimpleTestCase):
         controller.release(CATALOGUE_SEARCH)
         thread.join(5)
         self.assertFalse(thread.is_alive())
-        controller.release(CART)
         controller.release(MONEY)
 
     def test_waiters_are_capped_so_the_queue_is_bounded(self):
@@ -406,6 +405,69 @@ class PriorityTests(SimpleTestCase):
         controller.release(CATALOGUE_SEARCH)
         thread.join(5)
         self.assertFalse(thread.is_alive())
+
+
+class DiagnosticBudgetTests(SimpleTestCase):
+    """The staff detail's one-slot budget is a lane of its own."""
+
+    def test_catalogue_load_cannot_shed_the_staff_detail(self):
+        # PR364-r2: the detail reads the counters during a burst, so one
+        # ordinary slot is kept for it; catalogue traffic stops below it and
+        # the money reserve stays untouched.
+        controller = AdmissionController(
+            global_limit=3,
+            reserved=1,
+            class_limits={CATALOGUE_LIST: 2, HEALTH_DETAIL: 1},
+            wait_seconds=0,
+        )
+        catalogue = controller.acquire(CATALOGUE_LIST)
+        self.assertTrue(catalogue)
+        self.assertFalse(
+            controller.acquire(CATALOGUE_LIST), "catalogue took the detail's slot"
+        )
+        detail = controller.acquire(HEALTH_DETAIL)
+        self.assertTrue(detail, "catalogue load shed the staff detail")
+        self.assertFalse(controller.acquire(HEALTH_DETAIL), "detail budget is one")
+        money = controller.acquire(MONEY)
+        self.assertTrue(money, "the detail took the money reserve")
+        self.assertFalse(controller.acquire(MONEY))
+        self.assertEqual(controller.snapshot()["inflight"], 3)
+        for permit in (catalogue, detail, money):
+            controller.release(permit)
+        self.assertEqual(controller.snapshot()["inflight"], 0)
+
+        # The detail's own slot does not shrink the general lane.
+        detail_first = AdmissionController(global_limit=3, reserved=1, wait_seconds=0)
+        self.assertTrue(detail_first.acquire(HEALTH_DETAIL))
+        self.assertTrue(detail_first.acquire(CATALOGUE_LIST))
+
+        # Money is outside the ordinary pool: its slot does not count there.
+        money_first = AdmissionController(global_limit=3, reserved=1, wait_seconds=0)
+        self.assertTrue(money_first.acquire(MONEY))
+        self.assertTrue(money_first.acquire(CATALOGUE_LIST))
+        self.assertTrue(money_first.acquire(HEALTH_DETAIL))
+
+        # The detail never overflows the ordinary pool into the reserve.
+        wide = AdmissionController(
+            global_limit=3,
+            reserved=1,
+            class_limits={HEALTH_DETAIL: 2},
+            wait_seconds=0,
+        )
+        self.assertTrue(wide.acquire(CATALOGUE_LIST))
+        self.assertTrue(wide.acquire(HEALTH_DETAIL))
+        self.assertFalse(
+            wide.acquire(HEALTH_DETAIL), "detail overflowed the ordinary pool"
+        )
+
+        # A one-slot ordinary pool cannot be split: the detail shares it and
+        # is served as soon as the ordinary request returns.
+        one_slot = AdmissionController(global_limit=2, reserved=1, wait_seconds=0)
+        held = one_slot.acquire(CATALOGUE_LIST)
+        self.assertTrue(held)
+        self.assertFalse(one_slot.acquire(HEALTH_DETAIL))
+        one_slot.release(held)
+        self.assertTrue(one_slot.acquire(HEALTH_DETAIL))
 
 
 class ThreadBudgetTests(SimpleTestCase):
@@ -714,7 +776,7 @@ class GateBudgetTests(SimpleTestCase):
         self.assertEqual(outcome[0], False)
 
     def test_a_zero_class_limit_is_no_budget(self):
-        controller = AdmissionController(global_limit=2, class_limits={CART: 0})
+        controller = AdmissionController(global_limit=4, class_limits={CART: 0})
         self.assertEqual(controller.class_limits, {})
         self.assertTrue(controller.acquire(CART))
         self.assertTrue(controller.acquire(CART))
@@ -773,7 +835,8 @@ class GateBudgetTests(SimpleTestCase):
         controller = AdmissionController(
             global_limit=4, reserved=1, wait_seconds=0.01, max_waiters=4
         )
-        for _ in range(3):
+        # Two general slots: the ordinary pool keeps one for the staff detail.
+        for _ in range(2):
             self.assertTrue(controller.acquire(CART))
         self.assertFalse(controller.acquire(CART))
         self.assertFalse(controller.acquire(CART))
@@ -815,8 +878,8 @@ class GateBudgetTests(SimpleTestCase):
 
     def test_a_waiter_never_waits_past_its_deadline(self):
         controller = AdmissionController(
-            global_limit=2,
-            reserved=0,
+            global_limit=4,
+            reserved=1,
             class_limits={CART: 1},
             wait_seconds=1,
             max_waiters=1,
@@ -852,8 +915,8 @@ class GateBudgetTests(SimpleTestCase):
 
     def test_a_grant_at_the_wait_boundary_is_returned(self):
         controller = AdmissionController(
-            global_limit=2,
-            reserved=0,
+            global_limit=4,
+            reserved=1,
             class_limits={CART: 1},
             wait_seconds=0.01,
             max_waiters=1,
@@ -1078,7 +1141,44 @@ class SettingsWiringTests(SimpleTestCase):
         self.assertIn("ADMISSION_GLOBAL_SLOTS", result.stderr)
         self.assertIn("GUNICORN_THREADS", result.stderr)
 
+    def test_disabled_admission_boots_and_snapshots_at_the_thread_cap(self):
+        # PR364-r2: turning admission off must not leave a config that boots
+        # and then raises in admission_snapshot() (staff health), so the
+        # serving-thread bound only guards the live gate. Covers the reported
+        # 4/4 combination and the one-thread pool from the review example.
+        backend_dir = Path(__file__).resolve().parents[1]
+        cases = (
+            ({"ADMISSION_GLOBAL_SLOTS": "4", "GUNICORN_THREADS": "4"}, "4"),
+            ({"ADMISSION_GLOBAL_SLOTS": "1", "GUNICORN_THREADS": "1"}, "1"),
+        )
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides):
+                env = {
+                    **os.environ,
+                    "ADMISSION_ENABLED": "false",
+                    "DJANGO_DEBUG": "true",
+                    "DJANGO_SETTINGS_MODULE": "config.settings",
+                    **overrides,
+                }
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import django; django.setup(); "
+                        "from common.admission import admission_snapshot; "
+                        "print(admission_snapshot()['global_limit'])",
+                    ],
+                    cwd=backend_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected)
+
     @override_settings(
+        ADMISSION_ENABLED=True,
         GUNICORN_THREADS=8,
         ADMISSION_GLOBAL_SLOTS=6,
         ADMISSION_RESERVED_SLOTS=2,

@@ -685,6 +685,26 @@ class StaffHealthEndpointTests(ApiTestCase):
         self.assertEqual(set(admission["rejected"]), set(CLASSES))
         self.assertIsInstance(admission["inflight"], int)
 
+    def test_admission_counters_render_with_admission_disabled_at_the_thread_cap(self):
+        # PR364-r2: the off switch must not 500 staff health when the cap
+        # equals the thread pool; the snapshot is still served.
+        from common.admission import reset_admission_controller
+
+        client = self.fresh_client()
+        client.force_authenticate(self._role_user("disabled-reader", ROLE_FINANCE))
+        reset_admission_controller()
+        try:
+            with override_settings(
+                ADMISSION_ENABLED=False,
+                ADMISSION_GLOBAL_SLOTS=4,
+                GUNICORN_THREADS=4,
+            ):
+                res = client.get(self.URL)
+        finally:
+            reset_admission_controller()
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["admission"]["global_limit"], 4)
+
     def test_health_counts_pending_orders_and_carts(self):
         from cart.models import Cart
 
