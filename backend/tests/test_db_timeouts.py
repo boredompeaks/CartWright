@@ -180,6 +180,33 @@ class TimeoutPolicyTests(SimpleTestCase):
         self.assertNotIn("Worker", merged)
         self.assertEqual(option_settings(merged)["lock_timeout"], "0")
 
+    def test_an_apostrophe_in_a_value_is_data_not_a_quote(self):
+        from common.db_timeouts import merge_session_options
+
+        # The server groups only backslash escapes; an apostrophe inside a
+        # value must not swallow the options that follow it.
+        parsed = option_settings(
+            merge_session_options(
+                "-c application_name=O'Reilly -c statement_timeout=0", ""
+            )
+        )
+        self.assertEqual(parsed["application_name"], "O'Reilly")
+        self.assertEqual(parsed["statement_timeout"], "0")
+
+    def test_an_apostrophe_does_not_break_url_over_pgoptions(self):
+        from common.db_timeouts import merge_session_options
+
+        parsed = option_settings(
+            merge_session_options(
+                "-c application_name=O'Reilly -c lock_timeout=500",
+                "-c lock_timeout=0",
+            )
+        )
+        # The URL pair is the deployment's value even when its neighbour
+        # carries an apostrophe; PGOPTIONS must not win by being appended.
+        self.assertEqual(parsed.get("lock_timeout"), "500")
+        self.assertEqual(parsed["application_name"], "O'Reilly")
+
     def test_escaped_pgoptions_values_survive_without_a_url_pin(self):
         from common.db_timeouts import merge_session_options
 
@@ -503,6 +530,38 @@ class DatabaseTimeoutMiddlewareLiveTests(TransactionTestCase):
         with psycopg.connect(**params) as other:
             shown = other.execute("SHOW application_name").fetchone()[0]
         self.assertEqual(shown, "Cartwright Worker")
+
+    def test_an_apostrophe_value_keeps_the_explicit_timeout(self):
+        import psycopg
+
+        from common.db_timeouts import merge_session_options
+
+        merged = merge_session_options(
+            "-c application_name=O'Reilly -c statement_timeout=0", ""
+        )
+        params = connection.get_connection_params()
+        params["options"] = merged
+        with psycopg.connect(**params) as other:
+            name = other.execute("SHOW application_name").fetchone()[0]
+            statement = other.execute("SHOW statement_timeout").fetchone()[0]
+        self.assertEqual(name, "O'Reilly")
+        # The default must not be appended over the explicit zero.
+        self.assertEqual(statement, "0")
+
+    def test_an_apostrophe_value_keeps_url_over_pgoptions(self):
+        import psycopg
+
+        from common.db_timeouts import merge_session_options
+
+        merged = merge_session_options(
+            "-c application_name=O'Reilly -c lock_timeout=500",
+            "-c lock_timeout=0",
+        )
+        params = connection.get_connection_params()
+        params["options"] = merged
+        with psycopg.connect(**params) as other:
+            lock = other.execute("SHOW lock_timeout").fetchone()[0]
+        self.assertEqual(lock, "500ms")
 
     def test_dead_pooled_connection_is_replaced_and_the_request_served(self):
         import psycopg

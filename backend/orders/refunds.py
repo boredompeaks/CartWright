@@ -226,6 +226,10 @@ class _Reservation:
     replayed: bool
     # task: PR193-delta2 -- worker claim token; None on the sync path (ungated).
     claim_token: str | None = None
+    # task: PR356-r3 -- the provider already issued this row's money under
+    # its gateway id (the settle-timeout marker): the retry only settles it,
+    # so it must never resize the amount or refuse it for local balance.
+    issued_at_gateway: bool = False
 
 
 # The refund FSM (#167/#168/#183): every status write goes through
@@ -1570,17 +1574,26 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
         # top this attempt back up. An intent reserved while a paired echo was
         # live is still sized by Order.refundable_remaining (models.py:698),
         # which does not pair; this path only clamps down, never grows.
+        # task: PR356-r3 -- a row already carrying the provider id was issued
+        # at the gateway on an earlier attempt (the settle-timeout marker):
+        # its amount is what the provider paid, so the retry must never
+        # re-derive or resize it from a balance another refund shrank. This
+        # admission only re-claims the row and finishes the settlement.
+        issued = row.gateway_refund_id is not None
         available = (
             quantize_money(order.total_amount) - Refund.refunded_total(order) - others
         )
-        if available <= Decimal("0.00"):
-            raise RefundRefused("Order has no refundable balance left")
-        if quantize_money(row.amount) > available:
-            # Re-admission resize: settle what is actually left, never stale.
-            row.amount = available
-            row.kind = Refund.Kind.FULL
-            row.reserved_until = lease_until
-            row.save(update_fields=["amount", "kind", "reserved_until", "updated_at"])
+        if not issued:
+            if available <= Decimal("0.00"):
+                raise RefundRefused("Order has no refundable balance left")
+            if quantize_money(row.amount) > available:
+                # Re-admission resize: settle what is actually left, never stale.
+                row.amount = available
+                row.kind = Refund.Kind.FULL
+                row.reserved_until = lease_until
+                row.save(
+                    update_fields=["amount", "kind", "reserved_until", "updated_at"]
+                )
         row.claim_token = token
         row.reserved_until = lease_until
     return _execute_reservation(
@@ -1590,6 +1603,7 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
             remaining=available,
             replayed=False,
             claim_token=token,
+            issued_at_gateway=issued,
         ),
         request,
         source=source,
@@ -1820,7 +1834,16 @@ def _settle_refund(
                 - Refund.refunded_total(order)
                 - reserved_others
             )
-        if is_pending and quantize_money(amount) > available:
+        # task: PR356-r3 -- a row already issued at the gateway under this
+        # provider id moved exactly ``amount``: an over-total local balance
+        # cannot un-move it, so it is settled and the post-settle total check
+        # below stays loud. Failing it here would leave provider-paid money
+        # unrecorded.
+        if (
+            is_pending
+            and not reservation.issued_at_gateway
+            and quantize_money(amount) > available
+        ):
             overdrawn = _transition_refund(
                 refund,
                 Refund.Status.FAILED,

@@ -46,19 +46,40 @@ SQLSTATE_QUERY_CANCELED = "57014"
 SQLSTATE_LOCK_NOT_AVAILABLE = "55P03"
 
 
+def _matching_quote(options_string, start, quote):
+    """Index of the quote closing the run opened at ``start``, or None."""
+    escaped = False
+    for index in range(start + 1, len(options_string)):
+        char = options_string[index]
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif char == quote:
+            return index
+    return None
+
+
 def _option_tokens(options_string):
-    """Split a libpq options string into tokens, shell-like.
+    """Split a libpq options string into tokens.
 
     Whitespace separates options, but a backslash escape or a quoted run
     keeps a value with spaces together -- ``PGOPTIONS`` commonly carries
     ``-c application_name=Cartwright\\ Worker`` -- and the raw spelling is
     preserved: the server, not this parser, interprets the escapes.
+
+    The server's startup parser gives quotes no grouping power at all (only
+    backslash escapes group; an apostrophe in ``O'Reilly`` is data), so a
+    quote only opens a run when it is at the start of a value and something
+    actually closes it. Grouping is a best-effort for dropping an overridden
+    pair whole, never a reason to swallow the options that follow it.
     """
+    options_string = options_string or ""
     tokens = []
     current = []
     quote = None
     escaped = False
-    for char in options_string or "":
+    for index, char in enumerate(options_string):
         if escaped:
             current.append(char)
             escaped = False
@@ -70,8 +91,11 @@ def _option_tokens(options_string):
             if char == quote:
                 quote = None
         elif char in ("'", '"'):
+            if (not current or current[-1] == "=") and _matching_quote(
+                options_string, index, char
+            ) is not None:
+                quote = char
             current.append(char)
-            quote = char
         elif char.isspace():
             if current:
                 tokens.append("".join(current))
@@ -90,7 +114,7 @@ def _option_pairs(tokens):
     ``-cname=value`` (one). The value is returned verbatim, so an escaped or
     quoted space stays part of it.
     """
-    pairs = []
+    pairs: list[tuple[str, str, tuple[int, ...]]] = []
     index = 0
     while index < len(tokens):
         token = tokens[index]

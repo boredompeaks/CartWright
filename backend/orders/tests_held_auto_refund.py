@@ -1497,6 +1497,50 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(refund.status, Refund.Status.PROCESSED)
         self.assertEqual(len(CountingAdapter.create_calls()), 1)
 
+    def test_a_retry_after_the_marker_never_resizes_the_issued_amount(self):
+        # task: PR356-r3 -- the marker pins what the gateway issued. A
+        # refund booked between the settle timeout and the retry must not
+        # shrink the amount the provider actually paid.
+        from django.db import OperationalError
+
+        from orders import refunds
+
+        order, _client_mock = self._stock_held_via_verify(flag=False)
+        with override_settings(
+            PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
+            PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER,
+        ):
+            with self._capture_enqueue():
+                auto_refund_held_capture(_event(order.pk))
+            refund = Refund.objects.get(order=order)
+
+            def timeout_once(*args, **kwargs):
+                raise OperationalError("canceling statement due to statement timeout")
+
+            with patch.object(refunds, "_settle_refund", timeout_once):
+                with self.assertRaises(OperationalError):
+                    execute_reserved_refund(
+                        SimpleNamespace(user=None), refund_id=refund.pk
+                    )
+            refund.refresh_from_db()
+            self.assertEqual(refund.gateway_refund_id, "rfnd_COUNT1")
+            # A delayed webhook books an unrelated refund before the retry:
+            # the provider already paid rfnd_COUNT1 for the full amount.
+            Refund.objects.create(
+                order=order,
+                amount=Decimal("200.00"),
+                reason="dashboard refund recorded late",
+                kind=Refund.Kind.PARTIAL,
+                status=Refund.Status.PROCESSED,
+            )
+            execute_reserved_refund(SimpleNamespace(user=None), refund_id=refund.pk)
+        refund.refresh_from_db()
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        # The ledger records what the provider paid, never a resized amount.
+        self.assertEqual(refund.amount, Decimal("1200.50"))
+        self.assertEqual(refund.gateway_refund_id, "rfnd_COUNT1")
+        self.assertEqual(len(CountingAdapter.create_calls()), 1)
+
     def test_auto_refunded_held_cannot_be_confirmed_but_can_be_cancelled(self):
         order, _client_mock = self._stock_held_via_verify(flag=True)
         self._drain(order.pk)
