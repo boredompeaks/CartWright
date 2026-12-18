@@ -897,3 +897,38 @@ class GuestSessionSaveLockTests(TransactionTestCase):
             "/api/orders/guest/", **{TOKEN_HEADER: order.guest_token}
         )
         self.assertEqual(detail.status_code, 200, detail.data)
+
+
+@tag("orders")
+class GuestCheckoutLostResponseTests(GuestCheckoutTestBase):
+    def test_a_keyed_replay_after_a_lost_201_still_returns_the_guest_token(self):
+        # A post-commit serializer timeout turns the committed 201 into a 503;
+        # the order's token is the guest's only credential, so the same-key
+        # replay must return it to the proven session instead of a bare 200.
+        from django.db import OperationalError
+
+        from orders.views import checkout as checkout_views
+
+        class FakeQueryTimeout(OperationalError):
+            sqlstate = "57014"
+
+        def boom(*args, **kwargs):
+            raise FakeQueryTimeout("canceling statement due to statement timeout")
+
+        key = "guest-lost-201"
+        with mock.patch.object(checkout_views, "OrderSerializer", side_effect=boom):
+            lost = self.guest_post(idempotency_key=key, guest_email=GUEST_EMAIL)
+        self.assertEqual(lost.status_code, 503, lost.content[:300])
+        order = Order.objects.get()
+        self.assertTrue(order.guest_token)
+
+        replay = self.guest_post(idempotency_key=key, guest_email=GUEST_EMAIL)
+        self.assertEqual(replay.status_code, 200, replay.content[:300])
+        self.assertIn("guest_token", replay.data)
+        self.assertEqual(replay.data["guest_token"], order.guest_token)
+        # The recovered token is the credential the lost 201 would have shown.
+        detail = self.guest.get(
+            "/api/orders/guest/", **{TOKEN_HEADER: replay.data["guest_token"]}
+        )
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertEqual(detail.data["id"], order.id)

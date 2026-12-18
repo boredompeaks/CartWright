@@ -405,6 +405,37 @@ def run_refund_booked_hooks(order):
         hook(order)
 
 
+def _claim_issued_marker(refund):
+    """task: PR356-r4 -- CAS-claim a settle-timeout marker for a retry, or None.
+
+    A PENDING row carrying a gateway id was already issued at the provider:
+    its local settle failed and the settle handler released the claim (the
+    marker). Any retry may finish that settlement - never call the gateway
+    again - but only one at a time, so it takes the same claim the worker
+    entry does. A live claim stays a refusal: it is honest and recoverable
+    when that holder settles or its lease lapses.
+    """
+    if refund.gateway_refund_id is None or refund.claim_token is not None:
+        return None
+    now = timezone.now()
+    token = uuid.uuid4().hex
+    lease_until = max(
+        refund.reserved_until or now,
+        now + timedelta(seconds=2 * settings.RAZORPAY_TIMEOUT + 60),
+    )
+    claimed = Refund.objects.filter(
+        pk=refund.pk,
+        status=Refund.Status.PENDING,
+        gateway_refund_id__isnull=False,
+        claim_token__isnull=True,
+    ).update(claim_token=token, reserved_until=lease_until, updated_at=now)
+    if claimed != 1:
+        return None
+    refund.claim_token = token
+    refund.reserved_until = lease_until
+    return token
+
+
 def reserve_refund(
     request,
     *,
@@ -495,9 +526,29 @@ def reserve_refund(
                         replayed=True,
                     )
                 if reservation.status == Refund.Status.PENDING:
-                    raise RefundRefused(
-                        "A refund with this idempotency key is already in progress",
-                        code="conflict",
+                    if amount is not None:
+                        explicit_amount = _parse_amount(amount, order.currency)
+                        if explicit_amount != quantize_money(reservation.amount):
+                            raise RefundRefused(
+                                "Idempotency-Key was used with a different amount",
+                                code="conflict",
+                            )
+                    claim_token = _claim_issued_marker(reservation)
+                    if claim_token is None:
+                        raise RefundRefused(
+                            "A refund with this idempotency key is already in progress",
+                            code="conflict",
+                        )
+                    # The provider already issued this money under the marker
+                    # id: the retry only finishes the settlement, so it is
+                    # never resized or refused for local balance.
+                    return _Reservation(
+                        refund=reservation,
+                        order=order,
+                        remaining=order.refundable_remaining,
+                        replayed=False,
+                        claim_token=claim_token,
+                        issued_at_gateway=True,
                     )
                 if reservation.status == Refund.Status.FAILED and amount is not None:
                     # Retry in place: the unique index owns this key, so a
@@ -1151,9 +1202,17 @@ def _execute_reservation(reservation, request, *, source, on_settled):
     # of treating the row as an untouched reservation. The conditional update
     # also refuses the call when another writer already settled or swept the
     # row: the reservation is no longer this attempt's to spend.
-    attempted = Refund.objects.filter(
-        pk=refund.pk, status=Refund.Status.PENDING
-    ).update(gateway_attempted_at=timezone.now(), reconciled_absent_at=None)
+    try:
+        attempted = Refund.objects.filter(
+            pk=refund.pk, status=Refund.Status.PENDING
+        ).update(gateway_attempted_at=timezone.now(), reconciled_absent_at=None)
+    except DatabaseError:
+        # task: PR356-r4 -- the claim committed but nothing reached the
+        # provider: release this attempt's claim so a retry re-claims and
+        # issues the refund instead of silently no-oping until the lease
+        # lapses. A claim another writer owns is untouched (CAS).
+        _release_claim(refund, reservation.claim_token)
+        raise
     if attempted != 1:
         raise RefundRefused(
             "The refund reservation is no longer PENDING; the gateway was not called",
@@ -1387,6 +1446,31 @@ def _mark_settle_pending(refund, gateway_refund_id, claim_token):
             gateway_refund_id,
         )
     return updated == 1
+
+
+def _release_claim(refund, claim_token):
+    """task: PR356-r4 -- best-effort CAS release of a claim that never called out.
+
+    Called when the attempt-evidence write itself failed: the provider was not
+    called, so leaving the row claimed would turn every retry into a silent
+    no-op until the lease lapses. The CAS keeps another writer's claim intact;
+    a failure here leaves the lease+sweep owning the row, as for any dead claim.
+    """
+    if claim_token is None:
+        return False
+    try:
+        with transaction.atomic():
+            released = Refund.objects.filter(
+                pk=refund.pk, claim_token=claim_token
+            ).update(claim_token=None, updated_at=timezone.now())
+    except DatabaseError:
+        logger.exception(
+            "Refund %s: could not release the claim after a failed attempt "
+            "evidence write; the lease+sweep owns it.",
+            refund.pk,
+        )
+        return False
+    return released == 1
 
 
 def issue_refund(

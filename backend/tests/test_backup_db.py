@@ -6,6 +6,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import unittest
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -14,7 +15,8 @@ from unittest.mock import MagicMock, patch
 
 from django import db
 from django.core.management import CommandError, call_command
-from django.test import SimpleTestCase, tag
+from django.db import OperationalError, connection
+from django.test import SimpleTestCase, TransactionTestCase, tag
 
 from ops.management.commands import backup_db as backup_module
 from ops.management.commands.backup_db import (
@@ -1384,8 +1386,14 @@ class HelperTests(SimpleTestCase):
             cursor.execute.call_args_list[1].args[0],
             "SET LOCAL idle_in_transaction_session_timeout = 0",
         )
+        # The manifest count reads on this transaction under the request
+        # statement cap, so the snapshot lifts it like the idle timeout.
         self.assertEqual(
             cursor.execute.call_args_list[2].args[0],
+            "SET LOCAL statement_timeout = 0",
+        )
+        self.assertEqual(
+            cursor.execute.call_args_list[3].args[0],
             "SELECT pg_export_snapshot()",
         )
 
@@ -1422,3 +1430,27 @@ class HelperTests(SimpleTestCase):
             self.assertEqual(backup_module.env_int("BACKUP_RETENTION", DEFAULT_KEEP), 7)
         with patch.dict(os.environ, {"BACKUP_RETENTION": " 3 "}):
             self.assertEqual(backup_module.env_int("BACKUP_RETENTION", DEFAULT_KEEP), 3)
+
+
+@tag("ops")
+@unittest.skipUnless(
+    connection.vendor == "postgresql", "statement_timeout is a Postgres behaviour"
+)
+class PgSnapshotStatementTimeoutTests(TransactionTestCase):
+    def test_a_slow_read_inside_the_snapshot_is_not_cancelled_by_the_global_cap(self):
+        # The manifest count runs on the snapshot transaction under the
+        # request statement cap; a backup of a big database must not be
+        # cancelled by it (the same reason the idle timeout is lifted).
+        with connection.cursor() as cursor:
+            cursor.execute("SET statement_timeout = 50")
+        try:
+            with backup_module.artifact.pg_snapshot("default") as (_, cursor):
+                try:
+                    cursor.execute("SELECT pg_sleep(0.25)")
+                except OperationalError:
+                    self.fail(
+                        "statement_timeout cancelled a read inside the backup snapshot"
+                    )
+        finally:
+            with connection.cursor() as cursor:
+                cursor.execute("RESET statement_timeout")

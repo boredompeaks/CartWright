@@ -571,6 +571,11 @@ def pg_snapshot(alias):
             # pg_dump can run for minutes with no SQL on this transaction; the
             # idle-in-transaction leak catcher must not kill the backup.
             cursor.execute("SET LOCAL idle_in_transaction_session_timeout = 0")
+            # task: PR356-r4 -- the manifest count reads on this same
+            # transaction, and a big database can take longer than the request
+            # statement cap: a backup read must not be cancelled by a web
+            # timeout.
+            cursor.execute("SET LOCAL statement_timeout = 0")
             cursor.execute("SELECT pg_export_snapshot()")
             row = cursor.fetchone()
             if not row or not row[0]:

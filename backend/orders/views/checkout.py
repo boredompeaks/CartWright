@@ -246,7 +246,9 @@ def _guest_lookup_miss():
 
 def _checkout_response(order, status_code, include_guest_token=False):
     """The checkout body. The guest credential is disclosed only when the
-    minting 201 opts in; every collapse/replay answer omits it."""
+    caller opts in: the minting 201, and a keyed replay whose guest proof
+    already passed (the lost-201 retry). Every other collapse/replay answer
+    omits it."""
     context = {"include_guest_token": True} if include_guest_token else {}
     return Response(OrderSerializer(order, context=context).data, status=status_code)
 
@@ -1282,7 +1284,14 @@ def _replay_by_key(
             replay.id,  # task: T-20261118-009: order pk, not customer name
         )
 
-        return _checkout_response(replay, status.HTTP_200_OK)
+        # task: PR356-r4 -- the replay may be answering a client whose 201
+        # was lost to a post-commit failure (the order committed and its
+        # token is the only credential for it). The guest proof above is the same bar the
+        # keyless collapse uses, so a proven guest gets its token back here;
+        # account replays carry no guest token at all.
+        return _checkout_response(
+            replay, status.HTTP_200_OK, include_guest_token=user is None
+        )
 
     if user is None:
         # F6b: conversion clears the guest identity (guest_email/guest_token)
