@@ -123,11 +123,12 @@ class OrderSerializer(serializers.ModelSerializer):
     """The order read projection: the sequential ``id`` stays the internal key
     while ``order_number`` is the customer-facing reference.
 
-    The guest token is a field only so the checkout 201 (and its keyed replay
-    to a proven guest, where the 201 may have been lost) and the claim-code
+    The guest token is a field only so the checkout 201 and the claim-code
     claim response (#82) can opt in through ``context["include_guest_token"]``
-    — the enumerated disclosure sites; every default-context read pops it, so
-    a list, detail or admin representation never discloses the credential.
+    — the two enumerated disclosure sites; a keyed replay never discloses it
+    (SC-3.6 recovers a lost 201 through the emailed claim code instead), and
+    every default-context read pops it, so a list, detail or admin
+    representation never discloses the credential.
     """
 
     # task: T-20261120-006

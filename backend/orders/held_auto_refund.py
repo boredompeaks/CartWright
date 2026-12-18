@@ -87,11 +87,16 @@ def _reserve_held_intent(order_pk, gateway_payment_id):
             _reconcile_recorded_refunds(order, gateway_payment_id)
             # Nested: joins this transaction, and the order row is already
             # ours, so the balance read sees the reconcile's committed work.
+            # task: PR356-r5 -- enqueue-only: never claim a settle-timeout
+            # marker here. This caller only enqueues the worker, so a claim it
+            # took would be discarded and the worker would refuse the row
+            # (the paid refund stranded). Unclaimed, the worker settles it.
             return reserve_refund(
                 SimpleNamespace(user=None),
                 order_id=order_pk,
                 reason=REASON,
                 idempotency_key=_key(order_pk, gateway_payment_id),
+                claim_issued=False,
             )
 
     try:

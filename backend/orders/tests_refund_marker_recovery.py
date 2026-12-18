@@ -1,10 +1,14 @@
-"""PR356-r4: recovery of a refund attempt after the claim commit.
+"""PR356-r4/r5: recovery of a refund attempt after the claim commit.
 
 Two shapes the r4 audit found left a committed claim stuck:
 * the attempt-evidence UPDATE timed out after the claim committed, so the
   retry saw a live claim and returned success with no refund;
 * the settle-timeout marker (provider id on a PENDING row) was consumable
   only by the worker entry, so a same-key operator retry got 409.
+
+r5 adds the two conformance pins around that marker: a changed reason is a
+fingerprint conflict (SC-3.7), and the enqueue-only held path never claims it
+because it cannot hand the claim to the worker.
 """
 
 from decimal import Decimal
@@ -56,11 +60,12 @@ class RefundMarkerRecoveryTests(TransactionTestCase):
         )
         self.key = f"held-capture-{self.order.pk}-pay_TEST9"
 
-    def _reserve(self):
+    def _reserve(self, reason="damaged item"):
         return reserve_refund(
             REQUEST,
             order_id=self.order.pk,
             amount=Decimal("1200.50"),
+            reason=reason,
             idempotency_key=self.key,
         ).refund
 
@@ -119,7 +124,10 @@ class RefundMarkerRecoveryTests(TransactionTestCase):
                     REQUEST,
                     order_id=self.order.pk,
                     amount=Decimal("1200.50"),
-                    reason="marker retry",
+                    # Same fingerprint (amount, reason): the retry finishes the
+                    # settlement the marker records. Surrounding whitespace is
+                    # not a fingerprint change (issue_refund strips).
+                    reason="  damaged item  ",
                     idempotency_key=self.key,
                 )
             except RefundRefused as exc:
@@ -134,6 +142,47 @@ class RefundMarkerRecoveryTests(TransactionTestCase):
         self.assertEqual(receipt.refund.pk, refund.pk)
         self.assertEqual(len(CountingAdapter.create_calls()), 1)
 
+    def test_a_same_key_retry_with_a_changed_reason_is_a_fingerprint_conflict(
+        self,
+    ):
+        # task: PR356-r5 -- SC-3.7 fingerprints a refund key on
+        # (amount, reason, line allocation). A settlement timeout must not turn
+        # a different operator request into a success for the original one.
+        refund = self._reserve(reason="damaged item")
+        self._mark(refund)
+
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            with self.assertRaises(RefundRefused) as caught:
+                issue_refund(
+                    REQUEST,
+                    order_id=self.order.pk,
+                    amount=Decimal("1200.50"),
+                    reason="duplicate charge",
+                    idempotency_key=self.key,
+                )
+            self.assertEqual(caught.exception.code, "conflict")
+            self.assertIn("different reason", caught.exception.message)
+            # Nothing moved and nothing was settled under the changed request:
+            # the marker is still there for the matching retry.
+            refund.refresh_from_db()
+            self.assertEqual(refund.status, Refund.Status.PENDING)
+            self.assertEqual(refund.gateway_refund_id, "rfnd_COUNT1")
+            self.assertIsNone(refund.claim_token)
+            self.assertEqual(refund.reason, "damaged item")
+            self.assertEqual(len(CountingAdapter.create_calls()), 1)
+
+            receipt = issue_refund(
+                REQUEST,
+                order_id=self.order.pk,
+                amount=Decimal("1200.50"),
+                reason="damaged item",
+                idempotency_key=self.key,
+            )
+        refund.refresh_from_db()
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(receipt.refund.pk, refund.pk)
+        self.assertEqual(len(CountingAdapter.create_calls()), 1)
+
     def test_a_live_claim_on_the_marker_is_still_an_honest_conflict(self):
         refund = self._reserve()
         self._mark(refund)
@@ -144,7 +193,38 @@ class RefundMarkerRecoveryTests(TransactionTestCase):
                 REQUEST,
                 order_id=self.order.pk,
                 amount=Decimal("1200.50"),
-                reason="marker retry",
+                reason="damaged item",
                 idempotency_key=self.key,
             )
         self.assertEqual(caught.exception.code, "conflict")
+
+    def test_the_enqueue_only_held_path_never_claims_the_marker(self):
+        # task: PR356-r5 -- the held hook/heal reserves DB-only and enqueues
+        # the worker; it cannot transfer a claim, so it must not take one. A
+        # claim taken here is discarded, the worker then refuses the row, and
+        # the paid refund waits for lease expiry or reconciliation.
+        from orders.held_auto_refund import _reserve_held_intent
+        from orders.held_refund_worker import REASON, execute_held_capture_refund
+
+        refund = reserve_refund(
+            REQUEST,
+            order_id=self.order.pk,
+            amount=Decimal("1200.50"),
+            reason=REASON,
+            idempotency_key=self.key,
+        ).refund
+        self._mark(refund)
+
+        reservation = _reserve_held_intent(self.order.pk, "pay_TEST9")
+        self.assertFalse(reservation.replayed)
+        refund.refresh_from_db()
+        # Base: the enqueue-only reserve claims and discards the marker.
+        self.assertIsNone(refund.claim_token)
+
+        with override_settings(PAYMENT_PROVIDER_ADAPTER=COUNTING_ADAPTER):
+            execute_held_capture_refund(self.order.pk, "pay_TEST9")
+
+        refund.refresh_from_db()
+        self.assertEqual(refund.status, Refund.Status.PROCESSED)
+        self.assertEqual(refund.gateway_refund_id, "rfnd_COUNT1")
+        self.assertEqual(len(CountingAdapter.create_calls()), 1)

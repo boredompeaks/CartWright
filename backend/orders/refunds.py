@@ -405,6 +405,19 @@ def run_refund_booked_hooks(order):
         hook(order)
 
 
+def _fingerprint_reason(reason):
+    """The reason component of a refund's idempotency fingerprint.
+
+    task: PR356-r5 -- SC-3.7 names the fingerprint ``(amount, reason, line
+    allocation)``. No line allocation exists on this write path (neither the
+    ``Refund`` row nor the refund seam carries one), so amount + reason is
+    the comparable fingerprint. ``issue_refund`` strips the reason it stores,
+    so stripping both sides compares like with like without folding two
+    genuinely different operator explanations together.
+    """
+    return (reason or "").strip()
+
+
 def _claim_issued_marker(refund):
     """task: PR356-r4 -- CAS-claim a settle-timeout marker for a retry, or None.
 
@@ -444,6 +457,7 @@ def reserve_refund(
     reason="",
     idempotency_key=None,
     expired_reopen_verified=False,
+    claim_issued=True,
 ):
     """Reserve refundable balance for one gateway attempt.
 
@@ -461,6 +475,14 @@ def reserve_refund(
       treated the same way on purpose: this writer never resurrects a
       reservation whose provider outcome is unknown, and a dying process
       settles it as FAILED; a lapsed row then stays forensic only;
+      a PENDING row carrying a provider id (the settle-timeout marker)
+      is different: the money already moved, so a same-fingerprint retry
+      may finish the settlement. Its fingerprint is
+      ``(amount, reason)`` -- line allocation does not exist on this
+      write path -- and a changed reason is a conflict, never a
+      settlement of the original. ``claim_issued=False`` is for
+      enqueue-only callers: they return the marker unclaimed instead of
+      taking an execution claim they cannot hand to the worker;
     * FAILED -> the SAME row is retried in place (the unique index forbids a
       second row with that key). An explicit amount must equal the stored
       amount; otherwise the stored amount is reused. The reset is part of
@@ -532,6 +554,35 @@ def reserve_refund(
                             raise RefundRefused(
                                 "Idempotency-Key was used with a different amount",
                                 code="conflict",
+                            )
+                    if reservation.gateway_refund_id is not None:
+                        # task: PR356-r5 -- SC-3.7 fingerprints a refund key on
+                        # (amount, reason, line allocation). This write path has
+                        # no line allocation (neither the row nor the seam
+                        # carries one), and the amount was just checked, so the
+                        # reason is the remaining component. A retry that only
+                        # reuses the key is not the original request: settling
+                        # the marker under different operator words would
+                        # report success for something that was never asked.
+                        if _fingerprint_reason(
+                            reservation.reason
+                        ) != _fingerprint_reason(reason):
+                            raise RefundRefused(
+                                "Idempotency-Key was used with a different reason",
+                                code="conflict",
+                            )
+                        if not claim_issued:
+                            # task: PR356-r5 -- enqueue-only caller: it hands
+                            # the work to the worker and cannot transfer a
+                            # claim, so it must not take one. Unclaimed, the
+                            # worker entry claims the marker and settles the
+                            # provider-issued money exactly once.
+                            return _Reservation(
+                                refund=reservation,
+                                order=order,
+                                remaining=order.refundable_remaining,
+                                replayed=False,
+                                issued_at_gateway=True,
                             )
                     claim_token = _claim_issued_marker(reservation)
                     if claim_token is None:
