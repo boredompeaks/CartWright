@@ -13,7 +13,7 @@ from common.notifications import _CHANNELS, registered_notification_handlers
 
 
 @register()
-def _notification_registry_check(app_configs, **kwargs):
+def _notification_registry_check(app_configs: object, **kwargs: object) -> list[Error]:
     """Every registered template is loadable; every declared channel conforms."""
     errors = []
     for entry in registered_notification_handlers():
