@@ -676,6 +676,7 @@ class StaffHealthEndpointTests(ApiTestCase):
                 "inflight",
                 "waiters",
                 "max_waiters",
+                "expired",
                 "by_class",
                 "rejected",
             },

@@ -1352,9 +1352,25 @@ REST_FRAMEWORK = {
 # otherwise be shed by the production budgets. tests/test_admission_control.py
 # pins the mechanism and the defaults directly.
 ADMISSION_ENABLED = _env_bool("ADMISSION_ENABLED", not _is_test_run())
-ADMISSION_GLOBAL_SLOTS = _env_positive_int("ADMISSION_GLOBAL_SLOTS", 4)
-# Kept free for the protected class (money).
-ADMISSION_RESERVED_SLOTS = _env_int("ADMISSION_RESERVED_SLOTS", 1)
+# The web pool is gunicorn gthread with GUNICORN_THREADS per worker
+# (scripts/gunicorn-web.sh); the gate must never fill every thread or excess
+# requests queue in gunicorn instead of being shed, and health waits behind
+# them. One thread always stays outside the gate.
+GUNICORN_THREADS = _env_positive_int("GUNICORN_THREADS", 4)
+ADMISSION_GLOBAL_SLOTS = _env_positive_int(
+    "ADMISSION_GLOBAL_SLOTS", max(1, min(4, GUNICORN_THREADS - 1))
+)
+if ADMISSION_ENABLED and ADMISSION_GLOBAL_SLOTS >= GUNICORN_THREADS:
+    raise ImproperlyConfigured(
+        f"ADMISSION_GLOBAL_SLOTS ({ADMISSION_GLOBAL_SLOTS}) must be smaller than "
+        f"GUNICORN_THREADS ({GUNICORN_THREADS}); with no thread outside the gate "
+        "excess requests queue in gunicorn instead of being shed and health "
+        "cannot run. Lower ADMISSION_GLOBAL_SLOTS or raise GUNICORN_THREADS."
+    )
+# Kept free for the protected class (money); a one-slot deployment has none.
+ADMISSION_RESERVED_SLOTS = _env_int(
+    "ADMISSION_RESERVED_SLOTS", min(1, ADMISSION_GLOBAL_SLOTS - 1)
+)
 if ADMISSION_RESERVED_SLOTS >= ADMISSION_GLOBAL_SLOTS:
     raise ImproperlyConfigured(
         f"ADMISSION_RESERVED_SLOTS ({ADMISSION_RESERVED_SLOTS}) must be smaller "
@@ -1364,8 +1380,14 @@ if ADMISSION_RESERVED_SLOTS >= ADMISSION_GLOBAL_SLOTS:
 ADMISSION_WAIT_MS = _env_int("ADMISSION_WAIT_MS", 50)
 ADMISSION_PROTECTED_WAIT_MS = _env_int("ADMISSION_PROTECTED_WAIT_MS", 100)
 ADMISSION_RETRY_AFTER_SECONDS = max(1, _env_int("ADMISSION_RETRY_AFTER_SECONDS", 2))
-# Shed-first order is the inverse of the grant ranks in common.admission; auth
-# and money have no class budget (protected).
+# A money lease returns its slot after this hold, so one stuck payment cannot
+# pin capacity forever. The request itself keeps running (Python threads cannot
+# be preempted); gunicorn's worker timeout stays the crash-stop. Exceeds the
+# designed 10 s checkout/payment and 20 s webhook budgets.
+ADMISSION_MONEY_HOLD_MS = _env_positive_int("ADMISSION_MONEY_HOLD_MS", 30000)
+# Shed-first order is the inverse of the grant ranks in common.admission;
+# money has no class budget (protected), and the staff health detail has its
+# own one so admin or catalogue load cannot shed it.
 ADMISSION_CLASS_LIMITS = {
     "catalogue_search": 1,
     "catalogue_list": 2,
@@ -1373,6 +1395,7 @@ ADMISSION_CLASS_LIMITS = {
     "auth": 2,
     "admin": 1,
     "default": 2,
+    "health_detail": 1,
 }
 
 

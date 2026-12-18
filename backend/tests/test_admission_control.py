@@ -5,6 +5,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -23,6 +24,7 @@ from common.admission import (
     CLASSES,
     DEFAULT,
     HEALTH,
+    HEALTH_DETAIL,
     MONEY,
     PROTECTED_CLASSES,
     AdmissionController,
@@ -79,9 +81,12 @@ class RecordingController:
 
 class ClassificationTests(SimpleTestCase):
     CASES = (
-        # health wins over the admin prefix
+        # health wins over the admin prefix; the APPEND_SLASH bare forms
+        # classify the same so the redirect is never shed as ordinary traffic
         ("/health/", "GET", "", HEALTH),
-        ("/api/v1/admin/health/", "GET", "", HEALTH),
+        ("/health", "GET", "", HEALTH),
+        ("/api/v1/admin/health/", "GET", "", HEALTH_DETAIL),
+        ("/api/v1/admin/health", "GET", "", HEALTH_DETAIL),
         ("/api/v1/store/orders/checkout/", "POST", "", MONEY),
         ("/api/v1/store/orders/payment/", "POST", "", MONEY),
         ("/api/v1/store/orders/payment/verify/", "POST", "", MONEY),
@@ -113,6 +118,7 @@ class ClassificationTests(SimpleTestCase):
             {
                 ADMIN: 1,
                 CATALOGUE_SEARCH: 2,
+                HEALTH_DETAIL: 2,
                 CATALOGUE_LIST: 3,
                 DEFAULT: 3,
                 CART: 4,
@@ -130,12 +136,29 @@ class ClassificationTests(SimpleTestCase):
         self.assertEqual(recorder.acquired, [CATALOGUE_LIST, MONEY, AUTH])
 
     def test_health_never_touches_the_gate(self):
-        for path in ("/health/", "/api/v1/admin/health/"):
+        for path in ("/health/", "/health"):
             with self.subTest(path=path):
                 recorder = RecordingController()
                 middleware = AdmissionControlMiddleware(ok_view, controller=recorder)
                 self.assertEqual(middleware(request_for(path)).status_code, 200)
                 self.assertEqual(recorder.acquired, [])
+
+    def test_staff_health_detail_is_admitted_under_its_own_budget(self):
+        controller = AdmissionController(
+            global_limit=4,
+            reserved=1,
+            class_limits={HEALTH_DETAIL: 1},
+            wait_seconds=0,
+        )
+        self.assertTrue(controller.acquire(HEALTH_DETAIL))
+        self.assertFalse(controller.acquire(HEALTH_DETAIL))
+        controller.release(HEALTH_DETAIL)
+        recorder = RecordingController()
+        middleware = AdmissionControlMiddleware(ok_view, controller=recorder)
+        for path in ("/api/v1/admin/health/", "/api/v1/admin/health"):
+            with self.subTest(path=path):
+                self.assertEqual(middleware(request_for(path)).status_code, 200)
+        self.assertEqual(recorder.acquired, [HEALTH_DETAIL, HEALTH_DETAIL])
 
 
 class SheddingTests(SimpleTestCase):
@@ -385,6 +408,97 @@ class PriorityTests(SimpleTestCase):
         self.assertFalse(thread.is_alive())
 
 
+class ThreadBudgetTests(SimpleTestCase):
+    """The shipped shape against a real thread pool, not a mocked semaphore."""
+
+    THREADS = 4
+
+    def _controller(self, **overrides):
+        kwargs = {
+            "global_limit": 3,
+            "reserved": 1,
+            "class_limits": {CATALOGUE_LIST: 2},
+            "wait_seconds": 0.05,
+            "protected_wait_seconds": 0.05,
+            "thread_limit": self.THREADS,
+        }
+        kwargs.update(overrides)
+        return AdmissionController(**kwargs)
+
+    def test_a_burst_through_a_real_thread_pool_sheds(self):
+        controller = self._controller()
+        peak = {"all": 0, "ordinary": 0}
+        live = {"all": 0, "ordinary": 0}
+        lock = threading.Lock()
+
+        def slow_view(request):
+            with lock:
+                live["all"] += 1
+                live["ordinary"] += 1
+                peak["all"] = max(peak["all"], live["all"])
+                peak["ordinary"] = max(peak["ordinary"], live["ordinary"])
+            try:
+                time.sleep(0.02)
+                return HttpResponse("ok")
+            finally:
+                with lock:
+                    live["all"] -= 1
+                    live["ordinary"] -= 1
+
+        def one(_):
+            middleware = AdmissionControlMiddleware(slow_view, controller=controller)
+            return middleware(request_for("/api/v1/store/products/")).status_code
+
+        with ThreadPoolExecutor(max_workers=self.THREADS) as pool:
+            statuses = list(pool.map(one, range(40)))
+
+        self.assertGreater(statuses.count(503), 0, statuses)
+        self.assertLessEqual(peak["all"], controller.global_limit)
+        self.assertLessEqual(peak["ordinary"], controller.ordinary_limit)
+        self.assertEqual(controller.snapshot()["inflight"], 0)
+
+    def test_health_runs_while_money_saturates_a_real_thread_pool(self):
+        controller = self._controller(money_hold_seconds=5)
+        hold = threading.Event()
+
+        def stuck_view(request):
+            hold.wait(10)
+            return HttpResponse("stuck")
+
+        pool = ThreadPoolExecutor(max_workers=self.THREADS)
+        holders = [
+            pool.submit(
+                AdmissionControlMiddleware(stuck_view, controller=controller),
+                request_for("/api/v1/store/orders/payment/", "POST"),
+            )
+            for _ in range(3)
+        ]
+        self.assertTrue(
+            wait_until(lambda: controller.snapshot()["by_class"][MONEY] == 3)
+        )
+        # The fourth thread stays outside the gate: health runs at once.
+        started = time.monotonic()
+        health = pool.submit(
+            AdmissionControlMiddleware(ok_view, controller=controller),
+            request_for("/health/"),
+        )
+        self.assertEqual(health.result(timeout=2).status_code, 200)
+        self.assertLess(time.monotonic() - started, 0.5)
+        # A fourth money request is refused at once instead of parking in
+        # the last thread.
+        started = time.monotonic()
+        fourth = AdmissionControlMiddleware(ok_view, controller=controller)(
+            request_for("/api/v1/store/orders/payment/", "POST")
+        )
+        self.assertEqual(fourth.status_code, 503)
+        self.assertLess(time.monotonic() - started, 0.5)
+        hold.set()
+        for holder in holders:
+            holder.result(timeout=5)
+        pool.shutdown()
+        self.assertEqual(controller.snapshot()["inflight"], 0)
+
+
 class PermitTests(SimpleTestCase):
     def test_permit_is_released_when_the_view_raises(self):
         controller = AdmissionController(
@@ -454,6 +568,8 @@ class GateBudgetTests(SimpleTestCase):
         self.assertEqual(controller.protected_wait_seconds, 0.1)
         self.assertEqual(controller.max_waiters, 4)
         self.assertEqual(controller.ordinary_limit, 4)
+        self.assertIsNone(controller.thread_limit)
+        self.assertEqual(controller.money_hold_seconds, 30.0)
 
         clamped = AdmissionController(
             global_limit=4,
@@ -478,6 +594,93 @@ class GateBudgetTests(SimpleTestCase):
                     ValueError, r"\Areserved must leave at least one ordinary slot\Z"
                 ):
                     AdmissionController(global_limit=global_limit, reserved=reserved)
+
+    def test_a_cap_that_fills_the_thread_pool_is_refused(self):
+        for global_limit, thread_limit in ((4, 4), (5, 4), (1, 1)):
+            with self.subTest(global_limit=global_limit, thread_limit=thread_limit):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"\Aglobal_limit must leave at least one thread outside the gate\Z",
+                ):
+                    AdmissionController(
+                        global_limit=global_limit, thread_limit=thread_limit
+                    )
+        # The shipped shape: one thread stays outside the gate.
+        self.assertEqual(
+            AdmissionController(global_limit=3, thread_limit=4).global_limit, 3
+        )
+
+    def test_waiters_never_take_the_last_thread_outside_the_gate(self):
+        controller = AdmissionController(
+            global_limit=2,
+            reserved=0,
+            wait_seconds=2,
+            max_waiters=4,
+            thread_limit=4,
+        )
+        self.assertTrue(controller.acquire(MONEY))
+        self.assertTrue(controller.acquire(MONEY))
+        outcome = []
+        thread = threading.Thread(
+            target=lambda: outcome.append(controller.acquire(MONEY)), daemon=True
+        )
+        thread.start()
+        self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 1))
+        # Two slots held plus one parked waiter == thread_limit - 1: another
+        # waiter would consume the thread kept outside the gate.
+        started = time.monotonic()
+        self.assertFalse(controller.acquire(MONEY))
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(controller.snapshot()["waiters"], 1)
+        controller.release(MONEY)
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(outcome[0])
+        controller.release(outcome[0])
+        controller.release(MONEY)
+        self.assertEqual(controller.snapshot()["inflight"], 0)
+
+    def test_a_stuck_money_lease_is_returned_at_its_deadline(self):
+        controller = AdmissionController(
+            global_limit=2,
+            reserved=0,
+            wait_seconds=0,
+            money_hold_seconds=0.05,
+        )
+        stuck = controller.acquire(MONEY)
+        self.assertTrue(stuck)
+        self.assertEqual(controller.snapshot()["by_class"][MONEY], 1)
+        time.sleep(0.08)
+        snapshot = controller.snapshot()
+        self.assertEqual(snapshot["by_class"][MONEY], 0)
+        self.assertEqual(snapshot["inflight"], 0)
+        self.assertEqual(snapshot["expired"], 1)
+        # The slot is usable again while the stuck request still runs.
+        live = controller.acquire(MONEY)
+        self.assertTrue(live)
+        # Releasing the expired lease is a no-op, never a double release of
+        # the permit granted after it.
+        controller.release(stuck)
+        self.assertEqual(controller.snapshot()["by_class"][MONEY], 1)
+        controller.release(live)
+        self.assertEqual(controller.snapshot()["inflight"], 0)
+
+    def test_an_expired_money_lease_reopens_the_gate_to_ordinary_traffic(self):
+        controller = AdmissionController(
+            global_limit=2,
+            reserved=0,
+            wait_seconds=0,
+            money_hold_seconds=0.05,
+        )
+        first = controller.acquire(MONEY)
+        second = controller.acquire(MONEY)
+        self.assertFalse(controller.acquire(CART))
+        time.sleep(0.08)
+        self.assertTrue(controller.acquire(CART))
+        controller.release(first)
+        controller.release(second)
+        controller.release(CART)
+        self.assertEqual(controller.snapshot()["inflight"], 0)
 
     def test_non_positive_global_limit_is_refused(self):
         with self.assertRaisesRegex(ValueError, r"\Aglobal_limit must be positive\Z"):
@@ -675,7 +878,16 @@ class GateBudgetTests(SimpleTestCase):
 
 
 class CounterInvariantTests(SimpleTestCase):
-    CLASS_POOL = (ADMIN, CATALOGUE_SEARCH, CATALOGUE_LIST, DEFAULT, CART, AUTH, MONEY)
+    CLASS_POOL = (
+        ADMIN,
+        CATALOGUE_SEARCH,
+        CATALOGUE_LIST,
+        DEFAULT,
+        CART,
+        AUTH,
+        MONEY,
+        HEALTH_DETAIL,
+    )
     LIMITS = {
         ADMIN: 1,
         CATALOGUE_SEARCH: 1,
@@ -683,6 +895,7 @@ class CounterInvariantTests(SimpleTestCase):
         DEFAULT: 2,
         CART: 2,
         AUTH: 2,
+        HEALTH_DETAIL: 1,
     }
 
     def _assert_invariant(self, controller, global_limit, reserved):
@@ -695,6 +908,7 @@ class CounterInvariantTests(SimpleTestCase):
                 "inflight",
                 "waiters",
                 "max_waiters",
+                "expired",
                 "by_class",
                 "rejected",
             },
@@ -814,7 +1028,12 @@ class SettingsWiringTests(SimpleTestCase):
         self.assertEqual(limits["cart"], 2)
         self.assertEqual(limits["auth"], 2)
         self.assertEqual(limits["admin"], 1)
+        self.assertEqual(limits["health_detail"], 1)
         self.assertGreaterEqual(config_settings.ADMISSION_GLOBAL_SLOTS, 1)
+        self.assertLess(
+            config_settings.ADMISSION_GLOBAL_SLOTS,
+            config_settings.GUNICORN_THREADS,
+        )
         self.assertLess(
             config_settings.ADMISSION_RESERVED_SLOTS,
             config_settings.ADMISSION_GLOBAL_SLOTS,
@@ -839,7 +1058,28 @@ class SettingsWiringTests(SimpleTestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("ADMISSION_RESERVED_SLOTS", result.stderr)
 
+    def test_settings_refuse_a_cap_that_fills_the_thread_pool(self):
+        backend_dir = Path(__file__).resolve().parents[1]
+        env = {
+            **os.environ,
+            "ADMISSION_GLOBAL_SLOTS": "4",
+            "GUNICORN_THREADS": "4",
+            "DJANGO_DEBUG": "true",
+        }
+        result = subprocess.run(
+            [sys.executable, "-c", "import config.settings"],
+            cwd=backend_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ADMISSION_GLOBAL_SLOTS", result.stderr)
+        self.assertIn("GUNICORN_THREADS", result.stderr)
+
     @override_settings(
+        GUNICORN_THREADS=8,
         ADMISSION_GLOBAL_SLOTS=6,
         ADMISSION_RESERVED_SLOTS=2,
         ADMISSION_WAIT_MS=123,
@@ -855,6 +1095,8 @@ class SettingsWiringTests(SimpleTestCase):
             self.assertEqual(controller.class_limits, {CART: 1})
             self.assertEqual(controller.wait_seconds, 0.123)
             self.assertEqual(controller.protected_wait_seconds, 0.456)
+            self.assertEqual(controller.thread_limit, 8)
+            self.assertEqual(controller.money_hold_seconds, 30.0)
         finally:
             reset_admission_controller()
 

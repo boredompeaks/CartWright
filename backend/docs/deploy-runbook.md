@@ -69,6 +69,15 @@ between digits (`" 2"`, `"+2"`, `"1_0"`) are accepted and normalized,
 while a value `int()` cannot parse is refused by name at startup.
 That refusal is deliberately louder than silently serving at the wrong size.
 
+Admission control (`ADMISSION_*` in `backend/.env.example`) is sized from the
+same pool: `ADMISSION_GLOBAL_SLOTS` must stay below `GUNICORN_THREADS`, because
+a request needs a thread before Django can shed it - a gate that can fill every
+thread turns a burst into a queue instead of 503s and leaves `/health/` waiting
+behind it. The default is `min(4, GUNICORN_THREADS - 1)` (3 with the committed
+4), and settings refuses a larger explicit value at boot. A money request holds
+a slot for at most `ADMISSION_MONEY_HOLD_MS`; the lease then returns the slot
+even if the request is stuck, so one payment can never pin capacity forever.
+
 ### Why 3 x 4, and the connection arithmetic
 
 Concurrency is `workers x threads`: the defaults give **3 x 4 = 12**
