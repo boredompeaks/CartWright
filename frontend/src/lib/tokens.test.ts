@@ -120,6 +120,44 @@ describe("token store", () => {
     expect(tokens.refreshRetryAfterMs()).toBe(3000);
   });
 
+  it("refreshSession marks a shed as retryable, not a rejected session", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ error: "busy" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json", "Retry-After": "3" },
+          }),
+      ),
+    );
+    const tokens = await import("./tokens");
+
+    tokens.setTokens("access-1");
+
+    await expect(tokens.refreshSession()).resolves.toEqual({
+      access: null,
+      retryable: true,
+    });
+    expect(tokens.hasSessionHint()).toBe(true);
+  });
+
+  it("refreshSession marks a definitive rejection as not retryable", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ detail: "Token is invalid" }, 401)),
+    );
+    const tokens = await import("./tokens");
+
+    tokens.setTokens("access-1");
+
+    await expect(tokens.refreshSession()).resolves.toEqual({
+      access: null,
+      retryable: false,
+    });
+    expect(tokens.hasSessionHint()).toBe(false);
+  });
+
   it("a 400 refresh (expired or missing cookie) clears the session", async () => {
     vi.stubGlobal(
       "fetch",

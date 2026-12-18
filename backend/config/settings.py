@@ -1345,18 +1345,22 @@ REST_FRAMEWORK = {
 
 # Admission control (backpressure slice 2, #357): per-process bounded
 # concurrency. A request that cannot take a slot within its few-ms wait is shed
-# with 503 + Retry-After; /health/ is exempt, and money/auth classes bypass the
-# class budgets but not the global cap. Per-process budgets multiply by the
-# gunicorn worker count, so state them per process.
+# with 503 + Retry-After; /health/ and logout are exempt, and money/auth classes
+# bypass the class budgets but not the global cap. Per-process budgets multiply
+# by the gunicorn worker count, so state them per process.
 # Off under the test runner: the suite's deliberate multi-thread races would
 # otherwise be shed by the production budgets. tests/test_admission_control.py
 # pins the mechanism and the defaults directly.
-ADMISSION_ENABLED = _env_bool("ADMISSION_ENABLED", not _is_test_run())
 # The web pool is gunicorn gthread with GUNICORN_THREADS per worker
-# (scripts/gunicorn-web.sh); the gate must never fill every thread or excess
-# requests queue in gunicorn instead of being shed, and health waits behind
-# them. One thread always stays outside the gate.
+# (scripts/gunicorn-web.sh, which accepts any positive count); the gate must
+# never fill every thread or excess requests queue in gunicorn instead of being
+# shed, and health waits behind them. One thread always stays outside the gate,
+# so a one-thread pool cannot run it: admission defaults off there, and an
+# explicit opt-in still fails the cap check below (task: PR364-r4).
 GUNICORN_THREADS = _env_positive_int("GUNICORN_THREADS", 4)
+ADMISSION_ENABLED = _env_bool(
+    "ADMISSION_ENABLED", not _is_test_run() and GUNICORN_THREADS > 1
+)
 ADMISSION_GLOBAL_SLOTS = _env_positive_int(
     "ADMISSION_GLOBAL_SLOTS", max(1, min(4, GUNICORN_THREADS - 1))
 )

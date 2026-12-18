@@ -92,6 +92,11 @@ class ClassificationTests(SimpleTestCase):
         ("/api/v1/store/orders/payment/verify/", "POST", "", MONEY),
         ("/api/v1/webhooks/razorpay/", "POST", "", MONEY),
         ("/api/v1/account/login/", "POST", "", AUTH),
+        # Logout is a security state change: it has its own exempt class so a
+        # shed can never leave the server session valid after the client
+        # signed out (PR364-r4).
+        ("/api/v1/account/logout/", "POST", "", "logout"),
+        ("/api/v1/account/logout", "POST", "", "logout"),
         ("/api/v1/store/cart/", "GET", "", CART),
         ("/api/v1/store/shipping/quote/", "POST", "", CART),
         ("/api/v1/store/orders/", "GET", "", CART),
@@ -142,6 +147,27 @@ class ClassificationTests(SimpleTestCase):
                 middleware = AdmissionControlMiddleware(ok_view, controller=recorder)
                 self.assertEqual(middleware(request_for(path)).status_code, 200)
                 self.assertEqual(recorder.acquired, [])
+
+    def test_logout_is_never_shed_while_the_gate_is_full(self):
+        # PR364-r4: the client clears its local session on logout, so a shed
+        # logout would leave the HttpOnly refresh cookie valid and let another
+        # tab keep renewing access. Logout must reach the view even when every
+        # slot is held; ordinary account traffic is still shed.
+        controller = AdmissionController(global_limit=1, reserved=0, wait_seconds=0)
+        self.assertTrue(controller.acquire(DEFAULT))
+        try:
+            middleware = AdmissionControlMiddleware(ok_view, controller=controller)
+            for path in ("/api/v1/account/logout/", "/api/accounts/logout/"):
+                with self.subTest(path=path):
+                    self.assertEqual(
+                        middleware(request_for(path, "POST")).status_code, 200
+                    )
+            self.assertEqual(
+                middleware(request_for("/api/v1/account/login/", "POST")).status_code,
+                503,
+            )
+        finally:
+            controller.release(DEFAULT)
 
     def test_staff_health_detail_is_admitted_under_its_own_budget(self):
         controller = AdmissionController(
@@ -1136,6 +1162,65 @@ class SettingsWiringTests(SimpleTestCase):
             capture_output=True,
             text=True,
             timeout=120,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ADMISSION_GLOBAL_SLOTS", result.stderr)
+        self.assertIn("GUNICORN_THREADS", result.stderr)
+
+    def _boot_settings(self, overrides, script):
+        """Import settings in a fresh process with the admission env isolated."""
+        backend_dir = Path(__file__).resolve().parents[1]
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("ADMISSION_") and key != "GUNICORN_THREADS"
+        }
+        env.update({"DJANGO_DEBUG": "true", **overrides})
+        return subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=backend_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def test_one_thread_boot_defaults_admission_off(self):
+        # PR364-r4: scripts/gunicorn-web.sh accepts GUNICORN_THREADS=1, and the
+        # gate needs a thread outside it, so the no-override default must be
+        # admission off (not a one-slot gate that rejects its own slot).
+        result = self._boot_settings(
+            {"GUNICORN_THREADS": "1", "DJANGO_SETTINGS_MODULE": "config.settings"},
+            "import django; django.setup(); "
+            "from django.conf import settings; "
+            "from common.admission import admission_snapshot; "
+            "snapshot = admission_snapshot(); "
+            "print("
+            "settings.ADMISSION_ENABLED, "
+            "snapshot['global_limit'], "
+            "snapshot['reserved'],"
+            ")",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), ["False", "1", "0"])
+
+    def test_two_thread_boot_keeps_admission_on_with_one_slot(self):
+        result = self._boot_settings(
+            {"GUNICORN_THREADS": "2", "DJANGO_SETTINGS_MODULE": "config.settings"},
+            "import django; django.setup(); "
+            "from django.conf import settings; "
+            "from common.admission import admission_snapshot; "
+            "print(settings.ADMISSION_ENABLED, admission_snapshot()['global_limit'])",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), ["True", "1"])
+
+    def test_one_thread_with_explicit_admission_still_refuses(self):
+        # An operator who explicitly opts in is told the pool cannot serve the
+        # gate instead of silently getting it disabled.
+        result = self._boot_settings(
+            {"GUNICORN_THREADS": "1", "ADMISSION_ENABLED": "true"},
+            "import config.settings",
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("ADMISSION_GLOBAL_SLOTS", result.stderr)

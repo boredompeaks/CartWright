@@ -9,8 +9,18 @@ import { csrfTokenFromCookie } from "./api";
 const SESSION_HINT_KEY = "aurel.session";
 
 let accessToken: string | null = null;
-let refreshInFlight: Promise<string | null> | null = null;
+let refreshInFlight: Promise<RefreshResult> | null = null;
 let retryAfterMs = 0;
+
+export type RefreshResult = {
+  /** The new access token, or null when the refresh did not succeed. */
+  access: string | null;
+  /**
+   * True when the failure was transient (shed, server error, network) and the
+   * session was NOT rejected: callers must offer a retry, never a sign-in.
+   */
+  retryable: boolean;
+};
 
 export function getAccessToken(): string | null {
   return accessToken;
@@ -55,6 +65,15 @@ export function refreshRetryAfterMs(): number {
 
 /** Single-flight: concurrent 401s share one refresh call. */
 export function refreshAccessToken(): Promise<string | null> {
+  return refreshSession().then((result) => result.access);
+}
+
+/**
+ * Single-flight refresh keeping the retry-vs-rejected distinction: a shed or
+ * network failure is retryable and leaves the session alone, while a
+ * definitive rejection has already cleared it.
+ */
+export function refreshSession(): Promise<RefreshResult> {
   if (!refreshInFlight) {
     refreshInFlight = doRefresh().finally(() => {
       refreshInFlight = null;
@@ -63,7 +82,7 @@ export function refreshAccessToken(): Promise<string | null> {
   return refreshInFlight;
 }
 
-async function doRefresh(): Promise<string | null> {
+async function doRefresh(): Promise<RefreshResult> {
   try {
     // No token in the body: the backend reads its own HttpOnly cookie. The
     // CSRF header rides along because a guest session cookie may exist too.
@@ -85,18 +104,19 @@ async function doRefresh(): Promise<string | null> {
       retryAfterMs =
         res.status === 503 && retrySeconds > 0 ? retrySeconds * 1000 : 0;
       // 400 is the endpoint's expired/missing-cookie answer.
-      if ([400, 401, 403].includes(res.status)) clearTokens();
-      return null;
+      const rejected = [400, 401, 403].includes(res.status);
+      if (rejected) clearTokens();
+      return { access: null, retryable: !rejected };
     }
     retryAfterMs = 0;
     const data = (await res.json()) as { access?: string };
-    if (!data.access) return null;
+    if (!data.access) return { access: null, retryable: true };
     accessToken = data.access;
     markSession();
-    return data.access;
+    return { access: data.access, retryable: false };
   } catch {
     // Network failure: keep the session for the next attempt.
-    return null;
+    return { access: null, retryable: true };
   }
 }
 

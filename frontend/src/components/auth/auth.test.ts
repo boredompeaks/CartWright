@@ -159,6 +159,16 @@ describe("shed responses keep the session", () => {
     expect(authProvider).toContain("refreshRetryAfterMs()");
     expect(authProvider).toContain("attempt(retriesLeft - 1)");
   });
+
+  it("keeps the local session when logout is shed", () => {
+    // The admission gate exempts logout, but the refresh inside it can still be
+    // shed: clearing locally then would leave the HttpOnly cookie valid for
+    // another tab (half-logout). Retry once, then keep the session (PR364-r4).
+    expect(authProvider).toContain("isOverload(err)");
+    expect(authProvider).toMatch(
+      /isOverload\(err\)[\s\S]*attempt\(retriesLeft - 1\)/,
+    );
+  });
 });
 
 describe("motion, tokens and scope (§5.9 / A-2 / A-3)", () => {

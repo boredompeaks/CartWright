@@ -132,7 +132,7 @@ describe("apiFetch silent refresh", () => {
     expect(storage.size).toBe(0);
   });
 
-  it("shed refresh: keeps the session, surfaces the 401, no retry", async () => {
+  it("shed refresh: keeps the session and surfaces a retryable overload, not a 401", async () => {
     let orderCalls = 0;
     vi.stubGlobal(
       "fetch",
@@ -151,10 +151,15 @@ describe("apiFetch silent refresh", () => {
 
     await seedSession();
     const { fetchOrders } = await import("./orders-api");
+    const { isOverload } = await import("./api");
     const tokens = await import("./tokens");
 
-    await expect(fetchOrders()).rejects.toMatchObject({ status: 401 });
+    const err = await fetchOrders().catch((e) => e);
 
+    // A shed refresh is not a rejected credential: the order views must see a
+    // retryable overload and show their retry panel, never the sign-in wall.
+    expect(isOverload(err)).toBe(true);
+    expect(err.status).toBe(503);
     expect(orderCalls).toBe(1);
     expect(tokens.getAccessToken()).toBe("access-1");
     expect(tokens.hasSessionHint()).toBe(true);

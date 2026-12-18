@@ -1,5 +1,5 @@
 import { API_BASE } from "./config";
-import { getAccessToken, refreshAccessToken } from "./tokens";
+import { getAccessToken, refreshSession } from "./tokens";
 
 export type FieldErrors = Record<string, string[]>;
 
@@ -150,10 +150,16 @@ export async function apiFetch<T>(
 
   // Single silent refresh, then one retry. No loops: the refresh itself
   // clears the session only on a definitive rejection, so a shed or network
-  // failure surfaces the 401 without signing the shopper out.
+  // failure is surfaced as a retryable overload instead of a 401 that reads
+  // as a sign-out.
   if (res.status === 401 && opts.auth && !isRetry) {
-    const refreshed = await refreshAccessToken();
-    if (refreshed) return apiFetch<T>(path, opts, true);
+    const refresh = await refreshSession();
+    if (refresh.access) return apiFetch<T>(path, opts, true);
+    if (refresh.retryable) {
+      throw new ApiError(503, "The server is busy. Retry shortly.", undefined, {
+        code: "overloaded",
+      });
+    }
   }
 
   if (!res.ok) {

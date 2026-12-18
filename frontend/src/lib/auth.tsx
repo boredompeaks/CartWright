@@ -7,7 +7,7 @@ import {
   useEffect,
   useState,
 } from "react";
-import { apiFetch } from "./api";
+import { apiFetch, isOverload } from "./api";
 import { clearGuestToken } from "./guest-token";
 import { buildLoginBody, loginEndpoint, type LoginSurface } from "./mfa";
 import { forgetShipping } from "./shipping-store";
@@ -92,18 +92,33 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(() => {
-    // Only the backend can revoke the HttpOnly cookie, so this call is
-    // best-effort; local state clears regardless so the UI never traps users.
-    void apiFetch("/api/v1/account/logout/", { method: "POST", auth: true }).catch(
-      () => {},
-    );
-    clearTokens();
-    // Saved checkout details are PII and must not outlive logout.
-    forgetShipping();
-    // Explicit logout is the only clear point for the guest order token.
-    clearGuestToken();
-    setUserId(null);
-    setStatus("anonymous");
+    // Only the backend can revoke the HttpOnly cookie, so local state clears
+    // once the call settles: a shed leaves the server session valid, and
+    // clearing locally would be a half-logout another tab outlives. One retry
+    // after Retry-After, then keep the session so the user can retry.
+    const finish = () => {
+      clearTokens();
+      // Saved checkout details are PII and must not outlive logout.
+      forgetShipping();
+      // Explicit logout is the only clear point for the guest order token.
+      clearGuestToken();
+      setUserId(null);
+      setStatus("anonymous");
+    };
+    const attempt = (retriesLeft: number) => {
+      void apiFetch("/api/v1/account/logout/", {
+        method: "POST",
+        auth: true,
+      }).then(finish, (err) => {
+        if (isOverload(err) && retriesLeft > 0) {
+          setTimeout(() => attempt(retriesLeft - 1), refreshRetryAfterMs());
+          return;
+        }
+        if (isOverload(err)) return;
+        finish();
+      });
+    };
+    attempt(1);
   }, []);
 
   return (

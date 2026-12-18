@@ -2,14 +2,17 @@
 
 One controller per process. A request that cannot take a slot within its short
 wait is shed at once with 503 + ``Retry-After`` instead of queueing behind a
-saturated worker. The public health probe is exempt and the staff health detail
-keeps one ordinary slot of its own, so a catalogue burst cannot shed it. Money
-is a protected class: it bypasses the class budgets and may use the reserved
-slots, but still takes a global slot, so the process total stays bounded, and a
-money lease expires after a bounded hold so one stuck payment cannot pin a slot
-forever. The gate is sized below the gunicorn thread pool so one thread always
-stays free to run the shed path and health. The degradation ladder and the
-catalogue breaker are later slices; this one only bounds concurrency.
+saturated worker. The public health probe and logout are exempt -- the probe is
+the liveness signal, and logout is a security state change whose shed would
+leave the HttpOnly refresh cookie valid after the client signed out -- and the
+staff health detail keeps one ordinary slot of its own, so a catalogue burst
+cannot shed it. Money is a protected class: it bypasses the class budgets and
+may use the reserved slots, but still takes a global slot, so the process total
+stays bounded, and a money lease expires after a bounded hold so one stuck
+payment cannot pin a slot forever. The gate is sized below the gunicorn thread
+pool so one thread always stays free to run the shed path and health. The
+degradation ladder and the catalogue breaker are later slices; this one only
+bounds concurrency.
 """
 
 import logging
@@ -26,6 +29,7 @@ from common.middleware import log_safe, v1_path_for_legacy_path
 logger = logging.getLogger(__name__)
 
 HEALTH = "health"
+LOGOUT = "logout"
 HEALTH_DETAIL = "health_detail"
 MONEY = "money"
 AUTH = "auth"
@@ -77,6 +81,11 @@ DIAGNOSTIC_CLASSES = frozenset({HEALTH_DETAIL})
 # slash, because APPEND_SLASH redirects the bare form through this gate first.
 HEALTH_PATHS = ("/health/",)
 HEALTH_DETAIL_PATHS = ("/api/v1/admin/health/",)
+# A security state change, not ordinary account traffic: the client clears its
+# session locally on logout, so shedding the server half would leave the
+# HttpOnly refresh cookie valid for another tab to renew (PR364-r4).
+LOGOUT_PATHS = ("/api/v1/account/logout/",)
+EXEMPT_CLASSES = frozenset({HEALTH, LOGOUT})
 MONEY_PREFIXES = (
     "/api/v1/webhooks/",
     "/api/v1/store/shipping/webhooks/",
@@ -109,6 +118,8 @@ def classify_request(path, method, query=""):
         return HEALTH
     if _matches_path(path, HEALTH_DETAIL_PATHS):
         return HEALTH_DETAIL
+    if _matches_path(path, LOGOUT_PATHS):
+        return LOGOUT
     if path.startswith(MONEY_PREFIXES):
         return MONEY
     if path.startswith(AUTH_PREFIX):
@@ -484,7 +495,7 @@ class AdmissionControlMiddleware:
         cls = classify_request(
             path, request.method, request.META.get("QUERY_STRING", "")
         )
-        if cls == HEALTH:
+        if cls in EXEMPT_CLASSES:
             return self.get_response(request)
         permit = self.controller.acquire(cls)
         if not permit:

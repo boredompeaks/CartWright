@@ -74,8 +74,11 @@ same pool: `ADMISSION_GLOBAL_SLOTS` must stay below `GUNICORN_THREADS`, because
 a request needs a thread before Django can shed it - a gate that can fill every
 thread turns a burst into a queue instead of 503s and leaves `/health/` waiting
 behind it. The default is `min(4, GUNICORN_THREADS - 1)` (3 with the committed
-4), and settings refuses a larger explicit value at boot. A money request holds
-a slot for at most `ADMISSION_MONEY_HOLD_MS`; the lease then returns the slot
+4), and settings refuses a larger explicit value at boot. A one-thread pool
+cannot keep a thread outside the gate, so admission defaults off when
+`GUNICORN_THREADS=1`; explicitly setting `ADMISSION_ENABLED=true` there is
+refused at boot. A money request holds a slot for at most
+`ADMISSION_MONEY_HOLD_MS`; the lease then returns the slot
 even if the request is stuck, so one payment can never pin capacity forever.
 
 ### Why 3 x 4, and the connection arithmetic
