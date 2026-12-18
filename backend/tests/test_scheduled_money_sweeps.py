@@ -201,6 +201,9 @@ class ExtraScheduleEnvOverrideTests(SimpleTestCase):
 
 
 class TaskCallableTests(SimpleTestCase):
+    # The money-budget decorator sets the session before the task body.
+    databases = {"default"}
+
     def test_reconcile_task_reaches_its_command(self):
         with mock.patch.object(ops_tasks, "call_command") as mocked:
             ops_tasks.reconcile_payments()

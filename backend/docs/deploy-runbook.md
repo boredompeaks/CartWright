@@ -222,10 +222,9 @@ safe). Catalogue reads get the least time; money paths keep the most:
 The Celery worker has no HTTP middleware, so each worker process sets the
 money budget (15000/3000 ms) on its connection at boot
 (`config/celery.py`). A one-off command can lift the caps: `PGOPTIONS` is
-appended after the URL and defaults (last `-c` wins), and
-`scripts/release.sh` uses that for `manage.py migrate` with all three
-timeouts at 0 - index and backfill migrations legitimately outlive
-request budgets.
+appended after the URL and defaults (last `-c` wins), and the release
+scripts use that for `manage.py migrate` with all three timeouts at 0 -
+index and backfill migrations legitimately outlive request budgets.
 
 A statement over its budget raises SQLSTATE `57014` and a lock wait
 `55P03`; the middleware answers them as `503`/`409` with the standard
