@@ -145,9 +145,11 @@ class _ProbeBudget:
 
     def __init__(self, limit):
         self.left = limit
+        self.blocked = False
 
     def take(self):
         if self.left <= 0:
+            self.blocked = True
             return False
         self.left -= 1
         return True
@@ -402,8 +404,8 @@ def _retry_refused_capture(order, event, summary, budget):
     money gate: the bind is blocked, the refusal is terminal, and nothing
     revisits it. Re-opening the event row as ``RECORDED`` and replaying it is
     the existing replay path - the order lock and the handler's gates decide
-    again, so the bind still happens at most once. Returns ``False`` when the
-    confirming provider read had no budget left.
+    again, so the bind still happens at most once. Sets ``budget.blocked`` when
+    the confirming provider read had no budget left.
     """
     marker = f"{RETRY_CACHE_PREFIX}{event.event_id}"
     if not cache.add(marker, True, timeout=settings.STRAND_HEAL_PROBE_COOLDOWN_SECONDS):
@@ -413,7 +415,7 @@ def _retry_refused_capture(order, event, summary, budget):
             outcome=event.outcome,
         )
         _record_and_alert(summary, resolution, order.pk)
-        return True
+        return
     # The stored payload is the capture AS SENT. Before binding it held, read
     # the payment's CURRENT state: an out-of-band refund with a missed webhook
     # must not be re-bound as refundable, or a later auto-refund could pay the
@@ -428,12 +430,12 @@ def _retry_refused_capture(order, event, summary, budget):
             ),
             order.pk,
         )
-        return True
+        return
     if not budget.take():
         # No provider read happened: release the cooldown so the next pass
         # resumes at this event instead of waiting out a window it never used.
         cache.delete(marker)
-        return False
+        return
     try:
         record = get_provider_adapter().fetch_payment_record(event.gateway_payment_id)
     except ProviderPaymentNotFound:
@@ -446,7 +448,7 @@ def _retry_refused_capture(order, event, summary, budget):
             ),
             order.pk,
         )
-        return True
+        return
     except ProviderUnavailable as exc:
         _record_and_alert(
             summary,
@@ -457,7 +459,7 @@ def _retry_refused_capture(order, event, summary, budget):
             ),
             order.pk,
         )
-        return True
+        return
     if _already_refunded(record):
         refunded_minor, _refund_status = _refunded_minor(record)
         recorded_minor = _recorded_refund_minor(order, event.gateway_payment_id)
@@ -483,7 +485,7 @@ def _retry_refused_capture(order, event, summary, budget):
                 ),
                 order.pk,
             )
-            return True
+            return
     if str(record.id or "") != str(event.gateway_payment_id or "") or str(
         record.gateway_order_id or ""
     ) != str(order.razorpay_order_id or ""):
@@ -496,12 +498,12 @@ def _retry_refused_capture(order, event, summary, budget):
             ),
             order.pk,
         )
-        return True
+        return
     try:
         with transaction.atomic():
             locked = PaymentEvent.objects.select_for_update().get(pk=event.pk)
             if locked.outcome != PaymentEvent.Outcome.REFUSED:
-                return True
+                return
             locked.outcome = PaymentEvent.Outcome.RECORDED
             locked.save(update_fields=["outcome"])
             outcome = replay_recorded_event(locked)
@@ -522,7 +524,7 @@ def _retry_refused_capture(order, event, summary, budget):
     ):
         _record_resolution(order.pk, event, resolution)
     _record_and_alert(summary, resolution, order.pk)
-    return True
+    return
 
 
 def _resume_existing(event, order_pk):
@@ -622,7 +624,8 @@ def _handle_local(order, evidence, summary, budget):
             and resolution.kind == RESOLUTION_UNRESOLVED
             and _can_retry_refused(order, value)
         ):
-            return _retry_refused_capture(order, value, summary, budget)
+            _retry_refused_capture(order, value, summary, budget)
+            return not budget.blocked
         _record_and_alert(summary, resolution, order.pk)
         return True
     # "payment_id": the local row names the gateway payment, so a provider
