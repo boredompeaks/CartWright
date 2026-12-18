@@ -437,10 +437,26 @@ class ProductVariantBulkUpdateGuardTests(ApiTestCase):
 
     def test_queryset_bulk_update_of_other_columns_still_works(self):
         product = self.make_product()
-        variant = product.variants.get()
-        variant.position = 7
-        ProductVariant.objects.bulk_update([variant], ["position"])
-        self.assertEqual(product.variants.get().position, 7)
+        variants = list(product.variants.all())
+        variants.append(
+            ProductVariant.objects.create(
+                product=product, name="Second", price=Decimal("2.00")
+            )
+        )
+        for index, variant in enumerate(variants):
+            variant.position = index + 1
+        with CaptureQueriesContext(connection) as captured:
+            ProductVariant.objects.bulk_update(variants, ["position"], batch_size=1)
+        updates = [
+            query
+            for query in captured.captured_queries
+            if query["sql"].lstrip().upper().startswith("UPDATE")
+        ]
+        self.assertEqual(len(updates), 2)
+        self.assertEqual(
+            list(product.variants.order_by("id").values_list("position", flat=True)),
+            [1, 2],
+        )
 
 
 @tag("products")
