@@ -3,14 +3,13 @@ from django.db import models
 
 from accounts.fields import LegacyTolerantEncryptedCharField
 
-# User-facing MFA messages, shared by the staff API and the admin login form so
-# both enforcement surfaces speak with one voice.
-MFA_ENROLLMENT_REQUIRED = (
-    "Multi-factor authentication is mandatory for this account. "
-    "Enroll a device at /api/v1/account/mfa/setup/ before signing in."
+# The messages live in a dependency-free leaf so the admin wiring can import
+# them without importing models; these names stay re-exported for callers.
+from accounts.mfa_messages import (  # noqa: F401
+    MFA_CODE_INVALID,
+    MFA_CODE_REQUIRED,
+    MFA_ENROLLMENT_REQUIRED,
 )
-MFA_CODE_REQUIRED = "Enter your authentication code."
-MFA_CODE_INVALID = "Invalid or expired authentication code."
 
 
 class TOTPDevice(models.Model):

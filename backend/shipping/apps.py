@@ -14,6 +14,6 @@ class ShippingConfig(AppConfig):
         from orders.lifecycle import ORDER_SALE_COMMITTED, register_lifecycle_hook
 
         from . import checks  # noqa: F401
-        from .lifecycle import book_shipment_on_sale_committed
+        from .booking_hook import book_shipment_on_sale_committed
 
         register_lifecycle_hook(ORDER_SALE_COMMITTED, book_shipment_on_sale_committed)

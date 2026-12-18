@@ -41,6 +41,7 @@ from shipping.pricing import (
     quote_shipping,
 )
 
+from .._deadlock import map_deadlock_exhaustion
 from ..access import (
     GUEST_TOKEN_HEADER as GUEST_TOKEN_HEADER,
 )
@@ -1726,6 +1727,7 @@ _APPLY_COUPON_REQUEST = inline_serializer(
 @permission_classes([AllowAny])
 @throttle_scope("checkout_guest")
 @_maintenance_gated
+@map_deadlock_exhaustion
 def create_order(request):
 
     # Same key means the SAME submission; the atomic block dedupes on

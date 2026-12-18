@@ -4,13 +4,19 @@ Authorization goes through ``permission_classes``, never inline ``is_staff`` che
 ``capability_required`` is the plain-Django twin for admin-chrome routes.
 """
 
+from collections.abc import Callable, Iterable
 from functools import wraps
+from typing import TYPE_CHECKING
 
+from django.contrib.auth.models import AnonymousUser, User
 from django.contrib.auth.views import redirect_to_login
 from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
+from django.http import HttpRequest, HttpResponse
 from django.urls import reverse
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import SAFE_METHODS, BasePermission
+from rest_framework.request import Request
+from rest_framework.views import APIView
 
 from common.roles import (
     CAPABILITY_ROLES,
@@ -29,9 +35,9 @@ class IsAdminUserOrReadOnly(BasePermission):
 
     # Keeps the 403 body byte-identical to the legacy inline gate.
     message = "Administrator access is required."
-    write_capability = None
+    write_capability: str | None = None
 
-    def has_permission(self, request, view):
+    def has_permission(self, request: Request, view: APIView) -> bool:
         if request.method in SAFE_METHODS:
             return True
         if self.write_capability is not None:
@@ -47,7 +53,7 @@ class IsAdminUserOrReadOnly(BasePermission):
 _ROLE_SET = frozenset(STAFF_ROLES)
 
 
-def get_user_roles(user):
+def get_user_roles(user: User | AnonymousUser | None) -> frozenset[str]:
     """Staff roles a user holds from Group membership, intersected with
     ``STAFF_ROLES`` so unrelated groups grant nothing."""
     if not (user and user.is_authenticated):
@@ -55,7 +61,7 @@ def get_user_roles(user):
     return frozenset(user.groups.values_list("name", flat=True)) & _ROLE_SET
 
 
-def user_has_capability(user, capability):
+def user_has_capability(user: User | AnonymousUser | None, capability: str) -> bool:
     """True when one of the user's roles grants ``capability``; unknown
     identifiers deny by default."""
     return bool(get_user_roles(user) & CAPABILITY_ROLES.get(capability, frozenset()))
@@ -68,16 +74,22 @@ class CapabilityPermission(BasePermission):
     for guests (same reasoning as ``IsAdminUserOrReadOnly``).
     """
 
-    capability = None
+    if TYPE_CHECKING:
+        # Subclasses pin this; the base is deliberately unpinned and denies.
+        capability: str
+    else:
+        capability = None
     message = "You do not have permission to perform this action."
 
-    def has_permission(self, request, view):
+    def has_permission(self, request: Request, view: APIView) -> bool:
         if user_has_capability(request.user, self.capability):
             return True
         raise PermissionDenied(self.message)
 
 
-def capability_required(capability):
+def capability_required(
+    capability: str,
+) -> Callable[[Callable[..., HttpResponse]], Callable[..., HttpResponse]]:
     """Decorator: the plain-Django twin of ``CapabilityPermission``.
 
     Anonymous callers go to the admin login and an authenticated caller without
@@ -85,9 +97,13 @@ def capability_required(capability):
     other view inside ``/admin/``; the superuser bypass is preserved.
     """
 
-    def decorator(view):
+    def decorator(
+        view: Callable[..., HttpResponse],
+    ) -> Callable[..., HttpResponse]:
         @wraps(view)
-        def gated(request, *args, **kwargs):
+        def gated(
+            request: HttpRequest, *args: object, **kwargs: object
+        ) -> HttpResponse:
             user = request.user
             if not user.is_authenticated:
                 return redirect_to_login(
@@ -106,13 +122,19 @@ def capability_required(capability):
     return decorator
 
 
-def capability_required_any(capabilities):
+def capability_required_any(
+    capabilities: Iterable[str],
+) -> Callable[[Callable[..., HttpResponse]], Callable[..., HttpResponse]]:
     """Decorator: like :func:`capability_required` but passes when the caller
     holds any one of ``capabilities``; each surface still gates its own results."""
 
-    def decorator(view):
+    def decorator(
+        view: Callable[..., HttpResponse],
+    ) -> Callable[..., HttpResponse]:
         @wraps(view)
-        def gated(request, *args, **kwargs):
+        def gated(
+            request: HttpRequest, *args: object, **kwargs: object
+        ) -> HttpResponse:
             user = request.user
             if not user.is_authenticated:
                 return redirect_to_login(
@@ -134,12 +156,12 @@ def capability_required_any(capabilities):
     return decorator
 
 
-def _permission_class_name(capability):
+def _permission_class_name(capability: str) -> str:
     """``orders.fulfill`` -> ``HasOrdersFulfill`` (stable, importable name)."""
     return "Has" + "".join(part.capitalize() for part in capability.split("."))
 
 
-def capability_permission(capability):
+def capability_permission(capability: str) -> type[CapabilityPermission]:
     """Factory: a ``CapabilityPermission`` subclass pinned to one capability."""
     return type(
         _permission_class_name(capability),
@@ -148,7 +170,7 @@ def capability_permission(capability):
     )
 
 
-def user_may_assign_role(user, role):
+def user_may_assign_role(user: User | AnonymousUser | None, role: str) -> bool:
     """Whether ``user`` may add or remove ``role`` on a staff account.
 
     The escalation guard: roles in ``ROLE_GRANT_CAPABILITY`` need their own
@@ -163,7 +185,7 @@ def user_may_assign_role(user, role):
     return user.is_superuser or user_has_capability(user, required)
 
 
-def capability_or_read_only(capability):
+def capability_or_read_only(capability: str) -> type[IsAdminUserOrReadOnly]:
     """Factory: public reads, writes gated by the pinned capability, reusing
     ``IsAdminUserOrReadOnly``'s 403 body."""
     return type(
@@ -207,7 +229,7 @@ HasPlatformConfigure = capability_permission("platform.configure")
 HasProductsWriteOrReadOnly = capability_or_read_only("products.write")
 
 
-def is_privileged(user):
+def is_privileged(user: User | AnonymousUser | None) -> bool:
     """The accounts mandatory-MFA population: ``staff.manage`` holders plus
     Django superusers, so the trust anchor cannot slip past the factor."""
     if not (user and user.is_authenticated):
@@ -215,7 +237,7 @@ def is_privileged(user):
     return user.is_superuser or user_has_capability(user, "staff.manage")
 
 
-def requires_mfa(user):
+def requires_mfa(user: User | AnonymousUser | None) -> bool:
     """PRISTINE-13a (#52): the accounts mandatory MFA applies to.
 
     Widens :func:`is_privileged` from "manages staff access" to "holds any
@@ -249,7 +271,7 @@ class IsPrivilegedRole(BasePermission):
 
     message = "Multi-factor authentication management requires privileged staff access."
 
-    def has_permission(self, request, view):
+    def has_permission(self, request: Request, view: APIView) -> bool:
         if is_privileged(request.user):
             return True
         raise PermissionDenied(self.message)

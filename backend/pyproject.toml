@@ -200,8 +200,8 @@ strict_equality = true
 #   ratchet-release diff, never quietly.
 #
 # The list started empty and grows one fully annotated module at a time: #87
-# S1 added the nine orders modules below. Fill it as the annotation slices
-# land, never pre-populate it. The mechanism is the
+# S1 added the nine orders modules and S2 the six RBAC modules below. Fill it
+# as the annotation slices land, never pre-populate it. The mechanism is the
 # `disallow_untyped_defs` override at the bottom; an empty list is inert and
 # mypy accepts it (measured), so starting empty was a real config, not prose.
 
@@ -257,6 +257,12 @@ disallow_incomplete_defs = false
 # ratchet release and needs its own reviewed diff. See the rule above `files`.
 [[tool.mypy.overrides]]
 module = [
+    "common.apps",
+    "common.authentication",
+    "common.checks",
+    "common.permissions",
+    "common.qr",
+    "common.roles",
     "orders.access",
     "orders.checks",
     "orders.events",
