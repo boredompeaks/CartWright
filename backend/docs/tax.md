@@ -69,14 +69,14 @@ Definitions, stated so every consumer uses the same words:
 Recommendation (owner): report both, and any revenue-based license or
 entitlement cap must use **net revenue**, never GMV.
 
-In-tree check: `ops/services.py` derives its dashboard revenue from
-`Order.total_amount` (minus processed refunds), so today it reports **gross
-payable including tax and shipping**. With tax enabled it would count tax as
-revenue; when the dashboard gains tax awareness it must subtract
-`Order.tax_amount` (and add back the tax portion of refunds, derivable from
-the snapshot). The fields are exposed for exactly that subtraction. The GMV
-metering code in the telemetry stack is a separate, unmerged stack and is not
-touched here; this document is the contract it must follow.
+In-tree: `ops/services.py` reports both figures. **Revenue** is
+`total_amount - tax_amount - processed refunds` (clamped at zero), so
+pass-through tax is never counted as revenue; **GMV** is the gross payable
+(`total_amount`, tax and shipping included) and is labelled separately in the
+dashboard context and series. Both are exposed by `get_stats()` and
+`get_sales_series()`. The GMV metering code in the telemetry stack is a
+separate, unmerged stack and is not touched here; this document is the
+contract it must follow.
 
 ## Who pays the tax
 
