@@ -1,5 +1,6 @@
 """Migration pins for the #354 aggregate backfill: forward, reverse, rerun."""
 
+import importlib
 from decimal import Decimal
 
 from django.db import connection
@@ -11,6 +12,10 @@ BEFORE = [
 ]
 AFTER = [("products", "0027_backfill_variant_aggregates")]
 BELOW_SCHEMA = [("products", "0025_rename_products_product")]
+
+BACKFILL = importlib.import_module(
+    "products.migrations.0027_backfill_variant_aggregates"
+)
 
 
 def _project_apps(targets):
@@ -30,6 +35,80 @@ class VariantAggregateBackfillMigrationTests(TransactionTestCase):
                     cursor, table
                 )
             }
+
+    def _create_product(self, Product, slug, price="99.00"):
+        return Product.objects.create(
+            name=f"Backfill {slug}",
+            slug=slug,
+            description="d",
+            price=Decimal(price),
+            size=50,
+            stock=0,
+            category="Floral",
+        )
+
+    def test_a_first_variant_appearing_after_the_snapshot_is_detected_and_repaired(
+        self,
+    ):
+        try:
+            self._migrate(BEFORE)
+            apps = _project_apps(BEFORE)
+            Product = apps.get_model("products", "Product")
+            Variant = apps.get_model("products", "ProductVariant")
+            product = self._create_product(Product, "late-first-variant")
+            # Committed after a backfill snapshot would have read the rows.
+            Variant.objects.create(
+                product=product,
+                name="Late",
+                sku="late-first",
+                price=Decimal("8.00"),
+                stock=1,
+                is_active=True,
+            )
+
+            self.assertTrue(BACKFILL._stale(Product, Variant, connection.alias))
+            BACKFILL._sync(Product, Variant, connection.alias)
+            self.assertFalse(BACKFILL._stale(Product, Variant, connection.alias))
+            row = Product.objects.get(pk=product.pk)
+            self.assertEqual(
+                (row.has_variants, row.has_active_variants, row.variant_min_price),
+                (True, True, Decimal("8.00")),
+            )
+        finally:
+            self._migrate(MigrationExecutor(connection).loader.graph.leaf_nodes())
+
+    def test_a_last_variant_deleted_after_the_snapshot_is_detected_and_repaired(self):
+        try:
+            self._migrate(BEFORE)
+            apps = _project_apps(BEFORE)
+            Product = apps.get_model("products", "Product")
+            Variant = apps.get_model("products", "ProductVariant")
+            product = self._create_product(Product, "late-last-variant")
+            variant = Variant.objects.create(
+                product=product,
+                name="Last",
+                sku="late-last",
+                price=Decimal("5.00"),
+                stock=1,
+                is_active=True,
+            )
+            Product.objects.filter(pk=product.pk).update(
+                has_variants=True,
+                has_active_variants=True,
+                variant_min_price=Decimal("5.00"),
+            )
+            Variant.objects.filter(pk=variant.pk).delete()
+
+            self.assertTrue(BACKFILL._stale(Product, Variant, connection.alias))
+            BACKFILL._sync(Product, Variant, connection.alias)
+            self.assertFalse(BACKFILL._stale(Product, Variant, connection.alias))
+            row = Product.objects.get(pk=product.pk)
+            self.assertEqual(
+                (row.has_variants, row.has_active_variants, row.variant_min_price),
+                (False, False, None),
+            )
+        finally:
+            self._migrate(MigrationExecutor(connection).loader.graph.leaf_nodes())
 
     def test_forward_reverse_and_rerun(self):
         try:

@@ -41,6 +41,7 @@ def validate_image_size(image):
         )
 
 
+# Well below PostgreSQL's 65,535 bind-parameter limit.
 _AGGREGATE_CHUNK = 500
 
 
@@ -547,7 +548,7 @@ class ProductVariantQuerySet(models.QuerySet):
         return ids
 
     def update(self, **kwargs):
-        derived = {"product", "price", "is_active"}.intersection(kwargs)
+        derived = {"product", "product_id", "price", "is_active"}.intersection(kwargs)
         if derived:
             raise ValueError(
                 "ProductVariant product/price/is_active updates must go "
@@ -701,19 +702,33 @@ class ProductVariant(models.Model):
             return
 
         with transaction.atomic():
-            Product.objects.select_for_update().filter(pk=self.product_id).first()
-            persisted_active = (
+            persisted = (
                 ProductVariant.objects.filter(pk=self.pk)
-                .values_list("is_active", flat=True)
+                .values("is_active", "product_id")
                 .first()
             )
-            aggregate_before = self._active_stock_total() if persisted_active else None
+            source_id = persisted["product_id"] if persisted else None
+            lock_ids = {self.product_id}
+            if source_id is not None:
+                lock_ids.add(source_id)
+            list(
+                Product.objects.select_for_update()
+                .filter(pk__in=lock_ids)
+                .order_by("id")
+            )
+            aggregate_before = (
+                self._active_stock_total()
+                if persisted and persisted["is_active"]
+                else None
+            )
             self._save_with_generated_sku(*args, **kwargs)
             if aggregate_before and self._active_stock_total() == 0:
                 Product._rearm_restock_notifications(self.product)
-            # Price, is_active or (via the insert fallback) existence may have
-            # moved; recompute under the lock instead of tracking which.
             self._refresh_product_aggregates()
+            if source_id is not None and source_id != self.product_id:
+                # Re-parenting moved a row between products: the source lost
+                # it, so both sides are refreshed (both rows are locked above).
+                Product.refresh_aggregate_rows([source_id])
 
     def _derived_state_at_stake(self, kwargs):
         """Whether this save can move the Product catalogue aggregates.
@@ -725,7 +740,7 @@ class ProductVariant(models.Model):
         update_fields = kwargs.get("update_fields")
         if update_fields is None:
             return True
-        return bool({"price", "is_active"}.intersection(update_fields))
+        return bool({"price", "is_active", "product"}.intersection(update_fields))
 
     def _save_with_generated_sku(self, *args, **kwargs):
         # task: T-20261120-003

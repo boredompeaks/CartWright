@@ -305,6 +305,7 @@ class ProductVariantBulkUpdateGuardTests(ApiTestCase):
             {"price": None},
             {"is_active": False},
             {"product": other},
+            {"product_id": other.pk},
         ):
             with self.subTest(kwargs=kwargs):
                 with self.assertRaisesMessage(
@@ -339,16 +340,31 @@ class StaleInstanceAggregateTests(ApiTestCase):
         self.assertTrue(stale.has_active_variants)
 
     def test_a_stale_partial_save_of_an_aggregate_cannot_clobber_it(self):
-        product = self.make_product(name="Partial Rose", price="50.00")
+        product = Product.objects.create(
+            name="Partial Rose",
+            description="d",
+            price=Decimal("50.00"),
+            size=50,
+            stock=0,
+            category="Floral",
+        )
         stale = Product.objects.get(pk=product.pk)
-        variant = product.variants.get()
-        variant.price = Decimal("2.00")
-        variant.save(update_fields=["price"])
+        self.assertFalse(stale.has_variants)
+        ProductVariant.objects.create(
+            product=product,
+            name="Fresh",
+            sku="partial-fresh",
+            price=Decimal("2.00"),
+            is_active=True,
+        )
+        self.assertTrue(Product.objects.get(pk=product.pk).has_variants)
 
         stale.save(update_fields=["has_variants"])
 
         stale.refresh_from_db()
-        self.assertEqual(stale.variant_min_price, Decimal("2.00"))
+        # Asserts the field this save actually writes: without the lock and
+        # the locked-value copy, the stale False would overwrite the fresh True.
+        self.assertTrue(stale.has_variants)
 
 
 @tag("products")
@@ -408,6 +424,22 @@ class QuerysetMaintenanceTests(ApiTestCase):
         self.assertIsNone(product.variant_min_price)
         row = _catalogue_queryset().filter(pk=product.pk).values("from_price").first()
         self.assertEqual(row["from_price"], Decimal("12.34"))
+
+    def test_reparenting_a_variant_refreshes_both_products(self):
+        source = self.make_product(name="Source Rose", price="10.00")
+        destination = self.make_product(name="Destination Rose", price="20.00")
+        variant = source.variants.get()
+
+        variant.product = destination
+        variant.save(update_fields=["product"])
+
+        source.refresh_from_db()
+        destination.refresh_from_db()
+        self.assertFalse(source.has_variants)
+        self.assertFalse(source.has_active_variants)
+        self.assertIsNone(source.variant_min_price)
+        self.assertTrue(destination.has_variants)
+        self.assertEqual(destination.variant_min_price, Decimal("10.00"))
 
     def test_queryset_delete_of_one_product_leaves_its_sibling_exact(self):
         first = self.make_product(name="First Rose", price="10.00")

@@ -7,9 +7,9 @@ price fallback when reading.
 
 Rolling deploy: old code does not maintain these columns, so pause catalogue
 and variant writes while this runs and deploy the new code before re-enabling
-them (the 0019 runbook precedent). The final check fails loudly instead of
-committing stale values; reversing to 0026 and re-applying repairs a window
-that was committed by old code.
+them (the 0019 runbook precedent). The repair pass reads the live rows again
+and the final check compares every product in one snapshot, so a window that
+committed stale values fails loudly instead of being certified.
 
 Reverse is a no-op: the fields are dropped by reversing 0026, and the values
 are reproducible from the rows this migration reads.
@@ -17,16 +17,8 @@ are reproducible from the rows this migration reads.
 
 from django.db import migrations, models
 
-_BATCH = 1000
 
-
-def _chunks(values, size=_BATCH):
-    for start in range(0, len(values), size):
-        yield values[start : start + size]
-
-
-def _stale_aggregate(Product, ProductVariant, alias, product_ids):
-    """True when a stored aggregate disagrees with the rows, in one snapshot."""
+def _aggregates(ProductVariant, alias):
     variant_rows = ProductVariant.objects.using(alias).filter(
         product=models.OuterRef("pk")
     )
@@ -36,28 +28,48 @@ def _stale_aggregate(Product, ProductVariant, alias, product_ids):
         .annotate(value=models.Min("price"))
         .values("value")
     )
-    for chunk in _chunks(product_ids):
-        rows = (
-            Product.objects.using(alias)
-            .filter(pk__in=chunk)
-            .annotate(
-                live_any=models.Exists(variant_rows),
-                live_active=models.Exists(active_rows),
-                live_min=models.Subquery(min_price),
-            )
-            .values_list(
-                "has_variants",
-                "live_any",
-                "has_active_variants",
-                "live_active",
-                "variant_min_price",
-                "live_min",
-            )
+    return {
+        "live_any": models.Exists(variant_rows),
+        "live_active": models.Exists(active_rows),
+        "live_min": models.Subquery(min_price),
+    }
+
+
+def _sync(Product, ProductVariant, alias):
+    """Repair both directions from the live rows (first variant, last delete)."""
+    aggregates = _aggregates(ProductVariant, alias)
+    queryset = Product.objects.using(alias).annotate(**aggregates)
+    queryset.filter(live_any=True).update(
+        has_variants=True,
+        has_active_variants=aggregates["live_active"],
+        variant_min_price=aggregates["live_min"],
+    )
+    queryset.filter(live_any=False).exclude(
+        has_variants=False,
+        has_active_variants=False,
+        variant_min_price__isnull=True,
+    ).update(
+        has_variants=False,
+        has_active_variants=False,
+        variant_min_price=None,
+    )
+
+
+def _stale(Product, ProductVariant, alias):
+    """One statement over every product: stored vs live in a single snapshot."""
+    rows = (
+        Product.objects.using(alias)
+        .annotate(**_aggregates(ProductVariant, alias))
+        .values_list(
+            "has_variants",
+            "live_any",
+            "has_active_variants",
+            "live_active",
+            "variant_min_price",
+            "live_min",
         )
-        for stored in rows:
-            if tuple(stored[0::2]) != tuple(stored[1::2]):
-                return True
-    return False
+    )
+    return any(tuple(row[0::2]) != tuple(row[1::2]) for row in rows)
 
 
 def backfill(apps, schema_editor):
@@ -65,29 +77,8 @@ def backfill(apps, schema_editor):
     Product = apps.get_model("products", "Product")
     ProductVariant = apps.get_model("products", "ProductVariant")
 
-    rows = list(
-        ProductVariant.objects.using(alias)
-        .values("product_id")
-        .order_by()
-        .annotate(
-            active=models.Count("id", filter=models.Q(is_active=True)),
-            min_price=models.Min("price", filter=models.Q(is_active=True)),
-        )
-    )
-    product_ids = [row["product_id"] for row in rows]
-    # Preflight: the product FK is the group key, so a duplicate id would
-    # mean two aggregate rows claim one product and the last write wins.
-    if len(product_ids) != len(set(product_ids)):
-        raise RuntimeError("variant aggregate produced duplicate product rows")
-
-    for row in rows:
-        Product.objects.using(alias).filter(pk=row["product_id"]).update(
-            has_variants=True,
-            has_active_variants=row["active"] > 0,
-            variant_min_price=row["min_price"],
-        )
-
-    if _stale_aggregate(Product, ProductVariant, alias, product_ids):
+    _sync(Product, ProductVariant, alias)
+    if _stale(Product, ProductVariant, alias):
         raise RuntimeError(
             "backfill left stale aggregates: a variant write committed during "
             "the migration. Pause writes, then reverse to 0026 and re-apply."
