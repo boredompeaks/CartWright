@@ -887,7 +887,7 @@ def _alert_intent_persist_failure(event_type, error):
 
     def send_alert():
         try:
-            _alert_dead_letter(None, event_type, 0, error)
+            _alert_dead_letter(None, str(event_type), 0, error)
         except Exception:
             logger.exception(
                 "notification intent persist-failure alert failed event=%s",
