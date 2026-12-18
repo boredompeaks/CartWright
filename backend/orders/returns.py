@@ -52,6 +52,7 @@ from .models import (
 )
 from .refunds import RefundGatewayError, RefundRefused, _echo_candidate, issue_refund
 from .state import CAPTURED_MONEY_PAYMENT_STATUSES
+from .tax import refund_tax_share
 
 logger = logging.getLogger("orders.returns")
 
@@ -468,6 +469,11 @@ def refund_amount_for_return(return_request):
     discount = order.discount_amount if order is not None else Decimal("0.00")
     if merchandise > 0:
         gross = gross * (merchandise - discount) / merchandise
+    if order is not None:
+        # Tax is allocated from the frozen snapshot only (never re-quoted):
+        # an exclusive component is additional to the line value above, an
+        # inclusive one is already inside it.
+        gross += refund_tax_share(order=order, lines=lines, prior_by_item=prior_by_item)
     amount = _exact_return_amount(gross, order.currency if order is not None else None)
     if order is None:
         return amount

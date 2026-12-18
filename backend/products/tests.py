@@ -1305,6 +1305,10 @@ SERIALIZER_EXCLUDED_FIELDS = {
     "weight_grams",
     # Back-in-stock episode counter (#241): internal notification state.
     "restock_cycle",
+    # Tax classification keys (tax seam): the rate table's input, never
+    # public catalogue copy; a customer sees the tax breakdown on the order.
+    "tax_code",
+    "hsn_code",
 }
 # task: T-20261120-009 — fields derived from ProductVariant, not columns on Product.
 SERIALIZER_DERIVED_FIELDS = {"price", "stock", "in_stock", "variant_count", "variants"}

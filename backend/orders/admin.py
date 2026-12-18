@@ -47,6 +47,7 @@ from .models import (
     Order,
     OrderItem,
     OrderStatusEvent,
+    OrderTaxLine,
     Refund,
     RefundRequest,
     ReturnRequest,
@@ -106,6 +107,7 @@ class OrderItemInline(admin.TabularInline):
         "price",
         "quantity",
         "subtotal",
+        "tax_amount",
     )
     verbose_name = "Order item (snapshot)"
     verbose_name_plural = "Order items (snapshot)"
@@ -305,6 +307,8 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         "refunded_at",
         "total_amount",
         "discount_amount",
+        "tax_amount",
+        "tax_inclusive",
         "currency",
         "coupon",
         "razorpay_order_id",
@@ -325,6 +329,8 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     "status",
                     "total_amount",
                     "discount_amount",
+                    "tax_amount",
+                    "tax_inclusive",
                     "currency",
                     "coupon",
                     "razorpay_order_id",
@@ -1020,6 +1026,61 @@ class OrderStatusEventAdmin(RoleAwareModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False  # audit history is never deletable
+
+
+@admin.register(OrderTaxLine)
+class OrderTaxLineAdmin(RoleAwareModelAdmin):
+    """View-only surface for the frozen tax snapshot.
+
+    ``orders.read`` can read it; no role gets add/change/delete. Every field is
+    read-only and the model save guard is the second immutable layer, so a
+    live rate edit can never rewrite a historical order's tax.
+    """
+
+    capability_map = {
+        "view": "orders.read",
+        "add": None,
+        "change": None,
+        "delete": None,
+    }
+    list_display = (
+        "order",
+        "order_item",
+        "tax_kind",
+        "rate",
+        "tax_amount",
+        "inclusive",
+        "policy_code",
+        "created_at",
+    )
+    list_filter = ("tax_kind", "inclusive", "reverse_charge")
+    search_fields = ("order__order_number", "order__id", "policy_code", "hsn_code")
+    readonly_fields = (
+        "order",
+        "order_item",
+        "tax_kind",
+        "jurisdiction",
+        "rate",
+        "taxable_base",
+        "tax_amount",
+        "currency",
+        "inclusive",
+        "reverse_charge",
+        "exemption_reason",
+        "tax_code",
+        "hsn_code",
+        "place_of_supply",
+        "customer_tax_id",
+        "policy_code",
+        "policy_version",
+        "created_at",
+    )
+
+    def has_add_permission(self, request):
+        return False  # snapshots are written by checkout only
+
+    def has_delete_permission(self, request, obj=None):
+        return False  # financial history is never deletable
 
 
 @admin.register(Coupon)

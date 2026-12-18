@@ -180,10 +180,12 @@ def dashboard(request):
     # summary gives screen readers the real totals.
     sales_max_revenue = max(day["revenue"] for day in sales_series)
     sales_total_revenue = sum((day["revenue"] for day in sales_series), Decimal("0.00"))
+    sales_total_gmv = sum((day["gmv"] for day in sales_series), Decimal("0.00"))
     sales_total_orders = sum(day["orders"] for day in sales_series)
     sales_summary = (
         f"Sales over time for the last {len(sales_series)} days: "
-        f"{sales_total_orders} paid orders, total revenue ₹{sales_total_revenue}"
+        f"{sales_total_orders} paid orders, net revenue ₹{sales_total_revenue}, "
+        f"gross payable (GMV) ₹{sales_total_gmv}"
     )
 
     # One batched pk -> username fetch (no N+1); a user that vanishes between
@@ -220,6 +222,8 @@ def dashboard(request):
             "status_choices": Order.STATUS_CHOICES,
             "sales_series": sales_series,
             "sales_max_revenue": sales_max_revenue,
+            "sales_total_revenue": sales_total_revenue,
+            "sales_total_gmv": sales_total_gmv,
             "sales_summary": sales_summary,
         },
     )

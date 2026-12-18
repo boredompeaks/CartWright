@@ -3996,6 +3996,14 @@ components:
           format: decimal
           pattern: ^-?\d{0,8}(?:\.\d{0,4})?$
           readOnly: true
+        tax_amount:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,8}(?:\.\d{0,4})?$
+          readOnly: true
+        tax_inclusive:
+          type: boolean
+          readOnly: true
         shipping_method_code:
           type: string
           readOnly: true
@@ -4074,6 +4082,8 @@ components:
       - shipping_method_code
       - state
       - status
+      - tax_amount
+      - tax_inclusive
       - total_amount
       - updated_at
       - user
@@ -4135,6 +4145,11 @@ components:
           format: decimal
           pattern: ^-?\d{0,8}(?:\.\d{0,4})?$
           readOnly: true
+        tax_amount:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,8}(?:\.\d{0,4})?$
+          readOnly: true
         currency:
           type: string
           readOnly: true
@@ -4147,6 +4162,7 @@ components:
       - quantity
       - sku
       - subtotal
+      - tax_amount
       - variant_name
     OrderPaymentMethodEnum:
       enum:
