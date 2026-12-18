@@ -123,7 +123,9 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
         # the product column. An active-only prefetch flips this to "7.50".
         self.assertEqual(by_product["Retired"]["product"]["variant_count"], 0)
         self.assertIsNone(by_product["Retired"]["product"]["price"])
-        # Whole body byte-for-byte against the legacy serializer.
+        # Whole body byte-for-byte against the legacy serializer: both paths
+        # answer id order, so normal carts stay identical; the merge pin below
+        # covers the relocated row, the one intentional order change.
         legacy = CartSerializer(Cart.objects.get(pk=cart.pk)).data
         self.assertEqual(res.content, JSONRenderer().render(legacy))
 
