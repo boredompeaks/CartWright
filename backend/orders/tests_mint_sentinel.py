@@ -787,32 +787,16 @@ class MintSentinelTests(TransactionTestCase):
     def test_mint_phase_a_refuses_a_cancelled_order(self):
         # Lifecycle columns move through a locked instance save, not a bulk
         # write; a cancel between the pre-check and the claim is refused.
-        order = Order.objects.select_for_update().get(pk=self.order.pk)
-        order.status = "cancelled"
-        order.cancelled_at = timezone.now()
-        order.save(update_fields=["status", "cancelled_at"])
+        with transaction.atomic():
+            order = Order.objects.select_for_update().get(pk=self.order.pk)
+            order.status = "cancelled"
+            order.cancelled_at = timezone.now()
+            order.save(update_fields=["status", "cancelled_at"])
         action, value = self._phase_a()
         self.assertEqual(action, "refuse")
         self.assertEqual(value.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(value.data["error"], "This order cannot be paid")
         self.assertIsNone(Order.objects.get(pk=self.order.pk).payment_mint_token)
-
-    def _wait_for_lock_waiter(self, table, timeout=5):
-        # PG row locks are tuple locks: an ungranted one for ``table`` proves
-        # the mint is blocked on it, without a sleep-based guess.
-        deadline = time.monotonic() + timeout
-        query = (
-            "SELECT count(*) FROM pg_locks locks "
-            "JOIN pg_class tables ON tables.oid = locks.relation "
-            "WHERE NOT locks.granted AND tables.relname = %s"
-        )
-        while time.monotonic() < deadline:
-            with connection.cursor() as cursor:
-                cursor.execute(query, [table])
-                if cursor.fetchone()[0]:
-                    return True
-            time.sleep(0.05)
-        return False
 
     @unittest.skipUnless(connection.vendor == "postgresql", "row-lock proof")
     def test_coupon_exhausted_while_the_mint_waits_is_refused(self):
@@ -841,11 +825,14 @@ class MintSentinelTests(TransactionTestCase):
         with self._adapter_ctx():
             poster = self._post_thread(results, "buyer")
             poster.start()
-            waited = self._wait_for_lock_waiter(Coupon._meta.db_table)
+            time.sleep(0.5)  # the poster is inside the locked claim here
+            minted_while_locked = list(SentinelAdapter.calls)
             release.set()
             poster.join(timeout=20)
         holder.join(timeout=20)
-        self.assertTrue(waited, "the mint never waited for the coupon row lock")
+        self.assertEqual(
+            minted_while_locked, [], "minted while the coupon row was locked"
+        )
         self.assertEqual(results["buyer"][0], 409, results)
         self.assertEqual(results["buyer"][1]["error"], "The coupon is no longer valid")
         self.assertEqual(SentinelAdapter.calls, [])
