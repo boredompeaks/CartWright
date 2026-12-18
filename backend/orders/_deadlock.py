@@ -1,15 +1,19 @@
-"""Bounded retry for PostgreSQL deadlocks on the sale-commit path.
+"""Bounded retry for PostgreSQL deadlocks and the HTTP answer at exhaustion.
 
-A dependency-free leaf: ``orders.inventory`` re-exports this block and
-``orders.refunds`` imports it directly, so the refund writer no longer has to
-import the inventory module to retry a deadlocked write.
+A leaf: ``orders.inventory`` re-exports the retry block and ``orders.refunds``
+imports it directly, so the refund writer no longer has to import the
+inventory module to retry a deadlocked write. The view-boundary mapping lives
+here too, so every endpoint answers exhausted contention the same way.
 """
 
 import logging
 import random
 import time
+from functools import wraps
 
 from django.db import OperationalError
+from rest_framework import status
+from rest_framework.response import Response
 
 # Historical channel, kept on purpose: this block moved out of
 # orders.inventory and operators/tests pin that logger name for the retry
@@ -68,3 +72,33 @@ def with_deadlock_retries(fn, /, *args, attempts=SALE_COMMIT_ATTEMPTS, **kwargs)
                 delay,
             )
             time.sleep(delay)
+
+
+def map_deadlock_exhaustion(view):
+    """Answer a deadlock that outlived its retries as 503 + Retry-After.
+
+    Applied under ``@api_view`` so it wraps the view body: every atomic the
+    body opened has rolled back by the time the error reaches here, which is
+    what makes the 503 truthful (nothing partial committed) and retryable.
+    Non-deadlock OperationalErrors keep their 500.
+    """
+
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        try:
+            return view(*args, **kwargs)
+        except OperationalError as exc:
+            if not _is_deadlock(exc):
+                raise
+            logger.warning(
+                "Deadlock retries exhausted at the %s boundary: %s",
+                view.__name__,
+                exc,
+            )
+            return Response(
+                {"error": "The store is busy; retry shortly"},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                headers={"Retry-After": "1"},
+            )
+
+    return wrapper

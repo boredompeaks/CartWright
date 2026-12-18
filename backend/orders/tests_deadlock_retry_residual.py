@@ -116,7 +116,9 @@ class CheckoutDeadlockRetryTests(OrderTestBase):
         self.assertEqual(Order.objects.filter(user=self.buyer).count(), 0)
         self.assertEqual(StockReservation.objects.filter(owner=self.buyer).count(), 0)
 
-    def test_deadlock_exhaustion_surfaces_with_no_partial_writes(self):
+    def test_deadlock_exhaustion_answers_503_with_retry_after_and_no_partial_writes(
+        self,
+    ):
         calls = []
 
         def always_deadlocked(order, lines, user):
@@ -127,8 +129,9 @@ class CheckoutDeadlockRetryTests(OrderTestBase):
             checkout_module, "_mint_order_reservations", side_effect=always_deadlocked
         ):
             with self.assertLogs("orders.inventory", level="ERROR") as logs:
-                with self.assertRaises(OperationalError):
-                    self.checkout()
+                res = self.checkout()
+        self.assertEqual(res.status_code, 503, res.data)
+        self.assertEqual(res.headers.get("Retry-After"), "1")
         self.assertEqual(len(calls), 3)
         self.assertTrue(any("exhausted" in line for line in logs.output))
         self.assertEqual(Order.objects.filter(user=self.buyer).count(), 0)
