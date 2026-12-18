@@ -13,12 +13,15 @@ import os
 import random
 import tempfile
 import threading
+import time
 from decimal import Decimal
 from unittest import mock
 
+from django.contrib import admin as django_admin
+from django.contrib.auth.models import User
 from django.core.management import call_command
-from django.db import close_old_connections, connection
-from django.test import TransactionTestCase, tag
+from django.db import close_old_connections, connection, transaction
+from django.test import RequestFactory, TransactionTestCase, tag
 from django.test.utils import CaptureQueriesContext
 
 from common.testing import ApiTestCase
@@ -27,6 +30,7 @@ from products.models import (
     ProductVariant,
     ProductVariantQuerySet,
     _aggregate_chunks,
+    lock_catalogue_aggregates,
 )
 from products.views import _catalogue_queryset
 
@@ -801,6 +805,111 @@ class QuerysetDeleteReparentRaceTests(TransactionTestCase):
                 )
 
 
+@tag("products", "e2e")
+class AdminDeleteLockOrderTests(TransactionTestCase):
+    """Admin bulk delete and catalogue edits share one lock order.
+
+    The admin bulk delete locks its product rows and only then runs the
+    queryset delete, which takes the catalogue advisory lock; a catalogue
+    edit takes the advisory lock and then the product row in
+    ``Product.save()``. Two real connections on the unfixed head deadlock
+    (PostgreSQL aborts one with "deadlock detected"); with the advisory lock
+    taken first the two writers serialize (#355 P2).
+    """
+
+    def test_admin_bulk_delete_and_catalogue_edit_serialize(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("the catalogue advisory lock is PostgreSQL-only")
+        product = Product.objects.create(
+            name="Admin Lock Order Rose",
+            description="d",
+            price=Decimal("10.00"),
+            size=50,
+            stock=0,
+            category="Floral",
+        )
+        keep = ProductVariant.objects.create(
+            product=product,
+            name="Keep",
+            sku="admin-order-keep",
+            price=Decimal("8.00"),
+            stock=1,
+        )
+        doomed = ProductVariant.objects.create(
+            product=product,
+            name="Doomed",
+            sku="admin-order-doomed",
+            price=Decimal("9.00"),
+            stock=1,
+        )
+        request = RequestFactory().post("/admin/")
+        request.user = User.objects.create_user(
+            username="admin-lock-order", password="x"
+        )
+        variant_admin = django_admin.site._registry[ProductVariant]
+        errors = []
+        admin_locked = threading.Event()
+        original_delete = ProductVariantQuerySet.delete
+
+        def delete_after_edit_blocks(queryset):
+            # Reached after the admin locked its product rows (both lock
+            # orders pass through this queryset delete). Wait until the edit
+            # thread is blocked on a lock - the advisory one once the order is
+            # fixed, our product row on the unfixed head - so the writers'
+            # lock attempts provably overlap before continuing.
+            admin_locked.set()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT COUNT(*) FROM pg_locks "
+                        "WHERE NOT granted AND pid <> pg_backend_pid()"
+                    )
+                    if cursor.fetchone()[0]:
+                        break
+                time.sleep(0.01)
+            return original_delete(queryset)
+
+        def admin_delete():
+            close_old_connections()
+            try:
+                with mock.patch.object(
+                    ProductVariantQuerySet, "delete", delete_after_edit_blocks
+                ):
+                    variant_admin.delete_queryset(
+                        request, ProductVariant.objects.filter(pk=doomed.pk)
+                    )
+            except Exception as exc:  # pragma: no cover - surfaced below
+                errors.append(("admin", type(exc).__name__, str(exc)[:200]))
+            finally:
+                close_old_connections()
+
+        def catalogue_edit():
+            close_old_connections()
+            try:
+                admin_locked.wait(timeout=10)
+                with transaction.atomic():
+                    lock_catalogue_aggregates()
+                    list(Product.objects.select_for_update().filter(pk=product.pk))
+            except Exception as exc:  # pragma: no cover - surfaced below
+                errors.append(("edit", type(exc).__name__, str(exc)[:200]))
+            finally:
+                close_old_connections()
+
+        threads = [
+            threading.Thread(target=admin_delete),
+            threading.Thread(target=catalogue_edit),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertFalse(any(thread.is_alive() for thread in threads), "a writer hung")
+        self.assertEqual(errors, [])
+        self.assertFalse(ProductVariant.objects.filter(pk=doomed.pk).exists())
+        self.assertTrue(ProductVariant.objects.filter(pk=keep.pk).exists())
+
+
 @tag("products")
 class CatalogueLockOrderTests(ApiTestCase):
     def setUp(self):
@@ -839,6 +948,36 @@ class CatalogueLockOrderTests(ApiTestCase):
         ]
         self.assertTrue(advisory, "the catalogue update took no advisory lock")
         self.assertTrue(product_locks, "the catalogue update locked no product row")
+        self.assertLess(
+            min(advisory),
+            min(product_locks),
+            "the advisory lock must precede every product row lock",
+        )
+
+    def test_admin_bulk_delete_takes_the_advisory_lock_before_product_locks(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("the catalogue advisory lock is PostgreSQL-only")
+        request = RequestFactory().post("/admin/")
+        request.user = self.make_staff(username="delete-order-admin")
+        variant_admin = django_admin.site._registry[ProductVariant]
+        doomed = self.product.variants.order_by("id").first()
+        with CaptureQueriesContext(connection) as captured:
+            variant_admin.delete_queryset(
+                request, ProductVariant.objects.filter(pk=doomed.pk)
+            )
+        statements = [query["sql"] for query in captured.captured_queries]
+        advisory = [
+            index
+            for index, sql in enumerate(statements)
+            if "pg_advisory_xact_lock" in sql
+        ]
+        product_locks = [
+            index
+            for index, sql in enumerate(statements)
+            if "FOR UPDATE" in sql and "products_products" in sql
+        ]
+        self.assertTrue(advisory, "the bulk delete took no advisory lock")
+        self.assertTrue(product_locks, "the bulk delete locked no product row")
         self.assertLess(
             min(advisory),
             min(product_locks),
