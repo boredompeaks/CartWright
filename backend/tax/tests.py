@@ -2235,6 +2235,34 @@ class GateFindingTests(SimpleTestCase):
         self.assertEqual(gst.normalise_region(""), "")
         self.assertEqual(TaxRegime().normalise_region("Karnataka"), "Karnataka")
 
+    def test_policy_builder_keeps_every_explicit_option(self):
+        gst = GSTRegime()
+        rule = standard_rule("cgst", Decimal("9"), "IN")
+        policy = gst.build_policy(
+            code="x",
+            version="2",
+            place_of_supply="IN-MH",
+            rules=[rule],
+            currency="USD",
+            inclusive=False,
+            rounding=RoundingPolicy(scope="invoice", mode="half_even"),
+            seller_jurisdiction="IN-KA",
+            discount_basis="after_tax",
+            shipping_taxability="never",
+            price_display="both",
+            reverse_charge_enabled=True,
+        )
+        self.assertEqual(policy.currency, "USD")
+        self.assertFalse(policy.inclusive)
+        self.assertEqual(
+            policy.rounding, RoundingPolicy(scope="invoice", mode="half_even")
+        )
+        self.assertEqual(policy.seller_jurisdiction, "IN-KA")
+        self.assertEqual(policy.discount_basis, "after_tax")
+        self.assertEqual(policy.shipping_taxability, "never")
+        self.assertEqual(policy.price_display, "both")
+        self.assertTrue(policy.reverse_charge_enabled)
+
     def test_policy_builder_keeps_an_explicit_price_display(self):
         gst = GSTRegime()
         rule = standard_rule("cgst", Decimal("9"), "IN")
