@@ -449,6 +449,17 @@ class QuerysetMaintenanceTests(ApiTestCase):
         self.assertTrue(destination.has_variants)
         self.assertEqual(destination.variant_min_price, Decimal("10.00"))
 
+    def test_queryset_delete_refreshes_by_product_not_variant_id(self):
+        filler = self.make_product(name="Filler Rose")
+        self.make_variant(product=filler, name="Extra")
+        product = self.make_product(name="Target Rose", price="12.34")
+        self.assertNotEqual(product.pk, product.variants.get().pk)
+
+        product.variants.all().delete()
+
+        product.refresh_from_db()
+        self.assertFalse(product.has_variants)
+
     def test_queryset_delete_of_one_product_leaves_its_sibling_exact(self):
         first = self.make_product(name="First Rose", price="10.00")
         second = self.make_product(name="Second Rose", price="20.00")
