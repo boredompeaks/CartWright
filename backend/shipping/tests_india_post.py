@@ -23,8 +23,9 @@ from common.roles import ROLE_ADMIN, ROLE_SUPPORT
 from common.testing import ApiTestCase
 from orders.models import Order, OrderItem
 from products.models import ProductVariant, StockMovement
+from shipping.booking_hook import book_shipment_on_sale_committed
 from shipping.checks import _shipping_adapter_check
-from shipping.lifecycle import append_carrier_scan, book_shipment_on_sale_committed
+from shipping.lifecycle import append_carrier_scan
 from shipping.models import (
     Shipment,
     ShipmentEvent,
