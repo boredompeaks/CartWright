@@ -1354,10 +1354,12 @@ class DeadLetterAlertTransactionTests(TransactionTestCase):
         # One shared cooldown bucket muted the second alert: a dead letter and
         # an intent-persist failure carry different triage information, so
         # each must produce its own mail without clearing the cache between.
+        from ops.tasks import send_notification_persist_failure_alert
+
         with override_settings(ALERT_RECIPIENTS="ops@example.test"):
             with mock.patch.object(notifications, "send_email") as send:
                 alerts.dead_letter_alert(1, "order.shipped", 5, "RuntimeError: boom")
-                alerts.notify_intent_persist_failure(
+                send_notification_persist_failure_alert(
                     "refund.settled", "RuntimeError: refused"
                 )
         self.assertEqual(send.call_count, 2)
