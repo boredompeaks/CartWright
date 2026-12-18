@@ -140,6 +140,19 @@ class HealSummary:
         return {key: value for key, value in self.__dict__.items() if value}
 
 
+class _ProbeBudget:
+    """Provider reads one pass may make, shared by every read path."""
+
+    def __init__(self, limit):
+        self.left = limit
+
+    def take(self):
+        if self.left <= 0:
+            return False
+        self.left -= 1
+        return True
+
+
 def _healer_event_id(gateway_payment_id):
     """Deterministic event id for one gateway payment, column-bounded."""
     raw = f"{HEALER_EVENT_PREFIX}{gateway_payment_id}"
@@ -382,14 +395,15 @@ def _can_retry_refused(order, event):
     )
 
 
-def _retry_refused_capture(order, event, summary):
+def _retry_refused_capture(order, event, summary, budget):
     """Re-drive a refused capture once per cooldown through the SAME handler.
 
     A capture can be refused while the store is closed after passing every
     money gate: the bind is blocked, the refusal is terminal, and nothing
     revisits it. Re-opening the event row as ``RECORDED`` and replaying it is
     the existing replay path - the order lock and the handler's gates decide
-    again, so the bind still happens at most once.
+    again, so the bind still happens at most once. Returns ``False`` when the
+    confirming provider read had no budget left.
     """
     marker = f"{RETRY_CACHE_PREFIX}{event.event_id}"
     if not cache.add(marker, True, timeout=settings.STRAND_HEAL_PROBE_COOLDOWN_SECONDS):
@@ -399,7 +413,7 @@ def _retry_refused_capture(order, event, summary):
             outcome=event.outcome,
         )
         _record_and_alert(summary, resolution, order.pk)
-        return
+        return True
     # The stored payload is the capture AS SENT. Before binding it held, read
     # the payment's CURRENT state: an out-of-band refund with a missed webhook
     # must not be re-bound as refundable, or a later auto-refund could pay the
@@ -414,7 +428,12 @@ def _retry_refused_capture(order, event, summary):
             ),
             order.pk,
         )
-        return
+        return True
+    if not budget.take():
+        # No provider read happened: release the cooldown so the next pass
+        # resumes at this event instead of waiting out a window it never used.
+        cache.delete(marker)
+        return False
     try:
         record = get_provider_adapter().fetch_payment_record(event.gateway_payment_id)
     except ProviderPaymentNotFound:
@@ -427,7 +446,7 @@ def _retry_refused_capture(order, event, summary):
             ),
             order.pk,
         )
-        return
+        return True
     except ProviderUnavailable as exc:
         _record_and_alert(
             summary,
@@ -438,7 +457,7 @@ def _retry_refused_capture(order, event, summary):
             ),
             order.pk,
         )
-        return
+        return True
     if _already_refunded(record):
         refunded_minor, _refund_status = _refunded_minor(record)
         recorded_minor = _recorded_refund_minor(order, event.gateway_payment_id)
@@ -464,7 +483,7 @@ def _retry_refused_capture(order, event, summary):
                 ),
                 order.pk,
             )
-            return
+            return True
     if str(record.id or "") != str(event.gateway_payment_id or "") or str(
         record.gateway_order_id or ""
     ) != str(order.razorpay_order_id or ""):
@@ -477,12 +496,12 @@ def _retry_refused_capture(order, event, summary):
             ),
             order.pk,
         )
-        return
+        return True
     try:
         with transaction.atomic():
             locked = PaymentEvent.objects.select_for_update().get(pk=event.pk)
             if locked.outcome != PaymentEvent.Outcome.REFUSED:
-                return
+                return True
             locked.outcome = PaymentEvent.Outcome.RECORDED
             locked.save(update_fields=["outcome"])
             outcome = replay_recorded_event(locked)
@@ -503,6 +522,7 @@ def _retry_refused_capture(order, event, summary):
     ):
         _record_resolution(order.pk, event, resolution)
     _record_and_alert(summary, resolution, order.pk)
+    return True
 
 
 def _resume_existing(event, order_pk):
@@ -579,13 +599,17 @@ def _apply_capture(order, body):
         return with_deadlock_retries(_resume_existing, event, order.pk)
 
 
-def _handle_local(order, evidence, summary):
-    """Resolve from local evidence without asking the provider."""
+def _handle_local(order, evidence, summary, budget):
+    """Resolve from local evidence without asking the provider.
+
+    Returns ``False`` when the evidence needs a provider read this pass cannot
+    afford, so the caller stops with the cursor still before this order.
+    """
     kind, value = evidence
     if kind == "replay":
         summary.local_events += 1
         _record_and_alert(summary, _resume_existing(value, order.pk), order.pk)
-        return
+        return True
     if kind in ("refused", "applied"):
         summary.local_events += 1
         resolution = _resolution_for(
@@ -598,23 +622,31 @@ def _handle_local(order, evidence, summary):
             and resolution.kind == RESOLUTION_UNRESOLVED
             and _can_retry_refused(order, value)
         ):
-            _retry_refused_capture(order, value, summary)
-            return
+            return _retry_refused_capture(order, value, summary, budget)
         _record_and_alert(summary, resolution, order.pk)
-        return
+        return True
     # "payment_id": the local row names the gateway payment, so a provider
     # read can confirm it without the order-payments listing.
+    resolution = _heal_known_payment(order, value, summary, budget)
+    if resolution is None:
+        return False
     summary.local_events += 1
-    _record_and_alert(summary, _heal_known_payment(order, value, summary), order.pk)
+    _record_and_alert(summary, resolution, order.pk)
+    return True
 
 
-def _heal_known_payment(order, payment_id, summary):
-    """Confirm a locally named payment at the provider and drive the handler."""
+def _heal_known_payment(order, payment_id, summary, budget):
+    """Confirm a locally named payment at the provider and drive the handler.
+
+    Returns ``None`` when this pass has no provider read left.
+    """
     if not _provider_ready():
         return Resolution(RESOLUTION_NOOP, payment_id, "provider not configured")
     adapter = get_provider_adapter()
     if not payment_id:
         return Resolution(RESOLUTION_NOOP, "", "no gateway payment id")
+    if not budget.take():
+        return None
     try:
         record = adapter.fetch_payment_record(payment_id)
     except ProviderPaymentNotFound:
@@ -797,27 +829,30 @@ def heal_stranded_captures(*, now=None):
         return summary
 
     adapter = get_provider_adapter() if _provider_ready() else None
-    probes_left = settings.STRAND_HEAL_PROBE_BATCH if adapter is not None else 0
+    budget = _ProbeBudget(
+        settings.STRAND_HEAL_PROBE_BATCH if adapter is not None else 0
+    )
     examined_upto = None
     for order in _candidate_orders(now):
         summary.scanned += 1
         try:
             evidence = _local_evidence(order)
             if evidence is not None:
-                _handle_local(order, evidence, summary)
+                if not _handle_local(order, evidence, summary, budget):
+                    summary.skipped += 1
+                    break
                 examined_upto = order.pk
                 continue
             if _probe_cooling(order.pk):
                 summary.skipped += 1
                 examined_upto = order.pk
                 continue
-            if probes_left <= 0:
+            if not budget.take():
                 # Stop BEFORE this order: the saved cursor resumes here, so a
                 # later pass cannot rotate past a capture that was never
                 # probed just because an earlier page used the budget.
                 summary.skipped += 1
                 break
-            probes_left -= 1
             _probe_order(order, adapter, summary)
             examined_upto = order.pk
         except Exception:
