@@ -5,6 +5,7 @@ from rest_framework.renderers import JSONRenderer
 
 from cart.models import Cart, CartItem
 from cart.serializers import CartSerializer
+from cart.services import _merge_items
 
 try:  # the prefetched helper this pin exists for
     from cart.serializers import serialize_cart
@@ -24,6 +25,11 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
     unprefetched line costs one product query plus eight variant queries.
     The budget is a literal on purpose: a new query on the cart read path
     must be argued for, not absorbed.
+
+    Line order is id order (CartItem.Meta.ordering), not heap order: a row
+    relocated by a non-HOT UPDATE keeps its id position instead of moving to
+    the heap end. That is the one intentional difference from the old response
+    order; carts without a relocated row stay byte-identical.
     """
 
     def _seed(self):
@@ -155,6 +161,49 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
             [line.id for line in lines],
         )
         legacy = CartSerializer(Cart.objects.get(pk=cart.pk)).data
+        self.assertEqual(res.content, JSONRenderer().render(legacy))
+
+    def test_merge_adopting_a_variant_keeps_id_order_on_both_paths(self):
+        """A merge that gives a legacy line its variant is a non-HOT UPDATE.
+
+        The updated row leaves its heap slot, so the old bare-FK order answered
+        it last ([2, 1]). Line order is id order on purpose: the relocated row
+        keeps its id position. That is the one intentional difference from the
+        old heap order; every cart without a relocated row stays byte-identical.
+        """
+        self.client.get("/api/cart/")
+        cart = Cart.objects.get()
+        # One variant only: the product's nested variant list is not under test
+        # here, and two variants can reorder between the prefetch and the
+        # legacy per-product query.
+        first_product = Product.objects.create(
+            name="Merged first",
+            description="Adopts a variant.",
+            price=Decimal("5.00"),
+            size=50,
+            stock=10,
+            category="Floral",
+        )
+        second_product = self.make_product(name="Merged second", stock=10)
+        variant = self.make_variant(
+            product=first_product,
+            name="Adopted",
+            sku="MERGE-ADOPT",
+            price="5.00",
+            stock=5,
+        )
+        first = CartItem.objects.create(cart=cart, product=first_product)
+        second = CartItem.objects.create(cart=cart, product=second_product)
+        guest = Cart.objects.create(session_id="merge-guest")
+        CartItem.objects.create(cart=guest, product=first_product, variant=variant)
+
+        _merge_items(guest, cart)  # adopts the variant: UPDATE of the indexed FK
+
+        res = self.client.get("/api/cart/")
+        legacy = CartSerializer(Cart.objects.get(pk=cart.pk)).data
+        expected = [first.id, second.id]
+        self.assertEqual([item["id"] for item in res.data["items"]], expected)
+        self.assertEqual([item["id"] for item in legacy["items"]], expected)
         self.assertEqual(res.content, JSONRenderer().render(legacy))
 
     def test_serializing_a_concurrently_deleted_cart_does_not_raise(self):

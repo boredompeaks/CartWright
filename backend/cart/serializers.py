@@ -60,8 +60,10 @@ def serialize_cart(cart):
         [cart],
         Prefetch(
             "items",
-            # The join groups rows by product, so pin the line order the plain
-            # FK query returned; id is insertion order.
+            # The join groups rows by product, so pin the line order: line
+            # order is id order (CartItem.Meta.ordering), the documented
+            # contract. A row relocated by a non-HOT UPDATE keeps its id
+            # position; the old heap order moved it to the end.
             queryset=CartItem.objects.select_related("product")
             .prefetch_related("product__variants")
             .order_by("id"),
