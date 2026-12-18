@@ -369,6 +369,33 @@ class QuerysetMaintenanceTests(ApiTestCase):
         self.assertEqual(product.variant_min_price, Decimal("3.00"))
         self.assertTrue(product.has_active_variants)
 
+    def test_bulk_create_forwards_batching_options(self):
+        product = self.make_product(name="Batch Rose", price="50.00")
+        with CaptureQueriesContext(connection) as captured:
+            ProductVariant.objects.bulk_create(
+                [
+                    ProductVariant(
+                        product=product,
+                        name="Batch One",
+                        price=Decimal("4.00"),
+                        is_active=True,
+                    ),
+                    ProductVariant(
+                        product=product,
+                        name="Batch Two",
+                        price=Decimal("5.00"),
+                        is_active=True,
+                    ),
+                ],
+                batch_size=1,
+            )
+        inserts = [
+            query
+            for query in captured.captured_queries
+            if query["sql"].lstrip().upper().startswith("INSERT")
+        ]
+        self.assertEqual(len(inserts), 2)
+
     def test_queryset_delete_restores_the_legacy_fallback(self):
         product = self.make_product(name="Drained Rose", price="12.34")
         product.variants.all().delete()
