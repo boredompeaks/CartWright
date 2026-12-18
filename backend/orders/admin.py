@@ -28,6 +28,10 @@ from common.saved_filters import SavedFilterMixin
 # vocabulary the API twin uses.
 from products.models import StockReservation
 
+# Carrier cancel is called through the module so tests patching
+# ``shipping.lifecycle.cancel_shipment_booking`` keep their seam.
+from shipping import lifecycle as shipping_lifecycle
+
 # The ONE issuance core, bound as a module because ``issue_refund`` is also the
 # action's name on OrderAdmin; the API seam and this admin action call the same
 # locks, balance gate and gateway call.
@@ -559,10 +563,8 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         # logged, never a rollback of the cancellation just committed).
         # PR215-delta1: only the transition fires carrier cancel, not re-saves.
         if change and old != obj.status and obj.status == "cancelled":
-            from shipping.lifecycle import cancel_shipment_booking
-
             for shipment in obj.shipments.all():
-                cancel_shipment_booking(shipment)
+                shipping_lifecycle.cancel_shipment_booking(shipment)
 
     @staticmethod
     def _locked_orders(queryset, pks):

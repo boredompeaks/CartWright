@@ -38,6 +38,7 @@ from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
 # ``orders.inventory.commit_order_sale``, shared with the gateway webhook.
 from products.models import StockReservation
 
+from .._deadlock import map_deadlock_exhaustion
 from ..access import (
     GUEST_TOKEN_HEADER,
     guest_token,
@@ -1073,6 +1074,7 @@ def _commit_sale_and_clear_session_cart(request, order, product_ids):
 # The gate runs before signature verification, order lookup or any write:
 # a closed store records no payment attempt and confirms no order.
 @_maintenance_gated
+@map_deadlock_exhaustion
 def verify_payment(request):
 
     body = _object_body(request.data)

@@ -18,10 +18,10 @@ from orders.models import Order, OrderItem
 from products.models import Product
 from shipping import lifecycle
 from shipping import views as shipping_views
+from shipping.booking_hook import book_shipment_on_sale_committed
 from shipping.checks import _shipping_adapter_check
 from shipping.lifecycle import (
     book_shipment,
-    book_shipment_on_sale_committed,
     cancel_shipment_booking,
 )
 from shipping.models import (

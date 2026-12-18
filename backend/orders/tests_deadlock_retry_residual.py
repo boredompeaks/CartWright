@@ -19,12 +19,19 @@ from unittest import mock
 
 from django.contrib.auth.models import User
 from django.db import OperationalError, connection, connections, transaction
-from django.test import RequestFactory, TransactionTestCase, override_settings, tag
+from django.test import (
+    RequestFactory,
+    SimpleTestCase,
+    TransactionTestCase,
+    override_settings,
+    tag,
+)
 from django.utils import timezone
 
 from cart.models import CartItem
 from orders import held_auto_refund
 from orders import refunds as refund_module
+from orders._deadlock import with_deadlock_retries
 from orders.inventory import bind_held_capture
 from orders.models import Order, PaymentEvent, Refund
 from orders.refunds import issue_refund
@@ -34,6 +41,52 @@ from orders.tests_refunds import RefundTestBase
 from orders.views import checkout as checkout_module
 from orders.webhooks import replay_recorded_event
 from products.models import StockReservation
+
+
+@tag("orders")
+class SqlstateDeadlockClassifierTests(SimpleTestCase):
+    """A driver error is retried on SQLSTATE alone, whatever the locale.
+
+    psycopg 3 exposes ``sqlstate`` (not ``pgcode``), and its message is
+    localized, so a classifier reading only English text or ``pgcode`` misses
+    a real deadlock/serialization failure.
+    """
+
+    @staticmethod
+    def _driver_error(sqlstate, *, on_cause=False):
+        exc = OperationalError("Sperre erkannt")
+        target = exc
+        if on_cause:
+            target = Exception("database error")
+            exc.__cause__ = target
+        target.sqlstate = sqlstate
+        return exc
+
+    def test_sqlstate_alone_retries_both_deadlock_codes(self):
+        for sqlstate in ("40P01", "40001"):
+            with self.subTest(sqlstate=sqlstate):
+                attempts = []
+
+                def flaky(attempts=attempts, sqlstate=sqlstate):
+                    attempts.append(1)
+                    if len(attempts) == 1:
+                        raise self._driver_error(sqlstate)
+                    return "committed"
+
+                self.assertEqual(with_deadlock_retries(flaky), "committed")
+                self.assertEqual(len(attempts), 2)
+
+    def test_sqlstate_on_the_cause_is_read(self):
+        attempts = []
+
+        def flaky():
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise self._driver_error("40001", on_cause=True)
+            return "committed"
+
+        self.assertEqual(with_deadlock_retries(flaky), "committed")
+        self.assertEqual(len(attempts), 2)
 
 
 @tag("orders")
@@ -116,23 +169,62 @@ class CheckoutDeadlockRetryTests(OrderTestBase):
         self.assertEqual(Order.objects.filter(user=self.buyer).count(), 0)
         self.assertEqual(StockReservation.objects.filter(owner=self.buyer).count(), 0)
 
-    def test_deadlock_exhaustion_surfaces_with_no_partial_writes(self):
-        calls = []
+    def test_deadlock_exhaustion_answers_503_with_retry_after_and_no_partial_writes(
+        self,
+    ):
+        for sqlstate in ("40P01", "40001"):
+            with self.subTest(sqlstate=sqlstate):
+                calls = []
 
+                def always_deadlocked(
+                    order, lines, user, calls=calls, sqlstate=sqlstate
+                ):
+                    calls.append(order.pk)
+                    exc = OperationalError("Sperre erkannt")
+                    exc.sqlstate = sqlstate
+                    raise exc
+
+                with mock.patch.object(
+                    checkout_module,
+                    "_mint_order_reservations",
+                    side_effect=always_deadlocked,
+                ):
+                    with self.assertLogs("orders.inventory", level="ERROR") as logs:
+                        res = self.checkout()
+                self.assertEqual(res.status_code, 503, res.data)
+                self.assertEqual(res.headers.get("Retry-After"), "1")
+                self.assertEqual(len(calls), 3)
+                self.assertTrue(any("exhausted" in line for line in logs.output))
+                self.assertEqual(Order.objects.filter(user=self.buyer).count(), 0)
+                self.assertEqual(
+                    StockReservation.objects.filter(owner=self.buyer).count(), 0
+                )
+
+    def test_deadlock_exhaustion_503_is_envelope_clean_under_strict_mode(self):
         def always_deadlocked(order, lines, user):
-            calls.append(order.pk)
-            raise OperationalError("deadlock detected (40P01)")
+            exc = OperationalError("Sperre erkannt")
+            exc.sqlstate = "40P01"
+            raise exc
 
-        with mock.patch.object(
-            checkout_module, "_mint_order_reservations", side_effect=always_deadlocked
+        with (
+            mock.patch.object(
+                checkout_module,
+                "_mint_order_reservations",
+                side_effect=always_deadlocked,
+            ),
+            override_settings(ERROR_ENVELOPE_STRICT=True),
         ):
-            with self.assertLogs("orders.inventory", level="ERROR") as logs:
-                with self.assertRaises(OperationalError):
-                    self.checkout()
-        self.assertEqual(len(calls), 3)
-        self.assertTrue(any("exhausted" in line for line in logs.output))
-        self.assertEqual(Order.objects.filter(user=self.buyer).count(), 0)
-        self.assertEqual(StockReservation.objects.filter(owner=self.buyer).count(), 0)
+            res = self.checkout()
+        self.assertEqual(res.status_code, 503, res.data)
+        self.assertEqual(res.headers.get("Retry-After"), "1")
+        self.assertEqual(
+            res.data,
+            {
+                "error": "The store is busy; retry shortly",
+                "code": "server_error",
+                "details": {},
+            },
+        )
 
 
 @tag("orders")

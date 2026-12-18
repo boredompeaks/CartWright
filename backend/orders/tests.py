@@ -14,7 +14,13 @@ from django.contrib.auth.models import User
 from django.core import mail
 from django.core.cache import cache
 from django.core.management import call_command
-from django.db import DatabaseError, IntegrityError, connection, transaction
+from django.db import (
+    DatabaseError,
+    IntegrityError,
+    OperationalError,
+    connection,
+    transaction,
+)
 from django.test import SimpleTestCase, TransactionTestCase, override_settings, tag
 from django.utils import timezone
 from rest_framework.settings import api_settings
@@ -1271,6 +1277,31 @@ class VerifyPaymentTests(OrderTestBase):
             "razorpay_signature": "sig",
         }
         return client_mock, order, payload
+
+    def test_deadlock_exhaustion_answers_503_with_retry_after(self):
+        _client_mock, order, payload = self._prepare_paid_setup()
+        attempts = []
+
+        def always_deadlocked(locked_order):
+            attempts.append(locked_order.pk)
+            raise OperationalError("deadlock detected (40P01)")
+
+        with mock.patch.object(
+            payment_views, "commit_order_sale", side_effect=always_deadlocked
+        ):
+            with self.assertLogs("orders.inventory", level="ERROR") as logs:
+                res = self.client.post(
+                    "/api/orders/payment/verify/", payload, format="json"
+                )
+        self.assertEqual(res.status_code, 503, res.data)
+        self.assertEqual(res.headers.get("Retry-After"), "1")
+        self.assertEqual(len(attempts), 3)
+        self.assertTrue(any("exhausted" in line for line in logs.output))
+        order.refresh_from_db()
+        self.assertEqual(order.status, "pending")
+        self.assertIsNone(order.razorpay_payment_id)
+        self.product.refresh_from_db()
+        self.assertEqual(self.product.stock, 10)
 
     def test_forged_signature_rejected_400(self):
         client_mock, order, payload = self._prepare_paid_setup()

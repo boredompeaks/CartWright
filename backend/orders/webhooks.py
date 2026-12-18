@@ -39,6 +39,7 @@ from common.money import (
 )
 from config.openapi import ERROR_ENVELOPE_REF
 
+from ._deadlock import map_deadlock_exhaustion
 from .inventory import (
     CouponUsageExceeded,
     StockUnavailable,
@@ -1048,6 +1049,7 @@ _RAZORPAY_WEBHOOK_RESPONSE = inline_serializer(
 # deliberately NOT exempt from signature verification, its credential instead.
 @authentication_classes([])
 @throttle_scope("webhook")
+@map_deadlock_exhaustion
 def razorpay_webhook(request):
     """POST /api/v1/webhooks/razorpay/ - a signed payment event delivery.
 
