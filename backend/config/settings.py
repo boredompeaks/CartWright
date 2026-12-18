@@ -628,8 +628,8 @@ STRAND_HEAL_MIN_AGE_SECONDS = _env_positive_int("STRAND_HEAL_MIN_AGE_SECONDS", 3
 STRAND_HEAL_MAX_AGE_SECONDS = _env_positive_int("STRAND_HEAL_MAX_AGE_SECONDS", 604800)
 # Orders examined per pass (local evidence is then read per order).
 STRAND_HEAL_SCAN_BATCH = _env_positive_int("STRAND_HEAL_SCAN_BATCH", 500)
-# Gateway reads per pass: the hard bound on provider cost for orders with no
-# local capture row at all.
+# Gateway reads per pass: the hard bound on provider cost, shared by the
+# order probe and every local-evidence path that confirms a payment.
 STRAND_HEAL_PROBE_BATCH = _env_positive_int("STRAND_HEAL_PROBE_BATCH", 25)
 # One gateway read per order per window; without it an abandoned payment page
 # would be re-read on every tick.

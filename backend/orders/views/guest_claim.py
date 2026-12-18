@@ -214,22 +214,22 @@ def guest_claim_recovery(request):
                 code_hash=GuestClaimCode.hash_code(code),
                 expires_at=GuestClaimCode.expiry_from_now(now),
             )
-        try:
-            # Durable intent (F0): the mail is queued per claim-code pk, so a
-            # superseded code's mail never collapses with its replacement's
-            # and a failed enqueue replays instead of vanishing. The handler
-            # re-reads the guest inbox at send time; the plaintext code rides
-            # the queued context because only its digest is stored.
-            notifications.enqueue_durable(
-                "guest.claim_code",
-                {"claim_code": claim_code_row, "code": code},
-                occurrence=str(claim_code_row.pk),
-            )
-        except Exception:
-            # The uniform 200 stands either way: a mail outage must not turn
-            # recovery into an existence oracle. The code itself is never
-            # logged; the owner simply requests a fresh one.
-            logger.warning("guest claim email could not be sent for order %s", order.pk)
+        # Durable intent (F0): the mail is queued per claim-code pk, so a
+        # superseded code's mail never collapses with its replacement's and a
+        # failed enqueue replays instead of vanishing. The handler re-reads
+        # the guest inbox at send time; the plaintext code rides the queued
+        # context because only its digest is stored. enqueue_durable never
+        # raises, so None is the only failure signal.
+        intent = notifications.enqueue_durable(
+            "guest.claim_code",
+            {"claim_code": claim_code_row, "code": code},
+            occurrence=str(claim_code_row.pk),
+        )
+        if intent is None:
+            # The uniform 200 stands: a mail outage must not turn recovery
+            # into an existence oracle. The code itself is never logged;
+            # the owner simply requests a fresh one.
+            logger.error("guest claim email could not be queued for order %s", order.pk)
 
     return _uniform_recovery()
 
