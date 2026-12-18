@@ -121,12 +121,12 @@ describe("PaymentLauncher confirmation retry", () => {
     expect(mocks.push).toHaveBeenCalledWith("/orders/42?payment=success");
   });
 
-  it("retries a 409 lock timeout instead of dead-ending a paid customer", async () => {
+  it("retries a 55P03 lock timeout, which a money path answers as a 503", async () => {
     mocks.verifyPayment
       .mockRejectedValueOnce(
         new ApiError(
-          409,
-          "The payment is still being processed. Retry shortly.",
+          503,
+          "The request timed out. Retry shortly.",
           undefined,
           { sqlstate: "55P03" },
         ),
@@ -143,6 +143,8 @@ describe("PaymentLauncher confirmation retry", () => {
       mocks.razorpayHandler!(SIGNED);
     });
     expect(container.querySelector('[data-testid="captured-dead-end"]')).toBeNull();
+    // The lock-timeout branch, not the generic error branch.
+    expect(container.textContent).toContain("still being confirmed");
     expect(button("retry-payment").textContent).toContain("Retry confirmation");
 
     await act(async () => {

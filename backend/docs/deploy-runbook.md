@@ -223,8 +223,9 @@ The Celery worker has no HTTP middleware, so the money tasks in
 `orders/tasks.py` are wrapped with `@money_path_budget`: the budget
 (15000/3000 ms) is applied per task and the session defaults are restored
 in a `finally` (`common/db_timeouts.py`). A one-off command can lift the
-caps: `PGOPTIONS` is appended after the URL and defaults (last `-c` wins),
-and the release scripts use that for `manage.py migrate` with all three
+caps: `PGOPTIONS` is appended after the defaults so its `-c` pairs win
+(last `-c` wins), but a setting the URL itself names keeps the URL's
+value; the release scripts use that for `manage.py migrate` with all three
 timeouts at 0 - index and backfill migrations legitimately outlive request
 budgets.
 

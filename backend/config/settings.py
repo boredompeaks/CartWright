@@ -29,7 +29,7 @@ from dotenv import load_dotenv
 
 # The repo's one money-rounding rule; common.money is pure decimal, so importing
 # it here cannot touch a model before the apps are ready.
-from common.db_timeouts import with_session_timeout_defaults
+from common.db_timeouts import merge_session_options
 from common.money import currency_exponent, is_supported_currency, quantize_money
 
 # common.sentry's module scope is stdlib-only, so importing it here cannot touch
@@ -345,12 +345,12 @@ def _databases_from_url(url, debug):
     # Bounded by default; a DATABASE_URL ?options=-c pair still wins.
     if config["ENGINE"] == "django.db.backends.postgresql":
         options = config.setdefault("OPTIONS", {})
-        merged = with_session_timeout_defaults(options.get("options"))
-        # libpq ignores PGOPTIONS when an options parameter is set; appending
-        # it restores the standard escape hatch (release.sh lifts the caps
-        # for migrate with it). Last -c wins.
-        pgoptions = os.getenv("PGOPTIONS", "").strip()
-        options["options"] = " ".join(filter(None, [merged, pgoptions]))
+        # Precedence: URL pair > PGOPTIONS > global default. libpq ignores
+        # PGOPTIONS once an options parameter is set, so it is re-applied
+        # here; the release scripts use it to lift the caps for migrate.
+        options["options"] = merge_session_options(
+            options.get("options"), os.getenv("PGOPTIONS", "")
+        )
     return {"default": config}
 
 

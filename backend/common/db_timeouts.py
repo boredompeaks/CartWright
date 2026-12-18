@@ -47,7 +47,7 @@ SQLSTATE_QUERY_CANCELED = "57014"
 SQLSTATE_LOCK_NOT_AVAILABLE = "55P03"
 
 _PG_OPTION_PAIR = re.compile(
-    r"(?:^|\s)-c\s+([A-Za-z_][A-Za-z0-9_]*)=(\S+)", re.IGNORECASE
+    r"(?:^|\s)-c\s*([A-Za-z_][A-Za-z0-9_]*)=(\S+)", re.IGNORECASE
 )
 
 
@@ -78,6 +78,28 @@ def with_session_timeout_defaults(options_string):
     if not missing:
         return options_string or ""
     return " ".join(filter(None, [options_string, *missing]))
+
+
+def merge_session_options(url_options, pgoptions=""):
+    """The final connection options: URL pairs, then PGOPTIONS, then defaults.
+
+    Precedence is URL pair > PGOPTIONS > global default. libpq applies the
+    last ``-c`` for a name, so PGOPTIONS stays appended after the defaults
+    (``scripts/release.sh`` lifts the migrate caps with it), but a pair the
+    URL already names is dropped: an explicit DATABASE_URL setting is the
+    deployment's value, not a value a one-off command may override.
+    """
+    url_supplied = option_settings(url_options)
+    pgoptions = (pgoptions or "").strip()
+    if pgoptions and url_supplied:
+        pgoptions = _PG_OPTION_PAIR.sub(
+            lambda match: (
+                "" if match.group(1).lower() in url_supplied else match.group(0)
+            ),
+            pgoptions,
+        ).strip()
+    merged = with_session_timeout_defaults(url_options)
+    return " ".join(filter(None, [merged, pgoptions]))
 
 
 def timeouts_for_request(path, method):

@@ -3,6 +3,7 @@
 import json
 import re
 import time
+from unittest import mock
 
 from django.db import OperationalError, connection
 from django.http import HttpResponse
@@ -110,6 +111,59 @@ class TimeoutPolicyTests(SimpleTestCase):
                 "idle_in_transaction_session_timeout": "60000",
             },
         )
+
+    def test_both_libpq_option_spellings_are_parsed(self):
+        # libpq accepts "-c name=value" and the fused "-cname=value"; both are
+        # valid in a DATABASE_URL options string.
+        self.assertEqual(
+            option_settings("-c statement_timeout=30000"),
+            {"statement_timeout": "30000"},
+        )
+        self.assertEqual(
+            option_settings("-cstatement_timeout=30000"),
+            {"statement_timeout": "30000"},
+        )
+        self.assertEqual(
+            option_settings("-cstatement_timeout=30000 -c lock_timeout=250"),
+            {"statement_timeout": "30000", "lock_timeout": "250"},
+        )
+        # Mixed spellings, and GUC names stay case-insensitive.
+        self.assertEqual(
+            option_settings("-cLOCK_TIMEOUT=250 -cstatement_timeout=30000"),
+            {"lock_timeout": "250", "statement_timeout": "30000"},
+        )
+        self.assertEqual(
+            option_settings("-c application_name=cartwright"),
+            {"application_name": "cartwright"},
+        )
+
+    def test_a_fused_url_pair_keeps_its_value_over_the_default(self):
+        merged = with_session_timeout_defaults("-cstatement_timeout=30000")
+        self.assertEqual(option_settings(merged)["statement_timeout"], "30000")
+        # Only the unset names get a default appended.
+        self.assertEqual(option_settings(merged)["lock_timeout"], "1000")
+
+    def test_url_pairs_win_over_pgoptions_which_win_over_defaults(self):
+        from common.db_timeouts import merge_session_options
+
+        merged = merge_session_options(
+            "-c statement_timeout=30000",
+            "-c statement_timeout=0 -c lock_timeout=0",
+        )
+        parsed = option_settings(merged)
+        # An explicit DATABASE_URL pair is the deployment's setting...
+        self.assertEqual(parsed["statement_timeout"], "30000")
+        # ...PGOPTIONS still lifts a cap the URL did not name...
+        self.assertEqual(parsed["lock_timeout"], "0")
+        # ...and the untouched names keep the global defaults.
+        self.assertEqual(parsed["idle_in_transaction_session_timeout"], "60000")
+
+    def test_pgoptions_stays_last_for_the_release_migrate_lift(self):
+        from common.db_timeouts import merge_session_options
+
+        merged = merge_session_options(None, "-c statement_timeout=0")
+        self.assertTrue(merged.endswith("-c statement_timeout=0"), merged)
+        self.assertEqual(option_settings(merged)["statement_timeout"], "0")
 
     def test_database_url_pairs_override_only_their_own_default(self):
         merged = with_session_timeout_defaults(
@@ -230,6 +284,89 @@ class MoneyTaskBudgetPinTests(SimpleTestCase):
                 wrapped = getattr(getattr(tasks, name).run, "__wrapped__", None)
                 self.assertIsNotNone(wrapped)
                 self.assertEqual(wrapped.__name__, name)
+
+
+class MoneyTaskRetryTests(TransactionTestCase):
+    """A database timeout in a money task retries instead of dead-lettering.
+
+    Every wrapped task is idempotent: each pass re-reads durable rows and the
+    sale/refund writers apply each effect once, so a retry cannot
+    double-process.
+    """
+
+    def setUp(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("the retry pin runs the session-budget wrapper")
+
+    def _timeout(self):
+        return OperationalError("canceling statement due to statement timeout")
+
+    def _assert_retried_once(self, task, target, error, args=()):
+        from orders import tasks as orders_tasks
+
+        calls = []
+
+        def flaky(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise error
+
+        with mock.patch.object(orders_tasks, target, flaky):
+            result = task.apply(args=args)
+        self.assertEqual(len(calls), 2, f"{task.name}: {calls}")
+        self.assertEqual(result.state, "SUCCESS", f"{task.name}: {result!r}")
+
+    def test_a_statement_timeout_in_a_money_task_is_retried(self):
+        from orders import tasks
+
+        for name in (
+            "drain_recorded_captures",
+            "drain_recorded_refunds",
+            "reconcile_held_capture_refunds",
+            "heal_stranded_captures",
+            "sweep_refund_reservations",
+        ):
+            with self.subTest(task=name):
+                self._assert_retried_once(
+                    getattr(tasks, name), "call_command", self._timeout()
+                )
+        self._assert_retried_once(
+            tasks.issue_held_capture_refund,
+            "execute_held_capture_refund",
+            self._timeout(),
+            args=(1, "pay_1"),
+        )
+
+    def test_the_sweep_task_unwraps_its_command_error_before_retrying(self):
+        from django.core.management import CommandError
+
+        from orders import tasks
+
+        calls = []
+
+        def flaky(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                try:
+                    raise self._timeout()
+                except OperationalError as exc:
+                    raise CommandError("refund reservation sweep failed") from exc
+
+        with mock.patch.object(tasks, "call_command", flaky):
+            result = tasks.sweep_refund_reservations.apply()
+        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(result.state, "SUCCESS")
+
+    def test_a_persistent_timeout_stops_at_the_retry_bound(self):
+        from orders import tasks
+
+        with mock.patch.object(
+            tasks, "call_command", side_effect=self._timeout()
+        ) as command:
+            result = tasks.drain_recorded_captures.apply()
+        # The task runs once and retries three times, then fails.
+        self.assertEqual(command.call_count, 4)
+        self.assertEqual(result.state, "FAILURE")
 
 
 class DatabaseTimeoutMiddlewareLiveTests(TransactionTestCase):

@@ -82,8 +82,9 @@ log 'migrate: apply migrations'
 log 'WARNING (#121): PAUSE catalogue/variant-admin writes NOW - migrate is about to run (old backend still serving). Rerun-safe/idempotent.'
 log 'WARNING (#121): a variant created mid-run can leave an extra Default variant - delete the unintended Default afterwards.'
 # Index/backfill migrations outlive the request statement caps; lift the
-# session timeouts for this one command (PGOPTIONS is appended last, so it
-# wins over the defaults and any DATABASE_URL pair).
+# session timeouts for this one command (PGOPTIONS is appended after the
+# defaults, so it wins them, but a timeout the DATABASE_URL itself names keeps
+# the URL value - do not pin caps in the URL if migrate must outlive them).
 export PGOPTIONS='-c statement_timeout=0 -c lock_timeout=0 -c idle_in_transaction_session_timeout=0'
 manage migrate --noinput
 unset PGOPTIONS

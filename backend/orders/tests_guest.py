@@ -1,13 +1,16 @@
 import hashlib
 import hmac
 import json
+import threading
+import time
+import unittest
 from decimal import Decimal
 from unittest import mock
 
 from django.contrib.auth.models import Group, User
 from django.core import mail
-from django.db import IntegrityError, transaction
-from django.test import override_settings, tag
+from django.db import IntegrityError, connection, transaction
+from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 
 from common import notifications
@@ -802,3 +805,95 @@ class GuestSessionSaveFailureTests(GuestCheckoutTestBase):
         )
         self.assertEqual(detail.status_code, 200, detail.data)
         self.assertEqual(detail.data["id"], order.id)
+
+
+@tag("orders")
+@unittest.skipUnless(connection.vendor == "postgresql", "real PG session-row lock")
+class GuestSessionSaveLockTests(TransactionTestCase):
+    """A locked session row must not turn a committed guest checkout into a 400.
+
+    The response-time session save runs after the order commits. While another
+    connection holds the session row ``FOR UPDATE``, that save waits out the
+    1 s ``lock_timeout``; the bounded retry waits once more and is then given
+    up, and the token-bearing 201 must still be the response.
+    """
+
+    # TransactionTestCase owns the database (the lock holder needs its own
+    # committed view), so the API fixtures come from the mixin home.
+    make_product = ApiTestCase.make_product
+    make_variant = ApiTestCase.make_variant
+    fresh_client = ApiTestCase.fresh_client
+    seed_session_cart = ApiTestCase.seed_session_cart
+    checkout_payload = ApiTestCase.checkout_payload
+    guest_post = GuestCheckoutTestBase.guest_post
+
+    def setUp(self):
+        GuestCheckoutTestBase.setUp(self)
+
+    def test_a_locked_session_row_keeps_the_committed_checkout_response(self):
+        from django.conf import settings
+        from django.contrib.sessions.backends.db import SessionStore
+        from django.contrib.sessions.models import Session
+        from django.db import connections
+
+        session_key = self.guest.cookies[settings.SESSION_COOKIE_NAME].value
+        self.assertTrue(Session.objects.filter(session_key=session_key).exists())
+
+        locked = threading.Event()
+        release = threading.Event()
+        holder_errors = []
+
+        def hold_session_row():
+            try:
+                # Thread-local: the holder gets its own connection.
+                conn = connections["default"]
+                with conn.cursor() as cursor:
+                    cursor.execute("BEGIN")
+                    cursor.execute(
+                        "SELECT session_key FROM django_session "
+                        "WHERE session_key=%s FOR UPDATE",
+                        [session_key],
+                    )
+                    locked.set()
+                    release.wait(timeout=20)
+                    cursor.execute("ROLLBACK")
+                conn.close()
+            except Exception as exc:  # noqa: BLE001 - reported by the test
+                holder_errors.append(exc)
+                locked.set()
+
+        holder = threading.Thread(target=hold_session_row)
+        holder.start()
+        attempts = []
+        original_save = SessionStore.save
+
+        def counting_save(store, must_create=False):
+            attempts.append(must_create)
+            return original_save(store, must_create)
+
+        try:
+            self.assertTrue(locked.wait(timeout=10))
+            started = time.monotonic()
+            with mock.patch.object(SessionStore, "save", counting_save):
+                res = self.guest_post(
+                    idempotency_key="guest-session-row-lock",
+                    guest_email=GUEST_EMAIL,
+                )
+            elapsed = time.monotonic() - started
+        finally:
+            release.set()
+            holder.join(timeout=20)
+
+        self.assertFalse(holder_errors, holder_errors)
+        # The committed order's token is the response, never a 400.
+        self.assertEqual(res.status_code, 201, res.content[:300])
+        order = Order.objects.get(id=res.data["id"])
+        self.assertEqual(res.data["guest_token"], order.guest_token)
+        # Bounded: the refused save plus exactly one retry, not a lock loop.
+        self.assertEqual(len(attempts), 2, attempts)
+        self.assertLess(elapsed, 8)
+        # The token alone reads the committed order.
+        detail = self.guest.get(
+            "/api/orders/guest/", **{TOKEN_HEADER: order.guest_token}
+        )
+        self.assertEqual(detail.status_code, 200, detail.data)

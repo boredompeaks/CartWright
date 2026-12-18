@@ -704,6 +704,13 @@ class DatabaseUrlImportTests(SimpleTestCase):
                 ("postgres://u:p@h:5432/db?options=-c%20STATEMENT_TIMEOUT%3D30000"),
                 ("ST 30000", "LT 1000", "IT 60000"),
             ),
+            (
+                # libpq's fused spelling is a URL pair too, not a name the
+                # defaults may fill in.
+                "fused -c pair wins per setting",
+                ("postgres://u:p@h:5432/db?options=-cstatement_timeout%3D30000"),
+                ("ST 30000", "LT 1000", "IT 60000"),
+            ),
         )
         for label, url, expected in cases:
             with self.subTest(case=label):
@@ -740,6 +747,32 @@ class DatabaseUrlImportTests(SimpleTestCase):
         self.assertIn("LT 0", res.stdout)
         self.assertIn("IT 60000", res.stdout)
         self.assertIn("TAIL True", res.stdout)
+
+    def test_a_url_pair_wins_over_pgoptions(self):
+        # An explicit DATABASE_URL setting is the deployment's choice;
+        # PGOPTIONS still lifts the caps the URL did not name.
+        res = run_settings_import(
+            {
+                **self._BOOT_ENV,
+                "DATABASE_URL": (
+                    "postgres://u:p@h:5432/db?options=-c%20statement_timeout%3D30000"
+                ),
+                "PGOPTIONS": "-c statement_timeout=0 -c lock_timeout=0",
+            },
+            snippet=(
+                "import config.settings as s; "
+                "o = s.DATABASES['default']['OPTIONS']['options']; "
+                "from common.db_timeouts import option_settings; "
+                "p = option_settings(o); "
+                "print('ST', p['statement_timeout']); "
+                "print('LT', p['lock_timeout']); "
+                "print('IT', p['idle_in_transaction_session_timeout'])"
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ST 30000", res.stdout)
+        self.assertIn("LT 0", res.stdout)
+        self.assertIn("IT 60000", res.stdout)
 
     def test_malformed_database_url_falls_back_in_development(self):
         res = run_settings_import(

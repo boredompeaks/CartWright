@@ -12,10 +12,11 @@ import { formatINR } from "@/lib/money";
 import type { Order, PaymentSession } from "@/lib/types";
 
 /**
- * A 409 from verify is either a captured payment whose order cannot be
- * fulfilled (contact-support dead end, never retried) or a lock timeout
- * (sqlstate 55P03), which is retryable: the signed callback is resubmitted,
- * never a second payment.
+ * A 409 from verify is a captured payment whose order cannot be fulfilled
+ * (contact-support dead end, never retried). A lock timeout (sqlstate
+ * 55P03) is different: it is contention, not a captured payment, and on a
+ * money path the server answers it as a retryable 503 - the signed
+ * callback is resubmitted, never a second payment.
  */
 export type PayPhase =
   | { kind: "ready" }
@@ -127,17 +128,17 @@ export default function PaymentLauncher({
       })
       .catch((err: unknown) => {
         if (err instanceof ApiError) {
-          if (err.status === 409) {
-            if (err.extras?.sqlstate === "55P03") {
-              // Contention, not a captured payment: retry the same callback.
-              setPhase({
-                kind: "verify-error",
-                message: "The payment is still being confirmed. Try again.",
-              });
-            } else {
-              // Money captured, fulfilment failed: dead end, never retry.
-              setPhase({ kind: "captured-dead-end" });
-            }
+          if (err.extras?.sqlstate === "55P03") {
+            // Contention on the payment row, not a captured payment: retry
+            // the same callback. The server answers a money path with 503,
+            // so this is keyed on the sqlstate, never on the 409 status.
+            setPhase({
+              kind: "verify-error",
+              message: "The payment is still being confirmed. Try again.",
+            });
+          } else if (err.status === 409) {
+            // Money captured, fulfilment failed: dead end, never retry.
+            setPhase({ kind: "captured-dead-end" });
           } else if (
             err.status === 400 &&
             /already been processed/i.test(err.message)
