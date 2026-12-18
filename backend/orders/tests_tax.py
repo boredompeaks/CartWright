@@ -1254,8 +1254,10 @@ class FinalGatePinTests(TaxTestCase):
                 with mock.patch.object(
                     checkout_views,
                     "_resolve_adapter_amount",
-                    return_value=Decimal("77.00"),
-                ):
+                    # A second resolution would get 49.00: the retry must reuse
+                    # the pre-lock amount, never resolve again in the tx.
+                    side_effect=[Decimal("77.00"), Decimal("49.00")],
+                ) as resolver:
                     res = self.checkout(
                         coupon_code=coupon.code,
                         shipping_method="flat",
@@ -1264,6 +1266,7 @@ class FinalGatePinTests(TaxTestCase):
                     )
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(len(calls), 2)
+        self.assertEqual(resolver.call_count, 1)
         order = Order.objects.get(pk=res.data["id"])
         self.assertEqual(order.coupon_id, coupon.id)
         self.assertEqual(order.shipping_method_code, "flat")
@@ -1296,10 +1299,20 @@ class FinalGatePinTests(TaxTestCase):
         self.assertEqual(len(calls), 2)
 
     def test_the_coupon_refusal_keeps_the_error_envelope_key(self):
-        res = self.client.post("/api/orders/apply-coupon/", {}, format="json")
-        self.assertEqual(res.status_code, 400, res.data)
-        self.assertIn("error", res.data)
-        self.assertEqual(res.data["error"], "Coupon code is required")
+        from rest_framework.test import APIRequestFactory
+
+        from orders.views.checkout import apply_coupon
+
+        # Call the view itself, not through the error middleware: the
+        # middleware normalises an odd key back to "error", which would hide a
+        # revert at the view line.
+        request = APIRequestFactory().post(
+            "/api/orders/apply-coupon/", {}, format="json"
+        )
+        response = apply_coupon(request)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(set(response.data), {"error"})
+        self.assertEqual(response.data["error"], "Coupon code is required")
 
 
 class OverlapRefusalTests(TaxTestCase):

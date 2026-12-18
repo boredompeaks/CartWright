@@ -555,6 +555,7 @@ class ZeroOutcomeTests(SimpleTestCase):
         self.assertEqual(quote.lines[0].rate, Decimal("19"))
         self.assertEqual(quote.lines[0].amount, Decimal("0.00"))
         self.assertTrue(quote.lines[0].reverse_charge)
+        self.assertEqual(quote.lines[0].exemption_reason, "reverse charge")
         self.assertEqual(quote.tax_total, Decimal("0.00"))
 
     def test_reverse_charge_hook_off_charges_normally(self):
@@ -1694,6 +1695,8 @@ class QuoteMetadataTests(SimpleTestCase):
         shipping = [q for q in quote.lines if q.is_shipping][0]
         self.assertEqual(shipping.amount, Decimal("0.00"))
         self.assertTrue(shipping.reverse_charge)
+        # Persisted behaviour, not just a flag: the snapshot stores the note.
+        self.assertEqual(shipping.exemption_reason, "reverse charge")
 
     def test_the_base_is_quantized_to_the_policy_currency(self):
         policy = TaxPolicy(
