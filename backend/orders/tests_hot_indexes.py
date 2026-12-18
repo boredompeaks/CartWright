@@ -9,8 +9,10 @@ the test transaction so the planner has real statistics, then rolled back.
 
 import unittest
 
+from django.contrib.postgres.operations import AddIndexConcurrently
 from django.db import connection
-from django.test import tag
+from django.db.migrations.loader import MigrationLoader
+from django.test import SimpleTestCase, tag
 
 from common.testing import ApiTestCase
 from orders.models import Order, PaymentEvent
@@ -27,6 +29,21 @@ SEED_ROWS = 5000
 def _assert_index_plan(test, plan, table, index):
     test.assertIn(index, plan, plan)
     test.assertNotIn(f"Seq Scan on {table}", plan, plan)
+
+
+class HotPathIndexMigrationShapeTests(SimpleTestCase):
+    """The live tables are indexed under concurrent builds, never a blocking
+    ``AddIndex`` inside one transaction (release applies migrations while the
+    old backend still serves writes)."""
+
+    def test_hot_path_indexes_build_concurrently(self):
+        migration = MigrationLoader(None).get_migration(
+            "orders", "0039_hot_path_indexes"
+        )
+        self.assertFalse(migration.atomic)
+        self.assertEqual(len(migration.operations), 3)
+        for operation in migration.operations:
+            self.assertIsInstance(operation, AddIndexConcurrently)
 
 
 @tag("orders")
