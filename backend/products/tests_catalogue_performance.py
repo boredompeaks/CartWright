@@ -377,12 +377,14 @@ class QuerysetMaintenanceTests(ApiTestCase):
                     ProductVariant(
                         product=product,
                         name="Batch One",
+                        sku="batch-one",
                         price=Decimal("4.00"),
                         is_active=True,
                     ),
                     ProductVariant(
                         product=product,
                         name="Batch Two",
+                        sku="batch-two",
                         price=Decimal("5.00"),
                         is_active=True,
                     ),
