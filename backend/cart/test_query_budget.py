@@ -1,7 +1,10 @@
 from datetime import UTC, datetime
 from decimal import Decimal
 
+from rest_framework.renderers import JSONRenderer
+
 from cart.models import Cart, CartItem
+from cart.serializers import CartSerializer, serialize_cart
 from common.testing import ApiTestCase
 from orders.models import Coupon
 from products.models import Product
@@ -32,6 +35,22 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
             stock=2,
             is_active=False,
         )
+        retired = Product.objects.create(
+            name="Retired",
+            description="Every variant is retired.",
+            price=Decimal("7.50"),
+            size=50,
+            stock=6,
+            category="Floral",
+        )
+        self.make_variant(
+            product=retired,
+            name="Retired only",
+            sku="BUDGET-RO",
+            price="8.00",
+            stock=1,
+            is_active=False,
+        )
         legacy = Product.objects.create(
             name="Legacy",
             description="No variant rows.",
@@ -51,27 +70,37 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
             valid_until=datetime(2027, 1, 1, tzinfo=UTC),
         )
         cart.save(update_fields=["coupon"])
-        CartItem.objects.create(
-            cart=cart,
-            product=first,
-            variant=first.variants.get(name="Default"),
-            quantity=2,
-        )
-        CartItem.objects.create(
-            cart=cart, product=second, variant=second.variants.get(is_active=False)
-        )
-        CartItem.objects.create(cart=cart, product=legacy, quantity=1)
-        return cart
+        lines = [
+            CartItem.objects.create(
+                cart=cart,
+                product=first,
+                variant=first.variants.get(name="Default"),
+                quantity=2,
+            ),
+            CartItem.objects.create(
+                cart=cart,
+                product=second,
+                variant=second.variants.get(is_active=False),
+            ),
+            CartItem.objects.create(cart=cart, product=legacy, quantity=1),
+            CartItem.objects.create(
+                cart=cart, product=retired, variant=retired.variants.get()
+            ),
+        ]
+        return cart, [line.id for line in lines]
 
     def test_cart_get_stays_within_query_budget(self):
-        self._seed()
+        cart, item_ids = self._seed()
 
         with self.assertNumQueries(5):
             res = self.client.get("/api/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)
-        self.assertEqual(len(res.data["items"]), 3)
+        self.assertEqual(len(res.data["items"]), 4)
         self.assertEqual(res.data["coupon_code"], "BUDGET10")
+        # Exact line order, not a mapping keyed by product: the prefetch must
+        # not regroup the response by product.
+        self.assertEqual([item["id"] for item in res.data["items"]], item_ids)
         by_product = {item["product"]["name"]: item for item in res.data["items"]}
         # Active-variant view: the retired sibling is not published, and the
         # legacy product falls back to its own columns.
@@ -79,3 +108,55 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
         self.assertEqual(by_product["Second"]["product"]["variant_count"], 1)
         self.assertEqual(by_product["Legacy"]["product"]["variant_count"], 0)
         self.assertEqual(by_product["Legacy"]["product"]["price"], "3.25")
+        # All variants retired is not the legacy shape: no price at all, not
+        # the product column. An active-only prefetch flips this to "7.50".
+        self.assertEqual(by_product["Retired"]["product"]["variant_count"], 0)
+        self.assertIsNone(by_product["Retired"]["product"]["price"])
+        # Whole body byte-for-byte against the legacy serializer.
+        legacy = CartSerializer(Cart.objects.get(pk=cart.pk)).data
+        self.assertEqual(res.content, JSONRenderer().render(legacy))
+
+    def test_empty_cart_get_stays_within_query_budget(self):
+        self.client.get("/api/cart/")
+
+        with self.assertNumQueries(3):
+            res = self.client.get("/api/cart/")
+
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["items"], [])
+
+    def test_interleaved_cart_item_order_and_bytes_match_legacy(self):
+        self.client.get("/api/cart/")
+        cart = Cart.objects.get()
+        a = self.make_product(name="A", stock=5)
+        # Sorts after "Default" so the legacy per-product query and the
+        # prefetch agree on variant order; only the line order is under test.
+        self.make_variant(product=a, name="Z second", sku="A-2", price="5.00", stock=5)
+        b = self.make_product(name="B", stock=5)
+        a1, a2 = list(a.variants.all())
+        b1 = b.variants.get()
+        # A, B, A: a join that groups by product would answer A, A, B.
+        lines = [
+            CartItem.objects.create(cart=cart, product=a, variant=a1),
+            CartItem.objects.create(cart=cart, product=b, variant=b1),
+            CartItem.objects.create(cart=cart, product=a, variant=a2),
+        ]
+
+        res = self.client.get("/api/cart/")
+
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(
+            [item["id"] for item in res.data["items"]],
+            [line.id for line in lines],
+        )
+        legacy = CartSerializer(Cart.objects.get(pk=cart.pk)).data
+        self.assertEqual(res.content, JSONRenderer().render(legacy))
+
+    def test_serializing_a_concurrently_deleted_cart_does_not_raise(self):
+        self.client.get("/api/cart/")
+        cart = Cart.objects.get()
+        Cart.objects.filter(pk=cart.pk).delete()
+
+        data = serialize_cart(cart)
+
+        self.assertEqual(data["items"], [])

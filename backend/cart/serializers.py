@@ -1,4 +1,4 @@
-from django.db.models import Prefetch
+from django.db.models import Prefetch, prefetch_related_objects
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
@@ -53,16 +53,18 @@ def serialize_cart(cart):
     product query and eight variant queries per line. Prefetching makes the
     serialization cost flat in the number of items.
     """
-    prefetched = (
-        Cart.objects.select_related("coupon")
-        .prefetch_related(
-            Prefetch(
-                "items",
-                queryset=CartItem.objects.select_related(
-                    "product", "variant"
-                ).prefetch_related("product__variants"),
-            )
-        )
-        .get(pk=cart.pk)
+    # task: PR361 -- prefetch on the cart the caller already loaded instead of
+    # re-reading it: an empty cart must stay at session + cart + items, and a
+    # cart deleted concurrently must serialize in memory, not raise.
+    prefetch_related_objects(
+        [cart],
+        Prefetch(
+            "items",
+            # The join groups rows by product, so pin the line order the plain
+            # FK query returned; id is insertion order.
+            queryset=CartItem.objects.select_related("product")
+            .prefetch_related("product__variants")
+            .order_by("id"),
+        ),
     )
-    return CartSerializer(prefetched).data
+    return CartSerializer(cart).data
