@@ -20,7 +20,7 @@ ERROR_CORRECTION = "m"
 SVG_DATA_URI_PREFIX = "data:image/svg+xml;base64,"
 
 
-def qr_data_uri(uri):
+def qr_data_uri(uri: str) -> str:
     """Return ``uri`` as an inline SVG data URI; the caller owns disclosure."""
     buffer = io.BytesIO()
     segno.make(uri, error=ERROR_CORRECTION).save(

@@ -73,7 +73,7 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
 
     # Annotated because subclasses override them and mypy cannot infer bare
     # ``{}``/``frozenset()`` defaults.
-    capability_map: dict[str, frozenset[str]] = {}
+    capability_map: dict[str, str | None] = {}
     action_capabilities: dict[str, frozenset[str]] = {}
     confirmation_required_actions: frozenset[str] = frozenset()
     confirmation_reason_actions: frozenset[str] = frozenset()
