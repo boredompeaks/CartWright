@@ -18,3 +18,15 @@ def reconcile_payments():
     failing tick stays a failing task rather than a silent clean sweep.
     """
     call_command("reconcile_payments", verbosity=_VERBOSITY)
+
+
+@shared_task(name="ops.tasks.send_notification_persist_failure_alert")
+def send_notification_persist_failure_alert(event_type, reason):
+    """Mail the intent-persist-failure alert from the worker.
+
+    Queued when an intent write fails outside a worker tick: the failure has
+    no row to replay, and a public request path must never send SMTP inline.
+    """
+    from .alerts import notify_intent_persist_failure
+
+    return notify_intent_persist_failure(event_type, reason)

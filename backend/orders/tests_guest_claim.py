@@ -385,16 +385,30 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
         self.assertNotIn(claimed.data["guest_token"], joined)
 
     def test_a_mail_persist_failure_still_answers_the_uniform_200(self):
+        from common.models import NotificationIntent
+        from ops.tasks import send_notification_persist_failure_alert
+
         order = self.make_guest_order()
         with (
-            mock.patch.object(notifications, "enqueue_durable", return_value=None),
+            mock.patch.object(
+                NotificationIntent.objects,
+                "get_or_create",
+                side_effect=RuntimeError("db write refused"),
+            ),
+            mock.patch.object(
+                send_notification_persist_failure_alert, "delay"
+            ) as delay,
+            mock.patch.object(notifications, "send_email") as send,
             self.assertLogs("orders.views.guest_claim", "ERROR") as logs,
         ):
-            res = self.guest.post(
-                RECOVERY_URL,
-                {"email": GUEST_EMAIL, "order_number": order.order_number},
-                format="json",
-            )
+            with self.captureOnCommitCallbacks(execute=True):
+                res = self.guest.post(
+                    RECOVERY_URL,
+                    {"email": GUEST_EMAIL, "order_number": order.order_number},
+                    format="json",
+                )
+                # No inline dispatch: the alert is queued, never SMTP in-request.
+                delay.assert_not_called()
         # Exact phrase (the XX-wrapped mutant fails this), pk is the only var.
         self.assertIn(
             "ERROR:orders.views.guest_claim:"
@@ -403,8 +417,30 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(len(mail.outbox), 0)
+        send.assert_not_called()
+        delay.assert_called_once_with(
+            "guest.claim_code", "RuntimeError: db write refused"
+        )
         # The hashed row stands; the owner simply requests a fresh code.
         self.assertEqual(GuestClaimCode.objects.filter(order=order).count(), 1)
+
+    def test_a_recovery_miss_never_dispatches_the_persist_alert(self):
+        from ops.tasks import send_notification_persist_failure_alert
+
+        with (
+            mock.patch.object(
+                send_notification_persist_failure_alert, "delay"
+            ) as delay,
+            mock.patch.object(notifications, "send_email") as send,
+        ):
+            res = self.guest.post(
+                RECOVERY_URL,
+                {"email": GUEST_EMAIL, "order_number": "ORD-NO-SUCH-ORDER"},
+                format="json",
+            )
+        self.assertEqual(res.status_code, 200, res.data)
+        delay.assert_not_called()
+        send.assert_not_called()
 
     def test_recovery_matches_a_staff_edited_mixed_case_guest_email(self):
         order = self.make_guest_order()

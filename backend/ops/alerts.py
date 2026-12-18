@@ -29,6 +29,10 @@ INTEGRATION_OUTAGE = "integration_outage"
 BACKGROUND_JOB_FAILURE = "background_job_failure"
 RECORDED_CAPTURE_BACKLOG = "recorded_capture_backlog"
 NOTIFICATION_BACKLOG = "notification_backlog"
+# Dead letters and intent-persist failures get one cooldown each: they carry
+# different triage information, so neither may mute the other.
+NOTIFICATION_DEAD_LETTER = "notification_dead_letter"
+NOTIFICATION_INTENT_PERSIST_FAILURE = "notification_intent_persist_failure"
 
 # The counts in a backlog alert are exact; the per-section listing is a
 # bounded sample so one huge backlog cannot build an unbounded mail body.
@@ -534,7 +538,7 @@ def check_notification_backlog(now=None):
     )
 
 
-def notify_background_job_failure(detail_text):
+def notify_background_job_failure(detail_text, cooldown_key=None):
     """Background job failure: a queued notification was dead-lettered; the row's ``last_error`` is the diagnosis.
 
     Raised beside the dead-letter transition and log-only, so a drain pass cannot abort on the alert.
@@ -545,6 +549,20 @@ def notify_background_job_failure(detail_text):
         BACKGROUND_JOB_FAILURE,
         {"detail": detail_text},
         "Background job failure alert",
+        cooldown_key=cooldown_key,
+    )
+
+
+def notify_intent_persist_failure(event_type, reason):
+    """Admin alert for an intent write that failed, leaving no row to replay.
+
+    Runs in the worker (``send_notification_persist_failure_alert``), never on
+    the request path, and owns a cooldown bucket separate from dead letters:
+    one class of failure must never mute the other.
+    """
+    return notify_background_job_failure(
+        f"notification intent could not be persisted event={event_type!r}: {reason}",
+        cooldown_key=NOTIFICATION_INTENT_PERSIST_FAILURE,
     )
 
 
@@ -554,9 +572,17 @@ def dead_letter_alert(pk, event_type, attempts, reason):
     Registered into ``common.notifications`` from the ops boot seam
     (``OpsConfig.ready`` imports ``ops.checks``); ``reason`` is the
     already-bounded error text. The pk/event/attempts prefix is the
-    ops-triaged contract an operator needs to find the row.
+    ops-triaged contract an operator needs to find the row. ``pk`` is None
+    when the intent write itself failed: that alert is queued for the worker
+    so a public request path never sends SMTP inline.
     """
+    if pk is None:
+        from .tasks import send_notification_persist_failure_alert
+
+        send_notification_persist_failure_alert.delay(str(event_type), reason)
+        return
     notify_background_job_failure(
         f"notification outbox row {pk} (event {event_type!r}) was "
-        f"dead-lettered after {attempts} attempt(s): {reason}"
+        f"dead-lettered after {attempts} attempt(s): {reason}",
+        cooldown_key=NOTIFICATION_DEAD_LETTER,
     )
