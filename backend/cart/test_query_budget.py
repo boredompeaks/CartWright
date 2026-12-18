@@ -4,7 +4,12 @@ from decimal import Decimal
 from rest_framework.renderers import JSONRenderer
 
 from cart.models import Cart, CartItem
-from cart.serializers import CartSerializer, serialize_cart
+from cart.serializers import CartSerializer
+
+try:  # the prefetched helper this pin exists for
+    from cart.serializers import serialize_cart
+except ImportError:  # base before the PR
+    serialize_cart = None
 from common.testing import ApiTestCase
 from orders.models import Coupon
 from products.models import Product
@@ -157,6 +162,7 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
         cart = Cart.objects.get()
         Cart.objects.filter(pk=cart.pk).delete()
 
+        self.assertIsNotNone(serialize_cart, "serialize_cart is missing")
         data = serialize_cart(cart)
 
         self.assertEqual(data["items"], [])
