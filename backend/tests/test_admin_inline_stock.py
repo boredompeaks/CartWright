@@ -132,7 +132,7 @@ class AdminFreezeSurfacePinTests(ApiTestCase):
         self.assertEqual(self.product_admin.display_price.short_description, "Price")
         self.assertEqual(self.product_admin.display_stock.short_description, "Stock")
         unpriced = self.make_product(name="Unpriced", price="10.00", stock=1)
-        unpriced.variants.update(price=None)
+        self.update_variants(unpriced, price=None)
         self.assertEqual(self.product_admin.display_price(unpriced), "—")
         priced = self.make_product(name="Priced", price="42.50", stock=4)
         self.assertEqual(self.product_admin.display_price(priced), "42.50")

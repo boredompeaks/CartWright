@@ -168,7 +168,7 @@ class ProductVariantReadContractTests(ApiTestCase):
 
     def test_public_list_hides_a_product_with_no_active_variant(self):
         hidden = self.make_product(name="Hidden Rose", price="10.00")
-        hidden.variants.update(is_active=False)
+        self.update_variants(hidden, is_active=False)
         visible = self.make_product(name="Visible Rose", price="12.00")
 
         res = self.client.get("/api/products/")
@@ -180,7 +180,7 @@ class ProductVariantReadContractTests(ApiTestCase):
 
     def test_public_detail_404s_when_every_variant_is_inactive(self):
         product = self.make_product(name="Retired Rose", price="10.00")
-        product.variants.update(is_active=False)
+        self.update_variants(product, is_active=False)
 
         res = self.client.get(f"/api/products/{product.slug}/")
 
@@ -223,7 +223,7 @@ class ProductVariantReadContractTests(ApiTestCase):
 
     def test_staff_detail_serves_a_product_with_no_active_variant(self):
         product = self.make_product(name="Dormant Rose", price="10.00")
-        product.variants.update(is_active=False)
+        self.update_variants(product, is_active=False)
         self.make_staff()
         self.api_login("staff")
 

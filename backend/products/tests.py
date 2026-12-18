@@ -621,7 +621,7 @@ class ProductPricePatchAmbiguityTests(ApiTestCase):
 
     def test_zero_active_price_patch_is_400_and_writes_nothing(self):
         product = self.make_product(name="Retired Rose", price="30.00", stock=10)
-        product.variants.update(is_active=False)
+        self.update_variants(product, is_active=False)
         res = self.client.patch(
             f"/api/products/{product.slug}/",
             {"name": "Should Not Apply", "price": "111.00"},
@@ -1305,6 +1305,11 @@ SERIALIZER_EXCLUDED_FIELDS = {
     "weight_grams",
     # Back-in-stock episode counter (#241): internal notification state.
     "restock_cycle",
+    # Catalogue read-model aggregates (#354): the public price/stock are
+    # derived from the prefetched variant rows, not from these columns.
+    "has_variants",
+    "has_active_variants",
+    "variant_min_price",
 }
 # task: T-20261120-009 — fields derived from ProductVariant, not columns on Product.
 SERIALIZER_DERIVED_FIELDS = {"price", "stock", "in_stock", "variant_count", "variants"}
@@ -1705,8 +1710,11 @@ class ProductCatalogIndexSchemaTests(ApiTestCase):
 
     def test_meta_declares_the_category_index(self):
         self.assertEqual(
-            {tuple(index.fields) for index in Product._meta.indexes},
-            {("category",)},
+            {(tuple(index.fields), index.name) for index in Product._meta.indexes},
+            {
+                (("category",), "products_category_idx"),
+                (("-created_at", "-id"), "products_catalogue_idx"),
+            },
         )
 
     def test_category_index_exists_at_db_level(self):

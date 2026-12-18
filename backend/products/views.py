@@ -53,17 +53,16 @@ from .serializers import ProductSerializer, _ProductWriteSerializer
 # variant, plus legacy rows 0016 left without any variant. Those rows keep
 # selling from their product-level price/stock until the V8 cutover; a product
 # that does have variants still needs an active one to stay visible.
+# #354: membership and the variant minimum come from the product columns kept
+# by ProductVariant writes, never from re-aggregating the variant table here.
 def _catalogue_queryset():
-    variant_rows = ProductVariant.objects.filter(product=OuterRef("pk"))
-    active_variant = variant_rows.filter(is_active=True)
     return (
         Product.objects.filter(is_active=True)
-        .annotate(_has_variants=Exists(variant_rows))
-        .filter(Q(_has_variants=False) | Q(Exists(active_variant)))
+        .filter(Q(has_variants=False) | Q(has_active_variants=True))
         .annotate(
             from_price=Case(
-                When(_has_variants=False, then=F("price")),
-                default=Min("variants__price", filter=Q(variants__is_active=True)),
+                When(has_variants=False, then=F("price")),
+                default=F("variant_min_price"),
             )
         )
     )
@@ -118,7 +117,7 @@ def _apply_in_stock(queryset):
     subtraction — that is ``available_to_sell``, a different truth."""
     return queryset.annotate(
         _sellable=Case(
-            When(_has_variants=False, then=F("stock")),
+            When(has_variants=False, then=F("stock")),
             default=Sum("variants__stock", filter=Q(variants__is_active=True)),
         )
     ).filter(_sellable__gt=0)
