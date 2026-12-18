@@ -27,11 +27,11 @@ import config.settings as config_settings
 from orders.lifecycle import LifecycleEvent
 from orders.models import Order, OrderItem
 from products.models import Product, ProductVariant
+from shipping.booking_hook import book_shipment_on_sale_committed
 from shipping.checks import _shipping_adapter_check
 from shipping.fake import FakeShippingAdapter
 from shipping.lifecycle import (
     book_shipment,
-    book_shipment_on_sale_committed,
     sync_shipment_tracking,
 )
 from shipping.models import Shipment, ShipmentEvent, ShippingProvider
