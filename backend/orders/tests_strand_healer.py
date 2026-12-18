@@ -688,6 +688,106 @@ class StrandHealerLocalEvidenceTests(WebhookTestCase):
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "pending")
 
+    def _bound_orders(self, count, *, prefix):
+        gateway = {}
+        for index in range(count):
+            order = self.make_pending_order(
+                username=f"{prefix.lower()}{index}",
+                gateway_order=f"order_{prefix}{index}",
+            )
+            Order.objects.filter(pk=order.pk).update(
+                razorpay_payment_id=f"pay_{prefix}{index}"
+            )
+            gateway[f"pay_{prefix}{index}"] = f"order_{prefix}{index}"
+        return gateway
+
+    @staticmethod
+    def _authorized_fetch(gateway):
+        def fetch(payment_id, timeout=None):
+            return _payment_item(
+                payment_id=payment_id,
+                order_id=gateway[payment_id],
+                status="authorized",
+            )
+
+        return fetch
+
+    @override_settings(STRAND_HEAL_PROBE_BATCH=3)
+    def test_probe_batch_bounds_local_evidence_provider_reads(self):
+        gateway = self._bound_orders(6, prefix="BUDGET")
+        client = self.razorpay_mock()
+        client.payment.fetch.side_effect = self._authorized_fetch(gateway)
+
+        summary = heal_stranded_captures()
+
+        # Literal pin: three reads, not one per local-evidence candidate.
+        self.assertEqual(client.payment.fetch.call_count, 3)
+        self.assertEqual(summary.skipped, 1)
+
+    @override_settings(STRAND_HEAL_PROBE_BATCH=2)
+    def test_local_evidence_budget_exhaustion_resumes_at_the_cursor(self):
+        gateway = self._bound_orders(4, prefix="RESUME")
+        client = self.razorpay_mock()
+        client.payment.fetch.side_effect = self._authorized_fetch(gateway)
+
+        heal_stranded_captures()
+        first = [call.args[0] for call in client.payment.fetch.call_args_list]
+        heal_stranded_captures()
+        second = [
+            call.args[0] for call in client.payment.fetch.call_args_list[len(first) :]
+        ]
+
+        self.assertEqual(first, ["pay_RESUME0", "pay_RESUME1"])
+        self.assertEqual(second, ["pay_RESUME2", "pay_RESUME3"])
+
+    @override_settings(STRAND_HEAL_PROBE_BATCH=2)
+    def test_local_reads_share_the_probe_budget(self):
+        gateway = self._bound_orders(2, prefix="SHARE")
+        self.make_pending_order(username="shared-probe", gateway_order="order_SHARE9")
+        client = self.razorpay_mock()
+        client.payment.fetch.side_effect = self._authorized_fetch(gateway)
+        client.order.payments.return_value = _collection()
+
+        heal_stranded_captures()
+
+        self.assertEqual(client.payment.fetch.call_count, 2)
+        self.assertEqual(client.order.payments.call_count, 0)
+
+    @override_settings(STRAND_HEAL_PROBE_BATCH=1)
+    def test_refused_redrive_reads_are_budgeted_and_resume_next_pass(self):
+        gateway = {}
+        for index in range(2):
+            order = self.make_pending_order(
+                username=f"redrive{index}", gateway_order=f"order_REDRIVE{index}"
+            )
+            product = self.add_item(order, quantity=2)
+            self.hold_for(order, product, quantity=2)
+            body = self.capture_event(order, payment_id=f"pay_REDRIVE{index}")
+            _recorded_event(
+                order,
+                body,
+                event_id=f"evt_REDRIVE{index}",
+                outcome=PaymentEvent.Outcome.REFUSED,
+            )
+            gateway[f"pay_REDRIVE{index}"] = f"order_REDRIVE{index}"
+        client = self.razorpay_mock()
+
+        def fetch(payment_id, timeout=None):
+            return _payment_item(payment_id=payment_id, order_id=gateway[payment_id])
+
+        client.payment.fetch.side_effect = fetch
+
+        first_pass = heal_stranded_captures()
+        first = [call.args[0] for call in client.payment.fetch.call_args_list]
+        second_pass = heal_stranded_captures()
+        second = [
+            call.args[0] for call in client.payment.fetch.call_args_list[len(first) :]
+        ]
+
+        self.assertEqual((first_pass.sold, first), (1, ["pay_REDRIVE0"]))
+        # The blocked re-drive kept no cooldown marker, so it runs at once.
+        self.assertEqual((second_pass.sold, second), (1, ["pay_REDRIVE1"]))
+
     def test_provider_cannot_find_the_bound_payment(self):
         order, _product = self._order_with_item()
         Order.objects.filter(pk=order.pk).update(razorpay_payment_id="pay_GONE1")
