@@ -894,22 +894,44 @@ class ProductVariant(models.Model):
 # loaddata writes through Model.save_base(raw=True), bypassing save(), so the
 # aggregate maintainer would never run for fixture rows. These two signal
 # receivers are the public hook on that path: pre_save remembers the row's
-# persisted product (a fixture may move the FK) and post_save refreshes every
-# affected Product under the same product-row lock order as the other writers.
+# persisted product (a fixture may move the FK) and locks every affected
+# Product before the row is written; post_save refreshes the aggregates under
+# that same lock.
 _RAW_SOURCE_PRODUCT_ID = "_raw_source_product_id"
 
 
 def _remember_raw_variant_source(sender, instance, raw, using, **kwargs):
-    if not raw or instance.pk is None:
+    if not raw:
         return
-    setattr(
-        instance,
-        _RAW_SOURCE_PRODUCT_ID,
-        sender.objects.using(using)
-        .filter(pk=instance.pk)
-        .values_list("product_id", flat=True)
-        .first(),
-    )
+    product_ids = {instance.product_id}
+    if instance.pk is not None:
+        source_id = (
+            sender.objects.using(using)
+            .filter(pk=instance.pk)
+            .values_list("product_id", flat=True)
+            .first()
+        )
+        if source_id is not None:
+            product_ids.add(source_id)
+            setattr(instance, _RAW_SOURCE_PRODUCT_ID, source_id)
+    product_ids.discard(None)
+    if not product_ids:
+        return
+    # task: PR355-r5
+    # Product rows BEFORE the variant row write, or loaddata inverts the
+    # product -> variant order every other writer holds
+    # (ProductVariant.save locks the product before its UPDATE) and deadlocks
+    # against a concurrent variant save: the raw thread holds the variant row
+    # and waits for the product, the other holds the product and waits for the
+    # variant (PostgreSQL "deadlock detected"). The post_save lock below is
+    # then reentrant; the refresh stays under it.
+    with transaction.atomic(using=using):
+        list(
+            Product.objects.using(using)
+            .select_for_update()
+            .filter(pk__in=product_ids)
+            .order_by("id")
+        )
 
 
 def _refresh_raw_variant_aggregates(sender, instance, raw, using, **kwargs):

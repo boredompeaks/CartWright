@@ -725,6 +725,112 @@ class RawWriterDriftTests(ApiTestCase):
 
 
 @tag("products", "e2e")
+class RawSaveLockOrderTests(TransactionTestCase):
+    """A raw save takes the product row lock before writing the variant row.
+
+    ``loaddata`` writes through ``save_base(raw=True)``: the variant row lock
+    used to be taken first and only the post_save aggregate receiver locked
+    the product. A concurrent variant save locks the product first and then
+    waits for the same variant row, so the two writers deadlock on the
+    unfixed head. The pre_save receiver must lock the product first, matching
+    the product -> variant order every other writer holds (#355 r5).
+    """
+
+    def test_raw_save_and_variant_save_serialize(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("the product/variant lock order is pinned on PostgreSQL")
+        product = Product.objects.create(
+            name="Raw Lock Order Rose",
+            description="d",
+            price=Decimal("10.00"),
+            size=50,
+            stock=0,
+            category="Floral",
+        )
+        variant = ProductVariant.objects.create(
+            product=product,
+            name="Raw",
+            sku="raw-lock-order",
+            price=Decimal("8.00"),
+            stock=1,
+        )
+        errors = []
+        normal_locked = threading.Event()
+        raw_pid = []
+        state = threading.local()
+        original_sku_save = ProductVariant._save_with_generated_sku
+
+        def wrapped_sku_save(self, *args, **kwargs):
+            if getattr(state, "normal", False):
+                # The normal save holds the product row lock here (save()
+                # locked the product before this write); let the raw save
+                # start and prove its lock attempt overlaps ours.
+                normal_locked.set()
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    pid = raw_pid[0] if raw_pid else None
+                    if pid is not None:
+                        with connection.cursor() as cursor:
+                            cursor.execute(
+                                "SELECT COUNT(*) FROM pg_locks "
+                                "WHERE pid = %s AND NOT granted",
+                                [pid],
+                            )
+                            if cursor.fetchone()[0]:
+                                break
+                    time.sleep(0.02)
+                else:
+                    raise AssertionError("the raw save never blocked on a lock")
+            return original_sku_save(self, *args, **kwargs)
+
+        def raw_save():
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    raw_pid.append(cursor.fetchone()[0])
+                normal_locked.wait(timeout=15)
+                with transaction.atomic():
+                    row = ProductVariant.objects.get(pk=variant.pk)
+                    row.name = "Raw Renamed"
+                    row.save_base(raw=True)
+            except Exception as exc:  # noqa: BLE001 - surfaced below
+                errors.append(("raw", type(exc).__name__, str(exc)[:200]))
+            finally:
+                close_old_connections()
+
+        def variant_save():
+            state.normal = True
+            close_old_connections()
+            try:
+                with mock.patch.object(
+                    ProductVariant, "_save_with_generated_sku", wrapped_sku_save
+                ):
+                    row = ProductVariant.objects.get(pk=variant.pk)
+                    row.price = Decimal("12.00")
+                    row.save(update_fields=["price"])
+            except Exception as exc:  # noqa: BLE001 - surfaced below
+                errors.append(("normal", type(exc).__name__, str(exc)[:200]))
+            finally:
+                close_old_connections()
+
+        threads = [
+            threading.Thread(target=raw_save),
+            threading.Thread(target=variant_save),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        self.assertFalse(any(thread.is_alive() for thread in threads), "a writer hung")
+        self.assertEqual(errors, [])
+        row = ProductVariant.objects.get(pk=variant.pk)
+        self.assertEqual(row.name, "Raw Renamed")
+        for field, (stored, live) in _aggregate_snapshot(product.pk).items():
+            self.assertEqual(stored, live, f"product {product.pk} drifted on {field}")
+
+
+@tag("products", "e2e")
 class QuerysetDeleteReparentRaceTests(TransactionTestCase):
     def test_queryset_delete_vs_reparent(self):
         if connection.vendor != "postgresql":
