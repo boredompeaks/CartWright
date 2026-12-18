@@ -120,6 +120,20 @@ describe("token store", () => {
     expect(tokens.refreshRetryAfterMs()).toBe(3000);
   });
 
+  it("a 400 refresh (expired or missing cookie) clears the session", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ detail: "No refresh token" }, 400)),
+    );
+    const tokens = await import("./tokens");
+
+    tokens.setTokens("access-1");
+    const refreshed = await tokens.refreshAccessToken();
+
+    expect(refreshed).toBeNull();
+    expect(tokens.hasSessionHint()).toBe(false);
+  });
+
   it("a transient network failure keeps the session hint", async () => {
     vi.stubGlobal(
       "fetch",

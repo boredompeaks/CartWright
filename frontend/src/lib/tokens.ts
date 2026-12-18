@@ -84,7 +84,8 @@ async function doRefresh(): Promise<string | null> {
       const retrySeconds = Number(res.headers.get("Retry-After"));
       retryAfterMs =
         res.status === 503 && retrySeconds > 0 ? retrySeconds * 1000 : 0;
-      if (res.status === 401 || res.status === 403) clearTokens();
+      // 400 is the endpoint's expired/missing-cookie answer.
+      if ([400, 401, 403].includes(res.status)) clearTokens();
       return null;
     }
     retryAfterMs = 0;

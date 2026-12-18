@@ -1623,7 +1623,7 @@ CORS_ALLOW_CREDENTIALS = True
 
 # Browsers cannot read a cross-origin response header unless it is named here;
 # a test pins this to the middleware's constant.
-CORS_EXPOSE_HEADERS = ["X-Request-ID"]
+CORS_EXPOSE_HEADERS = ["X-Request-ID", "Retry-After"]
 
 # The browser refuses to send a header missing from the preflight list, so
 # extend the package defaults with the checkout/guest headers rather than

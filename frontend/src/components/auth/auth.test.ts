@@ -150,7 +150,7 @@ describe("RegisterForm (§5.9)", () => {
 
 describe("shed responses keep the session", () => {
   it("refresh clears the session only on a definitive rejection", () => {
-    expect(tokenStore).toContain("res.status === 401 || res.status === 403");
+    expect(tokenStore).toContain("[400, 401, 403].includes(res.status)");
     expect(tokenStore).toContain("res.status === 503");
     expect(tokenStore).toContain('res.headers.get("Retry-After")');
   });
