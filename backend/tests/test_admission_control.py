@@ -377,7 +377,7 @@ class GateBudgetTests(SimpleTestCase):
         self.assertEqual(explicit.max_waiters, 1)
 
     def test_non_positive_global_limit_is_refused(self):
-        with self.assertRaisesMessage(ValueError, "global_limit must be positive"):
+        with self.assertRaisesRegex(ValueError, r"\Aglobal_limit must be positive\Z"):
             AdmissionController(global_limit=0)
 
     def test_wait_seconds_are_class_specific(self):
@@ -488,7 +488,7 @@ class GateBudgetTests(SimpleTestCase):
             def wait(self, timeout):
                 # The grant lands after the deadline, before the final check.
                 controller.release(CART)
-                time.sleep(timeout)
+                time.sleep(0.05)
                 return False
 
             def set(self):
@@ -673,6 +673,7 @@ class SettingsWiringTests(SimpleTestCase):
         reset_admission_controller(AdmissionController(global_limit=1, reserved=0))
         try:
             middleware = AdmissionControlMiddleware(ok_view)
+            self.assertIs(middleware.controller, get_admission_controller())
             self.assertEqual(
                 middleware(request_for("/api/v1/store/products/")).status_code, 200
             )
