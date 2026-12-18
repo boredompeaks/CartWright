@@ -220,16 +220,26 @@ class SheddingTests(SimpleTestCase):
         )
         self.assertTrue(controller.acquire(CATALOGUE_SEARCH))
         middleware = AdmissionControlMiddleware(ok_view, controller=controller)
-        self.assertEqual(
-            middleware(request_for("/api/v1/store/products/?search=x")).status_code,
-            503,
-        )
+        outcome = []
+
+        def call():
+            outcome.append(middleware(request_for("/api/v1/store/products/?search=x")))
+
+        thread = threading.Thread(target=call, daemon=True)
+        thread.start()
+        thread.join(1)
+        still_waiting = thread.is_alive()
+        # Unblocks a mutant that waits past its deadline; a no-op when correct.
+        controller.release(CATALOGUE_SEARCH)
+        thread.join(1)
+        self.assertFalse(still_waiting)
+        self.assertEqual(outcome[0].status_code, 503)
+
         # A different class still fits: the budget is per class, not global.
         self.assertEqual(
             middleware(request_for("/api/v1/store/products/")).status_code, 200
         )
         self.assertEqual(controller.snapshot()["rejected"][CATALOGUE_SEARCH], 1)
-        controller.release(CATALOGUE_SEARCH)
 
 
 class PriorityTests(SimpleTestCase):
@@ -257,7 +267,8 @@ class PriorityTests(SimpleTestCase):
 
         # Admin is enqueued first; money has the higher rank.
         threads = [
-            threading.Thread(target=waiter, args=(cls,)) for cls in (ADMIN, MONEY)
+            threading.Thread(target=waiter, args=(cls,), daemon=True)
+            for cls in (ADMIN, MONEY)
         ]
         for thread in threads:
             thread.start()
@@ -285,7 +296,8 @@ class PriorityTests(SimpleTestCase):
         thread = threading.Thread(
             target=lambda: (
                 controller.release(CART) if controller.acquire(CART) else None
-            )
+            ),
+            daemon=True,
         )
         thread.start()
         self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 1))
@@ -393,10 +405,18 @@ class GateBudgetTests(SimpleTestCase):
             global_limit=1, reserved=0, wait_seconds=2, protected_wait_seconds=0
         )
         self.assertTrue(controller.acquire(CART))
-        started = time.monotonic()
-        self.assertFalse(controller.acquire(MONEY))
-        self.assertLess(time.monotonic() - started, 0.5)
+        outcome = []
+        thread = threading.Thread(
+            target=lambda: outcome.append(controller.acquire(MONEY)), daemon=True
+        )
+        thread.start()
+        thread.join(1)
+        still_waiting = thread.is_alive()
+        # Unblocks a mutant that uses the ordinary budget; a no-op when correct.
         controller.release(CART)
+        thread.join(1)
+        self.assertFalse(still_waiting)
+        self.assertEqual(outcome[0], False)
 
     def test_a_zero_class_limit_is_no_budget(self):
         controller = AdmissionController(global_limit=2, class_limits={CART: 0})
@@ -444,11 +464,22 @@ class GateBudgetTests(SimpleTestCase):
         self.assertLess(outcome[0][1], 0.5)
 
         self.assertTrue(controller.acquire(CART))
-        started = time.monotonic()
-        self.assertFalse(controller.acquire(CART))
-        self.assertLess(time.monotonic() - started, 0.5)
-        self.assertEqual(controller.snapshot()["rejected"][CART], 2)
+        second = []
+
+        def attempt_again():
+            started = time.monotonic()
+            second.append((controller.acquire(CART), time.monotonic() - started))
+
+        thread = threading.Thread(target=attempt_again, daemon=True)
+        thread.start()
+        thread.join(1)
+        still_waiting = thread.is_alive()
         controller.release(CART)
+        thread.join(1)
+        self.assertFalse(still_waiting)
+        self.assertEqual(second[0][0], False)
+        self.assertLess(second[0][1], 0.5)
+        self.assertEqual(controller.snapshot()["rejected"][CART], 2)
 
     def test_equal_priority_waiters_are_granted_in_arrival_order(self):
         controller = AdmissionController(
@@ -466,7 +497,9 @@ class GateBudgetTests(SimpleTestCase):
                 done.wait(5)
                 controller.release(CART)
 
-        threads = [threading.Thread(target=waiter, args=(tag,)) for tag in (0, 1)]
+        threads = [
+            threading.Thread(target=waiter, args=(tag,), daemon=True) for tag in (0, 1)
+        ]
         for thread in threads:
             thread.start()
         self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 2))
@@ -478,27 +511,58 @@ class GateBudgetTests(SimpleTestCase):
         for thread in threads:
             thread.join(5)
 
+    def test_a_waiter_never_waits_past_its_deadline(self):
+        controller = AdmissionController(
+            global_limit=1, reserved=0, wait_seconds=1, max_waiters=1
+        )
+        self.assertTrue(controller.acquire(CART))
+        waits = []
+
+        class RecordingEvent:
+            def wait(self, timeout):
+                waits.append(timeout)
+                if len(waits) > 1:
+                    raise AssertionError("waited past the deadline")
+                return False
+
+            def set(self):
+                pass
+
+        class RecordingWaiter(admission_module._Waiter):
+            def __init__(self, cls, rank, seq, event=None, granted=False):
+                super().__init__(cls, rank, seq, RecordingEvent(), granted)
+
+        clock = iter([0.0, 0.0, 10.0])
+        with (
+            mock.patch.object(admission_module, "_Waiter", RecordingWaiter),
+            mock.patch.object(
+                admission_module,
+                "time",
+                mock.Mock(monotonic=lambda: next(clock, 10.0)),
+            ),
+        ):
+            self.assertFalse(controller.acquire(CART))
+        self.assertEqual(waits, [1.0])
+
     def test_a_grant_at_the_wait_boundary_is_returned(self):
         controller = AdmissionController(
             global_limit=1, reserved=0, wait_seconds=0.01, max_waiters=1
         )
         self.assertTrue(controller.acquire(CART))
 
-        class BoundaryEvent:
-            def wait(self, timeout):
-                # The grant lands after the deadline, before the final check.
+        # The clock grants the slot on the reading that passes the deadline,
+        # i.e. after the loop's last check and before the final one.
+        clock = iter([0.0, 0.0, 100.0])
+
+        def fake_monotonic():
+            value = next(clock, 100.0)
+            if value == 100.0:
                 controller.release(CART)
-                time.sleep(0.05)
-                return False
+            return value
 
-            def set(self):
-                pass
-
-        class BoundaryWaiter(admission_module._Waiter):
-            def __init__(self, cls, rank, seq, event=None, granted=False):
-                super().__init__(cls, rank, seq, BoundaryEvent(), granted)
-
-        with mock.patch.object(admission_module, "_Waiter", BoundaryWaiter):
+        with mock.patch.object(
+            admission_module, "time", mock.Mock(monotonic=fake_monotonic)
+        ):
             self.assertTrue(controller.acquire(CART))
         controller.release(CART)
 
@@ -556,16 +620,28 @@ class CounterInvariantTests(SimpleTestCase):
             max_waiters=3,
         )
         held = []
-        for _ in range(500):
-            if held and rng.random() < 0.45:
-                controller.release(held.pop(rng.randrange(len(held))))
-            else:
-                cls = rng.choice(self.CLASS_POOL)
-                if controller.acquire(cls):
-                    held.append(cls)
-            self._assert_invariant(controller, 3, 1)
-        for cls in held:
-            controller.release(cls)
+        errors = []
+
+        def run():
+            try:
+                for _ in range(500):
+                    if held and rng.random() < 0.45:
+                        controller.release(held.pop(rng.randrange(len(held))))
+                    else:
+                        cls = rng.choice(self.CLASS_POOL)
+                        if controller.acquire(cls):
+                            held.append(cls)
+                    self._assert_invariant(controller, 3, 1)
+                for cls in held:
+                    controller.release(cls)
+            except BaseException as exc:  # reported, then asserted
+                errors.append(exc)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
         self.assertEqual(controller.snapshot()["inflight"], 0)
 
     def test_counter_invariant_under_concurrent_acquire_release(self):
@@ -597,7 +673,9 @@ class CounterInvariantTests(SimpleTestCase):
             except Exception as exc:  # reported, then asserted
                 errors.append(exc)
 
-        threads = [threading.Thread(target=worker, args=(n,)) for n in range(6)]
+        threads = [
+            threading.Thread(target=worker, args=(n,), daemon=True) for n in range(6)
+        ]
         for thread in threads:
             thread.start()
         for thread in threads:
