@@ -12,9 +12,11 @@ SCRIPT_PATH = BACKEND_DIR / "scripts/gunicorn-web.sh"
 SCRIPT_REF = "scripts/gunicorn-web.sh"
 
 # Issue #64: workers/threads are env-tunable (no rebuild/redeploy of code);
-# the committed defaults stay 3 workers x 4 threads = 12 slots. Each web
+# the committed defaults are 2 workers x 4 threads = 8 slots: two Python
+# processes for a 2-vCPU box (more workers than cores mostly buys context
+# switching) with four threads each to hide DB round trips. Each web
 # thread can hold one pooled DB connection (DB_CONN_MAX_AGE=60 default), so
-# 3 x 4 = 12 is also the web tier's max DB-connection demand
+# 2 x 4 = 8 is also the web tier's max DB-connection demand
 # against Postgres' default 100 max_connections (97 non-superuser), leaving
 # headroom for the Celery worker/beat and one-off admin/migrate sessions.
 # Hand-written literals: changing a default here must be a deliberate edit
@@ -24,12 +26,12 @@ SCRIPT_REF = "scripts/gunicorn-web.sh"
 # (0 workers would listen without serving; 0 threads fail worker boot).
 # PR285-devin-delta1: the script parses counts with Python int() semantics
 # and normalizes them, so accepted forms (+2, " 2", 1_0) keep working.
-WORKERS = "${GUNICORN_WORKERS:-3}"
+WORKERS = "${GUNICORN_WORKERS:-2}"
 THREADS = "${GUNICORN_THREADS:-4}"
 WORKER_CLASS = "gthread"
 WORKERS_FRAGMENT = '--workers "$workers"'
 THREADS_FRAGMENT = '--threads "$threads"'
-DEFAULT_WORKERS = 3
+DEFAULT_WORKERS = 2
 DEFAULT_THREADS = 4
 POSTGRES_DEFAULT_MAX_CONNECTIONS = 100
 
@@ -124,6 +126,19 @@ class GunicornThreadsContractTests(SimpleTestCase):
         self.assertIn("python3 -c", script)
         self.assertIn("int(sys.argv[2])", script)
 
+    def test_crash_stop_flags_are_pinned(self):
+        # Backpressure slice 1: crash-stop bounds, not a request deadline.
+        argv = gunicorn_argv(self.script_text())
+        for flag, value in (
+            ("--timeout", "30"),
+            ("--graceful-timeout", "25"),
+            ("--max-requests", "2000"),
+            ("--max-requests-jitter", "200"),
+        ):
+            with self.subTest(flag=flag):
+                self.assertIn(flag, argv)
+                self.assertEqual(argv[argv.index(flag) + 1], value)
+
     def test_committed_defaults_fit_the_db_connection_budget(self):
         # The literals above carry the defaults; parse them out of the pin
         # constants themselves so a changed default cannot pass silently.
@@ -132,8 +147,8 @@ class GunicornThreadsContractTests(SimpleTestCase):
         self.assertEqual(workers, DEFAULT_WORKERS)
         self.assertEqual(threads, DEFAULT_THREADS)
         web_connections = workers * threads
-        self.assertEqual(web_connections, 12)
-        # 12 web + Celery/admin headroom must fit the default budget; the
+        self.assertEqual(web_connections, 8)
+        # 8 web + Celery/admin headroom must fit the default budget; the
         # runbook keeps web at under half of it on a default Postgres.
         self.assertLessEqual(web_connections, POSTGRES_DEFAULT_MAX_CONNECTIONS // 2)
 
@@ -275,5 +290,5 @@ class GunicornThreadsContractTests(SimpleTestCase):
                 with self.subTest(entrypoint=label, case=case_label):
                     result = self.run_entrypoint(argv, cwd, overrides)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertIn("--workers 3", result.stdout)
+                    self.assertIn("--workers 2", result.stdout)
                     self.assertIn("--threads 4", result.stdout)

@@ -102,7 +102,7 @@ class ErrorEnvelopeTests(ApiTestCase):
         self.assertEqual(res.status_code, 503, res.content)
         body = json.loads(res.content)
         self.assertEqual(body["error"], "boom")
-        self.assertEqual(body["code"], "server_error")
+        self.assertEqual(body["code"], "unavailable")
 
     def test_unparseable_json_error_body_is_untouched(self):
         with override_settings(ROOT_URLCONF="tests.test_error_envelope"):

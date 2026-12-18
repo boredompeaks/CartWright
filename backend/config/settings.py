@@ -29,6 +29,7 @@ from dotenv import load_dotenv
 
 # The repo's one money-rounding rule; common.money is pure decimal, so importing
 # it here cannot touch a model before the apps are ready.
+from common.db_timeouts import with_session_timeout_defaults
 from common.money import currency_exponent, is_supported_currency, quantize_money
 
 # common.sentry's module scope is stdlib-only, so importing it here cannot touch
@@ -189,6 +190,10 @@ MIDDLEWARE = [
     # under ERROR_ENVELOPE_STRICT, #71); DRF exceptions are enveloped at the
     # source, so each response is wrapped once.
     "common.errors.ErrorEnvelopeMiddleware",
+    # Innermost so it sees every view's database error: tightens the thread's
+    # Postgres session timeouts by path class and answers a timeout as
+    # 503/409 + Retry-After instead of a 500 (backpressure slice 1).
+    "common.middleware.DatabaseTimeoutMiddleware",
 ]
 
 ROOT_URLCONF = "config.urls"
@@ -337,23 +342,19 @@ def _databases_from_url(url, debug):
     except ValueError:
         config["CONN_MAX_AGE"] = 60
     config["CONN_HEALTH_CHECKS"] = _env_bool("DB_CONN_HEALTH_CHECKS", True)
+    # Bounded by default; a DATABASE_URL ?options=-c pair still wins.
+    if config["ENGINE"] == "django.db.backends.postgresql":
+        options = config.setdefault("OPTIONS", {})
+        options["options"] = with_session_timeout_defaults(options.get("options"))
     return {"default": config}
 
 
 DATABASES = _databases_from_url(os.getenv("DATABASE_URL"), DEBUG)
 
-# Postgres session timeouts (#63): settings.py and docker-compose.yml set
-# none of lock_timeout, statement_timeout or
-# idle_in_transaction_session_timeout in any environment, so the value in
-# force is the server's own (0 -- no timeout -- on a stock Postgres).
-# The only channel is DATABASE_URL's ?options=-c name=value pair, which
-# _query_options forwards into OPTIONS and libpq applies at connect; a
-# bare ?lock_timeout= pair is forwarded too but psycopg rejects it as an
-# invalid connection option (probed), so never document or set that form.
-# Per-environment values, and how to verify them with SHOW, live in
-# backend/docs/deploy-runbook.md ("Database connections and session
-# timeouts"); DatabaseSessionTimeoutSmokeTests asserts them on the live
-# connection.
+# Postgres session timeouts (#63): statement 5000 / lock 1000 /
+# idle-in-transaction 60000 ms by default, overridable through DATABASE_URL
+# options; DatabaseTimeoutMiddleware tightens them per path. The table and
+# live verification are in docs/deploy-runbook.md.
 
 # One suite per test database: the runner takes an exclusive file lock keyed on
 # the resolved test DB and refuses while another run owns it

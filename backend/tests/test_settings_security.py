@@ -661,11 +661,51 @@ class DatabaseUrlImportTests(SimpleTestCase):
             },
             snippet=(
                 "import config.settings as s; "
-                "print('OPTIONS', s.DATABASES['default'].get('OPTIONS'))"
+                "o = s.DATABASES['default'].get('OPTIONS'); "
+                "print('SSLMODE', o.get('sslmode')); "
+                "print('OPTIONS', o.get('options'))"
             ),
         )
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("OPTIONS {'sslmode': 'require'}", res.stdout)
+        self.assertIn("SSLMODE require", res.stdout)
+        # Backpressure slice 1: the session timeout defaults ride the same
+        # options channel without dropping the URL's sslmode.
+        self.assertIn("statement_timeout=5000", res.stdout)
+        self.assertIn("lock_timeout=1000", res.stdout)
+        self.assertIn("idle_in_transaction_session_timeout=60000", res.stdout)
+
+    def test_session_timeout_defaults_and_url_overrides_reach_the_database(self):
+        snippet = (
+            "import config.settings as s; "
+            "from common.db_timeouts import option_settings; "
+            "o = option_settings(s.DATABASES['default']['OPTIONS']['options']); "
+            "print('ST', o['statement_timeout']); "
+            "print('LT', o['lock_timeout']); "
+            "print('IT', o['idle_in_transaction_session_timeout'])"
+        )
+        cases = (
+            (
+                "defaults",
+                "postgres://u:p@h:5432/db",
+                ("ST 5000", "LT 1000", "IT 60000"),
+            ),
+            (
+                "url override wins per setting",
+                (
+                    "postgres://u:p@h:5432/db?options="
+                    "-c%20statement_timeout%3D30000%20-c%20lock_timeout%3D250"
+                ),
+                ("ST 30000", "LT 250", "IT 60000"),
+            ),
+        )
+        for label, url, expected in cases:
+            with self.subTest(case=label):
+                res = run_settings_import(
+                    {**self._BOOT_ENV, "DATABASE_URL": url}, snippet=snippet
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                for line in expected:
+                    self.assertIn(line, res.stdout)
 
     def test_malformed_database_url_falls_back_in_development(self):
         res = run_settings_import(
@@ -694,9 +734,10 @@ class DatabaseSessionTimeoutSmokeTests(TestCase):
     # #63 acceptance: the Postgres session timeouts in force on the live
     # connection are the ones the deployment documents. The only deployed
     # channel is DATABASE_URL ?options=-c name=value (forwarded into
-    # OPTIONS and applied by libpq at connect); with no -c pair the
-    # documented value is the stock server default 0 (no timeout), which
-    # is what SHOW reports. Skipped off Postgres: sqlite has no such GUCs.
+    # OPTIONS and applied by libpq at connect); settings.py appends the
+    # documented defaults (statement 5000, lock 1000, idle-in-transaction
+    # 60000 ms) when the URL names none, and a URL pair wins. Skipped off
+    # Postgres: sqlite has no such GUCs.
     TIMEOUT_GUCS = (
         "lock_timeout",
         "statement_timeout",

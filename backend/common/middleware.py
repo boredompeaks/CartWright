@@ -13,6 +13,13 @@ from datetime import UTC, datetime
 from email.utils import format_datetime
 
 from django.core.handlers.exception import response_for_exception
+from django.db import connection
+
+from common.db_timeouts import (
+    database_timeout_response,
+    sqlstate_of,
+    timeouts_for_request,
+)
 
 # Header name read inbound and echoed outbound.
 REQUEST_ID_HEADER = "X-Request-ID"
@@ -258,4 +265,71 @@ class LegacyAPIDeprecationMiddleware:
                 "legacy_remove_by": LEGACY_API_REMOVE_BY,
             },
         )
+        return response
+
+
+# --- Database session timeouts (backpressure slice 1) ---
+class DatabaseTimeoutMiddleware:
+    """Apply the request class's Postgres timeouts for one request.
+
+    Unclassified paths keep the session defaults. A timeout is answered as
+    the 503/409 envelope with ``Retry-After`` instead of a 500, and the
+    defaults are restored in a ``finally`` even when the view raises.
+    """
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        if connection.vendor != "postgresql":
+            return self.get_response(request)
+        path = v1_path_for_legacy_path(request.path) or request.path
+        timeouts = timeouts_for_request(path, request.method)
+        if timeouts is None:
+            return self.get_response(request)
+        statement_ms, lock_ms = timeouts
+        self._session_sql(
+            "SELECT set_config('statement_timeout', %s, false),"
+            " set_config('lock_timeout', %s, false)",
+            [str(statement_ms), str(lock_ms)],
+        )
+        try:
+            return self.get_response(request)
+        except Exception as exc:
+            response = self._timeout_response(exc, request)
+            if response is None:
+                raise
+            return response
+        finally:
+            try:
+                self._session_sql("RESET statement_timeout")
+                self._session_sql("RESET lock_timeout")
+            except Exception:
+                # The canceled statement may have left it unusable; the next
+                # request then reconnects with the session defaults.
+                connection.close()
+
+    @staticmethod
+    def _session_sql(sql, params=None):
+        # Connection control, not an application query: the raw connection
+        # keeps it out of Django's query log (and assertNumQueries pins).
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            cursor.execute(sql, params)
+
+    def process_exception(self, request, exception):
+        """Django's view-exception hook: each middleware boundary converts
+        exceptions to responses, so ``__call__`` alone never sees a view's
+        database error in a real request."""
+        return self._timeout_response(exception, request)
+
+    @staticmethod
+    def _timeout_response(exc, request):
+        response = database_timeout_response(exc)
+        if response is not None:
+            logger.warning(
+                "database_timeout sqlstate=%s path=%s",
+                sqlstate_of(exc),
+                log_safe(request.path),
+            )
         return response

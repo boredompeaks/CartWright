@@ -15,6 +15,7 @@ from django.db import close_old_connections, connection, connections
 from django.test import TestCase, TransactionTestCase
 
 from products.models import Product, ProductVariant
+from tests.lock_wait_support import relaxed_lock_timeout
 
 
 class StockOnlySaveVariantPriceTests(TestCase):
@@ -219,6 +220,7 @@ class PrefetchFreezeGuardRaceTests(TransactionTestCase):
     serializes with a legacy price save: the save blocks on the product
     lock, then sees the committed variant and is refused."""
 
+    @relaxed_lock_timeout()
     def test_creation_in_flight_then_prefetched_price_save_refused(self):
         product = _make_legacy_product()
         stale = Product.objects.prefetch_related("variants").get(pk=product.pk)
