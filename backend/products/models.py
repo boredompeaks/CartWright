@@ -542,9 +542,7 @@ class ProductVariantQuerySet(models.QuerySet):
         ids = sorted(set(product_ids))
         for chunk in _aggregate_chunks(ids):
             list(
-                Product.objects.select_for_update()
-                .filter(pk__in=chunk)
-                .order_by("id")
+                Product.objects.select_for_update().filter(pk__in=chunk).order_by("id")
             )
         return ids
 
