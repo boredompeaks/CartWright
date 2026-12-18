@@ -2426,7 +2426,11 @@ class OrderIndexSchemaTests(ApiTestCase):
         declared = {tuple(index.fields) for index in Order._meta.indexes}
         self.assertEqual(
             declared,
-            {("user", "-created_at"), ("status", "created_at")},
+            {
+                ("user", "-created_at"),
+                ("status", "created_at"),
+                ("-created_at", "-id"),
+            },
         )
 
     def test_customer_and_creation_date_composite_exists_at_db_level(self):

@@ -369,6 +369,12 @@ class Order(models.Model):
                 fields=["status", "created_at"],
                 name="orders_status_created_idx",
             ),
+            # The admin order book pages newest-first (ORDER BY created_at DESC,
+            # id DESC LIMIT n); without this it sorts the whole table per page.
+            models.Index(
+                fields=["-created_at", "-id"],
+                name="orders_created_id_desc_idx",
+            ),
         ]
         constraints = [
             # The concurrency authority for keyed checkout replays: create_order
@@ -1915,6 +1921,20 @@ class PaymentEvent(models.Model):
         ordering = ("-created_at", "-id")
         verbose_name = "payment event"
         verbose_name_plural = "payment events"
+        indexes = [
+            # Replay queues (orders.replay) filter (event_type, outcome) and
+            # walk the backlog in id order; the backlog alert shares the prefix.
+            models.Index(
+                fields=["event_type", "outcome", "id"],
+                name="orders_pe_replay_idx",
+            ),
+            # Recorded-refund reconcile looks a payment up by gateway id and
+            # refund event type (orders.recorded_refunds, orders.strand_healer).
+            models.Index(
+                fields=["gateway_payment_id", "outcome", "event_type"],
+                name="orders_pe_gateway_idx",
+            ),
+        ]
 
     def __str__(self):
         return f"{self.event_type} {self.event_id} ({self.outcome})"
