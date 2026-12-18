@@ -572,15 +572,8 @@ def dead_letter_alert(pk, event_type, attempts, reason):
     Registered into ``common.notifications`` from the ops boot seam
     (``OpsConfig.ready`` imports ``ops.checks``); ``reason`` is the
     already-bounded error text. The pk/event/attempts prefix is the
-    ops-triaged contract an operator needs to find the row. ``pk`` is None
-    when the intent write itself failed: that alert is queued for the worker
-    so a public request path never sends SMTP inline.
+    ops-triaged contract an operator needs to find the row.
     """
-    if pk is None:
-        from .tasks import send_notification_persist_failure_alert
-
-        send_notification_persist_failure_alert.delay(str(event_type), reason)
-        return
     notify_background_job_failure(
         f"notification outbox row {pk} (event {event_type!r}) was "
         f"dead-lettered after {attempts} attempt(s): {reason}",

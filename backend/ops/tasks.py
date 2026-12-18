@@ -24,9 +24,14 @@ def reconcile_payments():
 def send_notification_persist_failure_alert(event_type, reason):
     """Mail the intent-persist-failure alert from the worker.
 
-    Queued when an intent write fails outside a worker tick: the failure has
-    no row to replay, and a public request path must never send SMTP inline.
+    The failure has no row to replay, and a public request path must never
+    send SMTP inline, so the request path only queues this task.
     """
     from .alerts import notify_intent_persist_failure
 
     return notify_intent_persist_failure(event_type, reason)
+
+
+def queue_notification_persist_failure_alert(event_type, reason):
+    """Queue the persist-failure alert; the request path's only dispatch."""
+    return send_notification_persist_failure_alert.delay(event_type, reason)
