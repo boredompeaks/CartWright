@@ -23,6 +23,7 @@ from rest_framework.test import APIRequestFactory
 from rest_framework.throttling import ScopedRateThrottle
 
 import config.settings as config_settings
+from common.db_timeouts import option_settings
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 
@@ -75,6 +76,7 @@ _LEAKED_ENV_NAMES = frozenset(
         "MAX_UPLOAD_MB",
         "MFA_TRUST_DAYS",
         "NUM_PROXIES",
+        "PGOPTIONS",
         "REDIS_URL",
         "SECURE_HSTS_INCLUDE_SUBDOMAINS",
         "SECURE_HSTS_PRELOAD",
@@ -697,6 +699,11 @@ class DatabaseUrlImportTests(SimpleTestCase):
                 ),
                 ("ST 30000", "LT 250", "IT 60000"),
             ),
+            (
+                "GUC names are case-insensitive",
+                ("postgres://u:p@h:5432/db?options=-c%20STATEMENT_TIMEOUT%3D30000"),
+                ("ST 30000", "LT 1000", "IT 60000"),
+            ),
         )
         for label, url, expected in cases:
             with self.subTest(case=label):
@@ -706,6 +713,33 @@ class DatabaseUrlImportTests(SimpleTestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 for line in expected:
                     self.assertIn(line, res.stdout)
+
+    def test_pgoptions_is_appended_last_so_it_can_lift_the_caps(self):
+        # release.sh runs migrate with PGOPTIONS to outlive the request caps;
+        # libpq ignores PGOPTIONS when an options parameter is set, so
+        # settings.py appends it (last -c wins).
+        res = run_settings_import(
+            {
+                **self._BOOT_ENV,
+                "DATABASE_URL": "postgres://u:p@h:5432/db",
+                "PGOPTIONS": "-c statement_timeout=0 -c lock_timeout=0",
+            },
+            snippet=(
+                "import config.settings as s; "
+                "o = s.DATABASES['default']['OPTIONS']['options']; "
+                "from common.db_timeouts import option_settings; "
+                "p = option_settings(o); "
+                "print('ST', p['statement_timeout']); "
+                "print('LT', p['lock_timeout']); "
+                "print('IT', p['idle_in_transaction_session_timeout']); "
+                "print('TAIL', o.endswith('-c statement_timeout=0 -c lock_timeout=0'))"
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ST 0", res.stdout)
+        self.assertIn("LT 0", res.stdout)
+        self.assertIn("IT 60000", res.stdout)
+        self.assertIn("TAIL True", res.stdout)
 
     def test_malformed_database_url_falls_back_in_development(self):
         res = run_settings_import(
@@ -759,9 +793,7 @@ class DatabaseSessionTimeoutSmokeTests(TestCase):
 
     def test_session_timeouts_on_the_connection_match_the_documented_values(self):
         options = connection.settings_dict.get("OPTIONS") or {}
-        supplied = dict(
-            re.findall(r"-c\s+([A-Za-z_]+)=(\S+)", options.get("options", ""))
-        )
+        supplied = option_settings(options.get("options", ""))
         with connection.cursor() as cursor:
             for name in self.TIMEOUT_GUCS:
                 with self.subTest(setting=name):

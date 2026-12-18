@@ -345,7 +345,12 @@ def _databases_from_url(url, debug):
     # Bounded by default; a DATABASE_URL ?options=-c pair still wins.
     if config["ENGINE"] == "django.db.backends.postgresql":
         options = config.setdefault("OPTIONS", {})
-        options["options"] = with_session_timeout_defaults(options.get("options"))
+        merged = with_session_timeout_defaults(options.get("options"))
+        # libpq ignores PGOPTIONS when an options parameter is set; appending
+        # it restores the standard escape hatch (release.sh lifts the caps
+        # for migrate with it). Last -c wins.
+        pgoptions = os.getenv("PGOPTIONS", "").strip()
+        options["options"] = " ".join(filter(None, [merged, pgoptions]))
     return {"default": config}
 
 

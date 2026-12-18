@@ -568,6 +568,9 @@ def pg_snapshot(alias):
             # SET TRANSACTION must be the transaction's first statement;
             # atomic() has only issued BEGIN at this point.
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            # pg_dump can run for minutes with no SQL on this transaction; the
+            # idle-in-transaction leak catcher must not kill the backup.
+            cursor.execute("SET LOCAL idle_in_transaction_session_timeout = 0")
             cursor.execute("SELECT pg_export_snapshot()")
             row = cursor.fetchone()
             if not row or not row[0]:

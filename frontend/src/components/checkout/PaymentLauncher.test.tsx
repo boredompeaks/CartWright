@@ -120,4 +120,55 @@ describe("PaymentLauncher confirmation retry", () => {
     expect(mocks.createPayment).toHaveBeenCalledTimes(1);
     expect(mocks.push).toHaveBeenCalledWith("/orders/42?payment=success");
   });
+
+  it("retries a 409 lock timeout instead of dead-ending a paid customer", async () => {
+    mocks.verifyPayment
+      .mockRejectedValueOnce(
+        new ApiError(
+          409,
+          "The payment is still being processed. Retry shortly.",
+          undefined,
+          { sqlstate: "55P03" },
+        ),
+      )
+      .mockResolvedValueOnce({ status: "confirmed" });
+
+    await act(async () => {
+      root.render(<PaymentLauncher order={ORDER} contact={{}} />);
+    });
+    await act(async () => {
+      button("pay-button").click();
+    });
+    await act(async () => {
+      mocks.razorpayHandler!(SIGNED);
+    });
+    expect(container.querySelector('[data-testid="captured-dead-end"]')).toBeNull();
+    expect(button("retry-payment").textContent).toContain("Retry confirmation");
+
+    await act(async () => {
+      button("retry-payment").click();
+    });
+    expect(mocks.verifyPayment).toHaveBeenCalledTimes(2);
+    expect(mocks.createPayment).toHaveBeenCalledTimes(1);
+    expect(mocks.push).toHaveBeenCalledWith("/orders/42?payment=success");
+  });
+
+  it("keeps a 409 without a lock sqlstate as the captured dead end", async () => {
+    mocks.verifyPayment.mockRejectedValueOnce(
+      new ApiError(409, "Order cannot be fulfilled"),
+    );
+
+    await act(async () => {
+      root.render(<PaymentLauncher order={ORDER} contact={{}} />);
+    });
+    await act(async () => {
+      button("pay-button").click();
+    });
+    await act(async () => {
+      mocks.razorpayHandler!(SIGNED);
+    });
+    expect(
+      container.querySelector('[data-testid="captured-dead-end"]'),
+    ).not.toBeNull();
+  });
 });

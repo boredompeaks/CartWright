@@ -17,6 +17,9 @@ from django.db import connection
 
 from common.db_timeouts import (
     database_timeout_response,
+    is_money_request,
+    reset_session_timeouts,
+    set_session_timeouts,
     sqlstate_of,
     timeouts_for_request,
 )
@@ -288,11 +291,12 @@ class DatabaseTimeoutMiddleware:
         if timeouts is None:
             return self.get_response(request)
         statement_ms, lock_ms = timeouts
-        self._session_sql(
-            "SELECT set_config('statement_timeout', %s, false),"
-            " set_config('lock_timeout', %s, false)",
-            [str(statement_ms), str(lock_ms)],
-        )
+        try:
+            set_session_timeouts(statement_ms, lock_ms)
+        except Exception:
+            # A dead pooled connection must not be retried forever.
+            connection.close()
+            raise
         try:
             return self.get_response(request)
         except Exception as exc:
@@ -302,20 +306,11 @@ class DatabaseTimeoutMiddleware:
             return response
         finally:
             try:
-                self._session_sql("RESET statement_timeout")
-                self._session_sql("RESET lock_timeout")
+                reset_session_timeouts()
             except Exception:
                 # The canceled statement may have left it unusable; the next
                 # request then reconnects with the session defaults.
                 connection.close()
-
-    @staticmethod
-    def _session_sql(sql, params=None):
-        # Connection control, not an application query: the raw connection
-        # keeps it out of Django's query log (and assertNumQueries pins).
-        connection.ensure_connection()
-        with connection.connection.cursor() as cursor:
-            cursor.execute(sql, params)
 
     def process_exception(self, request, exception):
         """Django's view-exception hook: each middleware boundary converts
@@ -325,7 +320,10 @@ class DatabaseTimeoutMiddleware:
 
     @staticmethod
     def _timeout_response(exc, request):
-        response = database_timeout_response(exc)
+        path = v1_path_for_legacy_path(request.path) or request.path
+        response = database_timeout_response(
+            exc, retryable=is_money_request(path, request.method)
+        )
         if response is not None:
             logger.warning(
                 "database_timeout sqlstate=%s path=%s",

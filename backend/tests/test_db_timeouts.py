@@ -69,10 +69,14 @@ class TimeoutPolicyTests(SimpleTestCase):
                 "POST",
                 (15000, 3000),
             ),
+            # Admin order pages carry refund approve/reject: money.
+            ("/admin/orders/refundrequest/", "POST", (15000, 3000)),
+            ("/admin/orders/order/12/issue-refund/", "POST", (15000, 3000)),
+            ("/api/v1/admin/orders/12/refund/", "POST", (15000, 3000)),
             # Unclassified: the global session defaults stay in force.
             ("/health/", "GET", None),
             ("/api/v1/admin/health/", "GET", None),
-            ("/admin/orders/", "GET", None),
+            ("/api/v1/admin/inventory/adjustments/", "POST", None),
             ("/api/v1/store/config/", "GET", None),
         )
         for url, method, expected in cases:
@@ -126,6 +130,13 @@ class TimeoutPolicyTests(SimpleTestCase):
             ],
             "0",
         )
+        # GUC names are case-insensitive: an upper-case pair is an override.
+        self.assertEqual(
+            option_settings(
+                with_session_timeout_defaults("-c STATEMENT_TIMEOUT=30000")
+            )["statement_timeout"],
+            "30000",
+        )
 
 
 class DatabaseTimeoutMappingTests(SimpleTestCase):
@@ -159,6 +170,19 @@ class DatabaseTimeoutMappingTests(SimpleTestCase):
         self.assertEqual(body["code"], "conflict")
         self.assertEqual(body["details"], {"sqlstate": "55P03"})
 
+    def test_lock_not_available_on_a_money_path_is_a_retryable_503(self):
+        from psycopg.errors import LockNotAvailable
+
+        response = database_timeout_response(
+            self._wrapped(LockNotAvailable("canceling statement due to lock timeout")),
+            retryable=True,
+        )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response["Retry-After"], "2")
+        body = json.loads(response.content)
+        self.assertEqual(body["code"], "unavailable")
+        self.assertEqual(body["details"], {"sqlstate": "55P03"})
+
     def test_other_database_errors_are_left_alone(self):
         from psycopg.errors import UniqueViolation
 
@@ -166,6 +190,24 @@ class DatabaseTimeoutMappingTests(SimpleTestCase):
             database_timeout_response(self._wrapped(UniqueViolation("duplicate")))
         )
         self.assertIsNone(database_timeout_response(OperationalError("down")))
+
+
+class MoneyTaskBudgetPinTests(SimpleTestCase):
+    def test_order_money_tasks_are_wrapped_with_the_money_budget(self):
+        from orders import tasks
+
+        for name in (
+            "drain_recorded_captures",
+            "drain_recorded_refunds",
+            "issue_held_capture_refund",
+            "reconcile_held_capture_refunds",
+            "heal_stranded_captures",
+            "sweep_refund_reservations",
+        ):
+            with self.subTest(task=name):
+                wrapped = getattr(getattr(tasks, name).run, "__wrapped__", None)
+                self.assertIsNotNone(wrapped)
+                self.assertEqual(wrapped.__name__, name)
 
 
 class DatabaseTimeoutMiddlewareLiveTests(TransactionTestCase):
@@ -228,6 +270,19 @@ class DatabaseTimeoutMiddlewareLiveTests(TransactionTestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(observed["timeouts"], expected)
                 self.assertEqual(self.session_timeouts(), (5000, 1000))
+
+    def test_money_task_budget_is_15s_3s_and_restored(self):
+        from common.db_timeouts import money_path_budget
+
+        seen = {}
+
+        @money_path_budget
+        def task():
+            seen["inside"] = self.session_timeouts()
+
+        task()
+        self.assertEqual(seen["inside"], (15000, 3000))
+        self.assertEqual(self.session_timeouts(), (5000, 1000))
 
     def test_global_default_cancels_a_six_second_statement(self):
         # The documented global 5000 ms default, with no path tightening:

@@ -1378,8 +1378,14 @@ class HelperTests(SimpleTestCase):
             cursor.execute.call_args_list[0].args[0],
             "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
         )
+        # pg_dump runs for minutes with no SQL on this transaction, so the
+        # idle-in-transaction leak catcher is lifted for the snapshot only.
         self.assertEqual(
             cursor.execute.call_args_list[1].args[0],
+            "SET LOCAL idle_in_transaction_session_timeout = 0",
+        )
+        self.assertEqual(
+            cursor.execute.call_args_list[2].args[0],
             "SELECT pg_export_snapshot()",
         )
 
