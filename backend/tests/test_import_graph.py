@@ -22,7 +22,10 @@ moves to the ``orders._deadlock`` leaf and the recorded-refund reconciler to
 worker, plan §4.4) breaks SCC D: the worker body moves to
 ``orders.held_refund_worker``, ``orders/tasks.py`` imports it at top level and
 ``orders.held_auto_refund`` imports the task at top level, so the count falls
-to 1 (SCC C, shipping lifecycle/tasks, remains for slice 7).
+to 1 (SCC C, shipping lifecycle/tasks, remains for slice 7). Slice 7
+(shipping booking hook, plan §4.5) breaks SCC C: the sale-committed hook
+and its enqueue move to ``shipping.booking_hook``, which imports the
+worker at top level, so the count reaches 0.
 """
 
 import ast
@@ -183,6 +186,6 @@ class ImportGraphTests(SimpleTestCase):
         )
         self.assertEqual(
             _scc_count(universe, top_plus_func),
-            1,
+            0,
             "update only in a #70 slice PR that breaks a cycle",
         )

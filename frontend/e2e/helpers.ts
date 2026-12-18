@@ -112,7 +112,7 @@ export async function fetchProduct(
   page: Page,
   slug: string,
 ): Promise<ApiProduct> {
-  const res = await page.request.get(`${API}/api/products/${slug}/`);
+  const res = await page.request.get(`${API}/api/v1/store/products/${slug}/`);
   expect(res.ok()).toBeTruthy();
   return (await res.json()) as ApiProduct;
 }

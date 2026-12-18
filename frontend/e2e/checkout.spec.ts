@@ -473,7 +473,7 @@ test.describe.serial("checkout → payment (payment legs gated on RAZORPAY_TEST=
       // RAZORPAY_TEST=1 and fails loudly in a full run rather than faking a
       // green it cannot prove.
       const staff = await apiLogin(page, STAFF, "staff");
-      await page.request.patch(`${API}/api/products/marj/`, {
+      await page.request.patch(`${API}/api/v1/store/products/marj/`, {
         headers: { Authorization: `Bearer ${staff.access}` },
         data: { stock: 0 },
       });
@@ -506,7 +506,7 @@ test.describe.serial("checkout → payment (payment legs gated on RAZORPAY_TEST=
       expect(prodAfter.stock).toBe(0);
 
       // Restore stock for cleanup (the test-mode capture is not undone — V-03).
-      await page.request.patch(`${API}/api/products/marj/`, {
+      await page.request.patch(`${API}/api/v1/store/products/marj/`, {
         headers: { Authorization: `Bearer ${staff.access}` },
         data: { stock: originalStock },
       });
