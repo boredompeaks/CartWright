@@ -217,7 +217,7 @@ class ReviewVariantGateTests(ApiTestCase):
         self.assertFalse(Order.objects.exists())
 
     def test_a_single_variant_product_is_refused_when_its_variant_is_retired(self):
-        self.product.variants.update(is_active=False)
+        self.update_variants(self.product, is_active=False)
         # Seed the line directly: the cart gate now reads active-variant
         # stock, so the API add itself would (correctly) refuse first.
         self.client.get("/api/cart/")

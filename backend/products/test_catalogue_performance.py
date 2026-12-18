@@ -1,0 +1,303 @@
+"""Catalogue read-model pins (#354).
+
+The public list/search must read variant-derived state from the Product
+columns, never re-aggregate the variant table per request; and those columns
+must stay exact under every mutation path. The base commit issues 7 full
+variant scans per list page (report: 13,354 seq scans / 267M tuples over the
+bench run); the SQL-shape pin below fails on it.
+"""
+
+import random
+import threading
+from decimal import Decimal
+
+from django.db import close_old_connections, connection
+from django.test import TransactionTestCase, tag
+from django.test.utils import CaptureQueriesContext
+
+from common.testing import ApiTestCase
+from products.models import Product, ProductVariant
+from products.views import _catalogue_queryset
+
+
+def _expected_aggregates(product):
+    rows = list(product.variants.all())
+    prices = [row.price for row in rows if row.is_active and row.price is not None]
+    return {
+        "has_variants": bool(rows),
+        "has_active_variants": any(row.is_active for row in rows),
+        "variant_min_price": min(prices) if prices else None,
+    }
+
+
+def _aggregate_snapshot(product_id):
+    """Stored columns and the live aggregate from one statement (one snapshot).
+
+    Comparing two statements could read a commit in between and call a
+    consistent pair stale; a single row subquery cannot.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT p.has_variants, p.has_active_variants, p.variant_min_price,
+                   (SELECT COUNT(*) FROM products_productvariant v
+                     WHERE v.product_id = p.id),
+                   (SELECT COUNT(*) FROM products_productvariant v
+                     WHERE v.product_id = p.id AND v.is_active),
+                   (SELECT MIN(v.price) FROM products_productvariant v
+                     WHERE v.product_id = p.id AND v.is_active)
+              FROM products_products p WHERE p.id = %s
+            """,
+            [product_id],
+        )
+        stored_any, stored_active, stored_min, live_any, live_active, live_min = (
+            cursor.fetchone()
+        )
+    return {
+        "has_variants": (stored_any, live_any > 0),
+        "has_active_variants": (stored_active, live_active > 0),
+        "variant_min_price": (stored_min, live_min),
+    }
+
+
+@tag("products")
+class CatalogueQueryShapeTests(ApiTestCase):
+    def setUp(self):
+        for index in range(5):
+            product = self.make_product(name=f"Catalogue Rose {index}", price="10.00")
+            self.make_variant(product=product, name="Large", price="12.00")
+
+    def _capture(self, params=None):
+        with CaptureQueriesContext(connection) as captured:
+            response = self.client.get("/api/v1/store/products/", params or {})
+        self.assertEqual(response.status_code, 200, response.data)
+        return captured, response
+
+    def _variant_queries(self, captured):
+        return [
+            query["sql"]
+            for query in captured.captured_queries
+            if "products_productvariant" in query["sql"]
+        ]
+
+    def test_list_is_a_constant_three_queries_with_one_variant_query(self):
+        captured, _response = self._capture()
+        self.assertEqual(len(captured.captured_queries), 3)
+        # Only the page's prefetch touches variants; count and page read the
+        # Product columns. On the base shape both of those join variants.
+        self.assertEqual(len(self._variant_queries(captured)), 1)
+        self.assertNotIn("GROUP BY", captured.captured_queries[1]["sql"])
+
+    def test_search_is_a_constant_three_queries_without_a_variant_group_by(self):
+        captured, _response = self._capture({"search": "catalogue rose"})
+        self.assertEqual(len(captured.captured_queries), 3)
+        # SKU search legitimately probes variants; the MIN/join aggregate that
+        # blew the page up must not come back.
+        self.assertNotIn("GROUP BY", captured.captured_queries[1]["sql"])
+
+
+@tag("products")
+class CatalogueAggregateInvariantTests(ApiTestCase):
+    def _assert_exact(self, product):
+        product.refresh_from_db()
+        self.assertEqual(
+            {
+                "has_variants": product.has_variants,
+                "has_active_variants": product.has_active_variants,
+                "variant_min_price": product.variant_min_price,
+            },
+            _expected_aggregates(product),
+        )
+        row = _catalogue_queryset().filter(pk=product.pk).values("from_price").first()
+        expected_price = (
+            product.price if not product.has_variants else product.variant_min_price
+        )
+        if row is not None:
+            self.assertEqual(row["from_price"], expected_price)
+
+    def test_random_mutations_keep_aggregates_exact(self):
+        rng = random.Random(20261218)
+        product = self.make_product(name="Mutating Rose", price="50.00")
+        self._assert_exact(product)
+
+        for step in range(30):
+            variants = list(product.variants.all())
+            action = rng.choice(
+                ["create", "price", "flip", "delete"]
+                if len(variants) > 1
+                else ["create", "price", "flip"]
+            )
+            if action == "create":
+                ProductVariant.objects.create(
+                    product=product,
+                    name=f"Step {step}",
+                    price=rng.choice([None, Decimal("9.99"), Decimal("120.00")]),
+                    is_active=rng.choice([True, False]),
+                    stock=1,
+                )
+            elif action == "price":
+                variant = rng.choice(variants)
+                variant.price = rng.choice([None, Decimal("1.00"), Decimal("75.50")])
+                variant.save(update_fields=["price"])
+            elif action == "flip":
+                variant = rng.choice(variants)
+                variant.is_active = not variant.is_active
+                variant.save(update_fields=["is_active"])
+            else:
+                rng.choice(variants).delete()
+            self._assert_exact(product)
+
+        # Draining to zero is the legacy boundary: has_variants must fall back
+        # to the product column, not stay true from a stale row.
+        for variant in list(product.variants.all()):
+            variant.delete()
+            self._assert_exact(product)
+
+        # The public payload is the variant-derived display, not the columns.
+        response = self.client.get("/api/v1/store/products/")
+        self.assertEqual(response.status_code, 200, response.data)
+        product.refresh_from_db()
+        expected = _expected_aggregates(product)
+        row = next(
+            (item for item in response.data["results"] if item["id"] == product.pk),
+            None,
+        )
+        if expected["has_variants"] and not expected["has_active_variants"]:
+            self.assertIsNone(row, "a product with no active variant was listed")
+            return
+        self.assertIsNotNone(row)
+        if not expected["has_variants"]:
+            self.assertEqual(row["price"], f"{product.price:f}")
+        elif expected["variant_min_price"] is None:
+            self.assertIsNone(row["price"])
+        else:
+            self.assertEqual(row["price"], f"{expected['variant_min_price']:f}")
+
+    def test_legacy_product_without_variants_still_lists_at_its_own_price(self):
+        product = Product.objects.create(
+            name="Legacy Musk",
+            description="No variant rows.",
+            price=Decimal("12.34"),
+            size=50,
+            stock=7,
+            category="Floral",
+        )
+        self._assert_exact(product)
+        response = self.client.get("/api/v1/store/products/")
+        row = next(
+            item for item in response.data["results"] if item["id"] == product.pk
+        )
+        self.assertEqual(row["price"], "12.34")
+
+
+@tag("products", "e2e")
+class CatalogueAggregateConcurrencyTests(TransactionTestCase):
+    """Readers never observe a stored aggregate that disagrees with the rows.
+
+    Two writers mutate one product at once (price change and is_active flip)
+    while a reader compares the stored columns with the live aggregate in one
+    statement, so each check is a single snapshot. Writers refresh under the
+    product row lock; without it a recompute can commit an older minimum.
+    """
+
+    def setUp(self):
+        self.product = Product.objects.create(
+            name="Contended Aggregate Rose",
+            description="Two writers, one read model.",
+            price=Decimal("100.00"),
+            size=50,
+            stock=0,
+            category="Floral",
+        )
+        self.left = ProductVariant.objects.create(
+            product=self.product, name="Left", price=Decimal("10.00"), stock=1
+        )
+        self.right = ProductVariant.objects.create(
+            product=self.product, name="Right", price=Decimal("20.00"), stock=1
+        )
+
+    def test_concurrent_mutations_never_publish_a_stale_aggregate(self):
+        if not connection.features.has_select_for_update:
+            self.skipTest("requires row-level locking to prove the recompute race")
+
+        stop = threading.Event()
+        barrier = threading.Barrier(3)
+        mismatches = []
+        failures = []
+        lock = threading.Lock()
+
+        def writer(variant_id, prices, flips):
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                for index in range(20):
+                    variant = ProductVariant.objects.get(pk=variant_id)
+                    variant.price = prices[index % len(prices)]
+                    variant.is_active = flips[index % len(flips)]
+                    variant.save(update_fields=["price", "is_active"])
+            except Exception as exc:  # pragma: no cover - surfaced below
+                with lock:
+                    failures.append(repr(exc))
+            finally:
+                close_old_connections()
+
+        def reader():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                while not stop.is_set():
+                    for field, (stored, live) in _aggregate_snapshot(
+                        self.product.pk
+                    ).items():
+                        if stored != live:
+                            with lock:
+                                mismatches.append((field, stored, live))
+            except Exception as exc:  # pragma: no cover - surfaced below
+                with lock:
+                    failures.append(repr(exc))
+            finally:
+                close_old_connections()
+
+        threads = [
+            threading.Thread(
+                target=writer,
+                args=(self.left.pk, [Decimal("5.00"), Decimal("50.00")], [True, False]),
+            ),
+            threading.Thread(
+                target=writer,
+                args=(
+                    self.right.pk,
+                    [Decimal("7.00"), Decimal("70.00")],
+                    [False, True],
+                ),
+            ),
+            threading.Thread(target=reader),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads[:-1]:
+            thread.join(timeout=30)
+        stop.set()
+        threads[-1].join(timeout=30)
+
+        self.assertFalse(
+            [thread for thread in threads if thread.is_alive()],
+            "a concurrency thread hung",
+        )
+        self.assertEqual(failures, [])
+        self.assertEqual(mismatches, [])
+
+
+@tag("products")
+class ProductVariantBulkUpdateGuardTests(ApiTestCase):
+    def test_queryset_update_of_derived_columns_is_refused(self):
+        product = self.make_product()
+        for kwargs in ({"price": None}, {"is_active": False}):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    product.variants.update(**kwargs)
+
+    def test_queryset_update_of_other_columns_still_works(self):
+        product = self.make_product()
+        product.variants.update(position=7)
+        self.assertEqual(product.variants.get().position, 7)

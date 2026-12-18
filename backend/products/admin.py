@@ -398,6 +398,10 @@ class ProductVariantAdmin(RoleAwareModelAdmin):
             for pid, product in locked.items():
                 if aggregate_before[pid] and product.sellable_stock() == 0:
                     Product._rearm_restock_notifications(product)
+                # Bulk delete bypasses ProductVariant.delete(), so the
+                # catalogue aggregates are recomputed here under the lock
+                # the loop already holds (#354).
+                product.refresh_variant_aggregates()
             return result
 
     def delete_view(self, request, object_id, extra_context=None):

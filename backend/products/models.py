@@ -73,6 +73,16 @@ class Product(models.Model):
         null=True,
         validators=[validate_image_size],
     )
+    # Variant-derived catalogue state (#354). The list/search query used to
+    # re-aggregate the whole variant table for every page and count; these
+    # columns answer the same questions with a product-row read. Kept exact by
+    # ProductVariant.save()/delete() under the product row lock (lock order:
+    # product before variant), and backfilled by migration 0027.
+    has_variants = models.BooleanField(default=False)
+    has_active_variants = models.BooleanField(default=False)
+    variant_min_price = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -81,7 +91,46 @@ class Product(models.Model):
         db_table = "products_products"
         indexes = [
             models.Index(fields=["category"], name="products_category_idx"),
+            # #354: the public catalogue's exact predicate, in page order. The
+            # count is an index-only scan and the page walks the index until
+            # LIMIT, instead of sorting every on-sale product.
+            models.Index(
+                fields=["-created_at", "-id"],
+                name="products_catalogue_idx",
+                condition=models.Q(is_active=True)
+                & (models.Q(has_variants=False) | models.Q(has_active_variants=True)),
+            ),
         ]
+
+    _VARIANT_AGGREGATE_FIELDS = (
+        "has_variants",
+        "has_active_variants",
+        "variant_min_price",
+    )
+
+    def refresh_variant_aggregates(self):
+        """Recompute the variant-derived catalogue columns from the rows.
+
+        Reads the variant table directly (never ``self.variants``): a
+        prefetched related manager would answer from a stale cache. Callers
+        that need the result to survive a concurrent variant write hold the
+        product row lock first; the write path in ``ProductVariant.save``/
+        ``delete`` does exactly that.
+        """
+        totals = ProductVariant.objects.filter(product_id=self.pk).aggregate(
+            total=models.Count("id"),
+            active=models.Count("id", filter=models.Q(is_active=True)),
+            min_price=models.Min("price", filter=models.Q(is_active=True)),
+        )
+        self.has_variants = totals["total"] > 0
+        self.has_active_variants = totals["active"] > 0
+        # NULL means "no active variant has a price" (or no variants at all);
+        # the catalogue's legacy fallback is applied when reading, never stored.
+        self.variant_min_price = totals["min_price"]
+        Product.objects.filter(pk=self.pk).update(
+            **{field: getattr(self, field) for field in self._VARIANT_AGGREGATE_FIELDS}
+        )
+        return self
 
     def _slug_candidates(self):
         """Yield slug candidates for a row that arrived without one.
@@ -440,6 +489,26 @@ class Product(models.Model):
         return self.name
 
 
+class ProductVariantQuerySet(models.QuerySet):
+    """Bulk writes that would bypass the Product catalogue aggregates (#354).
+
+    ``ProductVariant.save()``/``delete()`` keep ``has_variants``,
+    ``has_active_variants`` and ``variant_min_price`` exact. ``update()`` does
+    not call them, so the two columns those aggregates derive from are
+    refused here rather than left stale; stock/size edits stay allowed.
+    """
+
+    def update(self, **kwargs):
+        derived = {"price", "is_active"}.intersection(kwargs)
+        if derived:
+            raise ValueError(
+                "ProductVariant price/is_active updates must go through "
+                "save(): the Product catalogue aggregates are maintained "
+                f"there (fields: {', '.join(sorted(derived))})."
+            )
+        return super().update(**kwargs)
+
+
 class ProductVariant(models.Model):
     """A sellable variant of a product.
 
@@ -449,6 +518,8 @@ class ProductVariant(models.Model):
     generated on save; the unique constraint is still the concurrency
     authority.
     """
+
+    objects = ProductVariantQuerySet.as_manager()
 
     # task: T-20261120-003
     product = models.ForeignKey(
@@ -520,6 +591,19 @@ class ProductVariant(models.Model):
             yield f"{base[: max_length - len(marker)]}{marker}"
             suffix += 1
 
+    def _active_stock_total(self):
+        return (
+            ProductVariant.objects.filter(
+                product_id=self.product_id, is_active=True
+            ).aggregate(total=models.Sum("stock"))["total"]
+            or 0
+        )
+
+    def _refresh_product_aggregates(self):
+        # The parent instance is kept in sync too: callers inside this
+        # transaction may read it right after the write.
+        self.product.refresh_variant_aggregates()
+
     def save(self, *args, **kwargs):
         # Retiring the last stocked variant is a product-wide sellout:
         # re-arm back-in-stock opt-ins like every other sellout path, or a
@@ -528,43 +612,55 @@ class ProductVariant(models.Model):
         # concurrent retirements serialize: the second reads its aggregate
         # after the first commits. Queryset update() bypasses this, as
         # everywhere else in Django.
-        if self.pk is not None and not self.is_active:
-            persisted = (
-                ProductVariant.objects.filter(pk=self.pk)
-                .values_list("is_active", flat=True)
-                .first()
-            )
-        else:
-            persisted = None
-        if self.pk is None and self.product_id is not None:
+        if self.pk is None:
+            if self.product_id is None:
+                # No parent to lock: let Django raise the FK error as before.
+                self._save_with_generated_sku(*args, **kwargs)
+                return
             # Creation flips the product to variant authority, so it takes
             # the product row lock first (adjust_stock's order, as retire
             # and delete already do) inside one transaction: a concurrent
             # Product.save() freeze guard either runs before this lock
             # (no variant existed at its write) or after this commit (and
-            # sees the variant) — never in between (#187 F5).
+            # sees the variant) — never in between (#187 F5). The same lock
+            # serializes the catalogue aggregate refresh (#354).
             with transaction.atomic():
                 Product.objects.select_for_update().filter(pk=self.product_id).first()
                 self._save_with_generated_sku(*args, **kwargs)
+                self._refresh_product_aggregates()
             return
-        if not persisted:
+
+        if not self._derived_state_at_stake(kwargs) and self.is_active:
+            # Stock-only save (the sale decrement): no aggregate can move.
             self._save_with_generated_sku(*args, **kwargs)
             return
+
         with transaction.atomic():
             Product.objects.select_for_update().filter(pk=self.product_id).first()
-
-            def _aggregate():
-                return (
-                    ProductVariant.objects.filter(
-                        product_id=self.product_id, is_active=True
-                    ).aggregate(total=models.Sum("stock"))["total"]
-                    or 0
-                )
-
-            aggregate_before = _aggregate()
+            persisted_active = (
+                ProductVariant.objects.filter(pk=self.pk)
+                .values_list("is_active", flat=True)
+                .first()
+            )
+            aggregate_before = self._active_stock_total() if persisted_active else None
             self._save_with_generated_sku(*args, **kwargs)
-            if aggregate_before and _aggregate() == 0:
+            if aggregate_before and self._active_stock_total() == 0:
                 Product._rearm_restock_notifications(self.product)
+            # Price, is_active or (via the insert fallback) existence may have
+            # moved; recompute under the lock instead of tracking which.
+            self._refresh_product_aggregates()
+
+    def _derived_state_at_stake(self, kwargs):
+        """Whether this save can move the Product catalogue aggregates.
+
+        A targeted stock-only save (the sale decrement) cannot, so it must
+        not take the product lock the money path's lock-shape pins count.
+        A full save may move anything, so it is treated as at stake.
+        """
+        update_fields = kwargs.get("update_fields")
+        if update_fields is None:
+            return True
+        return bool({"price", "is_active"}.intersection(update_fields))
 
     def _save_with_generated_sku(self, *args, **kwargs):
         # task: T-20261120-003
@@ -613,6 +709,7 @@ class ProductVariant(models.Model):
             )
             if aggregate_before and aggregate_after == 0:
                 Product._rearm_restock_notifications(self.product)
+            self._refresh_product_aggregates()
             return result
 
     def available_to_sell(self, *, at=None, exclude_order=None):

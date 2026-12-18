@@ -62,7 +62,7 @@ class VariantlessLegacyReadTests(ApiTestCase):
         inactive = self.make_product(
             name="Inactive Variant Only", price="9.00", stock=1
         )
-        inactive.variants.update(is_active=False)
+        self.update_variants(inactive, is_active=False)
 
         res = self.client.get("/api/products/")
 
