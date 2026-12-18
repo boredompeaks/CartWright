@@ -1458,7 +1458,7 @@ class MutationPinRound2Tests(ApiTestCase):
         self.make_staff()
         self.api_login("staff")
         product = self.make_product(name="Audit Divergent", price="499.99", stock=10)
-        product.variants.update(price=Decimal("450.00"))
+        self.update_variants(product, price=Decimal("450.00"))
         res = self.client.patch(
             f"/api/products/{product.slug}/", {"price": "511.00"}, format="json"
         )
@@ -1596,7 +1596,8 @@ class CartReaddPinTests(ApiTestCase):
     # (``_cart_line_variant_unavailable``); the cart mutation must answer
     # the same uniform 404 instead of succeeding.
     def _retire(self, variant):
-        ProductVariant.objects.filter(pk=variant.pk).update(is_active=False)
+        variant.is_active = False
+        variant.save(update_fields=["is_active"])
 
     def test_patch_quantity_only_refuses_retired_retained_variant(self):
         add = self._post(1, self.variant_b.id)
@@ -1842,7 +1843,8 @@ class DevinFixPinTests(ApiTestCase):
         original = checkout_views._public_unit_price
 
         def activating(product_arg, variant=None):
-            ProductVariant.objects.filter(pk=sibling.pk).update(is_active=True)
+            sibling.is_active = True
+            sibling.save(update_fields=["is_active"])
             return original(product_arg, variant)
 
         with mock_patch.object(checkout_views, "_public_unit_price", activating):
@@ -2121,7 +2123,7 @@ class DevinFixPinTests(ApiTestCase):
         )
         self.assertEqual(sellable_queryset().get(pk=bare.pk).sellable, 4)
         dormant = self.make_product(name="Ops Dormant", price="10.00", stock=9)
-        dormant.variants.update(is_active=False)
+        self.update_variants(dormant, is_active=False)
         self.assertEqual(sellable_queryset().get(pk=dormant.pk).sellable, 0)
 
 

@@ -4,8 +4,9 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, models, transaction
+from django.db import IntegrityError, connection, models, transaction
 from django.db.models.functions import Lower
+from django.db.models.signals import post_save, pre_save
 from django.utils import timezone
 from django.utils.text import slugify
 
@@ -41,6 +42,35 @@ def validate_image_size(image):
         )
 
 
+# Well below PostgreSQL's 65,535 bind-parameter limit.
+_AGGREGATE_CHUNK = 500
+# Single advisory-lock key for catalogue aggregate maintenance.
+_CATALOGUE_LOCK_KEY = 354
+
+
+def _aggregate_chunks(values, size=_AGGREGATE_CHUNK):
+    for start in range(0, len(values), size):
+        yield values[start : start + size]
+
+
+def lock_catalogue_aggregates():
+    """Serialize variant aggregate maintenance, transaction-scoped.
+
+    A re-parent's source product is only known after reading the variant, and
+    locking the variant row first would invert the documented
+    product -> variant order (a sale holds the product and waits for the
+    variant). This advisory lock sits outside the row hierarchy: aggregate
+    writers take it before any product row lock, so the source read and the
+    product locks that follow see one stable state. Reentrant inside one
+    transaction; no-op on engines without advisory locks (SQLite serializes
+    writers).
+    """
+    if connection.vendor != "postgresql":
+        return
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_xact_lock(%s)", [_CATALOGUE_LOCK_KEY])
+
+
 class Product(models.Model):
     name = models.CharField(max_length=100)
 
@@ -73,6 +103,15 @@ class Product(models.Model):
         null=True,
         validators=[validate_image_size],
     )
+    # Variant-derived catalogue state (#354). The list/search query used to
+    # re-aggregate the whole variant table for every page and count; these
+    # columns answer the same questions with a product-row read. Kept exact by
+    # ProductVariant writes under the product row lock (product before variant).
+    has_variants = models.BooleanField(default=False, editable=False)
+    has_active_variants = models.BooleanField(default=False, editable=False)
+    variant_min_price = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True, editable=False
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -81,7 +120,72 @@ class Product(models.Model):
         db_table = "products_products"
         indexes = [
             models.Index(fields=["category"], name="products_category_idx"),
+            # #354: the public catalogue's exact predicate, in page order. The
+            # count is an index-only scan and the page walks the index until
+            # LIMIT, instead of sorting every on-sale product.
+            models.Index(
+                fields=["-created_at", "-id"],
+                name="products_catalogue_idx",
+                condition=models.Q(is_active=True)
+                & (models.Q(has_variants=False) | models.Q(has_active_variants=True)),
+            ),
         ]
+
+    _VARIANT_AGGREGATE_FIELDS = (
+        "has_variants",
+        "has_active_variants",
+        "variant_min_price",
+    )
+
+    def refresh_variant_aggregates(self):
+        """Recompute the variant-derived catalogue columns from the rows.
+
+        Reads the variant table directly (never ``self.variants``): a
+        prefetched related manager would answer from a stale cache. Callers
+        that need the result to survive a concurrent variant write hold the
+        product row lock first; the write path in ``ProductVariant.save``/
+        ``delete`` does exactly that.
+        """
+        totals = ProductVariant.objects.filter(product_id=self.pk).aggregate(
+            total=models.Count("id"),
+            active=models.Count("id", filter=models.Q(is_active=True)),
+            min_price=models.Min("price", filter=models.Q(is_active=True)),
+        )
+        self.has_variants = totals["total"] > 0
+        self.has_active_variants = totals["active"] > 0
+        # NULL means "no active variant has a price" (or no variants at all);
+        # the catalogue's legacy fallback is applied when reading, never stored.
+        self.variant_min_price = totals["min_price"]
+        Product.objects.filter(pk=self.pk).update(
+            **{field: getattr(self, field) for field in self._VARIANT_AGGREGATE_FIELDS}
+        )
+        return self
+
+    @classmethod
+    def refresh_aggregate_rows(cls, product_ids, using=None):
+        """Recompute the aggregates for many products in bulk.
+
+        One UPDATE per chunk, so a variant bulk write does not turn into one
+        aggregate query per product. Callers hold the product row locks.
+        """
+        ids = sorted(set(product_ids))
+        if not ids:
+            return
+        variant_rows = ProductVariant.objects.using(using).filter(
+            product=models.OuterRef("pk")
+        )
+        active_rows = variant_rows.filter(is_active=True)
+        min_price = (
+            active_rows.values("product")
+            .annotate(value=models.Min("price"))
+            .values("value")
+        )
+        for chunk in _aggregate_chunks(ids):
+            cls.objects.using(using).filter(pk__in=chunk).update(
+                has_variants=models.Exists(variant_rows),
+                has_active_variants=models.Exists(active_rows),
+                variant_min_price=models.Subquery(min_price),
+            )
 
     def _slug_candidates(self):
         """Yield slug candidates for a row that arrived without one.
@@ -164,9 +268,13 @@ class Product(models.Model):
             # Materialize once: the guard and the write both consume it.
             update_fields = list(update_fields)
             kwargs["update_fields"] = update_fields
+        aggregates_at_stake = update_fields is not None and bool(
+            set(update_fields).intersection(self._VARIANT_AGGREGATE_FIELDS)
+        )
         frozen_at_stake = self.pk is not None and (
             update_fields is None
             or bool(set(update_fields).intersection(self._LEGACY_FROZEN_FIELDS))
+            or aggregates_at_stake
         )
         if not frozen_at_stake:
             # Creation, or a partial save that cannot move a frozen column:
@@ -186,9 +294,15 @@ class Product(models.Model):
         with transaction.atomic():
             persisted = Product.objects.select_for_update().filter(pk=self.pk).first()
             self._guard_legacy_frozen(update_fields, persisted=persisted)
-            if update_fields is None and persisted is not None:
-                self.restock_cycle = persisted.restock_cycle
-                self.stock = persisted.stock
+            if persisted is not None:
+                if update_fields is None:
+                    self.restock_cycle = persisted.restock_cycle
+                    self.stock = persisted.stock
+                if update_fields is None or aggregates_at_stake:
+                    # A stale instance must never overwrite aggregates a
+                    # variant write committed after it was loaded.
+                    for name in self._VARIANT_AGGREGATE_FIELDS:
+                        setattr(self, name, getattr(persisted, name))
             self._save_with_generated_slug(*args, **kwargs)
 
     def _save_with_generated_slug(self, *args, **kwargs):
@@ -440,6 +554,55 @@ class Product(models.Model):
         return self.name
 
 
+class ProductVariantQuerySet(models.QuerySet):
+    """Bulk writes keep Product's variant aggregates exact or are refused.
+
+    ``update()`` cannot maintain them, so the columns they derive from are
+    refused; ``bulk_create()`` and ``delete()`` refresh the affected products
+    under the product row locks (product before variant).
+    """
+
+    def _lock_products(self, product_ids):
+        ids = sorted(set(product_ids))
+        for chunk in _aggregate_chunks(ids):
+            list(
+                Product.objects.select_for_update().filter(pk__in=chunk).order_by("id")
+            )
+        return ids
+
+    def update(self, **kwargs):
+        derived = {"product", "product_id", "price", "is_active"}.intersection(kwargs)
+        if derived:
+            raise ValueError(
+                "ProductVariant product/price/is_active updates must go "
+                "through save(): the Product catalogue aggregates are "
+                f"maintained there (fields: {', '.join(sorted(derived))})."
+            )
+        return super().update(**kwargs)
+
+    def bulk_create(self, objs, *args, **kwargs):
+        objs = list(objs)
+        product_ids = {obj.product_id for obj in objs if obj.product_id is not None}
+        with transaction.atomic():
+            ids = self._lock_products(product_ids)
+            created = super().bulk_create(objs, *args, **kwargs)
+            Product.refresh_aggregate_rows(ids)
+        return created
+
+    def delete(self):
+        with transaction.atomic():
+            # A re-parent moves a row between reading its product and locking
+            # that product; the advisory lock is the aggregate-writer order
+            # (see lock_catalogue_aggregates), so the ids read under it are
+            # stable and every product that owned a deleted row is refreshed.
+            lock_catalogue_aggregates()
+            product_ids = set(self.values_list("product_id", flat=True))
+            ids = self._lock_products(product_ids)
+            result = super().delete()
+            Product.refresh_aggregate_rows(ids)
+        return result
+
+
 class ProductVariant(models.Model):
     """A sellable variant of a product.
 
@@ -449,6 +612,8 @@ class ProductVariant(models.Model):
     generated on save; the unique constraint is still the concurrency
     authority.
     """
+
+    objects = ProductVariantQuerySet.as_manager()
 
     # task: T-20261120-003
     product = models.ForeignKey(
@@ -520,6 +685,19 @@ class ProductVariant(models.Model):
             yield f"{base[: max_length - len(marker)]}{marker}"
             suffix += 1
 
+    def _active_stock_total(self):
+        return (
+            ProductVariant.objects.filter(
+                product_id=self.product_id, is_active=True
+            ).aggregate(total=models.Sum("stock"))["total"]
+            or 0
+        )
+
+    def _refresh_product_aggregates(self):
+        # The parent instance is kept in sync too: callers inside this
+        # transaction may read it right after the write.
+        self.product.refresh_variant_aggregates()
+
     def save(self, *args, **kwargs):
         # Retiring the last stocked variant is a product-wide sellout:
         # re-arm back-in-stock opt-ins like every other sellout path, or a
@@ -528,43 +706,92 @@ class ProductVariant(models.Model):
         # concurrent retirements serialize: the second reads its aggregate
         # after the first commits. Queryset update() bypasses this, as
         # everywhere else in Django.
-        if self.pk is not None and not self.is_active:
-            persisted = (
-                ProductVariant.objects.filter(pk=self.pk)
-                .values_list("is_active", flat=True)
-                .first()
-            )
-        else:
-            persisted = None
-        if self.pk is None and self.product_id is not None:
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None:
+            # Writing the FK attname directly bypasses the descriptor that
+            # would repoint the cached parent; drop the stale cache so the
+            # refresh below targets the product the row is actually on
+            # (#355 F1).
+            for field in self._meta.concrete_fields:
+                if (
+                    field.is_relation
+                    and field.attname in update_fields
+                    and field.name not in update_fields
+                ):
+                    self._state.fields_cache.pop(field.name, None)
+        if self.pk is None:
+            if self.product_id is None:
+                # No parent to lock: let Django raise the FK error as before.
+                self._save_with_generated_sku(*args, **kwargs)
+                return
             # Creation flips the product to variant authority, so it takes
             # the product row lock first (adjust_stock's order, as retire
             # and delete already do) inside one transaction: a concurrent
             # Product.save() freeze guard either runs before this lock
             # (no variant existed at its write) or after this commit (and
-            # sees the variant) — never in between (#187 F5).
+            # sees the variant) — never in between (#187 F5). The same lock
+            # serializes the catalogue aggregate refresh (#354).
             with transaction.atomic():
                 Product.objects.select_for_update().filter(pk=self.product_id).first()
                 self._save_with_generated_sku(*args, **kwargs)
+                self._refresh_product_aggregates()
             return
-        if not persisted:
+
+        derived_at_stake = self._derived_state_at_stake(kwargs)
+        if not derived_at_stake and self.is_active:
+            # Stock-only save (the sale decrement): no aggregate can move.
             self._save_with_generated_sku(*args, **kwargs)
             return
+
         with transaction.atomic():
-            Product.objects.select_for_update().filter(pk=self.product_id).first()
-
-            def _aggregate():
-                return (
-                    ProductVariant.objects.filter(
-                        product_id=self.product_id, is_active=True
-                    ).aggregate(total=models.Sum("stock"))["total"]
-                    or 0
-                )
-
-            aggregate_before = _aggregate()
+            if derived_at_stake:
+                # Before any product row lock: see lock_catalogue_aggregates.
+                lock_catalogue_aggregates()
+            persisted = (
+                ProductVariant.objects.filter(pk=self.pk)
+                .values("is_active", "product_id")
+                .first()
+            )
+            source_id = persisted["product_id"] if persisted else None
+            lock_ids = {self.product_id}
+            if source_id is not None:
+                lock_ids.add(source_id)
+            list(
+                Product.objects.select_for_update()
+                .filter(pk__in=lock_ids)
+                .order_by("id")
+            )
+            aggregate_before = (
+                self._active_stock_total()
+                if persisted and persisted["is_active"]
+                else None
+            )
             self._save_with_generated_sku(*args, **kwargs)
-            if aggregate_before and _aggregate() == 0:
+            if aggregate_before and self._active_stock_total() == 0:
                 Product._rearm_restock_notifications(self.product)
+            self._refresh_product_aggregates()
+            if source_id is not None and source_id != self.product_id:
+                # Re-parenting moved a row between products: the source lost
+                # it, so both sides are refreshed (both rows are locked above).
+                Product.refresh_aggregate_rows([source_id])
+
+    def _derived_state_at_stake(self, kwargs):
+        """Whether this save can move the Product catalogue aggregates.
+
+        A targeted stock-only save (the sale decrement) cannot, so it must
+        not take the product lock the money path's lock-shape pins count.
+        A full save may move anything, so it is treated as at stake.
+        """
+        update_fields = kwargs.get("update_fields")
+        if update_fields is None:
+            return True
+        derived = {"price", "is_active"}
+        # A relation is written under either its name or its attname
+        # (``product`` / ``product_id``); both move the aggregate's input.
+        for field in self._meta.concrete_fields:
+            if field.is_relation:
+                derived.update({field.name, field.attname})
+        return bool(derived.intersection(update_fields))
 
     def _save_with_generated_sku(self, *args, **kwargs):
         # task: T-20261120-003
@@ -597,22 +824,36 @@ class ProductVariant(models.Model):
         if self.pk is None:
             return super().delete(*args, **kwargs)
         with transaction.atomic():
-            Product.objects.select_for_update().filter(pk=self.product_id).first()
+            # The instance can be stale: another writer may have re-parented
+            # the row since it was loaded. The row's product, read under the
+            # aggregate-writer lock, is the authority for the lock and the
+            # refresh - never self.product_id, which may name the old parent
+            # (#355 F6).
+            lock_catalogue_aggregates()
+            product_id = (
+                ProductVariant.objects.filter(pk=self.pk)
+                .values_list("product_id", flat=True)
+                .first()
+            )
+            if product_id is None:
+                return super().delete(*args, **kwargs)
+            product = Product.objects.select_for_update().filter(pk=product_id).first()
             aggregate_before = (
                 ProductVariant.objects.filter(
-                    product_id=self.product_id, is_active=True
+                    product_id=product_id, is_active=True
                 ).aggregate(total=models.Sum("stock"))["total"]
                 or 0
             )
             result = super().delete(*args, **kwargs)
             aggregate_after = (
                 ProductVariant.objects.filter(
-                    product_id=self.product_id, is_active=True
+                    product_id=product_id, is_active=True
                 ).aggregate(total=models.Sum("stock"))["total"]
                 or 0
             )
             if aggregate_before and aggregate_after == 0:
-                Product._rearm_restock_notifications(self.product)
+                Product._rearm_restock_notifications(product)
+            product.refresh_variant_aggregates()
             return result
 
     def available_to_sell(self, *, at=None, exclude_order=None):
@@ -647,6 +888,80 @@ class ProductVariant(models.Model):
 
     def __str__(self):
         return f"{self.product.name} - {self.name} ({self.sku})"
+
+
+# task: PR355-F4
+# loaddata writes through Model.save_base(raw=True), bypassing save(), so the
+# aggregate maintainer would never run for fixture rows. These two signal
+# receivers are the public hook on that path: pre_save remembers the row's
+# persisted product (a fixture may move the FK) and locks every affected
+# Product before the row is written; post_save refreshes the aggregates under
+# that same lock.
+_RAW_SOURCE_PRODUCT_ID = "_raw_source_product_id"
+
+
+def _remember_raw_variant_source(sender, instance, raw, using, **kwargs):
+    if not raw:
+        return
+    product_ids = {instance.product_id}
+    if instance.pk is not None:
+        source_id = (
+            sender.objects.using(using)
+            .filter(pk=instance.pk)
+            .values_list("product_id", flat=True)
+            .first()
+        )
+        if source_id is not None:
+            product_ids.add(source_id)
+            setattr(instance, _RAW_SOURCE_PRODUCT_ID, source_id)
+    product_ids.discard(None)
+    if not product_ids:
+        return
+    # task: PR355-r5
+    # Product rows BEFORE the variant row write, or loaddata inverts the
+    # product -> variant order every other writer holds
+    # (ProductVariant.save locks the product before its UPDATE) and deadlocks
+    # against a concurrent variant save: the raw thread holds the variant row
+    # and waits for the product, the other holds the product and waits for the
+    # variant (PostgreSQL "deadlock detected"). The post_save lock below is
+    # then reentrant; the refresh stays under it.
+    with transaction.atomic(using=using):
+        list(
+            Product.objects.using(using)
+            .select_for_update()
+            .filter(pk__in=product_ids)
+            .order_by("id")
+        )
+
+
+def _refresh_raw_variant_aggregates(sender, instance, raw, using, **kwargs):
+    if not raw:
+        return
+    product_ids = {instance.product_id}
+    source_id = getattr(instance, _RAW_SOURCE_PRODUCT_ID, None)
+    if source_id is not None:
+        product_ids.add(source_id)
+        delattr(instance, _RAW_SOURCE_PRODUCT_ID)
+    with transaction.atomic(using=using):
+        list(
+            Product.objects.using(using)
+            .select_for_update()
+            .filter(pk__in=product_ids)
+            .order_by("id")
+        )
+        Product.refresh_aggregate_rows(product_ids, using=using)
+
+
+pre_save.connect(
+    _remember_raw_variant_source,
+    sender=ProductVariant,
+    dispatch_uid="products.raw_variant_source",
+)
+post_save.connect(
+    _refresh_raw_variant_aggregates,
+    sender=ProductVariant,
+    dispatch_uid="products.raw_variant_aggregate",
+)
 
 
 class StockMovement(models.Model):
