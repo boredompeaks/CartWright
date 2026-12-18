@@ -95,7 +95,11 @@ class Command(BaseCommand):
                 ("list", queryset),
                 ("search", _apply_search(queryset, "rose")),
             ):
-                self._measure(shape, request_kind, filtered)
+                # Same total order as the view's default branch (search's
+                # relevance order is not the cost under test here).
+                self._measure(
+                    shape, request_kind, filtered.order_by("-created_at", "-id")
+                )
 
     def _seed(self, products, variants_per_product):
         if Product.objects.exists():
