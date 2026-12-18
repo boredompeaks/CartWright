@@ -1,3 +1,4 @@
+from django.db.models import Prefetch, prefetch_related_objects
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
@@ -42,3 +43,30 @@ class CartSerializer(serializers.ModelSerializer):
         # A method field keeps the nullable FK traversal explicit instead of
         # relying on DRF's source-chain None handling.
         return obj.coupon.code if obj.coupon_id else None
+
+
+def serialize_cart(cart):
+    """The cart response body with its whole graph preloaded.
+
+    The nested shape is items -> product -> variants, and ProductSerializer
+    reads the variant list several times per product; unpreloaded that is one
+    product query and eight variant queries per line. Prefetching makes the
+    serialization cost flat in the number of items.
+    """
+    # task: PR361 -- prefetch on the cart the caller already loaded instead of
+    # re-reading it: an empty cart must stay at session + cart + items, and a
+    # cart deleted concurrently must serialize in memory, not raise.
+    prefetch_related_objects(
+        [cart],
+        Prefetch(
+            "items",
+            # The join groups rows by product, so pin the line order: line
+            # order is id order (CartItem.Meta.ordering), the documented
+            # contract. A row relocated by a non-HOT UPDATE keeps its id
+            # position; the old heap order moved it to the end.
+            queryset=CartItem.objects.select_related("product")
+            .prefetch_related("product__variants")
+            .order_by("id"),
+        ),
+    )
+    return CartSerializer(cart).data

@@ -86,6 +86,12 @@ class CartItem(models.Model):
         return f"{self.product.name} x {self.quantity}"
 
     class Meta:
+        # task: PR361 -- line order is the row id, not the heap order a bare FK
+        # scan happens to return. A non-HOT UPDATE (the login merge adopting a
+        # variant on a legacy line) relocates the tuple; id order keeps the row
+        # in its id position, which is the documented contract. The old heap
+        # order was accidental.
+        ordering = ("id",)
         # One line per bought variant; NULL-variant legacy lines key on
         # (cart, product) alone, since NULLs never collide in a unique index.
         constraints = [
