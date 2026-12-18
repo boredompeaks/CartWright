@@ -351,7 +351,7 @@ class DurableIntentReplayTests(ApiTestCase):
         self.assertEqual(intent.status, NotificationIntent.Status.DEAD)
         self.assertEqual(intent.attempts, 2)
         self.assertEqual(alert.call_count, 1)
-        # Intent-write failure: returns None, logs critical, enqueues nothing.
+        # Intent-write failure: returns None, logs ERROR, enqueues nothing.
         with mock.patch.object(
             NotificationIntent.objects,
             "get_or_create",
@@ -1282,6 +1282,90 @@ class DeadLetterAlertTransactionTests(TransactionTestCase):
                     notifications.replay_pending_notification_intents().examined, 0
                 )
                 self.assertEqual(send.call_count, 1)
+
+    def test_intent_persist_failure_alert_is_queued_once_after_commit(self):
+        # R3: the persist failure has no durable row, so the queued alert is
+        # the only signal beside the ERROR log; it fires once, after the money
+        # commits, never as inline SMTP inside the settlement transaction.
+        from ops.tasks import send_notification_persist_failure_alert
+
+        buyer = User.objects.create_user(
+            "p194-persist", "p194persist@example.com", "S3cure-Passphrase!"
+        )
+        order = self._captured(buyer, "ORD-194-PERSIST")
+        in_atomic_at_delay = []
+
+        def fake_delay(*args, **kwargs):
+            in_atomic_at_delay.append(connection.in_atomic_block)
+
+        with mock.patch.object(
+            NotificationIntent.objects,
+            "get_or_create",
+            side_effect=RuntimeError("db write refused"),
+        ):
+            with mock.patch.object(
+                send_notification_persist_failure_alert,
+                "delay",
+                side_effect=fake_delay,
+            ) as delay:
+                with self.assertLogs("common.notifications", level="ERROR") as logs:
+                    receipt = self._settle(order, "rfnd_P194_PERSIST")
+        receipt.refund.refresh_from_db()
+        self.assertEqual(receipt.refund.status, "processed")
+        self.assertEqual(delay.call_count, 1)
+        self.assertEqual(in_atomic_at_delay, [False])
+        self.assertEqual(
+            delay.call_args.args,
+            ("refund.settled", "RuntimeError: db write refused"),
+        )
+        self.assertRegex(
+            "\n".join(logs.output),
+            r"(?m)^ERROR:common\.notifications:notification intent could not "
+            r"be persisted event=",
+        )
+
+    def test_intent_persist_failure_outside_transaction_queues_immediately(self):
+        from ops.tasks import send_notification_persist_failure_alert
+
+        in_atomic_at_delay = []
+
+        def fake_delay(*args, **kwargs):
+            in_atomic_at_delay.append(connection.in_atomic_block)
+
+        with mock.patch.object(
+            NotificationIntent.objects,
+            "get_or_create",
+            side_effect=RuntimeError("db write refused"),
+        ):
+            with mock.patch.object(
+                send_notification_persist_failure_alert,
+                "delay",
+                side_effect=fake_delay,
+            ) as delay:
+                with self.assertLogs("common.notifications", level="ERROR"):
+                    result = notifications.enqueue_durable(
+                        AuditEvent.EventType.ORDER_SHIPPED, {}
+                    )
+        self.assertIsNone(result)
+        self.assertEqual(delay.call_count, 1)
+        self.assertEqual(in_atomic_at_delay, [False])
+
+    def test_dead_letter_and_persist_failure_alerts_each_mail_once(self):
+        # One shared cooldown bucket muted the second alert: a dead letter and
+        # an intent-persist failure carry different triage information, so
+        # each must produce its own mail without clearing the cache between.
+        from ops.tasks import send_notification_persist_failure_alert
+
+        with override_settings(ALERT_RECIPIENTS="ops@example.test"):
+            with mock.patch.object(notifications, "send_email") as send:
+                alerts.dead_letter_alert(1, "order.shipped", 5, "RuntimeError: boom")
+                send_notification_persist_failure_alert(
+                    "refund.settled", "RuntimeError: refused"
+                )
+        self.assertEqual(send.call_count, 2)
+        details = [call.args[1]["detail"] for call in send.call_args_list]
+        self.assertTrue(any("order.shipped" in text for text in details))
+        self.assertTrue(any("refund.settled" in text for text in details))
 
 
 @tag("notifications")

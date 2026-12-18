@@ -26,6 +26,10 @@ from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
 # A cancelled checkout releases its holds in the same transaction.
 from products.models import StockReservation
 
+# Carrier cancel is called through the module so tests patching
+# ``shipping.lifecycle.cancel_shipment_booking`` keep their seam.
+from shipping import lifecycle as shipping_lifecycle
+
 # Per-transition side effects, shared with the payment writer.
 from ..events import notify_transition
 from ..models import Order, OrderStatusEvent
@@ -386,10 +390,8 @@ def admin_order_cancel(request, order_id):
         # its own failures; a carrier refusal never un-cancels the order).
         # The COD outcome hook also refuses to settle a cancelled order,
         # so a parcel that still delivers cannot collect.
-        from shipping.lifecycle import cancel_shipment_booking
-
         for shipment in order.shipments.all():
-            cancel_shipment_booking(shipment)
+            shipping_lifecycle.cancel_shipment_booking(shipment)
 
     return Response(
         {

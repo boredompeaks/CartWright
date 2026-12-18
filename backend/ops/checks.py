@@ -18,11 +18,15 @@ from common import notifications
 
 from .alerts import _recipients, check_notification_backlog, dead_letter_alert
 from .services import check_integration_health
+from .tasks import queue_notification_persist_failure_alert
 
 # The dead-letter alert lives in ops (ops -> common is the layer direction);
 # common.notifications dispatches through this slot. Registered on import, the
 # same boot seam as the checks below.
 notifications.register_dead_letter_hook(dead_letter_alert)
+# Intent-write failures have no row to replay and must not send SMTP on the
+# request path, so the request only queues the worker task.
+notifications.register_persist_failure_hook(queue_notification_persist_failure_alert)
 # Post-drain alert surface: the drain command calls these after every
 # non-status pass, so beat and a cron deployment share one tick and /health/
 # stays side-effect-free. Registration lives here, not in common.
