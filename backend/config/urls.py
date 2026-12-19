@@ -28,10 +28,10 @@ from orders.webhooks import razorpay_webhook
 from products.restock_views import restock_unsubscribe
 from products.views import inventory_adjust
 
-# Issue #79: the legacy /api/ mount was removed after the frontend cutover.
-# The one kept alias is the already-emailed restock-unsubscribe link (cutover
-# plan §7), exempt from the PR1 sunset signal; every other legacy path is
-# unmatched and returns the standard 404 envelope. v1 is the only surface.
+# Issue #79: the legacy /api/ mount is gone; v1 is the only surface. The one
+# kept alias is the already-emailed restock-unsubscribe link (cutover plan
+# §7); every other legacy path is unmatched and returns the standard 404
+# envelope.
 
 v1_store_patterns = [
     path("products/", include("products.urls")),

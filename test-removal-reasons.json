@@ -136,5 +136,95 @@
     "reason_code": "RENAMED_TEST",
     "covered_by": "backend/tests/test_error_envelope.py::ErrorEnvelopeWireTests::test_guest_email_400_bytes_are_envelope",
     "reason": "The wire pin survives renamed for the new gate: the guest-email 400 body is asserted byte-for-byte as the same envelope."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_removed_legacy_settings_404_still_carries_the_sunset",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/config/tests.py::V1NamespacePinTests::test_legacy_404_is_the_envelope_without_deprecation_headers",
+    "reason": "This slice removes the legacy /api/ mount and its Sunset/Deprecation promise; the added envelope test pins the surviving /api/settings/ 404 as the standard body with none of the three headers."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_removed_legacy_products_404_still_carries_the_sunset",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/config/tests.py::V1NamespacePinTests::test_legacy_404_is_the_envelope_without_deprecation_headers",
+    "reason": "Same removed promise as the settings case: the added envelope test pins the legacy products path as an ordinary header-free 404."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_legacy_hit_log_record_fields_without_secrets",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/config/tests.py::V1NamespacePinTests::test_legacy_requests_emit_no_census_log_and_leak_no_secrets",
+    "reason": "The legacy census log is deleted with the middleware; the added test captures all log records for a legacy request carrying query and header secrets and asserts no legacy_api_hit record (so no fields to redact) and no secret in the output."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_v1_hit_emits_no_legacy_log",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/config/tests.py::V1NamespacePinTests::test_legacy_requests_emit_no_census_log_and_leak_no_secrets",
+    "reason": "With no legacy hit log anywhere, a v1 request has nothing to suppress; the added test makes a v1 request under the same capture and asserts no legacy_api_hit record."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_unknown_legacy_404_is_deprecated_without_link",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/config/tests.py::V1NamespacePinTests::test_legacy_404_is_the_envelope_without_deprecation_headers",
+    "reason": "An unknown legacy path is an ordinary 404 with no deprecation signal or census line; the added envelope test includes /api/nope-xyz-71/ and pins Deprecation, Sunset and Link absent."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_kept_restock_alias_serves_identically_without_sunset",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/config/tests.py::V1NamespacePinTests::test_restock_alias_serves_identically_to_v1_without_legacy_headers",
+    "reason": "The no-Sunset half is obsolete; the added test keeps the byte-identical content half (alias vs v1), pins the absent Deprecation/Sunset/Link headers on both, and asserts both mounts resolve to the same view."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_v1_path_mapping_literals",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/config/tests.py::V1NamespacePinTests::test_v1_twins_resolve_where_the_legacy_mapping_used_to",
+    "reason": "v1_path_for_legacy_path is deleted with the legacy mount; the added test walks the former mapping table, asserting every legacy twin is unmatched (Resolver404) while every v1 target still resolves, and the kept alias resolves on both mounts."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_log_safe_escapes_line_breaks",
+    "reason_code": "RENAMED_TEST",
+    "covered_by": "backend/tests/test_db_timeouts.py::TimeoutPolicyTests::test_log_safe_escapes_line_breaks",
+    "reason": "log_safe survives the middleware cleanup; the same escaping assertions moved verbatim to TimeoutPolicyTests."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_crlf_legacy_path_single_log_record_and_no_500",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/config/tests.py::V1NamespacePinTests::test_legacy_paths_are_plain_404s_for_head_options_and_crlf",
+    "reason": "A CRLF legacy path now falls through the ordinary resolver to a plain 404; the added test sends it and pins the standard envelope with no Deprecation/Sunset/Link header to forge."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_deprecated_path_classification_literals",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/config/tests.py::V1NamespacePinTests::test_v1_twins_resolve_where_the_legacy_mapping_used_to",
+    "reason": "is_deprecated_legacy_api_path is deleted with the legacy mount; the added test pins the observable consequence - no legacy path is matched while its v1 twin resolves."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_deprecation_is_rfc9745_sf_date_for_removal_instant",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/config/tests.py::V1NamespacePinTests::test_legacy_404_is_the_envelope_without_deprecation_headers",
+    "reason": "The 2027-06-30 removal instant is no longer announced; the added envelope test pins the Deprecation header absent, so no date remains to parse."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_head_and_options_on_a_removed_legacy_path_carry_the_sunset",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/config/tests.py::V1NamespacePinTests::test_legacy_paths_are_plain_404s_for_head_options_and_crlf",
+    "reason": "HEAD and OPTIONS on a legacy path are plain 404s now, with no Sunset to carry; the added test exercises GET, HEAD and OPTIONS plus the slashless form and pins all three headers absent."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_unhandled_500_legacy_carries_headers_v1_clean",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/config/tests.py::V1NamespacePinTests::test_admin_health_and_500_carry_no_legacy_headers",
+    "reason": "The 500-carries-headers behaviour is gone with the middleware; the added test drives unhandled legacy and v1 500s through a test-only urlconf and pins all three headers absent on both."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_admin_and_health_carry_no_deprecation_headers",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/config/tests.py::V1NamespacePinTests::test_admin_health_and_500_carry_no_legacy_headers",
+    "reason": "Negative pin for a deleted middleware; the added test keeps it for admin and health and extends it to the error path."
+  },
+  {
+    "test_id": "TimeoutPolicyTests.test_legacy_api_aliases_get_the_same_class",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": "backend/tests/test_db_timeouts.py::TimeoutPolicyTests::test_legacy_api_aliases_fall_through_to_session_defaults",
+    "reason": "The legacy-to-v1 mapping is dropped from the DB-timeout classifier; the added test pins every former alias (kept restock alias included) to the session defaults while the v1 targets keep their classes."
   }
 ]
