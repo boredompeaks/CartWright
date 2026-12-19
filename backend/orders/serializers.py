@@ -125,9 +125,10 @@ class OrderSerializer(serializers.ModelSerializer):
 
     The guest token is a field only so the checkout 201 and the claim-code
     claim response (#82) can opt in through ``context["include_guest_token"]``
-    — the two enumerated disclosure sites; every default-context read pops
-    it, so a list, detail or admin representation never discloses the
-    credential.
+    — the two enumerated disclosure sites; a keyed replay never discloses it
+    (SC-3.6 recovers a lost 201 through the emailed claim code instead), and
+    every default-context read pops it, so a list, detail or admin
+    representation never discloses the credential.
     """
 
     # task: T-20261120-006

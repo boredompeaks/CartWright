@@ -382,7 +382,29 @@ class ReleaseScriptTests(SimpleTestCase):
                 self.assertLess(code.index(backfill), code.index(collectstatic))
 
     def test_management_commands_run_on_the_released_image(self):
-        self.assertIn('compose run --rm -T "$SERVICE" python manage.py', self.code)
+        self.assertIn(
+            'compose run --rm -T -e PGOPTIONS "$SERVICE" python manage.py',
+            self.code,
+        )
+
+    def test_migrate_lifts_the_session_caps_in_both_release_scripts(self):
+        override = (
+            "PGOPTIONS='-c statement_timeout=0 -c lock_timeout=0 "
+            "-c idle_in_transaction_session_timeout=0'"
+        )
+        for script, migrate in (
+            (self.code, "manage migrate --noinput"),
+            (
+                "\n".join(code_lines(read("scripts/release-uat.sh"))),
+                "run_manage migrate --noinput",
+            ),
+        ):
+            with self.subTest(migrate=migrate):
+                self.assertIn(f"export {override}", script)
+                self.assertLess(
+                    script.index(f"export {override}"), script.index(migrate)
+                )
+                self.assertLess(script.index(migrate), script.index("unset PGOPTIONS"))
 
     def test_uat_management_commands_use_the_compose_image_override(self):
         # run_manage must resolve the same image Compose builds: a bare

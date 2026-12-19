@@ -41,6 +41,7 @@ from orders.tests_refunds import RefundTestBase
 from orders.views import checkout as checkout_module
 from orders.webhooks import replay_recorded_event
 from products.models import StockReservation
+from tests.lock_wait_support import relaxed_lock_timeout
 
 
 @tag("orders")
@@ -341,6 +342,7 @@ class RealSettleDeadlockRetryTests(TransactionTestCase):
             razorpay_payment_id="pay_DEADLOCK1",
         )
 
+    @relaxed_lock_timeout()
     def test_real_pg_deadlock_in_settle_retried_once_outside_atomic(self):
         order_pk = self.order.pk
         refund_locked = threading.Event()
@@ -772,6 +774,7 @@ class HeldIntentDeadlockTests(TransactionTestCase):
             "payment_id": payment_id,
         }
 
+    @relaxed_lock_timeout()
     def test_either_deadlock_victim_still_reserves_and_enqueues_the_held_intent(self):
         for callback_victim in (True, False):
             with self.subTest(callback_victim=callback_victim):
@@ -805,6 +808,7 @@ class HeldIntentDeadlockTests(TransactionTestCase):
                 )
                 self.assertEqual(result["event"].outcome, PaymentEvent.Outcome.APPLIED)
 
+    @relaxed_lock_timeout()
     def test_replaying_a_terminal_capture_cannot_duplicate_the_held_intent(self):
         # The heal path of a terminal capture replay reconciles again; it must
         # never reserve a second intent or enqueue a second task.

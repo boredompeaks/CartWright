@@ -68,11 +68,12 @@ services:
       # (defaults match settings.py; pinned by
       # DatabaseConnectionContractTests). Postgres session timeouts
       # (lock_timeout, statement_timeout,
-      # idle_in_transaction_session_timeout) are set nowhere here: they
-      # are per-environment DATABASE_URL ?options=-c values, else the
-      # server default -- see the deploy runbook. The `-` form (not `:-`)
-      # defaults only when UNSET: a blank value passes through and keeps
-      # settings.py's own reading (blank health-checks = False).
+      # idle_in_transaction_session_timeout) ship bounded defaults from
+      # settings.py and can be overridden per environment with
+      # DATABASE_URL ?options=-c values -- see the deploy runbook. The `-`
+      # form (not `:-`) defaults only when UNSET: a blank value passes
+      # through and keeps settings.py's own reading (blank health-checks =
+      # False).
       DB_CONN_MAX_AGE: "${DB_CONN_MAX_AGE-60}"
       DB_CONN_HEALTH_CHECKS: "${DB_CONN_HEALTH_CHECKS-true}"
       # The web process is also a Celery PRODUCER (enqueued shipping

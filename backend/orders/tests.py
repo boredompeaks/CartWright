@@ -5925,7 +5925,7 @@ class MaintenanceModeTests(OrderTestBase):
 
         expected = (
             b'{"error":"The store is temporarily unavailable for maintenance.",'
-            b'"code":"server_error","details":{}}'
+            b'"code":"unavailable","details":{}}'
         )
         for response in responses:
             self.assertEqual(response.status_code, 503, response.content)

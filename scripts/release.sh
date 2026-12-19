@@ -52,7 +52,9 @@ compose() { docker compose -f "$COMPOSE_FILE" "$@"; }
 
 # One-shot management command on the released image, in the project network,
 # so it talks to the same code and the same database the app serves.
-manage() { compose run --rm -T "$SERVICE" python manage.py "$@"; }
+# PGOPTIONS is forwarded: settings appends it to the connection options, so a
+# caller can lift the session caps for one command.
+manage() { compose run --rm -T -e PGOPTIONS "$SERVICE" python manage.py "$@"; }
 
 if [ "${RELEASE_GIT_PULL:-0}" = "1" ]; then
   log 'pull: fast-forward the checkout'
@@ -79,7 +81,13 @@ log 'migrate: apply migrations'
 # task: #121 delta3 - emitted so the pause is seen at migrate time, not buried in a comment.
 log 'WARNING (#121): PAUSE catalogue/variant-admin writes NOW - migrate is about to run (old backend still serving). Rerun-safe/idempotent.'
 log 'WARNING (#121): a variant created mid-run can leave an extra Default variant - delete the unintended Default afterwards.'
+# Index/backfill migrations outlive the request statement caps; lift the
+# session timeouts for this one command (PGOPTIONS is appended after the
+# defaults, so it wins them, but a timeout the DATABASE_URL itself names keeps
+# the URL value - do not pin caps in the URL if migrate must outlive them).
+export PGOPTIONS='-c statement_timeout=0 -c lock_timeout=0 -c idle_in_transaction_session_timeout=0'
 manage migrate --noinput
+unset PGOPTIONS
 
 # #122 C2 (S1): encrypt any legacy plaintext TOTP secrets migrate alone can
 # leave readable (old-writer window / restored DB). The backfill is

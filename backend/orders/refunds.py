@@ -60,7 +60,7 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.contrib.admin.models import ADDITION
-from django.db import transaction
+from django.db import DatabaseError, OperationalError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -129,6 +129,17 @@ class RefundGatewayRefused(RefundGatewayError):
     subclass of :class:`RefundGatewayError`, so every caller that surfaces a
     gateway failure keeps working; the writer catches it first to tell a
     definitive refusal from an ambiguous outcome.
+    """
+
+
+class RefundRecoveryPending(Exception):
+    """The gateway settled but neither the settle nor its recovery marker committed.
+
+    The provider id is known only in memory, so the row is left to its lease:
+    the sweep records it ``reconcile_required`` and
+    ``reconcile_refund_attempts`` binds the provider's answer. Raised instead
+    of the retryable timeout so a task fails loudly rather than retrying into
+    a no-op success.
     """
 
 
@@ -215,6 +226,10 @@ class _Reservation:
     replayed: bool
     # task: PR193-delta2 -- worker claim token; None on the sync path (ungated).
     claim_token: str | None = None
+    # task: PR356-r3 -- the provider already issued this row's money under
+    # its gateway id (the settle-timeout marker): the retry only settles it,
+    # so it must never resize the amount or refuse it for local balance.
+    issued_at_gateway: bool = False
 
 
 # The refund FSM (#167/#168/#183): every status write goes through
@@ -390,6 +405,50 @@ def run_refund_booked_hooks(order):
         hook(order)
 
 
+def _fingerprint_reason(reason):
+    """The reason component of a refund's idempotency fingerprint.
+
+    task: PR356-r5 -- SC-3.7 names the fingerprint ``(amount, reason, line
+    allocation)``. No line allocation exists on this write path (neither the
+    ``Refund`` row nor the refund seam carries one), so amount + reason is
+    the comparable fingerprint. ``issue_refund`` strips the reason it stores,
+    so stripping both sides compares like with like without folding two
+    genuinely different operator explanations together.
+    """
+    return (reason or "").strip()
+
+
+def _claim_issued_marker(refund):
+    """task: PR356-r4 -- CAS-claim a settle-timeout marker for a retry, or None.
+
+    A PENDING row carrying a gateway id was already issued at the provider:
+    its local settle failed and the settle handler released the claim (the
+    marker). Any retry may finish that settlement - never call the gateway
+    again - but only one at a time, so it takes the same claim the worker
+    entry does. A live claim stays a refusal: it is honest and recoverable
+    when that holder settles or its lease lapses.
+    """
+    if refund.gateway_refund_id is None or refund.claim_token is not None:
+        return None
+    now = timezone.now()
+    token = uuid.uuid4().hex
+    lease_until = max(
+        refund.reserved_until or now,
+        now + timedelta(seconds=2 * settings.RAZORPAY_TIMEOUT + 60),
+    )
+    claimed = Refund.objects.filter(
+        pk=refund.pk,
+        status=Refund.Status.PENDING,
+        gateway_refund_id__isnull=False,
+        claim_token__isnull=True,
+    ).update(claim_token=token, reserved_until=lease_until, updated_at=now)
+    if claimed != 1:
+        return None
+    refund.claim_token = token
+    refund.reserved_until = lease_until
+    return token
+
+
 def reserve_refund(
     request,
     *,
@@ -398,6 +457,7 @@ def reserve_refund(
     reason="",
     idempotency_key=None,
     expired_reopen_verified=False,
+    claim_issued=True,
 ):
     """Reserve refundable balance for one gateway attempt.
 
@@ -415,6 +475,14 @@ def reserve_refund(
       treated the same way on purpose: this writer never resurrects a
       reservation whose provider outcome is unknown, and a dying process
       settles it as FAILED; a lapsed row then stays forensic only;
+      a PENDING row carrying a provider id (the settle-timeout marker)
+      is different: the money already moved, so a same-fingerprint retry
+      may finish the settlement. Its fingerprint is
+      ``(amount, reason)`` -- line allocation does not exist on this
+      write path -- and a changed reason is a conflict, never a
+      settlement of the original. ``claim_issued=False`` is for
+      enqueue-only callers: they return the marker unclaimed instead of
+      taking an execution claim they cannot hand to the worker;
     * FAILED -> the SAME row is retried in place (the unique index forbids a
       second row with that key). An explicit amount must equal the stored
       amount; otherwise the stored amount is reused. The reset is part of
@@ -480,9 +548,58 @@ def reserve_refund(
                         replayed=True,
                     )
                 if reservation.status == Refund.Status.PENDING:
-                    raise RefundRefused(
-                        "A refund with this idempotency key is already in progress",
-                        code="conflict",
+                    if amount is not None:
+                        explicit_amount = _parse_amount(amount, order.currency)
+                        if explicit_amount != quantize_money(reservation.amount):
+                            raise RefundRefused(
+                                "Idempotency-Key was used with a different amount",
+                                code="conflict",
+                            )
+                    if reservation.gateway_refund_id is not None:
+                        # task: PR356-r5 -- SC-3.7 fingerprints a refund key on
+                        # (amount, reason, line allocation). This write path has
+                        # no line allocation (neither the row nor the seam
+                        # carries one), and the amount was just checked, so the
+                        # reason is the remaining component. A retry that only
+                        # reuses the key is not the original request: settling
+                        # the marker under different operator words would
+                        # report success for something that was never asked.
+                        if _fingerprint_reason(
+                            reservation.reason
+                        ) != _fingerprint_reason(reason):
+                            raise RefundRefused(
+                                "Idempotency-Key was used with a different reason",
+                                code="conflict",
+                            )
+                        if not claim_issued:
+                            # task: PR356-r5 -- enqueue-only caller: it hands
+                            # the work to the worker and cannot transfer a
+                            # claim, so it must not take one. Unclaimed, the
+                            # worker entry claims the marker and settles the
+                            # provider-issued money exactly once.
+                            return _Reservation(
+                                refund=reservation,
+                                order=order,
+                                remaining=order.refundable_remaining,
+                                replayed=False,
+                                issued_at_gateway=True,
+                            )
+                    claim_token = _claim_issued_marker(reservation)
+                    if claim_token is None:
+                        raise RefundRefused(
+                            "A refund with this idempotency key is already in progress",
+                            code="conflict",
+                        )
+                    # The provider already issued this money under the marker
+                    # id: the retry only finishes the settlement, so it is
+                    # never resized or refused for local balance.
+                    return _Reservation(
+                        refund=reservation,
+                        order=order,
+                        remaining=order.refundable_remaining,
+                        replayed=False,
+                        claim_token=claim_token,
+                        issued_at_gateway=True,
                     )
                 if reservation.status == Refund.Status.FAILED and amount is not None:
                     # Retry in place: the unique index owns this key, so a
@@ -632,6 +749,11 @@ def reserve_refund(
                 attestation=attestation,
                 reserved_until=reserved_until,
                 failure_code=None,
+                # The retry calls the gateway again, and any id left on the
+                # FAILED row is stale (verified absent at the provider, or
+                # refused): keeping it would let the executor mistake it for
+                # a known gateway result and skip the new call.
+                gateway_refund_id=None,
                 # gateway_attempted_at is deliberately KEPT: a provider
                 # lookup with no refund id is NotFound by construction, so the
                 # retry carries the earlier evidence until a call actually
@@ -1131,9 +1253,17 @@ def _execute_reservation(reservation, request, *, source, on_settled):
     # of treating the row as an untouched reservation. The conditional update
     # also refuses the call when another writer already settled or swept the
     # row: the reservation is no longer this attempt's to spend.
-    attempted = Refund.objects.filter(
-        pk=refund.pk, status=Refund.Status.PENDING
-    ).update(gateway_attempted_at=timezone.now(), reconciled_absent_at=None)
+    try:
+        attempted = Refund.objects.filter(
+            pk=refund.pk, status=Refund.Status.PENDING
+        ).update(gateway_attempted_at=timezone.now(), reconciled_absent_at=None)
+    except DatabaseError:
+        # task: PR356-r4 -- the claim committed but nothing reached the
+        # provider: release this attempt's claim so a retry re-claims and
+        # issues the refund instead of silently no-oping until the lease
+        # lapses. A claim another writer owns is untouched (CAS).
+        _release_claim(refund, reservation.claim_token)
+        raise
     if attempted != 1:
         raise RefundRefused(
             "The refund reservation is no longer PENDING; the gateway was not called",
@@ -1147,12 +1277,19 @@ def _execute_reservation(reservation, request, *, source, on_settled):
         # lost, and the provider can collapse it rather than pay twice. It
         # also rides the request as a note, so reconciliation can attribute a
         # provider refund to this attempt without guessing from its amount.
-        gateway_refund_id = refund_payment(
-            payment_id=order.razorpay_payment_id,
-            amount=amount,
-            idempotency_key=_gateway_refund_key(refund),
-            currency=order.currency,
-        )
+        if refund.gateway_refund_id:
+            # A prior execution already received the provider's refund id but
+            # could not settle (the marker written by the settle handler
+            # below); finish that settlement instead of calling the provider
+            # a second time.
+            gateway_refund_id = refund.gateway_refund_id
+        else:
+            gateway_refund_id = refund_payment(
+                payment_id=order.razorpay_payment_id,
+                amount=amount,
+                idempotency_key=_gateway_refund_key(refund),
+                currency=order.currency,
+            )
     except RefundGatewayRefused as exc:
         # Definitive provider refusal: no money moved, so release the
         # reservation in its own committed transaction (never a rollback of
@@ -1296,15 +1433,95 @@ def _execute_reservation(reservation, request, *, source, on_settled):
 
     # Deadlock retry (#115) wraps only the settlement txn — placed after the
     # gateway call above, so a settle retry never re-calls the gateway.
-    return with_deadlock_retries(
-        _settle_refund,
-        reservation=reservation,
-        gateway_refund_id=gateway_refund_id,
-        request=request,
-        source=source,
-        on_settled=on_settled,
-        attempts=3,
-    )
+    try:
+        return with_deadlock_retries(
+            _settle_refund,
+            reservation=reservation,
+            gateway_refund_id=gateway_refund_id,
+            request=request,
+            source=source,
+            on_settled=on_settled,
+            attempts=3,
+        )
+    except OperationalError as exc:
+        # The provider moved the money and its id is known; only the local
+        # settle failed. Keep the id on the row and release the claim so a
+        # retry (or the webhook/sweep) can finish without a second gateway
+        # call, and never let the caller report success for a PENDING row.
+        if not _mark_settle_pending(refund, gateway_refund_id, reservation.claim_token):
+            # Not even the marker could be kept: a retry cannot settle this
+            # without the provider id, so fail loudly instead of retrying
+            # into a no-op success; the lease+sweep reconciles the attempt.
+            raise RefundRecoveryPending(
+                f"refund {refund.pk} settled at the gateway "
+                f"({gateway_refund_id}) but could not be recorded locally"
+            ) from exc
+        raise
+
+
+def _mark_settle_pending(refund, gateway_refund_id, claim_token):
+    """Keep a gateway-settled attempt recoverable after its settle failed.
+
+    The provider moved the money and answered with ``gateway_refund_id``;
+    only the local settlement transaction did not commit. The id on the
+    PENDING row is the durable marker the refund webhook (it adopts the row
+    by provider id) and the lease+sweep reconciliation read, and releasing
+    our claim lets a retry finish the settlement without a second provider
+    call. Best effort: when this write fails too, the claim and lease stay,
+    so the sweep still owns the row.
+    """
+    try:
+        with transaction.atomic():
+            updated = Refund.objects.filter(
+                pk=refund.pk,
+                status=Refund.Status.PENDING,
+                claim_token=claim_token,
+            ).update(
+                gateway_refund_id=gateway_refund_id,
+                claim_token=None,
+                updated_at=timezone.now(),
+            )
+    except DatabaseError:
+        logger.exception(
+            "Refund %s: the gateway settled (%s) but neither the settle nor "
+            "the recovery marker could be written; the lease+sweep owns it.",
+            refund.pk,
+            gateway_refund_id,
+        )
+        return False
+    if updated == 1:
+        logger.warning(
+            "Refund %s: the gateway settled (%s) but the local settle failed; "
+            "kept the provider id on the PENDING row for recovery.",
+            refund.pk,
+            gateway_refund_id,
+        )
+    return updated == 1
+
+
+def _release_claim(refund, claim_token):
+    """task: PR356-r4 -- best-effort CAS release of a claim that never called out.
+
+    Called when the attempt-evidence write itself failed: the provider was not
+    called, so leaving the row claimed would turn every retry into a silent
+    no-op until the lease lapses. The CAS keeps another writer's claim intact;
+    a failure here leaves the lease+sweep owning the row, as for any dead claim.
+    """
+    if claim_token is None:
+        return False
+    try:
+        with transaction.atomic():
+            released = Refund.objects.filter(
+                pk=refund.pk, claim_token=claim_token
+            ).update(claim_token=None, updated_at=timezone.now())
+    except DatabaseError:
+        logger.exception(
+            "Refund %s: could not release the claim after a failed attempt "
+            "evidence write; the lease+sweep owns it.",
+            refund.pk,
+        )
+        return False
+    return released == 1
 
 
 def issue_refund(
@@ -1492,17 +1709,26 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
         # top this attempt back up. An intent reserved while a paired echo was
         # live is still sized by Order.refundable_remaining (models.py:698),
         # which does not pair; this path only clamps down, never grows.
+        # task: PR356-r3 -- a row already carrying the provider id was issued
+        # at the gateway on an earlier attempt (the settle-timeout marker):
+        # its amount is what the provider paid, so the retry must never
+        # re-derive or resize it from a balance another refund shrank. This
+        # admission only re-claims the row and finishes the settlement.
+        issued = row.gateway_refund_id is not None
         available = (
             quantize_money(order.total_amount) - Refund.refunded_total(order) - others
         )
-        if available <= Decimal("0.00"):
-            raise RefundRefused("Order has no refundable balance left")
-        if quantize_money(row.amount) > available:
-            # Re-admission resize: settle what is actually left, never stale.
-            row.amount = available
-            row.kind = Refund.Kind.FULL
-            row.reserved_until = lease_until
-            row.save(update_fields=["amount", "kind", "reserved_until", "updated_at"])
+        if not issued:
+            if available <= Decimal("0.00"):
+                raise RefundRefused("Order has no refundable balance left")
+            if quantize_money(row.amount) > available:
+                # Re-admission resize: settle what is actually left, never stale.
+                row.amount = available
+                row.kind = Refund.Kind.FULL
+                row.reserved_until = lease_until
+                row.save(
+                    update_fields=["amount", "kind", "reserved_until", "updated_at"]
+                )
         row.claim_token = token
         row.reserved_until = lease_until
     return _execute_reservation(
@@ -1512,6 +1738,7 @@ def execute_reserved_refund(request, *, refund_id, source="API", on_settled=None
             remaining=available,
             replayed=False,
             claim_token=token,
+            issued_at_gateway=issued,
         ),
         request,
         source=source,
@@ -1742,7 +1969,16 @@ def _settle_refund(
                 - Refund.refunded_total(order)
                 - reserved_others
             )
-        if is_pending and quantize_money(amount) > available:
+        # task: PR356-r3 -- a row already issued at the gateway under this
+        # provider id moved exactly ``amount``: an over-total local balance
+        # cannot un-move it, so it is settled and the post-settle total check
+        # below stays loud. Failing it here would leave provider-paid money
+        # unrecorded.
+        if (
+            is_pending
+            and not reservation.issued_at_gateway
+            and quantize_money(amount) > available
+        ):
             overdrawn = _transition_refund(
                 refund,
                 Refund.Status.FAILED,

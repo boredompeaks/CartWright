@@ -1203,6 +1203,9 @@ class StrandHealerHeldTests(WebhookTestCase):
 
 @tag("orders")
 class StrandHealerUnitPins(SimpleTestCase):
+    # The money-budget decorator sets the session before the task body.
+    databases = {"default"}
+
     def test_as_dict_drops_zero_counts(self):
         self.assertEqual(HealSummary(sold=1).as_dict(), {"sold": 1})
         self.assertEqual(HealSummary().as_dict(), {})
