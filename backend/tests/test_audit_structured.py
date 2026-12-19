@@ -456,6 +456,28 @@ class AdminMutationTests(AdminRoleChangeMixin, ApiTestCase):
             ).exists()
         )
 
+    def test_admin_deletion_mirrors_the_removed_object(self):
+        coupon = self.make_coupon(code="GONE10")
+        coupon_pk = coupon.pk
+        res = self.client.post(
+            f"/admin/orders/coupon/{coupon_pk}/delete/", {"post": "yes"}
+        )
+        self.assertEqual(res.status_code, 302)
+        self.assertFalse(type(coupon).objects.filter(pk=coupon_pk).exists())
+        event = AuditEvent.objects.get(event_type="staff.admin_deletion")
+        self.assertEqual(event.actor, self.chief)
+        self.assertEqual(event.source, AuditEvent.Source.ADMIN)
+        self.assertEqual(
+            event.detail,
+            {
+                "model": "orders.coupon",
+                "object_id": str(coupon_pk),
+                "action": "deletion",
+                "change_message": "",
+                "object_repr": f"coupon #{coupon_pk}",
+            },
+        )
+
 
 class SourceDiscriminatorTests(AdminRoleChangeMixin, ApiTestCase):
     def test_admin_and_api_mutations_are_separately_queryable(self):
@@ -480,6 +502,11 @@ class SourceDiscriminatorTests(AdminRoleChangeMixin, ApiTestCase):
         self.assertEqual(api_rows.count(), 1)
         self.assertEqual(admin_rows.filter(event_type="staff.roles_updated").count(), 1)
         self.assertEqual(admin_rows.filter(event_type="staff.admin_change").count(), 1)
+        # The mirror's message key is part of the audit page contract.
+        self.assertIn(
+            "change_message",
+            admin_rows.get(event_type="staff.admin_change").detail,
+        )
         self.assertEqual(api_rows.get().event_type, "catalogue.created")
         self.assertFalse(
             AuditEvent.objects.filter(source=AuditEvent.Source.SYSTEM)
