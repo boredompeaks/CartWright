@@ -1073,7 +1073,7 @@ class CatalogueLockOrderTests(ApiTestCase):
             self.skipTest("the catalogue advisory lock is PostgreSQL-only")
         with CaptureQueriesContext(connection) as captured:
             response = self.client.patch(
-                f"/api/products/{self.product.slug}/",
+                f"/api/v1/store/products/{self.product.slug}/",
                 {
                     "variants": [
                         {"name": "Default", "price": "10.00", "stock": 10},

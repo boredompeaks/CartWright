@@ -402,15 +402,15 @@ class SeedDemoOrderBookBoundaryTests(TestCase):
         )
         client = APIClient()
         login = client.post(
-            "/api/accounts/login/",
+            "/api/v1/account/login/",
             {"username": "demo-support", "password": "demo-account"},
         )
         self.assertIn(login.status_code, (400, 401))
 
         # The book stays closed to anonymous and unprovisioned callers...
-        self.assertIn(client.get("/api/admin/orders/").status_code, (401, 403))
+        self.assertIn(client.get("/api/v1/admin/orders/").status_code, (401, 403))
         client.force_authenticate(buyer)
-        self.assertIn(client.get("/api/admin/orders/").status_code, (401, 403))
+        self.assertIn(client.get("/api/v1/admin/orders/").status_code, (401, 403))
 
         # ...and only an individually provisioned role identity opens it, so
         # the fix did not narrow the existing orders.read gate.
@@ -419,4 +419,4 @@ class SeedDemoOrderBookBoundaryTests(TestCase):
         )
         support.groups.add(Group.objects.get_or_create(name=ROLE_SUPPORT)[0])
         client.force_authenticate(support)
-        self.assertEqual(client.get("/api/admin/orders/").status_code, 200)
+        self.assertEqual(client.get("/api/v1/admin/orders/").status_code, 200)

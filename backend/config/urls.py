@@ -25,20 +25,13 @@ from orders.views.refund import admin_order_refund
 # The webhook authenticates no user: its only credential is the provider's
 # signature over the raw request body.
 from orders.webhooks import razorpay_webhook
+from products.restock_views import restock_unsubscribe
 from products.views import inventory_adjust
 
-# The v1 mounts reuse the legacy urlconf objects (no view duplication); legacy
-# /api/ paths stay as aliases until the frontend base-URL cutover.
-#
-# REMOVE_BY 2027-06-30 (API 0.2.0; issue #79 cutover PR1): legacy /api/
-# responses carry Deprecation/Sunset headers and every legacy hit is logged
-# for the migration census (common.middleware.LegacyAPIDeprecationMiddleware).
-# The removal PR deletes the legacy mounts below (staff seam + settings/
-# store/account includes) and inverts the dual-mount pins to legacy-404 pins.
-# Sole accepted residual kept mounted after removal: the already-emailed
-# /api/products/restock-unsubscribe/ alias (exempt from the headers).
-# Carrier-webhook legacy spellings stay deprecated-but-serving during the
-# window so the census reveals any externally configured legacy URL.
+# Issue #79: the legacy /api/ mount was removed after the frontend cutover.
+# The one kept alias is the already-emailed restock-unsubscribe link (cutover
+# plan §7), exempt from the PR1 sunset signal; every other legacy path is
+# unmatched and returns the standard 404 envelope. v1 is the only surface.
 
 v1_store_patterns = [
     path("products/", include("products.urls")),
@@ -102,40 +95,15 @@ urlpatterns = [
         delete_saved_filter,
         name="admin-saved-filter-delete",
     ),
-    path("api/admin/orders/", admin_order_list, name="admin-orders-list"),
-    path(
-        "api/admin/orders/<int:order_id>/",
-        admin_order_detail,
-        name="admin-orders-detail",
-    ),
-    path(
-        "api/admin/orders/<int:order_id>/fulfill/",
-        admin_order_fulfill,
-        name="admin-orders-fulfill",
-    ),
-    path(
-        "api/admin/orders/<int:order_id>/cancel/",
-        admin_order_cancel,
-        name="admin-orders-cancel",
-    ),
-    path(
-        "api/admin/orders/<int:order_id>/refund/",
-        admin_order_refund,
-        name="admin-orders-refund",
-    ),
-    path(
-        "api/admin/inventory/adjustments/",
-        inventory_adjust,
-        name="admin-inventory-adjust",
-    ),
     path("admin/", admin.site.urls),
     path("health/", health, name="health"),
-    path("api/settings/", api_settings, name="api-settings"),
-    path("api/products/", include("products.urls")),
-    path("api/cart/", include("cart.urls")),
-    path("api/orders/", include("orders.urls")),
-    path("api/shipping/", include("shipping.urls")),
-    path("api/accounts/", include("accounts.urls")),
+    # Sole kept legacy alias: already-emailed unsubscribe links carry it with a
+    # fragment credential. Named apart so the old unnamespaced names stay gone.
+    path(
+        "api/products/restock-unsubscribe/",
+        restock_unsubscribe,
+        name="restock-unsubscribe-legacy",
+    ),
     # S10: the OpenAPI contract and its UIs, v1-only and staff-only
     # (SPECTACULAR_SETTINGS["SERVE_PERMISSIONS"]). Before the v1 include so
     # "schema/" is never offered to the store/account/admin/webhooks

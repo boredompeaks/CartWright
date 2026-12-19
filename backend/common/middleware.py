@@ -218,7 +218,7 @@ def v1_path_for_legacy_path(path):
 
 
 def is_deprecated_legacy_api_path(path):
-    """True for legacy-mounted paths inside the deprecation window.
+    """True for paths under the removed legacy ``/api/`` mount.
 
     Everything under ``/api/`` except ``/api/v1/`` (and the bare ``/api/v1``)
     and except the kept restock-unsubscribe alias.
@@ -231,14 +231,14 @@ def is_deprecated_legacy_api_path(path):
 
 
 class LegacyAPIDeprecationMiddleware:
-    """Add the deprecation signal to legacy-mounted responses only.
+    """Add the sunset signal to responses under the removed legacy mount.
 
-    Behaviour, body and status are untouched: the same views serve both
-    mounts. Every legacy hit is logged (method, path, status, mapped v1
-    path) for the migration census -- never the query string, body or
-    headers, so no credentials or secrets reach the log. Registered second,
-    outside the error-envelope middleware, so enveloped errors carry the
-    headers too; v1 responses pass through unchanged.
+    Since #79 PR6 that is the kept restock-unsubscribe alias (exempt) and
+    unmatched legacy paths (404). Every legacy hit is logged (method, path,
+    status, mapped v1 path) for the migration census -- never the query
+    string, body or headers, so no credentials or secrets reach the log.
+    Registered second, outside the error-envelope middleware, so enveloped
+    errors carry the headers too; v1 responses pass through unchanged.
     """
 
     def __init__(self, get_response):

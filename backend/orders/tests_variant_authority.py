@@ -83,9 +83,9 @@ class VariantPricedCheckoutTests(ApiTestCase):
         )
 
     def _add_to_cart(self, variant, quantity=1):
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         return self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {
                 "product_id": self.product.id,
                 "variant_id": variant.id,
@@ -99,7 +99,7 @@ class VariantPricedCheckoutTests(ApiTestCase):
         # the save guard exactly like a rogue writer would).
         Product.objects.filter(pk=self.product.pk).update(price=Decimal("99.00"))
 
-        res = self.client.get(f"/api/products/{self.product.slug}/")
+        res = self.client.get(f"/api/v1/store/products/{self.product.slug}/")
         self.assertEqual(res.status_code, 200, res.data)
         displayed_b = next(
             row for row in res.data["variants"] if row["id"] == self.variant_b.id
@@ -141,9 +141,11 @@ class VariantPricedCheckoutTests(ApiTestCase):
         self.assertEqual(order.stock_reservations.get().variant_id, sole.id)
 
         self.razorpay_mock()
-        self.client.post("/api/orders/payment/", {"order_id": order.id}, format="json")
+        self.client.post(
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
+        )
         verified = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": "order_TEST0001",
@@ -182,11 +184,11 @@ class CartVariantGateTests(ApiTestCase):
             price="20.00",
             stock=1,
         )
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
 
     def test_add_gates_on_named_variant_not_aggregate(self):
         res = self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {
                 "product_id": self.product.id,
                 "variant_id": self.variant_b.id,
@@ -212,7 +214,7 @@ class CartVariantGateTests(ApiTestCase):
         )
         for bad_id in (foreign.id, retired.id, 999999, "not-a-number"):
             res = self.client.post(
-                "/api/cart/",
+                "/api/v1/store/cart/",
                 {"product_id": self.product.id, "variant_id": bad_id, "quantity": 1},
                 format="json",
             )
@@ -221,7 +223,7 @@ class CartVariantGateTests(ApiTestCase):
 
     def test_readd_under_different_variant_creates_second_line(self):
         first = self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {
                 "product_id": self.product.id,
                 "variant_id": self.variant_a.id,
@@ -231,7 +233,7 @@ class CartVariantGateTests(ApiTestCase):
         )
         self.assertEqual(first.status_code, 201, first.data)
         res = self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {
                 "product_id": self.product.id,
                 "variant_id": self.variant_b.id,
@@ -247,7 +249,7 @@ class CartVariantGateTests(ApiTestCase):
 
     def test_patch_retargets_variant_and_gates_on_it(self):
         add = self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {
                 "product_id": self.product.id,
                 "variant_id": self.variant_a.id,
@@ -260,7 +262,7 @@ class CartVariantGateTests(ApiTestCase):
         self.assertEqual(add.data["items"][0]["variant"], self.variant_a.id)
 
         patched = self.client.patch(
-            f"/api/cart/{item_id}/",
+            f"/api/v1/store/cart/{item_id}/",
             {"quantity": 1, "variant_id": self.variant_b.id},
             format="json",
         )
@@ -268,7 +270,7 @@ class CartVariantGateTests(ApiTestCase):
         self.assertEqual(patched.data["items"][0]["variant"], self.variant_b.id)
 
         too_many = self.client.patch(
-            f"/api/cart/{item_id}/",
+            f"/api/v1/store/cart/{item_id}/",
             {"quantity": 2, "variant_id": self.variant_b.id},
             format="json",
         )
@@ -299,7 +301,7 @@ class MixedCartShapeTests(ApiTestCase):
         )
 
     def _account_cart(self):
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         return Cart.objects.get(user__username="buyer")
 
     def test_cross_product_zero_variant_and_variant_lines_checkout_together(self):
@@ -451,7 +453,7 @@ class SafetyStockAggregateTests(ApiTestCase):
         Product.objects.filter(pk=self.product.pk).update(safety_stock=5)
 
     def _checkout_variant(self, variant, quantity):
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         cart = Cart.objects.get(user__username="buyer")
         cart.items.all().delete()
         CartItem.objects.create(
@@ -528,7 +530,7 @@ class AdjustStockVariantTests(ApiTestCase):
     def test_rest_adjust_requires_variant_on_multi_variant_product(self):
         self.api_login("staff")
         refused = self.client.post(
-            "/api/products/inventory/adjustments/",
+            "/api/v1/store/products/inventory/adjustments/",
             {"product_id": self.product.id, "delta": 3, "reason": "restock"},
             format="json",
         )
@@ -536,7 +538,7 @@ class AdjustStockVariantTests(ApiTestCase):
         self.assertIn("explicit variant", refused.data["error"])
 
         accepted = self.client.post(
-            "/api/products/inventory/adjustments/",
+            "/api/v1/store/products/inventory/adjustments/",
             {
                 "product_id": self.product.id,
                 "variant_id": self.other.id,
@@ -963,7 +965,7 @@ class VariantOversellRaceTests(TransactionTestCase):
 
     def _checkout(self, client):
         return client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             {
                 "full_name": "Race Buyer",
                 "phone": "9876543210",
@@ -1002,7 +1004,7 @@ class VariantOversellRaceTests(TransactionTestCase):
             gateway.payment.fetch.side_effect = _captured_payment_fetch
             for name, client in self.clients.items():
                 intent = client.post(
-                    "/api/orders/payment/",
+                    "/api/v1/store/orders/payment/",
                     {"order_id": self.order_ids[name]},
                     format="json",
                 )
@@ -1018,7 +1020,7 @@ class VariantOversellRaceTests(TransactionTestCase):
                     barrier.wait(timeout=10)
                     suffix = {"alice": "A", "bob": "B"}[name]
                     response = client.post(
-                        "/api/orders/payment/verify/",
+                        "/api/v1/store/orders/payment/verify/",
                         {
                             "order_id": self.order_ids[name],
                             "razorpay_order_id": gateway_ids[name],
@@ -1245,7 +1247,7 @@ class MutationPinRound2Tests(ApiTestCase):
         )
         self.make_user("buyer")
         self.api_login("buyer")
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         cart = Cart.objects.get(user__username="buyer")
         CartItem.objects.create(cart=cart, product=bare, quantity=1)
         placed = self.checkout()
@@ -1294,7 +1296,7 @@ class MutationPinRound2Tests(ApiTestCase):
     def test_restock_opt_in_refused_at_exactly_one_unit(self):
         product = self.make_product(name="One Left", price="10.00", stock=1)
         res = self.client.post(
-            f"/api/products/{product.slug}/restock-notifications/",
+            f"/api/v1/store/products/{product.slug}/restock-notifications/",
             {"email": "guest@example.com"},
             format="json",
         )
@@ -1422,7 +1424,7 @@ class MutationPinRound2Tests(ApiTestCase):
         self.api_login("staff")
         product = self.make_product(name="Adj 404", price="10.00", stock=2)
         res = self.client.post(
-            "/api/products/inventory/adjustments/",
+            "/api/v1/store/products/inventory/adjustments/",
             {
                 "product_id": product.id,
                 "variant_id": 999999,
@@ -1441,7 +1443,9 @@ class MutationPinRound2Tests(ApiTestCase):
         self.api_login("staff")
         product = self.make_product(name="Audit Rose", price="499.99", stock=10)
         res = self.client.patch(
-            f"/api/products/{product.slug}/", {"price": "511.00"}, format="json"
+            f"/api/v1/store/products/{product.slug}/",
+            {"price": "511.00"},
+            format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         event = AuditEvent.objects.get(
@@ -1460,7 +1464,9 @@ class MutationPinRound2Tests(ApiTestCase):
         product = self.make_product(name="Audit Divergent", price="499.99", stock=10)
         self.update_variants(product, price=Decimal("450.00"))
         res = self.client.patch(
-            f"/api/products/{product.slug}/", {"price": "511.00"}, format="json"
+            f"/api/v1/store/products/{product.slug}/",
+            {"price": "511.00"},
+            format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         event = AuditEvent.objects.get(
@@ -1480,7 +1486,9 @@ class MutationPinRound2Tests(ApiTestCase):
         product = self.make_product(name="Audit Matrix", price="30.00", stock=10)
         self.make_variant(product=product, name="Second", price="20.00", stock=5)
         res = self.client.patch(
-            f"/api/products/{product.slug}/", {"price": "111.00"}, format="json"
+            f"/api/v1/store/products/{product.slug}/",
+            {"price": "111.00"},
+            format="json",
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("price", res.data["details"])
@@ -1499,7 +1507,9 @@ class MutationPinRound2Tests(ApiTestCase):
         self.api_login("staff")
         product = self.make_product(name="Name Only", price="30.00", stock=10)
         res = self.client.patch(
-            f"/api/products/{product.slug}/", {"name": "Renamed Only"}, format="json"
+            f"/api/v1/store/products/{product.slug}/",
+            {"name": "Renamed Only"},
+            format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(product.variants.get().price, Decimal("30.00"))
@@ -1519,14 +1529,14 @@ class CartReaddPinTests(ApiTestCase):
             price="20.00",
             stock=2,
         )
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         self.cart = Cart.objects.get(user__username="buyer")
 
     def _post(self, quantity, variant_id_marker="omit"):
         payload = {"product_id": self.product.id, "quantity": quantity}
         if variant_id_marker != "omit":
             payload["variant_id"] = variant_id_marker
-        return self.client.post("/api/cart/", payload, format="json")
+        return self.client.post("/api/v1/store/cart/", payload, format="json")
 
     def test_empty_variant_id_is_an_omitted_legacy_add(self):
         res = self._post(1, "")
@@ -1586,7 +1596,7 @@ class CartReaddPinTests(ApiTestCase):
         self.assertEqual(add.status_code, 201, add.data)
         item_id = add.data["items"][0]["id"]
         patched = self.client.patch(
-            f"/api/cart/{item_id}/", {"quantity": 2}, format="json"
+            f"/api/v1/store/cart/{item_id}/", {"quantity": 2}, format="json"
         )
         self.assertEqual(patched.status_code, 200, patched.data)
         self.assertEqual(patched.data["items"][0]["variant"], self.variant_b.id)
@@ -1604,7 +1614,9 @@ class CartReaddPinTests(ApiTestCase):
         self.assertEqual(add.status_code, 201, add.data)
         item_id = add.data["items"][0]["id"]
         self._retire(self.variant_b)
-        res = self.client.patch(f"/api/cart/{item_id}/", {"quantity": 2}, format="json")
+        res = self.client.patch(
+            f"/api/v1/store/cart/{item_id}/", {"quantity": 2}, format="json"
+        )
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Product not found")
         item = self.cart.items.get()
@@ -1624,7 +1636,9 @@ class CartReaddPinTests(ApiTestCase):
         add = self._post(1, self.variant_b.id)
         self.assertEqual(add.status_code, 201, add.data)
         item_id = add.data["items"][0]["id"]
-        res = self.client.patch(f"/api/cart/{item_id}/", {"quantity": 2}, format="json")
+        res = self.client.patch(
+            f"/api/v1/store/cart/{item_id}/", {"quantity": 2}, format="json"
+        )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(self.cart.items.get().quantity, 2)
 
@@ -1810,9 +1824,11 @@ class DevinFixPinTests(ApiTestCase):
         self.assertEqual(placed.status_code, 201, placed.data)
         order = Order.objects.get(pk=placed.data["id"])
         self.razorpay_mock()
-        self.client.post("/api/orders/payment/", {"order_id": order.id}, format="json")
+        self.client.post(
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
+        )
         verified = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": "order_TEST0001",
@@ -1837,7 +1853,7 @@ class DevinFixPinTests(ApiTestCase):
         sibling = self.make_variant(
             product=product, name="Cheap", price="30.00", stock=5, is_active=False
         )
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         cart = Cart.objects.get(user__username="buyer")
         CartItem.objects.create(cart=cart, product=product, quantity=1)
         original = checkout_views._public_unit_price
@@ -1919,7 +1935,7 @@ class DevinFixPinTests(ApiTestCase):
         catalogue_user.save(update_fields=["is_staff"])
         self.api_login("catalogue-only")
         res = self.client.patch(
-            f"/api/products/{product.slug}/", payload, format="json"
+            f"/api/v1/store/products/{product.slug}/", payload, format="json"
         )
         self.assertEqual(res.status_code, 403, res.data)
         variant_a.refresh_from_db()
@@ -1930,7 +1946,7 @@ class DevinFixPinTests(ApiTestCase):
         self.api_login("staff")
         product = self.make_product(name="Put Replace", price="10.00", stock=3)
         res = self.client.put(
-            f"/api/products/{product.slug}/",
+            f"/api/v1/store/products/{product.slug}/",
             {
                 "name": "Put Replace",
                 "description": "d",
@@ -1954,14 +1970,14 @@ class DevinFixPinTests(ApiTestCase):
         )
         self.make_user("cart-keeper")
         self.api_login("cart-keeper")
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         cart = Cart.objects.get(user__username="cart-keeper")
         CartItem.objects.create(
             cart=cart, product=product, variant=variant_b, quantity=1
         )
         self.api_login("staff")
         res = self.client.patch(
-            f"/api/products/{product.slug}/",
+            f"/api/v1/store/products/{product.slug}/",
             {
                 "variants": [
                     {"name": "Default", "price": "10.00", "stock": 10},
@@ -1976,7 +1992,7 @@ class DevinFixPinTests(ApiTestCase):
         self.assertEqual(variant_b.price, Decimal("25.00"))
         # Omitting the referenced variant retires it instead of deleting.
         res = self.client.patch(
-            f"/api/products/{product.slug}/",
+            f"/api/v1/store/products/{product.slug}/",
             {"variants": [{"name": "Default", "price": "10.00", "stock": 10}]},
             format="json",
         )
@@ -2036,7 +2052,7 @@ class DevinFixPinTests(ApiTestCase):
             category="Floral",
         )
         res = self.client.patch(
-            f"/api/products/{bare.slug}/",
+            f"/api/v1/store/products/{bare.slug}/",
             {"variants": [{"name": "Default", "price": "10.00", "stock": 10}]},
             format="json",
         )
@@ -2049,7 +2065,7 @@ class DevinFixPinTests(ApiTestCase):
         self.api_login("staff")
         product = self.make_product(name="Phantom Guard", price="10.00", stock=3)
         res = self.client.patch(
-            f"/api/products/{product.slug}/",
+            f"/api/v1/store/products/{product.slug}/",
             {"variants": [{"name": "Default", "price": "12.00"}]},
             format="json",
         )
@@ -2068,7 +2084,7 @@ class DevinFixPinTests(ApiTestCase):
             product=product, name="Retired", price="99.00", stock=2, is_active=False
         )
         res = self.client.patch(
-            f"/api/products/{product.slug}/", {"price": "15.00"}, format="json"
+            f"/api/v1/store/products/{product.slug}/", {"price": "15.00"}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["price"], "15.00")
@@ -2220,7 +2236,7 @@ class VariantReplacementCrossingTests(ApiTestCase):
         )
         with self.captureOnCommitCallbacks(execute=True):
             res = self.client.patch(
-                f"/api/products/{product.slug}/",
+                f"/api/v1/store/products/{product.slug}/",
                 {"variants": [{"name": "Default", "price": "10.00", "stock": 1}]},
                 format="json",
             )
@@ -2253,7 +2269,7 @@ class VariantReplacementCrossingTests(ApiTestCase):
         # fan-out would be invisible to the empty-outbox assertion below.
         with self.captureOnCommitCallbacks(execute=True):
             res = self.client.patch(
-                f"/api/products/{product.slug}/",
+                f"/api/v1/store/products/{product.slug}/",
                 {"variants": [{"name": "Default", "price": "10.00", "stock": 5}]},
                 format="json",
             )
@@ -2273,7 +2289,7 @@ class VariantReplacementCrossingTests(ApiTestCase):
         )
         with self.captureOnCommitCallbacks(execute=True):
             res = self.client.patch(
-                f"/api/products/{product.slug}/",
+                f"/api/v1/store/products/{product.slug}/",
                 {"variants": [{"name": "Default", "price": "10.00", "stock": 3}]},
                 format="json",
             )
@@ -2289,7 +2305,7 @@ class VariantReplacementCrossingTests(ApiTestCase):
             user=self.buyer, product=product, active=True, notified_at=stamped
         )
         res = self.client.patch(
-            f"/api/products/{product.slug}/",
+            f"/api/v1/store/products/{product.slug}/",
             {"variants": [{"name": "Default", "price": "10.00", "stock": 0}]},
             format="json",
         )
@@ -2327,7 +2343,7 @@ class VariantReplacementCrossingTests(ApiTestCase):
             user=self.buyer, product=product, active=True, notified_at=stamped
         )
         res = self.client.patch(
-            f"/api/products/{product.slug}/",
+            f"/api/v1/store/products/{product.slug}/",
             {"variants": [{"name": "Default", "price": "10.00", "stock": 0}]},
             format="json",
         )

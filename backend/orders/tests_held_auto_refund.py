@@ -1559,7 +1559,7 @@ class HeldAutoRefundTests(WebhookTestCase):
         support.groups.add(Group.objects.get_or_create(name=ROLE_SUPPORT)[0])
         client = self.fresh_client()
         client.force_authenticate(support)
-        res = client.post(f"/api/admin/orders/{order.id}/fulfill/", {})
+        res = client.post(f"/api/v1/admin/orders/{order.id}/fulfill/", {})
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(
             res.data["details"]["preconditions"],

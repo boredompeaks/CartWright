@@ -77,7 +77,7 @@ class CartDeadlockRetryTests(ApiTestCase):
 
     def _add(self, quantity=1):
         return self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {
                 "product_id": self.product.id,
                 "variant_id": self.variant.id,
@@ -268,7 +268,7 @@ class RealCartDeadlockRetryTests(TransactionTestCase):
                 client.force_authenticate(user=self.user)
                 with connection.execute_wrapper(adoption_wrapper):
                     sut_state["response"] = client.post(
-                        "/api/cart/",
+                        "/api/v1/store/cart/",
                         {
                             "product_id": self.product.id,
                             "variant_id": self.variant.id,
@@ -353,7 +353,7 @@ class CartWriteUnitRetryWiringTests(ApiTestCase):
 
     def _add(self, variant, quantity=1):
         return self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {
                 "product_id": self.product.id,
                 "variant_id": variant.id,
@@ -448,7 +448,7 @@ class CartWriteUnitRetryWiringTests(ApiTestCase):
             return real(cart_item)
 
         with mock.patch.object(cart_views, "_delete_cart_line", new=flaky):
-            res = self.client.delete(f"/api/cart/{line.pk}/")
+            res = self.client.delete(f"/api/v1/store/cart/{line.pk}/")
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(len(attempts), 2)
@@ -460,7 +460,7 @@ class CartWriteUnitRetryWiringTests(ApiTestCase):
         flaky, attempts = _deadlocked_once_after_write(cart_views._clear_coupon)
 
         with mock.patch.object(cart_views, "_clear_coupon", new=flaky):
-            res = self.client.delete("/api/cart/coupon/")
+            res = self.client.delete("/api/v1/store/cart/coupon/")
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(len(attempts), 2)
@@ -568,7 +568,7 @@ class RealCartWriteUnitDeadlockTests(TransactionTestCase):
                 client = APIClient()
                 client.force_authenticate(user=self.user)
                 sut_state["response"] = client.patch(
-                    f"/api/cart/{line.pk}/",
+                    f"/api/v1/store/cart/{line.pk}/",
                     {"quantity": 2, "variant_id": self.variant_b.pk},
                     format="json",
                 )
@@ -654,7 +654,7 @@ class RealCartWriteUnitDeadlockTests(TransactionTestCase):
                 client = APIClient()
                 client.force_authenticate(user=self.user)
                 sut_state["response"] = client.post(
-                    "/api/cart/coupon/", {"code": coupon.code}, format="json"
+                    "/api/v1/store/cart/coupon/", {"code": coupon.code}, format="json"
                 )
             except Exception as exc:  # noqa: BLE001 - surfaced by assertions
                 sut_state["error"] = repr(exc)

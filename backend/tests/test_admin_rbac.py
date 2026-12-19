@@ -598,6 +598,6 @@ class AuthHelperTokenBranchTests(ApiTestCase):
         self.make_user("tokenbuyer")
         _, token = self.api_login("tokenbuyer")
         self.client.credentials()
-        self.assertEqual(self.client.get("/api/orders/").status_code, 401)
+        self.assertEqual(self.client.get("/api/v1/store/orders/").status_code, 401)
         self.auth(token)
-        self.assertEqual(self.client.get("/api/orders/").status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/store/orders/").status_code, 200)

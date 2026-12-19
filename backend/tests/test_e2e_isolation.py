@@ -23,7 +23,7 @@ class MultiUserIsolationTests(ApiTestCase):
 
         self.seed_session_cart([(product, 2)], client=self.client_a)
         res = self.client_a.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="isolation-alice-checkout",
@@ -31,18 +31,18 @@ class MultiUserIsolationTests(ApiTestCase):
         self.assertEqual(res.status_code, 201, res.data)
         alice_order_id = res.data["id"]
 
-        res = self.client_b.get("/api/orders/")
+        res = self.client_b.get("/api/v1/store/orders/")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["results"], [])
 
         self.razorpay_mock(order_id="order_SECRET")
         res = self.client_b.post(
-            "/api/orders/payment/", {"order_id": alice_order_id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": alice_order_id}, format="json"
         )
         self.assertEqual(res.status_code, 404, res.data)
 
         res = self.client_b.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": alice_order_id,
                 "razorpay_order_id": "order_SECRET",
@@ -55,16 +55,16 @@ class MultiUserIsolationTests(ApiTestCase):
 
         alice_item = CartItem.objects.get()
         res = self.client_b.patch(
-            f"/api/cart/{alice_item.id}/", {"quantity": 1}, format="json"
+            f"/api/v1/store/cart/{alice_item.id}/", {"quantity": 1}, format="json"
         )
         self.assertEqual(res.status_code, 404, res.data)
-        res = self.client_b.delete(f"/api/cart/{alice_item.id}/")
+        res = self.client_b.delete(f"/api/v1/store/cart/{alice_item.id}/")
         self.assertEqual(res.status_code, 404, res.data)
 
-        res = self.client_b.get("/api/cart/")
+        res = self.client_b.get("/api/v1/store/cart/")
         self.assertEqual(res.data["items"], [])
         res = self.client_b.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="isolation-bob-checkout",
@@ -86,7 +86,7 @@ class ProductLifecycleTests(ApiTestCase):
         self.api_login("staff", client=staff_client)
 
         res = staff_client.post(
-            "/api/products/",
+            "/api/v1/store/products/",
             {
                 "name": "Limited Edition",
                 "description": "Small batch.",
@@ -110,22 +110,22 @@ class ProductLifecycleTests(ApiTestCase):
         self.assertEqual(res.data["items"][0]["price"], "99.00")
 
         res = staff_client.patch(
-            f"/api/products/{slug}/", {"price": "149.00"}, format="json"
+            f"/api/v1/store/products/{slug}/", {"price": "149.00"}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["price"], "149.00")
 
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         self.assertEqual(res.data["results"][0]["items"][0]["price"], "99.00")
 
         # Post-flip the sold line's variant FK is PROTECT: the delete is
         # refused, the product survives, and the snapshot is intact.
-        res = staff_client.delete(f"/api/products/{slug}/")
+        res = staff_client.delete(f"/api/v1/store/products/{slug}/")
         self.assertEqual(res.status_code, 409)
-        res = self.client.get(f"/api/products/{slug}/")
+        res = self.client.get(f"/api/v1/store/products/{slug}/")
         self.assertEqual(res.status_code, 200)
 
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         row = res.data["results"][0]["items"][0]
         self.assertEqual(row["product_name"], "Limited Edition")
         self.assertEqual(row["price"], "99.00")

@@ -18,7 +18,7 @@ from common.testing import ApiTestCase
 from orders.models import Order
 from products.models import StockReservation
 
-CHECKOUT_URL = "/api/orders/checkout/"
+CHECKOUT_URL = "/api/v1/store/orders/checkout/"
 
 
 @tag("orders")

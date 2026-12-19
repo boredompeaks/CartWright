@@ -770,7 +770,7 @@ class PaymentIntentReceiptTests(OrderTestBase):
         order = self.create_order()
 
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
 
         self.assertEqual(res.status_code, 200, res.data)

@@ -162,7 +162,7 @@ class OrderPaymentTrailTests(ApiTestCase):
 
     def _start_payment(self, order_id):
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order_id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order_id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
 
@@ -174,7 +174,9 @@ class OrderPaymentTrailTests(ApiTestCase):
             "order_id": order_id,
         }
         payload.update(overrides)
-        return self.client.post("/api/orders/payment/verify/", payload, format="json")
+        return self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
     def test_order_created_event_names_actor_order_and_total(self):
         order_id = self._checkout()
@@ -369,7 +371,7 @@ class AuthTrailTests(ApiTestCase):
     def test_login_success_and_failure_each_leave_one_event(self):
         self.make_user("buyer")
         res = self.client.post(
-            "/api/accounts/login/",
+            "/api/v1/account/login/",
             {"username": "buyer", "password": "S3cure-Passphrase!"},
             format="json",
         )
@@ -378,13 +380,13 @@ class AuthTrailTests(ApiTestCase):
         self.assertEqual(ok.actor.username, "buyer")
 
         res = self.client.post(
-            "/api/accounts/login/",
+            "/api/v1/account/login/",
             {"username": "buyer", "password": "wrong-pass"},
             format="json",
         )
         self.assertEqual(res.status_code, 401)
         res = self.client.post(
-            "/api/accounts/login/", {"username": "buyer"}, format="json"
+            "/api/v1/account/login/", {"username": "buyer"}, format="json"
         )
         self.assertEqual(res.status_code, 400)
 
@@ -397,7 +399,7 @@ class AuthTrailTests(ApiTestCase):
 
     def test_login_with_unknown_username_records_attempt(self):
         res = self.client.post(
-            "/api/accounts/login/",
+            "/api/v1/account/login/",
             {"username": "ghost", "password": "whatever-1A"},
             format="json",
         )
@@ -427,13 +429,13 @@ class AuthTrailTests(ApiTestCase):
         with self._throttle_auth_at_3_per_min():
             for _ in range(3):
                 res = self.client.post(
-                    "/api/accounts/login/",
+                    "/api/v1/account/login/",
                     {"username": "buyer", "password": "wrong-pass"},
                     format="json",
                 )
                 self.assertEqual(res.status_code, 401)
             res = self.client.post(
-                "/api/accounts/login/",
+                "/api/v1/account/login/",
                 {"username": "buyer", "password": "wrong-pass"},
                 format="json",
             )
@@ -459,7 +461,7 @@ class AuthTrailTests(ApiTestCase):
 
         uid, token = extract_link_params(mail.outbox[0].body, "verify-email")
         res = self.client.post(
-            "/api/accounts/verify-email/",
+            "/api/v1/account/verify-email/",
             {"uid": uid, "token": token},
             format="json",
         )
@@ -474,7 +476,7 @@ class AuthTrailTests(ApiTestCase):
     def test_password_reset_writes_reset_event(self):
         user = self.make_user("resetter")
         res = self.client.post(
-            "/api/accounts/password-reset/",
+            "/api/v1/account/password-reset/",
             {"email": "resetter@example.com"},
             format="json",
         )
@@ -482,7 +484,7 @@ class AuthTrailTests(ApiTestCase):
         self.assertEqual(len(mail.outbox), 1)
         uid, token = extract_link_params(mail.outbox[0].body, "reset-password")
         res = self.client.post(
-            "/api/accounts/password-reset/confirm/",
+            "/api/v1/account/password-reset/confirm/",
             {"uid": uid, "token": token, "password": "N3w-Passphrase!"},
             format="json",
         )

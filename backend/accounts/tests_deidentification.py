@@ -323,8 +323,8 @@ class AccountErasureRouteTests(ApiTestCase):
     task: T-20261119-013
     """
 
-    ERASE = "/api/accounts/account/erase/"
-    EXPORT = "/api/accounts/account/export/"
+    ERASE = "/api/v1/account/account/erase/"
+    EXPORT = "/api/v1/account/account/export/"
 
     _ORDER_FIELDS = {
         "full_name": "Route Probe",

@@ -125,7 +125,7 @@ class AdminOrderLifecycleTests(ApiTestCase):
         self.razorpay_mock(order_id="order_ADMIN")
 
         res = buyer_client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": "order_ADMIN",

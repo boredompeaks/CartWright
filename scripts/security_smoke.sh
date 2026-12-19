@@ -133,13 +133,12 @@ fi
 req POST /api/v1/store/orders/checkout/ "$TMP/g1.json" "Cookie: sessionid=forged-not-a-real-session"
 status_in "F4 sessioned POST without CSRF material refused" "403 401"
 
-for p in /api/v1/admin/orders/ /api/v1/admin/orders/1/ /api/admin/orders/ \
+for p in /api/v1/admin/orders/ /api/v1/admin/orders/1/ \
          /api/v1/admin/audit-log/ /api/v1/admin/health/; do
   req GET "$p"
   status_in "F5 anonymous GET $p gated" "401 403 302"
 done
-for p in /api/v1/admin/orders/1/fulfill/ /api/v1/admin/orders/1/cancel/ \
-         /api/admin/orders/1/refund/; do
+for p in /api/v1/admin/orders/1/fulfill/ /api/v1/admin/orders/1/cancel/; do
   req POST "$p" "$TMP/g1.json"
   status_in "F5 anonymous POST $p gated" "401 403"
 done
@@ -155,7 +154,12 @@ req GET /api/v1/store/products/zz-smoke-absent-two/
 status_in "F5 second nonexistent product 404" "404"
 same_body "F5 nonexistent slugs byte-identical" "$TMP/prod404"
 req GET /api/products/zz-smoke-absent-one/
-same_body "F5 legacy mount byte-identical to v1" "$TMP/prod404"
+status_in "F5 removed legacy mount is the standard 404" "404"
+if grep -q '"code":"not_found"' "$LAST_BODY"; then
+  pass "F5 legacy 404 body is the error envelope"
+else
+  fail "F5 legacy 404 body is not the envelope: $(head -c 160 "$LAST_BODY")"
+fi
 
 printf '%s' '{}' >"$TMP/e.json"
 req POST /api/v1/account/logout/ "$TMP/e.json"

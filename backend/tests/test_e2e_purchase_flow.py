@@ -20,7 +20,7 @@ class FullPurchaseHappyPathTests(ApiTestCase):
         staff_client = self.fresh_client()
         self.api_login("staff", client=staff_client)
         res = staff_client.post(
-            "/api/products/",
+            "/api/v1/store/products/",
             {
                 "name": "Happy Path Eau de Parfum",
                 "description": "End-to-end fragrance.",
@@ -35,11 +35,13 @@ class FullPurchaseHappyPathTests(ApiTestCase):
         product_id = res.data["id"]
         slug = res.data["slug"]
 
-        res = self.client.get(f"/api/products/{slug}/")
+        res = self.client.get(f"/api/v1/store/products/{slug}/")
         self.assertEqual(res.status_code, 200, res.data)
 
         res = self.client.post(
-            "/api/cart/", {"product_id": product_id, "quantity": 2}, format="json"
+            "/api/v1/store/cart/",
+            {"product_id": product_id, "quantity": 2},
+            format="json",
         )
         self.assertEqual(res.status_code, 201, res.data)
 
@@ -53,14 +55,14 @@ class FullPurchaseHappyPathTests(ApiTestCase):
 
         self.razorpay_mock(order_id="order_HAPPY")
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order_id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order_id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["razorpay_order_id"], "order_HAPPY")
         self.assertEqual(res.data["amount"], 90000)
 
         res = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order_id,
                 "razorpay_order_id": "order_HAPPY",
@@ -72,16 +74,16 @@ class FullPurchaseHappyPathTests(ApiTestCase):
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["status"], "confirmed")
 
-        res = self.client.get(f"/api/products/{slug}/")
+        res = self.client.get(f"/api/v1/store/products/{slug}/")
         self.assertEqual(res.data["stock"], 8)
 
         coupon.refresh_from_db()
         self.assertEqual(coupon.used_count, 1)
 
-        res = self.client.get("/api/cart/")
+        res = self.client.get("/api/v1/store/cart/")
         self.assertEqual(res.data["items"], [])
 
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         self.assertEqual([row["id"] for row in res.data["results"]], [order_id])
         self.assertEqual(res.data["results"][0]["status"], "confirmed")
         self.assertEqual(res.data["results"][0]["items"][0]["quantity"], 2)
@@ -94,13 +96,15 @@ class CartPersistenceTests(ApiTestCase):
         self.api_login("buyer")
         product = self.make_product(price="100.00", stock=5)
 
-        res = self.client.get("/api/cart/")
+        res = self.client.get("/api/v1/store/cart/")
         cart_id = res.data["id"]
         self.client.post(
-            "/api/cart/", {"product_id": product.id, "quantity": 3}, format="json"
+            "/api/v1/store/cart/",
+            {"product_id": product.id, "quantity": 3},
+            format="json",
         )
 
-        res = self.client.get("/api/cart/")
+        res = self.client.get("/api/v1/store/cart/")
         self.assertEqual(res.data["id"], cart_id)
         self.assertEqual(res.data["items"][0]["quantity"], 3)
 
@@ -108,9 +112,11 @@ class CartPersistenceTests(ApiTestCase):
         order_id = res.data["id"]
 
         self.razorpay_mock(order_id="order_PERSIST")
-        self.client.post("/api/orders/payment/", {"order_id": order_id}, format="json")
+        self.client.post(
+            "/api/v1/store/orders/payment/", {"order_id": order_id}, format="json"
+        )
         res = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order_id,
                 "razorpay_order_id": "order_PERSIST",
@@ -121,7 +127,7 @@ class CartPersistenceTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 200, res.data)
 
-        res = self.client.get("/api/cart/")
+        res = self.client.get("/api/v1/store/cart/")
         self.assertEqual(res.data["id"], cart_id)
         self.assertEqual(res.data["items"], [])
         product.refresh_from_db()
@@ -132,7 +138,7 @@ class CartPersistenceTests(ApiTestCase):
 class UnverifiedUserChainTests(ApiTestCase):
     def test_unverified_user_cannot_login_but_can_check_out_as_a_guest(self):
         res = self.client.post(
-            "/api/accounts/register/",
+            "/api/v1/account/register/",
             {
                 "username": "ghostbuyer",
                 "email": "ghost@example.com",
@@ -151,7 +157,7 @@ class UnverifiedUserChainTests(ApiTestCase):
         self.seed_session_cart([(product, 1)], client=guest)
 
         res = guest.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="ghost-guest-checkout",
@@ -160,7 +166,7 @@ class UnverifiedUserChainTests(ApiTestCase):
         self.assertEqual(Order.objects.count(), 0)
 
         res = guest.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email="ghost@example.com"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="ghost-guest-checkout",
@@ -173,14 +179,14 @@ class UnverifiedUserChainTests(ApiTestCase):
         self.assertEqual(len(res.data["guest_token"]), 43)
 
         read = guest.get(
-            f"/api/orders/guest/{order.order_number}/",
+            f"/api/v1/store/orders/guest/{order.order_number}/",
             **{TOKEN_HEADER: res.data["guest_token"]},
         )
         self.assertEqual(read.status_code, 200, read.data)
         self.assertEqual(read.data["id"], order.id)
         self.assertNotIn("guest_token", read.data)
 
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         self.assertEqual(res.status_code, 401, res.data)
         self.assertFalse(Order.objects.filter(user__username="ghostbuyer").exists())
 
@@ -193,13 +199,15 @@ class HybridAuthContractTests(ApiTestCase):
 
         cart_client = self.fresh_client()
         cart_client.post(
-            "/api/cart/", {"product_id": product.id, "quantity": 1}, format="json"
+            "/api/v1/store/cart/",
+            {"product_id": product.id, "quantity": 1},
+            format="json",
         )
 
         jwt_client = self.fresh_client()
         self.api_login("buyer", client=jwt_client)
         res = jwt_client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="hybrid-jwt-checkout",
@@ -214,13 +222,15 @@ class HybridAuthContractTests(ApiTestCase):
         product = self.make_product()
         cart_client = self.fresh_client()
         cart_client.post(
-            "/api/cart/", {"product_id": product.id, "quantity": 1}, format="json"
+            "/api/v1/store/cart/",
+            {"product_id": product.id, "quantity": 1},
+            format="json",
         )
 
         jwt_client = self.fresh_client()
         self.api_login("buyer", client=jwt_client)
         res = jwt_client.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/v1/store/orders/checkout/", self.checkout_payload(), format="json"
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("session", str(res.data).lower())

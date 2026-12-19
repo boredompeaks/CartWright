@@ -230,7 +230,7 @@ class ApiTestCase(TestCase):
             self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
 
     def api_login(self, username="buyer", password="S3cure-Passphrase!", client=None):
-        """POST /api/accounts/login/ and attach the returned access token to
+        """POST /api/v1/account/login/ and attach the returned access token to
         the client that performed the login (default: self.client).
 
         SPEC-17-05: the MFA population (superusers, ``staff.manage`` holders
@@ -262,7 +262,7 @@ class ApiTestCase(TestCase):
             device.last_used_counter = counter - 1
             device.save(update_fields=["last_used_counter"])
             payload["totp"] = totp.totp(device.secret, counter * totp.STEP)
-        res = target.post("/api/accounts/login/", payload, format="json")
+        res = target.post("/api/v1/account/login/", payload, format="json")
         token = res.data.get("access") if res.status_code == 200 else None
         if token:
             target.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
@@ -274,7 +274,7 @@ class ApiTestCase(TestCase):
         """Full registration through the API: register -> verify email link."""
         email = email or f"{username}@example.com"
         res = self.client.post(
-            "/api/accounts/register/",
+            "/api/v1/account/register/",
             {"username": username, "email": email, "password": password},
             format="json",
         )
@@ -282,7 +282,7 @@ class ApiTestCase(TestCase):
         self.assertEqual(len(mail.outbox), 1)
         uid, token = extract_link_params(mail.outbox[0].body, "verify-email")
         res = self.client.post(
-            "/api/accounts/verify-email/",
+            "/api/v1/account/verify-email/",
             {"uid": uid, "token": token},
             format="json",
         )
@@ -320,11 +320,11 @@ class ApiTestCase(TestCase):
         Returns the cart representation.
         """
         client = client or self.client
-        res = client.get("/api/cart/")
+        res = client.get("/api/v1/store/cart/")
         self.assertEqual(res.status_code, 200, res.data)
         for product, quantity in items:
             res = client.post(
-                "/api/cart/",
+                "/api/v1/store/cart/",
                 {"product_id": product.id, "quantity": quantity},
                 format="json",
             )
@@ -351,7 +351,7 @@ class ApiTestCase(TestCase):
         client = client or self.client
         key = idempotency_key or f"test-checkout-{uuid4().hex}"
         return client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(**overrides),
             format="json",
             HTTP_IDEMPOTENCY_KEY=key,

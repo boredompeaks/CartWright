@@ -1287,7 +1287,7 @@ class TransportHardeningTests(SimpleTestCase):
         view = SimpleNamespace(throttle_scope="auth")
 
         def probe(throttle, forwarded_for):
-            request = factory.post("/api/accounts/register/")
+            request = factory.post("/api/v1/account/register/")
             request.META["REMOTE_ADDR"] = proxy_ip
             request.META["HTTP_X_FORWARDED_FOR"] = forwarded_for
             request.user = AnonymousUser()
@@ -1360,7 +1360,7 @@ class TransportHardeningTests(SimpleTestCase):
         factory = APIRequestFactory()
 
         def ident(forwarded_for):
-            request = factory.post("/api/orders/apply-coupon/")
+            request = factory.post("/api/v1/store/orders/apply-coupon/")
             request.META["REMOTE_ADDR"] = "10.0.0.5"
             request.META["HTTP_X_FORWARDED_FOR"] = forwarded_for
             request.user = AnonymousUser()

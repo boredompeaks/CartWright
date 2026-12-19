@@ -121,7 +121,7 @@ class SharedThrottleCountTests(SimpleTestCase):
         RedisCache(self.redis_url, {}).clear()
 
     def _anon_request(self):
-        request = APIRequestFactory().post("/api/orders/apply-coupon/")
+        request = APIRequestFactory().post("/api/v1/store/orders/apply-coupon/")
         request.META["REMOTE_ADDR"] = IDENT_IP
         request.user = AnonymousUser()
         return request
@@ -172,7 +172,7 @@ class SharedThrottleCountTests(SimpleTestCase):
             "with mock.patch.object(ScopedRateThrottle, 'THROTTLE_RATES', rates):\n"
             "    throttle = ScopedRateThrottle()\n"
             "    throttle.cache = RedisCache(os.environ['REDIS_URL'], {})\n"
-            "    request = APIRequestFactory().post('/api/orders/apply-coupon/')\n"
+            "    request = APIRequestFactory().post('/api/v1/store/orders/apply-coupon/')\n"
             "    request.META['REMOTE_ADDR'] = os.environ['THROTTLE_PIN_IP']\n"
             "    request.user = AnonymousUser()\n"
             "    view = SimpleNamespace(throttle_scope='coupon')\n"

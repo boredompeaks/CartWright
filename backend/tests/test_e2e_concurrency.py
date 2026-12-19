@@ -65,7 +65,7 @@ class OversellRaceTests(ApiTestCase):
         order_ids = {}
         for name, client in clients.items():
             res = client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 self.checkout_payload(),
                 format="json",
                 HTTP_IDEMPOTENCY_KEY=f"oversell-race-{name}",
@@ -87,12 +87,14 @@ class OversellRaceTests(ApiTestCase):
         ]
         for name, client in clients.items():
             res = client.post(
-                "/api/orders/payment/", {"order_id": order_ids[name]}, format="json"
+                "/api/v1/store/orders/payment/",
+                {"order_id": order_ids[name]},
+                format="json",
             )
             self.assertEqual(res.status_code, 200, res.data)
 
         first = clients["alice"].post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order_ids["alice"],
                 "razorpay_order_id": "order_RACE1",
@@ -104,7 +106,7 @@ class OversellRaceTests(ApiTestCase):
         self.assertEqual(first.status_code, 200, first.data)
 
         second = clients["bob"].post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order_ids["bob"],
                 "razorpay_order_id": "order_RACE2",
@@ -177,7 +179,7 @@ class ReservationRaceTests(TransactionTestCase):
 
     def _checkout(self, client):
         return client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             {
                 "full_name": "Race Buyer",
                 "phone": "9876543210",
@@ -328,7 +330,7 @@ class CaptureCartLockOrderTests(TransactionTestCase):
             try:
                 started.set()
                 result["response"] = client.post(
-                    "/api/orders/payment/verify/",
+                    "/api/v1/store/orders/payment/verify/",
                     {
                         "order_id": self.order.id,
                         "razorpay_order_id": "order_CARTLOCK",
@@ -415,7 +417,7 @@ class CaptureCartLockOrderTests(TransactionTestCase):
             client = APIClient()
             client.force_authenticate(user=self.user)
             res = client.post(
-                "/api/orders/payment/verify/",
+                "/api/v1/store/orders/payment/verify/",
                 {
                     "order_id": self.order.id,
                     "razorpay_order_id": "order_CARTLOCK",
@@ -481,7 +483,7 @@ class CaptureRaceTests(TransactionTestCase):
         cart = Cart.objects.create(user=user)
         CartItem.objects.create(cart=cart, product=product, quantity=1)
         res = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self._checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY=f"capture-race-{username}",
@@ -492,7 +494,7 @@ class CaptureRaceTests(TransactionTestCase):
     @staticmethod
     def _verify(client, order_id, gateway_id):
         return client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order_id,
                 "razorpay_order_id": gateway_id,
@@ -579,7 +581,9 @@ class CaptureRaceTests(TransactionTestCase):
 
             for (client, order_id), gateway_id in zip(buyers, gateway_ids, strict=True):
                 intent = client.post(
-                    "/api/orders/payment/", {"order_id": order_id}, format="json"
+                    "/api/v1/store/orders/payment/",
+                    {"order_id": order_id},
+                    format="json",
                 )
                 self.assertEqual(intent.status_code, 200, intent.data)
                 self.assertEqual(intent.data["razorpay_order_id"], gateway_id)
@@ -658,7 +662,7 @@ class CouponRaceTests(ApiTestCase):
             self.seed_session_cart([(product, 1)], client=clients[name])
 
         first = clients["alice"].post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="ONCE"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="coupon-race-alice",
@@ -667,7 +671,7 @@ class CouponRaceTests(ApiTestCase):
         self.assertEqual(first.data["total_amount"], "100.00")
 
         second = clients["bob"].post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="ONCE"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="coupon-race-bob",
@@ -682,12 +686,14 @@ class CouponRaceTests(ApiTestCase):
         client_mock = self.razorpay_mock()
         client_mock.order.create.return_value = {"id": "order_CPN1"}
         intent = clients["alice"].post(
-            "/api/orders/payment/", {"order_id": first.data["id"]}, format="json"
+            "/api/v1/store/orders/payment/",
+            {"order_id": first.data["id"]},
+            format="json",
         )
         self.assertEqual(intent.status_code, 200, intent.data)
 
         verified = clients["alice"].post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": first.data["id"],
                 "razorpay_order_id": "order_CPN1",
@@ -727,7 +733,7 @@ class PaginationStabilityTests(ApiTestCase):
         page = 1
         pages_walked = 0
         while True:
-            res = self.client.get("/api/products/", {"page": page})
+            res = self.client.get("/api/v1/store/products/", {"page": page})
             self.assertEqual(res.status_code, 200, res.data)
             self.assertTrue(res.data["results"], f"page {page} came back empty")
             all_ids.extend(row["id"] for row in res.data["results"])
@@ -749,7 +755,7 @@ class PaginationStabilityTests(ApiTestCase):
         repeat = []
         page = 1
         while True:
-            res = self.client.get("/api/products/", {"page": page})
+            res = self.client.get("/api/v1/store/products/", {"page": page})
             repeat.extend(row["id"] for row in res.data["results"])
             if not res.data["next_page"]:
                 break

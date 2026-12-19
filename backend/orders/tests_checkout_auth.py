@@ -26,11 +26,11 @@ class AuthenticatedCheckoutE2ETests(ApiTestCase):
     def _login_and_fill_cart(self, quantity=1):
         _, token = self.api_login("buyer")
         self.assertTrue(token)
-        res = self.client.get("/api/cart/")
+        res = self.client.get("/api/v1/store/cart/")
         self.assertEqual(res.status_code, 200, res.data)
         user_cart_id = res.data["id"]
         res = self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": quantity},
             format="json",
         )
@@ -41,7 +41,7 @@ class AuthenticatedCheckoutE2ETests(ApiTestCase):
         user_cart_id = self._login_and_fill_cart(quantity=1)
 
         res = self.client.post(
-            "/api/cart/coupon/", {"code": self.freeship.code}, format="json"
+            "/api/v1/store/cart/coupon/", {"code": self.freeship.code}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
 

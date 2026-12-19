@@ -875,7 +875,7 @@ class WebhookAdapterTests(CacheCleanTestCase):
 
 
 class WebhookEndpointTests(CacheCleanTestCase):
-    URL = "/api/shipping/webhooks/delhivery/"
+    URL = "/api/v1/store/shipping/webhooks/delhivery/"
 
     def setUp(self):
         super().setUp()

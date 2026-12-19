@@ -134,7 +134,7 @@ class ProviderVerifyMismatchTests(OrderTestBase):
         client_mock = self.razorpay_mock(order_id=f"order_CASE{User.objects.count()}")
         order = self.create_order(coupon=coupon)
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
@@ -166,7 +166,9 @@ class ProviderVerifyMismatchTests(OrderTestBase):
         )
 
     def _verify(self, payload):
-        return self.client.post("/api/orders/payment/verify/", payload, format="json")
+        return self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
     def test_mismatch_matrix_refuses_without_writes(self):
         cases = [

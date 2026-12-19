@@ -29,22 +29,25 @@ actions are not JSON endpoints. SPEC-E-02's refund-request approval/refusal
 lives there and is recorded under [Out of scope, by decision](#out-of-scope-by-decision)
 rather than as a table row.
 
-**Versioned mirrors.** Every path below except the provider webhook is served
-on two families from one urlconf object (no view duplication): the legacy
-`/api/...` paths shown in the table, and the §9 family mounts under
-`/api/v1/` — `/api/v1/account/...` (accounts),
+**Versioned surface.** The legacy `/api/...` mount is removed (issue #79
+PR6): every endpoint is served under the §9 family mounts,
+`/api/v1/account/...` (accounts),
 `/api/v1/store/products|cart|orders|shipping/...` (store),
-`/api/v1/admin/...` (admin orders seam). The webhook is the one exception: it
-is called by the provider, so it is mounted only at
-`/api/v1/webhooks/razorpay/` and has no legacy alias. One contract, two
-mounts (one for the webhook); the mirror is noted once here rather than per
-row.
+`/api/v1/admin/...` (admin orders seam) and
+`/api/v1/webhooks/razorpay/` (the provider webhook, which never had a legacy
+alias). The table below names endpoints by their legacy spelling as a stable
+identity; the served path is that prefix under its family (`accounts` →
+`account`, `settings` → `store/config`, `admin` → `admin`, the store apps →
+`store`).
 
-**Deprecation window.** Legacy `/api/...` mounts keep serving until
-2027-06-30, carrying `Deprecation: @1814313600` with
-`Sunset: Wed, 30 Jun 2027 00:00:00 GMT` (and a successor `Link` where mappable);
-`/api/v1/...` responses carry none of these. Dual mounts therefore stay until
-then; migrate callers to the v1 paths before removal.
+**Deprecation signal.** The window closed with the mount's removal: a legacy
+`/api/...` path is unmatched and answers the standard 404 envelope carrying
+`Deprecation: @1814313600`,
+`Sunset: Wed, 30 Jun 2027 00:00:00 GMT` and a successor `Link` where mappable;
+`/api/v1/...` responses carry none of these. Two `/api/...` spellings remain
+deliberately: the already-emailed `/api/products/restock-unsubscribe/` alias
+(exempt from the signal) and the refresh cookie's `Path=/api/`, which covers
+v1 too.
 
 Every JSON error response — row's "Possible errors" cells included — is the
 uniform envelope `{"error", "code", "details"}` (SPEC-9-03; the one shape is

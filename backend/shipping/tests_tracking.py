@@ -48,7 +48,7 @@ from tests.test_superadmin_tier import INVENTORY_CAPABILITIES
 TEST_PASSWORD = "S3cure-Passphrase!"
 
 TRACK = "/api/v1/store/shipping/track/{}/"
-TRACK_LEGACY = "/api/shipping/track/{}/"
+TRACK_LEGACY = "/api/v1/store/shipping/track/{}/"
 CHANGELIST = "/admin/shipping/shipment/"
 TRAIL_CHANGELIST = "/admin/shipping/shipmentevent/"
 
