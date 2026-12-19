@@ -115,15 +115,19 @@ class CatalogueDegradationTests(ApiTestCase):
         """Only Product/ProductVariant writes may bump: a global receiver
         would invalidate on every model write and defeat the cache."""
 
-        def receivers(signal, sender):
+        def receiver_names(signal, sender):
             sync, asynchronous = signal._live_receivers(sender)
-            return list(sync) + list(asynchronous)
+            return {
+                f"{receiver.__module__}.{receiver.__qualname__}"
+                for receiver in list(sync) + list(asynchronous)
+            }
 
+        name = "products.catalogue._bump_version"
         for signal in (post_save, post_delete):
             for sender in (Product, ProductVariant):
                 with self.subTest(signal=signal, sender=sender):
-                    self.assertIn(catalogue._bump_version, receivers(signal, sender))
-            self.assertNotIn(catalogue._bump_version, receivers(signal, User))
+                    self.assertIn(name, receiver_names(signal, sender))
+            self.assertNotIn(name, receiver_names(signal, User))
 
     def test_unrelated_model_writes_do_not_bump_the_version(self):
         version = catalogue.catalogue_version()
