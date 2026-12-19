@@ -16,12 +16,15 @@ import uuid
 from django.conf import settings
 from django.core.cache import cache
 from django.db import InterfaceError, OperationalError
+from django.db.models.signals import post_delete, post_save
 from django.http import JsonResponse
 from rest_framework.response import Response
 
 from common.breaker import HALF_OPEN, CircuitBreaker
 from common.middleware import log_safe
 from common.permissions import user_has_capability
+
+from .models import Product, ProductVariant
 
 logger = logging.getLogger(__name__)
 
@@ -217,10 +220,6 @@ def _degraded_or_shed(request, entry, staff):
 
 def register_cache_invalidation():
     """One version bump per product/variant write; no pattern deletes."""
-    from django.db.models.signals import post_delete, post_save
-
-    from .models import Product, ProductVariant
-
     for model in (Product, ProductVariant):
         for signal_name, signal in (
             ("post_save", post_save),

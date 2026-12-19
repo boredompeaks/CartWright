@@ -1,5 +1,7 @@
 """Catalogue read degradation: versioned cache, breaker and goodput counters."""
 
+import random
+import threading
 import time
 from unittest import mock
 
@@ -126,6 +128,51 @@ class CatalogueDegradationTests(ApiTestCase):
             self.assertEqual(catalogue.breaker.state(), "half-open")
             self.assertTrue(catalogue.breaker.allow())
             self.assertFalse(catalogue.breaker.allow())
+
+    def test_concurrent_callers_claim_exactly_one_probe(self):
+        for _ in range(5):
+            catalogue.breaker.record_failure()
+        claims = []
+        barrier = threading.Barrier(8)
+
+        def claim():
+            barrier.wait()
+            claims.append(catalogue.breaker.allow())
+
+        with mock.patch.object(
+            catalogue.breaker, "_clock", return_value=time.time() + 31
+        ):
+            threads = [threading.Thread(target=claim) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(claims.count(True), 1)
+        self.assertEqual(claims.count(False), 7)
+
+    def test_breaker_invariants_over_random_sequences(self):
+        rng = random.Random(20261219)
+        now = [time.time()]
+        with mock.patch.object(catalogue.breaker, "_clock", side_effect=lambda: now[0]):
+            for _ in range(300):
+                now[0] += rng.choice([0, 0.5, 5, 30])
+                action = rng.choice(["fail", "success", "allow"])
+                if action == "fail":
+                    catalogue.breaker.record_failure()
+                elif action == "success":
+                    catalogue.breaker.record_success()
+                else:
+                    catalogue.breaker.allow()
+                state = catalogue.breaker.state()
+                self.assertIn(state, ("closed", "open", "half-open"))
+                # The window never exceeds the threshold, and an open breaker
+                # never admits.
+                self.assertLessEqual(
+                    catalogue.breaker.failure_count(),
+                    catalogue.breaker.threshold,
+                )
+                if state == "open":
+                    self.assertFalse(catalogue.breaker.allow())
 
     def test_probe_is_released_when_the_build_raises(self):
         self._open_breaker(serves_stale=False)
