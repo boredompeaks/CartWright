@@ -7,17 +7,19 @@ import {
   useEffect,
   useState,
 } from "react";
-import { apiFetch, isOverload } from "./api";
+import { apiFetch, ApiError, isOverload } from "./api";
 import { clearGuestToken } from "./guest-token";
 import { buildLoginBody, loginEndpoint, type LoginSurface } from "./mfa";
 import { forgetShipping } from "./shipping-store";
 import {
   clearTokens,
   decodeJwtUserId,
+  getAccessToken,
   hasSessionHint,
   refreshAccessToken,
   refreshRetryAfterMs,
   setTokens,
+  subscribeSession,
 } from "./tokens";
 
 export type AuthStatus = "loading" | "authenticated" | "anonymous";
@@ -76,6 +78,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  // The boot probe may give up while the cookie is still valid; a later
+  // silent refresh (apiFetch's 401 retry) restores the token store only, so
+  // mirror it here or the order views stay walled behind a stale
+  // "anonymous" (PR364-r6).
+  useEffect(
+    () =>
+      subscribeSession(() => {
+        const access = getAccessToken();
+        if (access) {
+          setUserId(decodeJwtUserId(access));
+          setStatus("authenticated");
+        } else {
+          setUserId(null);
+          setStatus("anonymous");
+        }
+      }),
+    [],
+  );
+
   const login = useCallback(
     async (
       surface: LoginSurface,
@@ -125,8 +146,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             );
           });
         }
-        if (isOverload(err)) return false;
-        return finish();
+        // Only a definitive rejection proves the HttpOnly cookie is gone; a
+        // network error or 5xx/429 leaves it valid, so keep the local session
+        // and report failure instead of half-logging-out (PR364-r6).
+        if (err instanceof ApiError && err.status === 401) return finish();
+        return false;
       });
     return attempt(1);
   }, []);

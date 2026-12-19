@@ -1448,6 +1448,40 @@ ADMISSION_QUEUE_DECAY = _env_float("ADMISSION_QUEUE_DECAY", 0.5)
 ADMISSION_WAIT_MS = _env_int("ADMISSION_WAIT_MS", 50)
 ADMISSION_PROTECTED_WAIT_MS = _env_int("ADMISSION_PROTECTED_WAIT_MS", 100)
 ADMISSION_MAX_WAITERS = _env_int("ADMISSION_MAX_WAITERS", max(2, GUNICORN_THREADS))
+
+
+def _admission_class_limits():
+    """Shipped per-class budgets with ADMISSION_CLASS_LIMITS JSON on top.
+
+    Every shed-able class is bounded so one burst cannot hold the whole
+    ordinary pool; the staff detail keeps its single slot.
+    """
+    limits = {
+        "catalogue_search": 1,
+        "catalogue_list": 2,
+        "cart": 2,
+        "auth": 2,
+        "admin": 1,
+        "default": 2,
+        "health_detail": 1,
+    }
+    for cls, raw in _env_json_dict("ADMISSION_CLASS_LIMITS").items():
+        try:
+            limit = int(raw)
+        except (TypeError, ValueError):
+            limit = 0
+        if limit < 1:
+            logging.getLogger(__name__).warning(
+                "Ignoring ADMISSION_CLASS_LIMITS[%s]=%r; budgets are positive ints",
+                cls,
+                raw,
+            )
+            continue
+        limits[cls] = limit
+    return limits
+
+
+ADMISSION_CLASS_LIMITS = _admission_class_limits()
 ADMISSION_RETRY_AFTER_SECONDS = max(1, _env_int("ADMISSION_RETRY_AFTER_SECONDS", 2))
 # A money lease returns its slot after this hold, so one stuck payment cannot
 # pin capacity forever. The request itself keeps running (Python threads cannot

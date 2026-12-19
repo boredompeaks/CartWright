@@ -11,6 +11,20 @@ const SESSION_HINT_KEY = "aurel.session";
 let accessToken: string | null = null;
 let refreshInFlight: Promise<RefreshResult> | null = null;
 let retryAfterMs = 0;
+const sessionListeners = new Set<() => void>();
+
+/** Observe access-token changes so the auth provider cannot show a stale
+ * identity after a silent refresh (PR364-r6). */
+export function subscribeSession(listener: () => void): () => void {
+  sessionListeners.add(listener);
+  return () => {
+    sessionListeners.delete(listener);
+  };
+}
+
+function notifySession(): void {
+  for (const listener of sessionListeners) listener();
+}
 
 export type RefreshResult = {
   /** The new access token, or null when the refresh did not succeed. */
@@ -30,6 +44,7 @@ export function getAccessToken(): string | null {
 export function setTokens(access: string): void {
   accessToken = access;
   markSession();
+  notifySession();
 }
 
 export function clearTokens(): void {
@@ -39,6 +54,7 @@ export function clearTokens(): void {
   } catch {
     // ignore
   }
+  notifySession();
 }
 
 /** Non-secret hint that the backend may have set a refresh cookie. */
@@ -113,6 +129,7 @@ async function doRefresh(): Promise<RefreshResult> {
     if (!data.access) return { access: null, retryable: true };
     accessToken = data.access;
     markSession();
+    notifySession();
     return { access: data.access, retryable: false };
   } catch {
     // Network failure: keep the session for the next attempt.

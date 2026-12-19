@@ -608,6 +608,7 @@ def get_admission_controller():
                 _controller = AdmissionController(
                     global_limit=settings.ADMISSION_INITIAL_SLOTS,
                     reserved=settings.ADMISSION_RESERVED_SLOTS,
+                    class_limits=settings.ADMISSION_CLASS_LIMITS,
                     wait_seconds=settings.ADMISSION_WAIT_MS / 1000,
                     protected_wait_seconds=settings.ADMISSION_PROTECTED_WAIT_MS / 1000,
                     # PR364-r2: the thread bound only guards the live gate.

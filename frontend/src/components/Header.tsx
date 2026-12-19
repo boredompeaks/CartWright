@@ -32,9 +32,23 @@ export default function Header() {
   const { status, logout } = useAuth();
   const [menuOpen, setMenuOpen] = useState(false);
   const [scrolled, setScrolled] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
 
   const { data: cart } = useCart();
   const count = cartCount(cart);
+
+  // The server session survives a shed sign-out, so keep the button usable
+  // and say so instead of dismissing the action as done (PR364-r6).
+  const signOut = async () => {
+    setSigningOut(true);
+    setSignOutError(null);
+    const signedOut = await logout();
+    setSigningOut(false);
+    if (!signedOut) {
+      setSignOutError("Still signed in - sign-out failed. Please retry.");
+    }
+  };
 
   // Close the overlay on any navigation.
   useEffect(() => {
@@ -120,11 +134,17 @@ export default function Header() {
                 </Link>
                 <button
                   type="button"
-                  onClick={logout}
-                  className="hidden sm:inline-flex min-h-11 items-center text-ink-secondary transition-colors hover:text-bronze"
+                  disabled={signingOut}
+                  onClick={signOut}
+                  className="hidden sm:inline-flex min-h-11 items-center text-ink-secondary transition-colors hover:text-bronze disabled:opacity-60"
                 >
-                  Sign out
+                  {signingOut ? "Signing out…" : "Sign out"}
                 </button>
+                {signOutError && (
+                  <p role="alert" className="text-danger">
+                    {signOutError}
+                  </p>
+                )}
               </>
             ) : status === "anonymous" ? (
               <Link

@@ -1621,11 +1621,13 @@ class SettingsWiringTests(SimpleTestCase):
         ADMISSION_EWMA_ALPHA=0.25,
         ADMISSION_QUEUE_DECAY=0.25,
         ADMISSION_MAX_WAITERS=3,
+        ADMISSION_CLASS_LIMITS={AUTH: 2, CART: 1},
     )
     def test_process_gate_reads_the_settings_budgets(self):
         reset_admission_controller()
         try:
             controller = get_admission_controller()
+            self.assertEqual(controller.class_limits, {AUTH: 2, CART: 1})
             self.assertEqual(controller.global_limit, 5)
             self.assertEqual(controller.minimum, 3)
             self.assertEqual(controller.maximum, 7)
@@ -1643,6 +1645,29 @@ class SettingsWiringTests(SimpleTestCase):
             self.assertEqual(controller.money_hold_seconds, 1.234)
         finally:
             reset_admission_controller()
+
+    def test_the_shipped_gate_budgets_every_shedable_class(self):
+        # A login burst must not hold every ordinary slot: the shipped gate
+        # caps each non-protected class and keeps the staff detail to its one
+        # slot (PR364-r6).
+        reset_admission_controller()
+        try:
+            limits = get_admission_controller().class_limits
+        finally:
+            reset_admission_controller()
+        self.assertEqual(
+            limits,
+            {
+                "catalogue_search": 1,
+                "catalogue_list": 2,
+                "cart": 2,
+                "auth": 2,
+                "admin": 1,
+                "default": 2,
+                "health_detail": 1,
+            },
+        )
+        self.assertEqual(set(limits), set(CLASSES) - PROTECTED_CLASSES)
 
     @override_settings(
         ADMISSION_ENABLED=False,

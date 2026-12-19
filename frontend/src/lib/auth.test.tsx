@@ -115,3 +115,24 @@ describe("logout outcome (PR364-r5)", () => {
     expect(captured.status).toBe("anonymous");
   });
 });
+
+describe("logout only finishes on a definitive rejection (PR364-r6)", () => {
+  it.each([
+    ["a server error", new ApiError(500, "Server error")],
+    ["a bad gateway", new ApiError(502, "Bad gateway")],
+    ["a rate limit", new ApiError(429, "Too many requests")],
+    ["a network failure", new TypeError("Failed to fetch")],
+  ])("keeps the session and reports failure on %s", async (_label, err) => {
+    mocks.apiFetch.mockRejectedValue(err);
+
+    let result: boolean | undefined;
+    await act(async () => {
+      result = await captured.logout();
+    });
+
+    expect(result).toBe(false);
+    expect(tokens.getAccessToken()).toBe(BOOT_TOKEN);
+    expect(tokens.hasSessionHint()).toBe(true);
+    expect(captured.status).toBe("authenticated");
+  });
+});
