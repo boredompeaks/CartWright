@@ -1140,7 +1140,7 @@ paths:
                     additionalProperties:
                       oneOf:
                       - type: boolean
-                      - type: integer
+                      - type: number
                       - type: string
                   pending_orders:
                     type: integer
@@ -3500,6 +3500,7 @@ components:
         id:
           type: integer
           readOnly: true
+          nullable: true
         items:
           type: array
           items:
@@ -3513,10 +3514,12 @@ components:
           type: string
           format: date-time
           readOnly: true
+          nullable: true
         updated_at:
           type: string
           format: date-time
           readOnly: true
+          nullable: true
       required:
       - coupon_code
       - created_at

@@ -52,6 +52,7 @@ from .provider import (
     get_provider_adapter,
     list_payments_for_order,
 )
+from .recorded_refunds import _store_money
 from .state import (
     CAPTURED_SALE_PAYMENT_STATUSES,
     PAYMENT_CAPTURED,
@@ -699,8 +700,6 @@ def _recorded_refund_minor(order, gateway_payment_id):
     amount the ledger cannot store): the gateway figure is then unprovable and
     the caller must fail closed rather than expose a balance it cannot back.
     """
-    from .recorded_refunds import _store_money
-
     seen = {}
     events = PaymentEvent.objects.filter(
         event_type__in=WEBHOOK_REFUND_EVENTS,

@@ -1465,8 +1465,7 @@ class VerifyPaymentTests(OrderTestBase):
     def test_verify_sweeps_a_legacy_session_cart_with_no_order_link(self):
         """Orders minted before Cart.order existed have no link, so the browser verify's own session sweep is the only clear those legacy rows get."""
         self.auth(None)
-        self.client.get("/api/v1/store/cart/")
-        legacy = self.current_cart()
+        legacy = Cart.objects.create(session_id=self.client.session.session_key)
         CartItem.objects.create(cart=legacy, product=self.product, quantity=2)
         self.auth(self.token)
 
@@ -1481,8 +1480,8 @@ class VerifyPaymentTests(OrderTestBase):
     def test_verify_succeeds_when_the_session_has_no_cart_row(self):
         """The legacy sweep is best-effort: a browser with a session cookie but no cart row must not turn a successful capture into an error."""
         self.auth(None)
-        self.client.get("/api/v1/store/cart/")
-        self.current_cart().delete()
+        # A session cookie with no cart row behind it.
+        self.assertTrue(self.client.session.session_key)
         self.auth(self.token)
 
         _client_mock, order, payload = self._prepare_paid_setup()

@@ -1202,7 +1202,7 @@ class S12UndefinedStateTests(SimpleTestCase):
         )
         self.assertEqual(
             schema["properties"]["checks"]["additionalProperties"],
-            {"oneOf": [{"type": "boolean"}, {"type": "integer"}, {"type": "string"}]},
+            {"oneOf": [{"type": "boolean"}, {"type": "number"}, {"type": "string"}]},
         )
         self.assertEqual(
             schema["properties"]["pending_orders"],

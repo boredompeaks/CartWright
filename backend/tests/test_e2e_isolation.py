@@ -2,7 +2,7 @@ from decimal import Decimal
 
 from django.test import tag
 
-from cart.models import CartItem
+from cart.models import Cart, CartItem
 from common.testing import ApiTestCase
 from orders.models import Order
 from products.models import Product
@@ -61,6 +61,7 @@ class MultiUserIsolationTests(ApiTestCase):
         res = self.client_b.delete(f"/api/v1/store/cart/{alice_item.id}/")
         self.assertEqual(res.status_code, 404, res.data)
 
+        Cart.objects.get_or_create(user=self.b)
         res = self.client_b.get("/api/v1/store/cart/")
         self.assertEqual(res.data["items"], [])
         res = self.client_b.post(

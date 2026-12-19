@@ -1057,6 +1057,27 @@ PAYMENT_FAILURE_SPIKE_WINDOW_SECONDS = _env_int(
 # artifact).
 PRODUCTS_PAGE_SIZE = _env_int("PRODUCTS_PAGE_SIZE", 12)
 
+# Catalogue read degradation (backpressure slice 4): a short versioned cache
+# and a breaker over the expensive catalogue GET. Entries stay readable for the
+# stale window, so an open breaker answers from cache instead of 503. The
+# defaults are the design's measured values and stay env-tunable for bench runs.
+# A fresh window of 0 is meaningful (every entry rebuilds, still served stale);
+# a stale window of 0 would disable the degradation answer itself, so it is
+# refused.
+CATALOGUE_CACHE_SECONDS = _env_int("CATALOGUE_CACHE_SECONDS", 10)
+CATALOGUE_STALE_SECONDS = _env_positive_int("CATALOGUE_STALE_SECONDS", 60)
+CATALOGUE_BREAKER_WINDOW_SECONDS = _env_positive_int(
+    "CATALOGUE_BREAKER_WINDOW_SECONDS", 30
+)
+CATALOGUE_BREAKER_FAILURES = _env_positive_int("CATALOGUE_BREAKER_FAILURES", 5)
+CATALOGUE_BREAKER_OPEN_SECONDS = _env_positive_int("CATALOGUE_BREAKER_OPEN_SECONDS", 30)
+CATALOGUE_RETRY_AFTER_SECONDS = _env_positive_int("CATALOGUE_RETRY_AFTER_SECONDS", 5)
+# Per-class budget for one catalogue GET (design 2.1): list 800 ms, search
+# 1200 ms, facets 1500 ms. A build slower than its budget is a breaker failure.
+CATALOGUE_LIST_DEADLINE_MS = _env_positive_int("CATALOGUE_LIST_DEADLINE_MS", 800)
+CATALOGUE_SEARCH_DEADLINE_MS = _env_positive_int("CATALOGUE_SEARCH_DEADLINE_MS", 1200)
+CATALOGUE_FACETS_DEADLINE_MS = _env_positive_int("CATALOGUE_FACETS_DEADLINE_MS", 1500)
+
 # Duplicate checkout submissions collapse onto the still-payable pending order
 # with the identical payload inside this window.
 CHECKOUT_DEDUP_WINDOW_SECONDS = _env_int("CHECKOUT_DEDUP_WINDOW_SECONDS", 300)
