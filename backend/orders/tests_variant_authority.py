@@ -83,7 +83,7 @@ class VariantPricedCheckoutTests(ApiTestCase):
         )
 
     def _add_to_cart(self, variant, quantity=1):
-        self.client.get("/api/v1/store/cart/")
+        self.seed_session_cart([])
         return self.client.post(
             "/api/v1/store/cart/",
             {
@@ -184,7 +184,7 @@ class CartVariantGateTests(ApiTestCase):
             price="20.00",
             stock=1,
         )
-        self.client.get("/api/v1/store/cart/")
+        self.seed_session_cart([])
 
     def test_add_gates_on_named_variant_not_aggregate(self):
         res = self.client.post(
@@ -301,7 +301,7 @@ class MixedCartShapeTests(ApiTestCase):
         )
 
     def _account_cart(self):
-        self.client.get("/api/v1/store/cart/")
+        self.seed_session_cart([])
         return Cart.objects.get(user__username="buyer")
 
     def test_cross_product_zero_variant_and_variant_lines_checkout_together(self):
@@ -453,7 +453,7 @@ class SafetyStockAggregateTests(ApiTestCase):
         Product.objects.filter(pk=self.product.pk).update(safety_stock=5)
 
     def _checkout_variant(self, variant, quantity):
-        self.client.get("/api/v1/store/cart/")
+        self.seed_session_cart([])
         cart = Cart.objects.get(user__username="buyer")
         cart.items.all().delete()
         CartItem.objects.create(
@@ -1247,7 +1247,7 @@ class MutationPinRound2Tests(ApiTestCase):
         )
         self.make_user("buyer")
         self.api_login("buyer")
-        self.client.get("/api/v1/store/cart/")
+        self.seed_session_cart([])
         cart = Cart.objects.get(user__username="buyer")
         CartItem.objects.create(cart=cart, product=bare, quantity=1)
         placed = self.checkout()
@@ -1529,7 +1529,7 @@ class CartReaddPinTests(ApiTestCase):
             price="20.00",
             stock=2,
         )
-        self.client.get("/api/v1/store/cart/")
+        self.seed_session_cart([])
         self.cart = Cart.objects.get(user__username="buyer")
 
     def _post(self, quantity, variant_id_marker="omit"):
@@ -1853,7 +1853,7 @@ class DevinFixPinTests(ApiTestCase):
         sibling = self.make_variant(
             product=product, name="Cheap", price="30.00", stock=5, is_active=False
         )
-        self.client.get("/api/v1/store/cart/")
+        self.seed_session_cart([])
         cart = Cart.objects.get(user__username="buyer")
         CartItem.objects.create(cart=cart, product=product, quantity=1)
         original = checkout_views._public_unit_price
@@ -1970,7 +1970,7 @@ class DevinFixPinTests(ApiTestCase):
         )
         self.make_user("cart-keeper")
         self.api_login("cart-keeper")
-        self.client.get("/api/v1/store/cart/")
+        self.seed_session_cart([])
         cart = Cart.objects.get(user__username="cart-keeper")
         CartItem.objects.create(
             cart=cart, product=product, variant=variant_b, quantity=1

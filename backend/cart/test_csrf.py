@@ -36,7 +36,7 @@ class GuestCartCSRFEnforcementTests(ApiTestCase):
         self.assertEqual(res.status_code, 200, res.data)
         self.token = csrf_token(self.client)
 
-    def test_add_with_session_cookie_and_no_token_is_403(self):
+    def test_add_with_csrf_cookie_and_no_token_is_403(self):
         res = self.client.post(
             "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": 1},

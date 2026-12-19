@@ -71,8 +71,7 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
             category="Floral",
         )
 
-        self.client.get("/api/v1/store/cart/")
-        cart = Cart.objects.get()
+        cart = Cart.objects.create(session_id=self.client.session.session_key)
         cart.coupon = Coupon.objects.create(
             code="BUDGET10",
             discount_type="percentage",
@@ -130,7 +129,7 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
         self.assertEqual(res.content, JSONRenderer().render(legacy))
 
     def test_empty_cart_get_stays_within_query_budget(self):
-        self.client.get("/api/v1/store/cart/")
+        Cart.objects.create(session_id=self.client.session.session_key)
 
         with self.assertNumQueries(3):
             res = self.client.get("/api/v1/store/cart/")
@@ -139,8 +138,7 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
         self.assertEqual(res.data["items"], [])
 
     def test_interleaved_cart_item_order_and_bytes_match_legacy(self):
-        self.client.get("/api/v1/store/cart/")
-        cart = Cart.objects.get()
+        cart = Cart.objects.create(session_id=self.client.session.session_key)
         a = self.make_product(name="A", stock=5)
         # Sorts after "Default" so the legacy per-product query and the
         # prefetch agree on variant order; only the line order is under test.
@@ -173,8 +171,7 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
         keeps its id position. That is the one intentional difference from the
         old heap order; every cart without a relocated row stays byte-identical.
         """
-        self.client.get("/api/v1/store/cart/")
-        cart = Cart.objects.get()
+        cart = Cart.objects.create(session_id=self.client.session.session_key)
         # One variant only: the product's nested variant list is not under test
         # here, and two variants can reorder between the prefetch and the
         # legacy per-product query.
@@ -209,8 +206,7 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
         self.assertEqual(res.content, JSONRenderer().render(legacy))
 
     def test_serializing_a_concurrently_deleted_cart_does_not_raise(self):
-        self.client.get("/api/v1/store/cart/")
-        cart = Cart.objects.get()
+        cart = Cart.objects.create(session_id=self.client.session.session_key)
         Cart.objects.filter(pk=cart.pk).delete()
 
         self.assertIsNotNone(serialize_cart, "serialize_cart is missing")
