@@ -1669,6 +1669,61 @@ class SettingsWiringTests(SimpleTestCase):
         )
         self.assertEqual(set(limits), set(CLASSES) - PROTECTED_CLASSES)
 
+    def test_class_limit_overrides_are_validated_not_coerced(self):
+        shipped = config_settings.ADMISSION_CLASS_LIMITS
+
+        def parsed(raw, warns=True):
+            with mock.patch.dict(
+                os.environ, {"ADMISSION_CLASS_LIMITS": json.dumps(raw)}
+            ):
+                if warns:
+                    with self.assertLogs("config.settings", level="WARNING"):
+                        return config_settings._admission_class_limits()
+                return config_settings._admission_class_limits()
+
+        # A JSON bool is not a budget: True must not become 1.
+        self.assertEqual(parsed({"catalogue_list": True})["catalogue_list"], 2)
+        # A non-integral number is not truncated into one.
+        self.assertEqual(parsed({"catalogue_search": 2.9})["catalogue_search"], 1)
+        # A string number is not parsed into one.
+        self.assertEqual(parsed({"cart": "3"})["cart"], 2)
+        # Unknown keys never enter the controller map.
+        self.assertNotIn("nonsense", parsed({"nonsense": 3}))
+        # A huge budget is clamped to the adaptive ceiling, not kept verbatim.
+        self.assertEqual(
+            parsed({"auth": 10**9})["auth"], config_settings.ADMISSION_MAX_SLOTS
+        )
+        # A valid override still applies.
+        self.assertEqual(parsed({"cart": 1}, warns=False)["cart"], 1)
+        self.assertEqual(shipped["cart"], 2)
+
+    @override_settings(
+        ADMISSION_ENABLED=True,
+        GUNICORN_THREADS=10,
+        ADMISSION_MIN_SLOTS=2,
+        ADMISSION_MAX_SLOTS=3,
+        ADMISSION_INITIAL_SLOTS=3,
+        ADMISSION_RESERVED_SLOTS=1,
+        ADMISSION_MAX_WAITERS=0,
+    )
+    def test_a_zero_waiter_budget_reaches_the_process_gate(self):
+        # PR364-r7 thread: ADMISSION_MAX_WAITERS=0 must mean no parking, not
+        # the controller default.
+        reset_admission_controller()
+        try:
+            controller = get_admission_controller()
+            self.assertEqual(controller.max_waiters, 0)
+            held = []
+            while permit := controller.acquire(MONEY):
+                held.append(permit)
+            started = time.monotonic()
+            self.assertFalse(controller.acquire(MONEY))
+            self.assertLess(time.monotonic() - started, 0.05)
+            for permit in held:
+                controller.release(permit)
+        finally:
+            reset_admission_controller()
+
     @override_settings(
         ADMISSION_ENABLED=False,
         GUNICORN_THREADS=8,

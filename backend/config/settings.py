@@ -1454,7 +1454,10 @@ def _admission_class_limits():
     """Shipped per-class budgets with ADMISSION_CLASS_LIMITS JSON on top.
 
     Every shed-able class is bounded so one burst cannot hold the whole
-    ordinary pool; the staff detail keeps its single slot.
+    ordinary pool; the staff detail keeps its single slot. An override is
+    validated, not coerced: a typo or a JSON bool must not silently become a
+    budget, and a budget above the adaptive ceiling is clamped because the
+    global cap already bounds every class at grant time.
     """
     limits = {
         "catalogue_search": 1,
@@ -1466,18 +1469,30 @@ def _admission_class_limits():
         "health_detail": 1,
     }
     for cls, raw in _env_json_dict("ADMISSION_CLASS_LIMITS").items():
-        try:
-            limit = int(raw)
-        except (TypeError, ValueError):
-            limit = 0
-        if limit < 1:
+        if cls not in limits:
+            logging.getLogger(__name__).warning(
+                "Ignoring unknown ADMISSION_CLASS_LIMITS[%s]=%r; classes are %s",
+                cls,
+                raw,
+                ", ".join(sorted(limits)),
+            )
+            continue
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
             logging.getLogger(__name__).warning(
                 "Ignoring ADMISSION_CLASS_LIMITS[%s]=%r; budgets are positive ints",
                 cls,
                 raw,
             )
             continue
-        limits[cls] = limit
+        if raw > ADMISSION_MAX_SLOTS:
+            logging.getLogger(__name__).warning(
+                "Clamping ADMISSION_CLASS_LIMITS[%s]=%r to ADMISSION_MAX_SLOTS=%s",
+                cls,
+                raw,
+                ADMISSION_MAX_SLOTS,
+            )
+            raw = ADMISSION_MAX_SLOTS
+        limits[cls] = raw
     return limits
 
 

@@ -82,7 +82,9 @@ explicitly setting `ADMISSION_ENABLED=true` there is refused at boot. A money
 request holds a slot for at most `ADMISSION_MONEY_HOLD_MS`; the lease then
 returns the slot even if the request is stuck. Per-class shares of the
 ordinary pool are bounded as well (`ADMISSION_CLASS_LIMITS`, a JSON object
-merged over the shipped budgets), so one class's burst cannot hold every
+merged over the shipped budgets: positive integers only, anything else is
+ignored with a warning, and a budget above the adaptive ceiling is clamped),
+so one class's burst cannot hold every
 ordinary slot and the staff health detail keeps one slot of its own.
 
 ### Why 2 x 4, and the connection arithmetic
