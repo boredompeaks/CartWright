@@ -1550,7 +1550,8 @@ class SettingsWiringTests(SimpleTestCase):
 
     @override_settings(
         ADMISSION_ENABLED=True,
-        GUNICORN_THREADS=8,
+        GUNICORN_THREADS=10,
+        ADMISSION_MONEY_HOLD_MS=1234,
         ADMISSION_MIN_SLOTS=3,
         ADMISSION_MAX_SLOTS=7,
         ADMISSION_INITIAL_SLOTS=5,
@@ -1578,8 +1579,22 @@ class SettingsWiringTests(SimpleTestCase):
             self.assertEqual(controller.decrease_factor, 0.5)
             self.assertEqual(controller.adjust_every, 7)
             self.assertEqual(controller.ewma_alpha, 0.25)
-            self.assertEqual(controller.thread_limit, 8)
-            self.assertEqual(controller.money_hold_seconds, 30.0)
+            self.assertEqual(controller.thread_limit, 10)
+            self.assertEqual(controller.money_hold_seconds, 1.234)
+        finally:
+            reset_admission_controller()
+
+    @override_settings(
+        ADMISSION_ENABLED=False,
+        GUNICORN_THREADS=8,
+        ADMISSION_MIN_SLOTS=2,
+        ADMISSION_MAX_SLOTS=6,
+        ADMISSION_INITIAL_SLOTS=4,
+    )
+    def test_a_disabled_process_gate_has_no_thread_limit(self):
+        reset_admission_controller()
+        try:
+            self.assertIsNone(get_admission_controller().thread_limit)
         finally:
             reset_admission_controller()
 
@@ -1611,6 +1626,64 @@ class SettingsWiringTests(SimpleTestCase):
             self.assertEqual(admission_snapshot()["inflight"], 0)
         finally:
             reset_admission_controller()
+
+
+class FinalPinTests(SimpleTestCase):
+    def test_snapshot_rounds_to_three_places(self):
+        controller = AdmissionController(global_limit=2, maximum=8, adjust_every=100)
+        permit = controller.acquire(CART)
+        controller.release(permit, 0.00123456)
+        self.assertEqual(controller.snapshot()["latency_ms"], 1.235)
+        self.assertEqual(controller.snapshot()["p99_ms"], 1.235)
+        self.assertEqual(AdmissionController(global_limit=2).snapshot()["p99_ms"], 0.0)
+
+    def test_queue_delay_rounds_to_three_places(self):
+        controller = AdmissionController(
+            global_limit=4, reserved=0, minimum=1, maximum=8
+        )
+        waiter = admission_module._Waiter(
+            ADMIN, CLASS_RANKS[ADMIN], 1, enqueued_at=0.99876544
+        )
+        controller._waiters = [waiter]
+        with mock.patch.object(admission_module.time, "monotonic", return_value=1.0):
+            with controller._lock:
+                controller._grant_waiters_locked()
+        self.assertEqual(controller.snapshot()["queue_delay_ms"], 1.235)
+
+    def test_each_adjustment_is_counted(self):
+        controller = AdmissionController(
+            global_limit=4, minimum=2, maximum=8, adjust_every=1
+        )
+        for _ in range(2):
+            permit = controller.acquire(CART)
+            controller.release(permit, 0.001)
+        self.assertEqual(controller.snapshot()["adjustments"], 2)
+
+    def test_a_released_permit_cannot_be_released_twice(self):
+        controller = AdmissionController(global_limit=2)
+        permit = controller.acquire(CART)
+        controller.release(permit)
+        with self.assertRaisesRegex(
+            AdmissionRejected, r"\Arelease without a permit: cart\Z"
+        ):
+            controller.release(permit)
+
+    def test_the_middleware_reports_its_request_latency(self):
+        controller = AdmissionController(
+            global_limit=4, minimum=2, maximum=8, adjust_every=100
+        )
+
+        def slow_view(request):
+            time.sleep(0.02)
+            return HttpResponse("ok")
+
+        middleware = AdmissionControlMiddleware(slow_view, controller=controller)
+        self.assertEqual(
+            middleware(request_for("/api/v1/store/products/")).status_code, 200
+        )
+        latency = controller.snapshot()["latency_ms"]
+        self.assertGreaterEqual(latency, 10)
+        self.assertLess(latency, 500)
 
 
 class ControllerDefaultsTests(SimpleTestCase):
@@ -1834,9 +1907,10 @@ class MoneyLeaseTests(SimpleTestCase):
         self.assertEqual(snapshot["expired"], 2)
         self.assertEqual(snapshot["by_class"][MONEY], 0)
         self.assertEqual(len(captured.output), 2)
-        self.assertIn(
-            "admission_lease_expired class=money hold_seconds=0.05",
+        self.assertEqual(
             captured.output[0],
+            "WARNING:common.admission:admission_lease_expired "
+            "class=money hold_seconds=0.05",
         )
         for permit in (ordinary, first, second):
             controller.release(permit)
@@ -1934,7 +2008,8 @@ class QueuePolicyTests(SimpleTestCase):
         started = time.monotonic()
         self.assertFalse(controller.acquire(ADMIN))
         self.assertLess(time.monotonic() - started, 0.5)
-        self.assertEqual(controller.snapshot()["rejected"][ADMIN], 1)
+        self.assertFalse(controller.acquire(ADMIN))
+        self.assertEqual(controller.snapshot()["rejected"][ADMIN], 2)
         self.assertEqual(controller.snapshot()["shed"][CART], 0)
 
         controller.release(CART)
