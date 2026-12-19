@@ -9,9 +9,11 @@ from unittest import mock
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.cache import cache
+from django.core.cache.backends.locmem import LocMemCache
 from django.db import OperationalError, connection
 from django.db.models.signals import post_delete, post_save
 from django.http import QueryDict
+from django.test import Client, override_settings
 from django.test.utils import CaptureQueriesContext
 
 from common import breaker as common_breaker
@@ -342,6 +344,24 @@ class CatalogueDegradationTests(ApiTestCase):
             response = self.client.get(URL)
         self.assertEqual(response.status_code, 503)
 
+    def test_page_entry_ttl_is_the_stale_window(self):
+        """The cache timeout is the stale window, not the fresh one.
+
+        The stale-window tests above mock ``_now``, which cannot see a real
+        cache expiry; only waiting can discriminate the TTL (PR377-F2).
+        """
+        with self.settings(CATALOGUE_CACHE_SECONDS=0, CATALOGUE_STALE_SECONDS=5):
+            first = self.client.get(URL)
+            self.assertEqual(first.status_code, 200)
+            for _ in range(5):
+                catalogue.breaker.record_failure()
+            self.assertEqual(catalogue.breaker.state(), "open")
+            time.sleep(1.1)
+            response = self.client.get(URL)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response[catalogue.DEGRADED_HEADER], "catalogue")
+        self.assertEqual(response.json(), first.json())
+
     def test_open_catalogue_breaker_leaves_health_alone(self):
         self._open_breaker(serves_stale=False)
         self.assertEqual(self.client.get("/health/").status_code, 200)
@@ -483,3 +503,98 @@ class CatalogueDegradationTests(ApiTestCase):
         self.assertEqual(checks["catalogue_cache_hits"], 0)
         self.assertEqual(checks["catalogue_cache_misses"], 1)
         self.assertEqual(checks["catalogue_degraded"], 0)
+
+
+class _DeadCache(LocMemCache):
+    """A real cache backend whose every operation raises like a Redis outage."""
+
+    def _raise(self, *args, **kwargs):
+        raise ConnectionError("Error connecting to redis: connection refused")
+
+    get = _raise
+    set = _raise
+    add = _raise
+    delete = _raise
+    delete_many = _raise
+
+
+class _PageCacheFailingCache(LocMemCache):
+    """Only the catalogue page cache is down; the breaker's keys still work."""
+
+    @staticmethod
+    def _is_catalogue(key):
+        return str(key).startswith("catalogue:")
+
+    def get(self, key, *args, **kwargs):
+        if self._is_catalogue(key):
+            raise ConnectionError("Error connecting to redis on GET: refused")
+        return super().get(key, *args, **kwargs)
+
+    def set(self, key, *args, **kwargs):
+        if self._is_catalogue(key):
+            raise ConnectionError("Error connecting to redis on SET: refused")
+        return super().set(key, *args, **kwargs)
+
+
+class _PageWriteFailingCache(LocMemCache):
+    """Reads work; only the post-build page write raises."""
+
+    def set(self, key, *args, **kwargs):
+        if str(key).startswith("catalogue:"):
+            raise ConnectionError("Error connecting to redis on SET: refused")
+        return super().set(key, *args, **kwargs)
+
+
+def _caches(backend):
+    return {
+        "default": {
+            "BACKEND": f"tests.test_catalogue_degradation.{backend}",
+            "LOCATION": backend,
+        },
+        "alerts": settings.CACHES["alerts"],
+    }
+
+
+class ReadPathCacheOutageTests(ApiTestCase):
+    """PR377-F1: cache I/O on the read path is a miss, never a 500, and it
+    must not keep a database outage from reaching the breaker."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_product(name="Outage Rose", price="10.00")
+        catalogue.reset_catalogue_state()
+
+    def tearDown(self):
+        catalogue.reset_catalogue_state()
+        super().tearDown()
+
+    def _get(self):
+        return Client(raise_request_exception=False).get(URL)
+
+    def test_get_is_answered_while_the_cache_is_dead(self):
+        with override_settings(CACHES=_caches("_DeadCache")):
+            response = self._get()
+        self.assertEqual(response.status_code, 200)
+
+    def test_database_failure_still_reaches_the_breaker_while_the_cache_is_dead(self):
+        with override_settings(CACHES=_caches("_DeadCache")):
+            with mock.patch.object(
+                product_views, "_catalogue_payload", side_effect=_db_timeout()
+            ) as build:
+                response = self._get()
+        self.assertTrue(build.called)
+        self.assertEqual(response.status_code, 503)
+
+    def test_database_failure_is_counted_while_the_page_cache_is_down(self):
+        with override_settings(CACHES=_caches("_PageCacheFailingCache")):
+            with mock.patch.object(
+                product_views, "_catalogue_payload", side_effect=_db_timeout()
+            ):
+                response = self._get()
+            self.assertEqual(catalogue.breaker.failure_count(), 1)
+        self.assertEqual(response.status_code, 503)
+
+    def test_get_is_answered_when_only_the_page_write_fails(self):
+        with override_settings(CACHES=_caches("_PageWriteFailingCache")):
+            response = self._get()
+        self.assertEqual(response.status_code, 200)
