@@ -2070,6 +2070,37 @@ class QueuePolicyTests(SimpleTestCase):
         self._drain(controller, outcomes)
         controller.release(CART)
 
+    def test_the_pool_lane_bound_adds_the_parked_waiters(self):
+        controller = AdmissionController(
+            global_limit=6,
+            reserved=1,
+            class_limits={ADMIN: 1},
+            wait_seconds=0.05,
+            max_waiters=4,
+        )
+        self.assertTrue(controller.acquire(ADMIN))
+        self.assertTrue(controller.acquire(HEALTH_DETAIL))
+        self.assertTrue(controller.acquire(HEALTH_DETAIL))
+        self.assertTrue(controller.acquire(CART))
+        outcomes = {}
+        parked = self._park(controller, ADMIN, outcomes, "parked")
+        self._wait_waiters(controller, 1)
+
+        # Four ordinary slots are live (two of them diagnostic) and the parked
+        # waiter counts toward the general lane: the next admin request is
+        # refused, not queued.
+        started = time.monotonic()
+        self.assertFalse(controller.acquire(ADMIN))
+        self.assertLess(time.monotonic() - started, 0.03)
+        self.assertEqual(controller.snapshot()["waiters"], 1)
+
+        controller.release(ADMIN)
+        parked.join(5)
+        self._drain(controller, outcomes)
+        controller.release(HEALTH_DETAIL)
+        controller.release(HEALTH_DETAIL)
+        controller.release(CART)
+
     def test_an_eviction_past_the_deadline_is_not_an_admission(self):
         controller = AdmissionController(
             global_limit=4,
