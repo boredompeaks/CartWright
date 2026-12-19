@@ -8,13 +8,15 @@ also run against the base tree where the command does not exist yet; the
 transport is injected through `common.sentry.init_sentry`. T-20261118-010.
 """
 
+import importlib
 import io
 import json
+import sys
 from unittest.mock import patch
 
 from django.conf import settings
 from django.core.management import CommandError, call_command
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 
 from common import sentry as sentry_support
 from ops.services import get_health
@@ -177,3 +179,25 @@ class SentrySendProbePrivacyTests(TestCase):
         self.assertIsInstance(health["checks"]["error_tracking_enabled"], bool)
         self.assertNotIn(FAKE_DSN, str(health))
         self.assertNotIn("ops@example.test", str(health))
+
+
+class SdklessDryRunTests(SimpleTestCase):
+    """The dry run is a diagnostic: it must work where the SDK is absent."""
+
+    def test_dry_run_does_not_import_the_sentry_sdk(self):
+        name = "ops.management.commands.sentry_send_probe"
+        original = sys.modules.get(name)
+        sys.modules.pop(name, None)
+        try:
+            with patch.dict(
+                sys.modules, {"sentry_sdk": None, "sentry_sdk.utils": None}
+            ):
+                module = importlib.import_module(name)
+                out = io.StringIO()
+                with override_settings(SENTRY_DSN=FAKE_DSN):
+                    module.Command(stdout=out).handle(send=False)
+                self.assertIn("dry run: nothing was sent", out.getvalue())
+        finally:
+            sys.modules.pop(name, None)
+            if original is not None:
+                sys.modules[name] = original

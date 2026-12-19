@@ -18,6 +18,7 @@ from common.audit_sanitize import (  # noqa: F401
     is_excluded_field,
     model_field_changes,
 )
+from common.middleware import register_admin_audit_twin
 from common.models import AuditEvent
 
 
@@ -47,8 +48,6 @@ def log_mutation(request, obj, event_type, action, source, changes=()):
         # this object exists in this request, so Django's own log_change
         # does not add a second page row. Server-side registry only —
         # never dedup on the caller-supplied request id.
-        from common.middleware import register_admin_audit_twin
-
         register_admin_audit_twin(
             (event.actor_id, obj._meta.label_lower, str(obj.pk)),
             covered_fields=[

@@ -694,15 +694,42 @@ class RuffLintConfigTests(SimpleTestCase):
     # back to E,F,W,I -- or a dropped carve-out -- must fail a test, not pass
     # unnoticed. The ignore set is exactly the measured carve-outs documented
     # beside it in pyproject.toml (E501, plus DJ001/DJ012/SIM117).
+    # #70: PLC0415 is selected, and its per-file-ignores are pinned to the
+    # irreducible set -- registration in apps.py, frozen migrations, test
+    # modules, common.sentry (mid-boot + unloaded SDK), manage.py. Widening
+    # that scope (e.g. to common/testing.py, which is shared test
+    # infrastructure, not a test module) must fail here.
     def test_ruff_select_is_the_widened_pinned_set(self):
         config = tomllib.loads(
             (BACKEND_DIR / "pyproject.toml").read_text(encoding="utf-8")
         )
         lint = config["tool"]["ruff"]["lint"]
         self.assertEqual(
-            lint["select"], ["E", "F", "W", "I", "B", "C4", "DJ", "UP", "SIM"]
+            lint["select"],
+            ["E", "F", "W", "I", "B", "C4", "DJ", "UP", "SIM", "PLC0415"],
         )
         self.assertEqual(set(lint["ignore"]), {"E501", "DJ001", "DJ012", "SIM117"})
+
+    def test_plc0415_ignores_are_the_irreducible_scope(self):
+        config = tomllib.loads(
+            (BACKEND_DIR / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        ignores = config["tool"]["ruff"]["lint"]["per-file-ignores"]
+        scoped = {pattern for pattern, rules in ignores.items() if "PLC0415" in rules}
+        self.assertEqual(
+            scoped,
+            {
+                "**/apps.py",
+                "**/migrations/**",
+                "**/tests/**",
+                "**/tests.py",
+                "**/tests_*.py",
+                "**/test_*.py",
+                "common/sentry.py",
+                "ops/management/commands/sentry_send_probe.py",
+                "manage.py",
+            },
+        )
 
 
 class DualBranchTriggerTests(SimpleTestCase):

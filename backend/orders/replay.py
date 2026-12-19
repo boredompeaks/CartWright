@@ -10,6 +10,7 @@ import logging
 
 from django.db.models import QuerySet
 
+from . import recorded_refunds
 from .maintenance import maintenance_active
 from .models import PaymentEvent
 from .state import WEBHOOK_EVENT_CAPTURED, WEBHOOK_REFUND_EVENTS
@@ -86,8 +87,6 @@ def replay_recorded_refunds() -> dict[str, int]:
     strand the rest -- and booking is idempotent (provider refund id
     upsert under the order lock), so overlapping passes collapse.
     """
-    from .recorded_refunds import _reconcile_bound_refunds
-
     counts = {"examined": 0, "booked": 0, "unbound": 0, "failed": 0}
     for event in recorded_refund_events().iterator():
         counts["examined"] += 1
@@ -95,7 +94,7 @@ def replay_recorded_refunds() -> dict[str, int]:
             counts["unbound"] += 1
             continue
         try:
-            booked = _reconcile_bound_refunds(event.gateway_payment_id)
+            booked = recorded_refunds._reconcile_bound_refunds(event.gateway_payment_id)
         except Exception:
             counts["failed"] += 1
             logger.exception(
