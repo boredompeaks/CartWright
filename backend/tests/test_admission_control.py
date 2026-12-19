@@ -58,6 +58,18 @@ def request_for(path, method="GET"):
     return getattr(RequestFactory(), method.lower())(path)
 
 
+def isolated_env(**overrides):
+    """A fresh-process env without this process's admission or mutation state."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("ADMISSION_", "MUTMUT_"))
+        and key not in ("GUNICORN_THREADS", "MUTANT_UNDER_TEST")
+    }
+    env.update({"DJANGO_DEBUG": "true", **overrides})
+    return env
+
+
 def ok_view(request):
     """A view that answers 200 only when it gets the real request."""
     if request is None:
@@ -1410,13 +1422,11 @@ class SettingsWiringTests(SimpleTestCase):
 
     def test_settings_refuse_a_reserve_that_blocks_ordinary_traffic(self):
         backend_dir = Path(__file__).resolve().parents[1]
-        env = {
-            **os.environ,
-            "ADMISSION_MIN_SLOTS": "1",
-            "ADMISSION_RESERVED_SLOTS": "1",
-            "ADMISSION_CPU_CORES": "2",
-            "DJANGO_DEBUG": "true",
-        }
+        env = isolated_env(
+            ADMISSION_MIN_SLOTS="1",
+            ADMISSION_RESERVED_SLOTS="1",
+            ADMISSION_CPU_CORES="2",
+        )
         result = subprocess.run(
             [sys.executable, "-c", "import config.settings"],
             cwd=backend_dir,
@@ -1430,13 +1440,9 @@ class SettingsWiringTests(SimpleTestCase):
 
     def test_settings_refuse_a_cap_that_fills_the_thread_pool(self):
         backend_dir = Path(__file__).resolve().parents[1]
-        env = {
-            **os.environ,
-            "ADMISSION_MAX_SLOTS": "4",
-            "GUNICORN_THREADS": "4",
-            "ADMISSION_CPU_CORES": "2",
-            "DJANGO_DEBUG": "true",
-        }
+        env = isolated_env(
+            ADMISSION_MAX_SLOTS="4", GUNICORN_THREADS="4", ADMISSION_CPU_CORES="2"
+        )
         result = subprocess.run(
             [sys.executable, "-c", "import config.settings"],
             cwd=backend_dir,
@@ -1452,13 +1458,8 @@ class SettingsWiringTests(SimpleTestCase):
     def _boot_settings(self, overrides, script):
         """Import settings in a fresh process with the admission env isolated."""
         backend_dir = Path(__file__).resolve().parents[1]
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.startswith("ADMISSION_") and key != "GUNICORN_THREADS"
-        }
         # Pin the core probe so the derived budgets do not depend on the host.
-        env.update({"DJANGO_DEBUG": "true", "ADMISSION_CPU_CORES": "2", **overrides})
+        env = isolated_env(ADMISSION_CPU_CORES="2", **overrides)
         return subprocess.run(
             [sys.executable, "-c", script],
             cwd=backend_dir,
@@ -1521,14 +1522,12 @@ class SettingsWiringTests(SimpleTestCase):
         )
         for overrides, expected in cases:
             with self.subTest(overrides=overrides):
-                env = {
-                    **os.environ,
-                    "ADMISSION_ENABLED": "false",
-                    "ADMISSION_CPU_CORES": "2",
-                    "DJANGO_DEBUG": "true",
-                    "DJANGO_SETTINGS_MODULE": "config.settings",
+                env = isolated_env(
+                    ADMISSION_ENABLED="false",
+                    ADMISSION_CPU_CORES="2",
+                    DJANGO_SETTINGS_MODULE="config.settings",
                     **overrides,
-                }
+                )
                 result = subprocess.run(
                     [
                         sys.executable,
