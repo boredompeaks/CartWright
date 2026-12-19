@@ -246,7 +246,9 @@ def _guest_lookup_miss():
 
 def _checkout_response(order, status_code, include_guest_token=False):
     """The checkout body. The guest credential is disclosed only when the
-    minting 201 opts in; every collapse/replay answer omits it."""
+    caller opts in, and the only such caller is the minting 201: SC-3.6
+    forbids disclosure on a keyed replay, which recovers a lost 201 through
+    the emailed claim code instead. Every collapse/replay answer omits it."""
     context = {"include_guest_token": True} if include_guest_token else {}
     return Response(OrderSerializer(order, context=context).data, status=status_code)
 
@@ -1282,6 +1284,12 @@ def _replay_by_key(
             replay.id,  # task: T-20261118-009: order pk, not customer name
         )
 
+        # task: PR356-r5 -- SC-3.6: the raw guest token is disclosed only in
+        # the original 201 response, never on a keyed replay -- even to the
+        # proven guest above. That proof decides whether the order identity is
+        # disclosed at all; a client whose 201 was lost recovers the
+        # credential through the single-use claim code mailed to the order's
+        # inbox (guest/recovery -> guest/claim), not by replaying the key.
         return _checkout_response(replay, status.HTTP_200_OK)
 
     if user is None:
@@ -2170,11 +2178,16 @@ def _create_order_atomically(
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    return _checkout_response(
+    response = _checkout_response(
         order,
         status.HTTP_201_CREATED,
         include_guest_token=user is None,
     )
+    if user is None:
+        # A failed post-commit session write must not replace this response:
+        # the guest token in it is the only credential for the order.
+        response.guest_credential = True
+    return response
 
 
 @extend_schema(

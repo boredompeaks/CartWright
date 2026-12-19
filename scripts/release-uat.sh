@@ -19,6 +19,7 @@ run_manage() {
   docker run --rm --network cartwright-net \
     --env-file .env \
     -e DATABASE_URL \
+    -e PGOPTIONS \
     -e REDIS_URL \
     -e DJANGO_SECRET_KEY \
     -e DJANGO_ENV \
@@ -32,7 +33,11 @@ echo "==> migrate"
 # task: #121 delta3 - same emitted pause-writes warning as release.sh; this script also migrates live catalogue data.
 echo "WARNING (#121): PAUSE catalogue/variant-admin writes NOW - migrate is about to run. Rerun-safe/idempotent."
 echo "WARNING (#121): a variant created mid-run can leave an extra Default variant - delete the unintended Default afterwards."
+# Long index/backfill migrations outlive the request caps; PGOPTIONS is
+# appended last to the connection options, so it wins for this command.
+export PGOPTIONS='-c statement_timeout=0 -c lock_timeout=0 -c idle_in_transaction_session_timeout=0'
 run_manage migrate --noinput
+unset PGOPTIONS
 # #122 C2 (S1): same fail-loud TOTP backfill as release.sh - plain call under
 # `set -euo pipefail`, no swallowing, idempotent; a failure stops the release
 # before collectstatic instead of leaving legacy plaintext secrets at rest.

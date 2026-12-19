@@ -52,7 +52,7 @@ without a code edit or an image rebuild:
 
 | Key | Committed default | Meaning |
 | --- | --- | --- |
-| `GUNICORN_WORKERS` | `3` | worker **processes** (`--workers`) |
+| `GUNICORN_WORKERS` | `2` | worker **processes** (`--workers`) |
 | `GUNICORN_THREADS` | `4` | threads per worker (`--threads`, gthread) |
 
 Set them in the repo-root `.env` for a compose deployment (the backend
@@ -81,17 +81,21 @@ refused at boot. A money request holds a slot for at most
 `ADMISSION_MONEY_HOLD_MS`; the lease then returns the slot
 even if the request is stuck, so one payment can never pin capacity forever.
 
-### Why 3 x 4, and the connection arithmetic
+### Why 2 x 4, and the connection arithmetic
 
-Concurrency is `workers x threads`: the defaults give **3 x 4 = 12**
+Concurrency is `workers x threads`: the defaults give **2 x 4 = 8**
 concurrent requests, replacing the old 3 sync workers where three slow
 outbound calls (a stalled Razorpay or SMTP wait, bounded by the
 `RAZORPAY_TIMEOUT` / `EMAIL_TIMEOUT` defaults in `backend/.env.example`)
 pinned the whole site. Raise threads first for that failure mode - a
 waiting thread costs almost nothing - and raise workers only with the
 CPU/RAM to feed them: a worker is a process, Python CPU work is GIL-bound
-per process, and 3 workers suit a small 2-4 vCPU container. More workers
-than vCPUs mostly buys context-switching, not throughput.
+per process, and two workers suit a 2-vCPU container (more workers than
+vCPUs mostly buys context-switching, not throughput). The script also
+passes crash-stop bounds, not a request deadline: `--timeout 30` (worker
+liveness kill), `--graceful-timeout 25` (bounded shutdown) and
+`--max-requests 2000 --max-requests-jitter 200` (recycle a worker after
+about 2000 requests, jittered so workers do not restart together).
 
 The same product bounds database demand. With `DB_CONN_MAX_AGE=60` (the
 `DB_CONN_MAX_AGE` default; issue #63) each serving thread can hold one
@@ -106,7 +110,7 @@ replicas x workers x threads   (web, this knob)
 <= max_connections - 3 reserved
 ```
 
-Defaults: `1 x 3 x 4 = 12` web connections, leaving 85 slots for Celery,
+Defaults: `1 x 2 x 4 = 8` web connections, leaving 89 slots for Celery,
 one-off sessions and growth. Keep the web share under half the budget on
 a default Postgres (the contract pin asserts the committed defaults do);
 if a load test ever shows connection saturation, raise `max_connections`
@@ -201,25 +205,55 @@ neither name in the repo-root `.env` still runs 60 / `true`; that is the
 value in force in local, CI, staging and production alike, because none
 of those environments sets the names in committed files.
 
-The Postgres **session** timeouts are a different thing, and the honest
-per-environment statement is that **this repository sets none of them
-anywhere** — not `settings.py`, not compose, not the build layer:
+The Postgres **session** timeouts have committed global defaults since the
+backpressure work (slice 1). `settings.py` appends them to the
+`DATABASE_URL` `?options=-c name=value` channel when the URL does not name
+them, so every Postgres connection starts bounded; a `-c` pair in the URL
+still wins per setting:
 
-| Setting | Committed value in every environment | How an environment could set it |
+| Setting | Committed default | Override |
 | --- | --- | --- |
-| `lock_timeout` | unset → server default (`0` = no timeout on a stock Postgres) | `DATABASE_URL` `?options=-c lock_timeout=…` |
-| `statement_timeout` | unset → server default (`0` on stock) | `?options=-c statement_timeout=…` |
-| `idle_in_transaction_session_timeout` | unset → server default (`0` on stock) | `?options=-c idle_in_transaction_session_timeout=…` |
+| `statement_timeout` | `5000` ms | `DATABASE_URL` `?options=-c statement_timeout=…` |
+| `lock_timeout` | `1000` ms | `?options=-c lock_timeout=…` |
+| `idle_in_transaction_session_timeout` | `60000` ms | `?options=-c idle_in_transaction_session_timeout=…` |
 
-Compose's `DATABASE_URL` anchor carries only `sslmode=disable`, and CI's
-and the local test `DATABASE_URL` carry no `options` pair, so 0 is the
-value actually in force for those; a staging/production host whose
-repo-root `.env` overrides `DATABASE_URL` with `-c` pairs runs *those*
-values instead — record them here when you set them, per environment, or
-nobody can confirm them (that confirmation gap is #63). Two traps, both
-probed live: a bare `?lock_timeout=5000` is forwarded into `OPTIONS` by
+Per request, `common.middleware.DatabaseTimeoutMiddleware` tightens the
+thread's connection for the path class and restores the session defaults
+afterwards (Django connections are per-thread, so the `SET`/restore is
+safe). Catalogue reads get the least time; money paths keep the most:
+
+| Path class | `statement_timeout` | `lock_timeout` |
+| --- | --- | --- |
+| Catalogue reads (`/api/v1/store/products/`, GET/HEAD) | 1500 ms | 250 ms |
+| Cart, shipping quote | 3000 ms | 1000 ms |
+| Auth/account | 3000 ms | 1000 ms |
+| Checkout, payment create/verify, webhooks | 15000 ms | 3000 ms |
+| Admin order pages and order API (refund approve/reject) | 15000 ms | 3000 ms |
+| Anything else (health, inventory admin, config) | global default | global default |
+
+The Celery worker has no HTTP middleware, so the money tasks in
+`orders/tasks.py` are wrapped with `@money_path_budget`: the budget
+(15000/3000 ms) is applied per task and the session defaults are restored
+in a `finally` (`common/db_timeouts.py`). A one-off command can lift the
+caps: `PGOPTIONS` is appended after the defaults so its `-c` pairs win
+(last `-c` wins), but a setting the URL itself names keeps the URL's
+value; the release scripts use that for `manage.py migrate` with all three
+timeouts at 0 - index and backfill migrations legitimately outlive request
+budgets.
+
+A statement over its budget raises SQLSTATE `57014` and a lock wait
+`55P03`; the middleware answers them with the standard error envelope and
+`Retry-After`, never a 500: `57014` is a 503, `55P03` is a 503 on money
+paths (retryable) and a 409 elsewhere (2 s / 1 s). Compose's
+`DATABASE_URL` anchor carries only `sslmode=disable`, and CI's and the
+local test `DATABASE_URL` carry no `options` pair, so the committed
+defaults are the values in force there; a staging/production host that
+overrides `DATABASE_URL` with `-c` pairs runs *those* values instead -
+record them here when you set them, per environment, or nobody can
+confirm them (that confirmation gap is #63). Two traps, both probed
+live: a bare `?lock_timeout=5000` is forwarded into `OPTIONS` by
 `settings.py` but psycopg rejects it at connect (`invalid connection
-option`) — only the `?options=-c …` form reaches the server (URL-encode
+option`) - only the `?options=-c …` form reaches the server (URL-encode
 it, see `backend/.env.example`); and `SET LOCAL lock_timeout` inside
 backup/migration code is per-transaction, not a session value.
 
@@ -236,8 +270,8 @@ with connection.cursor() as cursor:
 
 `DatabaseSessionTimeoutSmokeTests` runs exactly this check in the suite
 (skipped on sqlite, which has no such settings): it asserts each `SHOW`
-value equals the `-c` value its `DATABASE_URL` supplied, or the
-documented server default `0` when none was supplied.
+value equals the `-c` value its `DATABASE_URL` (plus the settings defaults
+above) supplied.
 
 Django **session/cookie ages** are the same in every environment because
 `settings.py` sets neither: **`SESSION_COOKIE_AGE` 1209600** (two weeks,
