@@ -116,7 +116,7 @@ ignore = ["E501", "DJ001", "DJ012", "SIM117"]
 #
 # SCOPE lives HERE, in `files` below, and nowhere else (#87): CI runs bare
 # `mypy` from backend/, so the gate and a local run cannot diverge. The list is
-# `common/` plus the money-path order modules and shipping/pricing. Two of
+# `common/` plus the money-path order modules and the shipping core. Two of
 # those files carry the RBAC capability maps and the order lifecycle machine
 # -- the two places where a wrong value is a security or money defect rather
 # than a cosmetic one -- and `orders/state.py` is additionally the file the
@@ -162,7 +162,9 @@ files = [
     "orders/views/refund.py",
     "orders/views/returns.py",
     "orders/webhooks.py",
+    "shipping/apps.py",
     "shipping/pricing.py",
+    "shipping/provider.py",
 ]
 
 # `ignore_missing_imports = true` is the load-bearing setting and NOT a
@@ -193,10 +195,11 @@ warn_unused_configs = true
 # annotations checks the annotated parts and silently accepts the rest.
 # Measured at adoption on this scope: 12 errors, all `no-untyped-def`
 # (orders/provider.py 3, shipping/provider.py 7, common/notifications.py 1,
-# products/models.py 1). Those four modules carry a measured exception in the
-# overrides below rather than annotations here: this slice is config/CI only
+# products/models.py 1). Those four modules carried a measured exception in the
+# overrides below rather than annotations here: that slice was config/CI only
 # (#87 S0), and each is owned by a later annotation slice (shipping/provider.py
-# S3, orders/provider.py S4; the other two are Phase 2). Everything else --
+# S3, orders/provider.py S4; the other two are Phase 2). shipping/provider.py's
+# exception is gone now that S3 annotated it. Everything else --
 # and every new module -- is locked against partial signatures from now on.
 disallow_incomplete_defs = true
 
@@ -222,8 +225,9 @@ strict_equality = true
 #   ratchet-release diff, never quietly.
 #
 # The list started empty and grows one fully annotated module at a time: #87
-# S1 added the nine orders modules and S2 the six RBAC modules below. Fill it
-# as the annotation slices land, never pre-populate it. The mechanism is the
+# S1 added the nine orders modules, S2 the six RBAC modules and S3 the three
+# shipping-core modules below. Fill it as the annotation slices land, never
+# pre-populate it. The mechanism is the
 # `disallow_untyped_defs` override at the bottom; an empty list is inert and
 # mypy accepts it (measured), so starting empty was a real config, not prose.
 
@@ -261,17 +265,16 @@ disable_error_code = ["attr-defined", "misc", "arg-type"]
 # Measured exception to `disallow_incomplete_defs` (12 errors at adoption).
 # Each entry is a module with a partial signature its annotation slice will
 # finish; they are listed so the flag stays on everywhere else. Removing an
-# entry is part of that slice, not of this config: shipping/provider.py S3,
-# orders/provider.py S4, common/notifications.py and products/models.py in
-# Phase 2. A module here may NOT enter the ratchet below until its entry is
-# gone -- the ratchet requires fully annotated, and this override is exactly
-# the statement that the module is not.
+# entry is part of that slice, not of this config: orders/provider.py S4,
+# common/notifications.py and products/models.py in Phase 2. A module here may
+# NOT enter the ratchet below until its entry is gone -- the ratchet requires
+# fully annotated, and this override is exactly the statement that the module
+# is not.
 [[tool.mypy.overrides]]
 module = [
     "common.notifications",
     "orders.provider",
     "products.models",
-    "shipping.provider",
 ]
 disallow_incomplete_defs = false
 
@@ -294,6 +297,9 @@ module = [
     "orders.state",
     "orders.tasks",
     "orders.views.order",
+    "shipping.apps",
+    "shipping.pricing",
+    "shipping.provider",
 ]
 disallow_untyped_defs = true
 
