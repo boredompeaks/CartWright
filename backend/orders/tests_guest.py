@@ -1,12 +1,16 @@
 import hashlib
 import hmac
 import json
+import threading
+import time
+import unittest
 from decimal import Decimal
+from unittest import mock
 
 from django.contrib.auth.models import Group, User
 from django.core import mail
-from django.db import IntegrityError, transaction
-from django.test import override_settings, tag
+from django.db import IntegrityError, connection, transaction
+from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 
 from common import notifications
@@ -769,3 +773,161 @@ class GuestOrderModelInvariantTests(GuestOrderRowTestBase):
         self.assertTrue(Order._meta.get_field("user").null)
         self.assertEqual(StockReservation._meta.get_field("owner").null, True)
         self.assertEqual(Order._meta.get_field("guest_token").unique, True)
+
+
+@tag("orders")
+class GuestSessionSaveFailureTests(GuestCheckoutTestBase):
+    def test_committed_checkout_keeps_a_usable_token_when_the_session_write_fails(self):
+        from django.contrib.sessions.backends.db import SessionStore
+        from django.db import OperationalError
+
+        calls = []
+
+        def failing_save(store, must_create=False):
+            calls.append(must_create)
+            raise OperationalError("canceling statement due to statement timeout")
+
+        with mock.patch.object(SessionStore, "save", failing_save):
+            res = self.guest_post(
+                idempotency_key="guest-session-save-timeout", guest_email=GUEST_EMAIL
+            )
+
+        # No 500 replacing the 201, and the token still reaches the client.
+        self.assertEqual(res.status_code, 201, res.data)
+        order = Order.objects.get(id=res.data["id"])
+        self.assertTrue(order.guest_token)
+        self.assertEqual(res.data["guest_token"], order.guest_token)
+        # One retry on a fresh connection was attempted.
+        self.assertEqual(len(calls), 2, calls)
+        # The token alone reads the committed order.
+        detail = self.guest.get(
+            "/api/orders/guest/", **{TOKEN_HEADER: order.guest_token}
+        )
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertEqual(detail.data["id"], order.id)
+
+
+@tag("orders")
+@unittest.skipUnless(connection.vendor == "postgresql", "real PG session-row lock")
+class GuestSessionSaveLockTests(TransactionTestCase):
+    """A locked session row must not turn a committed guest checkout into a 400.
+
+    The response-time session save runs after the order commits. While another
+    connection holds the session row ``FOR UPDATE``, that save waits out the
+    1 s ``lock_timeout``; the bounded retry waits once more and is then given
+    up, and the token-bearing 201 must still be the response.
+    """
+
+    # TransactionTestCase owns the database (the lock holder needs its own
+    # committed view), so the API fixtures come from the mixin home.
+    make_product = ApiTestCase.make_product
+    make_variant = ApiTestCase.make_variant
+    fresh_client = ApiTestCase.fresh_client
+    seed_session_cart = ApiTestCase.seed_session_cart
+    checkout_payload = ApiTestCase.checkout_payload
+    guest_post = GuestCheckoutTestBase.guest_post
+
+    def setUp(self):
+        GuestCheckoutTestBase.setUp(self)
+
+    def test_a_locked_session_row_keeps_the_committed_checkout_response(self):
+        from django.conf import settings
+        from django.contrib.sessions.backends.db import SessionStore
+        from django.contrib.sessions.models import Session
+        from django.db import connections
+
+        session_key = self.guest.cookies[settings.SESSION_COOKIE_NAME].value
+        self.assertTrue(Session.objects.filter(session_key=session_key).exists())
+
+        locked = threading.Event()
+        release = threading.Event()
+        holder_errors = []
+
+        def hold_session_row():
+            try:
+                # Thread-local: the holder gets its own connection.
+                conn = connections["default"]
+                with conn.cursor() as cursor:
+                    cursor.execute("BEGIN")
+                    cursor.execute(
+                        "SELECT session_key FROM django_session "
+                        "WHERE session_key=%s FOR UPDATE",
+                        [session_key],
+                    )
+                    locked.set()
+                    release.wait(timeout=20)
+                    cursor.execute("ROLLBACK")
+                conn.close()
+            except Exception as exc:  # noqa: BLE001 - reported by the test
+                holder_errors.append(exc)
+                locked.set()
+
+        holder = threading.Thread(target=hold_session_row)
+        holder.start()
+        attempts = []
+        original_save = SessionStore.save
+
+        def counting_save(store, must_create=False):
+            attempts.append(must_create)
+            return original_save(store, must_create)
+
+        try:
+            self.assertTrue(locked.wait(timeout=10))
+            started = time.monotonic()
+            with mock.patch.object(SessionStore, "save", counting_save):
+                res = self.guest_post(
+                    idempotency_key="guest-session-row-lock",
+                    guest_email=GUEST_EMAIL,
+                )
+            elapsed = time.monotonic() - started
+        finally:
+            release.set()
+            holder.join(timeout=20)
+
+        self.assertFalse(holder_errors, holder_errors)
+        # The committed order's token is the response, never a 400.
+        self.assertEqual(res.status_code, 201, res.content[:300])
+        order = Order.objects.get(id=res.data["id"])
+        self.assertEqual(res.data["guest_token"], order.guest_token)
+        # Bounded: the refused save plus exactly one retry, not a lock loop.
+        self.assertEqual(len(attempts), 2, attempts)
+        self.assertLess(elapsed, 8)
+        # The token alone reads the committed order.
+        detail = self.guest.get(
+            "/api/orders/guest/", **{TOKEN_HEADER: order.guest_token}
+        )
+        self.assertEqual(detail.status_code, 200, detail.data)
+
+
+@tag("orders")
+class GuestCheckoutLostResponseTests(GuestCheckoutTestBase):
+    def test_a_keyed_replay_after_a_lost_201_never_returns_the_guest_token(self):
+        # A post-commit serializer timeout turns the committed 201 into a 503.
+        # SC-3.6: the raw token is disclosed only in the original 201, never
+        # on a keyed replay -- the proof above only decides whether the order
+        # identity is disclosed. A lost 201 is recovered through the emailed
+        # claim code (guest/recovery -> guest/claim), which rotates the token.
+        from django.db import OperationalError
+
+        from orders.views import checkout as checkout_views
+
+        class FakeQueryTimeout(OperationalError):
+            sqlstate = "57014"
+
+        def boom(*args, **kwargs):
+            raise FakeQueryTimeout("canceling statement due to statement timeout")
+
+        key = "guest-lost-201"
+        with mock.patch.object(checkout_views, "OrderSerializer", side_effect=boom):
+            lost = self.guest_post(idempotency_key=key, guest_email=GUEST_EMAIL)
+        self.assertEqual(lost.status_code, 503, lost.content[:300])
+        order = Order.objects.get()
+        self.assertTrue(order.guest_token)
+
+        replay = self.guest_post(idempotency_key=key, guest_email=GUEST_EMAIL)
+        self.assertEqual(replay.status_code, 200, replay.content[:300])
+        self.assertNotIn("guest_token", replay.data)
+        # The order identity is what the claim flow needs, and nothing more:
+        # the client starts recovery with its order number and email.
+        self.assertEqual(replay.data["id"], order.id)
+        self.assertEqual(replay.data["order_number"], order.order_number)

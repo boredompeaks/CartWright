@@ -16,6 +16,7 @@ from orders.admin import OrderAdmin
 from orders.models import Order, PaymentEvent
 from orders.tests_webhooks import WebhookTestCase
 from orders.webhooks import _apply_captured, replay_recorded_event
+from tests.lock_wait_support import relaxed_lock_timeout
 
 
 @tag("orders")
@@ -417,6 +418,7 @@ class QueuedCaptureAdminRaceTests(TransactionTestCase):
     """Devin #199-1: the change-form check/write must not interleave with a
     webhook committing its queued capture under the order-row lock."""
 
+    @relaxed_lock_timeout()
     def test_webhook_commit_cannot_land_between_check_and_cancel_write(self):
         buyer = User.objects.create_user("racebuyer166", "r166@example.com", "x")
         order = Order.objects.create(

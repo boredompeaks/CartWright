@@ -23,6 +23,7 @@ from rest_framework.test import APIRequestFactory
 from rest_framework.throttling import ScopedRateThrottle
 
 import config.settings as config_settings
+from common.db_timeouts import option_settings
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 
@@ -75,6 +76,7 @@ _LEAKED_ENV_NAMES = frozenset(
         "MAX_UPLOAD_MB",
         "MFA_TRUST_DAYS",
         "NUM_PROXIES",
+        "PGOPTIONS",
         "REDIS_URL",
         "SECURE_HSTS_INCLUDE_SUBDOMAINS",
         "SECURE_HSTS_PRELOAD",
@@ -661,11 +663,116 @@ class DatabaseUrlImportTests(SimpleTestCase):
             },
             snippet=(
                 "import config.settings as s; "
-                "print('OPTIONS', s.DATABASES['default'].get('OPTIONS'))"
+                "o = s.DATABASES['default'].get('OPTIONS'); "
+                "print('SSLMODE', o.get('sslmode')); "
+                "print('OPTIONS', o.get('options'))"
             ),
         )
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("OPTIONS {'sslmode': 'require'}", res.stdout)
+        self.assertIn("SSLMODE require", res.stdout)
+        # Backpressure slice 1: the session timeout defaults ride the same
+        # options channel without dropping the URL's sslmode.
+        self.assertIn("statement_timeout=5000", res.stdout)
+        self.assertIn("lock_timeout=1000", res.stdout)
+        self.assertIn("idle_in_transaction_session_timeout=60000", res.stdout)
+
+    def test_session_timeout_defaults_and_url_overrides_reach_the_database(self):
+        snippet = (
+            "import config.settings as s; "
+            "from common.db_timeouts import option_settings; "
+            "o = option_settings(s.DATABASES['default']['OPTIONS']['options']); "
+            "print('ST', o['statement_timeout']); "
+            "print('LT', o['lock_timeout']); "
+            "print('IT', o['idle_in_transaction_session_timeout'])"
+        )
+        cases = (
+            (
+                "defaults",
+                "postgres://u:p@h:5432/db",
+                ("ST 5000", "LT 1000", "IT 60000"),
+            ),
+            (
+                "url override wins per setting",
+                (
+                    "postgres://u:p@h:5432/db?options="
+                    "-c%20statement_timeout%3D30000%20-c%20lock_timeout%3D250"
+                ),
+                ("ST 30000", "LT 250", "IT 60000"),
+            ),
+            (
+                "GUC names are case-insensitive",
+                ("postgres://u:p@h:5432/db?options=-c%20STATEMENT_TIMEOUT%3D30000"),
+                ("ST 30000", "LT 1000", "IT 60000"),
+            ),
+            (
+                # libpq's fused spelling is a URL pair too, not a name the
+                # defaults may fill in.
+                "fused -c pair wins per setting",
+                ("postgres://u:p@h:5432/db?options=-cstatement_timeout%3D30000"),
+                ("ST 30000", "LT 1000", "IT 60000"),
+            ),
+        )
+        for label, url, expected in cases:
+            with self.subTest(case=label):
+                res = run_settings_import(
+                    {**self._BOOT_ENV, "DATABASE_URL": url}, snippet=snippet
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                for line in expected:
+                    self.assertIn(line, res.stdout)
+
+    def test_pgoptions_is_appended_last_so_it_can_lift_the_caps(self):
+        # release.sh runs migrate with PGOPTIONS to outlive the request caps;
+        # libpq ignores PGOPTIONS when an options parameter is set, so
+        # settings.py appends it (last -c wins).
+        res = run_settings_import(
+            {
+                **self._BOOT_ENV,
+                "DATABASE_URL": "postgres://u:p@h:5432/db",
+                "PGOPTIONS": "-c statement_timeout=0 -c lock_timeout=0",
+            },
+            snippet=(
+                "import config.settings as s; "
+                "o = s.DATABASES['default']['OPTIONS']['options']; "
+                "from common.db_timeouts import option_settings; "
+                "p = option_settings(o); "
+                "print('ST', p['statement_timeout']); "
+                "print('LT', p['lock_timeout']); "
+                "print('IT', p['idle_in_transaction_session_timeout']); "
+                "print('TAIL', o.endswith('-c statement_timeout=0 -c lock_timeout=0'))"
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ST 0", res.stdout)
+        self.assertIn("LT 0", res.stdout)
+        self.assertIn("IT 60000", res.stdout)
+        self.assertIn("TAIL True", res.stdout)
+
+    def test_a_url_pair_wins_over_pgoptions(self):
+        # An explicit DATABASE_URL setting is the deployment's choice;
+        # PGOPTIONS still lifts the caps the URL did not name.
+        res = run_settings_import(
+            {
+                **self._BOOT_ENV,
+                "DATABASE_URL": (
+                    "postgres://u:p@h:5432/db?options=-c%20statement_timeout%3D30000"
+                ),
+                "PGOPTIONS": "-c statement_timeout=0 -c lock_timeout=0",
+            },
+            snippet=(
+                "import config.settings as s; "
+                "o = s.DATABASES['default']['OPTIONS']['options']; "
+                "from common.db_timeouts import option_settings; "
+                "p = option_settings(o); "
+                "print('ST', p['statement_timeout']); "
+                "print('LT', p['lock_timeout']); "
+                "print('IT', p['idle_in_transaction_session_timeout'])"
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ST 30000", res.stdout)
+        self.assertIn("LT 0", res.stdout)
+        self.assertIn("IT 60000", res.stdout)
 
     def test_malformed_database_url_falls_back_in_development(self):
         res = run_settings_import(
@@ -694,9 +801,10 @@ class DatabaseSessionTimeoutSmokeTests(TestCase):
     # #63 acceptance: the Postgres session timeouts in force on the live
     # connection are the ones the deployment documents. The only deployed
     # channel is DATABASE_URL ?options=-c name=value (forwarded into
-    # OPTIONS and applied by libpq at connect); with no -c pair the
-    # documented value is the stock server default 0 (no timeout), which
-    # is what SHOW reports. Skipped off Postgres: sqlite has no such GUCs.
+    # OPTIONS and applied by libpq at connect); settings.py appends the
+    # documented defaults (statement 5000, lock 1000, idle-in-transaction
+    # 60000 ms) when the URL names none, and a URL pair wins. Skipped off
+    # Postgres: sqlite has no such GUCs.
     TIMEOUT_GUCS = (
         "lock_timeout",
         "statement_timeout",
@@ -718,9 +826,7 @@ class DatabaseSessionTimeoutSmokeTests(TestCase):
 
     def test_session_timeouts_on_the_connection_match_the_documented_values(self):
         options = connection.settings_dict.get("OPTIONS") or {}
-        supplied = dict(
-            re.findall(r"-c\s+([A-Za-z_]+)=(\S+)", options.get("options", ""))
-        )
+        supplied = option_settings(options.get("options", ""))
         with connection.cursor() as cursor:
             for name in self.TIMEOUT_GUCS:
                 with self.subTest(setting=name):
@@ -919,7 +1025,7 @@ class StaticFilesProductionTests(SimpleTestCase):
         )
         self.assertLess(
             middleware.index("whitenoise.middleware.WhiteNoiseMiddleware"),
-            middleware.index("django.contrib.sessions.middleware.SessionMiddleware"),
+            middleware.index("common.middleware.ResilientSessionMiddleware"),
         )
 
     def test_static_serving_is_not_gated_on_debug(self):
