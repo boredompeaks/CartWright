@@ -146,7 +146,7 @@ class V1NamespacePinTests(TestCase):
 
 
 class LegacyAPIDeprecationTests(TestCase):
-    """PR1 (#79): legacy aliases serve identically but carry the sunset."""
+    """PR1 signal still answers under the removed legacy paths (#79 PR6)."""
 
     def test_removed_legacy_settings_404_still_carries_the_sunset(self):
         legacy = self.client.get("/api/settings/")

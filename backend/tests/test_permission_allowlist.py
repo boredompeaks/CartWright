@@ -72,8 +72,8 @@ _GUEST_ORDER_REASON = (
 
 
 # Every path below admits an anonymous caller on purpose. Each entry names the
-# reason in one line; the v1 entries are the same view objects included a
-# second time by config/urls.py, not a second decision to be public.
+# reason in one line; the one legacy entry is the kept restock alias, the same
+# view object as its v1 twin, not a second decision to be public.
 ALLOWLIST = {}
 ALLOWLIST.update(
     _public(

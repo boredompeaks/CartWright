@@ -1378,8 +1378,8 @@ def _repo_version():
 # require is_staff -- anonymous callers are challenged (401: JWT is the
 # first authentication class, so it supplies the Bearer challenge) and
 # non-staff authenticated callers are refused (403). V1-only:
-# config.openapi.only_v1_endpoints drops the legacy /api/ aliases from
-# every generation (live endpoint and the `spectacular` CLI alike). The
+# config.openapi.only_v1_endpoints keeps every generation (live endpoint and
+# the `spectacular` CLI alike) on the /api/v1/ contract. The
 # ErrorEnvelope component documents the one wire shape every error takes
 # (common/errors.py); annotated operations reference it directly (S12).
 SPECTACULAR_SETTINGS = {
