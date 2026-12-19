@@ -45,16 +45,17 @@ there.
    mint an installation token instead, for example with
    `actions/create-github-app-token@v2`, and set the step output as `GH_TOKEN`.
 
-4. Open a PR. The workflow skips drafts and PRs from forks, cancels superseded
-   runs for the same PR, and updates its own comment instead of adding a new one
-   on every push.
+4. Open a PR. The workflow runs on every PR and every push to it, cancels
+   superseded runs for the same PR, and updates its own comment instead of
+   adding a new one. Fork PRs are skipped because they get no secrets.
 
 ## Configuration
 
 - **Model**: change the `CARTWRIGHT_REVIEW_MODEL` repository variable; no file
   edit or redeploy is needed.
 - **Depth and cost**: `timeout-minutes` in the workflow, `steps` in the agent.
-- **Scope**: `paths-ignore` in the trigger. Drop entries to review docs too.
+- **Scope**: every PR runs. Add `paths-ignore` to the trigger if you want to
+  skip docs-only changes.
 - **Large PRs**: the diff is capped at 150000 bytes before it is attached.
 - **Prompt and tone**: edit the rubric in `.github/cartwright/reviewer-agent.md`.
   Keep the "finding must have a concrete failing scenario" rule; without it the
