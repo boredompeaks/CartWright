@@ -22,16 +22,13 @@ class CartMergeOnLoginTests(ApiTestCase):
 
     def _guest_cart(self, quantity=2, client=None):
         client = client or self.client
-        res = client.get("/api/v1/store/cart/")
-        self.assertEqual(res.status_code, 200, res.data)
-        cart_id = res.data["id"]
         res = client.post(
             "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": quantity},
             format="json",
         )
         self.assertEqual(res.status_code, 201, res.data)
-        return cart_id
+        return res.data["id"]
 
     def _storefront_login(self, username="buyer", password=PASSWORD):
         res = self.client.post(
@@ -146,13 +143,11 @@ class CartMergeOnLoginTests(ApiTestCase):
         self.seed_session_cart([(self.product, 1)])
         self.product.variants.update(stock=0)
         self.client.credentials()
-        res = self.client.get("/api/v1/store/cart/")
-        self.assertEqual(res.status_code, 200, res.data)
-        guest_cart = res.data["id"]
+        guest_cart = Cart.objects.create(session_id=self.client.session.session_key)
         # The add endpoint refuses quantity > stock, so both zero-stock
         # lines are placed directly to model stock dropping after the add.
-        CartItem.objects.create(cart_id=guest_cart, product=self.product, quantity=2)
-        CartItem.objects.create(cart_id=guest_cart, product=sold_out, quantity=1)
+        CartItem.objects.create(cart=guest_cart, product=self.product, quantity=2)
+        CartItem.objects.create(cart=guest_cart, product=sold_out, quantity=1)
 
         self._storefront_login()
 

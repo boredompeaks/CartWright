@@ -293,6 +293,17 @@ class ApiTestCase(TestCase):
     # Cart / checkout helpers
     # ------------------------------------------------------------------
 
+    def client_user_id(self, client):
+        """The user a client's bearer token names, or None for anonymous."""
+        header = (getattr(client, "_credentials", None) or {}).get(
+            "HTTP_AUTHORIZATION", ""
+        )
+        if not header.startswith("Bearer "):
+            return None
+        payload = header.split(" ", 1)[1].split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload))["user_id"]
+
     def current_cart(self, client=None):
         """The cart the given client's requests resolve to (D-04a).
 
@@ -303,14 +314,9 @@ class ApiTestCase(TestCase):
         duplicating ``resolve_cart``'s rules in every module.
         """
         client = client or self.client
-        header = (getattr(client, "_credentials", None) or {}).get(
-            "HTTP_AUTHORIZATION", ""
-        )
-        if header.startswith("Bearer "):
-            payload = header.split(" ", 1)[1].split(".")[1]
-            payload += "=" * (-len(payload) % 4)
-            claims = json.loads(base64.urlsafe_b64decode(payload))
-            return Cart.objects.get(user_id=claims["user_id"])
+        user_id = self.client_user_id(client)
+        if user_id is not None:
+            return Cart.objects.get(user_id=user_id)
         return Cart.objects.get(session_id=client.session.session_key)
 
     def seed_session_cart(self, items, client=None):
@@ -320,8 +326,7 @@ class ApiTestCase(TestCase):
         Returns the cart representation.
         """
         client = client or self.client
-        res = client.get("/api/v1/store/cart/")
-        self.assertEqual(res.status_code, 200, res.data)
+        res = None
         for product, quantity in items:
             res = client.post(
                 "/api/v1/store/cart/",
@@ -329,6 +334,16 @@ class ApiTestCase(TestCase):
                 format="json",
             )
             self.assertEqual(res.status_code, 201, res.data)
+        if res is None:
+            # The boot GET no longer mints a session/cart, so an empty seed
+            # establishes the one the client resolves to directly.
+            user_id = self.client_user_id(client)
+            if user_id is not None:
+                Cart.objects.get_or_create(user_id=user_id)
+            else:
+                Cart.objects.get_or_create(session_id=client.session.session_key)
+            res = client.get("/api/v1/store/cart/")
+            self.assertEqual(res.status_code, 200, res.data)
         return res.data
 
     def checkout_payload(self, **overrides):
