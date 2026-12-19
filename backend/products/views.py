@@ -45,6 +45,7 @@ from common.permissions import (
 )
 from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
 
+from .catalogue import catalogue_get
 from .models import Product, ProductVariant, StockMovement
 from .serializers import ProductSerializer, _ProductWriteSerializer
 
@@ -267,6 +268,116 @@ _PRODUCT_PAGE = inline_serializer(
 )
 
 
+def _catalogue_payload(request):
+    """The catalogue GET work: filters, facets, ordering, page, serializer."""
+    search = request.query_params.get("search")
+    category = request.query_params.get("category")
+    min_price = request.query_params.get("min_price")
+    max_price = request.query_params.get("max_price")
+    ordering = request.query_params.get("ordering")
+
+    # A public product with no active variant is not sellable, so it is not
+    # in the catalogue either.
+    products_data = _catalogue_queryset()
+
+    # Additive F7 params: only the documented truthy spellings filter;
+    # anything else is ignored, keeping pre-F7 requests byte-compatible.
+    in_stock = request.query_params.get("in_stock")
+    size_param = request.query_params.get("size")
+    facets_requested = request.query_params.get("facets") == "1"
+
+    if search:
+        products_data = _apply_search(products_data, search)
+
+    if in_stock is not None and in_stock.lower() in ("true", "1"):
+        products_data = _apply_in_stock(products_data)
+
+    if size_param is not None:
+        products_data = _apply_size(products_data, _parse_size(size_param))
+
+    if category:
+        products_data = products_data.filter(category__iexact=category)
+
+    try:
+        if min_price is not None:
+            min_price = Decimal(min_price)
+        if max_price is not None:
+            max_price = Decimal(max_price)
+    except (InvalidOperation, TypeError):
+        return Response(
+            {"error": "Price filters must be valid numbers"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    # Tested against None, not truthiness: "0" is a valid floor and is falsy.
+    # Both bounds read the active-variant minimum, not the legacy column.
+    if min_price is not None:
+        products_data = products_data.filter(from_price__gte=min_price)
+
+    if max_price is not None:
+        products_data = products_data.filter(from_price__lte=max_price)
+
+    allowed_ordering = [
+        "price",
+        "-price",
+        "name",
+        "-name",
+        "created_at",
+        "-created_at",
+    ]
+    price_ordering = {"price": "from_price", "-price": "-from_price"}
+
+    # Facets read the filtered queryset before ordering/pagination.
+    facets = _facets_for(products_data) if facets_requested else None
+
+    if ordering in allowed_ordering:
+        # Direction-matched pk tiebreaker makes explicit sorts total,
+        # so paginated ties cannot repeat or skip rows across pages.
+        # An explicit ordering always wins over relevance ranking.
+        tiebreaker = "-id" if ordering.startswith("-") else "id"
+        products_data = products_data.order_by(
+            price_ordering.get(ordering, ordering), tiebreaker
+        )
+    elif search and _is_postgres():
+        # Default (or explicit ``ordering=relevance``) when a search
+        # term is present on PostgreSQL; pk tiebreaker keeps pages total.
+        products_data = _order_by_relevance(products_data, search)
+    else:
+        # Paginator needs ordering: newest-first, with ``-id`` as the
+        # tiebreaker so identical requests partition identically.
+        products_data = products_data.order_by("-created_at", "-id")
+
+    paginator = Paginator(
+        products_data.prefetch_related(
+            Prefetch(
+                "variants",
+                queryset=ProductVariant.objects.order_by("position", "id"),
+            )
+        ),
+        settings.PRODUCTS_PAGE_SIZE,
+    )
+
+    page = paginator.get_page(request.query_params.get("page", 1))
+
+    serializer = ProductSerializer(
+        page.object_list,
+        many=True,
+        context={"staff": user_has_capability(request.user, "products.read")},
+    )
+
+    payload = {
+        "count": paginator.count,
+        "total_pages": paginator.num_pages,
+        "current_page": page.number,
+        "next_page": page.has_next(),
+        "previous_page": page.has_previous(),
+        "results": serializer.data,
+    }
+    if facets is not None:
+        payload["facets"] = facets
+    return payload
+
+
 @extend_schema_view(
     get=extend_schema(
         parameters=[
@@ -302,112 +413,7 @@ _PRODUCT_PAGE = inline_serializer(
 def product_list(request):
 
     if request.method == "GET":
-        search = request.query_params.get("search")
-        category = request.query_params.get("category")
-        min_price = request.query_params.get("min_price")
-        max_price = request.query_params.get("max_price")
-        ordering = request.query_params.get("ordering")
-
-        # A public product with no active variant is not sellable, so it is not
-        # in the catalogue either.
-        products_data = _catalogue_queryset()
-
-        # Additive F7 params: only the documented truthy spellings filter;
-        # anything else is ignored, keeping pre-F7 requests byte-compatible.
-        in_stock = request.query_params.get("in_stock")
-        size_param = request.query_params.get("size")
-        facets_requested = request.query_params.get("facets") == "1"
-
-        if search:
-            products_data = _apply_search(products_data, search)
-
-        if in_stock is not None and in_stock.lower() in ("true", "1"):
-            products_data = _apply_in_stock(products_data)
-
-        if size_param is not None:
-            products_data = _apply_size(products_data, _parse_size(size_param))
-
-        if category:
-            products_data = products_data.filter(category__iexact=category)
-
-        try:
-            if min_price is not None:
-                min_price = Decimal(min_price)
-            if max_price is not None:
-                max_price = Decimal(max_price)
-        except (InvalidOperation, TypeError):
-            return Response(
-                {"error": "Price filters must be valid numbers"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # Tested against None, not truthiness: "0" is a valid floor and is falsy.
-        # Both bounds read the active-variant minimum, not the legacy column.
-        if min_price is not None:
-            products_data = products_data.filter(from_price__gte=min_price)
-
-        if max_price is not None:
-            products_data = products_data.filter(from_price__lte=max_price)
-
-        allowed_ordering = [
-            "price",
-            "-price",
-            "name",
-            "-name",
-            "created_at",
-            "-created_at",
-        ]
-        price_ordering = {"price": "from_price", "-price": "-from_price"}
-
-        # Facets read the filtered queryset before ordering/pagination.
-        facets = _facets_for(products_data) if facets_requested else None
-
-        if ordering in allowed_ordering:
-            # Direction-matched pk tiebreaker makes explicit sorts total,
-            # so paginated ties cannot repeat or skip rows across pages.
-            # An explicit ordering always wins over relevance ranking.
-            tiebreaker = "-id" if ordering.startswith("-") else "id"
-            products_data = products_data.order_by(
-                price_ordering.get(ordering, ordering), tiebreaker
-            )
-        elif search and _is_postgres():
-            # Default (or explicit ``ordering=relevance``) when a search
-            # term is present on PostgreSQL; pk tiebreaker keeps pages total.
-            products_data = _order_by_relevance(products_data, search)
-        else:
-            # Paginator needs ordering: newest-first, with ``-id`` as the
-            # tiebreaker so identical requests partition identically.
-            products_data = products_data.order_by("-created_at", "-id")
-
-        paginator = Paginator(
-            products_data.prefetch_related(
-                Prefetch(
-                    "variants",
-                    queryset=ProductVariant.objects.order_by("position", "id"),
-                )
-            ),
-            settings.PRODUCTS_PAGE_SIZE,
-        )
-
-        page = paginator.get_page(request.query_params.get("page", 1))
-
-        serializer = ProductSerializer(
-            page.object_list,
-            many=True,
-            context={"staff": user_has_capability(request.user, "products.read")},
-        )
-
-        payload = {
-            "count": paginator.count,
-            "total_pages": paginator.num_pages,
-            "current_page": page.number,
-            "next_page": page.has_next(),
-            "previous_page": page.has_previous(),
-            "results": serializer.data,
-        }
-        if facets is not None:
-            payload["facets"] = facets
-        return Response(payload)
+        return catalogue_get(request, _catalogue_payload)
 
     # The GET branch above always returns, so a plain ``if`` is the
     # former ``elif`` minus the unreachable fall-through.
