@@ -32,7 +32,12 @@ type AuthContextValue = {
     password: string,
     totp?: string,
   ) => Promise<void>;
-  logout: () => void;
+  /**
+   * Resolves true once the local session is gone (server confirmed, or a
+   * definitive rejection), false when the call was shed and the server
+   * session may still be valid. Callers close sign-out UI only on true.
+   */
+  logout: () => Promise<boolean>;
 };
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -91,11 +96,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
-  const logout = useCallback(() => {
+  const logout = useCallback((): Promise<boolean> => {
     // Only the backend can revoke the HttpOnly cookie, so local state clears
     // once the call settles: a shed leaves the server session valid, and
     // clearing locally would be a half-logout another tab outlives. One retry
-    // after Retry-After, then keep the session so the user can retry.
+    // after Retry-After, then keep the session and report failure so the
+    // caller can keep its sign-out UI open (PR364-r5).
     const finish = () => {
       clearTokens();
       // Saved checkout details are PII and must not outlive logout.
@@ -104,21 +110,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       clearGuestToken();
       setUserId(null);
       setStatus("anonymous");
+      return true;
     };
-    const attempt = (retriesLeft: number) => {
-      void apiFetch("/api/v1/account/logout/", {
+    const attempt = (retriesLeft: number): Promise<boolean> =>
+      apiFetch("/api/v1/account/logout/", {
         method: "POST",
         auth: true,
       }).then(finish, (err) => {
         if (isOverload(err) && retriesLeft > 0) {
-          setTimeout(() => attempt(retriesLeft - 1), refreshRetryAfterMs());
-          return;
+          return new Promise<boolean>((resolve) => {
+            setTimeout(
+              () => resolve(attempt(retriesLeft - 1)),
+              refreshRetryAfterMs(),
+            );
+          });
         }
-        if (isOverload(err)) return;
-        finish();
+        if (isOverload(err)) return false;
+        return finish();
       });
-    };
-    attempt(1);
+    return attempt(1);
   }, []);
 
   return (
