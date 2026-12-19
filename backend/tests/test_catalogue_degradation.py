@@ -1,5 +1,6 @@
 """Catalogue read degradation: versioned cache, breaker and goodput counters."""
 
+import contextlib
 import random
 import threading
 import time
@@ -348,36 +349,46 @@ class CatalogueDegradationTests(ApiTestCase):
 
     def _database_down(self):
         """The middleware's session-timeout SQL and the view's build both fail
-        like a stopped PostgreSQL."""
-        return (
+        like a stopped PostgreSQL; the connection object is isolated so the
+        real one is never closed."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(
+            mock.patch.object(
+                common_middleware, "connection", mock.Mock(vendor="postgresql")
+            )
+        )
+        stack.enter_context(
             mock.patch.object(
                 common_middleware, "set_session_timeouts", side_effect=_db_timeout()
-            ),
+            )
+        )
+        stack.enter_context(
+            mock.patch.object(common_middleware, "reset_session_timeouts")
+        )
+        stack.enter_context(
             mock.patch.object(
                 product_views, "_catalogue_payload", side_effect=_db_timeout()
-            ),
+            )
         )
+        return stack
 
     def test_database_outage_with_fresh_cache_answers_200(self):
         first = self.client.get(URL)
-        setup, build = self._database_down()
-        with setup, build:
+        with self._database_down():
             response = self.client.get(URL)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), first.json())
 
     def test_database_outage_with_stale_cache_answers_degraded(self):
         self.client.get(URL)
-        setup, build = self._database_down()
         with mock.patch.object(catalogue, "_now", return_value=time.time() + 11):
-            with setup, build:
+            with self._database_down():
                 response = self.client.get(URL)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response[catalogue.DEGRADED_HEADER], "catalogue")
 
     def test_database_outage_without_cache_answers_503(self):
-        setup, build = self._database_down()
-        with setup, build:
+        with self._database_down():
             response = self.client.get(URL)
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response["Retry-After"], "5")
