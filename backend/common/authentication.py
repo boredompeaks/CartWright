@@ -22,9 +22,14 @@ class SessionCartCSRFAuthentication(SessionAuthentication):
         if user is not None and user.is_active:
             self.enforce_csrf(request)
             return None
-        if settings.SESSION_COOKIE_NAME in request._request.COOKIES:
+        cookies = request._request.COOKIES
+        if (
+            settings.SESSION_COOKIE_NAME in cookies
+            or settings.CSRF_COOKIE_NAME in cookies
+        ):
             # Guest-cart extension: an anonymous request carrying the session
-            # cookie is held to the same standard. A fresh visitor has no
-            # auth-bearing cookie, so there is nothing to forge.
+            # or the CSRF cookie the cart GET issued is held to the same
+            # standard. A fresh visitor has neither, so there is nothing to
+            # forge.
             self.enforce_csrf(request)
         return None

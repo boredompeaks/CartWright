@@ -14,9 +14,9 @@ from .models import Cart, CartItem
 def resolve_cart(request, create=True):
     """The cart this request owns, or None when ``create=False``.
 
-    ``create=False`` is for read/validation paths whose "no cart" is a documented
-    404 and must not mint one; the cart endpoint uses the default, whose GET is
-    the SPA's boot call and lazily creates the row.
+    ``create=False`` is for every read path: the cart GET (the SPA's boot
+    call) and validations whose "no cart" is a documented 404 must not mint
+    rows; only a mutation takes the default.
     """
     if request.user.is_authenticated:
         if not create:

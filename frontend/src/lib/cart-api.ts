@@ -10,7 +10,7 @@ const CART_AUTH = { auth: true } as const;
 /** The cart body plus the persisted coupon code (string or null). */
 export type CartWithCoupon = Cart & { coupon_code: string | null };
 
-/** GET lazily creates the resolved cart on the backend. */
+/** GET never writes: no cart yet answers `id: null`; the first mutation creates it. */
 export function getCart(): Promise<CartWithCoupon> {
   return apiFetch<CartWithCoupon>("/api/v1/store/cart/", CART_AUTH);
 }
