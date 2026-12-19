@@ -6,20 +6,19 @@ session-keyed cart; ``merge_session_cart_into_user_cart`` is the only bridge
 between the two, run once at sign-in.
 """
 
-import contextlib
-
 from django.conf import settings
 from django.contrib.sessions.backends.base import CreateError
 from django.core.signing import BadSignature, Signer
 from django.db import transaction
 from django.utils.crypto import get_random_string
 
+from common.authentication import GUEST_ID_COOKIE
+
 from .models import Cart, CartItem
 
 # The guest identity a read may issue before any session row exists. Signed so
 # a client cannot choose the key its session will later use; random so two
 # browsers never collide.
-GUEST_ID_COOKIE = "cart_guest"
 _GUEST_ID_SIGNER = Signer(salt="cart.guest-id")
 
 
@@ -52,7 +51,10 @@ def issue_guest_id(request, response):
         GUEST_ID_COOKIE,
         _GUEST_ID_SIGNER.sign(get_random_string(32)),
         httponly=True,
-        secure=not settings.DEBUG,
+        # The session cookie's own policy: secure=not DEBUG ignores an
+        # explicit SESSION_COOKIE_SECURE override and the browser then drops
+        # the guest cookie over HTTP, silently re-minting the identity.
+        secure=settings.SESSION_COOKIE_SECURE,
         samesite=settings.SESSION_COOKIE_SAMESITE,
     )
 
@@ -87,8 +89,13 @@ def resolve_cart(request, create=True):
         # concurrent request loses the primary-key race and keeps the winner's
         # row, so both end on the one cart the unique session_id owns.
         session._session_key = session_key
-        with contextlib.suppress(CreateError):
+        try:
             session.save(must_create=True)
+        except CreateError:
+            # Lost the insert race: the winner's row is authoritative. Reload
+            # it so the response-time save cannot overwrite it with this
+            # request's empty cache.
+            session.update(session.load())
         # The browser does not hold this key yet; the middleware must send it.
         session.modified = True
 

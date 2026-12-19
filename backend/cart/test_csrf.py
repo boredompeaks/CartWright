@@ -4,6 +4,7 @@ from django.test import tag
 from rest_framework.test import APIClient
 
 from cart.models import CartItem
+from cart.services import GUEST_ID_COOKIE
 from common.testing import ApiTestCase
 
 
@@ -37,6 +38,26 @@ class GuestCartCSRFEnforcementTests(ApiTestCase):
         self.token = csrf_token(self.client)
 
     def test_add_with_csrf_cookie_and_no_token_is_403(self):
+        res = self.client.post(
+            "/api/v1/store/cart/",
+            {"product_id": self.product.id, "quantity": 1},
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, 403)
+        self.assertIn("CSRF", str(res.data["error"]))
+        self.assertFalse(CartItem.objects.exists())
+
+    def test_add_with_only_the_guest_cookie_and_no_token_is_403(self):
+        """The guest cookie is a cart credential, so it arms the CSRF gate.
+
+        A request carrying only ``cart_guest`` resolves and mutates that
+        guest's cart; without a token it must be refused exactly like one
+        carrying ``sessionid``/``csrftoken``.
+        """
+        self.assertIn(GUEST_ID_COOKIE, self.client.cookies)
+        del self.client.cookies[settings.CSRF_COOKIE_NAME]
+
         res = self.client.post(
             "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": 1},

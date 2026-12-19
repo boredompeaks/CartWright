@@ -11,13 +11,15 @@ inserts the session row atomically (insert-if-absent) under it, so the unique
 import threading
 
 from django.conf import settings
+from django.contrib.sessions.backends.db import SessionStore
 from django.contrib.sessions.models import Session
 from django.db import close_old_connections, connection
-from django.test import TransactionTestCase, tag
+from django.test import TransactionTestCase, override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIClient
 
 from cart.models import Cart
+from cart.services import _GUEST_ID_SIGNER
 from products.models import Product
 
 # The cookie name is part of the browser-visible contract; pinned literally so
@@ -201,3 +203,61 @@ class GuestIdentityCookieTests(TransactionTestCase):
         self.assertNotEqual(
             response.cookies[GUEST_ID_COOKIE].value, "chosen-by-the-client"
         )
+
+    def test_guest_cookie_secure_flag_follows_the_session_cookie_policy(self):
+        """Divergent config: the browser drops a Secure cookie set over HTTP.
+
+        ``secure=not DEBUG`` ignores an explicit ``SESSION_COOKIE_SECURE``
+        override, so with DEBUG=false and the session cookie configured
+        insecure the guest cookie was Secure while the session cookie was
+        not: the browser stored but never replayed it, silently re-minting
+        the identity on every request. Both directions pin the setting, not
+        DEBUG, as the source.
+        """
+        cases = (
+            {"DEBUG": False, "SESSION_COOKIE_SECURE": False},
+            {"DEBUG": True, "SESSION_COOKIE_SECURE": True},
+        )
+        for overrides in cases:
+            with self.subTest(**overrides), override_settings(**overrides):
+                client = APIClient()
+                response = client.get("/api/v1/store/cart/")
+                self.assertEqual(response.status_code, 200, response.data)
+                self.assertEqual(
+                    bool(response.cookies[GUEST_ID_COOKIE]["secure"]),
+                    overrides["SESSION_COOKIE_SECURE"],
+                )
+
+    def test_lost_session_insert_keeps_the_winner_s_data(self):
+        """A CreateError loser must not save its empty cache over the row.
+
+        The guest cookie names a session another request already inserted
+        (the winner may hold data, e.g. the guest checkout token). The loser
+        used to leave ``modified=True`` with an empty in-memory session, so
+        the response-time save force-updated the winner's row to ``{}``.
+        """
+        winner = SessionStore()
+        winner["guest_order"] = 7
+        winner.save()
+        winner_key = winner.session_key
+        client = APIClient()
+        client.cookies[GUEST_ID_COOKIE] = _GUEST_ID_SIGNER.sign(winner_key)
+        product = Product.objects.create(
+            name="Rose",
+            description="d",
+            price="10.00",
+            size=50,
+            stock=5,
+            category="Floral",
+        )
+
+        response = client.post(
+            "/api/v1/store/cart/",
+            {"product_id": product.id, "quantity": 1},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(SessionStore(session_key=winner_key).get("guest_order"), 7)
+        self.assertEqual(Cart.objects.get().session_id, winner_key)
+        self.assertEqual(client.cookies[settings.SESSION_COOKIE_NAME].value, winner_key)
