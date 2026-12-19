@@ -80,10 +80,18 @@ class V1NamespacePinTests(TestCase):
             "/api/admin/orders/",
             "/api/admin/inventory/adjustments/",
             "/api/shipping/estimate/",
+            "/api/nope-xyz-71/",
         ):
             with self.subTest(path=url_path):
                 with self.assertRaises(Resolver404):
                     resolve(url_path)
+                # The Sunset promise went with the mount: a legacy 404 must
+                # carry none of its headers back.
+                response = self.client.get(url_path)
+                self.assertEqual(response.status_code, 404)
+                self.assertIsNone(response.get("Deprecation"))
+                self.assertIsNone(response.get("Sunset"))
+                self.assertIsNone(response.get("Link"))
 
     def test_kept_restock_alias_still_resolves(self):
         self.assertIs(
@@ -95,6 +103,10 @@ class V1NamespacePinTests(TestCase):
         self.assertEqual(legacy.status_code, 200)
         self.assertEqual(v1.status_code, 200)
         self.assertEqual(legacy.content, v1.content)
+        for response in (legacy, v1):
+            self.assertIsNone(response.get("Deprecation"))
+            self.assertIsNone(response.get("Sunset"))
+            self.assertIsNone(response.get("Link"))
 
     def test_no_legacy_api_pattern_remains_mounted(self):
         def walk(patterns, prefix=""):

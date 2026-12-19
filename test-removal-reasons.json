@@ -136,5 +136,95 @@
     "reason_code": "RENAMED_TEST",
     "covered_by": "backend/tests/test_error_envelope.py::ErrorEnvelopeWireTests::test_guest_email_400_bytes_are_envelope",
     "reason": "The wire pin survives renamed for the new gate: the guest-email 400 body is asserted byte-for-byte as the same envelope."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_removed_legacy_settings_404_still_carries_the_sunset",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "This slice removes the legacy /api/ mount and its Sunset/Deprecation promise; no successor asserts headers that no longer exist. V1NamespacePinTests.test_legacy_paths_are_unmatched now pins the 404s carry none of the three headers."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_removed_legacy_products_404_still_carries_the_sunset",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "Same removed promise as the settings case: the legacy products path is an ordinary 404 now, pinned header-free by V1NamespacePinTests.test_legacy_paths_are_unmatched."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_legacy_hit_log_record_fields_without_secrets",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "The legacy census log is deleted with the middleware, so there are no record fields left to assert or redact."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_v1_hit_emits_no_legacy_log",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "With no legacy hit log anywhere, a v1 request has nothing to suppress."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_unknown_legacy_404_is_deprecated_without_link",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "An unknown legacy path is an ordinary 404 with no deprecation signal or census line, so the without-link distinction is unobservable."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_kept_restock_alias_serves_identically_without_sunset",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "The no-Sunset half is obsolete; the surviving V1NamespacePinTests.test_kept_restock_alias_still_resolves keeps the content-equality half and now also pins the absent Deprecation/Sunset/Link headers."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_v1_path_mapping_literals",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "v1_path_for_legacy_path is deleted with the legacy mount; there is no mapping left to pin."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_log_safe_escapes_line_breaks",
+    "reason_code": "RENAMED_TEST",
+    "covered_by": "backend/tests/test_db_timeouts.py::TimeoutPolicyTests::test_log_safe_escapes_line_breaks",
+    "reason": "log_safe survives the middleware cleanup; the same escaping assertions moved verbatim to TimeoutPolicyTests."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_crlf_legacy_path_single_log_record_and_no_500",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "A CRLF legacy path now falls through the ordinary resolver to a plain 404: there is no census record to keep single-line and no Sunset header to forge."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_deprecated_path_classification_literals",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "is_deprecated_legacy_api_path is deleted with the legacy mount."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_deprecation_is_rfc9745_sf_date_for_removal_instant",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "The 2027-06-30 removal instant is no longer announced, so no Deprecation/Sunset date remains to parse."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_head_and_options_on_a_removed_legacy_path_carry_the_sunset",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "HEAD and OPTIONS on a legacy path are plain 404s now, with no Sunset to carry."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_unhandled_500_legacy_carries_headers_v1_clean",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "The 500-carries-headers behaviour is gone with the middleware, and the boom urlconf existed only for this pin."
+  },
+  {
+    "test_id": "LegacyAPIDeprecationTests.test_admin_and_health_carry_no_deprecation_headers",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "Negative pin for a deleted middleware: admin and health cannot gain its headers any more."
+  },
+  {
+    "test_id": "TimeoutPolicyTests.test_legacy_api_aliases_get_the_same_class",
+    "reason_code": "OBSOLETE_BEHAVIOUR",
+    "covered_by": null,
+    "reason": "The legacy-to-v1 mapping is dropped from the DB-timeout classifier; the v1 path classes stay pinned by TimeoutPolicyTests.test_path_classes_match_the_design_table."
   }
 ]
