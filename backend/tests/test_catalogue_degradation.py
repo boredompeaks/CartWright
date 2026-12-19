@@ -5,10 +5,13 @@ import threading
 import time
 from unittest import mock
 
+from django.conf import settings
 from django.core.cache import cache
 from django.db import OperationalError, connection
+from django.http import QueryDict
 from django.test.utils import CaptureQueriesContext
 
+from common.breaker import CircuitBreaker
 from common.testing import ApiTestCase
 from products import catalogue
 from products import views as product_views
@@ -203,6 +206,67 @@ class CatalogueDegradationTests(ApiTestCase):
                 response = self.client.get(URL, {"search": f"rose-{index}"})
                 self.assertEqual(response.status_code, 200)
         self.assertEqual(catalogue.breaker.state(), "open")
+
+    def test_breaker_defaults_and_closed_state(self):
+        bare = CircuitBreaker("bare")
+        self.assertEqual((bare.threshold, bare.window, bare.open_for), (5, 30.0, 30.0))
+        self.assertIs(bare._clock, time.time)
+        self.assertEqual(bare.state(), "closed")
+        self.assertTrue(bare.allow())
+
+    def test_state_at_the_open_boundary_is_half_open(self):
+        for _ in range(5):
+            catalogue.breaker.record_failure()
+        open_until = cache.get(catalogue.breaker._open_key)
+        with mock.patch.object(catalogue.breaker, "_clock", return_value=open_until):
+            self.assertEqual(catalogue.breaker.state(), "half-open")
+
+    def test_a_late_failure_while_open_does_not_extend_the_window(self):
+        for _ in range(5):
+            catalogue.breaker.record_failure()
+        open_until = cache.get(catalogue.breaker._open_key)
+        catalogue.breaker.record_failure()
+        self.assertEqual(cache.get(catalogue.breaker._open_key), open_until)
+        self.assertEqual(catalogue.breaker.failure_count(), 0)
+
+    def test_plain_success_keeps_the_failure_window(self):
+        catalogue.breaker.record_failure()
+        catalogue.breaker.record_failure()
+        catalogue.breaker.record_success()
+        self.assertEqual(catalogue.breaker.failure_count(), 2)
+
+    def test_probe_success_closes_the_breaker(self):
+        for _ in range(5):
+            catalogue.breaker.record_failure()
+        with mock.patch.object(
+            catalogue.breaker, "_clock", return_value=time.time() + 31
+        ):
+            self.assertTrue(catalogue.breaker.allow())
+            self.assertTrue(catalogue.breaker.probe_pending())
+            catalogue.breaker.record_success()
+        self.assertEqual(catalogue.breaker.state(), "closed")
+        self.assertEqual(catalogue.breaker.failure_count(), 0)
+
+    def test_deadline_follows_the_request_class(self):
+        cases = (
+            (QueryDict("search=rose"), settings.CATALOGUE_SEARCH_DEADLINE_MS),
+            (QueryDict("facets=1"), settings.CATALOGUE_FACETS_DEADLINE_MS),
+            (QueryDict(""), settings.CATALOGUE_LIST_DEADLINE_MS),
+        )
+        for query, expected in cases:
+            with self.subTest(query=query):
+                request = mock.Mock(query_params=query)
+                self.assertEqual(catalogue._deadline_ms(request), expected)
+
+    def test_deleting_a_product_bumps_the_version(self):
+        product = Product.objects.first()
+        variant = product.variants.first()
+        version = catalogue.catalogue_version()
+        variant.delete()
+        self.assertNotEqual(catalogue.catalogue_version(), version)
+        version = catalogue.catalogue_version()
+        product.delete()
+        self.assertNotEqual(catalogue.catalogue_version(), version)
 
     # -- degradation ---------------------------------------------------
 
