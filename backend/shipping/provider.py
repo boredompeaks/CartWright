@@ -5,15 +5,19 @@ never repo files, never logged -- a ``ShippingProvider`` row carries only the
 tracking-link registry that existed before this seam.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from django.conf import settings
 from django.utils.module_loading import import_string
 
 from common.money import quantize_money
+
+if TYPE_CHECKING:
+    from orders.models import Order
 
 # The code plus seven methods every adapter must provide; the boot check
 # (shipping.checks) proves a configured adapter conforms before boot.
@@ -54,7 +58,7 @@ class ShippingProviderUnavailable(Exception):
     carrier may have booked); only a received error RESPONSE sets it False.
     """
 
-    def __init__(self, *args, ambiguous=True):
+    def __init__(self, *args: object, ambiguous: bool = True) -> None:
         super().__init__(*args)
         self.ambiguous = ambiguous
 
@@ -67,7 +71,7 @@ class CodAmountMismatch(ValueError):
     """A COD collectable does not equal the order total it must bind to."""
 
 
-def validate_carrier_status(status):
+def validate_carrier_status(status: str) -> str:
     """Return ``status`` when it is core vocabulary, else raise."""
     if status not in CORE_CARRIER_STATUSES:
         raise UnknownCarrierStatus(f"unknown carrier status: {status!r}")
@@ -96,7 +100,7 @@ class BookingRecord:
     label_url: str | None = None
     provider_order_id: str | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.awb:
             raise ValueError("BookingRecord requires a non-empty awb")
 
@@ -109,7 +113,7 @@ class CarrierScan:
     occurred_at: datetime | None = None
     location: str = ""
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         validate_carrier_status(self.status)
 
 
@@ -122,13 +126,13 @@ class CarrierEvent:
     occurred_at: datetime | None = None
     location: str = ""
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.awb:
             raise ValueError("CarrierEvent requires a non-empty awb")
         validate_carrier_status(self.status)
 
     @property
-    def scan(self):
+    def scan(self) -> CarrierScan:
         return CarrierScan(
             status=self.status, occurred_at=self.occurred_at, location=self.location
         )
@@ -159,31 +163,37 @@ class ShippingAdapter(Protocol):
     code: str
 
     def check_serviceability(
-        self, pincode, weight_grams, cod=False
+        self, pincode: str, weight_grams: int, cod: bool = False
     ) -> ServiceabilityResult: ...
 
-    def quote(self, pincode, weight_grams, cod=False) -> QuoteResult: ...
+    def quote(
+        self, pincode: str, weight_grams: int, cod: bool = False
+    ) -> QuoteResult: ...
 
-    def book_shipment(self, *, order, parcel) -> BookingRecord: ...
+    def book_shipment(self, *, order: "Order", parcel: Parcel) -> BookingRecord: ...
 
-    def cancel_shipment(self, awb) -> bool: ...
+    def cancel_shipment(self, awb: str) -> bool: ...
 
-    def fetch_tracking(self, awb) -> list[CarrierScan]: ...
+    def fetch_tracking(self, awb: str) -> list[CarrierScan]: ...
 
-    def verify_webhook_signature(self, raw_body: bytes, headers) -> bool: ...
+    def verify_webhook_signature(
+        self, raw_body: bytes, headers: Mapping[str, str]
+    ) -> bool: ...
 
-    def parse_webhook(self, payload) -> CarrierEvent: ...
+    def parse_webhook(self, payload: object) -> CarrierEvent: ...
 
 
-def validate_cod_collectable(order, cod_amount):
+def validate_cod_collectable(order: "Order", cod_amount: Decimal | None) -> Decimal:
     """Bind a COD collectable to its order total, or raise.
 
     The amount a COD parcel collects must be the order total exactly
     (quantized): a carrier told to collect anything else would settle a
     different debt from the one the customer agreed to.
     """
-    expected = quantize_money(order.total_amount)
-    actual = quantize_money(cod_amount) if cod_amount is not None else None
+    expected: Decimal = quantize_money(order.total_amount)
+    actual: Decimal | None = (
+        quantize_money(cod_amount) if cod_amount is not None else None
+    )
     if actual != expected:
         raise CodAmountMismatch(
             f"cod collectable {actual} does not equal order total {expected}"
@@ -195,22 +205,24 @@ def validate_cod_collectable(order, cod_amount):
 # settings import, mirroring orders.provider.get_provider_adapter): the class
 # is instantiated zero-argument so override_settings resolves its own set and
 # stateless adapters read current settings per call.
-_adapter_cache: dict[tuple[str, ...], tuple[Any, ...]] = {}
+_adapter_cache: dict[tuple[str, ...], tuple[ShippingAdapter, ...]] = {}
 
 
-def get_shipping_adapters():
+def get_shipping_adapters() -> tuple[ShippingAdapter, ...]:
     """The configured adapter instances, in settings order ([] = disabled)."""
-    paths = tuple(getattr(settings, "SHIPPING_PROVIDER_ADAPTERS", ()) or ())
+    paths: tuple[str, ...] = tuple(
+        getattr(settings, "SHIPPING_PROVIDER_ADAPTERS", ()) or ()
+    )
     if not paths:
         return ()
-    cached = _adapter_cache.get(paths)
+    cached: tuple[ShippingAdapter, ...] | None = _adapter_cache.get(paths)
     if cached is None:
         cached = tuple(import_string(path)() for path in paths)
         _adapter_cache[paths] = cached
     return cached
 
 
-def get_adapter_for_code(code):
+def get_adapter_for_code(code: str) -> ShippingAdapter | None:
     """The enabled adapter naming ``code``, or ``None`` when none does."""
     for adapter in get_shipping_adapters():
         if getattr(adapter, "code", None) == code:

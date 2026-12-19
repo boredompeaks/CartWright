@@ -27,7 +27,7 @@ class VariantlessLegacyReadTests(ApiTestCase):
         self.product = make_legacy_product()
 
     def test_public_list_detail_and_price_filters_use_legacy_columns(self):
-        res = self.client.get("/api/products/")
+        res = self.client.get("/api/v1/store/products/")
 
         self.assertEqual(res.status_code, 200, res.data)
         row = next(
@@ -42,7 +42,7 @@ class VariantlessLegacyReadTests(ApiTestCase):
         self.assertEqual(row["variants"], [])
 
         filtered = self.client.get(
-            "/api/products/", {"min_price": "12", "max_price": "13"}
+            "/api/v1/store/products/", {"min_price": "12", "max_price": "13"}
         )
         self.assertEqual(filtered.status_code, 200, filtered.data)
         self.assertEqual(
@@ -50,7 +50,7 @@ class VariantlessLegacyReadTests(ApiTestCase):
             [self.product.slug],
         )
 
-        detail = self.client.get(f"/api/products/{self.product.slug}/")
+        detail = self.client.get(f"/api/v1/store/products/{self.product.slug}/")
         self.assertEqual(detail.status_code, 200, detail.data)
         self.assertEqual(detail.data["price"], "12.34")
         self.assertEqual(detail.data["stock"], 7)
@@ -64,7 +64,7 @@ class VariantlessLegacyReadTests(ApiTestCase):
         )
         self.update_variants(inactive, is_active=False)
 
-        res = self.client.get("/api/products/")
+        res = self.client.get("/api/v1/store/products/")
 
         self.assertEqual(res.status_code, 200, res.data)
         slugs = {item["slug"] for item in res.data["results"]}
@@ -97,7 +97,7 @@ class VariantlessLegacyReadTests(ApiTestCase):
         self.api_login("legacy-buyer")
 
         self.seed_session_cart([(self.product, 2)])
-        cart = self.client.get("/api/cart/")
+        cart = self.client.get("/api/v1/store/cart/")
 
         self.assertEqual(cart.status_code, 200, cart.data)
         line = cart.data["items"][0]
@@ -133,7 +133,7 @@ class VariantStockWritePermissionTests(ApiTestCase):
         # A catalogue editor may still replace the variant set when the
         # aggregate stock (the sellable quantity) does not move.
         same_stock = self.client.patch(
-            f"/api/products/{self.product.slug}/",
+            f"/api/v1/store/products/{self.product.slug}/",
             {"variants": [{"name": "Default", "price": "10.00", "stock": 10}]},
             format="json",
         )
@@ -143,7 +143,7 @@ class VariantStockWritePermissionTests(ApiTestCase):
         for requested in (11, 9):
             with self.subTest(requested=requested):
                 res = self.client.patch(
-                    f"/api/products/{self.product.slug}/",
+                    f"/api/v1/store/products/{self.product.slug}/",
                     {
                         "variants": [
                             {
@@ -167,7 +167,7 @@ class VariantStockWritePermissionTests(ApiTestCase):
         self.api_login("staff")
 
         res = self.client.patch(
-            f"/api/products/{self.product.slug}/",
+            f"/api/v1/store/products/{self.product.slug}/",
             {
                 "variants": [
                     {"name": "Default", "price": "10.00", "stock": 12},
@@ -198,7 +198,7 @@ class VariantStockWritePermissionTests(ApiTestCase):
         self.assertEqual(movement.created_by.username, "staff")
 
         reduced = self.client.patch(
-            f"/api/products/{self.product.slug}/",
+            f"/api/v1/store/products/{self.product.slug}/",
             {
                 "variants": [
                     {"name": "Default", "price": "10.00", "stock": 1},
@@ -219,7 +219,7 @@ class VariantStockWritePermissionTests(ApiTestCase):
         # Creation is the opening balance: explicit variants still must not
         # mint a ledger row.
         created = self.client.post(
-            "/api/products/",
+            "/api/v1/store/products/",
             {
                 "name": "Opening Variants",
                 "description": "Opening balance through nested variants.",

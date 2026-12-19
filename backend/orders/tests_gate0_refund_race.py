@@ -69,7 +69,7 @@ def _staff():
 
 
 def _request(user):
-    request = RequestFactory().post("/api/orders/1/refund/")
+    request = RequestFactory().post("/api/v1/store/orders/1/refund/")
     request.user = user
     return request
 

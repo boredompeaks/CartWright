@@ -34,7 +34,7 @@ urlpatterns = [
 class ErrorEnvelopeTests(ApiTestCase):
     def test_adhoc_error_body_is_enveloped(self):
         self.make_product()
-        res = self.client.get("/api/products/does-not-exist/")
+        res = self.client.get("/api/v1/store/products/does-not-exist/")
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(
             res.data,
@@ -46,7 +46,7 @@ class ErrorEnvelopeTests(ApiTestCase):
         )
 
     def test_drf_permission_denial_is_enveloped(self):
-        res = self.client.post("/api/products/", {"name": "X"}, format="json")
+        res = self.client.post("/api/v1/store/products/", {"name": "X"}, format="json")
         self.assertEqual(res.status_code, 403, res.data)
         self.assertEqual(
             res.data,
@@ -58,7 +58,7 @@ class ErrorEnvelopeTests(ApiTestCase):
         )
 
     def test_drf_authentication_error_is_enveloped(self):
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         self.assertEqual(res.status_code, 401, res.data)
         self.assertEqual(res.data["code"], "not_authenticated")
         self.assertIsInstance(res.data["error"], str)
@@ -66,7 +66,7 @@ class ErrorEnvelopeTests(ApiTestCase):
 
     def test_serializer_field_errors_move_into_details(self):
         res = self.client.post(
-            "/api/accounts/register/", {"username": "enveloper"}, format="json"
+            "/api/v1/account/register/", {"username": "enveloper"}, format="json"
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["code"], "validation_error")
@@ -130,13 +130,13 @@ class ErrorEnvelopeWireTests(ApiTestCase):
                 self.assertFalse({"error", "code", "details"} <= set(value))
 
     def test_401_permission_bytes_are_envelope(self):
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         self.assertEqual(res.status_code, 401)
         self._assert_envelope_once(self._wire_body(res), code="not_authenticated")
 
     def test_400_validation_bytes_are_envelope(self):
         res = self.client.post(
-            "/api/accounts/register/", {"username": "wirepin"}, format="json"
+            "/api/v1/account/register/", {"username": "wirepin"}, format="json"
         )
         self.assertEqual(res.status_code, 400)
         body = self._wire_body(res)
@@ -145,7 +145,7 @@ class ErrorEnvelopeWireTests(ApiTestCase):
         self.assertIsInstance(body["details"].get("password"), list)
 
     def test_403_permission_bytes_are_envelope(self):
-        res = self.client.post("/api/products/", {"name": "X"}, format="json")
+        res = self.client.post("/api/v1/store/products/", {"name": "X"}, format="json")
         self.assertEqual(res.status_code, 403)
         body = self._wire_body(res)
         self._assert_envelope_once(body, code="permission_denied")
@@ -158,7 +158,7 @@ class ErrorEnvelopeWireTests(ApiTestCase):
         product = self.make_product()
         self.seed_session_cart([(product, 1)])
         res = self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="envelope-guest-checkout",
@@ -191,25 +191,29 @@ class ErrorEnvelopeContract71Tests(ApiTestCase):
 
     def test_400_validation_field_errors_preserved_in_details(self):
         res = self.client.post(
-            "/api/accounts/register/", {"username": "contract71"}, format="json"
+            "/api/v1/account/register/", {"username": "contract71"}, format="json"
         )
         body = self._assert_envelope(res, 400, "validation_error")
         self.assertEqual(body["error"], "Validation failed.")
         self.assertIsInstance(body["details"]["password"], list)
 
     def test_401_auth_envelope_orders(self):
-        self._assert_envelope(self.client.get("/api/orders/"), 401, "not_authenticated")
+        self._assert_envelope(
+            self.client.get("/api/v1/store/orders/"), 401, "not_authenticated"
+        )
 
     def test_403_permission_envelope_products(self):
         self._assert_envelope(
-            self.client.post("/api/products/", {"name": "X"}, format="json"),
+            self.client.post("/api/v1/store/products/", {"name": "X"}, format="json"),
             403,
             "permission_denied",
         )
 
     def test_404_view_envelope_products(self):
         body = self._assert_envelope(
-            self.client.get("/api/products/does-not-exist-71/"), 404, "not_found"
+            self.client.get("/api/v1/store/products/does-not-exist-71/"),
+            404,
+            "not_found",
         )
         self.assertEqual(body["error"], "Product not found")
         self.assertEqual(body["details"], {})
@@ -229,7 +233,7 @@ class ErrorEnvelopeContract71Tests(ApiTestCase):
 
     def test_405_method_not_allowed_envelope(self):
         self._assert_envelope(
-            self.client.put("/api/orders/checkout/", {}, format="json"),
+            self.client.put("/api/v1/store/orders/checkout/", {}, format="json"),
             405,
             "method_not_allowed",
         )
@@ -238,7 +242,7 @@ class ErrorEnvelopeContract71Tests(ApiTestCase):
         res = None
         for i in range(10):
             res = self.client.post(
-                "/api/accounts/register/",
+                "/api/v1/account/register/",
                 {"username": f"thr71-{i}"},
                 format="json",
             )
@@ -260,7 +264,7 @@ class ErrorEnvelopeContract71Tests(ApiTestCase):
 
     def test_malformed_json_body_is_validation_envelope(self):
         res = self.client.post(
-            "/api/accounts/register/",
+            "/api/v1/account/register/",
             data="{broken",
             content_type="application/json",
         )
@@ -269,14 +273,14 @@ class ErrorEnvelopeContract71Tests(ApiTestCase):
 
     def test_nonobject_json_body_reads_as_missing_fields_cart(self):
         res = self.client.post(
-            "/api/cart/", data="[1,2]", content_type="application/json"
+            "/api/v1/store/cart/", data="[1,2]", content_type="application/json"
         )
         body = self._assert_envelope(res, 400, "validation_error")
         self.assertEqual(body["error"], "product_id is required")
 
     def test_success_response_is_not_enveloped(self):
         self.make_product()
-        res = self.client.get("/api/products/")
+        res = self.client.get("/api/v1/store/products/")
         self.assertEqual(res.status_code, 200, res.content)
         body = self._body(res)
         self.assertNotIn("code", body)
@@ -289,15 +293,15 @@ class ErrorEnvelopeContract71Tests(ApiTestCase):
                 with self.assertRaisesRegex(
                     NonEnvelopeErrorResponse,
                     r"\ANon-envelope error response from GET "
-                    r"/api/products/does-not-exist-71/: ad-hoc error body "
+                    r"/api/v1/store/products/does-not-exist-71/: ad-hoc error body "
                     r"\(status 404\); raise a DRF exception instead\Z",
                 ):
-                    self.client.get("/api/products/does-not-exist-71/")
+                    self.client.get("/api/v1/store/products/does-not-exist-71/")
         self.assertEqual(
             cm.output,
             [
                 "ERROR:common.errors:Strict error envelope: ad-hoc error body "
-                "would rewrite GET /api/products/does-not-exist-71/ (status 404)"
+                "would rewrite GET /api/v1/store/products/does-not-exist-71/ (status 404)"
             ],
         )
 
@@ -353,22 +357,22 @@ class ErrorEnvelopeContract71Tests(ApiTestCase):
         # APPEND_SLASH redirect; strict mode must not pre-empt it with a 500.
         for strict in (False, True):
             with override_settings(ERROR_ENVELOPE_STRICT=strict):
-                res = self.client.get("/api/products")
+                res = self.client.get("/api/v1/store/products")
                 self.assertEqual(res.status_code, 301, res.content)
-                self.assertTrue(res["Location"].endswith("/api/products/"))
+                self.assertTrue(res["Location"].endswith("/api/v1/store/products/"))
 
     def test_append_slash_off_slashless_resolvable_url_is_envelope(self):
         # APPEND_SLASH=False: CommonMiddleware will not redirect, so the
         # unmatched-route envelope applies even though the slashed path exists.
         with override_settings(APPEND_SLASH=False):
-            res = self.client.get("/api/products")
+            res = self.client.get("/api/v1/store/products")
             body = self._assert_envelope(res, 404, "not_found")
             self.assertEqual(body["error"], "Not found.")
             with override_settings(ERROR_ENVELOPE_STRICT=True):
                 with self.assertRaisesRegex(
                     NonEnvelopeErrorResponse, "unmatched API route"
                 ):
-                    self.client.get("/api/products")
+                    self.client.get("/api/v1/store/products")
 
     def test_slashless_unmatched_api_url_is_envelope_404(self):
         res = self.client.get("/api/nope-xyz-71")
@@ -378,9 +382,9 @@ class ErrorEnvelopeContract71Tests(ApiTestCase):
         self.make_product()
         with override_settings(ERROR_ENVELOPE_STRICT=True):
             self._assert_envelope(
-                self.client.get("/api/orders/"), 401, "not_authenticated"
+                self.client.get("/api/v1/store/orders/"), 401, "not_authenticated"
             )
-            res = self.client.get("/api/products/")
+            res = self.client.get("/api/v1/store/products/")
             self.assertEqual(res.status_code, 200, res.content)
 
     def test_handler_does_not_double_wrap_an_envelope(self):

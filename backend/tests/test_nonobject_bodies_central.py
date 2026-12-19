@@ -75,7 +75,7 @@ class CentralGuardSerializerShapeTests(ApiTestCase):
             with self.subTest(body=body):
                 cache.clear()
                 res = self.client.post(
-                    "/api/products/", body, content_type="application/json"
+                    "/api/v1/store/products/", body, content_type="application/json"
                 )
                 self.assertEqual(res.status_code, 400, res.data)
                 self.assertEqual(res.data["code"], "validation_error")
@@ -89,7 +89,7 @@ class CentralGuardSerializerShapeTests(ApiTestCase):
             with self.subTest(body=body):
                 cache.clear()
                 res = self.client.patch(
-                    f"/api/products/{self.product.slug}/",
+                    f"/api/v1/store/products/{self.product.slug}/",
                     body,
                     content_type="application/json",
                 )
@@ -108,7 +108,7 @@ class CentralGuardSerializerShapeTests(ApiTestCase):
             "stock": 1,
             "category": "Floral",
         }
-        res = self.client.post("/api/products/", payload, format="json")
+        res = self.client.post("/api/v1/store/products/", payload, format="json")
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(res.data["slug"], "central-guard-cartwright")
 
@@ -122,15 +122,19 @@ class CentralGuardBlindProbesTests(ApiTestCase):
 
     def test_empty_body_matches_empty_object(self):
         cache.clear()
-        empty = self.client.post("/api/products/", "", content_type="application/json")
+        empty = self.client.post(
+            "/api/v1/store/products/", "", content_type="application/json"
+        )
         cache.clear()
-        obj = self.client.post("/api/products/", "{}", content_type="application/json")
+        obj = self.client.post(
+            "/api/v1/store/products/", "{}", content_type="application/json"
+        )
         self.assertEqual(empty.status_code, 400, empty.data)
         self.assertEqual(empty.content, obj.content)
 
     def test_invalid_json_handling_unchanged(self):
         res = self.client.post(
-            "/api/products/", "{bad json", content_type="application/json"
+            "/api/v1/store/products/", "{bad json", content_type="application/json"
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["code"], "validation_error")
@@ -138,7 +142,7 @@ class CentralGuardBlindProbesTests(ApiTestCase):
 
     def test_get_with_body_unaffected(self):
         res = self.client.generic(
-            "GET", "/api/products/", data="[]", content_type="application/json"
+            "GET", "/api/v1/store/products/", data="[]", content_type="application/json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["count"], 1)
@@ -147,7 +151,7 @@ class CentralGuardBlindProbesTests(ApiTestCase):
         # FormParser is untouched by the JSON guard: a form post with no
         # fields reaches the same serializer field-error 400 as before.
         cache.clear()
-        res = self.client.post("/api/products/", {"name": ""})
+        res = self.client.post("/api/v1/store/products/", {"name": ""})
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["code"], "validation_error")
         self.assertIn("name", res.data["details"])
@@ -160,7 +164,7 @@ class CentralGuardBlindProbesTests(ApiTestCase):
             line1="1 Rose Lane", city="Mumbai", postal_code="400001"
         )
         res = client.delete(
-            f"/api/accounts/addresses/{addr.pk}/",
+            f"/api/v1/account/addresses/{addr.pk}/",
             "[]",
             content_type="application/json",
         )

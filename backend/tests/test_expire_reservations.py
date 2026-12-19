@@ -20,7 +20,7 @@ class SweepHarness(ApiTestCase):
         self.api_login(username, client=client)
         self.seed_session_cart([(product, quantity)], client=client)
         res = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY=f"expire-hold-{username}",

@@ -560,7 +560,7 @@ class EligibilityDerivationTests(ReturnTestCase):
 class RefundSeamIntegrationTests(ReturnTestCase):
     """A real refund through the refund seam writes payment_status without fulfilment status; the returns gate must still admit the resulting row."""
 
-    REFUND_PATH = "/api/admin/orders/{order_id}/refund/"
+    REFUND_PATH = "/api/v1/admin/orders/{order_id}/refund/"
 
     def setUp(self):
         super().setUp()
@@ -684,7 +684,7 @@ class RefundProviderRefusalTests(ReturnTestCase):
     """AUD-025: the provider's definitive "no" is a client-actionable 409, not
     the 502 that means the gateway outcome is unknown."""
 
-    REFUND_PATH = "/api/admin/orders/{order_id}/refund/"
+    REFUND_PATH = "/api/v1/admin/orders/{order_id}/refund/"
     REFUSAL_BODY = {
         "error": "The payment gateway refused this refund",
         "code": "conflict",
@@ -2887,7 +2887,7 @@ class ReturnEligibilityWindowTests(ReturnTestCase):
     def test_the_window_is_published_to_the_storefront(self):
         self.login_as(self.buyer)
 
-        res = self.client.get("/api/settings/")
+        res = self.client.get("/api/v1/store/config/")
         body = res.content.decode()
 
         self.assertEqual(res.status_code, 200)
@@ -2897,7 +2897,7 @@ class ReturnEligibilityWindowTests(ReturnTestCase):
         row.return_window_days = 45
         row.save()
 
-        res = self.client.get("/api/settings/")
+        res = self.client.get("/api/v1/store/config/")
 
         self.assertEqual(res.status_code, 200)
         self.assertIn('"return_window_days": 45', res.content.decode())
@@ -3293,7 +3293,7 @@ class ReturnEligibilityWindowTests(ReturnTestCase):
         self.assertEqual(SiteSettings.load().return_window_days, 30)
 
     def test_the_closed_state_reaches_the_storefront_as_zero(self):
-        res = self.client.get("/api/settings/")
+        res = self.client.get("/api/v1/store/config/")
 
         self.assertEqual(res.status_code, 200)
         self.assertIn('"return_window_days": 30', res.content.decode())
@@ -3302,7 +3302,7 @@ class ReturnEligibilityWindowTests(ReturnTestCase):
         row.return_window_days = 0
         row.save()
 
-        closed_res = self.client.get("/api/settings/")
+        closed_res = self.client.get("/api/v1/store/config/")
 
         self.assertEqual(closed_res.status_code, 200)
         self.assertIn('"return_window_days": 0', closed_res.content.decode())
@@ -3346,14 +3346,14 @@ class ReturnEligibilityWindowTests(ReturnTestCase):
         operator = role_user(ROLE_ADMIN, "fulfil-window-45")
         self.login_as(operator)
 
-        shipped = self.client.post(f"/api/admin/orders/{order.id}/fulfill/")
+        shipped = self.client.post(f"/api/v1/admin/orders/{order.id}/fulfill/")
         self.assertEqual(shipped.status_code, 200, shipped.data)
         order.refresh_from_db()
         self.assertEqual(order.status, "shipped")
         self.assertIsNotNone(order.shipped_at)
         self.assertIsNotNone(order.fulfilled_at)
 
-        delivered = self.client.post(f"/api/admin/orders/{order.id}/fulfill/")
+        delivered = self.client.post(f"/api/v1/admin/orders/{order.id}/fulfill/")
         self.assertEqual(delivered.status_code, 200, delivered.data)
         order.refresh_from_db()
         self.assertEqual(order.status, "delivered")

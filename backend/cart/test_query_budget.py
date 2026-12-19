@@ -71,7 +71,7 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
             category="Floral",
         )
 
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         cart = Cart.objects.get()
         cart.coupon = Coupon.objects.create(
             code="BUDGET10",
@@ -104,7 +104,7 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
         cart, item_ids = self._seed()
 
         with self.assertNumQueries(5):
-            res = self.client.get("/api/cart/")
+            res = self.client.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(len(res.data["items"]), 4)
@@ -130,16 +130,16 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
         self.assertEqual(res.content, JSONRenderer().render(legacy))
 
     def test_empty_cart_get_stays_within_query_budget(self):
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
 
         with self.assertNumQueries(3):
-            res = self.client.get("/api/cart/")
+            res = self.client.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.data["items"], [])
 
     def test_interleaved_cart_item_order_and_bytes_match_legacy(self):
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         cart = Cart.objects.get()
         a = self.make_product(name="A", stock=5)
         # Sorts after "Default" so the legacy per-product query and the
@@ -155,7 +155,7 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
             CartItem.objects.create(cart=cart, product=a, variant=a2),
         ]
 
-        res = self.client.get("/api/cart/")
+        res = self.client.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(
@@ -173,7 +173,7 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
         keeps its id position. That is the one intentional difference from the
         old heap order; every cart without a relocated row stays byte-identical.
         """
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         cart = Cart.objects.get()
         # One variant only: the product's nested variant list is not under test
         # here, and two variants can reorder between the prefetch and the
@@ -201,7 +201,7 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
 
         _merge_items(guest, cart)  # adopts the variant: UPDATE of the indexed FK
 
-        res = self.client.get("/api/cart/")
+        res = self.client.get("/api/v1/store/cart/")
         legacy = CartSerializer(Cart.objects.get(pk=cart.pk)).data
         expected = [first.id, second.id]
         self.assertEqual([item["id"] for item in res.data["items"]], expected)
@@ -209,7 +209,7 @@ class CartSerializationQueryBudgetTests(ApiTestCase):
         self.assertEqual(res.content, JSONRenderer().render(legacy))
 
     def test_serializing_a_concurrently_deleted_cart_does_not_raise(self):
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         cart = Cart.objects.get()
         Cart.objects.filter(pk=cart.pk).delete()
 

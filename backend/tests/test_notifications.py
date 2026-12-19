@@ -34,7 +34,7 @@ def _make_order(user, total="499.99"):
 class MigratedEmailContractTests(ApiTestCase):
     def test_verification_email_body_subject_recipient_unchanged(self):
         res = self.client.post(
-            "/api/accounts/register/",
+            "/api/v1/account/register/",
             {
                 "username": "pinme",
                 "email": "pinme@example.com",
@@ -59,7 +59,7 @@ class MigratedEmailContractTests(ApiTestCase):
     def test_username_reminder_body_unchanged(self):
         self.make_user("pinuser")
         res = self.client.post(
-            "/api/accounts/forgot-username/",
+            "/api/v1/account/forgot-username/",
             {"email": "pinuser@example.com"},
             format="json",
         )
@@ -73,7 +73,7 @@ class MigratedEmailContractTests(ApiTestCase):
     def test_password_reset_body_unchanged(self):
         self.make_user("pinreset")
         res = self.client.post(
-            "/api/accounts/password-reset/",
+            "/api/v1/account/password-reset/",
             {"email": "pinreset@example.com"},
             format="json",
         )
@@ -203,11 +203,11 @@ class OrderPaidProofEventTests(ApiTestCase):
         order_id = res.data["id"]
         self.razorpay_mock()
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order_id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order_id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         return self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "razorpay_order_id": "order_TEST0001",
                 "razorpay_payment_id": "pay_TEST0001",

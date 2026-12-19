@@ -49,7 +49,7 @@ class OrderItemSnapshotTests(ApiTestCase):
         self.assertEqual(item.sku, "")
         self.assertEqual(item.variant_name, "Oud Royale")
 
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         self.assertEqual(res.status_code, 200, res.data)
         row = res.data["results"][0]["items"][0]
         self.assertEqual(row["sku"], "")
@@ -60,7 +60,7 @@ class OrderItemSnapshotTests(ApiTestCase):
 
         staff = self._staff_client()
         res = staff.patch(
-            f"/api/products/{self.product.slug}/",
+            f"/api/v1/store/products/{self.product.slug}/",
             {"name": "Oud Royale (Discontinued)", "price": "400.00"},
             format="json",
         )
@@ -71,7 +71,7 @@ class OrderItemSnapshotTests(ApiTestCase):
         self.assertEqual(item.sku, "")
         self.assertEqual(item.price, Decimal("250.00"))
 
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         row = res.data["results"][0]["items"][0]
         self.assertEqual(row["variant_name"], "Oud Royale")
         self.assertEqual(row["price"], "250.00")
@@ -80,7 +80,7 @@ class OrderItemSnapshotTests(ApiTestCase):
         item = self._checkout()
 
         staff = self._staff_client()
-        res = staff.delete(f"/api/products/{self.product.slug}/")
+        res = staff.delete(f"/api/v1/store/products/{self.product.slug}/")
         # Post-flip the line's variant FK is PROTECT, so the delete is
         # refused (delist instead) and the snapshot survives untouched.
         self.assertEqual(res.status_code, 409, res.data)
@@ -90,7 +90,7 @@ class OrderItemSnapshotTests(ApiTestCase):
         self.assertEqual(item.sku, "")
         self.assertEqual(item.variant_name, "Oud Royale")
 
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         row = res.data["results"][0]["items"][0]
         self.assertEqual(row["product"], self.product.id)
         self.assertEqual(row["sku"], "")

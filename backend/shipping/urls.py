@@ -8,8 +8,6 @@ from .views import (
 )
 
 urlpatterns = [
-    # Mounted twice by config/urls.py (v1 store path plus the legacy alias),
-    # the same dual-mount rule the other families follow.
     path(
         "estimate/",
         ShippingEstimateView.as_view(),

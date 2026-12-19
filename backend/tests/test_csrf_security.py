@@ -26,13 +26,13 @@ class CsrfStackWiringTests(SimpleTestCase):
 class SessionCartCsrfEnforcementTests(ApiTestCase):
     def _enforcing_client_with_token(self):
         client = APIClient(enforce_csrf_checks=True)
-        res = client.get("/api/cart/")
+        res = client.get("/api/v1/store/cart/")
         self.assertEqual(res.status_code, 200, res.data)
         return client, client.cookies[settings.CSRF_COOKIE_NAME].value
 
     def test_cart_get_issues_the_csrf_cookie(self):
         client = APIClient(enforce_csrf_checks=True)
-        res = client.get("/api/cart/")
+        res = client.get("/api/v1/store/cart/")
         self.assertEqual(res.status_code, 200)
         self.assertIn(settings.CSRF_COOKIE_NAME, client.cookies)
 
@@ -40,7 +40,7 @@ class SessionCartCsrfEnforcementTests(ApiTestCase):
         product = self.make_product()
         client, _token = self._enforcing_client_with_token()
         res = client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": product.id, "quantity": 2},
             format="json",
         )
@@ -50,7 +50,7 @@ class SessionCartCsrfEnforcementTests(ApiTestCase):
         product = self.make_product()
         client, token = self._enforcing_client_with_token()
         res = client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": product.id, "quantity": 2},
             format="json",
             HTTP_X_CSRFTOKEN=token,
@@ -63,18 +63,18 @@ class SessionCartCsrfEnforcementTests(ApiTestCase):
         product = self.make_product()
 
         enforced = APIClient(enforce_csrf_checks=True)
-        self.assertEqual(enforced.get("/api/cart/").status_code, 200)
+        self.assertEqual(enforced.get("/api/v1/store/cart/").status_code, 200)
         res = enforced.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": product.id, "quantity": 1},
             format="json",
         )
         self.assertEqual(res.status_code, 403)
 
         suppressed = APIClient(enforce_csrf_checks=False)
-        self.assertEqual(suppressed.get("/api/cart/").status_code, 200)
+        self.assertEqual(suppressed.get("/api/v1/store/cart/").status_code, 200)
         res = suppressed.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": product.id, "quantity": 1},
             format="json",
         )
@@ -110,7 +110,7 @@ class TokenAuthMutationCsrfTruthTests(ApiTestCase):
         self.assertTrue(token)
         self.seed_session_cart([(product, 1)])
         res = self.client.post(
-            "/api/orders/apply-coupon/", {"code": "CSRF10"}, format="json"
+            "/api/v1/store/orders/apply-coupon/", {"code": "CSRF10"}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["coupon"], "CSRF10")
@@ -127,8 +127,8 @@ class ApiXssOutputSafetyTests(ApiTestCase):
             name=f"Rose {self.SCRIPT}",
             description=f"Notes of {self.META} over musk.",
         )
-        detail = self.client.get(f"/api/products/{product.slug}/")
-        listing = self.client.get("/api/products/")
+        detail = self.client.get(f"/api/v1/store/products/{product.slug}/")
+        listing = self.client.get("/api/v1/store/products/")
         for res in (detail, listing):
             self.assertEqual(res.status_code, 200, res.data)
             self.assertTrue(res["Content-Type"].startswith("application/json"))
@@ -153,7 +153,7 @@ class ApiXssOutputSafetyTests(ApiTestCase):
         address = f"12 {self.SCRIPT} Lane"
         res = self.checkout(full_name=name, address=address)
         self.assertEqual(res.status_code, 201, res.data)
-        listing = self.client.get("/api/orders/")
+        listing = self.client.get("/api/v1/store/orders/")
         self.assertEqual(listing.status_code, 200, listing.data)
         self.assertTrue(listing["Content-Type"].startswith("application/json"))
         order = listing.data["results"][0]

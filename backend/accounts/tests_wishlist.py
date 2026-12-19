@@ -22,7 +22,7 @@ def _listed_ids(res):
 @tag("accounts")
 class WishlistApiTests(ApiTestCase):
     LIST = "/api/v1/account/wishlist/"
-    LEGACY_LIST = "/api/accounts/wishlist/"
+    LEGACY_LIST = "/api/v1/account/wishlist/"
 
     def setUp(self):
         self.user = self.make_user()

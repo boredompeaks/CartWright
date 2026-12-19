@@ -15,8 +15,8 @@ from .views.returns import return_request_detail, return_requests
 urlpatterns = [
     path("", order_list, name="order-list"),
     path("<int:order_id>/", order_detail, name="order-detail"),
-    # Mounted under both the store/ and api/ families by config/urls.py; the
-    # view owns the uniform 404 for a foreign order.
+    # Mounted under the v1 store family by config/urls.py; the view owns the
+    # uniform 404 for a foreign order.
     path(
         "<int:order_id>/refund-request/",
         refund_request,

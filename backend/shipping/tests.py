@@ -27,7 +27,7 @@ from shipping.pricing import (
 )
 
 ESTIMATE_V1 = "/api/v1/store/shipping/estimate/"
-ESTIMATE_LEGACY = "/api/shipping/estimate/"
+ESTIMATE_LEGACY = "/api/v1/store/shipping/estimate/"
 
 
 def method(code="standard", name="Standard", is_active=True):
@@ -536,7 +536,7 @@ class CheckoutShippingCostTests(ApiTestCase):
         order = Order.objects.get()
         client_mock = self.razorpay_mock()
         payment = self.client.post(
-            "/api/orders/payment/",
+            "/api/v1/store/orders/payment/",
             {"order_id": order.id},
             format="json",
         )
@@ -561,7 +561,7 @@ class ClientSuppliedAmountTests(ApiTestCase):
         self.seed_session_cart([(self.product, 1)])
         payload = self.checkout_payload(**forged)
         return self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             payload,
             format="json",
             HTTP_IDEMPOTENCY_KEY="forged-amount-checkout",
@@ -593,7 +593,7 @@ class ClientSuppliedAmountTests(ApiTestCase):
                 self.current_cart(client).items.all().delete()
                 self.seed_session_cart([(self.product, 1)], client=client)
                 res = client.post(
-                    "/api/orders/checkout/",
+                    "/api/v1/store/orders/checkout/",
                     self.checkout_payload(pincode=f"40000{index}", **forged),
                     format="json",
                     HTTP_IDEMPOTENCY_KEY=f"forged-amount-{index}",
@@ -625,7 +625,7 @@ class CheckoutPricingParityTests(ApiTestCase):
         client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
         self.seed_session_cart([(self.product, quantity)], client=client)
         res = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(**payload_overrides),
             format="json",
             HTTP_IDEMPOTENCY_KEY=f"pricing-parity-{username}",
@@ -660,7 +660,7 @@ class CheckoutPricingParityTests(ApiTestCase):
             client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
             self.seed_session_cart([(self.product, 1)], client=client)
             res = client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 self.checkout_payload(),
                 format="json",
                 HTTP_IDEMPOTENCY_KEY=f"pricing-unavailable-{username}",
@@ -818,7 +818,7 @@ class ReplayAgreementTests(ApiTestCase):
 
     def buyer_post(self, key="idem-key-1", **extra):
         return self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(**extra),
             format="json",
             HTTP_IDEMPOTENCY_KEY=key,
@@ -907,7 +907,7 @@ class GuestReplayAgreementTests(ApiTestCase):
     def guest_post(self, key="guest-shipping-key-1", **extra):
         extra.setdefault("guest_email", "guest@example.com")
         return self.guest.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(**extra),
             format="json",
             HTTP_IDEMPOTENCY_KEY=key,
@@ -1319,7 +1319,7 @@ class ShippingMethodDeletionTests(ApiTestCase):
         self.seed_session_cart([(self.product, 1)])
         self.assertEqual(self.checkout().status_code, 201)
         self.standard.delete()
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         self.assertEqual(res.status_code, 200, res.data)
         body = res.data["results"][0]
         self.assertIsNone(body["shipping_method"])

@@ -38,9 +38,9 @@ from orders.views.guest_claim import (
 )
 from products.models import StockReservation
 
-RECOVERY_URL = "/api/orders/guest/recovery/"
-CLAIM_URL = "/api/orders/guest/claim/"
-GUEST_DETAIL_URL = "/api/orders/guest/"
+RECOVERY_URL = "/api/v1/store/orders/guest/recovery/"
+CLAIM_URL = "/api/v1/store/orders/guest/claim/"
+GUEST_DETAIL_URL = "/api/v1/store/orders/guest/"
 
 
 def _code_from_mail(message):
@@ -149,7 +149,7 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
         self.api_login("buyer")
         self.seed_session_cart([(self.product, 1)])
         res = self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="recovery-account-checkout",
@@ -220,11 +220,17 @@ class GuestClaimRecoveryTests(GuestOrderRowTestBase):
 
         payload = {"order_id": order.id}
         stale = self.guest.post(
-            "/api/orders/payment/", payload, format="json", **{TOKEN_HEADER: old_token}
+            "/api/v1/store/orders/payment/",
+            payload,
+            format="json",
+            **{TOKEN_HEADER: old_token},
         )
         self.assertEqual(stale.status_code, 404, stale.data)
         fresh = self.guest.post(
-            "/api/orders/payment/", payload, format="json", **{TOKEN_HEADER: new_token}
+            "/api/v1/store/orders/payment/",
+            payload,
+            format="json",
+            **{TOKEN_HEADER: new_token},
         )
         self.assertEqual(fresh.status_code, 200, fresh.data)
 
@@ -765,10 +771,10 @@ class GuestCheckoutRaceTests(TransactionTestCase):
         )
         self.clients = [APIClient(), APIClient()]
         for client in self.clients:
-            res = client.get("/api/cart/")
+            res = client.get("/api/v1/store/cart/")
             self.assertEqual(res.status_code, 200, res.data)
             res = client.post(
-                "/api/cart/",
+                "/api/v1/store/cart/",
                 {"product_id": self.product.id, "quantity": 2},
                 format="json",
             )
@@ -798,7 +804,7 @@ class GuestCheckoutRaceTests(TransactionTestCase):
             try:
                 barrier.wait(timeout=10)
                 response = client.post(
-                    "/api/orders/checkout/",
+                    "/api/v1/store/orders/checkout/",
                     self._payload(),
                     format="json",
                     HTTP_IDEMPOTENCY_KEY="shared-submission",
@@ -888,7 +894,7 @@ class GuestCheckoutRaceTests(TransactionTestCase):
         def make(client):
             def attempt():
                 response = client.post(
-                    "/api/orders/checkout/", self._payload(), format="json"
+                    "/api/v1/store/orders/checkout/", self._payload(), format="json"
                 )
                 return (response.status_code, dict(response.data))
 
@@ -928,7 +934,7 @@ class GuestCheckoutRaceTests(TransactionTestCase):
                 payload = self._payload()
                 payload["city"] = city
                 response = client.post(
-                    "/api/orders/checkout/",
+                    "/api/v1/store/orders/checkout/",
                     payload,
                     format="json",
                     HTTP_IDEMPOTENCY_KEY="shared-submission-differs",

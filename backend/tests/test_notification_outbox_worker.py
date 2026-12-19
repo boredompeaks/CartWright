@@ -837,10 +837,10 @@ class CallSiteConvertedByWorkerTests(ApiTestCase):
         self.assertEqual(res.status_code, 201, res.data)
         self.razorpay_mock()
         self.client.post(
-            "/api/orders/payment/", {"order_id": res.data["id"]}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": res.data["id"]}, format="json"
         )
         res = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "razorpay_order_id": "order_TEST0001",
                 "razorpay_payment_id": "pay_TEST0001",

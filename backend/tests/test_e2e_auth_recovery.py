@@ -8,7 +8,7 @@ from common.testing import ApiTestCase, extract_link_params
 class VerificationGateTests(ApiTestCase):
     def test_login_stays_blocked_until_resend_and_verify_complete(self):
         res = self.client.post(
-            "/api/accounts/register/",
+            "/api/v1/account/register/",
             {
                 "username": "delayed",
                 "email": "delayed@example.com",
@@ -22,7 +22,7 @@ class VerificationGateTests(ApiTestCase):
         self.assertEqual(res.status_code, 401, res.data)
 
         res = self.client.post(
-            "/api/accounts/resend-verification/",
+            "/api/v1/account/resend-verification/",
             {"email": "delayed@example.com"},
             format="json",
         )
@@ -31,14 +31,14 @@ class VerificationGateTests(ApiTestCase):
         uid, token = extract_link_params(mail.outbox[-1].body, "verify-email")
 
         res = self.client.post(
-            "/api/accounts/verify-email/", {"uid": uid, "token": token}, format="json"
+            "/api/v1/account/verify-email/", {"uid": uid, "token": token}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
 
         res, access = self.api_login("delayed")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertTrue(access)
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["results"], [])
 
@@ -49,7 +49,7 @@ class PasswordResetFlowTests(ApiTestCase):
         self.register_and_verify(username="resetflow", email="resetflow@example.com")
 
         res = self.client.post(
-            "/api/accounts/password-reset/",
+            "/api/v1/account/password-reset/",
             {"email": "resetflow@example.com"},
             format="json",
         )
@@ -58,7 +58,7 @@ class PasswordResetFlowTests(ApiTestCase):
         uid, token = extract_link_params(reset_mail.body, "reset-password")
 
         res = self.client.post(
-            "/api/accounts/password-reset/confirm/",
+            "/api/v1/account/password-reset/confirm/",
             {"uid": uid, "token": token, "password": "123"},
             format="json",
         )
@@ -66,7 +66,7 @@ class PasswordResetFlowTests(ApiTestCase):
         self.assertIn("password", res.data["details"])
 
         res = self.client.post(
-            "/api/accounts/password-reset/confirm/",
+            "/api/v1/account/password-reset/confirm/",
             {"uid": uid, "token": token, "password": "Br4nd-N3w-Pass!"},
             format="json",
         )
@@ -79,7 +79,7 @@ class PasswordResetFlowTests(ApiTestCase):
         self.assertTrue(access)
 
         res = self.client.post(
-            "/api/accounts/password-reset/confirm/",
+            "/api/v1/account/password-reset/confirm/",
             {"uid": uid, "token": token, "password": "An0ther-Pass-99!"},
             format="json",
         )
@@ -100,7 +100,7 @@ class PasswordResetFlowTests(ApiTestCase):
         )  # staff disabled the account
 
         res = self.client.post(
-            "/api/accounts/password-reset/confirm/",
+            "/api/v1/account/password-reset/confirm/",
             {"uid": uid, "token": token, "password": "Ev1l-Passphrase-9"},
             format="json",
         )

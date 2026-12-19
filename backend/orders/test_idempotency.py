@@ -21,7 +21,7 @@ class IdempotencyTestBase(ApiTestCase):
         if key is not None:
             extra["HTTP_IDEMPOTENCY_KEY"] = key
         return target.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(**overrides),
             format="json",
             **extra,
@@ -323,7 +323,7 @@ class GuestIdempotencyTestBase(ApiTestCase):
         if key is not None:
             headers["HTTP_IDEMPOTENCY_KEY"] = key
         return (client or self.guest).post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email=guest_email, **overrides),
             format="json",
             **headers,

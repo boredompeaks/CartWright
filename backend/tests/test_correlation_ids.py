@@ -27,25 +27,27 @@ def failing_request(client, path, **kwargs):
 
 class PropagationTests(ApiTestCase):
     def test_inbound_request_id_is_honoured_and_echoed(self):
-        res = self.client.get("/api/products/", headers={REQUEST_ID_HEADER: TRACED})
+        res = self.client.get(
+            "/api/v1/store/products/", headers={REQUEST_ID_HEADER: TRACED}
+        )
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.headers[REQUEST_ID_HEADER], TRACED)
 
     def test_request_without_one_gets_a_generated_id_echoed(self):
-        res = self.client.get("/api/products/")
+        res = self.client.get("/api/v1/store/products/")
         request_id = res.headers[REQUEST_ID_HEADER]
         self.assertEqual(len(request_id), 32)
         self.assertTrue(all(char in "0123456789abcdef" for char in request_id))
 
     def test_generated_ids_differ_per_request(self):
-        first = self.client.get("/api/products/")
-        second = self.client.get("/api/products/")
+        first = self.client.get("/api/v1/store/products/")
+        second = self.client.get("/api/v1/store/products/")
         self.assertNotEqual(
             first.headers[REQUEST_ID_HEADER], second.headers[REQUEST_ID_HEADER]
         )
 
     def test_header_is_present_on_a_4xx_response_too(self):
-        res = self.client.get("/api/products/no-such-slug/")
+        res = self.client.get("/api/v1/store/products/no-such-slug/")
         self.assertEqual(res.status_code, 404)
         self.assertEqual(res.headers[REQUEST_ID_HEADER], res["X-Request-ID"])
         self.assertTrue(res["X-Request-ID"])
@@ -65,7 +67,7 @@ class UnhandledExceptionTests(ApiTestCase):
         # The id the checkout minted, not a literal: a sequence is not transactional, so the first row on PostgreSQL is not id=1.
         return failing_request(
             self.client,
-            "/api/orders/payment/",
+            "/api/v1/store/orders/payment/",
             data={"order_id": checked_out.data["id"]},
             format="json",
             headers={REQUEST_ID_HEADER: request_id},
@@ -82,7 +84,7 @@ class UnhandledExceptionTests(ApiTestCase):
         def explode(request):
             raise RuntimeError("nothing above this middleware")
 
-        request = factory.get("/api/products/")
+        request = factory.get("/api/v1/store/products/")
         response = RequestIDMiddleware(explode)(request)
         self.assertEqual(response.status_code, 500)
         self.assertEqual(response.headers[REQUEST_ID_HEADER], request.request_id)
@@ -90,7 +92,9 @@ class UnhandledExceptionTests(ApiTestCase):
 
 class SanitizationTests(ApiTestCase):
     def _echoed_id_for(self, hostile):
-        res = self.client.get("/api/products/", headers={REQUEST_ID_HEADER: hostile})
+        res = self.client.get(
+            "/api/v1/store/products/", headers={REQUEST_ID_HEADER: hostile}
+        )
         self.assertEqual(res.status_code, 200)
         return res.headers[REQUEST_ID_HEADER]
 
@@ -129,7 +133,7 @@ class AuditAndLogCorrelationTests(ApiTestCase):
     def test_audit_row_stores_the_request_id(self):
         self.make_user("buyer")
         res = self.client.post(
-            "/api/accounts/login/",
+            "/api/v1/account/login/",
             {"username": "buyer", "password": "S3cure-Passphrase!"},
             format="json",
             headers={REQUEST_ID_HEADER: TRACED},
@@ -143,7 +147,7 @@ class AuditAndLogCorrelationTests(ApiTestCase):
         self.make_user("buyer")
         with self.assertLogs("common.audit", level="INFO") as logs:
             self.client.post(
-                "/api/accounts/login/",
+                "/api/v1/account/login/",
                 {"username": "buyer", "password": "S3cure-Passphrase!"},
                 format="json",
                 headers={REQUEST_ID_HEADER: TRACED},
@@ -163,7 +167,7 @@ class AuditAndLogCorrelationTests(ApiTestCase):
             formatted["inside"] = formatter.format(record)
             return HttpResponse("ok")
 
-        request = RequestFactory().get("/api/products/")
+        request = RequestFactory().get("/api/v1/store/products/")
         served = RequestIDMiddleware(serve)(request)
         self.assertEqual(
             formatted["inside"],
@@ -218,7 +222,9 @@ class CorsAllowHeadersTests(SimpleTestCase):
 
 class RequestIdIsNotLeakedBetweenRequestsTests(ApiTestCase):
     def test_second_request_gets_its_own_id_and_the_first_is_not_reused(self):
-        first = self.client.get("/api/products/", headers={REQUEST_ID_HEADER: TRACED})
-        second = self.client.get("/api/products/")
+        first = self.client.get(
+            "/api/v1/store/products/", headers={REQUEST_ID_HEADER: TRACED}
+        )
+        second = self.client.get("/api/v1/store/products/")
         self.assertEqual(first.headers[REQUEST_ID_HEADER], TRACED)
         self.assertNotEqual(second.headers[REQUEST_ID_HEADER], TRACED)

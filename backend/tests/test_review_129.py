@@ -91,9 +91,9 @@ class ReviewDerivedPriceTests(ApiTestCase):
         # Post-flip the line names the minimum-priced variant explicitly
         # (a product-only legacy line on a multi-variant product is
         # ambiguous); its own price is the displayed minimum.
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         res = self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": product.id, "variant_id": small.id, "quantity": 2},
             format="json",
         )
@@ -220,7 +220,7 @@ class ReviewVariantGateTests(ApiTestCase):
         self.update_variants(self.product, is_active=False)
         # Seed the line directly: the cart gate now reads active-variant
         # stock, so the API add itself would (correctly) refuse first.
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         from cart.models import CartItem
 
         CartItem.objects.create(
@@ -248,7 +248,7 @@ class ReviewGuestReplayProofTests(ApiTestCase):
         if token is not None:
             headers["HTTP_X_GUEST_ORDER_TOKEN"] = token
         return client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email=email),
             format="json",
             **headers,
@@ -385,7 +385,7 @@ class ReviewGuestReplayProofTests(ApiTestCase):
             second_client = self.fresh_client()
             self.seed_session_cart([(product, 1)], client=second_client)
             replay = second_client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 self.checkout_payload(guest_email=GUEST_EMAIL),
                 format="json",
                 HTTP_IDEMPOTENCY_KEY="review-key-guard",
@@ -465,7 +465,7 @@ class ReviewVerifyThrottleTests(ApiTestCase):
         client = self.fresh_client()
         self.seed_session_cart([(self.product, 1)], client=client)
         res = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email=GUEST_EMAIL),
             format="json",
             HTTP_IDEMPOTENCY_KEY="review-throttle-guest-checkout",
@@ -475,7 +475,7 @@ class ReviewVerifyThrottleTests(ApiTestCase):
 
     def verify(self, client, order, token, payment_id="pay_REVIEW"):
         return client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": order.razorpay_order_id,
@@ -541,7 +541,7 @@ class ReviewVerifyThrottleTests(ApiTestCase):
         # The owner may still have its own failed attempt audited, including
         # when the claimed gateway id is not the order's own binding.
         owned_failure = client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": "order_NOT_THE_ORDERS",
@@ -581,7 +581,7 @@ class ReviewVerifyAmountScaleTests(ApiTestCase):
 
     def verify(self, order):
         return self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": order.razorpay_order_id,
@@ -618,7 +618,7 @@ class ReviewVerifyAmountScaleTests(ApiTestCase):
         # claimed order does not resolve; only anonymous callers are denied
         # an audit write on a failed ownership check.
         unknown = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": 999999,
                 "razorpay_order_id": order.razorpay_order_id,
@@ -654,9 +654,11 @@ class ReviewMalformedGuestTokenTests(ApiTestCase):
         client.raise_request_exception = False
 
         response = client.get(
-            "/api/orders/guest/", HTTP_X_GUEST_ORDER_TOKEN="tök-legacy"
+            "/api/v1/store/orders/guest/", HTTP_X_GUEST_ORDER_TOKEN="tök-legacy"
         )
-        unknown = client.get("/api/orders/guest/", HTTP_X_GUEST_ORDER_TOKEN="unknown")
+        unknown = client.get(
+            "/api/v1/store/orders/guest/", HTTP_X_GUEST_ORDER_TOKEN="unknown"
+        )
 
         self.assertEqual(response.status_code, 404, response.content)
         self.assertEqual(response.content, unknown.content)
@@ -667,7 +669,7 @@ class ReviewMalformedGuestTokenTests(ApiTestCase):
         client = self.fresh_client()
         self.seed_session_cart([(product, 1)], client=client)
         created = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email=GUEST_EMAIL),
             format="json",
             HTTP_IDEMPOTENCY_KEY="review-malformed-checkout",
@@ -677,13 +679,13 @@ class ReviewMalformedGuestTokenTests(ApiTestCase):
         client.raise_request_exception = False
 
         response = client.post(
-            "/api/orders/payment/",
+            "/api/v1/store/orders/payment/",
             {"order_id": order.id},
             format="json",
             HTTP_X_GUEST_ORDER_TOKEN="tök",
         )
         unknown = client.post(
-            "/api/orders/payment/",
+            "/api/v1/store/orders/payment/",
             {"order_id": 999999},
             format="json",
             HTTP_X_GUEST_ORDER_TOKEN="tök",

@@ -35,28 +35,28 @@ class NonObjectBodyAccountsTests(ApiTestCase):
         return expected
 
     def test_verify_email_refuses_non_object_bodies_like_the_empty_object(self):
-        expected = self._same_as_empty_object("/api/accounts/verify-email/")
+        expected = self._same_as_empty_object("/api/v1/account/verify-email/")
         self.assertEqual(expected.status_code, status.HTTP_400_BAD_REQUEST)
         self.inactive.refresh_from_db()
         self.assertFalse(self.inactive.is_active)
 
     def test_resend_verification_treats_non_object_body_like_the_empty_object(self):
-        expected = self._same_as_empty_object("/api/accounts/resend-verification/")
+        expected = self._same_as_empty_object("/api/v1/account/resend-verification/")
         self.assertEqual(expected.status_code, status.HTTP_200_OK)
         self.assertEqual(len(mail.outbox), 0)
 
     def test_forgot_username_treats_non_object_body_like_the_empty_object(self):
-        expected = self._same_as_empty_object("/api/accounts/forgot-username/")
+        expected = self._same_as_empty_object("/api/v1/account/forgot-username/")
         self.assertEqual(expected.status_code, status.HTTP_200_OK)
         self.assertEqual(len(mail.outbox), 0)
 
     def test_request_password_reset_treats_non_object_body_like_the_empty_object(self):
-        expected = self._same_as_empty_object("/api/accounts/password-reset/")
+        expected = self._same_as_empty_object("/api/v1/account/password-reset/")
         self.assertEqual(expected.status_code, status.HTTP_200_OK)
         self.assertEqual(len(mail.outbox), 0)
 
     def test_reset_password_refuses_non_object_bodies_like_the_empty_object(self):
-        expected = self._same_as_empty_object("/api/accounts/password-reset/confirm/")
+        expected = self._same_as_empty_object("/api/v1/account/password-reset/confirm/")
         self.assertEqual(expected.status_code, status.HTTP_400_BAD_REQUEST)
         self.active.refresh_from_db()
         self.assertTrue(self.active.check_password("S3cure-Passphrase!"))
@@ -66,7 +66,7 @@ class NonObjectBodyAccountsTests(ApiTestCase):
             "uid": urlsafe_base64_encode(force_bytes(self.inactive.pk)),
             "token": email_verification_token_generator.make_token(self.inactive),
         }
-        res = self.client.post("/api/accounts/verify-email/", payload, format="json")
+        res = self.client.post("/api/v1/account/verify-email/", payload, format="json")
         self.assertEqual(res.status_code, status.HTTP_200_OK, res.data)
         self.inactive.refresh_from_db()
         self.assertTrue(self.inactive.is_active)
@@ -82,21 +82,21 @@ class AlreadyGatedAccountsCanaryTests(ApiTestCase):
         user = self.make_user("nologoutcanary")
         refresh = RefreshToken.for_user(user)
         self.auth(str(refresh.access_token))
-        expected = self._post("/api/accounts/logout/", "{}")
+        expected = self._post("/api/v1/account/logout/", "{}")
         self.assertEqual(expected.status_code, status.HTTP_400_BAD_REQUEST)
         for body in RAW_BODIES:
             with self.subTest(body=body):
-                res = self._post("/api/accounts/logout/", body)
+                res = self._post("/api/v1/account/logout/", body)
                 self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
                 self.assertEqual(res.content, expected.content)
 
     def test_challenge_gate_treats_non_object_body_like_missing_challenge(self):
         with override_settings(ACCOUNT_CHALLENGE_SECRET="canary-secret"):
-            expected = self._post("/api/accounts/register/", "{}")
+            expected = self._post("/api/v1/account/register/", "{}")
             self.assertEqual(expected.status_code, status.HTTP_403_FORBIDDEN)
             for body in RAW_BODIES:
                 with self.subTest(body=body):
-                    res = self._post("/api/accounts/register/", body)
+                    res = self._post("/api/v1/account/register/", body)
                     self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
                     self.assertEqual(res.content, expected.content)
 
@@ -108,7 +108,7 @@ class RestockNonObjectPreservationTests(ApiTestCase):
         self.user = self.make_user("acct")
 
     def _url(self, product=None):
-        return f"/api/products/{(product or self.product).slug}/restock-notifications/"
+        return f"/api/v1/store/products/{(product or self.product).slug}/restock-notifications/"
 
     def _guest_post(self, body):
         # Reset the throttle history between requests: throttling has its own pins.

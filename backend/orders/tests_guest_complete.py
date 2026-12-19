@@ -31,10 +31,10 @@ from orders.access import guest_email_fingerprint
 from orders.models import GuestClaimCode, Order
 from orders.tests_guest import GUEST_EMAIL, TOKEN_HEADER, GuestOrderRowTestBase
 
-RECOVERY_URL = "/api/orders/guest/recovery/"
-CONVERT_URL = "/api/orders/guest/claim-account/"
-GUEST_DETAIL_URL = "/api/orders/guest/"
-ACCOUNT_ORDERS_URL = "/api/orders/"
+RECOVERY_URL = "/api/v1/store/orders/guest/recovery/"
+CONVERT_URL = "/api/v1/store/orders/guest/claim-account/"
+GUEST_DETAIL_URL = "/api/v1/store/orders/guest/"
+ACCOUNT_ORDERS_URL = "/api/v1/store/orders/"
 NOT_FOUND_BODY = b'{"error":"Order not found","code":"not_found","details":{}}'
 GUEST_TRACK_LINE = (
     f"Track your order at {settings.FRONTEND_URL}/track-order using your order "
@@ -189,7 +189,7 @@ class DurableClaimCodeMailTests(GuestOrderRowTestBase):
         self.assertNotIn(order.guest_token, message.subject)
         # The drained code is the live claimable one.
         claim = self.guest.post(
-            "/api/orders/guest/claim/",
+            "/api/v1/store/orders/guest/claim/",
             {"order_number": order.order_number, "code": _code_from_mail(message)},
             format="json",
         )
@@ -573,7 +573,7 @@ class GuestConversionTests(GuestOrderRowTestBase):
 
         # The placing session's cart still holds the original items.
         replay = self.guest.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email=GUEST_EMAIL),
             format="json",
             HTTP_IDEMPOTENCY_KEY="convert-replay-key",
@@ -589,7 +589,7 @@ class GuestConversionTests(GuestOrderRowTestBase):
         # A different purchase reusing the key is a new submission, not a
         # replay of the converted one: it mints its own order.
         differing = self.guest.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email=GUEST_EMAIL, city="Pune"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="convert-replay-key",
@@ -609,7 +609,7 @@ class GuestConversionTests(GuestOrderRowTestBase):
         self.assertEqual(converted.status_code, 200, converted.data)
 
         replay = self.guest.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email="gifts@example.com"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="purchase-9",
@@ -638,7 +638,7 @@ class GuestConversionTests(GuestOrderRowTestBase):
         session.save()
 
         replay = self.guest.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email=GUEST_EMAIL),
             format="json",
             HTTP_IDEMPOTENCY_KEY="purchase-legacy",
@@ -648,7 +648,7 @@ class GuestConversionTests(GuestOrderRowTestBase):
         self.assertEqual(replay.content, NOT_FOUND_BODY)
 
         other_namespace = self.guest.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email="gifts@example.com"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="purchase-legacy",
@@ -668,7 +668,7 @@ class GuestConversionTests(GuestOrderRowTestBase):
 
         self.seed_session_cart([(self.product, 2)])
         purchase = self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="account-1",
@@ -829,7 +829,7 @@ class GuestConversionRaceTests(TransactionTestCase):
 
         with mock.patch.object(GuestClaimCode, "consume", convert_first):
             claim = APIClient().post(
-                "/api/orders/guest/claim/",
+                "/api/v1/store/orders/guest/claim/",
                 {
                     "order_number": self.order.order_number,
                     "code": "race-claim-vs-convert",

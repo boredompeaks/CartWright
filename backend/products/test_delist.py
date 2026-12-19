@@ -57,7 +57,7 @@ class DelistPublicSurfaceTests(ApiTestCase):
         self.delisted = make_delisted_product()
 
     def test_listing_excludes_delisted_products(self):
-        res = self.client.get("/api/products/")
+        res = self.client.get("/api/v1/store/products/")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["count"], 1)
         self.assertEqual(
@@ -67,32 +67,32 @@ class DelistPublicSurfaceTests(ApiTestCase):
     def test_listing_search_does_not_resurface_delisted(self):
         # The exclusion is the base queryset, so no downstream filter (search/category/price) can
         # reintroduce a delisted row.
-        res = self.client.get("/api/products/", {"search": self.delisted.name})
+        res = self.client.get("/api/v1/store/products/", {"search": self.delisted.name})
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["count"], 0)
 
     def test_detail_returns_404_for_delisted_product(self):
-        res = self.client.get(f"/api/products/{self.delisted.slug}/")
+        res = self.client.get(f"/api/v1/store/products/{self.delisted.slug}/")
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Product not found")
 
     def test_delisted_detail_404_is_identical_to_unknown_slug(self):
         # Byte-identical 404s: a distinct answer for "delisted" would confirm the product exists.
-        delisted = self.client.get(f"/api/products/{self.delisted.slug}/")
-        unknown = self.client.get("/api/products/no-such-slug/")
+        delisted = self.client.get(f"/api/v1/store/products/{self.delisted.slug}/")
+        unknown = self.client.get("/api/v1/store/products/no-such-slug/")
         self.assertEqual(delisted.status_code, 404)
         self.assertEqual(unknown.status_code, 404)
         self.assertEqual(delisted.data, unknown.data)
 
     def test_active_product_detail_still_served(self):
-        res = self.client.get(f"/api/products/{self.active.slug}/")
+        res = self.client.get(f"/api/v1/store/products/{self.active.slug}/")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["slug"], self.active.slug)
 
     def test_cart_add_of_delisted_product_is_refused_as_not_found(self):
         self.seed_session_cart([(self.active, 1)])
         res = self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": self.delisted.id, "quantity": 1},
             format="json",
         )
@@ -102,18 +102,20 @@ class DelistPublicSurfaceTests(ApiTestCase):
         self.assertEqual(cart.items.count(), 1)
 
     def test_cart_add_refusal_is_identical_to_unknown_product(self):
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         delisted = self.client.post(
-            "/api/cart/", {"product_id": self.delisted.id}, format="json"
+            "/api/v1/store/cart/", {"product_id": self.delisted.id}, format="json"
         )
-        unknown = self.client.post("/api/cart/", {"product_id": 999999}, format="json")
+        unknown = self.client.post(
+            "/api/v1/store/cart/", {"product_id": 999999}, format="json"
+        )
         self.assertEqual(delisted.status_code, 404)
         self.assertEqual(unknown.status_code, 404)
         self.assertEqual(delisted.data, unknown.data)
 
     def test_cart_add_of_active_product_still_succeeds(self):
         res = self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": self.active.id, "quantity": 1},
             format="json",
         )
@@ -175,7 +177,9 @@ class DelistCheckoutRefusalTests(ApiTestCase):
     def test_mixed_cart_refusal_names_only_delisted_lines(self):
         other = self.make_product(name="Live Oud", price="300.00", stock=5)
         self.client.post(
-            "/api/cart/", {"product_id": other.id, "quantity": 1}, format="json"
+            "/api/v1/store/cart/",
+            {"product_id": other.id, "quantity": 1},
+            format="json",
         )
         self._delist(self.product)
         res = self.checkout()
@@ -190,7 +194,9 @@ class DelistCheckoutRefusalTests(ApiTestCase):
     def test_checkout_refusal_names_every_delisted_line_in_plural_form(self):
         second = self.make_product(name="Plain Oud", price="300.00", stock=5)
         self.client.post(
-            "/api/cart/", {"product_id": second.id, "quantity": 1}, format="json"
+            "/api/v1/store/cart/",
+            {"product_id": second.id, "quantity": 1},
+            format="json",
         )
         self._delist(self.product)
         self._delist(second)
@@ -375,8 +381,8 @@ class DelistWritePathScopeTests(ApiTestCase):
     def test_public_get_of_delisted_is_byte_identical_to_unknown_slug(self):
         # The rendered bytes, not res.data: .data can be rewritten after rendering, so the wire body is
         # what proves an outside client cannot tell "taken off sale" from "never existed".
-        delisted = self.client.get(f"/api/products/{self.delisted.slug}/")
-        unknown = self.client.get("/api/products/never-existed/")
+        delisted = self.client.get(f"/api/v1/store/products/{self.delisted.slug}/")
+        unknown = self.client.get("/api/v1/store/products/never-existed/")
         self.assertEqual(delisted.status_code, 404)
         self.assertEqual(unknown.status_code, 404)
         self.assertEqual(delisted.content, unknown.content)
@@ -387,7 +393,7 @@ class DelistWritePathScopeTests(ApiTestCase):
             ("customer", self._client_for(self.customer)),
         ):
             with self.subTest(caller=label):
-                res = client.delete(f"/api/products/{self.delisted.slug}/")
+                res = client.delete(f"/api/v1/store/products/{self.delisted.slug}/")
                 self.assertEqual(res.status_code, 403, res.data)
                 self.assertEqual(res.data["error"], "Administrator access is required.")
         self.assertTrue(Product.objects.filter(pk=self.delisted.pk).exists())
@@ -411,12 +417,12 @@ class DelistWritePathScopeTests(ApiTestCase):
             for method, payload in payloads.items():
                 with self.subTest(caller=label, method=method.upper()):
                     delisted = getattr(client, method)(
-                        f"/api/products/{self.delisted.slug}/",
+                        f"/api/v1/store/products/{self.delisted.slug}/",
                         payload,
                         format="json",
                     )
                     unknown = getattr(client, method)(
-                        "/api/products/never-existed/", payload, format="json"
+                        "/api/v1/store/products/never-existed/", payload, format="json"
                     )
                     self.assertEqual(delisted.status_code, 403, delisted.data)
                     self.assertEqual(unknown.status_code, 403, unknown.data)
@@ -428,7 +434,7 @@ class DelistWritePathScopeTests(ApiTestCase):
         # the edit does not flip it back on sale.
         client = self._client_for(self.staff)
         res = client.patch(
-            f"/api/products/{self.delisted.slug}/",
+            f"/api/v1/store/products/{self.delisted.slug}/",
             {"price": "399.99"},
             format="json",
         )
@@ -444,7 +450,7 @@ class DelistWritePathScopeTests(ApiTestCase):
     def test_privileged_put_addresses_delisted_row(self):
         client = self._client_for(self.staff)
         res = client.put(
-            f"/api/products/{self.delisted.slug}/",
+            f"/api/v1/store/products/{self.delisted.slug}/",
             {
                 "name": "Scope Amber Clearance",
                 "description": "A fragrance with amber and vanilla notes.",
@@ -464,6 +470,6 @@ class DelistWritePathScopeTests(ApiTestCase):
         # DELIBERATE, not an inconsistency with the public GET's 404: the write path addresses delisted
         # rows so staff can run delist -> fix -> relist; keep the 204, a 404 would hide the row from its own edit path.
         client = self._client_for(self.staff)
-        res = client.delete(f"/api/products/{self.delisted.slug}/")
+        res = client.delete(f"/api/v1/store/products/{self.delisted.slug}/")
         self.assertEqual(res.status_code, 204, res.data)
         self.assertFalse(Product.objects.filter(pk=self.delisted.pk).exists())

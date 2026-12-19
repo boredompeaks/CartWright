@@ -55,7 +55,7 @@ class ProductVariantReadContractTests(ApiTestCase):
     def test_public_list_derives_price_stock_and_the_active_variant_set(self):
         product = self._three_active_variants()
 
-        res = self.client.get("/api/products/")
+        res = self.client.get("/api/v1/store/products/")
 
         self.assertEqual(res.status_code, 200, res.data)
         row = next(
@@ -72,7 +72,7 @@ class ProductVariantReadContractTests(ApiTestCase):
             ["Default", "Petite", "Grande"],
         )
 
-        filtered = self.client.get("/api/products/", {"category": "FLORAL"})
+        filtered = self.client.get("/api/v1/store/products/", {"category": "FLORAL"})
         self.assertEqual(filtered.status_code, 200, filtered.data)
         self.assertIn(
             product.slug, [item.get("slug") for item in filtered.data["results"]]
@@ -89,22 +89,22 @@ class ProductVariantReadContractTests(ApiTestCase):
         # payload must not read it.
         Product.objects.filter(pk=pricey.pk).update(price=Decimal("1.00"))
 
-        res = self.client.get("/api/products/", {"max_price": "150"})
+        res = self.client.get("/api/v1/store/products/", {"max_price": "150"})
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["count"], 1, res.data)
         self.assertEqual([row.get("slug") for row in res.data["results"]], [cheap.slug])
 
-        res = self.client.get("/api/products/", {"max_price": "100"})
+        res = self.client.get("/api/v1/store/products/", {"max_price": "100"})
         self.assertEqual(res.data["count"], 1, res.data)
         self.assertEqual([row.get("slug") for row in res.data["results"]], [cheap.slug])
 
-        res = self.client.get("/api/products/", {"min_price": "150"})
+        res = self.client.get("/api/v1/store/products/", {"min_price": "150"})
         self.assertEqual(res.data["count"], 1, res.data)
         self.assertEqual(
             [row.get("slug") for row in res.data["results"]], [pricey.slug]
         )
 
-        res = self.client.get("/api/products/", {"min_price": "200"})
+        res = self.client.get("/api/v1/store/products/", {"min_price": "200"})
         self.assertEqual(res.data["count"], 1, res.data)
         self.assertEqual(
             [row.get("slug") for row in res.data["results"]], [pricey.slug]
@@ -119,14 +119,14 @@ class ProductVariantReadContractTests(ApiTestCase):
         self.make_variant(product=pricey, name="Pricey Large", price="400.00", stock=0)
         Product.objects.filter(pk=pricey.pk).update(price=Decimal("1.00"))
 
-        res = self.client.get("/api/products/", {"ordering": "price"})
+        res = self.client.get("/api/v1/store/products/", {"ordering": "price"})
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(
             [row.get("slug") for row in res.data["results"]],
             [cheap.slug, pricey.slug],
         )
 
-        res = self.client.get("/api/products/", {"ordering": "-price"})
+        res = self.client.get("/api/v1/store/products/", {"ordering": "-price"})
         self.assertEqual(
             [row.get("slug") for row in res.data["results"]],
             [pricey.slug, cheap.slug],
@@ -136,7 +136,7 @@ class ProductVariantReadContractTests(ApiTestCase):
         alpha = self.make_product(name="Alpha Rose", price="10.00")
         beta = self.make_product(name="Beta Rose", price="20.00")
 
-        res = self.client.get("/api/products/", {"ordering": "name"})
+        res = self.client.get("/api/v1/store/products/", {"ordering": "name"})
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(
@@ -145,7 +145,7 @@ class ProductVariantReadContractTests(ApiTestCase):
         )
         self.assertEqual(res.data["results"][0].get("variant_count"), 1)
 
-        fallback = self.client.get("/api/products/", {"ordering": "stock"})
+        fallback = self.client.get("/api/v1/store/products/", {"ordering": "stock"})
         self.assertEqual(fallback.status_code, 200, fallback.data)
         self.assertEqual(
             [row.get("slug") for row in fallback.data["results"]],
@@ -161,7 +161,7 @@ class ProductVariantReadContractTests(ApiTestCase):
             price="5.00",
         )
 
-        res = self.client.get("/api/products/", {"search": "travel-777"})
+        res = self.client.get("/api/v1/store/products/", {"search": "travel-777"})
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertIn(product.slug, [row.get("slug") for row in res.data["results"]])
@@ -171,7 +171,7 @@ class ProductVariantReadContractTests(ApiTestCase):
         self.update_variants(hidden, is_active=False)
         visible = self.make_product(name="Visible Rose", price="12.00")
 
-        res = self.client.get("/api/products/")
+        res = self.client.get("/api/v1/store/products/")
 
         self.assertEqual(res.status_code, 200, res.data)
         slugs = [row.get("slug") for row in res.data["results"]]
@@ -182,7 +182,7 @@ class ProductVariantReadContractTests(ApiTestCase):
         product = self.make_product(name="Retired Rose", price="10.00")
         self.update_variants(product, is_active=False)
 
-        res = self.client.get(f"/api/products/{product.slug}/")
+        res = self.client.get(f"/api/v1/store/products/{product.slug}/")
 
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data.get("error"), "Product not found")
@@ -199,7 +199,7 @@ class ProductVariantReadContractTests(ApiTestCase):
         self.make_staff()
         self.api_login("staff")
 
-        detail = self.client.get(f"/api/products/{product.slug}/")
+        detail = self.client.get(f"/api/v1/store/products/{product.slug}/")
         self.assertEqual(detail.status_code, 200, detail.data)
         self.assertEqual(detail.data.get("variant_count"), 2)
         self.assertEqual(
@@ -209,7 +209,7 @@ class ProductVariantReadContractTests(ApiTestCase):
         self.assertEqual(detail.data.get("price"), "30.00")
         self.assertEqual(detail.data.get("stock"), 10)
 
-        listing = self.client.get("/api/products/")
+        listing = self.client.get("/api/v1/store/products/")
         self.assertEqual(listing.status_code, 200, listing.data)
         row = next(
             (
@@ -227,7 +227,7 @@ class ProductVariantReadContractTests(ApiTestCase):
         self.make_staff()
         self.api_login("staff")
 
-        res = self.client.get(f"/api/products/{product.slug}/")
+        res = self.client.get(f"/api/v1/store/products/{product.slug}/")
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertIsNone(res.data.get("price"))
@@ -239,7 +239,7 @@ class ProductVariantReadContractTests(ApiTestCase):
         product = self.make_product(name="Quote Rose", price="77.00", stock=1)
         self.make_variant(product=product, name="Quote", price=None, stock=0)
 
-        res = self.client.get(f"/api/products/{product.slug}/")
+        res = self.client.get(f"/api/v1/store/products/{product.slug}/")
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data.get("price"), "77.00")
@@ -257,7 +257,7 @@ class ProductVariantWriteContractTests(ApiTestCase):
         payload = write_payload("Empty Rose")
         payload["variants"] = []
 
-        res = self.client.post("/api/products/", payload, format="json")
+        res = self.client.post("/api/v1/store/products/", payload, format="json")
 
         self.assertEqual(res.status_code, 400, res.data)
         self.assertTrue(
@@ -282,7 +282,7 @@ class ProductVariantWriteContractTests(ApiTestCase):
             },
         ]
 
-        res = self.client.post("/api/products/", payload, format="json")
+        res = self.client.post("/api/v1/store/products/", payload, format="json")
 
         self.assertEqual(res.status_code, 201, res.data)
         body = res.data
@@ -312,7 +312,7 @@ class ProductVariantWriteContractTests(ApiTestCase):
         product = self.make_product(name="Patch Rose", price="30.00", stock=3)
 
         res = self.client.patch(
-            f"/api/products/{product.slug}/",
+            f"/api/v1/store/products/{product.slug}/",
             {
                 "variants": [
                     {"name": "One", "price": "4.00", "stock": 1},
@@ -341,7 +341,7 @@ class ProductVariantWriteContractTests(ApiTestCase):
         product = self.make_product(name="Keep Rose", price="30.00", stock=3)
 
         res = self.client.patch(
-            f"/api/products/{product.slug}/", {"variants": []}, format="json"
+            f"/api/v1/store/products/{product.slug}/", {"variants": []}, format="json"
         )
 
         self.assertEqual(res.status_code, 400, res.data)
@@ -354,7 +354,7 @@ class ProductVariantWriteContractTests(ApiTestCase):
         self.client.raise_request_exception = False
 
         res = self.client.patch(
-            f"/api/products/{product.slug}/",
+            f"/api/v1/store/products/{product.slug}/",
             {"variants": [{"price": "4.00", "stock": 1}]},
             format="json",
         )
@@ -378,14 +378,14 @@ class ProductVariantWriteContractTests(ApiTestCase):
             },
         ]
 
-        created = self.client.post("/api/products/", payload, format="json")
+        created = self.client.post("/api/v1/store/products/", payload, format="json")
         self.assertEqual(created.status_code, 201, created.data)
         self.assertEqual(len(created.data.get("variants") or []), 2)
         self.assertEqual(created.data.get("price"), "5.00")
         self.assertEqual(created.data.get("stock"), 1)
 
         replaced = self.client.put(
-            f"/api/products/{created.data.get('slug')}/",
+            f"/api/v1/store/products/{created.data.get('slug')}/",
             {
                 **write_payload("Dormant Created"),
                 "variants": [
@@ -409,7 +409,7 @@ class ProductVariantWriteContractTests(ApiTestCase):
         payload = write_payload("Quote Rose", price="88.00", stock=4)
         payload["variants"] = [{"name": "Quoted", "price": None, "stock": 0}]
 
-        res = self.client.post("/api/products/", payload, format="json")
+        res = self.client.post("/api/v1/store/products/", payload, format="json")
 
         self.assertEqual(res.status_code, 201, res.data)
         self.assertIsNone(res.data.get("price"))
@@ -427,7 +427,7 @@ class ProductVariantWriteContractTests(ApiTestCase):
             {"name": " same ", "price": "2.00", "stock": 2},
         ]
 
-        res = self.client.post("/api/products/", payload, format="json")
+        res = self.client.post("/api/v1/store/products/", payload, format="json")
 
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("variants", res.data.get("details", {}))

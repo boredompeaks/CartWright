@@ -22,11 +22,11 @@ class CartMergeOnLoginTests(ApiTestCase):
 
     def _guest_cart(self, quantity=2, client=None):
         client = client or self.client
-        res = client.get("/api/cart/")
+        res = client.get("/api/v1/store/cart/")
         self.assertEqual(res.status_code, 200, res.data)
         cart_id = res.data["id"]
         res = client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": quantity},
             format="json",
         )
@@ -35,7 +35,7 @@ class CartMergeOnLoginTests(ApiTestCase):
 
     def _storefront_login(self, username="buyer", password=PASSWORD):
         res = self.client.post(
-            "/api/accounts/storefront/login/",
+            "/api/v1/account/storefront/login/",
             {"username": username, "password": password},
             format="json",
         )
@@ -75,9 +75,11 @@ class CartMergeOnLoginTests(ApiTestCase):
         _, token = self.api_login("buyer")
         self.seed_session_cart([(self.product, 1)])
         self.client.credentials()
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         res = self.client.post(
-            "/api/cart/", {"product_id": other.id, "quantity": 3}, format="json"
+            "/api/v1/store/cart/",
+            {"product_id": other.id, "quantity": 3},
+            format="json",
         )
         self.assertEqual(res.status_code, 201, res.data)
 
@@ -106,13 +108,13 @@ class CartMergeOnLoginTests(ApiTestCase):
         _, token = self.api_login("buyer")
         self.seed_session_cart([(self.product, 1)])
         res = self.client.post(
-            "/api/cart/coupon/", {"code": account_coupon.code}, format="json"
+            "/api/v1/store/cart/coupon/", {"code": account_coupon.code}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.client.credentials()
         self._guest_cart(quantity=1)
         res = self.client.post(
-            "/api/cart/coupon/", {"code": guest_coupon.code}, format="json"
+            "/api/v1/store/cart/coupon/", {"code": guest_coupon.code}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
 
@@ -128,7 +130,7 @@ class CartMergeOnLoginTests(ApiTestCase):
         self.client.credentials()
         self._guest_cart(quantity=1)
         res = self.client.post(
-            "/api/cart/coupon/", {"code": guest_coupon.code}, format="json"
+            "/api/v1/store/cart/coupon/", {"code": guest_coupon.code}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
 
@@ -144,7 +146,7 @@ class CartMergeOnLoginTests(ApiTestCase):
         self.seed_session_cart([(self.product, 1)])
         self.product.variants.update(stock=0)
         self.client.credentials()
-        res = self.client.get("/api/cart/")
+        res = self.client.get("/api/v1/store/cart/")
         self.assertEqual(res.status_code, 200, res.data)
         guest_cart = res.data["id"]
         # The add endpoint refuses quantity > stock, so both zero-stock
@@ -167,7 +169,7 @@ class CartMergeOnLoginTests(ApiTestCase):
         source_id = self._guest_cart(quantity=2)
 
         res = self.client.post(
-            "/api/accounts/register/",
+            "/api/v1/account/register/",
             {
                 "username": "newbuyer",
                 "email": "newbuyer@example.com",

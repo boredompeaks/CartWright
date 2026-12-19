@@ -6,7 +6,7 @@ from unittest import mock
 from django.core.cache import cache
 from django.db import IntegrityError, transaction
 from django.test import tag
-from django.urls import resolve
+from django.urls import Resolver404, resolve
 from django.utils import timezone
 from rest_framework.settings import api_settings
 from rest_framework.throttling import ScopedRateThrottle
@@ -27,15 +27,15 @@ class CartLazyCreationTests(ApiTestCase):
     def test_get_creates_session_cart_lazily(self):
         self.assertEqual(Cart.objects.count(), 0)
 
-        res = self.client.get("/api/cart/")
+        res = self.client.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["items"], [])
         self.assertEqual(Cart.objects.count(), 1)
 
     def test_get_reuses_the_same_cart_across_requests(self):
-        first = self.client.get("/api/cart/").data
-        second = self.client.get("/api/cart/").data
+        first = self.client.get("/api/v1/store/cart/").data
+        second = self.client.get("/api/v1/store/cart/").data
         self.assertEqual(first["id"], second["id"])
         self.assertEqual(Cart.objects.count(), 1)
 
@@ -47,7 +47,7 @@ class CartAddItemTests(ApiTestCase):
 
     def _add(self, quantity, product_id=None):
         return self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {
                 "product_id": product_id if product_id is not None else self.product.id,
                 "quantity": quantity,
@@ -70,7 +70,7 @@ class CartAddItemTests(ApiTestCase):
 
     def test_add_item_defaults_to_quantity_one(self):
         res = self.client.post(
-            "/api/cart/", {"product_id": self.product.id}, format="json"
+            "/api/v1/store/cart/", {"product_id": self.product.id}, format="json"
         )
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(CartItem.objects.get().quantity, 1)
@@ -122,7 +122,7 @@ class CartAddItemTests(ApiTestCase):
         ]
         for payload, expected_status, expected_error in cases:
             with self.subTest(payload=payload):
-                res = self.client.post("/api/cart/", payload, format="json")
+                res = self.client.post("/api/v1/store/cart/", payload, format="json")
                 self.assertEqual(res.status_code, expected_status, payload)
                 self.assertEqual(res.data["error"], expected_error)
         self.assertEqual(CartItem.objects.count(), 0)
@@ -136,7 +136,9 @@ class CartItemPatchTests(ApiTestCase):
         self.item = CartItem.objects.get()
 
     def _patch(self, payload):
-        return self.client.patch(f"/api/cart/{self.item.id}/", payload, format="json")
+        return self.client.patch(
+            f"/api/v1/store/cart/{self.item.id}/", payload, format="json"
+        )
 
     def test_patch_rejects_invalid_quantities(self):
         cases = [
@@ -177,7 +179,7 @@ class CartItemDeleteTests(ApiTestCase):
 
     def test_delete_removes_only_target_item(self):
         item = CartItem.objects.get(product=self.product)
-        res = self.client.delete(f"/api/cart/{item.id}/")
+        res = self.client.delete(f"/api/v1/store/cart/{item.id}/")
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(CartItem.objects.count(), 1)
@@ -186,11 +188,11 @@ class CartItemDeleteTests(ApiTestCase):
         )
 
     def test_delete_unknown_item_returns_404(self):
-        res = self.client.delete("/api/cart/999999/")
+        res = self.client.delete("/api/v1/store/cart/999999/")
         self.assertEqual(res.status_code, 404, res.data)
 
     def test_v09_cart_payload_excludes_session_id(self):
-        res = self.client.get("/api/cart/")
+        res = self.client.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(
@@ -211,16 +213,16 @@ class CrossSessionIsolationTests(ApiTestCase):
 
         attacker = self.fresh_client()
         self.assertEqual(
-            attacker.get("/api/cart/").status_code, 200
+            attacker.get("/api/v1/store/cart/").status_code, 200
         )  # own session/cart
 
         res = attacker.patch(
-            f"/api/cart/{owned_item.id}/", {"quantity": 1}, format="json"
+            f"/api/v1/store/cart/{owned_item.id}/", {"quantity": 1}, format="json"
         )
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Cart item not found")
 
-        res = attacker.delete(f"/api/cart/{owned_item.id}/")
+        res = attacker.delete(f"/api/v1/store/cart/{owned_item.id}/")
         self.assertEqual(res.status_code, 404, res.data)
 
         owned_item.refresh_from_db()
@@ -233,7 +235,9 @@ class CrossSessionIsolationTests(ApiTestCase):
         item = CartItem.objects.get()
 
         sessionless = self.fresh_client()
-        res = sessionless.patch(f"/api/cart/{item.id}/", {"quantity": 1}, format="json")
+        res = sessionless.patch(
+            f"/api/v1/store/cart/{item.id}/", {"quantity": 1}, format="json"
+        )
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Cart not found")
 
@@ -242,7 +246,7 @@ class CrossSessionIsolationTests(ApiTestCase):
         mine = self.seed_session_cart([(product, 1)])
 
         other = self.fresh_client()
-        theirs = other.get("/api/cart/").data
+        theirs = other.get("/api/v1/store/cart/").data
         self.assertNotEqual(mine["id"], theirs["id"])
         self.assertEqual(theirs["items"], [])
 
@@ -257,7 +261,7 @@ class CrossSessionIsolationTests(ApiTestCase):
 class CartThrottleTests(ApiTestCase):
     def _add(self, product_id):
         return self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": product_id, "quantity": 1},
             format="json",
         )
@@ -283,7 +287,7 @@ class CartThrottleTests(ApiTestCase):
             self.assertEqual(self._add(product.id).status_code, 201)
             item = CartItem.objects.get()
             throttled = self.client.patch(
-                f"/api/cart/{item.id}/", {"quantity": 1}, format="json"
+                f"/api/v1/store/cart/{item.id}/", {"quantity": 1}, format="json"
             )
         self.assertEqual(throttled.status_code, 429, throttled.data)
         item.refresh_from_db()
@@ -297,7 +301,7 @@ class CartThrottleTests(ApiTestCase):
             cache.clear()
             self.assertEqual(self._add(product.id).status_code, 201)
             self.assertEqual(self._add(product.id).status_code, 429)
-            self.assertEqual(self.client.get("/api/cart/").status_code, 200)
+            self.assertEqual(self.client.get("/api/v1/store/cart/").status_code, 200)
 
 
 @tag("cart")
@@ -309,10 +313,12 @@ class CartCouponStateTests(ApiTestCase):
         self.seed_session_cart([(self.product, 2)])
 
     def _apply(self, payload, client=None):
-        return (client or self.client).post("/api/cart/coupon/", payload, format="json")
+        return (client or self.client).post(
+            "/api/v1/store/cart/coupon/", payload, format="json"
+        )
 
     def _remove(self, client=None):
-        return (client or self.client).delete("/api/cart/coupon/")
+        return (client or self.client).delete("/api/v1/store/cart/coupon/")
 
     def _cart(self):
         return Cart.objects.get()
@@ -325,7 +331,9 @@ class CartCouponStateTests(ApiTestCase):
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(self._cart().coupon_id, coupon.id)
         self.assertEqual(res.data["coupon_code"], "SAVE10")
-        self.assertEqual(self.client.get("/api/cart/").data["coupon_code"], "SAVE10")
+        self.assertEqual(
+            self.client.get("/api/v1/store/cart/").data["coupon_code"], "SAVE10"
+        )
 
     def test_apply_matches_code_case_insensitively(self):
         coupon = self.make_coupon(code="SAVE10", discount_value="10")
@@ -424,7 +432,7 @@ class CartCouponStateTests(ApiTestCase):
         self.assertIsNone(self._cart().coupon_id)
 
     def test_remove_without_cart_404s(self):
-        res = self.fresh_client().delete("/api/cart/coupon/")
+        res = self.fresh_client().delete("/api/v1/store/cart/coupon/")
 
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Cart not found")
@@ -443,11 +451,11 @@ class CartCouponStateTests(ApiTestCase):
         self._apply({"code": "SAVE10"})
         attacker = self.fresh_client()
 
-        res = attacker.delete("/api/cart/coupon/")
+        res = attacker.delete("/api/v1/store/cart/coupon/")
 
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(self._cart().coupon_id, coupon.id)
-        self.assertIsNone(attacker.get("/api/cart/").data["coupon_code"])
+        self.assertIsNone(attacker.get("/api/v1/store/cart/").data["coupon_code"])
 
     def test_coupon_endpoints_share_the_cart_mutation_scope(self):
         self.assertEqual(cart_coupon.view_class.throttle_scope, "cart")
@@ -467,11 +475,11 @@ class CartCouponStateTests(ApiTestCase):
         self.assertEqual(throttled.status_code, 429, throttled.data)
         self.assertIsNotNone(self._cart().coupon_id)
 
-    def test_legacy_and_v1_mounts_resolve_the_same_view(self):
-        legacy = resolve("/api/cart/coupon/")
-        versioned = resolve("/api/v1/store/cart/coupon/")
+    def test_removed_legacy_mount_no_longer_resolves(self):
+        with self.assertRaises(Resolver404):
+            resolve("/api/cart/coupon/")
 
-        self.assertEqual(legacy.func, versioned.func)
+        self.assertIsNotNone(resolve("/api/v1/store/cart/coupon/").func)
 
     def test_checkout_uses_the_persisted_coupon_when_no_code_is_posted(self):
         self.make_coupon(code="SAVE10", discount_value="10")
@@ -532,12 +540,12 @@ class NonObjectJsonBodyTests(ApiTestCase):
         self.seed_session_cart([(self.product, 1)])
         self.item = CartItem.objects.get()
 
-    def _post(self, body, path="/api/cart/"):
+    def _post(self, body, path="/api/v1/store/cart/"):
         return self.client.post(path, body, content_type="application/json")
 
     def _patch(self, body):
         return self.client.patch(
-            f"/api/cart/{self.item.id}/", body, content_type="application/json"
+            f"/api/v1/store/cart/{self.item.id}/", body, content_type="application/json"
         )
 
     def _refuse_same_as_empty_object(self, post):
@@ -561,7 +569,7 @@ class NonObjectJsonBodyTests(ApiTestCase):
 
     def test_coupon_apply_refuses_a_non_object_body_like_an_empty_object(self):
         self._refuse_same_as_empty_object(
-            lambda body: self._post(body, "/api/cart/coupon/")
+            lambda body: self._post(body, "/api/v1/store/cart/coupon/")
         )
         self.assertIsNone(Cart.objects.get().coupon_id)
 
@@ -575,7 +583,7 @@ class CartOwnershipTests(ApiTestCase):
     def test_authenticated_request_gets_the_account_cart(self):
         _, token = self.api_login("buyer")
 
-        res = self.client.get("/api/cart/")
+        res = self.client.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)
         cart = Cart.objects.get(id=res.data["id"])
@@ -584,7 +592,7 @@ class CartOwnershipTests(ApiTestCase):
         self.assertFalse(Cart.objects.filter(session_id__isnull=False).exists())
 
     def test_anonymous_request_gets_the_session_cart(self):
-        res = self.client.get("/api/cart/")
+        res = self.client.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)
         cart = Cart.objects.get(id=res.data["id"])
@@ -595,13 +603,15 @@ class CartOwnershipTests(ApiTestCase):
     def test_two_users_never_share_a_cart(self):
         _, token = self.api_login("buyer")
         self.client.post(
-            "/api/cart/", {"product_id": self.product.id, "quantity": 2}, format="json"
+            "/api/v1/store/cart/",
+            {"product_id": self.product.id, "quantity": 2},
+            format="json",
         )
 
         other = self.fresh_client()
         self.make_user("other")
         self.api_login("other", client=other)
-        res = other.get("/api/cart/")
+        res = other.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["items"], [])
@@ -610,8 +620,8 @@ class CartOwnershipTests(ApiTestCase):
     def test_one_cart_per_user_across_requests(self):
         _, token = self.api_login("buyer")
 
-        first = self.client.get("/api/cart/").data
-        second = self.client.get("/api/cart/").data
+        first = self.client.get("/api/v1/store/cart/").data
+        second = self.client.get("/api/v1/store/cart/").data
 
         self.assertEqual(first["id"], second["id"])
         self.assertEqual(Cart.objects.filter(user=self.buyer).count(), 1)
@@ -623,11 +633,13 @@ class CartOwnershipTests(ApiTestCase):
                 Cart.objects.create(user=self.buyer, session_id=None)
 
     def test_a_guest_cart_is_unchanged_for_a_visitor_who_never_signs_in(self):
-        first = self.client.get("/api/cart/").data
+        first = self.client.get("/api/v1/store/cart/").data
         self.client.post(
-            "/api/cart/", {"product_id": self.product.id, "quantity": 1}, format="json"
+            "/api/v1/store/cart/",
+            {"product_id": self.product.id, "quantity": 1},
+            format="json",
         )
-        second = self.client.get("/api/cart/").data
+        second = self.client.get("/api/v1/store/cart/").data
 
         self.assertEqual(first["id"], second["id"])
         self.assertEqual(len(second["items"]), 1)
@@ -639,10 +651,10 @@ class CartOwnershipTests(ApiTestCase):
         login_client = self.fresh_client()
         _, token = self.api_login("buyer", client=login_client)
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
 
         res = self.client.patch(
-            f"/api/cart/{guest_item.id}/", {"quantity": 5}, format="json"
+            f"/api/v1/store/cart/{guest_item.id}/", {"quantity": 5}, format="json"
         )
 
         self.assertEqual(res.status_code, 404, res.data)

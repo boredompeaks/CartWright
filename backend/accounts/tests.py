@@ -162,7 +162,7 @@ class RegisterSerializerTests(ApiTestCase):
 
     def test_response_never_returns_password(self):
         res = self.client.post(
-            "/api/accounts/register/",
+            "/api/v1/account/register/",
             {
                 "username": "shapecheck",
                 "email": "shape@example.com",
@@ -183,7 +183,7 @@ class RegisterSerializerTests(ApiTestCase):
 
     def test_v05_registration_rejects_common_password(self):
         res = self.client.post(
-            "/api/accounts/register/",
+            "/api/v1/account/register/",
             {
                 "username": "weakpass",
                 "email": "weak@example.com",
@@ -197,7 +197,7 @@ class RegisterSerializerTests(ApiTestCase):
 
     def test_v05_registration_rejects_numeric_only_password(self):
         res = self.client.post(
-            "/api/accounts/register/",
+            "/api/v1/account/register/",
             {
                 "username": "numericpass",
                 "email": "numeric@example.com",
@@ -227,7 +227,7 @@ class RegisterSerializerTests(ApiTestCase):
 
     def test_policy_errors_match_reset_path_shape_and_block_creation(self):
         res = self.client.post(
-            "/api/accounts/register/",
+            "/api/v1/account/register/",
             {
                 "username": "parity",
                 "email": "parity@example.com",
@@ -245,7 +245,7 @@ class RegisterSerializerTests(ApiTestCase):
 
         reset_user = self.make_user("parityreset")
         reset_res = self.client.post(
-            "/api/accounts/password-reset/confirm/",
+            "/api/v1/account/password-reset/confirm/",
             {
                 "uid": _encoded_user_id(reset_user),
                 "token": password_reset_token_generator.make_token(reset_user),
@@ -272,7 +272,7 @@ class RegisterViewTests(ApiTestCase):
             side_effect=Exception("smtp down"),
         ):
             res = self.client.post(
-                "/api/accounts/register/",
+                "/api/v1/account/register/",
                 {
                     "username": "nomail",
                     "email": "nomail@example.com",
@@ -291,7 +291,7 @@ class RegisterViewTests(ApiTestCase):
         User.objects.create_user("taken", "taken@example.com", "S3cure-Passphrase!")
         with mock.patch.object(accounts_views, "_send_verification_email") as send_mock:
             res = self.client.post(
-                "/api/accounts/register/",
+                "/api/v1/account/register/",
                 {
                     "username": "taken2",
                     "email": "taken@example.com",
@@ -309,7 +309,7 @@ class VerifyEmailTests(ApiTestCase):
         user = make_inactive_user("activateme")
 
         res = self.client.post(
-            "/api/accounts/verify-email/",
+            "/api/v1/account/verify-email/",
             {
                 "uid": _encoded_user_id(user),
                 "token": email_verification_token_generator.make_token(user),
@@ -323,7 +323,7 @@ class VerifyEmailTests(ApiTestCase):
         self.assertTrue(user.is_active)
 
         res = self.client.post(
-            "/api/accounts/verify-email/",
+            "/api/v1/account/verify-email/",
             {
                 "uid": _encoded_user_id(user),
                 "token": email_verification_token_generator.make_token(user),
@@ -343,7 +343,7 @@ class VerifyEmailTests(ApiTestCase):
             {},
         ):
             res = self.client.post(
-                "/api/accounts/verify-email/", payload, format="json"
+                "/api/v1/account/verify-email/", payload, format="json"
             )
             self.assertEqual(res.status_code, 400, payload)
             self.assertIn("invalid or expired", res.data["error"])
@@ -357,7 +357,7 @@ class VerifyEmailTests(ApiTestCase):
         token_b = email_verification_token_generator.make_token(user_b)
 
         res = self.client.post(
-            "/api/accounts/verify-email/",
+            "/api/v1/account/verify-email/",
             {"uid": _encoded_user_id(user_a), "token": token_b},
             format="json",
         )
@@ -371,7 +371,7 @@ class VerifyEmailTests(ApiTestCase):
         token = password_reset_token_generator.make_token(user)
 
         res = self.client.post(
-            "/api/accounts/verify-email/",
+            "/api/v1/account/verify-email/",
             {"uid": _encoded_user_id(user), "token": token},
             format="json",
         )
@@ -383,7 +383,7 @@ class VerifyEmailTests(ApiTestCase):
         # T-20261206-003: pair the cross-purpose refusal with the matching
         # purpose's success, so a blanket rejection cannot satisfy the pin.
         valid = self.client.post(
-            "/api/accounts/verify-email/",
+            "/api/v1/account/verify-email/",
             {
                 "uid": _encoded_user_id(user),
                 "token": email_verification_token_generator.make_token(user),
@@ -402,7 +402,7 @@ class VerifyEmailTests(ApiTestCase):
         token = default_token_generator.make_token(user)
 
         res = self.client.post(
-            "/api/accounts/verify-email/",
+            "/api/v1/account/verify-email/",
             {"uid": _encoded_user_id(user), "token": token},
             format="json",
         )
@@ -422,7 +422,7 @@ class VerifyEmailTests(ApiTestCase):
 class ResendVerificationTests(ApiTestCase):
     def test_unknown_email_uniform_response_no_email_sent(self):
         res = self.client.post(
-            "/api/accounts/resend-verification/",
+            "/api/v1/account/resend-verification/",
             {"email": "ghost@example.com"},
             format="json",
         )
@@ -434,7 +434,9 @@ class ResendVerificationTests(ApiTestCase):
         self.assertEqual(len(mail.outbox), 0)
 
     def test_missing_email_uniform_response(self):
-        res = self.client.post("/api/accounts/resend-verification/", {}, format="json")
+        res = self.client.post(
+            "/api/v1/account/resend-verification/", {}, format="json"
+        )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(len(mail.outbox), 0)
 
@@ -442,7 +444,7 @@ class ResendVerificationTests(ApiTestCase):
         user = make_inactive_user("resendme")
 
         res = self.client.post(
-            "/api/accounts/resend-verification/",
+            "/api/v1/account/resend-verification/",
             {"email": "resendme@example.com"},
             format="json",
         )
@@ -452,7 +454,7 @@ class ResendVerificationTests(ApiTestCase):
         self.assertEqual(mail.outbox[0].to, [user.email])
         uid, token = extract_link_params(mail.outbox[0].body, "verify-email")
         res = self.client.post(
-            "/api/accounts/verify-email/", {"uid": uid, "token": token}, format="json"
+            "/api/v1/account/verify-email/", {"uid": uid, "token": token}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertTrue(User.objects.get(username="resendme").is_active)
@@ -460,7 +462,7 @@ class ResendVerificationTests(ApiTestCase):
     def test_active_account_gets_no_email(self):
         self.make_user("alreadyactive")
         res = self.client.post(
-            "/api/accounts/resend-verification/",
+            "/api/v1/account/resend-verification/",
             {"email": "alreadyactive@example.com"},
             format="json",
         )
@@ -475,7 +477,7 @@ class ResendVerificationTests(ApiTestCase):
             side_effect=Exception("smtp down"),
         ):
             res = self.client.post(
-                "/api/accounts/resend-verification/",
+                "/api/v1/account/resend-verification/",
                 {"email": "smtpfail@example.com"},
                 format="json",
             )
@@ -487,7 +489,7 @@ class ResendVerificationTests(ApiTestCase):
 class ForgotUsernameTests(ApiTestCase):
     def test_unknown_email_uniform_response(self):
         res = self.client.post(
-            "/api/accounts/forgot-username/",
+            "/api/v1/account/forgot-username/",
             {"email": "ghost@example.com"},
             format="json",
         )
@@ -501,7 +503,7 @@ class ForgotUsernameTests(ApiTestCase):
     def test_known_email_receives_username(self):
         self.make_user("rememberme")
         res = self.client.post(
-            "/api/accounts/forgot-username/",
+            "/api/v1/account/forgot-username/",
             {"email": "rememberme@example.com"},
             format="json",
         )
@@ -515,7 +517,7 @@ class ForgotUsernameTests(ApiTestCase):
             notifications, "send_email", side_effect=Exception("smtp down")
         ):
             res = self.client.post(
-                "/api/accounts/forgot-username/",
+                "/api/v1/account/forgot-username/",
                 {"email": "smtpfail@example.com"},
                 format="json",
             )
@@ -527,7 +529,7 @@ class PasswordResetTests(ApiTestCase):
     def test_inactive_account_gets_no_reset_email(self):
         make_inactive_user("frozen", "frozen@example.com")
         res = self.client.post(
-            "/api/accounts/password-reset/",
+            "/api/v1/account/password-reset/",
             {"email": "frozen@example.com"},
             format="json",
         )
@@ -537,7 +539,7 @@ class PasswordResetTests(ApiTestCase):
     def test_active_account_receives_reset_link(self):
         user = self.make_user("resetme")
         res = self.client.post(
-            "/api/accounts/password-reset/",
+            "/api/v1/account/password-reset/",
             {"email": "resetme@example.com"},
             format="json",
         )
@@ -549,13 +551,13 @@ class PasswordResetTests(ApiTestCase):
 
     def test_uniform_response_regardless_of_account_state(self):
         known = self.client.post(
-            "/api/accounts/password-reset/",
+            "/api/v1/account/password-reset/",
             {"email": "ghost@example.com"},
             format="json",
         )
         self.make_user("knownuser")
         unknown = self.client.post(
-            "/api/accounts/password-reset/",
+            "/api/v1/account/password-reset/",
             {"email": "knownuser@example.com"},
             format="json",
         )
@@ -568,7 +570,7 @@ class PasswordResetTests(ApiTestCase):
             notifications, "send_email", side_effect=Exception("smtp down")
         ):
             res = self.client.post(
-                "/api/accounts/password-reset/",
+                "/api/v1/account/password-reset/",
                 {"email": "smtpfail@example.com"},
                 format="json",
             )
@@ -590,7 +592,7 @@ class PasswordResetTests(ApiTestCase):
         for password, expected in cases.items():
             with self.subTest(password=password):
                 res = self.client.post(
-                    "/api/accounts/password-reset/confirm/",
+                    "/api/v1/account/password-reset/confirm/",
                     {**payload, "password": password},
                     format="json",
                 )
@@ -613,7 +615,7 @@ class PasswordResetTests(ApiTestCase):
             {},
         ):
             res = self.client.post(
-                "/api/accounts/password-reset/confirm/", payload, format="json"
+                "/api/v1/account/password-reset/confirm/", payload, format="json"
             )
             self.assertEqual(res.status_code, 400, payload)
             self.assertIn("invalid or expired", res.data["error"])
@@ -625,7 +627,7 @@ class PasswordResetTests(ApiTestCase):
         token = email_verification_token_generator.make_token(user)
 
         res = self.client.post(
-            "/api/accounts/password-reset/confirm/",
+            "/api/v1/account/password-reset/confirm/",
             {
                 "uid": _encoded_user_id(user),
                 "token": token,
@@ -641,7 +643,7 @@ class PasswordResetTests(ApiTestCase):
         # T-20261206-003: the reset purpose's own token must still succeed;
         # otherwise rejecting every purpose would make this test vacuous.
         valid = self.client.post(
-            "/api/accounts/password-reset/confirm/",
+            "/api/v1/account/password-reset/confirm/",
             {
                 "uid": _encoded_user_id(user),
                 "token": password_reset_token_generator.make_token(user),
@@ -659,7 +661,7 @@ class PasswordResetTests(ApiTestCase):
         token = default_token_generator.make_token(user)
 
         res = self.client.post(
-            "/api/accounts/password-reset/confirm/",
+            "/api/v1/account/password-reset/confirm/",
             {
                 "uid": _encoded_user_id(user),
                 "token": token,
@@ -678,7 +680,7 @@ class PasswordResetTests(ApiTestCase):
         token = password_reset_token_generator.make_token(user)
 
         res = self.client.post(
-            "/api/accounts/password-reset/confirm/",
+            "/api/v1/account/password-reset/confirm/",
             {"uid": uid, "token": token, "password": "N3w-Passphrase-99"},
             format="json",
         )
@@ -689,7 +691,7 @@ class PasswordResetTests(ApiTestCase):
 
         self.assertFalse(password_reset_token_generator.check_token(user, token))
         res = self.client.post(
-            "/api/accounts/password-reset/confirm/",
+            "/api/v1/account/password-reset/confirm/",
             {"uid": uid, "token": token, "password": "An0ther-Pass-77"},
             format="json",
         )
@@ -706,7 +708,7 @@ class UsernameAvailableTests(ApiTestCase):
             # so successive same-second tokens each land on a fresh probe.
             cache.clear()
             return self.client.get(
-                "/api/accounts/username-available/",
+                "/api/v1/account/username-available/",
                 {"username": username, "challenge": mint_challenge()},
             )
 
@@ -764,12 +766,12 @@ class AccessChallengeTests(ApiTestCase):
             "password": "S3cure-Passphrase!",
         }
         payload.update(extra)
-        return self.client.post("/api/accounts/register/", payload, format="json")
+        return self.client.post("/api/v1/account/register/", payload, format="json")
 
     def _probe(self, username="gateuser", **extra):
         params = {"username": username}
         params.update(extra)
-        return self.client.get("/api/accounts/username-available/", params)
+        return self.client.get("/api/v1/account/username-available/", params)
 
     def test_zero_config_default_requires_no_challenge(self):
         self.assertEqual(settings.ACCOUNT_CHALLENGE_SECRET, "")
@@ -805,7 +807,7 @@ class AccessChallengeTests(ApiTestCase):
         token = self._mint()
         with override_settings(ACCOUNT_CHALLENGE_SECRET=self.SECRET):
             res = self.client.post(
-                f"/api/accounts/register/?challenge={token}",
+                f"/api/v1/account/register/?challenge={token}",
                 {
                     "username": "gateuser",
                     "email": "gateuser@example.com",
@@ -1066,7 +1068,7 @@ class AccessChallengeTests(ApiTestCase):
 class AuthThrottleTests(ApiTestCase):
     def _register(self, username):
         return self.client.post(
-            "/api/accounts/register/",
+            "/api/v1/account/register/",
             {
                 "username": username,
                 "email": f"{username}@example.com",
@@ -1152,17 +1154,17 @@ class AuthThrottleTests(ApiTestCase):
         with mock.patch.object(ScopedRateThrottle, "THROTTLE_RATES", rates):
             cache.clear()
             first = self.client.post(
-                "/api/accounts/login/",
+                "/api/v1/account/login/",
                 {"username": "ratelimited", "password": "S3cure-Passphrase!"},
                 format="json",
             )
             second = self.client.post(
-                "/api/accounts/login/",
+                "/api/v1/account/login/",
                 {"username": "ratelimited", "password": "S3cure-Passphrase!"},
                 format="json",
             )
             throttled = self.client.post(
-                "/api/accounts/login/",
+                "/api/v1/account/login/",
                 {"username": "ratelimited", "password": "S3cure-Passphrase!"},
                 format="json",
             )
@@ -1183,10 +1185,10 @@ class AuthThrottleTests(ApiTestCase):
         with mock.patch.object(ScopedRateThrottle, "THROTTLE_RATES", rates):
             cache.clear()
             first = self.client.post(
-                "/api/accounts/verify-email/", payload, format="json"
+                "/api/v1/account/verify-email/", payload, format="json"
             )
             throttled = self.client.post(
-                "/api/accounts/verify-email/", payload, format="json"
+                "/api/v1/account/verify-email/", payload, format="json"
             )
         self.assertEqual(first.status_code, 200, first.data)
         self.assertIn("Email verified", first.data["message"])
@@ -1204,10 +1206,10 @@ class AuthThrottleTests(ApiTestCase):
         with mock.patch.object(ScopedRateThrottle, "THROTTLE_RATES", rates):
             cache.clear()
             first = self.client.post(
-                "/api/accounts/password-reset/confirm/", payload, format="json"
+                "/api/v1/account/password-reset/confirm/", payload, format="json"
             )
             throttled = self.client.post(
-                "/api/accounts/password-reset/confirm/", payload, format="json"
+                "/api/v1/account/password-reset/confirm/", payload, format="json"
             )
         self.assertEqual(first.status_code, 200, first.data)
         self.assertEqual(throttled.status_code, 429, throttled.data)
@@ -1222,10 +1224,14 @@ class AuthThrottleTests(ApiTestCase):
         with mock.patch.object(ScopedRateThrottle, "THROTTLE_RATES", rates):
             cache.clear()
             first = self.client.post(
-                "/api/accounts/token/refresh/", {"refresh": str(refresh)}, format="json"
+                "/api/v1/account/token/refresh/",
+                {"refresh": str(refresh)},
+                format="json",
             )
             throttled = self.client.post(
-                "/api/accounts/token/refresh/", {"refresh": str(refresh)}, format="json"
+                "/api/v1/account/token/refresh/",
+                {"refresh": str(refresh)},
+                format="json",
             )
         self.assertEqual(first.status_code, 200, first.data)
         self.assertIn("access", first.data)
@@ -1233,7 +1239,7 @@ class AuthThrottleTests(ApiTestCase):
 
     def _probe(self, username):
         params = {"username": username, "challenge": mint_challenge()}
-        return self.client.get("/api/accounts/username-available/", params)
+        return self.client.get("/api/v1/account/username-available/", params)
 
     def test_username_available_rate_limit_engages(self):
         rates = dict(api_settings.DEFAULT_THROTTLE_RATES)
@@ -1254,12 +1260,12 @@ class AuthThrottleTests(ApiTestCase):
         with mock.patch.object(ScopedRateThrottle, "THROTTLE_RATES", rates):
             cache.clear()
             first = self.client.post(
-                "/api/accounts/resend-verification/",
+                "/api/v1/account/resend-verification/",
                 {"email": "resendrate@example.com"},
                 format="json",
             )
             throttled = self.client.post(
-                "/api/accounts/resend-verification/",
+                "/api/v1/account/resend-verification/",
                 {"email": "resendrate@example.com"},
                 format="json",
             )
@@ -1275,12 +1281,12 @@ class AuthThrottleTests(ApiTestCase):
         with mock.patch.object(ScopedRateThrottle, "THROTTLE_RATES", rates):
             cache.clear()
             first = self.client.post(
-                "/api/accounts/forgot-username/",
+                "/api/v1/account/forgot-username/",
                 {"email": "usernamerate@example.com"},
                 format="json",
             )
             throttled = self.client.post(
-                "/api/accounts/forgot-username/",
+                "/api/v1/account/forgot-username/",
                 {"email": "usernamerate@example.com"},
                 format="json",
             )
@@ -1296,12 +1302,12 @@ class AuthThrottleTests(ApiTestCase):
         with mock.patch.object(ScopedRateThrottle, "THROTTLE_RATES", rates):
             cache.clear()
             first = self.client.post(
-                "/api/accounts/password-reset/",
+                "/api/v1/account/password-reset/",
                 {"email": "resetrate@example.com"},
                 format="json",
             )
             throttled = self.client.post(
-                "/api/accounts/password-reset/",
+                "/api/v1/account/password-reset/",
                 {"email": "ghost@example.com"},
                 format="json",
             )
@@ -1317,17 +1323,17 @@ class AuthThrottleTests(ApiTestCase):
         with mock.patch.object(ScopedRateThrottle, "THROTTLE_RATES", rates):
             cache.clear()
             resend = self.client.post(
-                "/api/accounts/resend-verification/",
+                "/api/v1/account/resend-verification/",
                 {"email": "ghost@example.com"},
                 format="json",
             )
             forgot = self.client.post(
-                "/api/accounts/forgot-username/",
+                "/api/v1/account/forgot-username/",
                 {"email": "ghost@example.com"},
                 format="json",
             )
             reset = self.client.post(
-                "/api/accounts/password-reset/",
+                "/api/v1/account/password-reset/",
                 {"email": "uniformrate@example.com"},
                 format="json",
             )
@@ -1372,7 +1378,7 @@ class ThrottledRefreshAuditTests(ApiTestCase):
     never reuse ``auth.login_failed`` and must never change the 429 itself.
     """
 
-    REFRESH = "/api/accounts/token/refresh/"
+    REFRESH = "/api/v1/account/token/refresh/"
     # Base emits exactly this body and header for the frozen-clock refusal;
     # the audit side effect must not alter either.
     THROTTLED_BODY = (
@@ -1447,7 +1453,7 @@ class ThrottledRefreshAuditTests(ApiTestCase):
         with self._frozen_clock(), self._budget("1/min"):
             cache.clear()
             failed = self.client.post(
-                "/api/accounts/login/",
+                "/api/v1/account/login/",
                 {"username": "metricuser", "password": "wrong-pass"},
                 format="json",
             )
@@ -1536,17 +1542,19 @@ class LogoutTests(ApiTestCase):
         return refresh
 
     def test_logout_requires_authentication(self):
-        res = self.client.post("/api/accounts/logout/", {"refresh": "x"}, format="json")
+        res = self.client.post(
+            "/api/v1/account/logout/", {"refresh": "x"}, format="json"
+        )
         self.assertEqual(res.status_code, 401, res.data)
 
     def test_logout_blacklists_the_presented_refresh_token(self):
         refresh = self._auth_access("leaver")
         res = self.client.post(
-            "/api/accounts/logout/", {"refresh": str(refresh)}, format="json"
+            "/api/v1/account/logout/", {"refresh": str(refresh)}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         replay = self.client.post(
-            "/api/accounts/token/refresh/", {"refresh": str(refresh)}, format="json"
+            "/api/v1/account/token/refresh/", {"refresh": str(refresh)}, format="json"
         )
         self.assertEqual(replay.status_code, 401, replay.data)
         self.assertIn("blacklisted", replay.data["error"])
@@ -1555,14 +1563,16 @@ class LogoutTests(ApiTestCase):
         self._auth_access("nologout")
         for payload in ({}, {"refresh": ""}, {"refresh": 123}):
             with self.subTest(payload=payload):
-                res = self.client.post("/api/accounts/logout/", payload, format="json")
+                res = self.client.post(
+                    "/api/v1/account/logout/", payload, format="json"
+                )
                 self.assertEqual(res.status_code, 400, res.data)
                 self.assertIn("refresh", res.data["details"])
 
     def test_logout_garbage_refresh_token_is_rejected(self):
         self._auth_access("garbagelogout")
         res = self.client.post(
-            "/api/accounts/logout/", {"refresh": "not-a-jwt"}, format="json"
+            "/api/v1/account/logout/", {"refresh": "not-a-jwt"}, format="json"
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("refresh", res.data["details"])
@@ -1574,7 +1584,7 @@ class RefreshRotationTests(ApiTestCase):
         user = self.make_user("rotator")
         original = RefreshToken.for_user(user)
         res = self.client.post(
-            "/api/accounts/token/refresh/", {"refresh": str(original)}, format="json"
+            "/api/v1/account/token/refresh/", {"refresh": str(original)}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertIn("access", res.data)
@@ -1582,12 +1592,12 @@ class RefreshRotationTests(ApiTestCase):
         rotated = self.client.cookies[COOKIE_NAME].value
         self.assertNotEqual(rotated, str(original))
         replay = self.client.post(
-            "/api/accounts/token/refresh/", {"refresh": str(original)}, format="json"
+            "/api/v1/account/token/refresh/", {"refresh": str(original)}, format="json"
         )
         self.assertEqual(replay.status_code, 401, replay.data)
         self.assertIn("blacklisted", replay.data["error"])
         second = self.client.post(
-            "/api/accounts/token/refresh/", {"refresh": rotated}, format="json"
+            "/api/v1/account/token/refresh/", {"refresh": rotated}, format="json"
         )
         self.assertEqual(second.status_code, 200, second.data)
 
@@ -1596,7 +1606,7 @@ class RefreshRotationTests(ApiTestCase):
 class SessionInvalidationOnPasswordResetTests(ApiTestCase):
     def _confirm_reset(self, user, password="N3w-Passphrase-77"):
         return self.client.post(
-            "/api/accounts/password-reset/confirm/",
+            "/api/v1/account/password-reset/confirm/",
             {
                 "uid": _encoded_user_id(user),
                 "token": password_reset_token_generator.make_token(user),
@@ -1611,7 +1621,7 @@ class SessionInvalidationOnPasswordResetTests(ApiTestCase):
         res = self._confirm_reset(user)
         self.assertEqual(res.status_code, 200, res.data)
         replay = self.client.post(
-            "/api/accounts/token/refresh/",
+            "/api/v1/account/token/refresh/",
             {"refresh": str(outstanding)},
             format="json",
         )
@@ -1625,7 +1635,7 @@ class SessionInvalidationOnPasswordResetTests(ApiTestCase):
         res = self._confirm_reset(reset_user)
         self.assertEqual(res.status_code, 200, res.data)
         ok = self.client.post(
-            "/api/accounts/token/refresh/",
+            "/api/v1/account/token/refresh/",
             {"refresh": str(bystander_refresh)},
             format="json",
         )
@@ -1646,7 +1656,7 @@ COOKIE_NAME = settings.JWT_REFRESH_COOKIE_NAME
 class RefreshCookieConfigTests(SimpleTestCase):
     def test_cookie_settings_have_documented_defaults(self):
         self.assertEqual(COOKIE_NAME, "refresh_token")
-        # Covers both mounts: legacy /api/accounts/ and the v1 namespace /api/v1/account/.
+        # The v1 namespace is the only account mount after #79 PR6.
         self.assertEqual(settings.JWT_REFRESH_COOKIE_PATH, "/api/")
         self.assertEqual(settings.JWT_REFRESH_COOKIE_SAMESITE, "Lax")
 
@@ -1656,7 +1666,7 @@ class RefreshCookieTests(ApiTestCase):
     def _login(self, username="cookiebuyer", password="S3cure-Passphrase!"):
         self.make_user(username, password=password)
         res = self.client.post(
-            "/api/accounts/login/",
+            "/api/v1/account/login/",
             {"username": username, "password": password},
             format="json",
         )
@@ -1687,40 +1697,40 @@ class RefreshCookieTests(ApiTestCase):
     def test_refresh_via_cookie_rotates_and_re_sets_cookie(self):
         self._login()
         original = self.client.cookies[COOKIE_NAME].value
-        res = self.client.post("/api/accounts/token/refresh/", {}, format="json")
+        res = self.client.post("/api/v1/account/token/refresh/", {}, format="json")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertIn("access", res.data)
         self.assertNotIn("refresh", res.data)
         rotated = self.client.cookies[COOKIE_NAME].value
         self.assertNotEqual(rotated, original)
-        next = self.client.post("/api/accounts/token/refresh/", {}, format="json")
+        next = self.client.post("/api/v1/account/token/refresh/", {}, format="json")
         self.assertEqual(next.status_code, 200, next.data)
         replay = self.client.post(
-            "/api/accounts/token/refresh/", {"refresh": original}, format="json"
+            "/api/v1/account/token/refresh/", {"refresh": original}, format="json"
         )
         self.assertEqual(replay.status_code, 401, replay.data)
         self.assertIn("blacklisted", replay.data["error"])
         self.assertEqual(self.client.cookies[COOKIE_NAME].value, "")
 
     def test_refresh_without_cookie_or_body_is_rejected(self):
-        res = self.client.post("/api/accounts/token/refresh/", {}, format="json")
+        res = self.client.post("/api/v1/account/token/refresh/", {}, format="json")
         self.assertEqual(res.status_code, 400, res.data)
 
     def test_refresh_with_dead_cookie_sweeps_the_cookie(self):
         self._login("sweeper")
         self.client.cookies[COOKIE_NAME] = "not-a-jwt"
-        res = self.client.post("/api/accounts/token/refresh/", {}, format="json")
+        res = self.client.post("/api/v1/account/token/refresh/", {}, format="json")
         self.assertEqual(res.status_code, 401, res.data)
         self.assertEqual(self.client.cookies[COOKIE_NAME].value, "")
 
     def test_logout_with_cookie_blacklists_and_clears_it(self):
         self._login()
         token = self.client.cookies[COOKIE_NAME].value
-        res = self.client.post("/api/accounts/logout/", {}, format="json")
+        res = self.client.post("/api/v1/account/logout/", {}, format="json")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(self.client.cookies[COOKIE_NAME].value, "")
         replay = self.client.post(
-            "/api/accounts/token/refresh/", {"refresh": token}, format="json"
+            "/api/v1/account/token/refresh/", {"refresh": token}, format="json"
         )
         self.assertEqual(replay.status_code, 401, replay.data)
         self.assertIn("blacklisted", replay.data["error"])
@@ -1728,7 +1738,7 @@ class RefreshCookieTests(ApiTestCase):
     def test_logout_with_garbage_cookie_rejects_and_sweeps_it(self):
         self._login("garbage-cookie")
         self.client.cookies[COOKIE_NAME] = "not-a-jwt"
-        res = self.client.post("/api/accounts/logout/", {}, format="json")
+        res = self.client.post("/api/v1/account/logout/", {}, format="json")
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("refresh", res.data["details"])
         self.assertEqual(self.client.cookies[COOKIE_NAME].value, "")
@@ -1772,12 +1782,12 @@ class RefreshBodyWindowConfigTests(SimpleTestCase):
 
 @tag("accounts")
 class RefreshDualAcceptAndOriginTests(ApiTestCase):
-    REFRESH = "/api/accounts/token/refresh/"
+    REFRESH = "/api/v1/account/token/refresh/"
 
     def _login(self, username="seambuyer"):
         self.make_user(username, password="S3cure-Passphrase!")
         res = self.client.post(
-            "/api/accounts/login/",
+            "/api/v1/account/login/",
             {"username": username, "password": "S3cure-Passphrase!"},
             format="json",
         )
@@ -1916,7 +1926,7 @@ class RefreshDualAcceptAndOriginTests(ApiTestCase):
 @tag("accounts")
 class AddressApiTests(ApiTestCase):
     LIST = "/api/v1/account/addresses/"
-    LEGACY_LIST = "/api/accounts/addresses/"
+    LEGACY_LIST = "/api/v1/account/addresses/"
 
     def setUp(self):
         self.user = self.make_user()

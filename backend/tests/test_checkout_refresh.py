@@ -22,7 +22,7 @@ class CheckoutRefreshSafetyTests(ApiTestCase):
         # A refresh resubmits the SAME submission, so the default key is
         # stable; tests for a genuinely new purchase pin a fresh key.
         return self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(**overrides),
             format="json",
             HTTP_IDEMPOTENCY_KEY=idempotency_key,
@@ -65,7 +65,9 @@ class CheckoutRefreshSafetyTests(ApiTestCase):
 
         client_mock = self.razorpay_mock(order_id="order_REFRESH")
         payment = self.client.post(
-            "/api/orders/payment/", {"order_id": first.data["id"]}, format="json"
+            "/api/v1/store/orders/payment/",
+            {"order_id": first.data["id"]},
+            format="json",
         )
 
         self.assertEqual(payment.status_code, 200, payment.data)
@@ -75,7 +77,7 @@ class CheckoutRefreshSafetyTests(ApiTestCase):
     def test_refresh_leaves_every_cart_line_and_the_coupon_intact(self):
         coupon = self.make_coupon(code="SAVE10", discount_value="10")
         applied = self.client.post(
-            "/api/cart/coupon/", {"code": "SAVE10"}, format="json"
+            "/api/v1/store/cart/coupon/", {"code": "SAVE10"}, format="json"
         )
         self.assertEqual(applied.status_code, 200, applied.data)
 
@@ -93,7 +95,7 @@ class CheckoutRefreshSafetyTests(ApiTestCase):
             [(self.product.id, 2)],
         )
         self.assertEqual(cart.coupon_id, coupon.id)
-        body = self.client.get("/api/cart/").data
+        body = self.client.get("/api/v1/store/cart/").data
         self.assertEqual(
             [(item["product"]["name"], item["quantity"]) for item in body["items"]],
             [(self.product.name, 2)],
@@ -178,7 +180,7 @@ class CheckoutRefreshSafetyTests(ApiTestCase):
         self.seed_session_cart([(self.product, 2)], client=other_client)
 
         theirs = other_client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="checkout-refresh-submit",
@@ -194,11 +196,15 @@ class CheckoutRefreshSafetyTests(ApiTestCase):
 
         client_mock = self.razorpay_mock(order_id="order_ONE")
         first_intent = self.client.post(
-            "/api/orders/payment/", {"order_id": first.data["id"]}, format="json"
+            "/api/v1/store/orders/payment/",
+            {"order_id": first.data["id"]},
+            format="json",
         )
         self.assertEqual(first_intent.status_code, 200, first_intent.data)
         second_intent = self.client.post(
-            "/api/orders/payment/", {"order_id": refreshed.data["id"]}, format="json"
+            "/api/v1/store/orders/payment/",
+            {"order_id": refreshed.data["id"]},
+            format="json",
         )
 
         self.assertEqual(second_intent.status_code, 200, second_intent.data)

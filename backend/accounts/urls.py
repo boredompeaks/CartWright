@@ -41,8 +41,8 @@ urlpatterns = [
     # authenticated caller only; there is no id-taking variant.
     path("account/erase/", AccountEraseView.as_view(), name="account-erase"),
     path("account/export/", AccountExportView.as_view(), name="account-export"),
-    # TOTP enrollment for privileged roles. This urlconf is mounted at both
-    # /api/accounts/ and /api/v1/account/; the login-block message names the former.
+    # TOTP enrollment for privileged roles. This urlconf is mounted at
+    # /api/v1/account/; the login-block message names that path.
     path("mfa/status/", MFAStatusView.as_view(), name="mfa-status"),
     path("mfa/setup/", MFASetupView.as_view(), name="mfa-setup"),
     path("mfa/confirm/", MFAConfirmView.as_view(), name="mfa-confirm"),
