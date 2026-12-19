@@ -39,12 +39,13 @@ export type CartItem = {
 };
 
 export type Cart = {
-  id: number;
+  /** Null only on the empty boot GET, which mints no cart. */
+  id: number | null;
   /** Exposed by the backend but deliberately ignored by the frontend. */
   session_id: string;
   items: CartItem[];
-  created_at: string;
-  updated_at: string;
+  created_at: string | null;
+  updated_at: string | null;
 };
 
 export type ProductPage = {

@@ -26,6 +26,12 @@ class CartSerializer(serializers.ModelSerializer):
 
     coupon_code = serializers.SerializerMethodField()
 
+    # The boot GET answers the empty shape with no cart row behind it, so the
+    # declared contract admits nulls here; a cart-bearing response fills them.
+    id = serializers.IntegerField(read_only=True, allow_null=True)
+    created_at = serializers.DateTimeField(read_only=True, allow_null=True)
+    updated_at = serializers.DateTimeField(read_only=True, allow_null=True)
+
     class Meta:
         model = Cart
         # No `session_id`: the client already owns the session cookie, and
