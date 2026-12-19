@@ -362,6 +362,62 @@ class DatabaseTimeoutMappingTests(SimpleTestCase):
         self.assertIsNone(database_timeout_response(OperationalError("down")))
 
 
+class DatabaseTimeoutSetupFailureTests(SimpleTestCase):
+    """A failed session-timeout SET: who may run without the path budget.
+
+    Only a catalogue read can still answer from its cache (the breaker counts
+    the outage), so only it is let through; a money path keeps the loud failure
+    instead of running at the 5000/1000 session defaults. When nothing was
+    applied there is nothing to RESET, so the finally must not reconnect to the
+    connection just closed.
+    """
+
+    def setUp(self):
+        self.factory = RequestFactory()
+        self.view = mock.Mock(return_value=HttpResponse("ok"))
+        self.middleware = DatabaseTimeoutMiddleware(self.view)
+
+    def _run(self, request):
+        with (
+            mock.patch.object(
+                common_middleware, "connection", mock.Mock(vendor="postgresql")
+            ),
+            mock.patch.object(
+                common_middleware,
+                "set_session_timeouts",
+                side_effect=OperationalError("database is unreachable"),
+            ),
+            mock.patch.object(common_middleware, "reset_session_timeouts") as reset,
+        ):
+            response = self.middleware(request)
+        return response, reset
+
+    def test_a_catalogue_read_runs_when_the_budget_cannot_be_set(self):
+        response, reset = self._run(self.factory.get("/api/v1/store/products/"))
+        self.assertEqual(response.status_code, 200)
+        self.view.assert_called_once()
+        reset.assert_not_called()
+
+    def test_a_money_path_keeps_the_setup_failure(self):
+        with (
+            mock.patch.object(
+                common_middleware, "connection", mock.Mock(vendor="postgresql")
+            ),
+            mock.patch.object(
+                common_middleware,
+                "set_session_timeouts",
+                side_effect=OperationalError("database is unreachable"),
+            ),
+            mock.patch.object(common_middleware, "reset_session_timeouts") as reset,
+        ):
+            with self.assertRaises(OperationalError):
+                self.middleware(
+                    self.factory.post("/api/v1/store/orders/payment/verify/")
+                )
+        self.view.assert_not_called()
+        reset.assert_not_called()
+
+
 class MoneyTaskBudgetPinTests(SimpleTestCase):
     def test_order_money_tasks_are_wrapped_with_the_money_budget(self):
         from orders import tasks

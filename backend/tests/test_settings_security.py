@@ -61,6 +61,8 @@ _LEAKED_ENV_NAMES = frozenset(
         "RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS",
         "CACHE_BACKEND",
         "CACHE_LOCATION",
+        "CATALOGUE_CACHE_SECONDS",
+        "CATALOGUE_STALE_SECONDS",
         "CORS_ALLOWED_ORIGINS",
         "CSRF_COOKIE_SECURE",
         "CSRF_TRUSTED_ORIGINS",
@@ -405,6 +407,42 @@ class EmailTimeoutResolverTests(SimpleTestCase):
     def test_an_unparseable_value_falls_back_through_the_int_resolver(self):
         with mock.patch.dict(os.environ, {"EMAIL_TIMEOUT": "ten"}):
             self.assertEqual(config_settings._env_positive_int("EMAIL_TIMEOUT", 10), 10)
+
+
+class CatalogueCacheTTLSettingsTests(SimpleTestCase):
+    """A non-positive stale TTL silently disables the degradation window."""
+
+    _BOOT_ENV = _NON_DEBUG_ENV
+    _SNIPPET = (
+        "import config.settings as s; "
+        "print('TTL', s.CATALOGUE_CACHE_SECONDS, s.CATALOGUE_STALE_SECONDS)"
+    )
+
+    def test_the_documented_defaults(self):
+        res = run_settings_import(dict(self._BOOT_ENV), snippet=self._SNIPPET)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("TTL 10 60", res.stdout)
+
+    def test_a_non_positive_stale_ttl_falls_back_to_the_default(self):
+        for raw in ("0", "-5"):
+            with self.subTest(value=raw):
+                res = run_settings_import(
+                    {**self._BOOT_ENV, "CATALOGUE_STALE_SECONDS": raw},
+                    snippet=self._SNIPPET,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("TTL 10 60", res.stdout)
+
+    def test_a_zero_fresh_ttl_is_kept(self):
+        # 0 is meaningful for the fresh window: every entry is immediately
+        # stale (always rebuild) while the stale window still serves. The
+        # page-TTL pin relies on it.
+        res = run_settings_import(
+            {**self._BOOT_ENV, "CATALOGUE_CACHE_SECONDS": "0"},
+            snippet=self._SNIPPET,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("TTL 0 60", res.stdout)
 
 
 _SMTP_PROBE_ENV = {

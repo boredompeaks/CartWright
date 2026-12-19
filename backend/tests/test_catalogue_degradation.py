@@ -293,6 +293,32 @@ class CatalogueDegradationTests(ApiTestCase):
         self.assertEqual(catalogue.breaker.state(), "closed")
         self.assertEqual(catalogue.breaker.failure_count(), 0)
 
+    def test_released_probe_leaves_the_breaker_half_open(self):
+        for _ in range(5):
+            catalogue.breaker.record_failure()
+        open_until = cache.get(catalogue.breaker._open_key)
+        with mock.patch.object(
+            catalogue.breaker, "_clock", return_value=time.time() + 31
+        ):
+            self.assertTrue(catalogue.breaker.allow())
+            catalogue.breaker.release_probe()
+            self.assertFalse(catalogue.breaker.probe_pending())
+            self.assertEqual(catalogue.breaker.state(), "half-open")
+            self.assertEqual(cache.get(catalogue.breaker._open_key), open_until)
+            # The next request may probe instead of inheriting a closed breaker.
+            self.assertTrue(catalogue.breaker.allow())
+
+    def test_a_rejected_filter_does_not_close_a_half_open_breaker(self):
+        """A 400 is not evidence the dependency recovered."""
+        self._open_breaker(serves_stale=False)
+        with mock.patch.object(
+            catalogue.breaker, "_clock", return_value=time.time() + 31
+        ):
+            response = self.client.get(URL, {"min_price": "abc"})
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(catalogue.breaker.state(), "half-open")
+            self.assertFalse(catalogue.breaker.probe_pending())
+
     def test_deadline_follows_the_request_class(self):
         cases = (
             (QueryDict("search=rose"), settings.CATALOGUE_SEARCH_DEADLINE_MS),
