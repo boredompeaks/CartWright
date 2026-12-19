@@ -7,8 +7,10 @@ import time
 from unittest import mock
 
 from django.conf import settings
+from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.db import OperationalError, connection
+from django.db.models.signals import post_delete, post_save
 from django.http import QueryDict
 from django.test.utils import CaptureQueriesContext
 
@@ -18,7 +20,7 @@ from common.breaker import CircuitBreaker
 from common.testing import ApiTestCase
 from products import catalogue
 from products import views as product_views
-from products.models import Product
+from products.models import Product, ProductVariant
 
 URL = "/api/v1/store/products/"
 
@@ -108,6 +110,20 @@ class CatalogueDegradationTests(ApiTestCase):
         self.assertTrue(callbacks)
         callbacks[-1]()
         self.assertNotEqual(catalogue.catalogue_version(), version)
+
+    def test_invalidation_receivers_are_scoped_to_catalogue_models(self):
+        """Only Product/ProductVariant writes may bump: a global receiver
+        would invalidate on every model write and defeat the cache."""
+
+        def receivers(signal, sender):
+            sync, asynchronous = signal._live_receivers(sender)
+            return list(sync) + list(asynchronous)
+
+        for signal in (post_save, post_delete):
+            for sender in (Product, ProductVariant):
+                with self.subTest(signal=signal, sender=sender):
+                    self.assertIn(catalogue._bump_version, receivers(signal, sender))
+            self.assertNotIn(catalogue._bump_version, receivers(signal, User))
 
     def test_unrelated_model_writes_do_not_bump_the_version(self):
         version = catalogue.catalogue_version()
