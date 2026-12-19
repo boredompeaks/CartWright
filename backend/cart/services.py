@@ -6,9 +6,55 @@ session-keyed cart; ``merge_session_cart_into_user_cart`` is the only bridge
 between the two, run once at sign-in.
 """
 
+import contextlib
+
+from django.conf import settings
+from django.contrib.sessions.backends.base import CreateError
+from django.core.signing import BadSignature, Signer
 from django.db import transaction
+from django.utils.crypto import get_random_string
 
 from .models import Cart, CartItem
+
+# The guest identity a read may issue before any session row exists. Signed so
+# a client cannot choose the key its session will later use; random so two
+# browsers never collide.
+GUEST_ID_COOKIE = "cart_guest"
+_GUEST_ID_SIGNER = Signer(salt="cart.guest-id")
+
+
+def guest_id(request):
+    """The browser's signed guest id, or ``None`` when it presents none."""
+    raw = request.COOKIES.get(GUEST_ID_COOKIE)
+    if not raw:
+        return None
+    try:
+        return _GUEST_ID_SIGNER.unsign(raw)
+    except BadSignature:
+        return None
+
+
+def issue_guest_id(request, response):
+    """Give a session-less reader the identity its first mutations share.
+
+    The boot GET writes no row, so without this cookie two concurrent first
+    mutations would each mint a session and a cart and the browser would keep
+    only one. The cookie is not a session: the row is still created by the
+    first mutation, atomically under this key.
+    """
+    if (
+        request.user.is_authenticated
+        or request.session.session_key is not None
+        or guest_id(request) is not None
+    ):
+        return
+    response.set_cookie(
+        GUEST_ID_COOKIE,
+        _GUEST_ID_SIGNER.sign(get_random_string(32)),
+        httponly=True,
+        secure=not settings.DEBUG,
+        samesite=settings.SESSION_COOKIE_SAMESITE,
+    )
 
 
 def resolve_cart(request, create=True):
@@ -26,13 +72,25 @@ def resolve_cart(request, create=True):
         cart, _created = Cart.objects.get_or_create(user=request.user)
         return cart
 
-    session_key = request.session.session_key
-    if not session_key:
+    session = request.session
+    session_key = session.session_key or guest_id(request)
+    if session_key is None:
         if not create:
             return None
-        # Mint the session so a first-time boot GET has a key to own.
-        request.session.create()
-        session_key = request.session.session_key
+        # No identity to share (a client that never saw the boot GET): mint
+        # one. Two concurrent such requests cannot be told apart and stay two
+        # guests; issuing the guest id above is what closes that window.
+        session.create()
+        session_key = session.session_key
+    elif create and session.session_key is None:
+        # A read issued this identity: insert its session row if absent. A
+        # concurrent request loses the primary-key race and keeps the winner's
+        # row, so both end on the one cart the unique session_id owns.
+        session._session_key = session_key
+        with contextlib.suppress(CreateError):
+            session.save(must_create=True)
+        # The browser does not hold this key yet; the middleware must send it.
+        session.modified = True
 
     if not create:
         return Cart.objects.filter(session_id=session_key).first()

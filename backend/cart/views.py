@@ -24,7 +24,7 @@ from products.models import Product, ProductVariant
 
 from .models import Cart, CartItem
 from .serializers import CartSerializer, serialize_cart
-from .services import resolve_cart
+from .services import issue_guest_id, resolve_cart
 
 
 class CartMutationRateThrottle(ScopedRateThrottle):
@@ -255,7 +255,9 @@ def cart_detail(request):
     # guest the session cart. A GET is the SPA's boot call and must not mint
     # either row: no session or cart exists until the first mutation.
     if request.method == "GET":
-        return Response(serialize_cart(resolve_cart(request, create=False)))
+        response = Response(serialize_cart(resolve_cart(request, create=False)))
+        issue_guest_id(request, response)
+        return response
 
     cart = resolve_cart(request)
 
