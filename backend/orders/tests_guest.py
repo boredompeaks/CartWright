@@ -805,7 +805,7 @@ class GuestSessionSaveFailureTests(GuestCheckoutTestBase):
         self.assertEqual(len(calls), 2, calls)
         # The token alone reads the committed order.
         detail = self.guest.get(
-            "/api/orders/guest/", **{TOKEN_HEADER: order.guest_token}
+            "/api/v1/store/orders/guest/", **{TOKEN_HEADER: order.guest_token}
         )
         self.assertEqual(detail.status_code, 200, detail.data)
         self.assertEqual(detail.data["id"], order.id)
@@ -898,7 +898,7 @@ class GuestSessionSaveLockTests(TransactionTestCase):
         self.assertLess(elapsed, 8)
         # The token alone reads the committed order.
         detail = self.guest.get(
-            "/api/orders/guest/", **{TOKEN_HEADER: order.guest_token}
+            "/api/v1/store/orders/guest/", **{TOKEN_HEADER: order.guest_token}
         )
         self.assertEqual(detail.status_code, 200, detail.data)
 
