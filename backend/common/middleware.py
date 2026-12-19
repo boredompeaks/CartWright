@@ -299,7 +299,16 @@ class DatabaseTimeoutMiddleware:
             # A pooled connection can be dead after a database restart; one
             # retry on a fresh connection is idempotent.
             connection.close()
-            set_session_timeouts(statement_ms, lock_ms)
+            try:
+                set_session_timeouts(statement_ms, lock_ms)
+            except DatabaseError:
+                # The database is unreachable: let the view run so the
+                # catalogue breaker can count the outage and answer from its
+                # cache instead of failing before the view is reached.
+                logger.warning(
+                    "database_timeout_setup_failed path=%s",
+                    log_safe(request.path),
+                )
         try:
             return self.get_response(request)
         except Exception as exc:

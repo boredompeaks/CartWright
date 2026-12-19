@@ -55,6 +55,13 @@ STAFF_HEALTH_CHECKS = {
     "notification_failed_backoff",
     "notification_expired_undelivered",
     "notification_oldest_pending_intent_age_seconds",
+    "catalogue_breaker_state",
+    "catalogue_latency_ms",
+    "catalogue_served",
+    "catalogue_shed",
+    "catalogue_cache_hits",
+    "catalogue_cache_misses",
+    "catalogue_degraded",
 }
 
 
