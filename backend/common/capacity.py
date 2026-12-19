@@ -1,0 +1,37 @@
+"""Effective CPU capacity from the environment, never a hardcoded box."""
+
+import os
+from pathlib import Path
+
+CGROUP_V2_CPU_MAX = Path("/sys/fs/cgroup/cpu.max")
+CGROUP_V1_QUOTA = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+CGROUP_V1_PERIOD = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+
+
+def read_cgroup_cpu_limit():
+    """Cores allowed by the cgroup (v2 first, then v1), or None if unset."""
+    try:
+        quota, period = CGROUP_V2_CPU_MAX.read_text(encoding="utf-8").split()[:2]
+        if quota != "max" and int(period) > 0:
+            return int(quota) / int(period)
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        quota_us = int(CGROUP_V1_QUOTA.read_text(encoding="utf-8").strip())
+        period_us = int(CGROUP_V1_PERIOD.read_text(encoding="utf-8").strip())
+        if quota_us > 0 and period_us > 0:
+            return quota_us / period_us
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def detect_cpu_cores(host_cores=None, cgroup_limit=None):
+    """Effective cores: the cgroup quota when it binds, else the host count."""
+    if host_cores is None:
+        host_cores = os.cpu_count() or 1
+    if cgroup_limit is None:
+        cgroup_limit = read_cgroup_cpu_limit()
+    if not cgroup_limit or cgroup_limit <= 0:
+        return max(1, int(host_cores))
+    return max(1, min(int(host_cores), int(cgroup_limit)))

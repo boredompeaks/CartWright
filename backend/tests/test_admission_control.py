@@ -13,6 +13,7 @@ from django.http import HttpResponse
 from django.test import RequestFactory, SimpleTestCase, override_settings
 
 import common.admission as admission_module
+import common.capacity as capacity_module
 import config.settings as config_settings
 from common.admission import (
     ADMIN,
@@ -33,8 +34,12 @@ from common.admission import (
     admission_snapshot,
     classify_request,
     get_admission_controller,
+    little_law_inflight,
+    next_limit,
+    percentile_99,
     reset_admission_controller,
 )
+from common.capacity import detect_cpu_cores
 
 LEGACY_PRODUCTS = "/api/products/"
 LEGACY_ORDERS_PAYMENT = "/api/orders/payment/"
@@ -72,11 +77,11 @@ class RecordingController:
         self.acquired.append(cls)
         return self.admit
 
-    def release(self, cls):
+    def release(self, cls, elapsed_seconds=None):
         self.released.append(cls)
 
     def snapshot(self):
-        return {"inflight": 0, "global_limit": 1}
+        return {"inflight": 0, "limit": 1}
 
 
 class ClassificationTests(SimpleTestCase):
@@ -187,6 +192,51 @@ class ClassificationTests(SimpleTestCase):
         self.assertEqual(recorder.acquired, [HEALTH_DETAIL, HEALTH_DETAIL])
 
 
+class CapacityTests(SimpleTestCase):
+    def test_cores_prefer_the_binding_cgroup_quota(self):
+        self.assertEqual(detect_cpu_cores(host_cores=12, cgroup_limit=None), 12)
+        self.assertEqual(detect_cpu_cores(host_cores=12, cgroup_limit=2.0), 2)
+        self.assertEqual(detect_cpu_cores(host_cores=2, cgroup_limit=8.0), 2)
+        self.assertEqual(detect_cpu_cores(host_cores=12, cgroup_limit=0.5), 1)
+        self.assertEqual(detect_cpu_cores(host_cores=0, cgroup_limit=None), 1)
+
+    def test_cgroup_v2_quota_is_parsed_and_max_falls_through(self):
+        v2 = mock.Mock(read_text=mock.Mock(return_value="200000 100000"))
+        with (
+            mock.patch.object(capacity_module, "CGROUP_V2_CPU_MAX", v2),
+            mock.patch.object(
+                capacity_module,
+                "CGROUP_V1_QUOTA",
+                mock.Mock(read_text=mock.Mock(return_value="150000")),
+            ),
+            mock.patch.object(
+                capacity_module,
+                "CGROUP_V1_PERIOD",
+                mock.Mock(read_text=mock.Mock(return_value="100000")),
+            ),
+        ):
+            self.assertEqual(capacity_module.read_cgroup_cpu_limit(), 2.0)
+            v2.read_text.return_value = "max 100000"
+            self.assertEqual(capacity_module.read_cgroup_cpu_limit(), 1.5)
+            v2.read_text.side_effect = OSError("no cgroup")
+            self.assertEqual(capacity_module.read_cgroup_cpu_limit(), 1.5)
+
+    def test_no_cgroup_files_means_no_limit(self):
+        with (
+            mock.patch.object(
+                capacity_module,
+                "CGROUP_V2_CPU_MAX",
+                mock.Mock(read_text=mock.Mock(side_effect=OSError)),
+            ),
+            mock.patch.object(
+                capacity_module,
+                "CGROUP_V1_QUOTA",
+                mock.Mock(read_text=mock.Mock(side_effect=OSError)),
+            ),
+        ):
+            self.assertIsNone(capacity_module.read_cgroup_cpu_limit())
+
+
 class SheddingTests(SimpleTestCase):
     def setUp(self):
         self.controller = AdmissionController(
@@ -232,9 +282,9 @@ class SheddingTests(SimpleTestCase):
         self.assertEqual(
             captured.output,
             [
-                "WARNING:common.admission:admission_rejected "
+                "WARNING:common.admission:admission_shed "
                 "class=catalogue_list path=/api/v1/store/products/ "
-                "inflight=1 global_limit=2"
+                "inflight=1 limit=2"
             ],
         )
         self.assertEqual(shed.status_code, 503)
@@ -431,6 +481,78 @@ class PriorityTests(SimpleTestCase):
         controller.release(CATALOGUE_SEARCH)
         thread.join(5)
         self.assertFalse(thread.is_alive())
+
+    def test_money_evicts_an_ordinary_waiter(self):
+        controller = AdmissionController(
+            global_limit=5,
+            reserved=1,
+            class_limits={ADMIN: 1},
+            wait_seconds=2,
+            protected_wait_seconds=2,
+            max_waiters=1,
+        )
+        self.assertTrue(controller.acquire(ADMIN))
+        admin_outcome = []
+        admin_thread = threading.Thread(
+            target=lambda: admin_outcome.append(controller.acquire(ADMIN)),
+            daemon=True,
+        )
+        admin_thread.start()
+        self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 1))
+
+        money = [controller.acquire(MONEY) for _ in range(4)]
+        self.assertTrue(all(money))
+        money_outcome = []
+        money_thread = threading.Thread(
+            target=lambda: money_outcome.append(controller.acquire(MONEY)),
+            daemon=True,
+        )
+        money_thread.start()
+        self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 1))
+
+        admin_thread.join(5)
+        self.assertEqual(admin_outcome, [False])
+        self.assertEqual(controller.snapshot()["shed"][ADMIN], 1)
+
+        controller.release(money[0])
+        money_thread.join(5)
+        self.assertTrue(money_outcome[0])
+        controller.release(money_outcome[0])
+        for permit in money[1:]:
+            controller.release(permit)
+        controller.release(ADMIN)
+
+    def test_money_is_never_evicted(self):
+        controller = AdmissionController(
+            global_limit=5,
+            reserved=1,
+            class_limits={ADMIN: 1},
+            wait_seconds=2,
+            protected_wait_seconds=2,
+            max_waiters=1,
+        )
+        self.assertTrue(controller.acquire(ADMIN))
+        money = [controller.acquire(MONEY) for _ in range(4)]
+        self.assertTrue(all(money))
+        money_outcome = []
+        money_thread = threading.Thread(
+            target=lambda: money_outcome.append(controller.acquire(MONEY)),
+            daemon=True,
+        )
+        money_thread.start()
+        self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 1))
+
+        self.assertFalse(controller.acquire(HEALTH_DETAIL))
+        self.assertEqual(controller.snapshot()["rejected"][HEALTH_DETAIL], 1)
+        self.assertEqual(controller.snapshot()["waiters"], 1)
+
+        controller.release(money[0])
+        money_thread.join(5)
+        self.assertTrue(money_outcome[0])
+        controller.release(money_outcome[0])
+        for permit in money[1:]:
+            controller.release(permit)
+        controller.release(ADMIN)
 
 
 class DiagnosticBudgetTests(SimpleTestCase):
@@ -868,7 +990,7 @@ class GateBudgetTests(SimpleTestCase):
         self.assertFalse(controller.acquire(CART))
         self.assertEqual(controller.snapshot()["rejected"][CART], 2)
 
-    def test_equal_priority_waiters_are_granted_in_arrival_order(self):
+    def test_equal_priority_waiters_are_granted_newest_first(self):
         controller = AdmissionController(
             global_limit=4,
             reserved=0,
@@ -897,7 +1019,8 @@ class GateBudgetTests(SimpleTestCase):
 
         controller.release(CART)
         self.assertTrue(wait_until(lambda: len(order) == 1))
-        self.assertEqual(order, [0])
+        # LIFO: the freshest queued request is served first.
+        self.assertEqual(order, [1])
         done.set()
         for thread in threads:
             thread.join(5)
@@ -924,8 +1047,9 @@ class GateBudgetTests(SimpleTestCase):
                 pass
 
         class RecordingWaiter(admission_module._Waiter):
-            def __init__(self, cls, rank, seq, event=None, granted=False):
-                super().__init__(cls, rank, seq, RecordingEvent(), granted)
+            def __init__(self, *args, **kwargs):
+                kwargs["event"] = RecordingEvent()
+                super().__init__(*args, **kwargs)
 
         clock = iter([0.0, 0.0, 10.0])
         with (
@@ -952,10 +1076,13 @@ class GateBudgetTests(SimpleTestCase):
         # The clock grants the slot on the reading that passes the deadline,
         # i.e. after the loop's last check and before the final one.
         clock = iter([0.0, 0.0, 100.0])
+        released = False
 
         def fake_monotonic():
+            nonlocal released
             value = next(clock, 100.0)
-            if value == 100.0:
+            if value == 100.0 and not released:
+                released = True
                 controller.release(CART)
             return value
 
@@ -964,6 +1091,127 @@ class GateBudgetTests(SimpleTestCase):
         ):
             self.assertTrue(controller.acquire(CART))
         controller.release(CART)
+
+
+class AdaptiveLimitTests(SimpleTestCase):
+    LIMIT_KWARGS = {
+        "minimum": 2,
+        "maximum": 16,
+        "target_latency_ms": 250,
+        "target_queue_ms": 50,
+        "decrease_factor": 0.7,
+    }
+
+    def test_little_law_is_lambda_times_w(self):
+        self.assertEqual(little_law_inflight(20, 1.0, 100), 2.0)
+        self.assertEqual(little_law_inflight(10, 0.5, 50), 1.0)
+        self.assertEqual(little_law_inflight(5, 0, 100), 0.0)
+
+    def test_percentile_99_is_nearest_rank(self):
+        self.assertEqual(percentile_99([1]), 1)
+        self.assertEqual(percentile_99([1, 2]), 2)
+        self.assertEqual(percentile_99(list(range(1, 101))), 99)
+        self.assertEqual(percentile_99([5, 1, 3]), 5)
+
+    def test_next_limit_literal_cases(self):
+        kwargs = self.LIMIT_KWARGS
+        # Under both targets and the load uses half the limit: +1.
+        self.assertEqual(
+            next_limit(8, p99_ms=100, queue_ms=10, observed_inflight=4, **kwargs),
+            9,
+        )
+        # Under target but idle: no growth.
+        self.assertEqual(
+            next_limit(8, p99_ms=100, queue_ms=10, observed_inflight=3, **kwargs),
+            8,
+        )
+        # p99 over target: multiplicative decrease.
+        self.assertEqual(
+            next_limit(8, p99_ms=251, queue_ms=10, observed_inflight=8, **kwargs),
+            5,
+        )
+        # Queue delay over target: the same decrease.
+        self.assertEqual(
+            next_limit(8, p99_ms=100, queue_ms=51, observed_inflight=8, **kwargs),
+            5,
+        )
+        # Never below the minimum or above the maximum.
+        self.assertEqual(
+            next_limit(3, p99_ms=9999, queue_ms=0, observed_inflight=3, **kwargs),
+            2,
+        )
+        self.assertEqual(
+            next_limit(16, p99_ms=1, queue_ms=0, observed_inflight=16, **kwargs),
+            16,
+        )
+
+    def test_low_latency_load_raises_the_limit(self):
+        controller = AdmissionController(
+            global_limit=2, reserved=0, minimum=2, maximum=20, adjust_every=1
+        )
+        for _ in range(10):
+            permit = controller.acquire(CART)
+            controller.release(permit, 0.1)
+        self.assertEqual(controller.snapshot()["limit"], 12)
+
+    def test_high_latency_lowers_the_limit_to_its_floor(self):
+        controller = AdmissionController(
+            global_limit=8, reserved=0, minimum=2, maximum=16, adjust_every=1
+        )
+        limits = []
+        for _ in range(4):
+            permit = controller.acquire(CART)
+            controller.release(permit, 1.0)
+            limits.append(controller.snapshot()["limit"])
+        # 8 -> 5 -> 3 -> 2 -> 2: latency over target shrinks, never below min.
+        self.assertEqual(limits, [5, 3, 2, 2])
+
+    def test_a_queued_grant_records_the_queue_delay(self):
+        controller = AdmissionController(
+            global_limit=4,
+            reserved=1,
+            minimum=2,
+            maximum=8,
+            class_limits={ADMIN: 1},
+            wait_seconds=2,
+        )
+        self.assertTrue(controller.acquire(ADMIN))
+        outcome = []
+        thread = threading.Thread(
+            target=lambda: outcome.append(controller.acquire(ADMIN)), daemon=True
+        )
+        thread.start()
+        self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 1))
+        controller.release(ADMIN)
+        thread.join(5)
+        self.assertTrue(outcome[0])
+        self.assertGreater(controller.snapshot()["queue_delay_ms"], 0)
+        controller.release(outcome[0])
+
+    def test_low_latency_after_a_drop_does_not_shed(self):
+        controller = AdmissionController(
+            global_limit=8,
+            reserved=0,
+            minimum=2,
+            maximum=16,
+            adjust_every=1,
+        )
+        middleware = AdmissionControlMiddleware(ok_view, controller=controller)
+        # Drive the limit down with slow completions, then recover: the gate
+        # must keep admitting at the low-latency inflection, not pin low.
+        for _ in range(4):
+            permit = controller.acquire(CART)
+            controller.release(permit, 1.0)
+        floor = controller.snapshot()["limit"]
+        self.assertEqual(floor, 2)
+        for _ in range(6):
+            permit = controller.acquire(CART)
+            controller.release(permit, 0.01)
+        self.assertGreater(controller.snapshot()["limit"], floor)
+        self.assertEqual(
+            middleware(request_for("/api/v1/store/products/")).status_code, 200
+        )
+        self.assertEqual(sum(controller.snapshot()["shed"].values()), 0)
 
 
 class CounterInvariantTests(SimpleTestCase):
@@ -987,38 +1235,58 @@ class CounterInvariantTests(SimpleTestCase):
         HEALTH_DETAIL: 1,
     }
 
-    def _assert_invariant(self, controller, global_limit, reserved):
+    def _assert_invariant(self, controller, reserved):
         snapshot = controller.snapshot()
         self.assertEqual(
             set(snapshot),
             {
-                "global_limit",
+                "limit",
+                "min_limit",
+                "max_limit",
                 "reserved",
+                "ordinary_limit",
                 "inflight",
                 "waiters",
                 "max_waiters",
                 "expired",
+                "latency_ms",
+                "p99_ms",
+                "queue_delay_ms",
+                "adjustments",
                 "by_class",
+                "admitted",
                 "rejected",
+                "shed",
+                "completed",
             },
         )
+        limit = snapshot["limit"]
         self.assertEqual(snapshot["reserved"], reserved)
+        self.assertEqual(snapshot["ordinary_limit"], limit - reserved)
+        self.assertGreaterEqual(limit, snapshot["min_limit"])
+        self.assertLessEqual(limit, snapshot["max_limit"])
         self.assertEqual(snapshot["inflight"], sum(snapshot["by_class"].values()))
         self.assertGreaterEqual(snapshot["inflight"], 0)
-        self.assertLessEqual(snapshot["inflight"], global_limit)
+        self.assertLessEqual(snapshot["inflight"], limit)
         self.assertLessEqual(snapshot["waiters"], snapshot["max_waiters"])
         for cls, count in snapshot["by_class"].items():
             self.assertGreaterEqual(count, 0)
             if cls not in PROTECTED_CLASSES:
-                self.assertLessEqual(count, self.LIMITS.get(cls, global_limit))
+                self.assertLessEqual(count, self.LIMITS.get(cls, limit))
+            # Every admitted request is in flight or completed (no reaping).
+            self.assertEqual(
+                snapshot["admitted"][cls],
+                snapshot["completed"][cls] + count,
+            )
         ordinary = sum(
             count
             for cls, count in snapshot["by_class"].items()
             if cls not in PROTECTED_CLASSES
         )
-        self.assertLessEqual(ordinary, global_limit - reserved)
-        self.assertEqual(set(snapshot["by_class"]), set(CLASSES))
-        self.assertEqual(set(snapshot["rejected"]), set(CLASSES))
+        self.assertLessEqual(ordinary, limit - reserved)
+        for key in ("by_class", "admitted", "rejected", "shed", "completed"):
+            self.assertEqual(set(snapshot[key]), set(CLASSES))
+        self.assertLessEqual(sum(snapshot["shed"].values()), 10_000)
 
     def test_counter_invariant_over_seeded_random_sequences(self):
         rng = random.Random(20261218)
@@ -1029,6 +1297,7 @@ class CounterInvariantTests(SimpleTestCase):
             wait_seconds=0,
             protected_wait_seconds=0,
             max_waiters=3,
+            money_hold_seconds=0,
         )
         held = []
         errors = []
@@ -1042,7 +1311,7 @@ class CounterInvariantTests(SimpleTestCase):
                         cls = rng.choice(self.CLASS_POOL)
                         if controller.acquire(cls):
                             held.append(cls)
-                    self._assert_invariant(controller, 3, 1)
+                    self._assert_invariant(controller, 1)
                 for cls in held:
                     controller.release(cls)
             except BaseException as exc:  # reported, then asserted
@@ -1063,6 +1332,7 @@ class CounterInvariantTests(SimpleTestCase):
             wait_seconds=0.005,
             protected_wait_seconds=0.005,
             max_waiters=4,
+            money_hold_seconds=0,
         )
         errors = []
         barrier = threading.Barrier(6)
@@ -1110,30 +1380,41 @@ class SettingsWiringTests(SimpleTestCase):
             middleware.index("django.contrib.auth.middleware.AuthenticationMiddleware"),
         )
 
-    def test_class_budgets_follow_the_priority_matrix(self):
-        limits = config_settings.ADMISSION_CLASS_LIMITS
-        self.assertEqual(limits["catalogue_search"], 1)
-        self.assertEqual(limits["catalogue_list"], 2)
-        self.assertEqual(limits["cart"], 2)
-        self.assertEqual(limits["auth"], 2)
-        self.assertEqual(limits["admin"], 1)
-        self.assertEqual(limits["health_detail"], 1)
-        self.assertGreaterEqual(config_settings.ADMISSION_GLOBAL_SLOTS, 1)
-        self.assertLess(
-            config_settings.ADMISSION_GLOBAL_SLOTS,
-            config_settings.GUNICORN_THREADS,
+    def test_adaptive_budgets_are_core_aware_and_ordered(self):
+        self.assertGreaterEqual(config_settings.ADMISSION_CPU_CORES, 1)
+        self.assertGreaterEqual(
+            config_settings.ADMISSION_MIN_SLOTS,
+            min(2, config_settings.ADMISSION_MAX_SLOTS),
+        )
+        self.assertLessEqual(
+            config_settings.ADMISSION_MIN_SLOTS,
+            config_settings.ADMISSION_INITIAL_SLOTS,
+        )
+        self.assertLessEqual(
+            config_settings.ADMISSION_INITIAL_SLOTS,
+            config_settings.ADMISSION_MAX_SLOTS,
         )
         self.assertLess(
             config_settings.ADMISSION_RESERVED_SLOTS,
-            config_settings.ADMISSION_GLOBAL_SLOTS,
+            config_settings.ADMISSION_MIN_SLOTS,
         )
+        if config_settings.ADMISSION_ENABLED:
+            self.assertLess(
+                config_settings.ADMISSION_MAX_SLOTS,
+                config_settings.GUNICORN_THREADS,
+            )
+        self.assertGreater(config_settings.ADMISSION_TARGET_LATENCY_MS, 0)
+        self.assertGreater(config_settings.ADMISSION_TARGET_QUEUE_MS, 0)
+        self.assertGreater(config_settings.ADMISSION_MAX_WAITERS, 0)
+        self.assertTrue(0 < config_settings.ADMISSION_DECREASE_FACTOR <= 1)
 
     def test_settings_refuse_a_reserve_that_blocks_ordinary_traffic(self):
         backend_dir = Path(__file__).resolve().parents[1]
         env = {
             **os.environ,
-            "ADMISSION_GLOBAL_SLOTS": "1",
+            "ADMISSION_MIN_SLOTS": "1",
             "ADMISSION_RESERVED_SLOTS": "1",
+            "ADMISSION_CPU_CORES": "2",
             "DJANGO_DEBUG": "true",
         }
         result = subprocess.run(
@@ -1151,8 +1432,9 @@ class SettingsWiringTests(SimpleTestCase):
         backend_dir = Path(__file__).resolve().parents[1]
         env = {
             **os.environ,
-            "ADMISSION_GLOBAL_SLOTS": "4",
+            "ADMISSION_MAX_SLOTS": "4",
             "GUNICORN_THREADS": "4",
+            "ADMISSION_CPU_CORES": "2",
             "DJANGO_DEBUG": "true",
         }
         result = subprocess.run(
@@ -1164,7 +1446,7 @@ class SettingsWiringTests(SimpleTestCase):
             timeout=120,
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("ADMISSION_GLOBAL_SLOTS", result.stderr)
+        self.assertIn("ADMISSION_MAX_SLOTS", result.stderr)
         self.assertIn("GUNICORN_THREADS", result.stderr)
 
     def _boot_settings(self, overrides, script):
@@ -1175,7 +1457,8 @@ class SettingsWiringTests(SimpleTestCase):
             for key, value in os.environ.items()
             if not key.startswith("ADMISSION_") and key != "GUNICORN_THREADS"
         }
-        env.update({"DJANGO_DEBUG": "true", **overrides})
+        # Pin the core probe so the derived budgets do not depend on the host.
+        env.update({"DJANGO_DEBUG": "true", "ADMISSION_CPU_CORES": "2", **overrides})
         return subprocess.run(
             [sys.executable, "-c", script],
             cwd=backend_dir,
@@ -1197,12 +1480,12 @@ class SettingsWiringTests(SimpleTestCase):
             "snapshot = admission_snapshot(); "
             "print("
             "settings.ADMISSION_ENABLED, "
-            "snapshot['global_limit'], "
+            "snapshot['limit'], "
             "snapshot['reserved'],"
             ")",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.split(), ["False", "1", "0"])
+        self.assertEqual(result.stdout.split(), ["False", "8", "1"])
 
     def test_two_thread_boot_keeps_admission_on_with_one_slot(self):
         result = self._boot_settings(
@@ -1210,7 +1493,7 @@ class SettingsWiringTests(SimpleTestCase):
             "import django; django.setup(); "
             "from django.conf import settings; "
             "from common.admission import admission_snapshot; "
-            "print(settings.ADMISSION_ENABLED, admission_snapshot()['global_limit'])",
+            "print(settings.ADMISSION_ENABLED, admission_snapshot()['limit'])",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.split(), ["True", "1"])
@@ -1223,7 +1506,7 @@ class SettingsWiringTests(SimpleTestCase):
             "import config.settings",
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("ADMISSION_GLOBAL_SLOTS", result.stderr)
+        self.assertIn("ADMISSION_MAX_SLOTS", result.stderr)
         self.assertIn("GUNICORN_THREADS", result.stderr)
 
     def test_disabled_admission_boots_and_snapshots_at_the_thread_cap(self):
@@ -1233,14 +1516,15 @@ class SettingsWiringTests(SimpleTestCase):
         # 4/4 combination and the one-thread pool from the review example.
         backend_dir = Path(__file__).resolve().parents[1]
         cases = (
-            ({"ADMISSION_GLOBAL_SLOTS": "4", "GUNICORN_THREADS": "4"}, "4"),
-            ({"ADMISSION_GLOBAL_SLOTS": "1", "GUNICORN_THREADS": "1"}, "1"),
+            ({"ADMISSION_INITIAL_SLOTS": "4", "GUNICORN_THREADS": "4"}, "4"),
+            ({"ADMISSION_INITIAL_SLOTS": "2", "GUNICORN_THREADS": "1"}, "2"),
         )
         for overrides, expected in cases:
             with self.subTest(overrides=overrides):
                 env = {
                     **os.environ,
                     "ADMISSION_ENABLED": "false",
+                    "ADMISSION_CPU_CORES": "2",
                     "DJANGO_DEBUG": "true",
                     "DJANGO_SETTINGS_MODULE": "config.settings",
                     **overrides,
@@ -1251,7 +1535,7 @@ class SettingsWiringTests(SimpleTestCase):
                         "-c",
                         "import django; django.setup(); "
                         "from common.admission import admission_snapshot; "
-                        "print(admission_snapshot()['global_limit'])",
+                        "print(admission_snapshot()['limit'])",
                     ],
                     cwd=backend_dir,
                     env=env,
@@ -1265,21 +1549,33 @@ class SettingsWiringTests(SimpleTestCase):
     @override_settings(
         ADMISSION_ENABLED=True,
         GUNICORN_THREADS=8,
-        ADMISSION_GLOBAL_SLOTS=6,
+        ADMISSION_MIN_SLOTS=3,
+        ADMISSION_MAX_SLOTS=7,
+        ADMISSION_INITIAL_SLOTS=5,
         ADMISSION_RESERVED_SLOTS=2,
         ADMISSION_WAIT_MS=123,
         ADMISSION_PROTECTED_WAIT_MS=456,
-        ADMISSION_CLASS_LIMITS={CART: 1},
+        ADMISSION_TARGET_LATENCY_MS=111,
+        ADMISSION_TARGET_QUEUE_MS=22,
+        ADMISSION_DECREASE_FACTOR=0.5,
+        ADMISSION_ADJUST_EVERY=7,
+        ADMISSION_EWMA_ALPHA=0.25,
     )
     def test_process_gate_reads_the_settings_budgets(self):
         reset_admission_controller()
         try:
             controller = get_admission_controller()
-            self.assertEqual(controller.global_limit, 6)
+            self.assertEqual(controller.global_limit, 5)
+            self.assertEqual(controller.minimum, 3)
+            self.assertEqual(controller.maximum, 7)
             self.assertEqual(controller.reserved, 2)
-            self.assertEqual(controller.class_limits, {CART: 1})
             self.assertEqual(controller.wait_seconds, 0.123)
             self.assertEqual(controller.protected_wait_seconds, 0.456)
+            self.assertEqual(controller.target_latency_ms, 111.0)
+            self.assertEqual(controller.target_queue_ms, 22.0)
+            self.assertEqual(controller.decrease_factor, 0.5)
+            self.assertEqual(controller.adjust_every, 7)
+            self.assertEqual(controller.ewma_alpha, 0.25)
             self.assertEqual(controller.thread_limit, 8)
             self.assertEqual(controller.money_hold_seconds, 30.0)
         finally:
@@ -1289,7 +1585,7 @@ class SettingsWiringTests(SimpleTestCase):
         custom = AdmissionController(global_limit=7, reserved=0)
         reset_admission_controller(custom)
         try:
-            self.assertEqual(admission_snapshot()["global_limit"], 7)
+            self.assertEqual(admission_snapshot()["limit"], 7)
         finally:
             reset_admission_controller()
 

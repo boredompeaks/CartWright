@@ -671,19 +671,32 @@ class StaffHealthEndpointTests(ApiTestCase):
         self.assertEqual(
             set(admission),
             {
-                "global_limit",
+                "limit",
+                "min_limit",
+                "max_limit",
                 "reserved",
+                "ordinary_limit",
                 "inflight",
                 "waiters",
                 "max_waiters",
                 "expired",
+                "latency_ms",
+                "p99_ms",
+                "queue_delay_ms",
+                "adjustments",
                 "by_class",
+                "admitted",
                 "rejected",
+                "shed",
+                "completed",
+                "cpu_cores",
             },
         )
-        self.assertEqual(set(admission["by_class"]), set(CLASSES))
-        self.assertEqual(set(admission["rejected"]), set(CLASSES))
+        for key in ("by_class", "admitted", "rejected", "shed", "completed"):
+            self.assertEqual(set(admission[key]), set(CLASSES))
         self.assertIsInstance(admission["inflight"], int)
+        self.assertIsInstance(admission["limit"], int)
+        self.assertGreaterEqual(admission["cpu_cores"], 1)
 
     def test_admission_counters_render_with_admission_disabled_at_the_thread_cap(self):
         # PR364-r2: the off switch must not 500 staff health when the cap
@@ -696,14 +709,16 @@ class StaffHealthEndpointTests(ApiTestCase):
         try:
             with override_settings(
                 ADMISSION_ENABLED=False,
-                ADMISSION_GLOBAL_SLOTS=4,
+                ADMISSION_MIN_SLOTS=2,
+                ADMISSION_MAX_SLOTS=8,
+                ADMISSION_INITIAL_SLOTS=4,
                 GUNICORN_THREADS=4,
             ):
                 res = client.get(self.URL)
         finally:
             reset_admission_controller()
         self.assertEqual(res.status_code, 200, res.data)
-        self.assertEqual(res.data["admission"]["global_limit"], 4)
+        self.assertEqual(res.data["admission"]["limit"], 4)
 
     def test_health_counts_pending_orders_and_carts(self):
         from cart.models import Cart

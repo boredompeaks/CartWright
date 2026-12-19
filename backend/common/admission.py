@@ -1,21 +1,27 @@
-"""Admission control: a bounded, priority-aware gate in front of the app.
+"""Admission control: an adaptive, priority-aware gate in front of the app.
 
-One controller per process. A request that cannot take a slot within its short
-wait is shed at once with 503 + ``Retry-After`` instead of queueing behind a
-saturated worker. The public health probe and logout are exempt -- the probe is
-the liveness signal, and logout is a security state change whose shed would
-leave the HttpOnly refresh cookie valid after the client signed out -- and the
-staff health detail keeps one ordinary slot of its own, so a catalogue burst
-cannot shed it. Money is a protected class: it bypasses the class budgets and
-may use the reserved slots, but still takes a global slot, so the process total
-stays bounded, and a money lease expires after a bounded hold so one stuck
-payment cannot pin a slot forever. The gate is sized below the gunicorn thread
-pool so one thread always stays free to run the shed path and health. The
-degradation ladder and the catalogue breaker are later slices; this one only
-bounds concurrency.
+One controller per process. The concurrency limit is not a fixed slot count:
+it moves with measured latency using AIMD - it grows while the window p99 and
+the queue delay stay under their targets (and the measured load, via Little's
+Law, actually uses the limit), and shrinks multiplicatively when either
+inflates. Low CPU with low latency therefore never sheds on a fixed count; the
+shed happens at the latency inflection. Cores come from the cgroup quota or the
+host (``common.capacity``) to derive defaults, never from a hardcoded box.
+
+The public health probe and logout are exempt -- the probe is the liveness
+signal, and logout is a security state change whose shed would leave the
+HttpOnly refresh cookie valid after the client signed out -- and the staff
+health detail keeps one ordinary slot of its own, so a catalogue burst cannot
+shed it. Money is a protected class: it bypasses the class budgets and may use
+the reserved slots, and a money lease expires after a bounded hold so one stuck
+payment cannot pin a slot forever. Waiters are bounded and served by priority,
+LIFO within a priority, with the lowest-priority oldest waiter evicted first.
+Deadlocks and slow queries are separate downstream bottlenecks owned by the
+lock/retry fixes; this gate never uses them as a shed trigger.
 """
 
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -138,6 +144,45 @@ def classify_request(path, method, query=""):
     return DEFAULT
 
 
+def little_law_inflight(completions, elapsed_seconds, latency_ms):
+    """L = lambda * W: completions per second times latency in seconds."""
+    if elapsed_seconds <= 0:
+        return 0.0
+    return (completions / elapsed_seconds) * (latency_ms / 1000.0)
+
+
+def percentile_99(samples):
+    """Window p99 (nearest-rank) of a non-empty sample sequence."""
+    ordered = sorted(samples)
+    index = max(0, math.ceil(0.99 * len(ordered)) - 1)
+    return ordered[min(index, len(ordered) - 1)]
+
+
+def next_limit(
+    limit,
+    minimum,
+    maximum,
+    p99_ms,
+    queue_ms,
+    observed_inflight,
+    target_latency_ms,
+    target_queue_ms,
+    decrease_factor,
+):
+    """One AIMD step.
+
+    Latency or queue delay over target multiplies the limit down (never below
+    the minimum). Otherwise it adds one slot, but only while the measured load
+    (Little's Law) uses at least half of the current limit - an idle process
+    does not ratchet its limit up.
+    """
+    if p99_ms > target_latency_ms or queue_ms > target_queue_ms:
+        return max(minimum, int(limit * decrease_factor))
+    if observed_inflight >= limit / 2:
+        return min(maximum, limit + 1)
+    return limit
+
+
 class AdmissionRejected(RuntimeError):
     """A release without a matching permit: a counter bug, never a request."""
 
@@ -161,8 +206,10 @@ class _Waiter:
     cls: str
     rank: int
     seq: int
+    enqueued_at: float = 0.0
     event: threading.Event = field(default_factory=threading.Event)
     granted: bool = False
+    evicted: bool = False
     permit: Permit | None = None
 
 
@@ -183,20 +230,36 @@ class AdmissionController:
         max_waiters=None,
         thread_limit=None,
         money_hold_seconds=30.0,
+        minimum=None,
+        maximum=None,
+        target_latency_ms=250,
+        target_queue_ms=50,
+        decrease_factor=0.7,
+        adjust_every=20,
+        ewma_alpha=0.2,
     ):
         self.global_limit = int(global_limit)
         if self.global_limit < 1:
             raise ValueError("global_limit must be positive")
         # The serving pool is gunicorn gthread; a gate that can fill every
         # thread leaves none to classify the next request, so excess queues in
-        # gunicorn instead of being shed.
+        # gunicorn instead of being shed. The adaptive ceiling stops one short
+        # of the pool so that invariant survives an increase.
         self.thread_limit = None if thread_limit is None else int(thread_limit)
         if self.thread_limit is not None and self.global_limit >= self.thread_limit:
             raise ValueError(
                 "global_limit must leave at least one thread outside the gate"
             )
+        self.minimum = max(
+            1, int(minimum) if minimum is not None else min(2, self.global_limit)
+        )
+        self.maximum = int(maximum) if maximum is not None else self.global_limit * 4
+        if self.thread_limit is not None:
+            self.maximum = min(self.maximum, self.thread_limit - 1)
+        if not self.minimum <= self.global_limit <= self.maximum:
+            raise ValueError("require minimum <= global_limit <= maximum")
         self.reserved = max(int(reserved), 0)
-        if self.reserved >= self.global_limit:
+        if self.reserved >= self.minimum:
             raise ValueError("reserved must leave at least one ordinary slot")
         # The detail keeps one ordinary slot of its own when the pool can
         # spare it; a one-slot pool cannot be split and the detail shares it.
@@ -224,6 +287,21 @@ class AdmissionController:
         self._permits = []
         self._expired = 0
         self._seq = 0
+        self.target_latency_ms = float(target_latency_ms)
+        self.target_queue_ms = float(target_queue_ms)
+        self.decrease_factor = min(max(float(decrease_factor), 0.1), 1.0)
+        self.adjust_every = max(int(adjust_every), 1)
+        self.ewma_alpha = min(max(float(ewma_alpha), 0.0), 1.0)
+        self._latencies = []
+        self._latency_ewma = 0.0
+        self._queue_ewma = 0.0
+        self._observations = 0
+        self._adjustments = 0
+        self._window_completed = 0
+        self._window_started_at = time.monotonic()
+        self._admitted = dict.fromkeys(CLASSES, 0)
+        self._shed = dict.fromkeys(CLASSES, 0)
+        self._completed = dict.fromkeys(CLASSES, 0)
 
     @property
     def ordinary_limit(self):
@@ -270,6 +348,7 @@ class AdmissionController:
     def _grant_locked(self, cls):
         self._inflight += 1
         self._by_class[cls] += 1
+        self._admitted[cls] += 1
         deadline = None
         if cls in PROTECTED_CLASSES and self.money_hold_seconds:
             deadline = time.monotonic() + self.money_hold_seconds
@@ -281,6 +360,21 @@ class AdmissionController:
         if cls in PROTECTED_CLASSES:
             return self.protected_wait_seconds
         return self.wait_seconds
+
+    def _eviction_victim_locked(self, incoming_cls):
+        """The lowest-priority, oldest queued non-protected waiter, if any."""
+        candidates = [
+            waiter for waiter in self._waiters if waiter.cls not in PROTECTED_CLASSES
+        ]
+        if not candidates:
+            return None
+        victim = min(candidates, key=lambda waiter: (waiter.rank, waiter.seq))
+        if incoming_cls in PROTECTED_CLASSES:
+            return victim
+        # LIFO: a fresh request of the same priority displaces older work.
+        if CLASS_RANKS[incoming_cls] >= victim.rank:
+            return victim
+        return None
 
     def acquire(self, cls):
         """Take a slot for ``cls``, or return False once its bounded wait ends.
@@ -302,13 +396,24 @@ class AdmissionController:
             ):
                 self._rejected[cls] += 1
                 return False
-            if len(self._waiters) >= self.max_waiters or self._no_thread_left_locked():
+            if self._no_thread_left_locked():
                 self._rejected[cls] += 1
                 return False
+            if len(self._waiters) >= self.max_waiters:
+                victim = self._eviction_victim_locked(cls)
+                if victim is None:
+                    self._rejected[cls] += 1
+                    return False
+                self._waiters.remove(victim)
+                victim.evicted = True
+                self._shed[victim.cls] += 1
+                victim.event.set()
             self._seq += 1
-            waiter = _Waiter(cls, CLASS_RANKS[cls], self._seq)
+            waiter = _Waiter(
+                cls, CLASS_RANKS[cls], self._seq, enqueued_at=time.monotonic()
+            )
             self._waiters.append(waiter)
-        deadline = time.monotonic() + self._wait_seconds_for(cls)
+        deadline = waiter.enqueued_at + self._wait_seconds_for(cls)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -317,9 +422,13 @@ class AdmissionController:
             with self._lock:
                 if waiter.granted:
                     return waiter.permit
+                if waiter.evicted:
+                    return False
         with self._lock:
             if waiter.granted:
                 return waiter.permit
+            if waiter.evicted:
+                return False
             self._waiters.remove(waiter)
             self._rejected[cls] += 1
             return False
@@ -335,11 +444,12 @@ class AdmissionController:
             and self._inflight + len(self._waiters) >= self.thread_limit - 1
         )
 
-    def release(self, permit):
+    def release(self, permit, elapsed_seconds=None):
         """Return a Permit, or one live permit of a class name (legacy callers).
 
-        A lease already reaped at its deadline is a no-op: the slot was
-        returned when it expired and the late request owns nothing now.
+        ``elapsed_seconds`` is the request's measured lifetime; it feeds the
+        adaptive limit. A lease already reaped at its deadline is a no-op: the
+        slot was returned when it expired and the late request owns nothing.
         """
         with self._lock:
             self._reap_locked()
@@ -349,33 +459,88 @@ class AdmissionController:
                 if permit not in self._permits:
                     raise AdmissionRejected(f"release without a permit: {permit.cls}")
                 self._permits.remove(permit)
-                self._drop_locked(permit.cls)
+                self._drop_locked(permit.cls, elapsed_seconds)
                 return
             cls = permit if permit in CLASSES else DEFAULT
             for live in self._permits:
                 if live.cls == cls:
                     self._permits.remove(live)
-                    self._drop_locked(cls)
+                    self._drop_locked(cls, elapsed_seconds)
                     return
             raise AdmissionRejected(f"release without a permit: {cls}")
 
-    def _drop_locked(self, cls):
+    def _drop_locked(self, cls, elapsed_seconds=None):
         self._by_class[cls] -= 1
         self._inflight -= 1
+        self._completed[cls] += 1
+        if elapsed_seconds is not None:
+            self._observe_locked(elapsed_seconds)
         self._grant_waiters_locked()
+
+    def _observe_locked(self, elapsed_seconds):
+        sample = max(float(elapsed_seconds), 0.0) * 1000.0
+        self._latencies.append(sample)
+        if len(self._latencies) > self.adjust_every:
+            self._latencies.pop(0)
+        alpha = self.ewma_alpha
+        self._latency_ewma = (
+            sample
+            if self._latency_ewma == 0
+            else alpha * sample + (1 - alpha) * self._latency_ewma
+        )
+        self._window_completed += 1
+        self._observations += 1
+        if self._observations % self.adjust_every == 0:
+            self._adjust_locked()
+
+    def _adjust_locked(self):
+        now = time.monotonic()
+        elapsed = max(now - self._window_started_at, 0.0)
+        observed = little_law_inflight(
+            self._window_completed, elapsed, self._latency_ewma
+        )
+        self._window_started_at = now
+        self._window_completed = 0
+        self.global_limit = next_limit(
+            self.global_limit,
+            self.minimum,
+            self.maximum,
+            percentile_99(self._latencies) if self._latencies else 0.0,
+            self._queue_ewma,
+            observed,
+            self.target_latency_ms,
+            self.target_queue_ms,
+            self.decrease_factor,
+        )
+        self._adjustments += 1
 
     def _grant_waiters_locked(self):
         if not self._waiters:
             return
+        granted = []
         remaining = []
-        for waiter in sorted(self._waiters, key=lambda w: (-w.rank, w.seq)):
+        for waiter in sorted(self._waiters, key=lambda w: (-w.rank, -w.seq)):
             if self._can_grant_locked(waiter.cls):
                 waiter.permit = self._grant_locked(waiter.cls)
                 waiter.granted = True
-                waiter.event.set()
+                granted.append(waiter)
             else:
                 remaining.append(waiter)
+        # Publish first: a clock/grant callback must never see a granted
+        # waiter still queued and hand it a second permit.
         self._waiters = remaining
+        if not granted:
+            return
+        now = time.monotonic()
+        alpha = self.ewma_alpha
+        for waiter in granted:
+            wait_ms = max(now - waiter.enqueued_at, 0.0) * 1000.0
+            self._queue_ewma = (
+                wait_ms
+                if self._queue_ewma == 0
+                else alpha * wait_ms + (1 - alpha) * self._queue_ewma
+            )
+            waiter.event.set()
 
     def _reap_locked(self):
         """Return leases held past their deadline; the request keeps running.
@@ -410,18 +575,30 @@ class AdmissionController:
         self._grant_waiters_locked()
 
     def snapshot(self):
-        """Fixed-key counters for health and logs."""
+        """Fixed-key counters for health and logs (goodput is ``completed``)."""
         with self._lock:
             self._reap_locked()
             return {
-                "global_limit": self.global_limit,
+                "limit": self.global_limit,
+                "min_limit": self.minimum,
+                "max_limit": self.maximum,
                 "reserved": self.reserved,
+                "ordinary_limit": self.ordinary_limit,
                 "inflight": self._inflight,
                 "waiters": len(self._waiters),
                 "max_waiters": self.max_waiters,
                 "expired": self._expired,
+                "latency_ms": round(self._latency_ewma, 3),
+                "p99_ms": (
+                    round(percentile_99(self._latencies), 3) if self._latencies else 0.0
+                ),
+                "queue_delay_ms": round(self._queue_ewma, 3),
+                "adjustments": self._adjustments,
                 "by_class": dict(self._by_class),
+                "admitted": dict(self._admitted),
                 "rejected": dict(self._rejected),
+                "shed": dict(self._shed),
+                "completed": dict(self._completed),
             }
 
 
@@ -436,9 +613,8 @@ def get_admission_controller():
         with _controller_lock:
             if _controller is None:
                 _controller = AdmissionController(
-                    global_limit=settings.ADMISSION_GLOBAL_SLOTS,
+                    global_limit=settings.ADMISSION_INITIAL_SLOTS,
                     reserved=settings.ADMISSION_RESERVED_SLOTS,
-                    class_limits=settings.ADMISSION_CLASS_LIMITS,
                     wait_seconds=settings.ADMISSION_WAIT_MS / 1000,
                     protected_wait_seconds=settings.ADMISSION_PROTECTED_WAIT_MS / 1000,
                     # PR364-r2: the thread bound only guards the live gate.
@@ -451,6 +627,13 @@ def get_admission_controller():
                         else None
                     ),
                     money_hold_seconds=settings.ADMISSION_MONEY_HOLD_MS / 1000,
+                    minimum=settings.ADMISSION_MIN_SLOTS,
+                    maximum=settings.ADMISSION_MAX_SLOTS,
+                    target_latency_ms=settings.ADMISSION_TARGET_LATENCY_MS,
+                    target_queue_ms=settings.ADMISSION_TARGET_QUEUE_MS,
+                    decrease_factor=settings.ADMISSION_DECREASE_FACTOR,
+                    adjust_every=settings.ADMISSION_ADJUST_EVERY,
+                    ewma_alpha=settings.ADMISSION_EWMA_ALPHA,
                 )
     return _controller
 
@@ -463,7 +646,10 @@ def reset_admission_controller(controller=None):
 
 
 def admission_snapshot():
-    return get_admission_controller().snapshot()
+    return {
+        **get_admission_controller().snapshot(),
+        "cpu_cores": settings.ADMISSION_CPU_CORES,
+    }
 
 
 def _shed_response(cls):
@@ -497,18 +683,19 @@ class AdmissionControlMiddleware:
         )
         if cls in EXEMPT_CLASSES:
             return self.get_response(request)
+        started = time.monotonic()
         permit = self.controller.acquire(cls)
         if not permit:
             snapshot = self.controller.snapshot()
             logger.warning(
-                "admission_rejected class=%s path=%s inflight=%s global_limit=%s",
+                "admission_shed class=%s path=%s inflight=%s limit=%s",
                 cls,
                 log_safe(request.path),
                 snapshot["inflight"],
-                snapshot["global_limit"],
+                snapshot["limit"],
             )
             return _shed_response(cls)
         try:
             return self.get_response(request)
         finally:
-            self.controller.release(permit)
+            self.controller.release(permit, time.monotonic() - started)

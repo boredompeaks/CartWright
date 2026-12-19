@@ -29,6 +29,7 @@ from dotenv import load_dotenv
 
 # The repo's one money-rounding rule; common.money is pure decimal, so importing
 # it here cannot touch a model before the apps are ready.
+from common.capacity import detect_cpu_cores
 from common.db_timeouts import merge_session_options
 from common.money import currency_exponent, is_supported_currency, quantize_money
 
@@ -1349,13 +1350,21 @@ REST_FRAMEWORK = {
     "NUM_PROXIES": max(0, _env_int("NUM_PROXIES", 0)),
 }
 
-# Admission control (backpressure slice 2, #357): per-process bounded
-# concurrency. A request that cannot take a slot within its few-ms wait is shed
-# with 503 + Retry-After; /health/ and logout are exempt, and money/auth classes
-# bypass the class budgets but not the global cap. Per-process budgets multiply
-# by the gunicorn worker count, so state them per process.
+
+def _env_float(name, default):
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+# Admission control (backpressure slice 2, #357): adaptive, latency-driven
+# concurrency. The limit moves with AIMD from the measured window p99 and queue
+# delay - it grows while both stay under target and the measured load uses the
+# limit, and shrinks when either inflates - so low CPU with low latency never
+# sheds on a fixed count. Cores come from the cgroup quota or the host.
 # Off under the test runner: the suite's deliberate multi-thread races would
-# otherwise be shed by the production budgets. tests/test_admission_control.py
+# otherwise be shaped by the adaptive gate. tests/test_admission_control.py
 # pins the mechanism and the defaults directly.
 # The web pool is gunicorn gthread with GUNICORN_THREADS per worker
 # (scripts/gunicorn-web.sh, which accepts any positive count); the gate must
@@ -1367,51 +1376,64 @@ GUNICORN_THREADS = _env_positive_int("GUNICORN_THREADS", 4)
 ADMISSION_ENABLED = _env_bool(
     "ADMISSION_ENABLED", not _is_test_run() and GUNICORN_THREADS > 1
 )
-ADMISSION_GLOBAL_SLOTS = _env_positive_int(
-    "ADMISSION_GLOBAL_SLOTS", max(1, min(4, GUNICORN_THREADS - 1))
+# Cores are detected, never hardcoded: the cgroup quota wins inside a
+# container, the host count otherwise; the env override is for a wrong probe.
+ADMISSION_CPU_CORES = _env_int("ADMISSION_CPU_CORES", 0) or detect_cpu_cores()
+ADMISSION_MIN_SLOTS = _env_positive_int(
+    "ADMISSION_MIN_SLOTS", max(2, ADMISSION_CPU_CORES)
 )
+_default_max_slots = max(ADMISSION_MIN_SLOTS, ADMISSION_CPU_CORES * 16)
+if ADMISSION_ENABLED and GUNICORN_THREADS > 1:
+    _default_max_slots = min(_default_max_slots, GUNICORN_THREADS - 1)
+ADMISSION_MAX_SLOTS = _env_positive_int("ADMISSION_MAX_SLOTS", _default_max_slots)
+if ADMISSION_MIN_SLOTS > ADMISSION_MAX_SLOTS:
+    ADMISSION_MIN_SLOTS = ADMISSION_MAX_SLOTS
+ADMISSION_INITIAL_SLOTS = _env_positive_int(
+    "ADMISSION_INITIAL_SLOTS",
+    min(ADMISSION_MAX_SLOTS, max(ADMISSION_MIN_SLOTS, ADMISSION_CPU_CORES * 4)),
+)
+if not ADMISSION_MIN_SLOTS <= ADMISSION_INITIAL_SLOTS <= ADMISSION_MAX_SLOTS:
+    raise ImproperlyConfigured(
+        f"ADMISSION_MIN_SLOTS ({ADMISSION_MIN_SLOTS}) <= "
+        f"ADMISSION_INITIAL_SLOTS ({ADMISSION_INITIAL_SLOTS}) <= "
+        f"ADMISSION_MAX_SLOTS ({ADMISSION_MAX_SLOTS}) must hold."
+    )
 # Only the live gate needs a thread outside it: with admission disabled no
 # request enters the gate, but the staff health detail still snapshots it, so a
 # disabled cap at or above the pool must boot and render instead of 500ing.
-if ADMISSION_ENABLED and ADMISSION_GLOBAL_SLOTS >= GUNICORN_THREADS:
+if ADMISSION_ENABLED and ADMISSION_MAX_SLOTS >= GUNICORN_THREADS:
     raise ImproperlyConfigured(
-        f"ADMISSION_GLOBAL_SLOTS ({ADMISSION_GLOBAL_SLOTS}) must be smaller than "
+        f"ADMISSION_MAX_SLOTS ({ADMISSION_MAX_SLOTS}) must be smaller than "
         f"GUNICORN_THREADS ({GUNICORN_THREADS}); with no thread outside the gate "
         "excess requests queue in gunicorn instead of being shed and health "
-        "cannot run. Lower ADMISSION_GLOBAL_SLOTS or raise GUNICORN_THREADS."
+        "cannot run. Lower ADMISSION_MAX_SLOTS or raise GUNICORN_THREADS."
     )
 # Kept free for the protected class (money); a one-slot deployment has none.
 ADMISSION_RESERVED_SLOTS = _env_int(
-    "ADMISSION_RESERVED_SLOTS", min(1, ADMISSION_GLOBAL_SLOTS - 1)
+    "ADMISSION_RESERVED_SLOTS", min(1, ADMISSION_MIN_SLOTS - 1)
 )
-if ADMISSION_RESERVED_SLOTS >= ADMISSION_GLOBAL_SLOTS:
+if ADMISSION_RESERVED_SLOTS >= ADMISSION_MIN_SLOTS:
     raise ImproperlyConfigured(
         f"ADMISSION_RESERVED_SLOTS ({ADMISSION_RESERVED_SLOTS}) must be smaller "
-        f"than ADMISSION_GLOBAL_SLOTS ({ADMISSION_GLOBAL_SLOTS}); otherwise "
-        "every ordinary request is shed even when idle."
+        f"than ADMISSION_MIN_SLOTS ({ADMISSION_MIN_SLOTS}); otherwise every "
+        "ordinary request is shed even when idle."
     )
+# AIMD control: p99 or queue delay over target multiplies the limit down by the
+# factor; under target it adds a slot while Little's Law load uses half of it.
+ADMISSION_TARGET_LATENCY_MS = _env_positive_int("ADMISSION_TARGET_LATENCY_MS", 250)
+ADMISSION_TARGET_QUEUE_MS = _env_positive_int("ADMISSION_TARGET_QUEUE_MS", 50)
+ADMISSION_DECREASE_FACTOR = _env_float("ADMISSION_DECREASE_FACTOR", 0.7)
+ADMISSION_ADJUST_EVERY = _env_positive_int("ADMISSION_ADJUST_EVERY", 20)
+ADMISSION_EWMA_ALPHA = _env_float("ADMISSION_EWMA_ALPHA", 0.2)
 ADMISSION_WAIT_MS = _env_int("ADMISSION_WAIT_MS", 50)
 ADMISSION_PROTECTED_WAIT_MS = _env_int("ADMISSION_PROTECTED_WAIT_MS", 100)
+ADMISSION_MAX_WAITERS = _env_int("ADMISSION_MAX_WAITERS", max(2, GUNICORN_THREADS))
 ADMISSION_RETRY_AFTER_SECONDS = max(1, _env_int("ADMISSION_RETRY_AFTER_SECONDS", 2))
 # A money lease returns its slot after this hold, so one stuck payment cannot
 # pin capacity forever. The request itself keeps running (Python threads cannot
 # be preempted); gunicorn's worker timeout stays the crash-stop. Exceeds the
 # designed 10 s checkout/payment and 20 s webhook budgets.
 ADMISSION_MONEY_HOLD_MS = _env_positive_int("ADMISSION_MONEY_HOLD_MS", 30000)
-# Shed-first order is the inverse of the grant ranks in common.admission;
-# money has no class budget (protected). The staff health detail keeps one
-# ordinary slot of its own (a one-slot budget) so admin or catalogue load
-# cannot shed it; the cost is one fewer concurrent ordinary request, and a
-# one-slot ordinary pool cannot split and shares with it.
-ADMISSION_CLASS_LIMITS = {
-    "catalogue_search": 1,
-    "catalogue_list": 2,
-    "cart": 2,
-    "auth": 2,
-    "admin": 1,
-    "default": 2,
-    "health_detail": 1,
-}
 
 
 def _version_from(*candidates):
