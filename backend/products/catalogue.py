@@ -50,8 +50,29 @@ def _now():
     return time.time()
 
 
+def _cache_get(key, default=None):
+    """PR377-F1: a cache failure is a miss, never a 500.
+
+    The build and the breaker run behind this read, so a dead cache must not
+    swallow a database outage before the breaker can see it.
+    """
+    try:
+        return cache.get(key)
+    except Exception:
+        logger.warning("catalogue_cache_read_failed", exc_info=True)
+        return default
+
+
+def _cache_set(key, value, timeout):
+    """PR377-F1: losing the page write must not lose the answer built."""
+    try:
+        cache.set(key, value, timeout=timeout)
+    except Exception:
+        logger.warning("catalogue_cache_write_failed", exc_info=True)
+
+
 def catalogue_version():
-    return cache.get(VERSION_KEY) or "0"
+    return _cache_get(VERSION_KEY) or "0"
 
 
 def bump_catalogue_version():
@@ -154,7 +175,7 @@ def _served(payload):
 def _lookup(key):
     if key is None:
         return None
-    entry = cache.get(key)
+    entry = _cache_get(key)
     _bump("cache_hits" if entry is not None else "cache_misses")
     return entry
 
@@ -215,10 +236,10 @@ def catalogue_get(request, build):
     else:
         breaker.record_success()
     if key is not None:
-        cache.set(
+        _cache_set(
             key,
             {"stored_at": _now(), "payload": payload},
-            timeout=settings.CATALOGUE_STALE_SECONDS,
+            settings.CATALOGUE_STALE_SECONDS,
         )
     return _served(payload)
 
