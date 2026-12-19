@@ -195,8 +195,11 @@ class LogFormatterWiringTests(SimpleTestCase):
         for part in ("levelname", "asctime", "name", "message"):
             self.assertIn(part, formatter["format"])
 
-    def test_cors_exposes_the_header_to_browsers(self):
-        self.assertEqual(config_settings.CORS_EXPOSE_HEADERS, [REQUEST_ID_HEADER])
+    def test_cors_exposes_the_headers_to_browsers(self):
+        # Retry-After is read by the storefront's refresh retry.
+        self.assertEqual(
+            config_settings.CORS_EXPOSE_HEADERS, [REQUEST_ID_HEADER, "Retry-After"]
+        )
 
     def test_middleware_is_first_in_the_chain(self):
         self.assertEqual(

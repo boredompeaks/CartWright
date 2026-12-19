@@ -660,6 +660,66 @@ class StaffHealthEndpointTests(ApiTestCase):
             with self.subTest(leaked=leaked):
                 self.assertNotIn(leaked, str(res.data))
 
+    def test_admission_counters_are_reported(self):
+        from common.admission import CLASSES
+
+        client = self.fresh_client()
+        client.force_authenticate(self._role_user("admission-reader", ROLE_FINANCE))
+        res = client.get(self.URL)
+        self.assertEqual(res.status_code, 200, res.data)
+        admission = res.data["admission"]
+        self.assertEqual(
+            set(admission),
+            {
+                "limit",
+                "min_limit",
+                "max_limit",
+                "reserved",
+                "ordinary_limit",
+                "inflight",
+                "waiters",
+                "max_waiters",
+                "expired",
+                "latency_ms",
+                "p99_ms",
+                "queue_delay_ms",
+                "adjustments",
+                "by_class",
+                "admitted",
+                "rejected",
+                "shed",
+                "completed",
+                "cpu_cores",
+            },
+        )
+        for key in ("by_class", "admitted", "rejected", "shed", "completed"):
+            self.assertEqual(set(admission[key]), set(CLASSES))
+        self.assertIsInstance(admission["inflight"], int)
+        self.assertIsInstance(admission["limit"], int)
+        self.assertGreaterEqual(admission["cpu_cores"], 1)
+
+    def test_admission_counters_render_with_admission_disabled_at_the_thread_cap(self):
+        # PR364-r2: the off switch must not 500 staff health when the cap
+        # equals the thread pool; the snapshot is still served.
+        from common.admission import reset_admission_controller
+
+        client = self.fresh_client()
+        client.force_authenticate(self._role_user("disabled-reader", ROLE_FINANCE))
+        reset_admission_controller()
+        try:
+            with override_settings(
+                ADMISSION_ENABLED=False,
+                ADMISSION_MIN_SLOTS=2,
+                ADMISSION_MAX_SLOTS=8,
+                ADMISSION_INITIAL_SLOTS=4,
+                GUNICORN_THREADS=4,
+            ):
+                res = client.get(self.URL)
+        finally:
+            reset_admission_controller()
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["admission"]["limit"], 4)
+
     def test_health_counts_pending_orders_and_carts(self):
         from cart.models import Cart
 

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { ApiError } from "@/lib/api";
+import { ApiError, isOverload } from "@/lib/api";
 import { register, usernameAvailable } from "@/lib/accounts-api";
 import { inputClass } from "@/lib/ui";
 
@@ -65,7 +65,10 @@ export default function RegisterForm() {
       setRegistered({ emailFailed: false, message: res.message });
     } catch (err) {
       if (err instanceof ApiError) {
-        if (err.status === 503) {
+        if (isOverload(err)) {
+          // Shed before the account was created: keep the form and its values.
+          setFormError(err.message);
+        } else if (err.status === 503) {
           // Account created but the verification email failed; its `error`
           // string is the copy for that state.
           setRegistered({ emailFailed: true, message: err.message });

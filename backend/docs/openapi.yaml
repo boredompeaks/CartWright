@@ -1156,6 +1156,9 @@ paths:
                     type: integer
                   stock_alert_checked:
                     type: boolean
+                  admission:
+                    type: object
+                    additionalProperties: true
                 required:
                 - status
                 - checks

@@ -9,6 +9,7 @@ from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
+from common.admission import admission_snapshot
 from common.models import AuditEvent
 from common.permissions import HasReportsRead, capability_required
 from config.openapi import ERROR_ENVELOPE_REF
@@ -102,6 +103,7 @@ _HEALTH_DETAIL_SCHEMA = {
         "out_of_stock": {"type": "integer"},
         "low_stock_threshold": {"type": "integer"},
         "stock_alert_checked": {"type": "boolean"},
+        "admission": {"type": "object", "additionalProperties": True},
     },
     "required": [
         "status",
@@ -130,7 +132,7 @@ _HEALTH_DETAIL_SCHEMA = {
 @permission_classes([HasReportsRead])
 def health_detail(request):
     """GET /api/v1/admin/health/ — the full probe payload behind ``reports.read``, the same capability that gates the dashboard."""
-    return Response(get_health())
+    return Response({**get_health(), "admission": admission_snapshot()})
 
 
 def _absolute_media_url(request, file_field):
