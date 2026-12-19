@@ -9,7 +9,7 @@ three sentences, and a one-line fix.
 | File | Purpose |
 | --- | --- |
 | `.github/workflows/cartwright-review.yml` | Trigger, checkout, diff preparation, posting |
-| `.github/cartwright/reviewer-agent.md` | Reviewer persona, rubric, terse output format, read-only permissions |
+| `.github/cartwright/reviewer-agent.md` | Reviewer persona, rubric, Cartwright invariants, terse output format, read-only permissions |
 
 `.opencode/` is gitignored in this repository, so the workflow copies the agent
 into `.opencode/agents/cartwright-review.md` at run time instead of committing it
