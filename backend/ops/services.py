@@ -32,6 +32,7 @@ from common.models import (
 )
 from common.money import quantize_money
 from orders.models import Order, Refund
+from products.catalogue import catalogue_snapshot
 from products.models import Product
 from shipping.pricing import shipping_configured
 
@@ -477,6 +478,17 @@ def get_health() -> dict:
             sellable_queryset().filter(sellable__gt=0, sellable__lte=threshold).count()
         )
         out_of_stock = sellable_queryset().filter(sellable=0).count()
+
+    # Catalogue degradation counters: fixed keys and cache reads only, so the
+    # probe stays cheap under load.
+    catalogue = catalogue_snapshot()
+    checks["catalogue_breaker_state"] = catalogue["breaker_state"]
+    checks["catalogue_latency_ms"] = catalogue["latency_ms"]
+    checks["catalogue_served"] = catalogue["served"]
+    checks["catalogue_shed"] = catalogue["shed"]
+    checks["catalogue_cache_hits"] = catalogue["cache_hits"]
+    checks["catalogue_cache_misses"] = catalogue["cache_misses"]
+    checks["catalogue_degraded"] = catalogue["degraded"]
 
     return {
         "status": (

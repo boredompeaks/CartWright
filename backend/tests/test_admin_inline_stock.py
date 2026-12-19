@@ -14,6 +14,7 @@ from django.test import RequestFactory, tag
 
 from common.roles import ROLE_ADMIN, ROLE_INVENTORY
 from common.testing import ApiTestCase
+from products import catalogue
 from products.admin import ProductAdmin
 from products.models import Product, ProductVariant, StockMovement
 
@@ -155,18 +156,22 @@ class AdminFreezeSurfacePinTests(ApiTestCase):
         one.variants.update(stock=1)
         Product.objects.filter(pk__in=[empty.pk, one.pk]).update(is_active=False)
         registered = []
+        version = catalogue.catalogue_version()
         with patch.object(Product, "register_back_in_stock_release", registered.append):
-            res = self.client.post(
-                CHANGELIST,
-                {
-                    "action": "relist_products",
-                    "_selected_action": [str(empty.pk), str(one.pk)],
-                    "select_across": "0",
-                    "confirm": "yes",
-                },
-            )
+            with self.captureOnCommitCallbacks(execute=True):
+                res = self.client.post(
+                    CHANGELIST,
+                    {
+                        "action": "relist_products",
+                        "_selected_action": [str(empty.pk), str(one.pk)],
+                        "select_across": "0",
+                        "confirm": "yes",
+                    },
+                )
         self.assertEqual(res.status_code, 302, res.status_code)
         self.assertEqual([p.pk for p in registered], [one.pk])
+        # The bulk update() skips post_save, so the action must invalidate.
+        self.assertNotEqual(catalogue.catalogue_version(), version)
 
 
 @tag("e2e")

@@ -13,7 +13,13 @@ from django.core.management import call_command
 from django.core.management.base import SystemCheckError
 from django.db import connection, models
 from django.template import RequestContext, Template
-from django.test import TestCase, TransactionTestCase, override_settings, tag
+from django.test import (
+    SimpleTestCase,
+    TestCase,
+    TransactionTestCase,
+    override_settings,
+    tag,
+)
 from django.test.client import RequestFactory
 from django.utils import timezone
 
@@ -55,6 +61,13 @@ STAFF_HEALTH_CHECKS = {
     "notification_failed_backoff",
     "notification_expired_undelivered",
     "notification_oldest_pending_intent_age_seconds",
+    "catalogue_breaker_state",
+    "catalogue_latency_ms",
+    "catalogue_served",
+    "catalogue_shed",
+    "catalogue_cache_hits",
+    "catalogue_cache_misses",
+    "catalogue_degraded",
 }
 
 
@@ -579,6 +592,23 @@ class HealthEndpointPreHeartbeatSchemaTests(TransactionTestCase):
             self._migrate(self._leaves())
         self.assertEqual(res.status_code, 200, res.content[:200])
         self.assertEqual(res.json()["status"], "ok")
+
+
+class HealthDetailSchemaTests(SimpleTestCase):
+    """The declared staff-health schema must admit every value get_health emits."""
+
+    def test_checks_admit_the_catalogue_latency_float(self):
+        import jsonschema
+
+        from ops.views import _HEALTH_DETAIL_SCHEMA
+
+        checks = _HEALTH_DETAIL_SCHEMA["properties"]["checks"]
+        # catalogue_latency_ms is a rounded EWMA float.
+        jsonschema.validate({"catalogue_latency_ms": 123.4}, checks)
+        # An integral value matches both `integer` and `number`, which `oneOf`
+        # rejects: `number` must replace `integer`, not join it.
+        jsonschema.validate({"catalogue_latency_ms": 0.0}, checks)
+        jsonschema.validate({"catalogue_latency_ms": 7}, checks)
 
 
 @tag("ops")
