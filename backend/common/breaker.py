@@ -17,12 +17,18 @@ logger = logging.getLogger(__name__)
 CLOSED = "closed"
 OPEN = "open"
 HALF_OPEN = "half-open"
+UNKNOWN = "unknown"
 
 
 class CircuitBreaker:
     """Open after ``threshold`` failures in ``window`` seconds; one probe after
     ``open_for``. A plain success never erases the failure window - only the
-    half-open probe's success closes the breaker."""
+    half-open probe's success closes the breaker.
+
+    A cache outage must not become an outage of its own: state reads report
+    ``unknown``, admission fails open and failure records are dropped after a
+    log line. The window is a heuristic either way.
+    """
 
     def __init__(
         self, name, *, threshold=5, window=30.0, open_for=30.0, clock=time.time
@@ -36,27 +42,48 @@ class CircuitBreaker:
         self._open_key = f"breaker:{name}:open"
         self._probe_key = f"breaker:{name}:probe"
 
+    def _cache_unavailable(self, operation):
+        logger.warning(
+            "breaker_cache_unavailable name=%s operation=%s", self.name, operation
+        )
+
     def state(self):
-        now = self._clock()
-        open_until = cache.get(self._open_key)
-        if open_until is not None:
-            return OPEN if now < open_until else HALF_OPEN
-        if cache.get(self._probe_key) is not None:
-            return HALF_OPEN
+        try:
+            now = self._clock()
+            open_until = cache.get(self._open_key)
+            if open_until is not None:
+                return OPEN if now < open_until else HALF_OPEN
+            if cache.get(self._probe_key) is not None:
+                return HALF_OPEN
+        except Exception:
+            self._cache_unavailable("state")
+            return UNKNOWN
         return CLOSED
 
     def allow(self):
         """True when the request may run. In half-open exactly one probe wins;
         the probe key is the atomic arbiter across processes."""
-        now = self._clock()
-        open_until = cache.get(self._open_key)
-        if open_until is None:
+        try:
+            now = self._clock()
+            open_until = cache.get(self._open_key)
+            if open_until is None:
+                return True
+            if now < open_until:
+                return False
+            return bool(
+                cache.add(self._probe_key, uuid.uuid4().hex, timeout=self.open_for)
+            )
+        except Exception:
+            self._cache_unavailable("allow")
             return True
-        if now < open_until:
-            return False
-        return bool(cache.add(self._probe_key, uuid.uuid4().hex, timeout=self.open_for))
 
     def record_failure(self):
+        try:
+            self._record_failure()
+        except Exception:
+            self._cache_unavailable("record_failure")
+
+    def _record_failure(self):
         now = self._clock()
         open_until = cache.get(self._open_key)
         probing = cache.get(self._probe_key) is not None
@@ -81,9 +108,13 @@ class CircuitBreaker:
             logger.warning("breaker_open name=%s failures=%s", self.name, len(failures))
 
     def record_success(self):
-        if cache.get(self._probe_key) is None:
+        try:
+            if cache.get(self._probe_key) is None:
+                return
+            cache.delete_many([self._probe_key, self._open_key, self._failures_key])
+        except Exception:
+            self._cache_unavailable("record_success")
             return
-        cache.delete_many([self._probe_key, self._open_key, self._failures_key])
         logger.info("breaker_closed name=%s", self.name)
 
     def failure_count(self):

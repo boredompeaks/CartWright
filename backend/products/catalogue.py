@@ -15,7 +15,7 @@ import uuid
 
 from django.conf import settings
 from django.core.cache import cache
-from django.db import InterfaceError, OperationalError
+from django.db import InterfaceError, OperationalError, transaction
 from django.db.models.signals import post_delete, post_save
 from django.http import JsonResponse
 from rest_framework.response import Response
@@ -56,6 +56,22 @@ def catalogue_version():
 
 def bump_catalogue_version():
     cache.set(VERSION_KEY, uuid.uuid4().hex, timeout=None)
+
+
+def invalidate_catalogue():
+    """Schedule one version bump after the surrounding write commits.
+
+    A cache error must never abort the write it observes: the callback logs
+    and the short TTL bounds staleness instead.
+    """
+    transaction.on_commit(_safe_bump_catalogue_version)
+
+
+def _safe_bump_catalogue_version():
+    try:
+        bump_catalogue_version()
+    except Exception:
+        logger.warning("catalogue_version_bump_failed", exc_info=True)
 
 
 def _bump(counter):
@@ -179,10 +195,13 @@ def catalogue_get(request, build):
         # count when they are dependency failures.
         if _dependency_failed(exc) or breaker.state() == HALF_OPEN:
             breaker.record_failure()
-        if not staff and entry is not None and _dependency_failed(exc):
-            age = _now() - entry["stored_at"]
-            if age <= settings.CATALOGUE_STALE_SECONDS:
-                return _degraded(entry, age)
+        if _dependency_failed(exc):
+            logger.warning(
+                "catalogue_dependency_failed error=%s path=%s",
+                exc.__class__.__name__,
+                log_safe(request.path),
+            )
+            return _degraded_or_shed(request, entry, staff)
         raise
     if isinstance(payload, Response):
         # A rejected filter (400): not a catalogue answer, so neither cached
@@ -233,5 +252,5 @@ def register_cache_invalidation():
             )
 
 
-def _bump_version(sender, **kwargs):
-    bump_catalogue_version()
+def _bump_version(sender, using=None, **kwargs):
+    transaction.on_commit(_safe_bump_catalogue_version, using=using)

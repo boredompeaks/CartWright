@@ -11,6 +11,8 @@ from django.db import OperationalError, connection
 from django.http import QueryDict
 from django.test.utils import CaptureQueriesContext
 
+from common import breaker as common_breaker
+from common import middleware as common_middleware
 from common.breaker import CircuitBreaker
 from common.testing import ApiTestCase
 from products import catalogue
@@ -41,19 +43,15 @@ class CatalogueDegradationTests(ApiTestCase):
         return captured, response
 
     def _open_breaker(self, *, serves_stale):
-        """Five DB failures on an entry older than the fresh window (if any),
-        each either raising or answered from the stale entry."""
+        """Five DB failures on an entry older than the fresh window (if any);
+        each answers 200 from the stale entry or 503."""
         with mock.patch.object(catalogue, "_now", return_value=time.time() + 11):
             with mock.patch.object(
                 product_views, "_catalogue_payload", side_effect=_db_timeout()
             ):
                 for _ in range(5):
-                    if serves_stale:
-                        response = self.client.get(URL)
-                        self.assertEqual(response.status_code, 200)
-                    else:
-                        with self.assertRaises(OperationalError):
-                            self.client.get(URL)
+                    response = self.client.get(URL)
+                    self.assertEqual(response.status_code, 200 if serves_stale else 503)
         self.assertEqual(catalogue.breaker.state(), "open")
 
     # -- cache ---------------------------------------------------------
@@ -88,7 +86,8 @@ class CatalogueDegradationTests(ApiTestCase):
     def test_variant_write_bumps_the_version_and_invalidates(self):
         self.client.get(URL)
         version = catalogue.catalogue_version()
-        self.make_variant(product=Product.objects.first(), name="New Size")
+        with self.captureOnCommitCallbacks(execute=True):
+            self.make_variant(product=Product.objects.first(), name="New Size")
         self.assertNotEqual(catalogue.catalogue_version(), version)
         captured, response = self._queries()
         self.assertEqual(response.status_code, 200)
@@ -96,8 +95,34 @@ class CatalogueDegradationTests(ApiTestCase):
 
     def test_product_write_bumps_the_version(self):
         version = catalogue.catalogue_version()
-        self.make_product(name="Fresh Rose", price="11.00")
+        with self.captureOnCommitCallbacks(execute=True):
+            self.make_product(name="Fresh Rose", price="11.00")
         self.assertNotEqual(catalogue.catalogue_version(), version)
+
+    def test_invalidation_waits_for_commit(self):
+        version = catalogue.catalogue_version()
+        with self.captureOnCommitCallbacks() as callbacks:
+            self.make_product(name="Deferred Rose")
+        self.assertEqual(catalogue.catalogue_version(), version)
+        self.assertTrue(callbacks)
+        callbacks[-1]()
+        self.assertNotEqual(catalogue.catalogue_version(), version)
+
+    def test_unrelated_model_writes_do_not_bump_the_version(self):
+        version = catalogue.catalogue_version()
+        with self.captureOnCommitCallbacks(execute=True):
+            self.make_user(username="unrelated")
+        self.assertEqual(catalogue.catalogue_version(), version)
+
+    def test_a_cache_error_never_aborts_a_write(self):
+        version = catalogue.catalogue_version()
+        with mock.patch.object(
+            catalogue.cache, "set", side_effect=RuntimeError("redis down")
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                self.make_product(name="Resilient Rose")
+        self.assertTrue(Product.objects.filter(name="Resilient Rose").exists())
+        self.assertEqual(catalogue.catalogue_version(), version)
 
     # -- breaker -------------------------------------------------------
 
@@ -106,11 +131,9 @@ class CatalogueDegradationTests(ApiTestCase):
             product_views, "_catalogue_payload", side_effect=_db_timeout()
         ):
             for _ in range(4):
-                with self.assertRaises(OperationalError):
-                    self.client.get(URL)
+                self.assertEqual(self.client.get(URL).status_code, 503)
                 self.assertEqual(catalogue.breaker.state(), "closed")
-            with self.assertRaises(OperationalError):
-                self.client.get(URL)
+            self.assertEqual(self.client.get(URL).status_code, 503)
         self.assertEqual(catalogue.breaker.state(), "open")
 
     def test_failure_window_is_bounded(self):
@@ -183,9 +206,9 @@ class CatalogueDegradationTests(ApiTestCase):
             catalogue.breaker, "_clock", return_value=time.time() + 31
         ):
             with mock.patch.object(
-                product_views, "_catalogue_payload", side_effect=_db_timeout()
+                product_views, "_catalogue_payload", side_effect=ValueError("bug")
             ):
-                with self.assertRaises(OperationalError):
+                with self.assertRaises(ValueError):
                     self.client.get(URL)
             self.assertEqual(catalogue.breaker.state(), "open")
             self.assertFalse(catalogue.breaker.probe_pending())
@@ -262,10 +285,12 @@ class CatalogueDegradationTests(ApiTestCase):
         product = Product.objects.first()
         variant = product.variants.first()
         version = catalogue.catalogue_version()
-        variant.delete()
+        with self.captureOnCommitCallbacks(execute=True):
+            variant.delete()
         self.assertNotEqual(catalogue.catalogue_version(), version)
         version = catalogue.catalogue_version()
-        product.delete()
+        with self.captureOnCommitCallbacks(execute=True):
+            product.delete()
         self.assertNotEqual(catalogue.catalogue_version(), version)
 
     # -- degradation ---------------------------------------------------
@@ -276,7 +301,8 @@ class CatalogueDegradationTests(ApiTestCase):
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response["Retry-After"], "5")
         self.assertEqual(response.json()["code"], "unavailable")
-        self.assertEqual(catalogue.catalogue_snapshot()["shed"], 1)
+        # Five sheds while the breaker was tripping, then this one.
+        self.assertEqual(catalogue.catalogue_snapshot()["shed"], 6)
 
     def test_open_breaker_serves_stale_entry_with_degraded_header(self):
         first = self.client.get(URL)
@@ -298,6 +324,82 @@ class CatalogueDegradationTests(ApiTestCase):
     def test_open_catalogue_breaker_leaves_health_alone(self):
         self._open_breaker(serves_stale=False)
         self.assertEqual(self.client.get("/health/").status_code, 200)
+
+    def test_probe_ttl_is_bounded_by_open_for(self):
+        for _ in range(5):
+            catalogue.breaker.record_failure()
+        with mock.patch.object(
+            catalogue.breaker, "_clock", return_value=time.time() + 31
+        ):
+            with mock.patch.object(cache, "add", wraps=cache.add) as add:
+                self.assertTrue(catalogue.breaker.allow())
+        self.assertEqual(add.call_args.kwargs["timeout"], catalogue.breaker.open_for)
+
+    def test_open_breaker_shed_envelope_has_empty_details(self):
+        self._open_breaker(serves_stale=False)
+        self.assertEqual(
+            self.client.get(URL).json(),
+            {
+                "error": "The catalogue is busy. Retry shortly.",
+                "code": "unavailable",
+                "details": {},
+            },
+        )
+
+    def _database_down(self):
+        """The middleware's session-timeout SQL and the view's build both fail
+        like a stopped PostgreSQL."""
+        return (
+            mock.patch.object(
+                common_middleware, "set_session_timeouts", side_effect=_db_timeout()
+            ),
+            mock.patch.object(
+                product_views, "_catalogue_payload", side_effect=_db_timeout()
+            ),
+        )
+
+    def test_database_outage_with_fresh_cache_answers_200(self):
+        first = self.client.get(URL)
+        setup, build = self._database_down()
+        with setup, build:
+            response = self.client.get(URL)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), first.json())
+
+    def test_database_outage_with_stale_cache_answers_degraded(self):
+        self.client.get(URL)
+        setup, build = self._database_down()
+        with mock.patch.object(catalogue, "_now", return_value=time.time() + 11):
+            with setup, build:
+                response = self.client.get(URL)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response[catalogue.DEGRADED_HEADER], "catalogue")
+
+    def test_database_outage_without_cache_answers_503(self):
+        setup, build = self._database_down()
+        with setup, build:
+            response = self.client.get(URL)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response["Retry-After"], "5")
+        self.assertEqual(catalogue.breaker.failure_count(), 1)
+
+    def test_health_reports_unknown_when_the_cache_is_down(self):
+        down = mock.Mock()
+        down.get.side_effect = RuntimeError("redis down")
+        with mock.patch.object(common_breaker, "cache", down):
+            public = self.client.get("/health/")
+            self.client.force_authenticate(self.make_staff())
+            staff = self.client.get("/api/v1/admin/health/")
+        self.assertEqual(public.status_code, 200)
+        self.assertEqual(staff.status_code, 200)
+        self.assertEqual(staff.json()["checks"]["catalogue_breaker_state"], "unknown")
+
+    def test_breaker_fails_open_when_the_cache_is_down(self):
+        down = mock.Mock()
+        down.get.side_effect = RuntimeError("redis down")
+        with mock.patch.object(common_breaker, "cache", down):
+            self.assertTrue(catalogue.breaker.allow())
+            catalogue.breaker.record_failure()
 
     # -- goodput signal -------------------------------------------------
 
