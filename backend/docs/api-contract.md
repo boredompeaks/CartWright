@@ -38,16 +38,10 @@ PR6): every endpoint is served under the §9 family mounts,
 alias). The table below names endpoints by their legacy spelling as a stable
 identity; the served path is that prefix under its family (`accounts` →
 `account`, `settings` → `store/config`, `admin` → `admin`, the store apps →
-`store`).
-
-**Deprecation signal.** The window closed with the mount's removal: a legacy
-`/api/...` path is unmatched and answers the standard 404 envelope carrying
-`Deprecation: @1814313600`,
-`Sunset: Wed, 30 Jun 2027 00:00:00 GMT` and a successor `Link` where mappable;
-`/api/v1/...` responses carry none of these. Two `/api/...` spellings remain
-deliberately: the already-emailed `/api/products/restock-unsubscribe/` alias
-(exempt from the signal) and the refresh cookie's `Path=/api/`, which covers
-v1 too.
+`store`). Two `/api/...` spellings remain deliberately: the already-emailed
+`/api/products/restock-unsubscribe/` alias and the refresh cookie's
+`Path=/api/` (narrowing it while issued cookies live would shadow the rotated
+token and log users out).
 
 Every JSON error response — row's "Possible errors" cells included — is the
 uniform envelope `{"error", "code", "details"}` (SPEC-9-03; the one shape is

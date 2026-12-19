@@ -153,13 +153,6 @@ cp "$LAST_BODY" "$TMP/prod404"
 req GET /api/v1/store/products/zz-smoke-absent-two/
 status_in "F5 second nonexistent product 404" "404"
 same_body "F5 nonexistent slugs byte-identical" "$TMP/prod404"
-req GET /api/products/zz-smoke-absent-one/
-status_in "F5 removed legacy mount is the standard 404" "404"
-if grep -q '"code":"not_found"' "$LAST_BODY"; then
-  pass "F5 legacy 404 body is the error envelope"
-else
-  fail "F5 legacy 404 body is not the envelope: $(head -c 160 "$LAST_BODY")"
-fi
 
 printf '%s' '{}' >"$TMP/e.json"
 req POST /api/v1/account/logout/ "$TMP/e.json"

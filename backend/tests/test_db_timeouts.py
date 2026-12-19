@@ -18,7 +18,7 @@ from common.db_timeouts import (
     timeouts_for_request,
     with_session_timeout_defaults,
 )
-from common.middleware import DatabaseTimeoutMiddleware, v1_path_for_legacy_path
+from common.middleware import DatabaseTimeoutMiddleware, log_safe
 
 
 def slow_product_list(request):
@@ -85,22 +85,11 @@ class TimeoutPolicyTests(SimpleTestCase):
             with self.subTest(path=url, method=method):
                 self.assertEqual(timeouts_for_request(url, method), expected)
 
-    def test_legacy_api_aliases_get_the_same_class(self):
-        cases = (
-            ("/api/products/", "/api/v1/store/products/", "GET", (1500, 250)),
-            ("/api/cart/", "/api/v1/store/cart/", "GET", (3000, 1000)),
-            ("/api/accounts/login/", "/api/v1/account/login/", "POST", (3000, 1000)),
-            (
-                "/api/orders/checkout/",
-                "/api/v1/store/orders/checkout/",
-                "POST",
-                (15000, 3000),
-            ),
-        )
-        for legacy, v1, method, expected in cases:
-            with self.subTest(legacy=legacy):
-                self.assertEqual(v1_path_for_legacy_path(legacy), v1)
-                self.assertEqual(timeouts_for_request(v1, method), expected)
+    def test_log_safe_escapes_line_breaks(self):
+        self.assertEqual(log_safe("/api/v1/store/products/"), "/api/v1/store/products/")
+        self.assertEqual(log_safe("a\r\nb\tc"), r"a\x0d\x0ab\x09c")
+        self.assertNotIn("\r", log_safe("a\r\nb"))
+        self.assertNotIn("\n", log_safe("a\r\nb"))
 
     def test_global_defaults_are_the_documented_values(self):
         self.assertEqual(
