@@ -88,10 +88,13 @@ _HEALTH_DETAIL_SCHEMA = {
         "status": {"type": "string", "enum": ["ok", "degraded"]},
         "checks": {
             "type": "object",
+            # One union branch per JSON type actually emitted: `integer` is a
+            # subset of `number`, and `oneOf` would reject an integral value
+            # (catalogue_latency_ms is a float) if both were listed.
             "additionalProperties": {
                 "oneOf": [
                     {"type": "boolean"},
-                    {"type": "integer"},
+                    {"type": "number"},
                     {"type": "string"},
                 ]
             },

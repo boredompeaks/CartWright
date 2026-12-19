@@ -226,8 +226,9 @@ def catalogue_get(request, build):
         raise
     if isinstance(payload, Response):
         # A rejected filter (400): not a catalogue answer, so neither cached
-        # nor counted as goodput.
-        breaker.record_success()
+        # nor counted as goodput - and a half-open probe is released without a
+        # verdict, because a client error proves nothing about the dependency.
+        breaker.release_probe()
         return payload
     elapsed_ms = (time.monotonic() - started) * 1000
     _observe_latency(elapsed_ms)

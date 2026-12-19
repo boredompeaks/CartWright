@@ -1140,7 +1140,7 @@ paths:
                     additionalProperties:
                       oneOf:
                       - type: boolean
-                      - type: integer
+                      - type: number
                       - type: string
                   pending_orders:
                     type: integer

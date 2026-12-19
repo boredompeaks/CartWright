@@ -18,6 +18,7 @@ from django.core.handlers.exception import response_for_exception
 from django.db import DatabaseError, connection
 
 from common.db_timeouts import (
+    CATALOGUE_TIMEOUTS,
     database_timeout_response,
     is_money_request,
     reset_session_timeouts,
@@ -293,18 +294,25 @@ class DatabaseTimeoutMiddleware:
         if timeouts is None:
             return self.get_response(request)
         statement_ms, lock_ms = timeouts
+        applied = False
         try:
             set_session_timeouts(statement_ms, lock_ms)
+            applied = True
         except DatabaseError:
             # A pooled connection can be dead after a database restart; one
             # retry on a fresh connection is idempotent.
             connection.close()
             try:
                 set_session_timeouts(statement_ms, lock_ms)
+                applied = True
             except DatabaseError:
-                # The database is unreachable: let the view run so the
-                # catalogue breaker can count the outage and answer from its
-                # cache instead of failing before the view is reached.
+                # A catalogue read can still answer from its cache: let the
+                # view run so the breaker counts the outage and serves the
+                # page. Every other class keeps the loud failure rather than
+                # run without its budget - a money path at the 5000/1000
+                # session defaults could cancel a slow-but-valid payment.
+                if timeouts != CATALOGUE_TIMEOUTS:
+                    raise
                 logger.warning(
                     "database_timeout_setup_failed path=%s",
                     log_safe(request.path),
@@ -317,12 +325,13 @@ class DatabaseTimeoutMiddleware:
                 raise
             return response
         finally:
-            try:
-                reset_session_timeouts()
-            except Exception:
-                # The canceled statement may have left it unusable; the next
-                # request then reconnects with the session defaults.
-                connection.close()
+            if applied:
+                try:
+                    reset_session_timeouts()
+                except Exception:
+                    # The canceled statement may have left it unusable; the next
+                    # request then reconnects with the session defaults.
+                    connection.close()
 
     def process_exception(self, request, exception):
         """Django's view-exception hook: each middleware boundary converts

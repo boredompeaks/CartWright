@@ -117,6 +117,18 @@ class CircuitBreaker:
             return
         logger.info("breaker_closed name=%s", self.name)
 
+    def release_probe(self):
+        """Give the probe back without a verdict: the request proved nothing.
+
+        Unlike ``record_success`` this keeps the open window and the failure
+        window, so the next request still probes instead of inheriting a
+        closed breaker.
+        """
+        try:
+            cache.delete(self._probe_key)
+        except Exception:
+            self._cache_unavailable("release_probe")
+
     def failure_count(self):
         """Failures still inside the window (never more than ``threshold``)."""
         return len(cache.get(self._failures_key) or [])

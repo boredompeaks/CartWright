@@ -1056,8 +1056,11 @@ PRODUCTS_PAGE_SIZE = _env_int("PRODUCTS_PAGE_SIZE", 12)
 # and a breaker over the expensive catalogue GET. Entries stay readable for the
 # stale window, so an open breaker answers from cache instead of 503. The
 # defaults are the design's measured values and stay env-tunable for bench runs.
+# A fresh window of 0 is meaningful (every entry rebuilds, still served stale);
+# a stale window of 0 would disable the degradation answer itself, so it is
+# refused.
 CATALOGUE_CACHE_SECONDS = _env_int("CATALOGUE_CACHE_SECONDS", 10)
-CATALOGUE_STALE_SECONDS = _env_int("CATALOGUE_STALE_SECONDS", 60)
+CATALOGUE_STALE_SECONDS = _env_positive_int("CATALOGUE_STALE_SECONDS", 60)
 CATALOGUE_BREAKER_WINDOW_SECONDS = _env_positive_int(
     "CATALOGUE_BREAKER_WINDOW_SECONDS", 30
 )
