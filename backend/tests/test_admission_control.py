@@ -1202,6 +1202,20 @@ class AdaptiveLimitTests(SimpleTestCase):
         self.assertEqual(self._limits_after_fast_completions(70), [6, 7, 8, 8, 8, 8])
         self.assertEqual(self._limits_after_fast_completions(0), [6, 7, 8, 8, 8, 8])
 
+    def test_the_queue_spike_is_decayed_not_replaced(self):
+        controller = AdmissionController(
+            global_limit=5,
+            minimum=2,
+            maximum=8,
+            adjust_every=1,
+            target_latency_ms=5000,
+            target_queue_ms=50,
+        )
+        controller._queue_ewma = 70
+        permit = controller.acquire(CART)
+        controller.release(permit, 0.001)
+        self.assertEqual(controller.snapshot()["queue_delay_ms"], 35.0)
+
     def test_low_latency_load_raises_the_limit(self):
         controller = AdmissionController(
             global_limit=2, reserved=0, minimum=2, maximum=20, adjust_every=1
