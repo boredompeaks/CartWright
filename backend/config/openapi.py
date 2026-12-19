@@ -1,9 +1,9 @@
 """drf-spectacular hooks for the Cartwright schema (S10).
 
 ``only_v1_endpoints`` is the v1-only boundary (owner-approved default D7):
-config/urls.py mounts the same urlconfs at legacy ``/api/...`` and at
-``/api/v1/...``, and the published contract describes ``/api/v1/...``
-only. The hook runs inside every generation -- the live staff-only
+the published contract describes ``/api/v1/...`` only, and the hook stays as
+a permanent guard after the legacy mount's removal (cutover plan §7).
+The hook runs inside every generation -- the live staff-only
 endpoint and the ``manage.py spectacular`` CLI alike -- so the two can
 never disagree about which paths exist. Generator warnings are NOT
 suppressed anywhere. S12 annotated the function-based/APIView views the

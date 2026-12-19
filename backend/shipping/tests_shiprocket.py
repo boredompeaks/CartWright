@@ -806,7 +806,7 @@ class WebhookAdapterTests(CacheCleanTestCase):
 
 
 class WebhookEndpointTests(CacheCleanTestCase):
-    URL = "/api/shipping/webhooks/shiprocket/"
+    URL = "/api/v1/store/shipping/webhooks/shiprocket/"
 
     def setUp(self):
         super().setUp()

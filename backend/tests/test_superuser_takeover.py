@@ -131,7 +131,7 @@ class SuperuserTakeoverChainTests(ApiTestCase):
         # Step 3: password-only setup is refused, discloses no secret and
         # leaves no device behind.
         setup = api.post(
-            "/api/accounts/mfa/setup/",
+            "/api/v1/account/mfa/setup/",
             credentials,
             format="json",
         )
@@ -142,7 +142,7 @@ class SuperuserTakeoverChainTests(ApiTestCase):
 
         # Step 4: confirm is refused too.
         confirm = api.post(
-            "/api/accounts/mfa/confirm/",
+            "/api/v1/account/mfa/confirm/",
             {**credentials, "code": "000000"},
             format="json",
         )
@@ -152,7 +152,7 @@ class SuperuserTakeoverChainTests(ApiTestCase):
         # Step 5: the password alone cannot open a superuser session; the
         # mandatory factor still stands and there is no device to answer it.
         login = api.post(
-            "/api/accounts/login/",
+            "/api/v1/account/login/",
             credentials,
             format="json",
         )
@@ -329,7 +329,7 @@ class SuperuserMfaBootstrapTests(ApiTestCase):
 
     def test_password_only_setup_is_refused_without_secret_or_device(self):
         res = self.client.post(
-            "/api/accounts/mfa/setup/",
+            "/api/v1/account/mfa/setup/",
             {"username": self.superuser.username, "password": TEST_PASSWORD},
             format="json",
         )
@@ -340,7 +340,7 @@ class SuperuserMfaBootstrapTests(ApiTestCase):
 
     def test_password_only_confirm_is_refused(self):
         res = self.client.post(
-            "/api/accounts/mfa/confirm/",
+            "/api/v1/account/mfa/confirm/",
             {
                 "username": self.superuser.username,
                 "password": TEST_PASSWORD,
@@ -354,7 +354,7 @@ class SuperuserMfaBootstrapTests(ApiTestCase):
     def test_an_active_device_is_still_refused_by_the_existing_check(self):
         device = enroll(self.superuser)
         res = self.client.post(
-            "/api/accounts/mfa/setup/",
+            "/api/v1/account/mfa/setup/",
             {"username": self.superuser.username, "password": TEST_PASSWORD},
             format="json",
         )
@@ -369,7 +369,7 @@ class SuperuserMfaBootstrapTests(ApiTestCase):
         )
         anonymous = self.fresh_client()
         refused = anonymous.post(
-            "/api/accounts/mfa/setup/",
+            "/api/v1/account/mfa/setup/",
             {"username": other_root.username, "password": TEST_PASSWORD},
             format="json",
         )
@@ -383,7 +383,7 @@ class SuperuserMfaBootstrapTests(ApiTestCase):
         self.auth(token)
         device = TOTPDevice.objects.get(user=self.superuser)
         res = self.client.post(
-            "/api/accounts/mfa/setup/",
+            "/api/v1/account/mfa/setup/",
             {"code": code_after(device)},
             format="json",
         )
@@ -399,7 +399,7 @@ class SuperuserMfaBootstrapTests(ApiTestCase):
         )
         anonymous = self.fresh_client()
         refused = anonymous.post(
-            "/api/accounts/mfa/setup/",
+            "/api/v1/account/mfa/setup/",
             {"username": other_root.username, "password": TEST_PASSWORD},
             format="json",
         )
@@ -410,7 +410,7 @@ class SuperuserMfaBootstrapTests(ApiTestCase):
     def test_admin_password_bootstrap_still_works(self):
         admin_user = make_role_user(ROLE_ADMIN, "bootstrap-admin")
         res = self.client.post(
-            "/api/accounts/mfa/setup/",
+            "/api/v1/account/mfa/setup/",
             {"username": admin_user.username, "password": TEST_PASSWORD},
             format="json",
         )
@@ -421,7 +421,7 @@ class SuperuserMfaBootstrapTests(ApiTestCase):
         # anchor must use the out-of-band path instead.
         anonymous = self.fresh_client()
         refused = anonymous.post(
-            "/api/accounts/mfa/setup/",
+            "/api/v1/account/mfa/setup/",
             {"username": self.superuser.username, "password": TEST_PASSWORD},
             format="json",
         )
@@ -451,7 +451,7 @@ class SuperuserOutOfBandEnrollmentTests(ApiTestCase):
         self.assertIn("otpauth://", output)
 
         res = self.client.post(
-            "/api/accounts/login/",
+            "/api/v1/account/login/",
             {
                 "username": self.superuser.username,
                 "password": TEST_PASSWORD,

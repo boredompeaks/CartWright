@@ -106,7 +106,7 @@ class SeedE2ETests(CredentialEnvMixin, TestCase):
         self.assertNotEqual(customer.password, CUSTOMER_PASSWORD)
         self.assertTrue(customer.check_password(CUSTOMER_PASSWORD))
         res = self.client.post(
-            "/api/accounts/storefront/login/",
+            "/api/v1/account/storefront/login/",
             {"username": "customer", "password": CUSTOMER_PASSWORD},
         )
         self.assertEqual(res.status_code, 200, res.content)

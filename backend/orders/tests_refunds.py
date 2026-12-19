@@ -277,7 +277,7 @@ class RefundGatewaySeamTests(SimpleTestCase):
 
 @tag("orders")
 class RefundTestBase(ApiTestCase):
-    REFUND_PATH = "/api/admin/orders/{order_id}/refund/"
+    REFUND_PATH = "/api/v1/admin/orders/{order_id}/refund/"
 
     def setUp(self):
         self.buyer = self.make_user("buyer")
@@ -921,7 +921,7 @@ class RefundFailureTaxonomyTests(RefundTestBase):
     """
 
     def writer_request(self):
-        request = RequestFactory().post("/api/admin/orders/1/refund/")
+        request = RequestFactory().post("/api/v1/admin/orders/1/refund/")
         request.user = self.finance
         return request
 
@@ -1927,7 +1927,7 @@ class SettlementSavepointTests(RefundTestBase):
             cursor.execute(self.INVALID_SQL)
 
     def writer_request(self):
-        request = RequestFactory().post("/api/admin/orders/1/refund/")
+        request = RequestFactory().post("/api/v1/admin/orders/1/refund/")
         request.user = self.finance
         return request
 
@@ -2157,7 +2157,7 @@ class RefundAdminSurfaceTests(RefundTestBase):
 class PartiallyRefundedShipmentTests(RefundTestBase):
     """A partially-refunded order stays shippable: the shipped precondition admits captured and partially_refunded payment, so a refund cannot strand a paid order."""
 
-    FULFIL_PATH = "/api/admin/orders/{order_id}/fulfill/"
+    FULFIL_PATH = "/api/v1/admin/orders/{order_id}/fulfill/"
 
     def partially_refunded_order(self):
         order = self.captured_order()

@@ -120,10 +120,10 @@ class CartVariantRaceTests(TransactionTestCase):
             results = self._race(
                 [
                     lambda client, item_b=item_b, payload=payload: client.patch(
-                        f"/api/cart/{item_b.id}/", payload, format="json"
+                        f"/api/v1/store/cart/{item_b.id}/", payload, format="json"
                     ),
                     lambda client, item_c=item_c, payload=payload: client.patch(
-                        f"/api/cart/{item_c.id}/", payload, format="json"
+                        f"/api/v1/store/cart/{item_c.id}/", payload, format="json"
                     ),
                 ]
             )
@@ -146,12 +146,12 @@ class CartVariantRaceTests(TransactionTestCase):
             results = self._race(
                 [
                     lambda client, item_b=item_b: client.patch(
-                        f"/api/cart/{item_b.id}/",
+                        f"/api/v1/store/cart/{item_b.id}/",
                         {"quantity": 4, "variant_id": self.variant_a.id},
                         format="json",
                     ),
                     lambda client: client.post(
-                        "/api/cart/",
+                        "/api/v1/store/cart/",
                         {
                             "product_id": self.product.id,
                             "variant_id": self.variant_a.id,
@@ -182,7 +182,7 @@ class CartVariantRaceTests(TransactionTestCase):
             results = self._race(
                 [
                     lambda client: client.post(
-                        "/api/cart/",
+                        "/api/v1/store/cart/",
                         {
                             "product_id": self.product.id,
                             "variant_id": self.variant_a.id,
@@ -191,7 +191,7 @@ class CartVariantRaceTests(TransactionTestCase):
                         format="json",
                     ),
                     lambda client: client.post(
-                        "/api/cart/",
+                        "/api/v1/store/cart/",
                         {
                             "product_id": self.product.id,
                             "variant_id": self.variant_b.id,
@@ -223,10 +223,10 @@ class CartVariantRaceTests(TransactionTestCase):
             results = self._race(
                 [
                     lambda client, payload=payload: client.post(
-                        "/api/cart/", payload, format="json"
+                        "/api/v1/store/cart/", payload, format="json"
                     ),
                     lambda client, payload=payload: client.post(
-                        "/api/cart/", payload, format="json"
+                        "/api/v1/store/cart/", payload, format="json"
                     ),
                 ]
             )
@@ -246,10 +246,10 @@ class CartVariantRaceTests(TransactionTestCase):
             results = self._race(
                 [
                     lambda client, payload=payload: client.post(
-                        "/api/cart/", payload, format="json"
+                        "/api/v1/store/cart/", payload, format="json"
                     ),
                     lambda client, payload=payload: client.post(
-                        "/api/cart/", payload, format="json"
+                        "/api/v1/store/cart/", payload, format="json"
                     ),
                 ]
             )
@@ -286,7 +286,7 @@ class CartVariantRaceTests(TransactionTestCase):
                 client.force_authenticate(user=self.user)
                 try:
                     response = client.post(
-                        "/api/cart/",
+                        "/api/v1/store/cart/",
                         {
                             "product_id": self.product.id,
                             "variant_id": self.variant_a.id,
@@ -350,7 +350,7 @@ class CartVariantRaceTests(TransactionTestCase):
                 client.force_authenticate(user=self.user)
                 with patch.object(cart_views, "_cart_available", slow_available):
                     response = client.post(
-                        "/api/cart/",
+                        "/api/v1/store/cart/",
                         {
                             "product_id": self.product.id,
                             "variant_id": self.variant_a.id,
@@ -368,7 +368,7 @@ class CartVariantRaceTests(TransactionTestCase):
         client = APIClient()
         client.force_authenticate(user=self.user)
         patch_response = client.patch(
-            f"/api/cart/{legacy.id}/", {"quantity": 5}, format="json"
+            f"/api/v1/store/cart/{legacy.id}/", {"quantity": 5}, format="json"
         )
         thread.join(timeout=30)
         close_old_connections()
@@ -389,13 +389,13 @@ class CartVariantRaceTests(TransactionTestCase):
             results = self._race(
                 [
                     lambda client, payload=payload: client.post(
-                        "/api/cart/", payload, format="json"
+                        "/api/v1/store/cart/", payload, format="json"
                     ),
                     lambda client, payload=payload: client.post(
-                        "/api/cart/", payload, format="json"
+                        "/api/v1/store/cart/", payload, format="json"
                     ),
                     lambda client, payload=payload: client.post(
-                        "/api/cart/", payload, format="json"
+                        "/api/v1/store/cart/", payload, format="json"
                     ),
                 ]
             )
@@ -417,13 +417,13 @@ class CartVariantRaceTests(TransactionTestCase):
             results = self._race(
                 [
                     lambda client, payload=payload: client.post(
-                        "/api/cart/", payload, format="json"
+                        "/api/v1/store/cart/", payload, format="json"
                     ),
                     lambda client, payload=payload: client.post(
-                        "/api/cart/", payload, format="json"
+                        "/api/v1/store/cart/", payload, format="json"
                     ),
                     lambda client, payload=payload: client.post(
-                        "/api/cart/", payload, format="json"
+                        "/api/v1/store/cart/", payload, format="json"
                     ),
                 ]
             )
@@ -472,7 +472,7 @@ class CartVariantRaceTests(TransactionTestCase):
                     client.force_authenticate(user=self.user)
                     with patch.object(cart_views, "_cart_available", slow_available):
                         response = client.post(
-                            "/api/cart/",
+                            "/api/v1/store/cart/",
                             {
                                 "product_id": self.product.id,
                                 "variant_id": self.variant_a.id,
@@ -490,7 +490,7 @@ class CartVariantRaceTests(TransactionTestCase):
             client = APIClient()
             client.force_authenticate(user=self.user)
             patch_response = client.patch(
-                f"/api/cart/{item.id}/",
+                f"/api/v1/store/cart/{item.id}/",
                 {"quantity": 1, "variant_id": self.variant_b.id},
                 format="json",
             )

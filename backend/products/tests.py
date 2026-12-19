@@ -74,7 +74,9 @@ class ProductListFilterTests(ApiTestCase):
     def _list_all(self, params=None):
         results, page = [], 1
         while True:
-            res = self.client.get("/api/products/", {**(params or {}), "page": page})
+            res = self.client.get(
+                "/api/v1/store/products/", {**(params or {}), "page": page}
+            )
             self.assertEqual(res.status_code, 200, res.data)
             results.extend(res.data["results"])
             if not res.data["next_page"]:
@@ -95,13 +97,15 @@ class ProductListFilterTests(ApiTestCase):
                 )
 
     def test_search_without_match_returns_empty_page(self):
-        res = self.client.get("/api/products/", {"search": "zzz-nothing-like-this"})
+        res = self.client.get(
+            "/api/v1/store/products/", {"search": "zzz-nothing-like-this"}
+        )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["count"], 0)
         self.assertEqual(res.data["results"], [])
 
     def test_category_filter_is_case_insensitive(self):
-        res = self.client.get("/api/products/", {"category": "FLORAL"})
+        res = self.client.get("/api/v1/store/products/", {"category": "FLORAL"})
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(
             {row["id"] for row in res.data["results"]},
@@ -110,28 +114,28 @@ class ProductListFilterTests(ApiTestCase):
 
     def test_price_filters_combine_with_category(self):
         res = self.client.get(
-            "/api/products/",
+            "/api/v1/store/products/",
             {"category": "floral", "min_price": "150", "max_price": "250"},
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["count"], 0)
 
-        res = self.client.get("/api/products/", {"min_price": "150"})
+        res = self.client.get("/api/v1/store/products/", {"min_price": "150"})
         self.assertEqual(res.data["count"], 2)
-        res = self.client.get("/api/products/", {"max_price": "250"})
+        res = self.client.get("/api/v1/store/products/", {"max_price": "250"})
         self.assertEqual(res.data["count"], 2)
         res = self.client.get(
-            "/api/products/", {"min_price": "150", "max_price": "250"}
+            "/api/v1/store/products/", {"min_price": "150", "max_price": "250"}
         )
         self.assertEqual({row["id"] for row in res.data["results"]}, {self.p_oud.id})
 
     def test_zero_price_bounds_are_applied_not_ignored(self):
         """0 is a real bound: Decimal("0") is falsy, so a truthiness test would silently drop it and a zero ceiling would return every product."""
-        res = self.client.get("/api/products/", {"min_price": "0"})
+        res = self.client.get("/api/v1/store/products/", {"min_price": "0"})
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["count"], 3)
 
-        res = self.client.get("/api/products/", {"max_price": "0"})
+        res = self.client.get("/api/v1/store/products/", {"max_price": "0"})
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["count"], 0)
         self.assertEqual(res.data["results"], [])
@@ -143,7 +147,7 @@ class ProductListFilterTests(ApiTestCase):
             {"min_price": "abc", "max_price": "5"},
         ):
             with self.subTest(params=params):
-                res = self.client.get("/api/products/", params)
+                res = self.client.get("/api/v1/store/products/", params)
                 self.assertEqual(res.status_code, 400, res.data)
                 self.assertEqual(
                     res.data["error"], "Price filters must be valid numbers"
@@ -151,15 +155,21 @@ class ProductListFilterTests(ApiTestCase):
 
     @override_settings(PRODUCTS_PAGE_SIZE=2)
     def test_ordering_by_price_and_name(self):
-        res = self.client.get("/api/products/", {"ordering": "-price", "page": 1})
-        res2 = self.client.get("/api/products/", {"ordering": "-price", "page": 2})
+        res = self.client.get(
+            "/api/v1/store/products/", {"ordering": "-price", "page": 1}
+        )
+        res2 = self.client.get(
+            "/api/v1/store/products/", {"ordering": "-price", "page": 2}
+        )
         self.assertEqual(
             [row["id"] for row in res.data["results"] + res2.data["results"]],
             [self.p_jasmine.id, self.p_oud.id, self.p_rose.id],
         )
 
-        res = self.client.get("/api/products/", {"ordering": "price"})
-        res2 = self.client.get("/api/products/", {"ordering": "price", "page": 2})
+        res = self.client.get("/api/v1/store/products/", {"ordering": "price"})
+        res2 = self.client.get(
+            "/api/v1/store/products/", {"ordering": "price", "page": 2}
+        )
         self.assertEqual(
             [row["id"] for row in res.data["results"] + res2.data["results"]],
             [self.p_rose.id, self.p_oud.id, self.p_jasmine.id],
@@ -180,13 +190,13 @@ class ProductListFilterTests(ApiTestCase):
             "stock",
         ):
             with self.subTest(ordering=ordering):
-                res = self.client.get("/api/products/", {"ordering": ordering})
+                res = self.client.get("/api/v1/store/products/", {"ordering": ordering})
                 self.assertEqual(res.status_code, 200, res.data)
                 self.assertEqual(res.data["count"], 3)
 
     @override_settings(PRODUCTS_PAGE_SIZE=2)
     def test_pagination_envelope_shape(self):
-        res = self.client.get("/api/products/")
+        res = self.client.get("/api/v1/store/products/")
         self.assertEqual(res.status_code, 200, res.data)
         for key in (
             "count",
@@ -204,30 +214,30 @@ class ProductListFilterTests(ApiTestCase):
         self.assertFalse(res.data["previous_page"])
         self.assertEqual(len(res.data["results"]), 2)
 
-        res = self.client.get("/api/products/", {"page": 2})
+        res = self.client.get("/api/v1/store/products/", {"page": 2})
         self.assertEqual(res.data["current_page"], 2)
         self.assertFalse(res.data["next_page"])
         self.assertTrue(res.data["previous_page"])
         self.assertEqual(len(res.data["results"]), 1)
 
     def test_page_size_is_env_driven(self):
-        res = self.client.get("/api/products/")
+        res = self.client.get("/api/v1/store/products/")
         self.assertEqual(res.data["count"], 3)
         expected_pages = math.ceil(3 / settings.PRODUCTS_PAGE_SIZE)
         self.assertEqual(res.data["total_pages"], expected_pages)
 
         with override_settings(PRODUCTS_PAGE_SIZE=1):
-            res = self.client.get("/api/products/")
+            res = self.client.get("/api/v1/store/products/")
             self.assertEqual(res.data["total_pages"], 3)
             self.assertEqual(len(res.data["results"]), 1)
 
     @override_settings(PRODUCTS_PAGE_SIZE=2)
     def test_out_of_range_and_non_integer_pages_clamped(self):
-        res = self.client.get("/api/products/", {"page": 999})
+        res = self.client.get("/api/v1/store/products/", {"page": 999})
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["current_page"], 2)
 
-        res = self.client.get("/api/products/", {"page": "abc"})
+        res = self.client.get("/api/v1/store/products/", {"page": "abc"})
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["current_page"], 1)
 
@@ -238,7 +248,7 @@ class ProductListFilterTests(ApiTestCase):
         Product.objects.update(
             created_at=fixed
         )  # identical timestamps -> id must break ties
-        res = self.client.get("/api/products/")
+        res = self.client.get("/api/v1/store/products/")
         self.assertEqual(
             [row["id"] for row in res.data["results"]],
             sorted([row["id"] for row in res.data["results"]], reverse=True),
@@ -267,7 +277,7 @@ class CatalogueExplicitOrderingTieTests(ApiTestCase):
             params = {"page": page}
             if ordering is not None:
                 params["ordering"] = ordering
-            res = self.client.get("/api/products/", params)
+            res = self.client.get("/api/v1/store/products/", params)
             self.assertEqual(res.status_code, 200, res.data)
             ids.extend(row["id"] for row in res.data["results"])
             if not res.data["next_page"]:
@@ -491,7 +501,7 @@ class ProductWritePermissionTests(ApiTestCase):
             if client_name == "customer":
                 self.api_login("customer", client=client)
             res = getattr(client, method.lower())(
-                f"/api/products/{self.product.slug}/", payload, format="json"
+                f"/api/v1/store/products/{self.product.slug}/", payload, format="json"
             )
             self.assertEqual(res.status_code, 403, (client_name, res.status_code))
             self.assertEqual(res.data["error"], "Administrator access is required.")
@@ -506,17 +516,19 @@ class ProductWritePermissionTests(ApiTestCase):
             "stock": 1,
             "category": "Floral",
         }
-        res = self.fresh_client().post("/api/products/", payload, format="json")
+        res = self.fresh_client().post(
+            "/api/v1/store/products/", payload, format="json"
+        )
         self.assertEqual(res.status_code, 403)
 
         client = self.fresh_client()
         self.api_login("customer", client=client)
-        res = client.post("/api/products/", payload, format="json")
+        res = client.post("/api/v1/store/products/", payload, format="json")
         self.assertEqual(res.status_code, 403)
 
         client = self.fresh_client()
         self.api_login("staff", client=client)
-        res = client.post("/api/products/", payload, format="json")
+        res = client.post("/api/v1/store/products/", payload, format="json")
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(res.data["slug"], "new-cartwright")
 
@@ -532,7 +544,9 @@ class ProductWritePermissionTests(ApiTestCase):
         self._forbidden_for_anon_and_customer("PUT", payload)
         client = self.fresh_client()
         self.api_login("staff", client=client)
-        res = client.put(f"/api/products/{self.product.slug}/", payload, format="json")
+        res = client.put(
+            f"/api/v1/store/products/{self.product.slug}/", payload, format="json"
+        )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["price"], "111.00")
 
@@ -541,7 +555,9 @@ class ProductWritePermissionTests(ApiTestCase):
         client = self.fresh_client()
         self.api_login("staff", client=client)
         res = client.patch(
-            f"/api/products/{self.product.slug}/", {"price": "111.00"}, format="json"
+            f"/api/v1/store/products/{self.product.slug}/",
+            {"price": "111.00"},
+            format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.product.refresh_from_db()
@@ -554,19 +570,21 @@ class ProductWritePermissionTests(ApiTestCase):
         self._forbidden_for_anon_and_customer("DELETE")
         client = self.fresh_client()
         self.api_login("staff", client=client)
-        res = client.delete(f"/api/products/{self.product.slug}/")
+        res = client.delete(f"/api/v1/store/products/{self.product.slug}/")
         self.assertEqual(res.status_code, 204)
-        res = client.get(f"/api/products/{self.product.slug}/")
+        res = client.get(f"/api/v1/store/products/{self.product.slug}/")
         self.assertEqual(res.status_code, 404)
 
     def test_staff_invalid_payload_rejected_400(self):
         client = self.fresh_client()
         self.api_login("staff", client=client)
-        res = client.post("/api/products/", {"name": ""}, format="json")
+        res = client.post("/api/v1/store/products/", {"name": ""}, format="json")
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("name", res.data["details"])
         res = client.post(
-            "/api/products/", {"name": "X", "price": "not-a-number"}, format="json"
+            "/api/v1/store/products/",
+            {"name": "X", "price": "not-a-number"},
+            format="json",
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("price", res.data["details"])
@@ -575,12 +593,14 @@ class ProductWritePermissionTests(ApiTestCase):
         client = self.fresh_client()
         self.api_login("staff", client=client)
         res = client.put(
-            f"/api/products/{self.product.slug}/", {"name": ""}, format="json"
+            f"/api/v1/store/products/{self.product.slug}/", {"name": ""}, format="json"
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("name", res.data["details"])
         res = client.patch(
-            f"/api/products/{self.product.slug}/", {"price": "nope"}, format="json"
+            f"/api/v1/store/products/{self.product.slug}/",
+            {"price": "nope"},
+            format="json",
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("price", res.data["details"])
@@ -605,7 +625,7 @@ class ProductPricePatchAmbiguityTests(ApiTestCase):
         product = self.make_product(name="Ambiguous Rose", price="30.00", stock=10)
         self.make_variant(product=product, name="Second", price="20.00", stock=5)
         res = self.client.patch(
-            f"/api/products/{product.slug}/",
+            f"/api/v1/store/products/{product.slug}/",
             {"name": "Should Not Apply", "price": "111.00"},
             format="json",
         )
@@ -623,7 +643,7 @@ class ProductPricePatchAmbiguityTests(ApiTestCase):
         product = self.make_product(name="Retired Rose", price="30.00", stock=10)
         self.update_variants(product, is_active=False)
         res = self.client.patch(
-            f"/api/products/{product.slug}/",
+            f"/api/v1/store/products/{product.slug}/",
             {"name": "Should Not Apply", "price": "111.00"},
             format="json",
         )
@@ -644,7 +664,9 @@ class ProductPricePatchAmbiguityTests(ApiTestCase):
             is_active=False,
         )
         res = self.client.patch(
-            f"/api/products/{product.slug}/", {"price": "111.00"}, format="json"
+            f"/api/v1/store/products/{product.slug}/",
+            {"price": "111.00"},
+            format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["price"], "111.00")
@@ -661,7 +683,7 @@ class ProductPricePatchAmbiguityTests(ApiTestCase):
         product = self.make_product(name="Both Rose", price="30.00", stock=10)
         self.make_variant(product=product, name="Second", price="20.00", stock=5)
         res = self.client.patch(
-            f"/api/products/{product.slug}/",
+            f"/api/v1/store/products/{product.slug}/",
             {
                 "price": "111.00",
                 "variants": [
@@ -683,7 +705,7 @@ class ProductPricePatchAmbiguityTests(ApiTestCase):
         product = self.make_product(name="Multi Rose", price="30.00", stock=10)
         self.make_variant(product=product, name="Second", price="20.00", stock=5)
         res = self.client.patch(
-            f"/api/products/{product.slug}/",
+            f"/api/v1/store/products/{product.slug}/",
             {"description": "Edited without a price."},
             format="json",
         )
@@ -700,13 +722,13 @@ class ProductPricePatchAmbiguityTests(ApiTestCase):
 @tag("products")
 class ProductDetailTests(ApiTestCase):
     def test_unknown_slug_returns_404(self):
-        res = self.client.get("/api/products/does-not-exist/")
+        res = self.client.get("/api/v1/store/products/does-not-exist/")
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Product not found")
 
     def test_detail_returns_public_representation(self):
         product = self.make_product(name="Rose Water", price="499.99")
-        res = self.client.get(f"/api/products/{product.slug}/")
+        res = self.client.get(f"/api/v1/store/products/{product.slug}/")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["name"], "Rose Water")
         self.assertEqual(res.data["price"], "499.99")
@@ -714,7 +736,7 @@ class ProductDetailTests(ApiTestCase):
 
     def test_serializer_field_set_is_pinned(self):
         product = self.make_product()
-        res = self.client.get(f"/api/products/{product.slug}/")
+        res = self.client.get(f"/api/v1/store/products/{product.slug}/")
         self.assertEqual(
             set(res.data.keys()),
             {
@@ -803,7 +825,7 @@ class AdjustStockTests(ApiTestCase):
 
 @tag("products")
 class InventoryAdjustApiTests(ApiTestCase):
-    URL = "/api/products/inventory/adjustments/"
+    URL = "/api/v1/store/products/inventory/adjustments/"
 
     def setUp(self):
         self.product = Product.objects.create(
@@ -945,7 +967,7 @@ class InventoryAdjustApiTests(ApiTestCase):
 
     ADMIN_URLS = (
         "/api/v1/admin/inventory/adjustments/",
-        "/api/admin/inventory/adjustments/",
+        "/api/v1/admin/inventory/adjustments/",
     )
 
     def test_admin_family_paths_reach_the_one_adjustment_view(self):
@@ -1240,7 +1262,7 @@ class ProductFreeShippingFlagTests(ApiTestCase):
         self.assertIs(self.product.free_shipping, True)
 
     def test_public_product_payload_does_not_expose_the_flag(self):
-        res = self.client.get(f"/api/products/{self.product.slug}/")
+        res = self.client.get(f"/api/v1/store/products/{self.product.slug}/")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertNotIn("free_shipping", res.data)
         self.assertNotIn("free_shipping", ProductSerializer.Meta.fields)
@@ -1323,7 +1345,9 @@ class IsAdminUserOrReadOnlyUnitTests(ApiTestCase):
         self.customer = self.make_user("customer")
 
     def _request(self, method, user):
-        request = Request(APIRequestFactory().generic(method, "/api/products/"))
+        request = Request(
+            APIRequestFactory().generic(method, "/api/v1/store/products/")
+        )
         request.user = user
         return request
 
@@ -1358,19 +1382,20 @@ class ProductPermissionClassesApiTests(ApiTestCase):
 
     def test_read_methods_stay_public_for_anonymous(self):
         client = self.fresh_client()
-        self.assertEqual(client.get("/api/products/").status_code, 200)
+        self.assertEqual(client.get("/api/v1/store/products/").status_code, 200)
         self.assertEqual(
-            client.get(f"/api/products/{self.product.slug}/").status_code, 200
+            client.get(f"/api/v1/store/products/{self.product.slug}/").status_code, 200
         )
         # OPTIONS is a SAFE_METHOD too; HEAD is not routed by the FBV (405 before and after), so it is
         # not asserted here.
         self.assertEqual(
-            client.options(f"/api/products/{self.product.slug}/").status_code, 200
+            client.options(f"/api/v1/store/products/{self.product.slug}/").status_code,
+            200,
         )
 
     def test_anonymous_write_on_unknown_slug_is_403_not_404(self):
         res = self.fresh_client().put(
-            "/api/products/no-such-slug/", {"price": "1.00"}, format="json"
+            "/api/v1/store/products/no-such-slug/", {"price": "1.00"}, format="json"
         )
         self.assertEqual(res.status_code, 403, res.data)
         self.assertEqual(res.data["error"], "Administrator access is required.")
@@ -1379,7 +1404,7 @@ class ProductPermissionClassesApiTests(ApiTestCase):
         client = self.fresh_client()
         self.api_login("staff", client=client)
         res = client.patch(
-            f"/api/products/{self.product.slug}/",
+            f"/api/v1/store/products/{self.product.slug}/",
             {"description": "Staff-edited description."},
             format="json",
         )
@@ -1428,11 +1453,13 @@ class ProductCapabilityGateRoleTests(ApiTestCase):
 
     def test_anonymous_reads_public_writes_legacy_403(self):
         client = self.fresh_client()
-        self.assertEqual(client.get("/api/products/").status_code, 200)
+        self.assertEqual(client.get("/api/v1/store/products/").status_code, 200)
         self.assertEqual(
-            client.get(f"/api/products/{self.product.slug}/").status_code, 200
+            client.get(f"/api/v1/store/products/{self.product.slug}/").status_code, 200
         )
-        res = client.post("/api/products/", self._write_payload("Sneak"), format="json")
+        res = client.post(
+            "/api/v1/store/products/", self._write_payload("Sneak"), format="json"
+        )
         self.assertEqual(res.status_code, 403, res.data)
         self.assertEqual(res.data["error"], "Administrator access is required.")
         self.assertFalse(Product.objects.filter(name="Sneak").exists())
@@ -1440,7 +1467,9 @@ class ProductCapabilityGateRoleTests(ApiTestCase):
     def test_customer_write_is_denied(self):
         client = self._writer_client(self.customer)
         res = client.patch(
-            f"/api/products/{self.product.slug}/", {"price": "2.00"}, format="json"
+            f"/api/v1/store/products/{self.product.slug}/",
+            {"price": "2.00"},
+            format="json",
         )
         self.assertEqual(res.status_code, 403, res.data)
         self.assertEqual(res.data["error"], "Administrator access is required.")
@@ -1448,7 +1477,7 @@ class ProductCapabilityGateRoleTests(ApiTestCase):
     def test_roleless_staff_write_is_denied(self):
         client = self._writer_client(self.roleless_staff)
         res = client.post(
-            "/api/products/", self._write_payload("Blocked"), format="json"
+            "/api/v1/store/products/", self._write_payload("Blocked"), format="json"
         )
         self.assertEqual(res.status_code, 403, res.data)
         self.assertFalse(Product.objects.filter(name="Blocked").exists())
@@ -1458,7 +1487,7 @@ class ProductCapabilityGateRoleTests(ApiTestCase):
             with self.subTest(role=role):
                 client = self._writer_client(user)
                 res = client.post(
-                    "/api/products/",
+                    "/api/v1/store/products/",
                     self._write_payload("Role Gate Rose"),
                     format="json",
                 )
@@ -1474,24 +1503,26 @@ class ProductCapabilityGateRoleTests(ApiTestCase):
     def test_catalogue_role_full_write_lifecycle_on_detail(self):
         client = self._writer_client(self.role_users[ROLE_CATALOGUE])
         res = client.patch(
-            f"/api/products/{self.product.slug}/",
+            f"/api/v1/store/products/{self.product.slug}/",
             {"description": "Catalogue-edited."},
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.product.refresh_from_db()
         self.assertEqual(self.product.description, "Catalogue-edited.")
-        res = client.delete(f"/api/products/{self.product.slug}/")
+        res = client.delete(f"/api/v1/store/products/{self.product.slug}/")
         self.assertEqual(res.status_code, 204)
         self.assertFalse(Product.objects.filter(pk=self.product.pk).exists())
 
     def test_non_granting_role_cannot_edit_or_delete(self):
         client = self._writer_client(self.role_users[ROLE_SUPPORT])
         res = client.patch(
-            f"/api/products/{self.product.slug}/", {"price": "2.00"}, format="json"
+            f"/api/v1/store/products/{self.product.slug}/",
+            {"price": "2.00"},
+            format="json",
         )
         self.assertEqual(res.status_code, 403, res.data)
-        res = client.delete(f"/api/products/{self.product.slug}/")
+        res = client.delete(f"/api/v1/store/products/{self.product.slug}/")
         self.assertEqual(res.status_code, 403, res.data)
         self.assertTrue(Product.objects.filter(pk=self.product.pk).exists())
 
@@ -1540,7 +1571,7 @@ class ProductVariantDerivedReadTests(ApiTestCase):
         self.api_login("staff")
 
         res = self.client.post(
-            "/api/products/",
+            "/api/v1/store/products/",
             {
                 "name": "Legacy Rose",
                 "description": "d",
@@ -1588,7 +1619,7 @@ class ProductVariantDerivedReadTests(ApiTestCase):
         # Variant writes are the live path and still work.
         variant.stock = 2
         variant.save(update_fields=["stock"])
-        res = self.client.get(f"/api/products/{product.slug}/")
+        res = self.client.get(f"/api/v1/store/products/{product.slug}/")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data.get("price"), "10.00")
         self.assertEqual(res.data.get("stock"), 2)
@@ -1610,7 +1641,7 @@ class ProductVariantDerivedReadTests(ApiTestCase):
         second.refresh_from_db()
         self.assertEqual(second.stock, 2)
 
-        res = self.client.get(f"/api/products/{product.slug}/")
+        res = self.client.get(f"/api/v1/store/products/{product.slug}/")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data.get("price"), "10.00")
         self.assertEqual(res.data.get("stock"), 12)
@@ -1627,7 +1658,9 @@ class ProductStockEditLedgerGuardTests(ApiTestCase):
 
     def test_patch_with_stock_is_ignored_and_writes_no_movement(self):
         res = self.client.patch(
-            f"/api/products/{self.product.slug}/", {"stock": 999}, format="json"
+            f"/api/v1/store/products/{self.product.slug}/",
+            {"stock": 999},
+            format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.product.refresh_from_db()
@@ -1636,7 +1669,7 @@ class ProductStockEditLedgerGuardTests(ApiTestCase):
 
     def test_put_with_stock_is_ignored_and_writes_no_movement(self):
         res = self.client.put(
-            f"/api/products/{self.product.slug}/",
+            f"/api/v1/store/products/{self.product.slug}/",
             {
                 "name": "Rose Water",
                 "description": "desc",
@@ -1654,7 +1687,9 @@ class ProductStockEditLedgerGuardTests(ApiTestCase):
 
     def test_update_response_still_reports_stock(self):
         res = self.client.patch(
-            f"/api/products/{self.product.slug}/", {"stock": 999}, format="json"
+            f"/api/v1/store/products/{self.product.slug}/",
+            {"stock": 999},
+            format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["stock"], 10)
@@ -1662,7 +1697,7 @@ class ProductStockEditLedgerGuardTests(ApiTestCase):
     def test_create_still_sets_opening_stock_without_movement(self):
         """Creation is exempt: the requested stock is the opening balance, not an edit, so no movement row is expected."""
         res = self.client.post(
-            "/api/products/",
+            "/api/v1/store/products/",
             {
                 "name": "Opening Balance",
                 "description": "desc",
@@ -1681,7 +1716,9 @@ class ProductStockEditLedgerGuardTests(ApiTestCase):
 
     def test_adjust_stock_remains_the_sanctioned_edit_path(self):
         res = self.client.patch(
-            f"/api/products/{self.product.slug}/", {"stock": 999}, format="json"
+            f"/api/v1/store/products/{self.product.slug}/",
+            {"stock": 999},
+            format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.product.adjust_stock(
@@ -1994,7 +2031,7 @@ class ImageUploadSizeCapTests(ApiTestCase):
             "category": "Floral",
             "image": self._png(settings.MAX_UPLOAD_MB * 1024 * 1024 + 1),
         }
-        res = self.client.post("/api/products/", payload, format="multipart")
+        res = self.client.post("/api/v1/store/products/", payload, format="multipart")
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("image", res.data["details"])
         self.assertIn("maximum upload size", res.data["details"]["image"][0])
@@ -2012,7 +2049,7 @@ class ImageUploadSizeCapTests(ApiTestCase):
             # `>` (not `>=`) admits it.
             "image": self._png(settings.MAX_UPLOAD_MB * 1024 * 1024 - len(TINY_PNG)),
         }
-        res = self.client.post("/api/products/", payload, format="multipart")
+        res = self.client.post("/api/v1/store/products/", payload, format="multipart")
         self.assertEqual(res.status_code, 201, res.data)
         self.assertTrue(Product.objects.filter(name="Exactly At Cap").exists())
 
@@ -2025,7 +2062,7 @@ class ImageUploadSizeCapTests(ApiTestCase):
             "stock": 1,
             "category": "Floral",
         }
-        res = self.client.post("/api/products/", payload, format="multipart")
+        res = self.client.post("/api/v1/store/products/", payload, format="multipart")
         self.assertEqual(res.status_code, 201, res.data)
 
     def test_validator_passes_through_empty_values(self):
@@ -2045,7 +2082,9 @@ class ImageUploadSizeCapTests(ApiTestCase):
                 "category": "Floral",
                 "image": self._png(1024 * 1024 + 1),
             }
-            res = self.client.post("/api/products/", payload, format="multipart")
+            res = self.client.post(
+                "/api/v1/store/products/", payload, format="multipart"
+            )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("1 MB", res.data["details"]["image"][0])
 

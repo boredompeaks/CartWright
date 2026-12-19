@@ -189,7 +189,7 @@ class PaymentVerifyTrustTests(OrderTestBase):
         self.assertEqual(order.total_amount, Decimal("1000.00"))
         self.assertEqual(order.currency, "INR")
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(
@@ -206,7 +206,9 @@ class PaymentVerifyTrustTests(OrderTestBase):
         return order, payload
 
     def _verify(self, payload):
-        return self.client.post("/api/orders/payment/verify/", payload, format="json")
+        return self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
     def _assert_no_sale(self, order, payment_status="pending"):
         order.refresh_from_db()
@@ -434,7 +436,9 @@ class ConcurrentPaymentVerifyTrustTests(TransactionTestCase):
         client = APIClient()
         client.force_authenticate(user=buyer)
         try:
-            res = client.post("/api/orders/payment/verify/", payload, format="json")
+            res = client.post(
+                "/api/v1/store/orders/payment/verify/", payload, format="json"
+            )
             results[key] = res.status_code
         except Exception as exc:  # noqa: BLE001 -- asserted below with repr
             errors[key] = repr(exc)

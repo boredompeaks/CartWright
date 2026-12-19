@@ -45,7 +45,7 @@ class GuestPaymentTestBase(ApiTestCase):
         client = self.fresh_client()
         self.seed_session_cart([(self.product, quantity)], client=client)
         res = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email=email),
             format="json",
             HTTP_IDEMPOTENCY_KEY=f"guest-payment-{uuid4().hex[:12]}",
@@ -59,7 +59,7 @@ class GuestPaymentTestBase(ApiTestCase):
 
     def intent(self, client, order, token):
         return client.post(
-            "/api/orders/payment/",
+            "/api/v1/store/orders/payment/",
             {"order_id": order.id},
             format="json",
             **self.token_header(token),
@@ -74,7 +74,7 @@ class GuestPaymentTestBase(ApiTestCase):
         }
         payload.update(overrides)
         return client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             payload,
             format="json",
             **self.token_header(token),
@@ -118,10 +118,10 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
         client, order, _token = self.make_guest_order()
 
         intent = client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         verify = client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": "order_NOTOKEN",
@@ -131,7 +131,7 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
             format="json",
         )
         unknown = client.post(
-            "/api/orders/payment/", {"order_id": 999999}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": 999999}, format="json"
         )
 
         self.check_uniform_miss(intent)
@@ -225,12 +225,12 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
         order = Order.objects.get(id=res.data["id"])
 
         intent = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(intent.status_code, 200, intent.data)
         order.refresh_from_db()
         verify = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": order.razorpay_order_id,
@@ -261,10 +261,10 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
         self.api_login("buyer")
 
         account_intent = self.client.post(
-            "/api/orders/payment/", {"order_id": guest_order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": guest_order.id}, format="json"
         )
         account_verify = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": guest_order.id,
                 "razorpay_order_id": "order_NOTYOURS",
@@ -285,12 +285,12 @@ class GuestPaymentAuthorizationTests(GuestPaymentTestBase):
 
         # The guest read path answers by the same rule.
         read = guest_client.get(
-            f"/api/orders/guest/{guest_order.order_number}/",
+            f"/api/v1/store/orders/guest/{guest_order.order_number}/",
             **self.token_header(token),
         )
         self.assertEqual(read.status_code, 200, read.data)
         wrong_number = guest_client.get(
-            "/api/orders/guest/ORD-1999-999999/", **self.token_header(token)
+            "/api/v1/store/orders/guest/ORD-1999-999999/", **self.token_header(token)
         )
         self.check_uniform_miss(wrong_number)
 
@@ -394,7 +394,7 @@ class GuestPaymentTokenBoundaryTests(GuestPaymentTestBase):
         order.refresh_from_db()
 
         verify = client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": order.razorpay_order_id,
@@ -414,13 +414,13 @@ class GuestPaymentTokenBoundaryTests(GuestPaymentTestBase):
         client, _order, token = self.make_guest_order()
 
         intent = client.post(
-            "/api/orders/payment/",
+            "/api/v1/store/orders/payment/",
             {"order_id": 999999},
             format="json",
             **self.token_header(token),
         )
         verify = client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": 999999,
                 "razorpay_order_id": "order_UNKNOWN",
@@ -441,13 +441,13 @@ class GuestPaymentTokenBoundaryTests(GuestPaymentTestBase):
         client, _order, token = self.make_guest_order()
 
         intent = client.post(
-            "/api/orders/payment/",
+            "/api/v1/store/orders/payment/",
             {"order_id": "not-an-order-id"},
             format="json",
             **self.token_header(token),
         )
         verify = client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": "not-an-order-id",
                 "razorpay_order_id": "order_NAN",
@@ -467,7 +467,7 @@ class GuestPaymentTokenBoundaryTests(GuestPaymentTestBase):
         client, order, _token = self.make_guest_order()
 
         intent = client.post(
-            "/api/orders/payment/",
+            "/api/v1/store/orders/payment/",
             {"order_id": order.id},
             format="json",
             **self.token_header("   "),
@@ -499,7 +499,7 @@ class GuestPaymentTokenBoundaryTests(GuestPaymentTestBase):
         probe = self.fresh_client()
 
         intent = probe.post(
-            "/api/orders/payment/",
+            "/api/v1/store/orders/payment/",
             {"order_id": account_order.id},
             format="json",
             **self.token_header("g" * 43),
@@ -592,11 +592,11 @@ class GuestPaymentThrottleTests(GuestPaymentTestBase):
         with mock.patch.object(SimpleRateThrottle, "THROTTLE_RATES", rates):
             cache.clear()
             first = self.client.post(
-                "/api/orders/payment/", {"order_id": order.id}, format="json"
+                "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
             )
             order.refresh_from_db()
             second = self.client.post(
-                "/api/orders/payment/",
+                "/api/v1/store/orders/payment/",
                 {"order_id": order.id},
                 format="json",
             )

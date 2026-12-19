@@ -53,7 +53,7 @@ class AuthenticatedVerifyThrottleTests(OrderTestBase):
         client_mock = self.razorpay_mock(order_id="order_AUTHTHROTTLE")
         order = self.create_order()
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
@@ -83,24 +83,24 @@ class AuthenticatedVerifyThrottleTests(OrderTestBase):
             # as the guest scopes count it: 400 first, then the account's
             # single-token budget is gone.
             first = self.client.post(
-                "/api/orders/payment/verify/",
+                "/api/v1/store/orders/payment/verify/",
                 self._verify_payload(order),
                 format="json",
             )
             blocked = self.client.post(
-                "/api/orders/payment/verify/",
+                "/api/v1/store/orders/payment/verify/",
                 self._verify_payload(order, payment_id="pay_SECOND"),
                 format="json",
             )
             # Another account on the same IP has its own budget...
             other_first = other_client.post(
-                "/api/orders/payment/verify/",
+                "/api/v1/store/orders/payment/verify/",
                 self._verify_payload(order, payment_id="pay_OTHER"),
                 format="json",
             )
             # ...which is itself spent by one attempt.
             other_blocked = other_client.post(
-                "/api/orders/payment/verify/",
+                "/api/v1/store/orders/payment/verify/",
                 self._verify_payload(order, payment_id="pay_OTHER2"),
                 format="json",
             )
@@ -116,7 +116,7 @@ class AuthenticatedVerifyThrottleTests(OrderTestBase):
         client_mock = self.razorpay_mock(order_id="order_ANONTHROTTLE")
         order = self.create_order()
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
@@ -127,12 +127,12 @@ class AuthenticatedVerifyThrottleTests(OrderTestBase):
         with mock.patch.object(SimpleRateThrottle, "THROTTLE_RATES", rates):
             cache.clear()
             first = anon.post(
-                "/api/orders/payment/verify/",
+                "/api/v1/store/orders/payment/verify/",
                 self._verify_payload(order),
                 format="json",
             )
             second = anon.post(
-                "/api/orders/payment/verify/",
+                "/api/v1/store/orders/payment/verify/",
                 self._verify_payload(order, payment_id="pay_ANON2"),
                 format="json",
             )
@@ -157,11 +157,11 @@ class AuthenticatedVerifyThrottleKeyTests(OrderTestBase):
 
         with mock.patch.object(SimpleRateThrottle, "THROTTLE_RATES", rates):
             throttle = _AuthenticatedVerifyThrottle()
-            buyer_request = factory.post("/api/orders/payment/verify/")
+            buyer_request = factory.post("/api/v1/store/orders/payment/verify/")
             buyer_request.user = self.buyer
-            other_request = factory.post("/api/orders/payment/verify/")
+            other_request = factory.post("/api/v1/store/orders/payment/verify/")
             other_request.user = other
-            anon_request = factory.post("/api/orders/payment/verify/")
+            anon_request = factory.post("/api/v1/store/orders/payment/verify/")
             anon_request.user = AnonymousUser()
 
             self.assertEqual(
@@ -185,7 +185,7 @@ class IntentFailurePinTests(OrderTestBase):
 
         with self.assertLogs("orders.views.payment", level="ERROR") as logs:
             res = self.client.post(
-                "/api/orders/payment/", {"order_id": order.id}, format="json"
+                "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
             )
 
         self.assertEqual(res.status_code, 500)
@@ -296,7 +296,9 @@ class ConcurrentIntentCreationTests(TransactionTestCase):
             client.force_authenticate(user=buyer)
             try:
                 res = client.post(
-                    "/api/orders/payment/", {"order_id": order.id}, format="json"
+                    "/api/v1/store/orders/payment/",
+                    {"order_id": order.id},
+                    format="json",
                 )
                 with results_lock:
                     results.append((res.status_code, res.data))

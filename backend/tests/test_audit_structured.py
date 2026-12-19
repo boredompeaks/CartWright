@@ -241,7 +241,7 @@ class ProductApiMutationTests(ApiTestCase):
 
     def test_create_records_every_written_value_as_before_none_after(self):
         res = self.client.post(
-            "/api/products/", write_payload("Audit Rose"), format="json"
+            "/api/v1/store/products/", write_payload("Audit Rose"), format="json"
         )
         self.assertEqual(res.status_code, 201, res.data)
         event = AuditEvent.objects.get(
@@ -266,7 +266,7 @@ class ProductApiMutationTests(ApiTestCase):
     def test_patch_records_the_real_before_and_after_prices(self):
         product = self.make_product(name="Edit Rose", price="499.99", stock=10)
         res = self.client.patch(
-            f"/api/products/{product.slug}/",
+            f"/api/v1/store/products/{product.slug}/",
             {"price": "511.00", "stock": 4},
             format="json",
         )
@@ -289,7 +289,7 @@ class ProductApiMutationTests(ApiTestCase):
     def test_put_takes_the_same_structured_path(self):
         product = self.make_product(name="Edit Rose")
         res = self.client.put(
-            f"/api/products/{product.slug}/",
+            f"/api/v1/store/products/{product.slug}/",
             {**write_payload("Edit Rose"), "price": "12.00"},
             format="json",
         )
@@ -304,7 +304,7 @@ class ProductApiMutationTests(ApiTestCase):
 
     def test_delete_records_the_surface_and_outlives_the_row(self):
         product = self.make_product(name="Doomed Rose")
-        res = self.client.delete(f"/api/products/{product.slug}/")
+        res = self.client.delete(f"/api/v1/store/products/{product.slug}/")
         self.assertEqual(res.status_code, 204)
         event = AuditEvent.objects.get(
             event_type=AuditEvent.EventType.CATALOGUE_DELETED
@@ -466,7 +466,9 @@ class SourceDiscriminatorTests(AdminRoleChangeMixin, ApiTestCase):
 
         api_client = self.fresh_client()
         self.api_login("chief", client=api_client)
-        api_client.post("/api/products/", write_payload("Split Rose"), format="json")
+        api_client.post(
+            "/api/v1/store/products/", write_payload("Split Rose"), format="json"
+        )
 
         admin_rows = AuditEvent.objects.filter(source=AuditEvent.Source.ADMIN)
         api_rows = AuditEvent.objects.filter(source=AuditEvent.Source.API)
@@ -492,7 +494,7 @@ class SourceDiscriminatorTests(AdminRoleChangeMixin, ApiTestCase):
     def test_a_business_event_in_a_request_keeps_its_correlation_id(self):
         self.make_user("buyer")
         self.client.post(
-            "/api/accounts/login/",
+            "/api/v1/account/login/",
             {"username": "buyer", "password": "S3cure-Passphrase!"},
             format="json",
             headers={"X-Request-ID": "correlation-1"},

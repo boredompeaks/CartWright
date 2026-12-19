@@ -101,7 +101,7 @@ class CodCouponDurableHoldTests(ApiTestCase):
 
         _buyer, client = self._separate_buyer("prepaid-blocked")
         res = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="CODBLOCK"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="cod-block-prepaid-checkout",
@@ -117,7 +117,7 @@ class CodCouponDurableHoldTests(ApiTestCase):
         _age_past_ttl(Order.objects.get(id=first.data["id"]))
 
         cancel = self._staff_client().post(
-            f"/api/admin/orders/{first.data['id']}/cancel/"
+            f"/api/v1/admin/orders/{first.data['id']}/cancel/"
         )
         self.assertEqual(cancel.status_code, 200, cancel.data)
         self.assertEqual(valid_coupon_hold_count(coupon), 0)
@@ -159,7 +159,7 @@ class CodCouponDurableHoldTests(ApiTestCase):
         for username in ("cod-two-a", "cod-two-b"):
             _user, client = self._separate_buyer(username)
             res = client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 self.checkout_payload(coupon_code="CODTWO2", payment_method="cod"),
                 format="json",
                 HTTP_IDEMPOTENCY_KEY=f"cod-two-{username}-checkout",
@@ -172,7 +172,7 @@ class CodCouponDurableHoldTests(ApiTestCase):
 
         _buyer, third_client = self._separate_buyer("cod-two-c")
         refused = third_client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="CODTWO2", payment_method="cod"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="cod-two-third-checkout",
@@ -197,7 +197,7 @@ class CodCouponDurableHoldTests(ApiTestCase):
         self.assertEqual(coupon.used_count, 1)
         self.assertEqual(valid_coupon_hold_count(coupon), 1)
         refused = third_client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="CODTWO2", payment_method="cod"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="cod-two-third-checkout",
@@ -221,12 +221,12 @@ class CodCouponDurableHoldTests(ApiTestCase):
 
         _buyer, client = self._separate_buyer("cart-blocked")
         apply_res = client.post(
-            "/api/cart/coupon/", {"code": "CODCART1"}, format="json"
+            "/api/v1/store/cart/coupon/", {"code": "CODCART1"}, format="json"
         )
         self.assertEqual(apply_res.status_code, 400, apply_res.data)
         self.assertEqual(apply_res.data["error"], "Invalid coupon code")
         preview_res = client.post(
-            "/api/orders/apply-coupon/", {"code": "CODCART1"}, format="json"
+            "/api/v1/store/orders/apply-coupon/", {"code": "CODCART1"}, format="json"
         )
         self.assertEqual(preview_res.status_code, 400, preview_res.data)
         self.assertEqual(preview_res.data["error"], "Invalid coupon code")
@@ -243,7 +243,7 @@ class CodCouponDurableHoldTests(ApiTestCase):
 
         _buyer, client = self._separate_buyer("prepaid-after-ttl")
         res = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="PRELAPSE"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="prepaid-after-ttl-checkout",
@@ -423,7 +423,7 @@ class CodCouponCollectionCapTests(ApiTestCase):
         coupon.refresh_from_db()
         _buyer, client = self._separate_buyer("raise-blocked")
         refused = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="LEGRAISE", payment_method="cod"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="cod-raise-checkout",
@@ -435,7 +435,7 @@ class CodCouponCollectionCapTests(ApiTestCase):
         # the counter while the capped row stays counted alongside it.
         Coupon.objects.filter(pk=coupon.pk).update(usage_limit=3)
         admitted = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="LEGRAISE", payment_method="cod"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="cod-raise-checkout",
@@ -553,7 +553,7 @@ class CodCouponRaceTests(TransactionTestCase):
             try:
                 barrier.wait(timeout=10)
                 response = client.post(
-                    "/api/orders/checkout/",
+                    "/api/v1/store/orders/checkout/",
                     payload,
                     format="json",
                     HTTP_IDEMPOTENCY_KEY="cod-race-checkout",

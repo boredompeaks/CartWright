@@ -30,7 +30,7 @@ class ConstantTotalRedistributionMovementTests(ApiTestCase):
 
     def _patch(self, variants):
         return self.client.patch(
-            f"/api/products/{self.product.slug}/",
+            f"/api/v1/store/products/{self.product.slug}/",
             {"variants": variants},
             format="json",
         )
@@ -346,7 +346,7 @@ class LegacyNoVariantRedistributionTests(ApiTestCase):
         # Stock is read-only on update; the legacy column does not move and
         # no movement is ledgered (base behaviour, unchanged).
         res = self.client.patch(
-            f"/api/products/{self.bare.slug}/", {"stock": 9}, format="json"
+            f"/api/v1/store/products/{self.bare.slug}/", {"stock": 9}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         self.bare.refresh_from_db()
@@ -356,7 +356,7 @@ class LegacyNoVariantRedistributionTests(ApiTestCase):
 
         # First variant at the same quantity is a migration, not a restock.
         res = self.client.patch(
-            f"/api/products/{self.bare.slug}/",
+            f"/api/v1/store/products/{self.bare.slug}/",
             {"variants": [{"name": "Default", "price": "10.00", "stock": 7}]},
             format="json",
         )

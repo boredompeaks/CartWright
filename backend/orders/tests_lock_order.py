@@ -141,13 +141,13 @@ class LockOrderDeadlockTests(TransactionTestCase):
         client = APIClient()
         client.force_authenticate(user=self.buyer)
         added = client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": 1},
             format="json",
         )
         self.assertEqual(added.status_code, 201, added.data)
         placed = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self._payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY=uuid.uuid4().hex,
@@ -157,7 +157,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
         with mock.patch.object(razorpay, "Client") as client_cls:
             client_cls.return_value.order.create.side_effect = self.gateway.create
             intent = client.post(
-                "/api/orders/payment/", {"order_id": order_id}, format="json"
+                "/api/v1/store/orders/payment/", {"order_id": order_id}, format="json"
             )
         self.assertEqual(intent.status_code, 200, intent.data)
         gateway_order_id = intent.json()["razorpay_order_id"]
@@ -235,7 +235,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
                 close_old_connections()
                 start.wait(timeout=30)
                 response = verify_client.post(
-                    "/api/orders/payment/verify/",
+                    "/api/v1/store/orders/payment/verify/",
                     {
                         "order_id": order_id,
                         "razorpay_order_id": gateway_order_id,
@@ -256,7 +256,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
                 start.wait(timeout=30)
                 order_locked.wait(timeout=30)
                 response = checkout_client.post(
-                    "/api/orders/checkout/",
+                    "/api/v1/store/orders/checkout/",
                     self._payload(),
                     format="json",
                     HTTP_IDEMPOTENCY_KEY=uuid.uuid4().hex,
@@ -354,7 +354,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
         client = APIClient()
         client.force_authenticate(user=self.buyer)
         added = client.post(
-            "/api/cart/", {"product_id": self.product.id}, format="json"
+            "/api/v1/store/cart/", {"product_id": self.product.id}, format="json"
         )
         self.assertEqual(added.status_code, 201, added.data)
         coupon = Coupon.objects.create(
@@ -378,7 +378,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
 
         with connection.execute_wrapper(capture):
             response = client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 payload,
                 format="json",
                 HTTP_IDEMPOTENCY_KEY=uuid.uuid4().hex,
@@ -443,7 +443,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
         client = APIClient()
         client.force_authenticate(user=self.buyer)
         added = client.post(
-            "/api/cart/", {"product_id": self.product.id}, format="json"
+            "/api/v1/store/cart/", {"product_id": self.product.id}, format="json"
         )
         self.assertEqual(added.status_code, 201, added.data)
 
@@ -457,7 +457,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
 
         with mock.patch.object(checkout_module, "lock_user", clear_then_lock):
             response = client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 self._payload(),
                 format="json",
                 HTTP_IDEMPOTENCY_KEY=uuid.uuid4().hex,
@@ -470,12 +470,12 @@ class LockOrderDeadlockTests(TransactionTestCase):
         client = APIClient()
         client.force_authenticate(user=self.buyer)
         added = client.post(
-            "/api/cart/", {"product_id": self.product.id}, format="json"
+            "/api/v1/store/cart/", {"product_id": self.product.id}, format="json"
         )
         self.assertEqual(added.status_code, 201, added.data)
         key = uuid.uuid4().hex
         first = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self._payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY=key,
@@ -486,7 +486,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
         # A fresh line makes the pre-lock snapshot non-empty; the lock hook
         # then clears it, standing in for the capture that settles this key.
         added = client.post(
-            "/api/cart/", {"product_id": self.product.id}, format="json"
+            "/api/v1/store/cart/", {"product_id": self.product.id}, format="json"
         )
         self.assertEqual(added.status_code, 201, added.data)
         real_lock = checkout_module.lock_user
@@ -497,7 +497,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
 
         with mock.patch.object(checkout_module, "lock_user", clear_then_lock):
             replay = client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 self._payload(),
                 format="json",
                 HTTP_IDEMPOTENCY_KEY=key,
@@ -516,7 +516,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
             gateway.utility.verify_payment_signature.return_value = None
             gateway.payment.fetch.side_effect = self.gateway.fetch
             response = client.post(
-                "/api/orders/payment/verify/",
+                "/api/v1/store/orders/payment/verify/",
                 {
                     "order_id": order_id,
                     "razorpay_order_id": gateway_order_id,
@@ -609,7 +609,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
             client_cls.return_value.utility.verify_payment_signature.return_value = None
             client_cls.return_value.payment.fetch.side_effect = self.gateway.fetch
             response = client.post(
-                "/api/orders/payment/verify/",
+                "/api/v1/store/orders/payment/verify/",
                 {
                     "order_id": order_id,
                     "razorpay_order_id": gateway_order_id,
@@ -624,13 +624,13 @@ class LockOrderDeadlockTests(TransactionTestCase):
     def test_guest_same_key_replay_survives_a_cart_emptied_while_waiting(self):
         client = APIClient()
         added = client.post(
-            "/api/cart/", {"product_id": self.product.id}, format="json"
+            "/api/v1/store/cart/", {"product_id": self.product.id}, format="json"
         )
         self.assertEqual(added.status_code, 201, added.data)
         key = uuid.uuid4().hex
         payload = {**self._payload(), "guest_email": "guest-lock@example.com"}
         first = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             payload,
             format="json",
             HTTP_IDEMPOTENCY_KEY=key,
@@ -647,7 +647,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
 
         with mock.patch.object(checkout_module, "lock_user", clear_then_lock):
             replay = client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 payload,
                 format="json",
                 HTTP_IDEMPOTENCY_KEY=key,
@@ -660,7 +660,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
         client = APIClient()
         client.force_authenticate(user=self.buyer)
         added = client.post(
-            "/api/cart/", {"product_id": self.product.id}, format="json"
+            "/api/v1/store/cart/", {"product_id": self.product.id}, format="json"
         )
         self.assertEqual(added.status_code, 201, added.data)
         real_probe = checkout_module._find_duplicate_pending_order
@@ -673,7 +673,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
             checkout_module, "_find_duplicate_pending_order", settle_then_probe
         ):
             response = client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 self._payload(),
                 format="json",
                 HTTP_IDEMPOTENCY_KEY=uuid.uuid4().hex,
@@ -686,12 +686,12 @@ class LockOrderDeadlockTests(TransactionTestCase):
         client = APIClient()
         client.force_authenticate(user=self.buyer)
         added = client.post(
-            "/api/cart/", {"product_id": self.product.id}, format="json"
+            "/api/v1/store/cart/", {"product_id": self.product.id}, format="json"
         )
         self.assertEqual(added.status_code, 201, added.data)
         key = uuid.uuid4().hex
         first = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self._payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY=key,
@@ -721,7 +721,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
             mock.patch.object(checkout_module, "lock_user", clear_then_lock),
         ):
             replay = client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 self._payload(),
                 format="json",
                 HTTP_IDEMPOTENCY_KEY=key,
@@ -745,14 +745,14 @@ class LockOrderDeadlockTests(TransactionTestCase):
     def test_stale_replay_proves_guest_ownership_from_the_locked_cart(self):
         client = APIClient()
         added = client.post(
-            "/api/cart/", {"product_id": self.product.id}, format="json"
+            "/api/v1/store/cart/", {"product_id": self.product.id}, format="json"
         )
         self.assertEqual(added.status_code, 201, added.data)
         key = uuid.uuid4().hex
         email = "guest-locked@example.com"
         payload = {**self._payload(), "guest_email": email}
         first = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             payload,
             format="json",
             HTTP_IDEMPOTENCY_KEY=key,
@@ -778,7 +778,9 @@ class LockOrderDeadlockTests(TransactionTestCase):
         stale_cart = Cart.objects.get(pk=cart.pk)
         stale_cart.order_id = None
         request = RequestFactory().post(
-            "/api/orders/checkout/", data=payload, content_type="application/json"
+            "/api/v1/store/orders/checkout/",
+            data=payload,
+            content_type="application/json",
         )
         request.session = session
 
@@ -826,13 +828,13 @@ class LockOrderDeadlockTests(TransactionTestCase):
     def test_sign_in_merge_deleting_the_cart_between_detection_and_replay(self):
         client = APIClient()
         added = client.post(
-            "/api/cart/", {"product_id": self.product.id}, format="json"
+            "/api/v1/store/cart/", {"product_id": self.product.id}, format="json"
         )
         self.assertEqual(added.status_code, 201, added.data)
         key = uuid.uuid4().hex
         payload = {**self._payload(), "guest_email": "guest-merge@example.com"}
         first = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             payload,
             format="json",
             HTTP_IDEMPOTENCY_KEY=key,
@@ -846,7 +848,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
 
         with lock_patch, replay_patch:
             replay = client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 payload,
                 format="json",
                 HTTP_IDEMPOTENCY_KEY=key,
@@ -857,7 +859,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
     def test_sign_in_merge_deleting_the_cart_without_a_replay_is_empty_cart(self):
         client = APIClient()
         added = client.post(
-            "/api/cart/", {"product_id": self.product.id}, format="json"
+            "/api/v1/store/cart/", {"product_id": self.product.id}, format="json"
         )
         self.assertEqual(added.status_code, 201, added.data)
         cart_id = Cart.objects.get(session_id=client.session.session_key).pk
@@ -867,7 +869,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
 
         with lock_patch, replay_patch:
             response = client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 {**self._payload(), "guest_email": "guest-empty@example.com"},
                 format="json",
                 HTTP_IDEMPOTENCY_KEY=uuid.uuid4().hex,
@@ -893,7 +895,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
         client = APIClient()
         client.force_authenticate(user=self.buyer)
         added = client.post(
-            "/api/cart/", {"product_id": self.product.id}, format="json"
+            "/api/v1/store/cart/", {"product_id": self.product.id}, format="json"
         )
         self.assertEqual(added.status_code, 201, added.data)
         cart = Cart.objects.get(user=self.buyer)
@@ -919,7 +921,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
                     responses["pid"] = cursor.fetchone()[0]
                 started.set()
                 responses["checkout"] = client.post(
-                    "/api/orders/checkout/",
+                    "/api/v1/store/orders/checkout/",
                     self._payload(),
                     format="json",
                     HTTP_IDEMPOTENCY_KEY=uuid.uuid4().hex,
@@ -957,7 +959,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
         client = APIClient()
         client.force_authenticate(user=self.buyer)
         added = client.post(
-            "/api/cart/", {"product_id": self.product.id}, format="json"
+            "/api/v1/store/cart/", {"product_id": self.product.id}, format="json"
         )
         self.assertEqual(added.status_code, 201, added.data)
         cart = Cart.objects.get(user=self.buyer)
@@ -971,7 +973,7 @@ class LockOrderDeadlockTests(TransactionTestCase):
         with mock.patch.object(checkout_module, "lock_user", merge_then_lock):
             try:
                 response = client.post(
-                    "/api/orders/checkout/",
+                    "/api/v1/store/orders/checkout/",
                     self._payload(),
                     format="json",
                     HTTP_IDEMPOTENCY_KEY=uuid.uuid4().hex,

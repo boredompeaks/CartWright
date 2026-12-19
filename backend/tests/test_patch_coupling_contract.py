@@ -174,8 +174,8 @@ class ScannerControlTests(SimpleTestCase):
             "from unittest.mock import patch\n"
             "patch.object(thing, 'attr')\n"
             "patch.dict(settings, {'X': 1})\n"
-            "self.client.patch('/api/orders/')\n"
-            "client.patch('/api/cart/')\n"
+            "self.client.patch('/api/v1/store/orders/')\n"
+            "client.patch('/api/v1/store/cart/')\n"
         )
         self.assertEqual(_string_patch_targets(source), [])
 

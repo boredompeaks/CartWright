@@ -23,7 +23,7 @@ class RestockOptInEndpointTests(ApiTestCase):
         self.product = self.make_product(name="Oud Royale", stock=0)
 
     def _url(self, product=None):
-        return f"/api/products/{(product or self.product).slug}/restock-notifications/"
+        return f"/api/v1/store/products/{(product or self.product).slug}/restock-notifications/"
 
     def test_opt_in_creates_active_preference(self):
         _, token = self.api_login(username=self.user.username)
@@ -80,7 +80,7 @@ class RestockOptInEndpointTests(ApiTestCase):
     def test_unknown_product_is_uniform_404(self):
         _, token = self.api_login(username=self.user.username)
         res = self.client.post(
-            "/api/products/no-such-fragrance/restock-notifications/",
+            "/api/v1/store/products/no-such-fragrance/restock-notifications/",
             format="json",
         )
         self.assertEqual(res.status_code, 404, res.data)
@@ -91,7 +91,7 @@ class RestockOptInEndpointTests(ApiTestCase):
         _, token = self.api_login(username=self.user.username)
         delisted = self.client.post(self._url(), format="json")
         unknown = self.client.post(
-            "/api/products/no-such-fragrance/restock-notifications/",
+            "/api/v1/store/products/no-such-fragrance/restock-notifications/",
             format="json",
         )
         self.assertEqual(delisted.status_code, 404, delisted.data)
@@ -140,7 +140,7 @@ class RestockTriggerTests(ApiTestCase):
         target = client or self.client
         self.api_login(username=user.username, client=target)
         res = target.post(
-            f"/api/products/{self.product.slug}/restock-notifications/",
+            f"/api/v1/store/products/{self.product.slug}/restock-notifications/",
             format="json",
         )
         self.assertIn(res.status_code, (200, 201), res.data)
@@ -385,7 +385,7 @@ class RestockTriggerTests(ApiTestCase):
         self.make_staff()
         _, token = self.api_login(username="staff")
         res = self.client.post(
-            "/api/products/inventory/adjustments/",
+            "/api/v1/store/products/inventory/adjustments/",
             {
                 "product_id": self.product.id,
                 "delta": 4,
@@ -533,7 +533,7 @@ class RestockGuestOptInTests(ApiTestCase):
         self.user = self.make_user("acct")
 
     def _url(self, product=None):
-        return f"/api/products/{(product or self.product).slug}/restock-notifications/"
+        return f"/api/v1/store/products/{(product or self.product).slug}/restock-notifications/"
 
     def _guest_post(self, payload, **kwargs):
         return self.client.post(self._url(), payload, format="json", **kwargs)
@@ -674,7 +674,7 @@ class RestockGuestOptInTests(ApiTestCase):
 
     def test_unknown_and_delisted_remain_uniform_for_guests(self):
         guest_unknown = self.client.post(
-            "/api/products/no-such-fragrance/restock-notifications/",
+            "/api/v1/store/products/no-such-fragrance/restock-notifications/",
             {"email": "guest@example.com"},
             format="json",
         )
@@ -732,7 +732,7 @@ class RestockGuestThrottleTests(ApiTestCase):
 
     def _post(self, email, ip="127.0.0.1"):
         return self.client.post(
-            f"/api/products/{self.product.slug}/restock-notifications/",
+            f"/api/v1/store/products/{self.product.slug}/restock-notifications/",
             {"email": email},
             format="json",
             REMOTE_ADDR=ip,
@@ -786,12 +786,12 @@ class RestockGuestThrottleTests(ApiTestCase):
             cache.clear()
             for expected in (201, 200):
                 res = self.client.post(
-                    f"/api/products/{self.product.slug}/restock-notifications/",
+                    f"/api/v1/store/products/{self.product.slug}/restock-notifications/",
                     format="json",
                 )
                 self.assertEqual(res.status_code, expected, res.data)
             throttled = self.client.post(
-                f"/api/products/{self.product.slug}/restock-notifications/",
+                f"/api/v1/store/products/{self.product.slug}/restock-notifications/",
                 format="json",
             )
         self.assertEqual(throttled.status_code, 429, throttled.data)
@@ -1046,7 +1046,7 @@ class RestockDurableTests(ApiTestCase):
             self.assertLogs("products.models", level="ERROR"),
         ):
             res = self.client.patch(
-                f"/api/products/{self.product.slug}/",
+                f"/api/v1/store/products/{self.product.slug}/",
                 {"variants": [{"name": "Default", "price": "499.99", "stock": 5}]},
                 format="json",
             )
@@ -1275,7 +1275,7 @@ class RestockDurableTests(ApiTestCase):
         self.make_staff()
         self.api_login("staff")
         res = self.client.patch(
-            f"/api/products/{self.product.slug}/",
+            f"/api/v1/store/products/{self.product.slug}/",
             {
                 "variants": [
                     {"name": "Default", "price": "499.99", "stock": 5},
@@ -1353,7 +1353,7 @@ class RestockDurableTests(ApiTestCase):
         self.make_staff()
         self.api_login("staff")
         res = self.client.patch(
-            f"/api/products/{legacy.slug}/",
+            f"/api/v1/store/products/{legacy.slug}/",
             {
                 "variants": [
                     {"name": "Default", "price": "10.00", "stock": 5},
@@ -1381,13 +1381,13 @@ class RestockUnsubscribeTests(ApiTestCase):
     reaches an access log.
     """
 
-    URL = "/api/products/restock-unsubscribe/"
+    URL = "/api/v1/store/products/restock-unsubscribe/"
 
     def setUp(self):
         self.product = self.make_product(name="Unsub Rose", stock=0)
 
     def _url(self):
-        return f"/api/products/{self.product.slug}/restock-notifications/"
+        return f"/api/v1/store/products/{self.product.slug}/restock-notifications/"
 
     def _mailed_credentials(self):
         # #79 PR4: the mailed link names the v1 store endpoint (the legacy
@@ -1398,7 +1398,7 @@ class RestockUnsubscribeTests(ApiTestCase):
             mail.outbox[-1].body,
         )
         self.assertIsNotNone(match, mail.outbox[-1].body)
-        self.assertNotIn("/api/products/", mail.outbox[-1].body)
+        self.assertNotIn("/api/products/restock-unsubscribe/", mail.outbox[-1].body)
         return int(match.group(1)), match.group(2)
 
     def _post(self, preference_id, token, client=None):
@@ -1661,7 +1661,7 @@ class RestockConcurrencyTests(TransactionTestCase):
                 client.force_authenticate(user=staff)
                 barrier.wait(timeout=30)
                 res = client.patch(
-                    f"/api/products/{product.slug}/",
+                    f"/api/v1/store/products/{product.slug}/",
                     {
                         "variants": [
                             {
