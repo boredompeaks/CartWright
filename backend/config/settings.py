@@ -1352,26 +1352,24 @@ REST_FRAMEWORK = {
 
 
 def _env_float(name, default):
+    """Resolve an env float, falling back with a warning instead of raising."""
+    raw = (os.getenv(name) or "").strip() or str(default)
     try:
-        return float(os.getenv(name, str(default)))
+        return float(raw)
     except ValueError:
+        logging.getLogger(__name__).warning(
+            "Ignoring unparseable %s value %r; using %s", name, raw, default
+        )
         return default
 
 
-# Admission control (backpressure slice 2, #357): adaptive, latency-driven
-# concurrency. The limit moves with AIMD from the measured window p99 and queue
-# delay - it grows while both stay under target and the measured load uses the
-# limit, and shrinks when either inflates - so low CPU with low latency never
-# sheds on a fixed count. Cores come from the cgroup quota or the host.
-# Off under the test runner: the suite's deliberate multi-thread races would
-# otherwise be shaped by the adaptive gate. tests/test_admission_control.py
-# pins the mechanism and the defaults directly.
-# The web pool is gunicorn gthread with GUNICORN_THREADS per worker
-# (scripts/gunicorn-web.sh, which accepts any positive count); the gate must
-# never fill every thread or excess requests queue in gunicorn instead of being
-# shed, and health waits behind them. One thread always stays outside the gate,
-# so a one-thread pool cannot run it: admission defaults off there, and an
-# explicit opt-in still fails the cap check below (task: PR364-r4).
+# Admission control (#357): adaptive concurrency, not a fixed cap - AIMD on the
+# window p99 and queue delay, so low CPU with low latency never sheds. Off under
+# the test runner (its deliberate races would be shaped by the gate);
+# tests/test_admission_control.py pins the mechanism and defaults.
+# The gate must leave one gthread outside it (health and the shed path run
+# there), so a one-thread pool defaults admission off and an explicit opt-in
+# still fails the cap check below (PR364-r4).
 GUNICORN_THREADS = _env_positive_int("GUNICORN_THREADS", 4)
 ADMISSION_ENABLED = _env_bool(
     "ADMISSION_ENABLED", not _is_test_run() and GUNICORN_THREADS > 1
@@ -1425,6 +1423,7 @@ ADMISSION_TARGET_QUEUE_MS = _env_positive_int("ADMISSION_TARGET_QUEUE_MS", 50)
 ADMISSION_DECREASE_FACTOR = _env_float("ADMISSION_DECREASE_FACTOR", 0.7)
 ADMISSION_ADJUST_EVERY = _env_positive_int("ADMISSION_ADJUST_EVERY", 20)
 ADMISSION_EWMA_ALPHA = _env_float("ADMISSION_EWMA_ALPHA", 0.2)
+ADMISSION_QUEUE_DECAY = _env_float("ADMISSION_QUEUE_DECAY", 0.5)
 ADMISSION_WAIT_MS = _env_int("ADMISSION_WAIT_MS", 50)
 ADMISSION_PROTECTED_WAIT_MS = _env_int("ADMISSION_PROTECTED_WAIT_MS", 100)
 ADMISSION_MAX_WAITERS = _env_int("ADMISSION_MAX_WAITERS", max(2, GUNICORN_THREADS))
@@ -1768,18 +1767,6 @@ LOGGING = _build_logging(APP_LOG_LEVEL, os.getenv("LOG_FILE"))
 
 # Error tracking is optional and env-gated: with no SENTRY_DSN nothing is
 # imported or initialised. The DSN lives in the environment, never the repo.
-
-
-def _env_float(name, default):
-    """Resolve an env float, falling back with a warning instead of raising."""
-    raw = (os.getenv(name) or "").strip() or str(default)
-    try:
-        return float(raw)
-    except ValueError:
-        logging.getLogger(__name__).warning(
-            "Ignoring unparseable %s value %r; using %s", name, raw, default
-        )
-        return default
 
 
 # The declared deployment environment is the default label, so a staging error

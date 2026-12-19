@@ -1,23 +1,10 @@
-"""Admission control: an adaptive, priority-aware gate in front of the app.
+"""Adaptive admission control: AIMD on measured latency, not a fixed cap.
 
-One controller per process. The concurrency limit is not a fixed slot count:
-it moves with measured latency using AIMD - it grows while the window p99 and
-the queue delay stay under their targets (and the measured load, via Little's
-Law, actually uses the limit), and shrinks multiplicatively when either
-inflates. Low CPU with low latency therefore never sheds on a fixed count; the
-shed happens at the latency inflection. Cores come from the cgroup quota or the
-host (``common.capacity``) to derive defaults, never from a hardcoded box.
-
-The public health probe and logout are exempt -- the probe is the liveness
-signal, and logout is a security state change whose shed would leave the
-HttpOnly refresh cookie valid after the client signed out -- and the staff
-health detail keeps one ordinary slot of its own, so a catalogue burst cannot
-shed it. Money is a protected class: it bypasses the class budgets and may use
-the reserved slots, and a money lease expires after a bounded hold so one stuck
-payment cannot pin a slot forever. Waiters are bounded and served by priority,
-LIFO within a priority, with the lowest-priority oldest waiter evicted first.
-Deadlocks and slow queries are separate downstream bottlenecks owned by the
-lock/retry fixes; this gate never uses them as a shed trigger.
+Low CPU with low latency never sheds; the limit only shrinks at the p99 or
+queue-delay inflection. Health and logout are exempt, money keeps a reserve
+and a bounded lease, and waiters are bounded, priority-ordered, LIFO within a
+priority. Deadlocks and slow queries are downstream problems this gate never
+uses as a shed trigger.
 """
 
 import logging
@@ -237,6 +224,7 @@ class AdmissionController:
         decrease_factor=0.7,
         adjust_every=20,
         ewma_alpha=0.2,
+        queue_decay=0.5,
     ):
         self.global_limit = int(global_limit)
         if self.global_limit < 1:
@@ -261,9 +249,6 @@ class AdmissionController:
         self.reserved = max(int(reserved), 0)
         if self.reserved >= self.minimum:
             raise ValueError("reserved must leave at least one ordinary slot")
-        # The detail keeps one ordinary slot of its own when the pool can
-        # spare it; a one-slot pool cannot be split and the detail shares it.
-        self.diagnostic_reserve = 1 if self.ordinary_limit >= 2 else 0
         self.class_limits = {
             cls: int(limit)
             for cls, limit in (class_limits or {}).items()
@@ -292,6 +277,7 @@ class AdmissionController:
         self.decrease_factor = min(max(float(decrease_factor), 0.1), 1.0)
         self.adjust_every = max(int(adjust_every), 1)
         self.ewma_alpha = min(max(float(ewma_alpha), 0.0), 1.0)
+        self.queue_decay = min(max(float(queue_decay), 0.0), 1.0)
         self._latencies = []
         self._latency_ewma = 0.0
         self._queue_ewma = 0.0
@@ -307,6 +293,11 @@ class AdmissionController:
     def ordinary_limit(self):
         """Global slots open to non-protected classes; the rest is reserved."""
         return self.global_limit - self.reserved
+
+    @property
+    def diagnostic_reserve(self):
+        """The staff detail's lane, derived from the current ordinary pool."""
+        return 1 if self.ordinary_limit >= 2 else 0
 
     def _class_limit(self, cls):
         if cls in PROTECTED_CLASSES:
@@ -501,6 +492,8 @@ class AdmissionController:
         )
         self._window_started_at = now
         self._window_completed = 0
+        # A past queue spike must not pin every later window.
+        self._queue_ewma *= self.queue_decay
         self.global_limit = next_limit(
             self.global_limit,
             self.minimum,
@@ -634,6 +627,8 @@ def get_admission_controller():
                     decrease_factor=settings.ADMISSION_DECREASE_FACTOR,
                     adjust_every=settings.ADMISSION_ADJUST_EVERY,
                     ewma_alpha=settings.ADMISSION_EWMA_ALPHA,
+                    queue_decay=settings.ADMISSION_QUEUE_DECAY,
+                    max_waiters=settings.ADMISSION_MAX_WAITERS,
                 )
     return _controller
 

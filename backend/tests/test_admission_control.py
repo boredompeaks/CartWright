@@ -570,6 +570,27 @@ class PriorityTests(SimpleTestCase):
 class DiagnosticBudgetTests(SimpleTestCase):
     """The staff detail's one-slot budget is a lane of its own."""
 
+    def test_the_diagnostic_reserve_follows_the_adaptive_limit(self):
+        controller = AdmissionController(
+            global_limit=3, reserved=1, minimum=2, maximum=8, adjust_every=1
+        )
+        self.assertEqual(controller.ordinary_limit, 2)
+        self.assertEqual(controller.diagnostic_reserve, 1)
+        permit = controller.acquire(CART)
+        controller.release(permit, 1.0)
+        self.assertEqual(controller.global_limit, 2)
+        self.assertEqual(controller.ordinary_limit, 1)
+        self.assertEqual(controller.diagnostic_reserve, 0)
+        # Idle ordinary work is admitted, not refused by a stale lane.
+        self.assertTrue(controller.acquire(CART))
+
+    def test_the_shipped_floor_still_admits_ordinary_work(self):
+        controller = AdmissionController(
+            global_limit=2, reserved=1, minimum=2, maximum=8
+        )
+        self.assertEqual(controller.diagnostic_reserve, 0)
+        self.assertTrue(controller.acquire(CART))
+
     def test_catalogue_load_cannot_shed_the_staff_detail(self):
         # PR364-r2: the detail reads the counters during a burst, so one
         # ordinary slot is kept for it; catalogue traffic stops below it and
@@ -1160,6 +1181,27 @@ class AdaptiveLimitTests(SimpleTestCase):
             16,
         )
 
+    def _limits_after_fast_completions(self, queue_seed):
+        controller = AdmissionController(
+            global_limit=5,
+            minimum=2,
+            maximum=8,
+            adjust_every=1,
+            target_latency_ms=5000,
+            target_queue_ms=50,
+        )
+        controller._queue_ewma = queue_seed
+        limits = []
+        for _ in range(6):
+            permit = controller.acquire(CART)
+            controller.release(permit, 0.001)
+            limits.append(controller.snapshot()["limit"])
+        return limits
+
+    def test_a_past_queue_spike_decays_instead_of_pinning_the_limit(self):
+        self.assertEqual(self._limits_after_fast_completions(70), [6, 7, 8, 8, 8, 8])
+        self.assertEqual(self._limits_after_fast_completions(0), [6, 7, 8, 8, 8, 8])
+
     def test_low_latency_load_raises_the_limit(self):
         controller = AdmissionController(
             global_limit=2, reserved=0, minimum=2, maximum=20, adjust_every=1
@@ -1563,6 +1605,8 @@ class SettingsWiringTests(SimpleTestCase):
         ADMISSION_DECREASE_FACTOR=0.5,
         ADMISSION_ADJUST_EVERY=7,
         ADMISSION_EWMA_ALPHA=0.25,
+        ADMISSION_QUEUE_DECAY=0.25,
+        ADMISSION_MAX_WAITERS=3,
     )
     def test_process_gate_reads_the_settings_budgets(self):
         reset_admission_controller()
@@ -1579,6 +1623,8 @@ class SettingsWiringTests(SimpleTestCase):
             self.assertEqual(controller.decrease_factor, 0.5)
             self.assertEqual(controller.adjust_every, 7)
             self.assertEqual(controller.ewma_alpha, 0.25)
+            self.assertEqual(controller.queue_decay, 0.25)
+            self.assertEqual(controller.max_waiters, 3)
             self.assertEqual(controller.thread_limit, 10)
             self.assertEqual(controller.money_hold_seconds, 1.234)
         finally:
@@ -1700,6 +1746,7 @@ class ControllerDefaultsTests(SimpleTestCase):
         self.assertEqual(controller.decrease_factor, 0.7)
         self.assertEqual(controller.adjust_every, 20)
         self.assertEqual(controller.ewma_alpha, 0.2)
+        self.assertEqual(controller.queue_decay, 0.5)
         self.assertEqual(controller._seq, 0)
         self.assertEqual(controller._observations, 0)
         self.assertEqual(controller._window_completed, 0)
@@ -1719,9 +1766,12 @@ class ControllerDefaultsTests(SimpleTestCase):
         self.assertEqual(controller.ewma_alpha, 1.0)
         self.assertIsNone(controller.money_hold_seconds)
 
-        low = AdmissionController(global_limit=10, decrease_factor=0.01, ewma_alpha=-1)
+        low = AdmissionController(
+            global_limit=10, decrease_factor=0.01, ewma_alpha=-1, queue_decay=5
+        )
         self.assertEqual(low.decrease_factor, 0.1)
         self.assertEqual(low.ewma_alpha, 0.0)
+        self.assertEqual(low.queue_decay, 1.0)
 
     def test_thread_pool_clamps_the_adaptive_ceiling(self):
         controller = AdmissionController(global_limit=3, thread_limit=4)
