@@ -837,6 +837,7 @@ class GateBudgetTests(SimpleTestCase):
             global_limit=2,
             reserved=0,
             wait_seconds=2,
+            protected_wait_seconds=1,
             max_waiters=4,
             thread_limit=4,
         )
@@ -853,6 +854,8 @@ class GateBudgetTests(SimpleTestCase):
         started = time.monotonic()
         self.assertFalse(controller.acquire(MONEY))
         self.assertLess(time.monotonic() - started, 0.5)
+        self.assertFalse(controller.acquire(MONEY))
+        self.assertEqual(controller.snapshot()["rejected"][MONEY], 2)
         self.assertEqual(controller.snapshot()["waiters"], 1)
         controller.release(MONEY)
         thread.join(5)
@@ -1608,3 +1611,414 @@ class SettingsWiringTests(SimpleTestCase):
             self.assertEqual(admission_snapshot()["inflight"], 0)
         finally:
             reset_admission_controller()
+
+
+class ControllerDefaultsTests(SimpleTestCase):
+    def test_constructor_defaults_are_literal(self):
+        controller = AdmissionController(global_limit=10)
+        self.assertEqual(controller.minimum, 2)
+        self.assertEqual(controller.maximum, 40)
+        self.assertEqual(controller.reserved, 0)
+        self.assertEqual(controller.wait_seconds, 0.05)
+        self.assertEqual(controller.protected_wait_seconds, 0.1)
+        self.assertEqual(controller.max_waiters, 10)
+        self.assertEqual(controller.target_latency_ms, 250.0)
+        self.assertEqual(controller.target_queue_ms, 50.0)
+        self.assertEqual(controller.decrease_factor, 0.7)
+        self.assertEqual(controller.adjust_every, 20)
+        self.assertEqual(controller.ewma_alpha, 0.2)
+        self.assertEqual(controller._seq, 0)
+        self.assertEqual(controller._observations, 0)
+        self.assertEqual(controller._window_completed, 0)
+        snapshot = controller.snapshot()
+        self.assertEqual(snapshot["latency_ms"], 0.0)
+        self.assertEqual(snapshot["queue_delay_ms"], 0.0)
+        self.assertEqual(snapshot["adjustments"], 0)
+
+    def test_constructor_clamps(self):
+        controller = AdmissionController(
+            global_limit=10,
+            decrease_factor=5,
+            ewma_alpha=5,
+            money_hold_seconds=None,
+        )
+        self.assertEqual(controller.decrease_factor, 1.0)
+        self.assertEqual(controller.ewma_alpha, 1.0)
+        self.assertIsNone(controller.money_hold_seconds)
+
+        low = AdmissionController(global_limit=10, decrease_factor=0.01, ewma_alpha=-1)
+        self.assertEqual(low.decrease_factor, 0.1)
+        self.assertEqual(low.ewma_alpha, 0.0)
+
+    def test_thread_pool_clamps_the_adaptive_ceiling(self):
+        controller = AdmissionController(global_limit=3, thread_limit=4)
+        self.assertEqual(controller.maximum, 3)
+
+    def test_the_range_message_is_exact(self):
+        for kwargs in ({"minimum": 6}, {"maximum": 4}):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"\Arequire minimum <= global_limit <= maximum\Z",
+                ):
+                    AdmissionController(global_limit=5, **kwargs)
+
+
+class AdaptiveMathPinsTests(SimpleTestCase):
+    LIMIT_KWARGS = {
+        "minimum": 2,
+        "maximum": 16,
+        "target_latency_ms": 250,
+        "target_queue_ms": 50,
+        "decrease_factor": 0.7,
+    }
+
+    def test_next_limit_at_the_exact_targets_still_grows(self):
+        kwargs = self.LIMIT_KWARGS
+        self.assertEqual(
+            next_limit(8, p99_ms=250, queue_ms=10, observed_inflight=8, **kwargs),
+            9,
+        )
+        self.assertEqual(
+            next_limit(8, p99_ms=100, queue_ms=50, observed_inflight=8, **kwargs),
+            9,
+        )
+
+    def test_observe_latency_is_an_exact_ewma(self):
+        controller = AdmissionController(
+            global_limit=10,
+            minimum=2,
+            maximum=40,
+            adjust_every=1000,
+            ewma_alpha=0.2,
+        )
+        permit = controller.acquire(CART)
+        controller.release(permit, 0.1)
+        self.assertEqual(controller.snapshot()["latency_ms"], 100.0)
+        permit = controller.acquire(CART)
+        controller.release(permit, 0.2)
+        # 0.2 * 200 + 0.8 * 100
+        self.assertEqual(controller.snapshot()["latency_ms"], 120.0)
+        self.assertEqual(controller.snapshot()["p99_ms"], 200.0)
+
+    def _two_samples(self, adjust_at, expected):
+        clock = iter([0.0, adjust_at])
+        with mock.patch.object(
+            admission_module,
+            "time",
+            mock.Mock(monotonic=lambda: next(clock, adjust_at)),
+        ):
+            controller = AdmissionController(
+                global_limit=4,
+                minimum=2,
+                maximum=8,
+                adjust_every=2,
+                ewma_alpha=1.0,
+                target_latency_ms=5000,
+                target_queue_ms=5000,
+            )
+            for sample in (0.1, 0.2):
+                permit = controller.acquire(CART)
+                controller.release(permit, sample)
+        self.assertEqual(controller.snapshot()["limit"], expected)
+
+    def test_the_little_law_load_counts_window_completions(self):
+        # observed = (2 / 0.15) * 0.2 = 2.67 >= limit / 2 -> 5
+        self._two_samples(0.15, 5)
+        # observed = (2 / 0.25) * 0.2 = 1.6 < limit / 2 -> stays 4
+        self._two_samples(0.25, 4)
+
+    def test_the_window_resets_after_an_adjustment(self):
+        clock = iter([0.0, 0.15, 0.35])
+        with mock.patch.object(
+            admission_module,
+            "time",
+            mock.Mock(monotonic=lambda: next(clock, 10.0)),
+        ):
+            controller = AdmissionController(
+                global_limit=4,
+                minimum=2,
+                maximum=8,
+                adjust_every=2,
+                ewma_alpha=1.0,
+                target_latency_ms=5000,
+                target_queue_ms=5000,
+            )
+            for sample in (0.1, 0.2, 0.1, 0.2):
+                permit = controller.acquire(CART)
+                controller.release(permit, sample)
+        # First window: 5. Second: (2 / 0.2) * 0.2 = 2 < 2.5, no growth.
+        self.assertEqual(controller.snapshot()["limit"], 5)
+
+    def test_snapshot_keys_are_fixed(self):
+        controller = AdmissionController(global_limit=2)
+        keys = {
+            "limit",
+            "min_limit",
+            "max_limit",
+            "reserved",
+            "ordinary_limit",
+            "inflight",
+            "waiters",
+            "max_waiters",
+            "expired",
+            "latency_ms",
+            "p99_ms",
+            "queue_delay_ms",
+            "adjustments",
+            "by_class",
+            "admitted",
+            "rejected",
+            "shed",
+            "completed",
+        }
+        self.assertEqual(set(controller.snapshot()), keys)
+        reset_admission_controller(controller)
+        try:
+            self.assertEqual(set(admission_snapshot()), keys | {"cpu_cores"})
+        finally:
+            reset_admission_controller()
+
+    def test_legacy_release_forwards_the_elapsed_time(self):
+        controller = AdmissionController(
+            global_limit=8, minimum=2, maximum=16, adjust_every=1
+        )
+        self.assertTrue(controller.acquire(CART))
+        controller.release(CART, 1.0)
+        self.assertEqual(controller.snapshot()["limit"], 5)
+
+
+class QueueEwmaTests(SimpleTestCase):
+    def setUp(self):
+        self.controller = AdmissionController(
+            global_limit=4, reserved=0, minimum=1, maximum=8, ewma_alpha=0.2
+        )
+
+    def _grant(self, enqueued_at, now):
+        waiter = admission_module._Waiter(
+            ADMIN, CLASS_RANKS[ADMIN], 0, enqueued_at=enqueued_at
+        )
+        self.controller._waiters = [waiter]
+        with mock.patch.object(admission_module.time, "monotonic", return_value=now):
+            with self.controller._lock:
+                self.controller._grant_waiters_locked()
+        return self.controller.snapshot()["queue_delay_ms"]
+
+    def test_first_wait_is_the_sample(self):
+        self.assertEqual(self._grant(0.5, 1.5), 1000.0)
+
+    def test_later_waits_are_folded_into_the_ewma(self):
+        self._grant(0.5, 1.5)
+        # 0.2 * 2000 + 0.8 * 1000
+        self.assertEqual(self._grant(-0.5, 1.5), 1200.0)
+
+    def test_a_sub_millisecond_wait_is_not_floored(self):
+        self._grant(0.5, 1.5)
+        self._grant(-0.5, 1.5)
+        self.assertAlmostEqual(
+            self._grant(1.4998, 1.5), 0.2 * 0.2 + 0.8 * 1200.0, places=3
+        )
+
+
+class MoneyLeaseTests(SimpleTestCase):
+    def test_expired_leases_are_counted_and_logged_after_a_live_permit(self):
+        controller = AdmissionController(
+            global_limit=4, reserved=0, wait_seconds=0, money_hold_seconds=0.05
+        )
+        ordinary = controller.acquire(CART)
+        first = controller.acquire(MONEY)
+        second = controller.acquire(MONEY)
+        with self.assertLogs("common.admission", level="WARNING") as captured:
+            time.sleep(0.08)
+            snapshot = controller.snapshot()
+        self.assertEqual(snapshot["expired"], 2)
+        self.assertEqual(snapshot["by_class"][MONEY], 0)
+        self.assertEqual(len(captured.output), 2)
+        self.assertIn(
+            "admission_lease_expired class=money hold_seconds=0.05",
+            captured.output[0],
+        )
+        for permit in (ordinary, first, second):
+            controller.release(permit)
+        self.assertEqual(controller.snapshot()["inflight"], 0)
+
+
+class QueuePolicyTests(SimpleTestCase):
+    def _park(self, controller, cls, outcomes, tag):
+        thread = threading.Thread(
+            target=lambda: outcomes.__setitem__(tag, controller.acquire(cls)),
+            daemon=True,
+        )
+        thread.start()
+        return thread
+
+    def _wait_waiters(self, controller, count):
+        self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == count))
+
+    def _drain(self, controller, *outcome_dicts):
+        for outcomes in outcome_dicts:
+            for permit in outcomes.values():
+                if permit:
+                    controller.release(permit)
+
+    def test_money_evicts_the_lowest_rank_oldest_waiter(self):
+        controller = AdmissionController(
+            global_limit=6,
+            reserved=1,
+            class_limits={ADMIN: 1, CART: 1},
+            wait_seconds=2,
+            protected_wait_seconds=2,
+            max_waiters=2,
+        )
+        self.assertTrue(controller.acquire(ADMIN))
+        self.assertTrue(controller.acquire(CART))
+        outcomes = {}
+        cart_thread = self._park(controller, CART, outcomes, "cart")
+        self._wait_waiters(controller, 1)
+        admin_thread = self._park(controller, ADMIN, outcomes, "admin")
+        self._wait_waiters(controller, 2)
+
+        money = [controller.acquire(MONEY) for _ in range(4)]
+        self.assertTrue(all(money))
+        money_outcomes = {}
+        money_thread = self._park(controller, MONEY, money_outcomes, "money")
+        self._wait_waiters(controller, 2)
+
+        admin_thread.join(5)
+        self.assertEqual(outcomes["admin"], False)
+        self.assertEqual(controller.snapshot()["shed"][ADMIN], 1)
+        self.assertNotIn("cart", outcomes)
+
+        controller.release(money[0])
+        money_thread.join(5)
+        self.assertTrue(money_outcomes["money"])
+        controller.release(money_outcomes["money"])
+        money_outcomes.clear()
+        money.append(controller.acquire(MONEY))
+
+        admin_thread = self._park(controller, ADMIN, outcomes, "admin2")
+        self._wait_waiters(controller, 2)
+        money_thread = self._park(controller, MONEY, money_outcomes, "money2")
+        self._wait_waiters(controller, 2)
+        admin_thread.join(5)
+        self.assertEqual(outcomes["admin2"], False)
+        self.assertEqual(controller.snapshot()["shed"][ADMIN], 2)
+
+        controller.release(money[1])
+        money_thread.join(5)
+        self.assertTrue(money_outcomes["money2"])
+        controller.release(money_outcomes["money2"])
+        controller.release(CART)
+        cart_thread.join(5)
+        self.assertTrue(outcomes["cart"])
+        controller.release(outcomes["cart"])
+        controller.release(ADMIN)
+        for permit in money[2:]:
+            controller.release(permit)
+        self.assertEqual(controller.snapshot()["inflight"], 0)
+
+    def test_an_ordinary_arrival_does_not_evict_a_higher_rank_waiter(self):
+        controller = AdmissionController(
+            global_limit=6,
+            reserved=1,
+            class_limits={ADMIN: 1, CART: 1},
+            wait_seconds=2,
+            max_waiters=1,
+        )
+        self.assertTrue(controller.acquire(ADMIN))
+        self.assertTrue(controller.acquire(CART))
+        outcomes = {}
+        cart_thread = self._park(controller, CART, outcomes, "cart")
+        self._wait_waiters(controller, 1)
+
+        started = time.monotonic()
+        self.assertFalse(controller.acquire(ADMIN))
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(controller.snapshot()["rejected"][ADMIN], 1)
+        self.assertEqual(controller.snapshot()["shed"][CART], 0)
+
+        controller.release(CART)
+        cart_thread.join(5)
+        self._drain(controller, outcomes)
+        controller.release(ADMIN)
+
+    def test_a_same_rank_arrival_evicts_the_older_waiter(self):
+        controller = AdmissionController(
+            global_limit=8,
+            reserved=0,
+            class_limits={DEFAULT: 4, CART: 1},
+            wait_seconds=2,
+            max_waiters=1,
+        )
+        for _ in range(4):
+            self.assertTrue(controller.acquire(DEFAULT))
+        self.assertTrue(controller.acquire(CART))
+        outcomes = {}
+        old = self._park(controller, CART, outcomes, "old")
+        self._wait_waiters(controller, 1)
+
+        fresh = self._park(controller, CART, outcomes, "fresh")
+        self._wait_waiters(controller, 1)
+        old.join(5)
+        self.assertEqual(outcomes["old"], False)
+        self.assertEqual(controller.snapshot()["shed"][CART], 1)
+
+        controller.release(CART)
+        fresh.join(5)
+        self.assertTrue(outcomes["fresh"])
+        self._drain(controller, outcomes)
+        for _ in range(4):
+            controller.release(DEFAULT)
+        self.assertEqual(controller.snapshot()["inflight"], 0)
+
+    def test_the_pool_lane_bound_counts_parked_waiters(self):
+        controller = AdmissionController(
+            global_limit=4,
+            reserved=1,
+            class_limits={ADMIN: 1},
+            wait_seconds=2,
+            max_waiters=4,
+        )
+        self.assertTrue(controller.acquire(ADMIN))
+        outcomes = {}
+        first = self._park(controller, ADMIN, outcomes, "first")
+        self._wait_waiters(controller, 1)
+        self.assertTrue(controller.acquire(CART))
+
+        started = time.monotonic()
+        self.assertFalse(controller.acquire(ADMIN))
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(controller.snapshot()["waiters"], 1)
+
+        controller.release(ADMIN)
+        first.join(5)
+        self._drain(controller, outcomes)
+        controller.release(CART)
+
+    def test_an_eviction_past_the_deadline_is_not_an_admission(self):
+        controller = AdmissionController(
+            global_limit=4,
+            reserved=1,
+            minimum=2,
+            maximum=8,
+            class_limits={ADMIN: 1},
+            wait_seconds=0.01,
+            max_waiters=2,
+        )
+        self.assertTrue(controller.acquire(ADMIN))
+        clock = iter([0.0, 0.0, 100.0])
+
+        def fake_monotonic():
+            value = next(clock, 100.0)
+            if value == 100.0:
+                with controller._lock:
+                    waiter = controller._waiters[0]
+                    controller._waiters.remove(waiter)
+                    waiter.evicted = True
+            return value
+
+        with mock.patch.object(
+            admission_module, "time", mock.Mock(monotonic=fake_monotonic)
+        ):
+            self.assertFalse(controller.acquire(ADMIN))
+        controller.release(ADMIN)
