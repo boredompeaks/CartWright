@@ -4,7 +4,7 @@ from django.apps import AppConfig
 class ShippingConfig(AppConfig):
     name = "shipping"
 
-    def ready(self):
+    def ready(self) -> None:
         # Import is the registration: shipping.checks decorates its Error
         # checks with django.core.checks.register when this module loads
         # (the orders.apps precedent). The booking hook rides the same
