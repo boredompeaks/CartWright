@@ -1182,20 +1182,32 @@ class AdaptiveLimitTests(SimpleTestCase):
         )
 
     def _limits_after_fast_completions(self, queue_seed):
-        controller = AdmissionController(
-            global_limit=5,
-            minimum=2,
-            maximum=8,
-            adjust_every=1,
-            target_latency_ms=5000,
-            target_queue_ms=50,
-        )
-        controller._queue_ewma = queue_seed
-        limits = []
-        for _ in range(6):
-            permit = controller.acquire(CART)
-            controller.release(permit, 0.001)
-            limits.append(controller.snapshot()["limit"])
+        # A frozen AIMD window clock: each window is exactly 0.1 ms, so the
+        # Little's Law load is 10 on any machine. A real clock makes the first
+        # step depend on a sub-millisecond acquire->release window.
+        now = [0.0]
+
+        def monotonic():
+            now[0] += 0.0001
+            return now[0]
+
+        with mock.patch.object(
+            admission_module, "time", mock.Mock(monotonic=monotonic)
+        ):
+            controller = AdmissionController(
+                global_limit=5,
+                minimum=2,
+                maximum=8,
+                adjust_every=1,
+                target_latency_ms=5000,
+                target_queue_ms=50,
+            )
+            controller._queue_ewma = queue_seed
+            limits = []
+            for _ in range(6):
+                permit = controller.acquire(CART)
+                controller.release(permit, 0.001)
+                limits.append(controller.snapshot()["limit"])
         return limits
 
     def test_a_past_queue_spike_decays_instead_of_pinning_the_limit(self):
