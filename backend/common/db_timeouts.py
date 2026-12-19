@@ -9,6 +9,7 @@ milliseconds.
 import functools
 from contextlib import contextmanager
 
+from django.db import connection
 from django.http import JsonResponse
 
 # Global session defaults; a DATABASE_URL -c pair overrides each.
@@ -258,8 +259,6 @@ def raw_session_sql(sql, params=None):
     These are connection settings, not application queries; keeping them off
     the ORM cursor leaves query-count pins (and the debug log) about the view.
     """
-    from django.db import connection
-
     connection.ensure_connection()
     with connection.wrap_database_errors:
         with connection.connection.cursor() as cursor:
@@ -282,8 +281,6 @@ def reset_session_timeouts():
 @contextmanager
 def money_session_timeouts():
     """The money path's session budget, for work with no HTTP middleware."""
-    from django.db import connection
-
     if connection.vendor != "postgresql":
         yield
         return

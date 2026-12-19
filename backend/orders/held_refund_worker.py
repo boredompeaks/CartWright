@@ -16,6 +16,10 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
+from common.models import AuditEvent
+from common.money import quantize_money
+
+from .inventory import with_deadlock_retries
 from .models import Order, Refund
 from .refunds import (
     RefundGatewayError,
@@ -23,6 +27,7 @@ from .refunds import (
     execute_reserved_refund,
     issue_refund,
 )
+from .webhooks import _reconcile_recorded_refunds
 
 # Historical channel, kept on purpose: the worker moved out of
 # orders.held_auto_refund and operators/tests pin that logger name for its
@@ -88,8 +93,6 @@ def execute_held_capture_refund(order_pk, gateway_payment_id):
                     # was reserved can leave it oversized. The provider
                     # refused definitively (no money moved), so reconcile
                     # and narrow the row to the proven balance first.
-                    from .inventory import with_deadlock_retries
-
                     narrowed = with_deadlock_retries(
                         _narrow_refused_intent,
                         refund.pk,
@@ -157,12 +160,6 @@ def _narrow_refused_intent(refund_pk, order_pk, gateway_payment_id):
     refund). The row stays FAILED and the 60s sweep re-runs this once the
     competing reservation settles.
     """
-    # Local import: this module is imported by webhooks' dependency chain.
-    from common.models import AuditEvent
-    from common.money import quantize_money
-
-    from .webhooks import _reconcile_recorded_refunds
-
     with transaction.atomic():
         order = Order.objects.select_for_update().get(pk=order_pk)
         _reconcile_recorded_refunds(order, gateway_payment_id)
