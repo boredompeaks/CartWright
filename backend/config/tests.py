@@ -13,11 +13,14 @@ verification, replay, reconciliation) is tested in ``orders/tests_webhooks.py``;
 what belongs here is that the family §9 reserves is mounted, and where.
 """
 
-from django.test import TestCase
+import logging
+
+from django.test import TestCase, override_settings
 from django.urls import (
     NoReverseMatch,
     Resolver404,
     get_resolver,
+    path,
     resolve,
     reverse,
 )
@@ -27,6 +30,31 @@ from ops.views import api_settings, audit_log, dashboard
 from orders.webhooks import razorpay_webhook
 from products.restock_views import restock_unsubscribe
 from products.views import product_list
+
+# The one 404 the standard envelope answers with for an unmatched path.
+NOT_FOUND_BODY = b'{"error":"Not found.","code":"not_found","details":{}}'
+
+
+def _boom_view(request):
+    raise RuntimeError("boom-pr379")
+
+
+# Only for the 500-carries-no-headers pin; not mounted in the real urlconf.
+urlpatterns = [
+    path("api/boom379/", _boom_view),
+    path("api/v1/boom379/", _boom_view),
+]
+
+
+class _ListHandler(logging.Handler):
+    """Collect records so a test can inspect what was logged."""
+
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
 
 
 class V1NamespacePinTests(TestCase):
@@ -139,3 +167,138 @@ class V1NamespacePinTests(TestCase):
             resolve("/api/v1/webhooks/razorpay/").func,
             razorpay_webhook,
         )
+
+    def test_legacy_404_is_the_envelope_without_deprecation_headers(self):
+        # The Sunset promise left with the mount: the surviving invariant is
+        # the ordinary 404 envelope, with none of the three headers on it.
+        for url_path in (
+            "/api/settings/",
+            "/api/products/",
+            "/api/cart/",
+            "/api/orders/checkout/",
+            "/api/accounts/register/",
+            "/api/admin/orders/",
+            "/api/admin/inventory/adjustments/",
+            "/api/shipping/estimate/",
+            "/api/nope-xyz-71/",
+        ):
+            with self.subTest(path=url_path):
+                response = self.client.get(url_path)
+                self.assertEqual(response.status_code, 404)
+                self.assertEqual(response["Content-Type"], "application/json")
+                self.assertEqual(response.content, NOT_FOUND_BODY)
+                self.assertIsNone(response.get("Deprecation"))
+                self.assertIsNone(response.get("Sunset"))
+                self.assertIsNone(response.get("Link"))
+
+    def test_legacy_paths_are_plain_404s_for_head_options_and_crlf(self):
+        for method in ("get", "head", "options"):
+            for url_path in ("/api/settings/", "/api/products/"):
+                with self.subTest(method=method, path=url_path):
+                    response = getattr(self.client, method)(url_path)
+                    self.assertEqual(response.status_code, 404)
+                    self.assertIsNone(response.get("Deprecation"))
+                    self.assertIsNone(response.get("Sunset"))
+                    self.assertIsNone(response.get("Link"))
+        # No APPEND_SLASH redirect may resurrect the slashless form.
+        slashless = self.client.get("/api/settings")
+        self.assertEqual(slashless.status_code, 404)
+        self.assertIsNone(slashless.get("Deprecation"))
+        # A CRLF payload cannot forge a header or split a log line.
+        crlf = self.client.get("/api/products/foo%0d%0aforged/")
+        self.assertEqual(crlf.status_code, 404)
+        self.assertEqual(crlf.content, NOT_FOUND_BODY)
+        self.assertIsNone(crlf.get("Deprecation"))
+        self.assertIsNone(crlf.get("Sunset"))
+        self.assertIsNone(crlf.get("Link"))
+
+    def test_legacy_requests_emit_no_census_log_and_leak_no_secrets(self):
+        handler = _ListHandler()
+        root = logging.getLogger()
+        old_level = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        try:
+            legacy = self.client.get(
+                "/api/settings/?token=QUERY-SECRET-XYZ",
+                HTTP_AUTHORIZATION="Bearer HEADER-SECRET-XYZ",
+            )
+            v1 = self.client.get("/api/v1/store/config/")
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(old_level)
+        self.assertEqual(legacy.status_code, 404)
+        self.assertEqual(v1.status_code, 200)
+        messages = [record.getMessage() for record in handler.records]
+        self.assertEqual(
+            [message for message in messages if message.startswith("legacy_api_hit")],
+            [],
+        )
+        output = "\n".join(messages)
+        self.assertNotIn("QUERY-SECRET-XYZ", output)
+        self.assertNotIn("HEADER-SECRET-XYZ", output)
+
+    def test_restock_alias_serves_identically_to_v1_without_legacy_headers(self):
+        legacy = self.client.get("/api/products/restock-unsubscribe/")
+        v1 = self.client.get("/api/v1/store/products/restock-unsubscribe/")
+        self.assertEqual(legacy.status_code, 200)
+        self.assertEqual(v1.status_code, 200)
+        self.assertEqual(legacy.content, v1.content)
+        for response in (legacy, v1):
+            self.assertIsNone(response.get("Deprecation"))
+            self.assertIsNone(response.get("Sunset"))
+            self.assertIsNone(response.get("Link"))
+        self.assertIs(
+            resolve("/api/products/restock-unsubscribe/").func,
+            resolve("/api/v1/store/products/restock-unsubscribe/").func,
+        )
+
+    def test_v1_twins_resolve_where_the_legacy_mapping_used_to(self):
+        # The mapping table is gone; its targets are still real routes and the
+        # legacy twins are unmatched (no redirect, no silent alias).
+        pairs = (
+            ("/api/settings/", "/api/v1/store/config/"),
+            ("/api/accounts/login/", "/api/v1/account/login/"),
+            ("/api/admin/orders/", "/api/v1/admin/orders/"),
+            ("/api/admin/orders/3/refund/", "/api/v1/admin/orders/3/refund/"),
+            (
+                "/api/admin/inventory/adjustments/",
+                "/api/v1/admin/inventory/adjustments/",
+            ),
+            ("/api/products/", "/api/v1/store/products/"),
+            ("/api/cart/", "/api/v1/store/cart/"),
+            ("/api/orders/checkout/", "/api/v1/store/orders/checkout/"),
+            ("/api/shipping/estimate/", "/api/v1/store/shipping/estimate/"),
+        )
+        for legacy_path, v1_path in pairs:
+            with self.subTest(legacy=legacy_path):
+                with self.assertRaises(Resolver404):
+                    resolve(legacy_path)
+                self.assertTrue(resolve(v1_path))
+        # The one kept alias resolves on both mounts to the same view.
+        self.assertIs(
+            resolve("/api/products/restock-unsubscribe/").func,
+            resolve("/api/v1/store/products/restock-unsubscribe/").func,
+        )
+        # The two paths the mapping deliberately left alone keep their own
+        # answers: an unknown legacy path 404s, /health/ is not an API route.
+        self.assertEqual(self.client.get("/api/nope-xyz-71/").status_code, 404)
+        self.assertEqual(self.client.get("/health/").status_code, 200)
+
+    def test_admin_health_and_500_carry_no_legacy_headers(self):
+        for url, status in (("/admin/", 302), ("/health/", 200)):
+            with self.subTest(url=url):
+                response = self.client.get(url)
+                self.assertEqual(response.status_code, status)
+                self.assertIsNone(response.get("Deprecation"))
+                self.assertIsNone(response.get("Sunset"))
+                self.assertIsNone(response.get("Link"))
+        self.client.raise_request_exception = False
+        with override_settings(ROOT_URLCONF="config.tests", DEBUG=False):
+            legacy_500 = self.client.get("/api/boom379/")
+            v1_500 = self.client.get("/api/v1/boom379/")
+        for response in (legacy_500, v1_500):
+            self.assertEqual(response.status_code, 500)
+            self.assertIsNone(response.get("Deprecation"))
+            self.assertIsNone(response.get("Sunset"))
+            self.assertIsNone(response.get("Link"))

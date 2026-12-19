@@ -91,6 +91,33 @@ class TimeoutPolicyTests(SimpleTestCase):
         self.assertNotIn("\r", log_safe("a\r\nb"))
         self.assertNotIn("\n", log_safe("a\r\nb"))
 
+    def test_legacy_api_aliases_fall_through_to_session_defaults(self):
+        # The legacy-to-v1 mapping is gone: no /api/ alias is classified any
+        # more (the kept restock alias included), so the session defaults win.
+        for legacy_path, method in (
+            ("/api/products/", "GET"),
+            ("/api/cart/", "GET"),
+            ("/api/accounts/login/", "POST"),
+            ("/api/orders/checkout/", "POST"),
+            ("/api/products/restock-unsubscribe/", "GET"),
+        ):
+            with self.subTest(path=legacy_path):
+                self.assertIsNone(timeouts_for_request(legacy_path, method))
+        # The v1 targets keep exactly the classes the old mapping pointed at.
+        self.assertEqual(
+            timeouts_for_request("/api/v1/store/products/", "GET"), (1500, 250)
+        )
+        self.assertEqual(
+            timeouts_for_request("/api/v1/store/cart/", "GET"), (3000, 1000)
+        )
+        self.assertEqual(
+            timeouts_for_request("/api/v1/account/login/", "POST"), (3000, 1000)
+        )
+        self.assertEqual(
+            timeouts_for_request("/api/v1/store/orders/checkout/", "POST"),
+            (15000, 3000),
+        )
+
     def test_global_defaults_are_the_documented_values(self):
         self.assertEqual(
             option_settings(with_session_timeout_defaults(None)),
