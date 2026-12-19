@@ -18,6 +18,7 @@ from django.shortcuts import render
 from django.urls import reverse
 
 from common.middleware import admin_audit_twin_covered, normalize_audit_field_name
+from common.models import AuditEvent
 from common.permissions import user_has_capability
 
 logger = logging.getLogger(__name__)
@@ -237,8 +238,6 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
         return (obj._meta.label_lower, obj._meta.verbose_name, str(obj.pk))
 
     def _mirror_admin_deletion(self, request, snapshot):
-        from common.models import AuditEvent
-
         label, verbose_name, object_id = snapshot
         try:
             with transaction.atomic():
@@ -262,10 +261,6 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
             )
 
     def _mirror_admin_audit(self, request, obj, event_type, action, message):
-        # Lazy: common.models imports the audit sanitizer; keep the same
-        # discipline log_mutation uses to avoid a cycle at import time.
-        from common.models import AuditEvent
-
         if obj.pk is None or not message:
             # An empty message is Django logging an unchanged save (e.g.
             # SiteSettings saved untouched): object history keeps its

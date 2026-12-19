@@ -61,10 +61,11 @@ extend-exclude = ["*.md"]
 # sites are quoted-identifier SQL, list-argv subprocess and backoff jitter,
 # each a per-site security review rather than a lint pass), C90 35
 # (complexity refactors of the money paths are behaviour-risky work, not
-# lint), PLC0415 716 (imports inside functions are this tree's
-# test-isolation idiom), and BLE/TRY/RUF/FURB (churn- or behaviour-led).
+# lint), and BLE/TRY/RUF/FURB (churn- or behaviour-led).
 # Each is one config line plus its own fix pass whenever someone wants it.
-select = ["E", "F", "W", "I", "B", "C4", "DJ", "UP", "SIM"]
+# PLC0415 (#70) is selected; the remaining sites are scoped in
+# per-file-ignores below, where each has no top-level equivalent.
+select = ["E", "F", "W", "I", "B", "C4", "DJ", "UP", "SIM", "PLC0415"]
 
 # E501 only -- every other selected rule stays live. Line length belongs to
 # the FORMATTER: it took this tree from 330 lines over 88 down to 49
@@ -88,6 +89,27 @@ ignore = ["E501", "DJ001", "DJ012", "SIM117"]
 # removal. The follow-up that would retire this ignore is to compare
 # str(candidate) so exotic digits can match at all (proposed, not shipped).
 "common/totp.py" = ["F841"]
+# PLC0415 (#70): the function-level imports left after the fix slices, each
+# with no top-level equivalent.
+#   apps.py -- AppConfig.ready() registration runs after the app registry
+#     exists; importing checks/notifications at module scope is the
+#     documented Django anti-pattern.
+#   migrations -- frozen history; editing an applied migration is worse.
+#   test modules -- per-test patch isolation and fixture locality.
+#   common/sentry.py -- settings imports it mid-boot, and an unconfigured
+#     process must never load the SDK (pinned by test_error_tracking).
+#   ops/management/commands/sentry_send_probe.py -- the SDK is optional: a
+#     dry run must work where it is not installed.
+#   manage.py -- Django boilerplate.
+"**/apps.py" = ["PLC0415"]
+"**/migrations/**" = ["PLC0415"]
+"**/tests/**" = ["PLC0415"]
+"**/tests.py" = ["PLC0415"]
+"**/tests_*.py" = ["PLC0415"]
+"**/test_*.py" = ["PLC0415"]
+"common/sentry.py" = ["PLC0415"]
+"ops/management/commands/sentry_send_probe.py" = ["PLC0415"]
+"manage.py" = ["PLC0415"]
 
 [tool.mypy]
 # mypy, scoped and incremental (TIER-2, item 4).

@@ -29,8 +29,10 @@ from .held_refund_worker import _narrow_refused_intent as _narrow_refused_intent
 from .held_refund_worker import (
     execute_held_capture_refund as execute_held_capture_refund,
 )
+from .inventory import with_deadlock_retries
 from .lifecycle import PAYMENT_CAPTURE_HELD, register_lifecycle_hook
 from .models import Order, Refund
+from .recorded_refunds import _reconcile_bound_refunds
 from .refunds import (
     RefundRefused,
     _transition_refund,
@@ -40,6 +42,7 @@ from .refunds import (
 )
 from .state import CAPTURED_MONEY_PAYMENT_STATUSES
 from .tasks import issue_held_capture_refund
+from .webhooks import _reconcile_recorded_refunds
 
 logger = logging.getLogger(__name__)
 
@@ -76,8 +79,6 @@ def _reserve_held_intent(order_pk, gateway_payment_id):
     exhausted one raises before any dispatch, leaving the held stamp for
     ``reconcile_held_capture_refunds`` (which comes back through here).
     """
-    from .inventory import with_deadlock_retries
-    from .webhooks import _reconcile_recorded_refunds
 
     def _once():
         with transaction.atomic():
@@ -105,8 +106,6 @@ def _reserve_held_intent(order_pk, gateway_payment_id):
         # The reconcile rode the refused reservation's transaction and rolled
         # back with it; commit it alone so a booked refund (and the clamp it
         # drives) is not invisible to the next balance read.
-        from .recorded_refunds import _reconcile_bound_refunds
-
         try:
             with_deadlock_retries(_reconcile_bound_refunds, gateway_payment_id)
         except Exception:

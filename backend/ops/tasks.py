@@ -7,6 +7,8 @@ manual run are one implementation.
 from celery import shared_task
 from django.core.management import call_command
 
+from .alerts import notify_intent_persist_failure
+
 _VERBOSITY = 0
 
 
@@ -27,8 +29,6 @@ def send_notification_persist_failure_alert(event_type, reason):
     The failure has no row to replay, and a public request path must never
     send SMTP inline, so the request path only queues this task.
     """
-    from .alerts import notify_intent_persist_failure
-
     return notify_intent_persist_failure(event_type, reason)
 
 
