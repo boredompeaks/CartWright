@@ -557,9 +557,9 @@ class Product(models.Model):
 class ProductVariantQuerySet(models.QuerySet):
     """Bulk writes keep Product's variant aggregates exact or are refused.
 
-    ``update()`` cannot maintain them, so the columns they derive from are
-    refused; ``bulk_create()`` and ``delete()`` refresh the affected products
-    under the product row locks (product before variant).
+    ``update()``/``bulk_update()`` cannot maintain them, so the columns they
+    derive from are refused; ``bulk_create()`` and ``delete()`` refresh the
+    affected products under the product row locks (product before variant).
     """
 
     def _lock_products(self, product_ids):
@@ -580,10 +580,21 @@ class ProductVariantQuerySet(models.QuerySet):
             )
         return super().update(**kwargs)
 
+    def bulk_update(self, objs, fields, *args, **kwargs):
+        derived = {"product", "product_id", "price", "is_active"}.intersection(fields)
+        if derived:
+            raise ValueError(
+                "ProductVariant product/price/is_active bulk updates must go "
+                "through save(): the Product catalogue aggregates are "
+                f"maintained there (fields: {', '.join(sorted(derived))})."
+            )
+        return super().bulk_update(objs, fields, *args, **kwargs)
+
     def bulk_create(self, objs, *args, **kwargs):
         objs = list(objs)
         product_ids = {obj.product_id for obj in objs if obj.product_id is not None}
         with transaction.atomic():
+            lock_catalogue_aggregates()
             ids = self._lock_products(product_ids)
             created = super().bulk_create(objs, *args, **kwargs)
             Product.refresh_aggregate_rows(ids)

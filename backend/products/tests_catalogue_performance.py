@@ -416,6 +416,48 @@ class ProductVariantBulkUpdateGuardTests(ApiTestCase):
         product.variants.update(position=7)
         self.assertEqual(product.variants.get().position, 7)
 
+    def test_queryset_bulk_update_of_derived_columns_is_refused(self):
+        product = self.make_product()
+        other = self.make_product(name="Other Rose")
+        for field, value in (
+            ("price", None),
+            ("is_active", False),
+            ("product", other),
+            ("product_id", other.pk),
+        ):
+            variant = product.variants.get()
+            setattr(variant, field, value)
+            with self.subTest(field=field):
+                with self.assertRaisesMessage(
+                    ValueError,
+                    "ProductVariant product/price/is_active bulk updates must go "
+                    "through save()",
+                ):
+                    ProductVariant.objects.bulk_update([variant], [field])
+
+    def test_queryset_bulk_update_of_other_columns_still_works(self):
+        product = self.make_product()
+        variants = list(product.variants.all())
+        variants.append(
+            ProductVariant.objects.create(
+                product=product, name="Second", price=Decimal("2.00")
+            )
+        )
+        for index, variant in enumerate(variants):
+            variant.position = index + 1
+        with CaptureQueriesContext(connection) as captured:
+            ProductVariant.objects.bulk_update(variants, ["position"], batch_size=1)
+        updates = [
+            query
+            for query in captured.captured_queries
+            if query["sql"].lstrip().upper().startswith("UPDATE")
+        ]
+        self.assertEqual(len(updates), 2)
+        self.assertEqual(
+            list(product.variants.order_by("id").values_list("position", flat=True)),
+            [1, 2],
+        )
+
 
 @tag("products")
 class StaleInstanceAggregateTests(ApiTestCase):
@@ -1084,6 +1126,39 @@ class CatalogueLockOrderTests(ApiTestCase):
         ]
         self.assertTrue(advisory, "the bulk delete took no advisory lock")
         self.assertTrue(product_locks, "the bulk delete locked no product row")
+        self.assertLess(
+            min(advisory),
+            min(product_locks),
+            "the advisory lock must precede every product row lock",
+        )
+
+    def test_bulk_create_takes_the_advisory_lock_before_product_locks(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("the catalogue advisory lock is PostgreSQL-only")
+        with CaptureQueriesContext(connection) as captured:
+            ProductVariant.objects.bulk_create(
+                [
+                    ProductVariant(
+                        product=self.product,
+                        name="Bulk Third",
+                        sku="bulk-third",
+                        price=Decimal("3.00"),
+                    )
+                ]
+            )
+        statements = [query["sql"] for query in captured.captured_queries]
+        advisory = [
+            index
+            for index, sql in enumerate(statements)
+            if "pg_advisory_xact_lock" in sql
+        ]
+        product_locks = [
+            index
+            for index, sql in enumerate(statements)
+            if "FOR UPDATE" in sql and "products_products" in sql
+        ]
+        self.assertTrue(advisory, "bulk_create took no advisory lock")
+        self.assertTrue(product_locks, "bulk_create locked no product row")
         self.assertLess(
             min(advisory),
             min(product_locks),
