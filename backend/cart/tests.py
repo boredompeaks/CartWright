@@ -24,17 +24,19 @@ from orders.models import Order
 
 @tag("cart")
 class CartLazyCreationTests(ApiTestCase):
-    def test_get_creates_session_cart_lazily(self):
+    def test_get_mints_no_session_or_cart(self):
         self.assertEqual(Cart.objects.count(), 0)
 
         res = self.client.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["items"], [])
-        self.assertEqual(Cart.objects.count(), 1)
+        self.assertIsNone(res.data["id"])
+        self.assertEqual(Cart.objects.count(), 0)
 
     def test_get_reuses_the_same_cart_across_requests(self):
-        first = self.client.get("/api/v1/store/cart/").data
+        product = self.make_product()
+        first = self.seed_session_cart([(product, 1)])
         second = self.client.get("/api/v1/store/cart/").data
         self.assertEqual(first["id"], second["id"])
         self.assertEqual(Cart.objects.count(), 1)
@@ -192,6 +194,8 @@ class CartItemDeleteTests(ApiTestCase):
         self.assertEqual(res.status_code, 404, res.data)
 
     def test_v09_cart_payload_excludes_session_id(self):
+        product = self.make_product()
+        self.seed_session_cart([(product, 1)])
         res = self.client.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)
@@ -212,9 +216,8 @@ class CrossSessionIsolationTests(ApiTestCase):
         owned_item = CartItem.objects.get()
 
         attacker = self.fresh_client()
-        self.assertEqual(
-            attacker.get("/api/v1/store/cart/").status_code, 200
-        )  # own session/cart
+        attacker_product = self.make_product()
+        self.seed_session_cart([(attacker_product, 1)], client=attacker)
 
         res = attacker.patch(
             f"/api/v1/store/cart/{owned_item.id}/", {"quantity": 1}, format="json"
@@ -246,9 +249,9 @@ class CrossSessionIsolationTests(ApiTestCase):
         mine = self.seed_session_cart([(product, 1)])
 
         other = self.fresh_client()
-        theirs = other.get("/api/v1/store/cart/").data
+        theirs = self.seed_session_cart([(product, 1)], client=other)
         self.assertNotEqual(mine["id"], theirs["id"])
-        self.assertEqual(theirs["items"], [])
+        self.assertEqual(len(theirs["items"]), 1)
 
     def test_model_string_representation(self):
         product = self.make_product()
@@ -582,20 +585,35 @@ class CartOwnershipTests(ApiTestCase):
 
     def test_authenticated_request_gets_the_account_cart(self):
         _, token = self.api_login("buyer")
+        added = self.client.post(
+            "/api/v1/store/cart/",
+            {"product_id": self.product.id, "quantity": 2},
+            format="json",
+        )
+        self.assertEqual(added.status_code, 201, added.data)
 
         res = self.client.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["id"], added.data["id"])
         cart = Cart.objects.get(id=res.data["id"])
         self.assertEqual(cart.user, self.buyer)
         self.assertIsNone(cart.session_id)
         self.assertFalse(Cart.objects.filter(session_id__isnull=False).exists())
 
     def test_anonymous_request_gets_the_session_cart(self):
+        added = self.client.post(
+            "/api/v1/store/cart/",
+            {"product_id": self.product.id, "quantity": 1},
+            format="json",
+        )
+        self.assertEqual(added.status_code, 201, added.data)
+
         res = self.client.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)
         cart = Cart.objects.get(id=res.data["id"])
+        self.assertEqual(cart.id, added.data["id"])
         self.assertIsNone(cart.user_id)
         self.assertEqual(cart.session_id, self.client.session.session_key)
         self.assertEqual(self.current_cart().id, cart.id)
@@ -611,18 +629,32 @@ class CartOwnershipTests(ApiTestCase):
         other = self.fresh_client()
         self.make_user("other")
         self.api_login("other", client=other)
+        other_add = other.post(
+            "/api/v1/store/cart/",
+            {"product_id": self.product.id, "quantity": 1},
+            format="json",
+        )
+        self.assertEqual(other_add.status_code, 201, other_add.data)
         res = other.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)
-        self.assertEqual(res.data["items"], [])
+        self.assertEqual(len(res.data["items"]), 1)
+        self.assertEqual(res.data["id"], other_add.data["id"])
         self.assertNotEqual(res.data["id"], Cart.objects.get(user=self.buyer).id)
 
     def test_one_cart_per_user_across_requests(self):
         _, token = self.api_login("buyer")
+        added = self.client.post(
+            "/api/v1/store/cart/",
+            {"product_id": self.product.id, "quantity": 1},
+            format="json",
+        )
+        self.assertEqual(added.status_code, 201, added.data)
 
         first = self.client.get("/api/v1/store/cart/").data
         second = self.client.get("/api/v1/store/cart/").data
 
+        self.assertEqual(first["id"], added.data["id"])
         self.assertEqual(first["id"], second["id"])
         self.assertEqual(Cart.objects.filter(user=self.buyer).count(), 1)
 
@@ -633,12 +665,7 @@ class CartOwnershipTests(ApiTestCase):
                 Cart.objects.create(user=self.buyer, session_id=None)
 
     def test_a_guest_cart_is_unchanged_for_a_visitor_who_never_signs_in(self):
-        first = self.client.get("/api/v1/store/cart/").data
-        self.client.post(
-            "/api/v1/store/cart/",
-            {"product_id": self.product.id, "quantity": 1},
-            format="json",
-        )
+        first = self.seed_session_cart([(self.product, 1)])
         second = self.client.get("/api/v1/store/cart/").data
 
         self.assertEqual(first["id"], second["id"])
@@ -651,7 +678,11 @@ class CartOwnershipTests(ApiTestCase):
         login_client = self.fresh_client()
         _, token = self.api_login("buyer", client=login_client)
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
-        self.client.get("/api/v1/store/cart/")
+        self.client.post(
+            "/api/v1/store/cart/",
+            {"product_id": self.product.id, "quantity": 2},
+            format="json",
+        )
 
         res = self.client.patch(
             f"/api/v1/store/cart/{guest_item.id}/", {"quantity": 5}, format="json"

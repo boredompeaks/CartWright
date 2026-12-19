@@ -26,6 +26,12 @@ class CartSerializer(serializers.ModelSerializer):
 
     coupon_code = serializers.SerializerMethodField()
 
+    # The boot GET answers the empty shape with no cart row behind it, so the
+    # declared contract admits nulls here; a cart-bearing response fills them.
+    id = serializers.IntegerField(read_only=True, allow_null=True)
+    created_at = serializers.DateTimeField(read_only=True, allow_null=True)
+    updated_at = serializers.DateTimeField(read_only=True, allow_null=True)
+
     class Meta:
         model = Cart
         # No `session_id`: the client already owns the session cookie, and
@@ -52,7 +58,18 @@ def serialize_cart(cart):
     reads the variant list several times per product; unpreloaded that is one
     product query and eight variant queries per line. Prefetching makes the
     serialization cost flat in the number of items.
+
+    ``cart`` is None for a caller that owns no cart yet: the boot GET answers
+    the same shape with no id rather than minting a session and cart row.
     """
+    if cart is None:
+        return {
+            "id": None,
+            "items": [],
+            "coupon_code": None,
+            "created_at": None,
+            "updated_at": None,
+        }
     # task: PR361 -- prefetch on the cart the caller already loaded instead of
     # re-reading it: an empty cart must stay at session + cart + items, and a
     # cart deleted concurrently must serialize in memory, not raise.

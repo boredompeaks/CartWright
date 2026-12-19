@@ -108,7 +108,8 @@ named in the E2E section below).
 
 ### cart (7 enumerated) — DELIVERED in `cart/tests.py` (50 tests)
 
-23. GET creates the session cart lazily — DELIVERED.
+23. GET mints no session or cart (the first mutation creates them) and the
+    hot reads perform zero writes — DELIVERED in `cart/test_read_paths.py`.
 24. Add item: new row with correct quantity — DELIVERED.
 25. Add item: existing row quantity accumulates — DELIVERED.
 26. Quantity > stock → 400 (new *and* accumulate paths) — DELIVERED.
