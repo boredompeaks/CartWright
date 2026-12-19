@@ -224,7 +224,7 @@
   {
     "test_id": "TimeoutPolicyTests.test_legacy_api_aliases_get_the_same_class",
     "reason_code": "OBSOLETE_BEHAVIOUR",
-    "covered_by": "backend/tests/test_db_timeouts.py::TimeoutPolicyTests::test_legacy_api_aliases_fall_through_to_session_defaults",
-    "reason": "The legacy-to-v1 mapping is dropped from the DB-timeout classifier; the added test pins every former alias (kept restock alias included) to the session defaults while the v1 targets keep their classes."
+    "covered_by": "backend/tests/test_db_timeouts.py::DatabaseTimeoutMiddlewareLiveTests::test_legacy_alias_keeps_the_session_defaults",
+    "reason": "The legacy-to-v1 remap is dropped from the DB-timeout middleware itself; the added live test drives the middleware with former aliases and pins the session defaults (5s/1s) in force at the view, while the v1 twins keep their classes. The classifier-table pin test_legacy_api_aliases_fall_through_to_session_defaults stays."
   }
 ]

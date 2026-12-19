@@ -507,6 +507,31 @@ class DatabaseTimeoutMiddlewareLiveTests(TransactionTestCase):
                 self.assertEqual(observed["timeouts"], expected)
                 self.assertEqual(self.session_timeouts(), (5000, 1000))
 
+    def test_legacy_alias_keeps_the_session_defaults(self):
+        # The legacy-to-v1 remap is gone from the middleware itself, not just
+        # from the classifier table: a legacy alias reaches the view with the
+        # session defaults still in force, while its v1 twin keeps its class.
+        observed = {}
+
+        def show_view(request):
+            observed["timeouts"] = self.session_timeouts()
+            return HttpResponse("ok")
+
+        middleware = DatabaseTimeoutMiddleware(show_view)
+        cases = (
+            ("/api/products/", (5000, 1000)),
+            ("/api/orders/checkout/", (5000, 1000)),
+            ("/api/products/restock-unsubscribe/", (5000, 1000)),
+            ("/api/v1/store/products/", (1500, 250)),
+            ("/api/v1/store/orders/checkout/", (15000, 3000)),
+        )
+        for url, expected in cases:
+            with self.subTest(path=url):
+                response = middleware(self.factory.get(url))
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(observed["timeouts"], expected)
+        self.assertEqual(self.session_timeouts(), (5000, 1000))
+
     def test_money_task_budget_is_15s_3s_and_restored(self):
         from common.db_timeouts import money_path_budget
 
