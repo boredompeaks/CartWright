@@ -1,0 +1,112 @@
+name: Cartwright Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - "**/*.md"
+      - "backend/docs/**"
+
+concurrency:
+  group: cartwright-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  review:
+    if: >
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      # A bot-account PAT or GitHub App token gives the reviewer its own
+      # identity. Without it, comments come from github-actions[bot].
+      GH_TOKEN: ${{ secrets.CARTWRIGHT_BOT_TOKEN || github.token }}
+      MODEL: ${{ vars.CARTWRIGHT_REVIEW_MODEL }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      PR_TITLE: ${{ github.event.pull_request.title }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Checkout the PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install OpenCode
+        run: npm install --global @opencode/cli
+
+      - name: Install the reviewer agent
+        run: |
+          mkdir -p .opencode/agents
+          cp .github/cartwright/reviewer-agent.md .opencode/agents/cartwright-review.md
+
+      - name: Prepare the diff
+        run: |
+          set -euo pipefail
+          gh pr diff "$PR" > "$RUNNER_TEMP/pr.diff"
+          BYTES=$(wc -c < "$RUNNER_TEMP/pr.diff")
+          echo "diff bytes: $BYTES"
+          MAX=150000
+          if [ "$BYTES" -gt "$MAX" ]; then
+            head -c "$MAX" "$RUNNER_TEMP/pr.diff" > "$RUNNER_TEMP/pr.capped"
+            printf '\n\n[DIFF TRUNCATED: showing %s of %s bytes]\n' "$MAX" "$BYTES" >> "$RUNNER_TEMP/pr.capped"
+            mv "$RUNNER_TEMP/pr.capped" "$RUNNER_TEMP/pr.diff"
+          fi
+
+      - name: Review
+        run: |
+          set -euo pipefail
+          if [ -z "${MODEL:-}" ]; then
+            echo "Set the CARTWRIGHT_REVIEW_MODEL repository variable first." >&2
+            exit 1
+          fi
+          opencode run --standalone --archived \
+            --agent cartwright-review \
+            --model "$MODEL" \
+            --file "$RUNNER_TEMP/pr.diff" \
+            "Review pull request #$PR in $REPO. Title: $PR_TITLE. Base: $BASE_SHA. Head: $HEAD_SHA. The diff is attached as pr.diff and the checkout is the PR head. Find what would break first in production and what an adversary would exploit first. Follow your review rubric, cite file:line, and output only the review." \
+            > "$RUNNER_TEMP/review.md" 2> "$RUNNER_TEMP/review.err" || {
+              echo "opencode run failed"
+              cat "$RUNNER_TEMP/review.err"
+              exit 1
+            }
+          if [ ! -s "$RUNNER_TEMP/review.md" ]; then
+            echo "opencode produced no review"
+            cat "$RUNNER_TEMP/review.err"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/review.md"
+
+      - name: Post or update the review comment
+        run: |
+          set -euo pipefail
+          MARKER='<!-- cartwright-review -->'
+          # Build the body and cap it below GitHub's 65536-character limit.
+          # jq slices characters, so multi-byte text is never cut mid-codepoint.
+          jq -Rs --arg marker "$MARKER" --arg sha "$HEAD_SHA" --arg model "$MODEL" '
+            $marker + "\n\n" + .
+            + "\n\n---\n<sub>Cartwright review · `" + $model + "` · " + $sha + "</sub>"
+            | .[0:64000]
+          ' "$RUNNER_TEMP/review.md" > "$RUNNER_TEMP/comment.txt"
+          jq -n --rawfile body "$RUNNER_TEMP/comment.txt" '{body: $body}' > "$RUNNER_TEMP/payload.json"
+
+          COMMENT_ID=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq '.[] | select(.body | contains("<!-- cartwright-review -->")) | .id' | tail -n 1)
+
+          if [ -n "$COMMENT_ID" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$COMMENT_ID" --input "$RUNNER_TEMP/payload.json" > /dev/null
+            echo "updated comment $COMMENT_ID"
+          else
+            gh api -X POST "repos/$REPO/issues/$PR/comments" --input "$RUNNER_TEMP/payload.json" > /dev/null
+            echo "created a review comment"
+          fi
