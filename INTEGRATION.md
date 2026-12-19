@@ -35,8 +35,10 @@ in, and how to extend.
   Permission, transaction and idempotency semantics are not in the schema --
   `api-contract.md` above remains authoritative for those.
 - The design rationale is [`backend/docs/architecture.md`](backend/docs/architecture.md).
-- The current namespaced surface is `/api/v1/{store,account,admin,webhooks}/...`.
-  The older `/api/...` paths remain aliases until the frontend base-URL cutover.
+- The API surface is `/api/v1/{store,account,admin,webhooks}/...`; the legacy
+  `/api/...` mount is removed. The only `/api/...` spellings left are the
+  already-emailed `/api/products/restock-unsubscribe/` alias and the refresh
+  cookie's `Path=/api/` (which covers v1 too).
 - Auth: JWT for customer/order endpoints, Django session for the anonymous cart
   (checkout needs both cookies and the Bearer token), capability checks for
   staff. The admin UI additionally requires TOTP.

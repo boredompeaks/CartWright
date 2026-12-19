@@ -39,7 +39,7 @@ class ApiStockAtCreationTests(ApiTestCase):
 
     def test_api_create_persists_the_opening_stock(self):
         res = self.client.post(
-            "/api/products/", self._payload("Opening Rose", 7), format="json"
+            "/api/v1/store/products/", self._payload("Opening Rose", 7), format="json"
         )
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(res.data["stock"], 7)
@@ -52,7 +52,7 @@ class ApiStockAtCreationTests(ApiTestCase):
             with self.subTest(stock=stock):
                 name = f"Edge Opening {stock}"
                 res = self.client.post(
-                    "/api/products/", self._payload(name, stock), format="json"
+                    "/api/v1/store/products/", self._payload(name, stock), format="json"
                 )
                 self.assertEqual(res.status_code, 201, res.data)
                 self.assertEqual(res.data["stock"], stock)
@@ -61,7 +61,7 @@ class ApiStockAtCreationTests(ApiTestCase):
     def test_api_create_without_a_stock_field_keeps_the_model_default(self):
         payload = self._payload("No Stock Given", 5)
         payload.pop("stock")
-        res = self.client.post("/api/products/", payload, format="json")
+        res = self.client.post("/api/v1/store/products/", payload, format="json")
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(res.data["stock"], 0)
         self.assertEqual(Product.objects.get(name="No Stock Given").stock, 0)

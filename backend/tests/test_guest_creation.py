@@ -53,7 +53,7 @@ class GuestCheckoutCreationTestBase(ApiTestCase):
         client=None,
         key=None,
         guest_email=GUEST_EMAIL,
-        path="/api/orders/checkout/",
+        path="/api/v1/store/orders/checkout/",
         **overrides,
     ):
         # Checkout requires a key (#122 C3); the default pins one stable
@@ -200,7 +200,7 @@ class GuestCheckoutCreationTests(GuestCheckoutCreationTestBase):
     def test_an_invalid_guest_email_leaves_the_cart_and_coupon_untouched(self):
         coupon = self.make_coupon(code="SAVE10", discount_value="10", usage_limit=5)
         applied = self.guest.post(
-            "/api/cart/coupon/", {"code": coupon.code}, format="json"
+            "/api/v1/store/cart/coupon/", {"code": coupon.code}, format="json"
         )
         self.assertEqual(applied.status_code, 200, applied.data)
 
@@ -220,7 +220,7 @@ class GuestCheckoutCreationTests(GuestCheckoutCreationTestBase):
         key = "shared-key-001"
 
         account_order = self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY=key,
@@ -266,7 +266,7 @@ class GuestTokenDisclosureTests(GuestCheckoutCreationTestBase):
         order = Order.objects.get(id=res.data["id"])
 
         read = self.guest.get(
-            f"/api/orders/guest/{order.order_number}/", **{TOKEN_HEADER: token}
+            f"/api/v1/store/orders/guest/{order.order_number}/", **{TOKEN_HEADER: token}
         )
         self.assertEqual(read.status_code, 200, read.data)
         self.assert_no_token(read, token)
@@ -275,8 +275,8 @@ class GuestTokenDisclosureTests(GuestCheckoutCreationTestBase):
         staff = self.make_staff("root")
         api_client = self.fresh_client()
         api_client.force_authenticate(staff)
-        listing = api_client.get("/api/admin/orders/")
-        detail = api_client.get(f"/api/admin/orders/{order.id}/")
+        listing = api_client.get("/api/v1/admin/orders/")
+        detail = api_client.get(f"/api/v1/admin/orders/{order.id}/")
         self.assertEqual(listing.status_code, 200, listing.data)
         self.assertEqual(detail.status_code, 200, detail.data)
         self.assert_no_token(listing, token)
@@ -301,10 +301,12 @@ class GuestTokenDisclosureTests(GuestCheckoutCreationTestBase):
         coupon = self.make_coupon(code="SAVE10", discount_value="10")
 
         add = self.guest.post(
-            "/api/cart/", {"product_id": self.product.id, "quantity": 1}, format="json"
+            "/api/v1/store/cart/",
+            {"product_id": self.product.id, "quantity": 1},
+            format="json",
         )
         applied = self.guest.post(
-            "/api/cart/coupon/", {"code": coupon.code}, format="json"
+            "/api/v1/store/cart/coupon/", {"code": coupon.code}, format="json"
         )
 
         self.assertEqual(add.status_code, 201, add.data)
@@ -320,11 +322,11 @@ class GuestCheckoutCsrfTests(ApiTestCase):
         )
         client = APIClient(enforce_csrf_checks=True)
 
-        boot = client.get("/api/cart/")
+        boot = client.get("/api/v1/store/cart/")
         self.assertEqual(boot.status_code, 200, boot.data)
         csrf_token = client.cookies[settings.CSRF_COOKIE_NAME].value
         add = client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": product.id, "quantity": 2},
             format="json",
             HTTP_X_CSRFTOKEN=csrf_token,
@@ -332,7 +334,7 @@ class GuestCheckoutCsrfTests(ApiTestCase):
         self.assertEqual(add.status_code, 201, add.data)
 
         blocked = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email=GUEST_EMAIL),
             format="json",
             HTTP_IDEMPOTENCY_KEY="guest-csrf-checkout",
@@ -341,7 +343,7 @@ class GuestCheckoutCsrfTests(ApiTestCase):
         self.assertEqual(Order.objects.count(), 0)
 
         allowed = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email=GUEST_EMAIL),
             format="json",
             HTTP_X_CSRFTOKEN=csrf_token,

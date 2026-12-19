@@ -254,14 +254,14 @@ class SpikeDashboardWiringTests(ApiTestCase):
 class SecurityChangeAlertTests(ApiTestCase):
     def _reset_password(self, username):
         res = self.client.post(
-            "/api/accounts/password-reset/",
+            "/api/v1/account/password-reset/",
             {"email": f"{username}@example.com"},
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         uid, token = extract_link_params(mail.outbox[-1].body, "reset-password")
         return self.client.post(
-            "/api/accounts/password-reset/confirm/",
+            "/api/v1/account/password-reset/confirm/",
             {"uid": uid, "token": token, "password": "N3w-Passphrase!"},
             format="json",
         )

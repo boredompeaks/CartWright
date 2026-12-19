@@ -42,7 +42,7 @@ class NonObjectBodyRefusalMixin:
 
 @tag("orders")
 class RefundNonObjectBodyTests(NonObjectBodyRefusalMixin, ApiTestCase):
-    PATH = "/api/admin/orders/{order_id}/refund/"
+    PATH = "/api/v1/admin/orders/{order_id}/refund/"
 
     def setUp(self):
         self.buyer = self.make_user("buyer")
@@ -92,13 +92,15 @@ class PaymentNonObjectBodyTests(NonObjectBodyRefusalMixin, ApiTestCase):
         self.client.force_authenticate(self.buyer)
 
     def test_create_payment_refuses_a_non_object_body_like_an_empty_object(self):
-        expected = self._refuse_same_as_empty_object("/api/orders/payment/")
+        expected = self._refuse_same_as_empty_object("/api/v1/store/orders/payment/")
         self.assertEqual(expected.data["error"], "order_id is required")
         self.order.refresh_from_db()
         self.assertIsNone(self.order.razorpay_order_id)
 
     def test_verify_payment_refuses_a_non_object_body_like_an_empty_object(self):
-        expected = self._refuse_same_as_empty_object("/api/orders/payment/verify/")
+        expected = self._refuse_same_as_empty_object(
+            "/api/v1/store/orders/payment/verify/"
+        )
         self.assertEqual(expected.data["error"], "Payment details are required")
         self.order.refresh_from_db()
         self.assertEqual(self.order.status, "pending")
@@ -116,7 +118,7 @@ class CheckoutNonObjectBodyTests(NonObjectBodyRefusalMixin, ApiTestCase):
 
     def test_checkout_refuses_a_non_object_body_like_an_empty_object(self):
         expected = self._refuse_same_as_empty_object(
-            "/api/orders/checkout/", HTTP_IDEMPOTENCY_KEY="nonobject-checkout"
+            "/api/v1/store/orders/checkout/", HTTP_IDEMPOTENCY_KEY="nonobject-checkout"
         )
         # The caller HAS a session cart, so this reaches the endpoint's own missing-field refusal, past the cart gates.
         self.assertEqual(expected.data["error"], "full_name is required")
@@ -124,7 +126,9 @@ class CheckoutNonObjectBodyTests(NonObjectBodyRefusalMixin, ApiTestCase):
         self.assertEqual(self.cart.items.count(), 1)
 
     def test_apply_coupon_refuses_a_non_object_body_like_an_empty_object(self):
-        expected = self._refuse_same_as_empty_object("/api/orders/apply-coupon/")
+        expected = self._refuse_same_as_empty_object(
+            "/api/v1/store/orders/apply-coupon/"
+        )
         self.assertEqual(expected.data["error"], "Coupon code is required")
         self.cart.refresh_from_db()
         self.assertIsNone(self.cart.coupon_id)
@@ -132,7 +136,7 @@ class CheckoutNonObjectBodyTests(NonObjectBodyRefusalMixin, ApiTestCase):
 
 @tag("products")
 class InventoryAdjustNonObjectBodyTests(NonObjectBodyRefusalMixin, ApiTestCase):
-    URL = "/api/products/inventory/adjustments/"
+    URL = "/api/v1/store/products/inventory/adjustments/"
     ADMIN_URL = "/api/v1/admin/inventory/adjustments/"
 
     def setUp(self):

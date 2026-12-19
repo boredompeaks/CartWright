@@ -29,7 +29,7 @@ class MultiVariantLineTests(ApiTestCase):
 
     def _add(self, variant_id, quantity):
         return self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {
                 "product_id": self.product.id,
                 "variant_id": variant_id,
@@ -67,7 +67,7 @@ class MultiVariantLineTests(ApiTestCase):
         self.assertEqual(self._add(self.variant_a.id, 2).status_code, 201)
         self.assertEqual(self._add(self.variant_b.id, 1).status_code, 201)
         res = self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": 1},
             format="json",
         )
@@ -156,9 +156,11 @@ class MultiVariantLineTests(ApiTestCase):
         self.assertEqual(placed.status_code, 201, placed.data)
         order = Order.objects.get(pk=placed.data["id"])
         self.razorpay_mock()
-        self.client.post("/api/orders/payment/", {"order_id": order.id}, format="json")
+        self.client.post(
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
+        )
         verified = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": "order_TEST0001",
@@ -393,7 +395,7 @@ class MultiVariantLineTests(ApiTestCase):
         cart = Cart.objects.get(user__username="buyer")
         item_a = cart.items.get(variant=self.variant_a)
         res = self.client.patch(
-            f"/api/cart/{item_a.id}/",
+            f"/api/v1/store/cart/{item_a.id}/",
             {"quantity": 2, "variant_id": self.variant_b.id},
             format="json",
         )

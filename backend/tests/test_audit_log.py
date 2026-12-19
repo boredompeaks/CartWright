@@ -58,7 +58,7 @@ class ApiPrivilegedActionLoggingTests(ApiTestCase):
 
     def test_create_logs_addition_naming_the_actor(self):
         res = self.client.post(
-            "/api/products/", write_payload("Audit Rose"), format="json"
+            "/api/v1/store/products/", write_payload("Audit Rose"), format="json"
         )
         self.assertEqual(res.status_code, 201, res.data)
         product = Product.objects.get(name="Audit Rose")
@@ -72,11 +72,11 @@ class ApiPrivilegedActionLoggingTests(ApiTestCase):
     def test_patch_and_put_each_log_a_change(self):
         product = self.make_product(name="Edit Rose")
         res = self.client.patch(
-            f"/api/products/{product.slug}/", {"price": "11.00"}, format="json"
+            f"/api/v1/store/products/{product.slug}/", {"price": "11.00"}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         res = self.client.put(
-            f"/api/products/{product.slug}/",
+            f"/api/v1/store/products/{product.slug}/",
             write_payload("Edit Rose"),
             format="json",
         )
@@ -91,7 +91,7 @@ class ApiPrivilegedActionLoggingTests(ApiTestCase):
 
     def test_delete_logs_deletion_that_outlives_the_row(self):
         product = self.make_product(name="Doomed Rose")
-        res = self.client.delete(f"/api/products/{product.slug}/")
+        res = self.client.delete(f"/api/v1/store/products/{product.slug}/")
         self.assertEqual(res.status_code, 204)
         entry = LogEntry.objects.get(change_message="Deleted via API.")
         self.assertEqual(entry.user, self.writer)
@@ -105,14 +105,14 @@ class ApiPrivilegedActionLoggingTests(ApiTestCase):
         support_client = self.fresh_client()
         self.api_login("blocked-scribe", client=support_client)
         res = support_client.post(
-            "/api/products/", write_payload("Blocked"), format="json"
+            "/api/v1/store/products/", write_payload("Blocked"), format="json"
         )
         self.assertEqual(res.status_code, 403, res.data)
         res = self.fresh_client().post(
-            "/api/products/", write_payload("Sneak"), format="json"
+            "/api/v1/store/products/", write_payload("Sneak"), format="json"
         )
         self.assertEqual(res.status_code, 403, res.data)
-        res = self.client.post("/api/products/", {"name": ""}, format="json")
+        res = self.client.post("/api/v1/store/products/", {"name": ""}, format="json")
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(LogEntry.objects.count(), 0)
         self.assertFalse(Product.objects.exists())
@@ -149,7 +149,7 @@ class AuditLogRouteTests(ApiTestCase):
         api_client = self.fresh_client()
         self.api_login("route-scribe", client=api_client)
         res = api_client.post(
-            "/api/products/", write_payload("Trail Rose"), format="json"
+            "/api/v1/store/products/", write_payload("Trail Rose"), format="json"
         )
         self.assertEqual(res.status_code, 201, res.data)
         self.client.force_login(self.admin_user)

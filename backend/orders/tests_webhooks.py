@@ -209,7 +209,7 @@ class WebhookTestCase(ApiTestCase):
 
     def _verify(self, order):
         return self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": order.razorpay_order_id,

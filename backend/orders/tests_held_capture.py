@@ -616,7 +616,7 @@ class HeldFulfilmentGateTests(WebhookTestCase):
         return client
 
     def _fulfil(self, order):
-        return self._staff_client().post(f"/api/admin/orders/{order.id}/fulfill/")
+        return self._staff_client().post(f"/api/v1/admin/orders/{order.id}/fulfill/")
 
     def _make_held(self):
         order = self.make_pending_order()
@@ -964,7 +964,7 @@ class ConcurrentHeldBindTests(TransactionTestCase):
             try:
                 barrier.wait(timeout=10)
                 res = client.post(
-                    "/api/orders/payment/verify/",
+                    "/api/v1/store/orders/payment/verify/",
                     {
                         "order_id": order.id,
                         "razorpay_order_id": "order_RACE9",

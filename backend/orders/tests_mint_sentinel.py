@@ -189,7 +189,9 @@ class MintSentinelTests(TransactionTestCase):
                 if barrier is not None:
                     barrier.wait(timeout=10)
                 res = client.post(
-                    "/api/orders/payment/", {"order_id": self.order.id}, format="json"
+                    "/api/v1/store/orders/payment/",
+                    {"order_id": self.order.id},
+                    format="json",
                 )
                 results[key] = (res.status_code, getattr(res, "data", None))
             except Exception as exc:  # noqa: BLE001 -- asserted below with repr
@@ -213,7 +215,7 @@ class MintSentinelTests(TransactionTestCase):
         client = APIClient()
         client.force_authenticate(user=self.buyer)
         return client.post(
-            "/api/orders/payment/", {"order_id": self.order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": self.order.id}, format="json"
         )
 
     # PG-only proof (task: PR178-delta3): sqlite has no row locks and locks

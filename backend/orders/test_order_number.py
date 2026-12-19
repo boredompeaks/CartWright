@@ -44,7 +44,7 @@ class OrderNumberTestBase(ApiTestCase):
         self.api_login("other", client=other_client)
         self.seed_session_cart([(self.product, 2)], client=other_client)
         res = other_client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="order-number-second-buyer",
@@ -86,7 +86,7 @@ class OrderNumberFormatTests(OrderNumberTestBase):
         self.seed_session_cart([(self.product, 2)], client=other_client)
         with mock.patch.object(checkout_views, "_current_year", return_value=next_year):
             res = other_client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 self.checkout_payload(),
                 format="json",
                 HTTP_IDEMPOTENCY_KEY="order-number-year-bucket",
@@ -205,7 +205,7 @@ class OrderNumberExposureTests(OrderNumberTestBase):
         self.assertIn("order_number", OrderSerializer.Meta.fields)
         self.assertIn("order_number", OrderSerializer.Meta.read_only_fields)
 
-        listing = self.client.get("/api/orders/")
+        listing = self.client.get("/api/v1/store/orders/")
         self.assertEqual(listing.status_code, 200, listing.data)
         self.assertEqual(listing.data["results"][0]["order_number"], order.order_number)
         self.assertEqual(listing.data["results"][0]["id"], order.id)

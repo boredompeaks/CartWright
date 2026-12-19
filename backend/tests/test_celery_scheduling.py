@@ -305,7 +305,7 @@ class ScheduledSweepEffectTests(ApiTestCase):
         self.api_login("buyer", client=client)
         self.seed_session_cart([(product, 2)], client=client)
         res = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="celery-sweep-checkout",
@@ -334,7 +334,7 @@ class ScheduledSweepEffectTests(ApiTestCase):
         self.api_login("buyer", client=client)
         self.seed_session_cart([(product, 1)], client=client)
         res = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="celery-sweep-checkout",
@@ -421,7 +421,7 @@ class CommandAndTaskDoNotDivergeTests(ApiTestCase):
         self.api_login("buyer", client=client)
         self.seed_session_cart([(product, 2)], client=client)
         res = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="celery-sweep-checkout",
@@ -519,11 +519,11 @@ class ConvertedCallSiteSchedulerTests(ApiTestCase):
         # present that same id or the seam refuses it as a different order.
         self.razorpay_mock()
         self.client.post(
-            "/api/orders/payment/", {"order_id": res.data["id"]}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": res.data["id"]}, format="json"
         )
         mail.outbox.clear()
         verified = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "razorpay_order_id": "order_TEST0001",
                 "razorpay_payment_id": "pay_TEST0001",

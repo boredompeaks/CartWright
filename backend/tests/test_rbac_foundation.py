@@ -187,7 +187,7 @@ class IsAdminUserOrReadOnlyRegressionTests(TestCase):
         self.factory = APIRequestFactory()
 
     def _request(self, method, user):
-        request = Request(self.factory.generic(method, "/api/products/"))
+        request = Request(self.factory.generic(method, "/api/v1/store/products/"))
         request.user = user
         return request
 
@@ -231,7 +231,7 @@ class HasProductsWriteOrReadOnlyUnitTests(TestCase):
         self.factory = APIRequestFactory()
 
     def _request(self, method, user):
-        request = Request(self.factory.generic(method, "/api/products/"))
+        request = Request(self.factory.generic(method, "/api/v1/store/products/"))
         request.user = user
         return request
 

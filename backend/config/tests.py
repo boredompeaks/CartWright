@@ -1,21 +1,16 @@
-"""Dual-mount pins for the /api/v1/ namespace (SPEC-9-02, spec §9 R-9.0).
+"""Pins for the /api/v1/ namespace and the removed legacy mount (issue #79 PR6).
 
 Spec §9 (lines 2573–2589) prescribes versioned routes under ``/api/v1/``
 with four organizational prefixes — store, account, admin, webhooks — as
-boundaries, not authorization substitutes. These tests pin that both URL
-families resolve to the identical view callables (the v1 mounts reuse the
-legacy urlconf objects — no view duplication) and that the legacy aliases
-stay alive until the coordinated frontend base-URL cutover (S9 ledger
-note).
+boundaries, not authorization substitutes. The legacy ``/api/`` aliases are
+gone: the only survivor is the already-emailed restock-unsubscribe path
+(cutover plan §7). These tests pin the one surface, the 404 envelope the
+removal leaves behind, and the PR1 sunset signal that still answers there.
 
 The webhooks family is pinned positively since SPEC-1-06: it now holds the
-payment gateway's endpoint. It was previously pinned as reserved-but-unrouted
-(a ``Resolver404`` assertion that no webhook endpoint existed yet) — that pin
-asserted the absence of the thing this task built, so it was replaced by the
-routing assertion its own comment promised. The endpoint's own behaviour
-(signature verification, replay, reconciliation) is tested in
-``orders/tests_webhooks.py``; what belongs here is that the family §9 reserves
-is mounted, and where.
+payment gateway's endpoint. The endpoint's own behaviour (signature
+verification, replay, reconciliation) is tested in ``orders/tests_webhooks.py``;
+what belongs here is that the family §9 reserves is mounted, and where.
 """
 
 import re
@@ -23,9 +18,15 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
 from django.test import TestCase, override_settings
-from django.urls import path, resolve, reverse
+from django.urls import (
+    NoReverseMatch,
+    Resolver404,
+    get_resolver,
+    path,
+    resolve,
+    reverse,
+)
 
-from accounts.views import register
 from cart.views import cart_detail
 from common.middleware import (
     is_deprecated_legacy_api_path,
@@ -33,7 +34,6 @@ from common.middleware import (
     v1_path_for_legacy_path,
 )
 from ops.views import api_settings, audit_log, dashboard
-from orders.views.checkout import create_order
 from orders.webhooks import razorpay_webhook
 from products.restock_views import restock_unsubscribe
 from products.views import product_list
@@ -51,7 +51,7 @@ urlpatterns = [
 
 
 class V1NamespacePinTests(TestCase):
-    """Pin both URL families to identical callables, per family."""
+    """The one API surface: v1 resolves, the legacy mount is gone."""
 
     def test_v1_routes_reverse_under_spec_prefixes(self):
         cases = {
@@ -67,57 +67,68 @@ class V1NamespacePinTests(TestCase):
             with self.subTest(name=name):
                 self.assertEqual(reverse(name), expected)
 
-    def test_legacy_reverse_unaffected_by_v1_mount(self):
-        # reverse() callers (e.g. password-reset emails) must keep producing
-        # legacy paths until the frontend cutover is coordinated.
-        cases = {
-            "product-list": "/api/products/",
-            "cart-detail": "/api/cart/",
-            "create-order": "/api/orders/checkout/",
-            "api-settings": "/api/settings/",
-            "register": "/api/accounts/register/",
-            "admin-dashboard": "/admin/dashboard/",
-            "admin-audit-log": "/admin/audit-log/",
-        }
-        for name, expected in cases.items():
+    def test_legacy_names_no_longer_reverse(self):
+        for name in (
+            "product-list",
+            "cart-detail",
+            "create-order",
+            "api-settings",
+            "register",
+        ):
             with self.subTest(name=name):
-                self.assertEqual(reverse(name), expected)
+                with self.assertRaises(NoReverseMatch):
+                    reverse(name)
 
-    def test_dual_mount_resolves_to_identical_callables(self):
+    def test_v1_paths_resolve_to_their_views(self):
         pairs = [
-            ("/api/products/", "/api/v1/store/products/", product_list),
-            ("/api/cart/", "/api/v1/store/cart/", cart_detail),
-            ("/api/orders/checkout/", "/api/v1/store/orders/checkout/", create_order),
-            ("/api/settings/", "/api/v1/store/config/", api_settings),
-            ("/api/accounts/register/", "/api/v1/account/register/", register),
-            ("/admin/dashboard/", "/api/v1/admin/dashboard/", dashboard),
-            ("/admin/audit-log/", "/api/v1/admin/audit-log/", audit_log),
+            ("/api/v1/store/products/", product_list),
+            ("/api/v1/store/cart/", cart_detail),
+            ("/api/v1/store/config/", api_settings),
+            ("/api/v1/admin/dashboard/", dashboard),
+            ("/api/v1/admin/audit-log/", audit_log),
         ]
-        for legacy_path, v1_path, view in pairs:
-            with self.subTest(v1_path=v1_path):
-                self.assertIs(resolve(v1_path).func, view)
-                self.assertIs(resolve(legacy_path).func, view)
+        for url_path, view in pairs:
+            with self.subTest(path=url_path):
+                self.assertIs(resolve(url_path).func, view)
 
-    def test_legacy_alias_still_serves_the_same_payload(self):
-        # Live end-to-end alias proof on the public settings reader: the
-        # legacy path and the v1 path return the same JSON body.
-        legacy = self.client.get("/api/settings/")
-        v1 = self.client.get("/api/v1/store/config/")
-        self.assertEqual(legacy.status_code, 200)
-        self.assertEqual(v1.status_code, 200)
-        self.assertEqual(legacy.json(), v1.json())
+    def test_legacy_paths_are_unmatched(self):
+        for url_path in (
+            "/api/products/",
+            "/api/cart/",
+            "/api/orders/checkout/",
+            "/api/settings/",
+            "/api/accounts/register/",
+            "/api/admin/orders/",
+            "/api/admin/inventory/adjustments/",
+            "/api/shipping/estimate/",
+        ):
+            with self.subTest(path=url_path):
+                with self.assertRaises(Resolver404):
+                    resolve(url_path)
 
-    def test_versioned_mount_body_is_byte_identical_to_the_legacy_alias(self):
-        # The parsed-JSON pin above is blind to the wire: key order, spacing
-        # and encoding all vanish through .json(). A versioned mount that
-        # re-serialised the same object would keep the alias equivalent while
-        # breaking byte-pinned clients, so the cross-mount contract is pinned
-        # on the response bytes themselves.
-        legacy = self.client.get("/api/settings/")
-        v1 = self.client.get("/api/v1/store/config/")
-        self.assertEqual(legacy.status_code, 200)
-        self.assertEqual(v1.status_code, 200)
-        self.assertEqual(legacy.content, v1.content)
+    def test_kept_restock_alias_still_resolves(self):
+        self.assertIs(
+            resolve("/api/products/restock-unsubscribe/").func,
+            restock_unsubscribe,
+        )
+
+    def test_no_legacy_api_pattern_remains_mounted(self):
+        def walk(patterns, prefix=""):
+            for pattern in patterns:
+                if hasattr(pattern, "url_patterns"):
+                    yield from walk(pattern.url_patterns, prefix + str(pattern.pattern))
+                else:
+                    yield prefix + str(pattern.pattern)
+
+        api = [p for p in walk(get_resolver().url_patterns) if p.startswith("api/")]
+        offenders = [
+            p
+            for p in api
+            if not p.startswith("api/v1/") and p != "api/products/restock-unsubscribe/"
+        ]
+        self.assertEqual(offenders, [])
+        self.assertIn("api/v1/store/products/", api)
+        self.assertIn("api/products/restock-unsubscribe/", api)
 
     def test_webhooks_family_carries_the_payment_webhook_endpoint(self):
         # §9 line 2587 reserves /api/v1/webhooks/; SPEC-1-06 mounted the
@@ -135,12 +146,12 @@ class V1NamespacePinTests(TestCase):
 
 
 class LegacyAPIDeprecationTests(TestCase):
-    """PR1 (#79): legacy aliases serve identically but carry the sunset."""
+    """PR1 signal still answers under the removed legacy paths (#79 PR6)."""
 
-    def test_legacy_settings_headers_literal_and_v1_twin_clean(self):
+    def test_removed_legacy_settings_404_still_carries_the_sunset(self):
         legacy = self.client.get("/api/settings/")
         v1 = self.client.get("/api/v1/store/config/")
-        self.assertEqual(legacy.status_code, 200)
+        self.assertEqual(legacy.status_code, 404)
         self.assertEqual(legacy.get("Deprecation"), "@1814313600")
         self.assertEqual(legacy.get("Sunset"), "Wed, 30 Jun 2027 00:00:00 GMT")
         self.assertEqual(
@@ -150,23 +161,21 @@ class LegacyAPIDeprecationTests(TestCase):
         self.assertIsNone(v1.get("Deprecation"))
         self.assertIsNone(v1.get("Sunset"))
         self.assertIsNone(v1.get("Link"))
-        self.assertEqual(legacy.content, v1.content)
 
-    def test_legacy_products_headers_and_byte_identical_v1_twin(self):
+    def test_removed_legacy_products_404_still_carries_the_sunset(self):
         legacy = self.client.get("/api/products/")
         v1 = self.client.get("/api/v1/store/products/")
-        self.assertEqual(legacy.status_code, 200)
+        self.assertEqual(legacy.status_code, 404)
         self.assertEqual(legacy.get("Deprecation"), "@1814313600")
         self.assertEqual(legacy.get("Sunset"), "Wed, 30 Jun 2027 00:00:00 GMT")
         self.assertEqual(
             legacy.get("Link"),
             '</api/v1/store/products/>; rel="successor-version"',
         )
-        self.assertEqual(v1.status_code, legacy.status_code)
+        self.assertEqual(v1.status_code, 200)
         self.assertIsNone(v1.get("Deprecation"))
         self.assertIsNone(v1.get("Sunset"))
         self.assertIsNone(v1.get("Link"))
-        self.assertEqual(legacy.content, v1.content)
 
     def test_legacy_hit_log_record_fields_without_secrets(self):
         with self.assertLogs("common.middleware", level="INFO") as logs:
@@ -174,7 +183,7 @@ class LegacyAPIDeprecationTests(TestCase):
                 "/api/settings/?token=QUERY-SECRET-XYZ",
                 HTTP_AUTHORIZATION="Bearer HEADER-SECRET-XYZ",
             )
-        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.status_code, 404)
         records = [
             record
             for record in logs.records
@@ -184,13 +193,13 @@ class LegacyAPIDeprecationTests(TestCase):
         record = records[0]
         self.assertEqual(record.legacy_method, "GET")
         self.assertEqual(record.legacy_path, "/api/settings/")
-        self.assertEqual(record.legacy_status, 200)
+        self.assertEqual(record.legacy_status, 404)
         self.assertEqual(record.legacy_v1_path, "/api/v1/store/config/")
         self.assertEqual(record.legacy_remove_by, "2027-06-30")
         output = "\n".join(logs.output)
         self.assertIn("method=GET", output)
         self.assertIn("path=/api/settings/", output)
-        self.assertIn("status=200", output)
+        self.assertIn("status=404", output)
         self.assertIn("v1_path=/api/v1/store/config/", output)
         self.assertNotIn("QUERY-SECRET-XYZ", output)
         self.assertNotIn("HEADER-SECRET-XYZ", output)
@@ -298,20 +307,18 @@ class LegacyAPIDeprecationTests(TestCase):
             datetime(2027, 6, 30, tzinfo=UTC),
         )
 
-    def test_head_options_and_redirect_carry_deprecation_headers(self):
+    def test_head_and_options_on_a_removed_legacy_path_carry_the_sunset(self):
         for method in ("head", "options"):
             with self.subTest(method=method):
                 response = getattr(self.client, method)("/api/settings/")
-                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.status_code, 404)
                 self.assertEqual(response.get("Deprecation"), "@1814313600")
                 self.assertEqual(
                     response.get("Sunset"), "Wed, 30 Jun 2027 00:00:00 GMT"
                 )
-        redirect = self.client.get("/api/settings")
-        self.assertEqual(redirect.status_code, 301)
-        self.assertEqual(redirect.get("Location"), "/api/settings/")
-        self.assertEqual(redirect.get("Deprecation"), "@1814313600")
-        self.assertEqual(redirect.get("Sunset"), "Wed, 30 Jun 2027 00:00:00 GMT")
+        slashless = self.client.get("/api/settings")
+        self.assertEqual(slashless.status_code, 404)
+        self.assertEqual(slashless.get("Deprecation"), "@1814313600")
 
     def test_unhandled_500_legacy_carries_headers_v1_clean(self):
         self.client.raise_request_exception = False

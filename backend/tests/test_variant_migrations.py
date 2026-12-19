@@ -418,9 +418,15 @@ class VariantBackfillMigrationTests(TransactionTestCase):
             # The API reads live models, so run it at head schema.
             self._migrate(self._leaves())
             client = APIClient()
-            self.assertEqual(client.get("/api/products/legacy-aura/").status_code, 200)
-            self.assertEqual(client.get("/api/products/dormant-aura/").status_code, 404)
-            listed = client.get("/api/products/", {"search": "Aura"}).data["results"]
+            self.assertEqual(
+                client.get("/api/v1/store/products/legacy-aura/").status_code, 200
+            )
+            self.assertEqual(
+                client.get("/api/v1/store/products/dormant-aura/").status_code, 404
+            )
+            listed = client.get("/api/v1/store/products/", {"search": "Aura"}).data[
+                "results"
+            ]
             listed_slugs = [row["slug"] for row in listed]
             self.assertIn("legacy-aura", listed_slugs)
             self.assertNotIn("dormant-aura", listed_slugs)

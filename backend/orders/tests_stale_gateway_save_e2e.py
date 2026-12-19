@@ -84,7 +84,9 @@ class StaleSaveDuringMintE2E(TransactionTestCase):
                 client = APIClient()
                 client.force_authenticate(user=self.buyer)
                 result["res"] = client.post(
-                    "/api/orders/payment/", {"order_id": self.order.id}, format="json"
+                    "/api/v1/store/orders/payment/",
+                    {"order_id": self.order.id},
+                    format="json",
                 )
             finally:
                 connection.close()

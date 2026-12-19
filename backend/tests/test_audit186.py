@@ -244,7 +244,7 @@ class Audit186RefundVisibilityTests(ApiTestCase):
 
 @tag("e2e")
 class Audit186AdminApiVisibilityTests(ApiTestCase):
-    LIST_URL = "/api/admin/orders/"
+    LIST_URL = "/api/v1/admin/orders/"
 
     def setUp(self):
         self.buyer = self.make_user("a186-seam-buyer")
