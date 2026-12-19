@@ -6,6 +6,7 @@ rate wins, across methods the cheapest does.
 """
 
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -51,16 +52,17 @@ class ShippingQuote:
     free_shipping: bool
 
 
-def shipping_configured():
+def shipping_configured() -> bool:
     """Whether the store has switched shipping on at all.
 
     "No shipping configured" is not "destination unserviceable" — conflating
     them is the silent free shipment this module refuses.
     """
-    return ShippingMethod.objects.filter(is_active=True).exists()
+    configured: bool = ShippingMethod.objects.filter(is_active=True).exists()
+    return configured
 
 
-def _geography_conditions(region, postal_code):
+def _geography_conditions(region: str, postal_code: str) -> tuple[Q, Q]:
     """The two SQL conditions a rate's geography rules translate to.
 
     A wildcard is the empty string on the rate, and enumerating the
@@ -74,7 +76,13 @@ def _geography_conditions(region, postal_code):
     )
 
 
-def _candidate_rates(*, region, postal_code, method_code=None, lock=False):
+def _candidate_rates(
+    *,
+    region: str,
+    postal_code: str,
+    method_code: str | None = None,
+    lock: bool = False,
+) -> list[ShippingRate]:
     """Every active rate that can serve this destination.
 
     The destination is normalized here so a stray space cannot refuse a valid
@@ -101,7 +109,7 @@ def _candidate_rates(*, region, postal_code, method_code=None, lock=False):
     return list(rates.order_by("pk"))
 
 
-def _specificity(rate):
+def _specificity(rate: ShippingRate) -> int:
     """How narrowly a rate pins itself to the destination.
 
     Specificity beats price only WITHIN one method, so a regional rate is not
@@ -110,7 +118,7 @@ def _specificity(rate):
     return int(bool(rate.region)) + int(bool(rate.postal_code_prefix))
 
 
-def _rate_rank(rate):
+def _rate_rank(rate: ShippingRate) -> tuple[int, Decimal, str, int]:
     """The total order over one method's matching rates: narrowest, then
     cheapest, then a stable tiebreak.
 
@@ -120,7 +128,7 @@ def _rate_rank(rate):
     return (-_specificity(rate), rate.amount, rate.method.code, rate.pk)
 
 
-def _method_rank(rate):
+def _method_rank(rate: ShippingRate) -> tuple[Decimal, str, int]:
     """The total order over methods when the customer expressed no preference.
 
     Cheapest first, deliberately not specificity: ranking by it would hand an
@@ -129,7 +137,7 @@ def _method_rank(rate):
     return (rate.amount, rate.method.code, rate.pk)
 
 
-def _best_rate_per_method(rates):
+def _best_rate_per_method(rates: Iterable[ShippingRate]) -> dict[int, ShippingRate]:
     """One rate per method: each method's own ``_rate_rank`` winner."""
     winners: dict[int, ShippingRate] = {}
     for rate in rates:
@@ -139,7 +147,7 @@ def _best_rate_per_method(rates):
     return winners
 
 
-def _charge(rate_amount, merchandise_total):
+def _charge(rate_amount: Decimal, merchandise_total: Decimal) -> tuple[Decimal, bool]:
     """``(amount, free_shipping)``: the rate, or zero when the threshold is met.
 
     The threshold compares against the discounted merchandise total the caller
@@ -151,7 +159,7 @@ def _charge(rate_amount, merchandise_total):
     return quantize_money(rate_amount), False
 
 
-def _quote(rate, merchandise_total):
+def _quote(rate: ShippingRate, merchandise_total: Decimal) -> ShippingQuote:
     amount, free_shipping = _charge(rate.amount, merchandise_total)
     return ShippingQuote(
         method_code=rate.method.code,
@@ -162,26 +170,27 @@ def _quote(rate, merchandise_total):
     )
 
 
-def _method_resolves(method_code):
+def _method_resolves(method_code: str) -> bool:
     """Whether the named method exists and is offerable.
 
     Checked separately so an unknown method and an unserviceable destination
     get their own answers.
     """
-    return ShippingMethod.objects.filter(
+    resolved: bool = ShippingMethod.objects.filter(
         code=method_code,
         is_active=True,
     ).exists()
+    return resolved
 
 
 def quote_shipping(
     *,
-    region,
-    postal_code,
-    merchandise_total,
-    method_code=None,
-    lock=False,
-):
+    region: str,
+    postal_code: str,
+    merchandise_total: Decimal,
+    method_code: str | None = None,
+    lock: bool = False,
+) -> ShippingQuote | None:
     """The one shipping amount for this destination, or None when the store has
     configured no shipping at all.
 
@@ -213,7 +222,9 @@ def quote_shipping(
     )
 
 
-def adapter_shipping_amount(*, postal_code, weight_grams, cod=False):
+def adapter_shipping_amount(
+    *, postal_code: str, weight_grams: int, cod: bool = False
+) -> Decimal | None:
     """An enabled carrier adapter's quote for this parcel, or None.
 
     The checkout hybrid (F2): the first enabled adapter that can service
@@ -257,7 +268,7 @@ def adapter_shipping_amount(*, postal_code, weight_grams, cod=False):
             # Quantized inside the try: a garbage price from a misbehaving
             # adapter falls back to the static rate, never a 500 here.
             # quantize() accepts NaN silently, so finiteness is checked too.
-            amount = quantize_money(quote.price)
+            amount: Decimal = quantize_money(quote.price)
             if not amount.is_finite():
                 raise ValueError(f"adapter returned non-finite price {quote.price!r}")
             return amount
@@ -279,7 +290,7 @@ def adapter_shipping_amount(*, postal_code, weight_grams, cod=False):
     return None
 
 
-def shipping_options(*, region, postal_code):
+def shipping_options(*, region: str, postal_code: str) -> list[ShippingQuote]:
     """Every method that can serve this destination, cheapest first.
 
     Each method contributes its own best rate; no merchandise total is accepted
