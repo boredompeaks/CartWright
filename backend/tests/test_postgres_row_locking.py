@@ -149,7 +149,7 @@ class VerifyLocksWhatItMutatesTests(ApiTestCase):
         self.seed_session_cart([(product, quantity)])
         overrides = {"coupon_code": coupon_code} if coupon_code else {}
         res = self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(**overrides),
             format="json",
             HTTP_IDEMPOTENCY_KEY="row-locking-buy",
@@ -160,7 +160,7 @@ class VerifyLocksWhatItMutatesTests(ApiTestCase):
     def _verify_captured(self, order, gateway_order_id, payment_id):
         with CaptureQueriesContext(connection) as captured:
             res = self.client.post(
-                "/api/orders/payment/verify/",
+                "/api/v1/store/orders/payment/verify/",
                 {
                     "order_id": order.id,
                     "razorpay_order_id": gateway_order_id,
@@ -174,7 +174,7 @@ class VerifyLocksWhatItMutatesTests(ApiTestCase):
     def _pay_then_verify(self, order, gateway_order_id, payment_id):
         self.razorpay_mock().order.create.side_effect = [{"id": gateway_order_id}]
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         return self._verify_captured(order, gateway_order_id, payment_id)

@@ -52,11 +52,16 @@ _PROBE_METHODS = ("GET", "POST", "PATCH", "DELETE")
 
 
 def _aliases(legacy, v1, reason):
-    """Both mounts of one urlconf object (``config/urls.py`` re-uses them)."""
+    """Both mounts of the one kept legacy alias (restock-unsubscribe)."""
     return {
         legacy: reason,
-        v1: f"v1 alias of {legacy}: the same view object, included twice.",
+        v1: reason,
     }
+
+
+def _public(v1, reason):
+    """The v1 path of a view that admits an anonymous caller on purpose."""
+    return {v1: reason}
 
 
 # The guest order token is the credential; an account order needs its bearer.
@@ -71,220 +76,190 @@ _GUEST_ORDER_REASON = (
 # second time by config/urls.py, not a second decision to be public.
 ALLOWLIST = {}
 ALLOWLIST.update(
-    _aliases(
-        "/api/accounts/register/",
+    _public(
         "/api/v1/account/register/",
         "Public: the account does not exist yet, so there is no credential.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/accounts/username-available/",
+    _public(
         "/api/v1/account/username-available/",
         "Public: availability is asked before the account exists.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/accounts/verify-email/",
+    _public(
         "/api/v1/account/verify-email/",
         "Public: the emailed code is the credential this endpoint presents.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/accounts/resend-verification/",
+    _public(
         "/api/v1/account/resend-verification/",
         "Public: recovery for a caller who cannot sign in yet.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/accounts/forgot-username/",
+    _public(
         "/api/v1/account/forgot-username/",
         "Public: recovery starts from a caller with no usable credential.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/accounts/password-reset/",
+    _public(
         "/api/v1/account/password-reset/",
         "Public: the reset flow starts from a caller who cannot sign in.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/accounts/password-reset/confirm/",
+    _public(
         "/api/v1/account/password-reset/confirm/",
         "Public: the single-use reset token is the credential being presented.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/accounts/login/",
+    _public(
         "/api/v1/account/login/",
         "Public: a login door cannot require the credential it issues.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/accounts/storefront/login/",
+    _public(
         "/api/v1/account/storefront/login/",
         "Public: the customer door, the same credential-free surface as login.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/accounts/token/refresh/",
+    _public(
         "/api/v1/account/token/refresh/",
         "Public: a caller whose access token expired has no live credential.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/accounts/mfa/setup/",
+    _public(
         "/api/v1/account/mfa/setup/",
         "Public: an unconfirmed device holds no JWT; enrollment proof is the "
         "credential (see _authorize_enrollment).",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/accounts/mfa/confirm/",
+    _public(
         "/api/v1/account/mfa/confirm/",
         "Public: the same enrollment proof -- a pending device cannot hold a JWT.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/cart/",
+    _public(
         "/api/v1/store/cart/",
         "Public: the guest cart is session-scoped, not account-scoped.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/cart/coupon/",
+    _public(
         "/api/v1/store/cart/coupon/",
         "Public: the coupon rides the session cart a guest owns.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/cart/coupon/",
+    _public(
         "/api/v1/store/cart/coupon/",
         "Public: the coupon rides the session cart a guest owns.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/cart/<int:item_id>/",
+    _public(
         "/api/v1/store/cart/<int:item_id>/",
         "Public: the guest cart is session-scoped, not account-scoped.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/orders/checkout/",
+    _public(
         "/api/v1/store/orders/checkout/",
         "Public: guests check out with no account; the guest order token is "
         "the credential.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/orders/guest/",
+    _public(
         "/api/v1/store/orders/guest/",
         _GUEST_ORDER_REASON,
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/orders/guest/<str:order_number>/",
+    _public(
         "/api/v1/store/orders/guest/<str:order_number>/",
         _GUEST_ORDER_REASON,
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/orders/guest/recovery/",
+    _public(
         "/api/v1/store/orders/guest/recovery/",
         "Public: the caller lost the token; a code is mailed only to the "
         "order's own guest inbox and the answer is uniform.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/orders/guest/claim/",
+    _public(
         "/api/v1/store/orders/guest/claim/",
         "Public: the emailed one-time claim code is the credential presented.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/orders/guest-recovery/",
+    _public(
         "/api/v1/store/orders/guest-recovery/",
         "Public: alias of guest/recovery/ - same view, same uniform answer.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/orders/guest-claim/",
+    _public(
         "/api/v1/store/orders/guest-claim/",
         "Public: alias of guest/claim/ - the emailed code is the credential.",
     )
 )
-for _legacy_payment, _v1_payment in (
-    ("/api/orders/payment/", "/api/v1/store/orders/payment/"),
-    ("/api/orders/payment/verify/", "/api/v1/store/orders/payment/verify/"),
+for _v1_payment in (
+    "/api/v1/store/orders/payment/",
+    "/api/v1/store/orders/payment/verify/",
 ):
     ALLOWLIST.update(
-        _aliases(
-            _legacy_payment,
+        _public(
             _v1_payment,
             _GUEST_ORDER_REASON,
         )
     )
 ALLOWLIST.update(
-    _aliases(
-        "/api/orders/apply-coupon/",
+    _public(
         "/api/v1/store/orders/apply-coupon/",
         "Public: the coupon is validated against the guest's session cart.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/shipping/estimate/",
+    _public(
         "/api/v1/store/shipping/estimate/",
         "Public: a price quote is needed before an account exists.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/shipping/track/<str:order_number>/",
+    _public(
         "/api/v1/store/shipping/track/<str:order_number>/",
         "Public: the 256-bit guest token is the credential; the view scopes by it.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/products/",
+    _public(
         "/api/v1/store/products/",
         "Public read: the catalogue is browsable anonymously; writes still need "
         "products.write.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/products/<slug:slug>/",
+    _public(
         "/api/v1/store/products/<slug:slug>/",
         "Public read: the catalogue is browsable anonymously; writes still need "
         "products.write.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/products/<slug:slug>/restock-notifications/",
+    _public(
         "/api/v1/store/products/<slug:slug>/restock-notifications/",
         "Public: an anonymous opt-in is admitted only when the body carries a "
         "submitted email; GET and email-less POST stay auth-only.",
@@ -302,16 +277,14 @@ ALLOWLIST["/api/v1/webhooks/razorpay/"] = (
     "Public: the provider's signature over the raw body is the only credential."
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/shipping/webhooks/shiprocket/",
+    _public(
         "/api/v1/store/shipping/webhooks/shiprocket/",
         "Public: the carrier's x-api-key header verified inside the view is "
         "the only credential.",
     )
 )
 ALLOWLIST.update(
-    _aliases(
-        "/api/shipping/webhooks/delhivery/",
+    _public(
         "/api/v1/store/shipping/webhooks/delhivery/",
         "Public: the carrier's x-delhivery-token header verified inside the "
         "view is the only credential.",
@@ -468,8 +441,9 @@ class UrlTreeTests(SimpleTestCase):
             if _drf_endpoint(entry) is None
         ]
         self.assertIn("/health/", plain)
-        self.assertGreaterEqual(len(discovered), 80)
-        self.assertIn("/api/orders/", discovered)
+        # The legacy mount doubled every v1 entry until #79 PR6 removed it.
+        self.assertGreaterEqual(len(discovered), 60)
+        self.assertIn("/api/v1/store/orders/", discovered)
         self.assertTrue(
             any(path.startswith("/api/v1/store/") for path in discovered),
             "the walk never entered the /api/v1/store/ include()",
@@ -565,10 +539,10 @@ class AllowlistTests(SimpleTestCase):
     def test_known_authenticated_and_privileged_views_are_not_allowlisted(self):
         unlisted = _discovered_views()
         for path in (
-            "/api/orders/",
-            "/api/accounts/addresses/",
-            "/api/accounts/mfa/status/",
-            "/api/admin/orders/",
+            "/api/v1/store/orders/",
+            "/api/v1/account/addresses/",
+            "/api/v1/account/mfa/status/",
+            "/api/v1/admin/orders/",
         ):
             with self.subTest(path=path):
                 self.assertIn(path, unlisted)

@@ -21,7 +21,7 @@ class CSRFCookieIssuanceTests(ApiTestCase):
     def test_cart_get_issues_the_csrf_cookie(self):
         client = enforcing_client()
 
-        res = client.get("/api/cart/")
+        res = client.get("/api/v1/store/cart/")
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertIn(settings.CSRF_COOKIE_NAME, client.cookies)
@@ -32,13 +32,13 @@ class GuestCartCSRFEnforcementTests(ApiTestCase):
     def setUp(self):
         self.product = self.make_product(stock=5)
         self.client = enforcing_client()
-        res = self.client.get("/api/cart/")
+        res = self.client.get("/api/v1/store/cart/")
         self.assertEqual(res.status_code, 200, res.data)
         self.token = csrf_token(self.client)
 
     def test_add_with_session_cookie_and_no_token_is_403(self):
         res = self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": 1},
             format="json",
         )
@@ -49,7 +49,7 @@ class GuestCartCSRFEnforcementTests(ApiTestCase):
 
     def test_add_with_valid_token_is_201(self):
         res = self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": 1},
             format="json",
             HTTP_X_CSRFTOKEN=self.token,
@@ -60,7 +60,7 @@ class GuestCartCSRFEnforcementTests(ApiTestCase):
 
     def test_add_with_mismatched_token_is_403(self):
         res = self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": 1},
             format="json",
             HTTP_X_CSRFTOKEN="forged-value",
@@ -70,7 +70,7 @@ class GuestCartCSRFEnforcementTests(ApiTestCase):
 
     def test_quantity_update_and_remove_are_enforced(self):
         seeded = self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": 1},
             format="json",
             HTTP_X_CSRFTOKEN=self.token,
@@ -78,46 +78,46 @@ class GuestCartCSRFEnforcementTests(ApiTestCase):
         item_id = seeded.data["items"][0]["id"]
 
         patched = self.client.patch(
-            f"/api/cart/{item_id}/",
+            f"/api/v1/store/cart/{item_id}/",
             {"quantity": 2},
             format="json",
         )
         self.assertEqual(patched.status_code, 403)
 
         patched = self.client.patch(
-            f"/api/cart/{item_id}/",
+            f"/api/v1/store/cart/{item_id}/",
             {"quantity": 2},
             format="json",
             HTTP_X_CSRFTOKEN=self.token,
         )
         self.assertEqual(patched.status_code, 200, patched.data)
 
-        deleted = self.client.delete(f"/api/cart/{item_id}/")
+        deleted = self.client.delete(f"/api/v1/store/cart/{item_id}/")
         self.assertEqual(deleted.status_code, 403)
 
         deleted = self.client.delete(
-            f"/api/cart/{item_id}/", HTTP_X_CSRFTOKEN=self.token
+            f"/api/v1/store/cart/{item_id}/", HTTP_X_CSRFTOKEN=self.token
         )
         self.assertEqual(deleted.status_code, 200, deleted.data)
 
     def test_apply_coupon_orders_family_is_enforced(self):
         self.make_coupon(code="SAVE10")
         self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": 1},
             format="json",
             HTTP_X_CSRFTOKEN=self.token,
         )
 
         rejected = self.client.post(
-            "/api/orders/apply-coupon/",
+            "/api/v1/store/orders/apply-coupon/",
             {"code": "SAVE10"},
             format="json",
         )
         self.assertEqual(rejected.status_code, 403)
 
         accepted = self.client.post(
-            "/api/orders/apply-coupon/",
+            "/api/v1/store/orders/apply-coupon/",
             {"code": "SAVE10"},
             format="json",
             HTTP_X_CSRFTOKEN=self.token,
@@ -129,7 +129,7 @@ class GuestCartCSRFEnforcementTests(ApiTestCase):
         fresh = enforcing_client()
 
         res = fresh.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": 1},
             format="json",
         )
@@ -140,19 +140,19 @@ class GuestCartCSRFEnforcementTests(ApiTestCase):
         self.make_user()
         client = enforcing_client()
         client.force_login(User.objects.get(username="buyer"))
-        res = client.get("/api/cart/")
+        res = client.get("/api/v1/store/cart/")
         self.assertEqual(res.status_code, 200, res.data)
         token = csrf_token(client)
 
         rejected = client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": 1},
             format="json",
         )
         self.assertEqual(rejected.status_code, 403)
 
         accepted = client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": 1},
             format="json",
             HTTP_X_CSRFTOKEN=token,
@@ -169,11 +169,11 @@ class JWTAndAuthFlowInterplayTests(ApiTestCase):
 
     def test_jwt_authenticated_mutation_is_unaffected(self):
         _, _ = self.api_login(client=self.client)
-        res = self.client.get("/api/cart/")
+        res = self.client.get("/api/v1/store/cart/")
         self.assertEqual(res.status_code, 200, res.data)
         token = csrf_token(self.client)
         res = self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": self.product.id, "quantity": 2},
             format="json",
             HTTP_X_CSRFTOKEN=token,
@@ -181,7 +181,7 @@ class JWTAndAuthFlowInterplayTests(ApiTestCase):
         self.assertEqual(res.status_code, 201, res.data)
 
         res = self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="csrf-jwt-checkout",
@@ -190,12 +190,12 @@ class JWTAndAuthFlowInterplayTests(ApiTestCase):
         self.assertEqual(res.status_code, 201, res.data)
 
     def test_login_refresh_logout_work_with_session_cookie_present(self):
-        res = self.client.get("/api/cart/")
+        res = self.client.get("/api/v1/store/cart/")
         self.assertEqual(res.status_code, 200, res.data)
         token = csrf_token(self.client)
 
         res = self.client.post(
-            "/api/accounts/login/",
+            "/api/v1/account/login/",
             {"username": "buyer", "password": "S3cure-Passphrase!"},
             format="json",
             HTTP_X_CSRFTOKEN=token,
@@ -204,7 +204,7 @@ class JWTAndAuthFlowInterplayTests(ApiTestCase):
         self.assertNotIn("refresh", res.data)
 
         res = self.client.post(
-            "/api/accounts/token/refresh/",
+            "/api/v1/account/token/refresh/",
             {},
             format="json",
             HTTP_X_CSRFTOKEN=token,
@@ -214,7 +214,7 @@ class JWTAndAuthFlowInterplayTests(ApiTestCase):
 
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {res.data['access']}")
         res = self.client.post(
-            "/api/accounts/logout/",
+            "/api/v1/account/logout/",
             {},
             format="json",
             HTTP_X_CSRFTOKEN=token,
@@ -223,7 +223,7 @@ class JWTAndAuthFlowInterplayTests(ApiTestCase):
 
     def test_login_without_session_cookie_needs_no_token(self):
         res = self.client.post(
-            "/api/accounts/login/",
+            "/api/v1/account/login/",
             {"username": "buyer", "password": "S3cure-Passphrase!"},
             format="json",
         )

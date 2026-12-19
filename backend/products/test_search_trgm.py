@@ -58,7 +58,7 @@ class CatalogueSearchTrgmTests(ApiTestCase):
         )
 
     def _ids(self, params):
-        res = self.client.get("/api/products/", params)
+        res = self.client.get("/api/v1/store/products/", params)
         self.assertEqual(res.status_code, 200, res.data)
         return res, [row["id"] for row in res.data["results"]]
 
@@ -244,7 +244,7 @@ class CatalogueSearchTrgmTests(ApiTestCase):
         # task: PR210-delta1 — the field is named in the envelope details.
         for raw in ("abc", "50.5", "-1", "99999999999999999999", "NaN", "Infinity"):
             with self.subTest(size=raw):
-                res = self.client.get("/api/products/", {"size": raw})
+                res = self.client.get("/api/v1/store/products/", {"size": raw})
                 self.assertEqual(res.status_code, 400, res.data)
                 self.assertIn("size", res.data["details"])
 
@@ -254,7 +254,7 @@ class CatalogueSearchTrgmTests(ApiTestCase):
         # envelope entirely): unparseable and fractional share one body.
         for raw in ("abc", "30.5"):
             with self.subTest(size=raw):
-                res = self.client.get("/api/products/", {"size": raw})
+                res = self.client.get("/api/v1/store/products/", {"size": raw})
                 self.assertEqual(res.status_code, 400, res.data)
                 self.assertEqual(
                     res.content,
@@ -329,7 +329,7 @@ class CatalogueSearchTrgmTests(ApiTestCase):
         )
 
     def test_facets_empty_and_absent_shapes(self):
-        res = self.client.get("/api/products/", {"category": "NoSuch"})
+        res = self.client.get("/api/v1/store/products/", {"category": "NoSuch"})
         self.assertNotIn("facets", res.data)
         res, ids = self._ids({"facets": "1", "category": "NoSuch"})
         self.assertEqual(ids, [])

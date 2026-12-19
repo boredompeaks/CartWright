@@ -21,7 +21,7 @@ from orders.state import CAPTURED_MONEY_PAYMENT_STATUSES, PAYMENT_ALLOWED_TRANSI
 from orders.views.refund import refund_request_amount
 
 CREATE_TEMPLATE = "/api/v1/store/orders/{order_id}/refund-request/"
-LEGACY_TEMPLATE = "/api/orders/{order_id}/refund-request/"
+LEGACY_TEMPLATE = "/api/v1/store/orders/{order_id}/refund-request/"
 TEST_PASSWORD = "S3cure-Passphrase!"
 
 

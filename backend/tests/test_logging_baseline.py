@@ -127,7 +127,7 @@ class VerifyPaymentLogTests(ApiTestCase):
 
     def _start_payment(self, order_id):
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order_id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order_id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
 
@@ -139,7 +139,9 @@ class VerifyPaymentLogTests(ApiTestCase):
             "order_id": order_id,
         }
         payload.update(overrides)
-        return self.client.post("/api/orders/payment/verify/", payload, format="json")
+        return self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
     def test_signature_rejection_logs_warning_with_gateway_reference(self):
         order_id = self._checkout()
@@ -221,7 +223,7 @@ class VerifyPaymentLogTests(ApiTestCase):
         self.client.raise_request_exception = False
         with self.assertLogs("orders.views", level="ERROR") as logs:
             res = self.client.post(
-                "/api/orders/payment/", {"order_id": order_id}, format="json"
+                "/api/v1/store/orders/payment/", {"order_id": order_id}, format="json"
             )
         self.assertEqual(res.status_code, 500)
         line = "\n".join(logs.output)
@@ -301,7 +303,7 @@ class NoSecretsInLogTests(ApiTestCase):
 
         with self.assertLogs("orders.views", level="INFO") as logs:
             keyed = self.client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 self.checkout_payload(),
                 format="json",
                 HTTP_IDEMPOTENCY_KEY="logging-baseline-first",
@@ -334,7 +336,7 @@ class NoSecretsInLogTests(ApiTestCase):
         self.razorpay_fail_signature(client_mock)
         with self.assertLogs(level="INFO") as logs:
             res = self.client.post(
-                "/api/orders/payment/verify/",
+                "/api/v1/store/orders/payment/verify/",
                 {
                     "razorpay_order_id": "order_TEST0001",
                     "razorpay_payment_id": "pay_TEST0001",

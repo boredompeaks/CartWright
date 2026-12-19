@@ -192,7 +192,7 @@ class StockMovementProtectTests(ApiTestCase):
 
     def test_rest_delete_of_product_with_movements_is_409_not_204(self):
         self.api_login("staff")
-        res = self.client.delete(f"/api/products/{self.product.slug}/")
+        res = self.client.delete(f"/api/v1/store/products/{self.product.slug}/")
         self.assertEqual(res.status_code, 409, getattr(res, "data", res.content))
         self.assertEqual(
             res.data,
@@ -223,7 +223,7 @@ class StockMovementProtectTests(ApiTestCase):
     def test_rest_delete_of_movement_free_product_still_204(self):
         bare = self.make_product(name="Bare Rose", stock=3)
         self.api_login("staff")
-        res = self.client.delete(f"/api/products/{bare.slug}/")
+        res = self.client.delete(f"/api/v1/store/products/{bare.slug}/")
         self.assertEqual(res.status_code, 204, getattr(res, "data", res.content))
         self.assertFalse(Product.objects.filter(pk=bare.pk).exists())
 
@@ -282,7 +282,7 @@ class StockMovementProtectTests(ApiTestCase):
     def test_blind_probe_rest_patch_and_admin_delist_survive_on_ledgered_product(self):
         self.api_login("staff")
         res = self.client.patch(
-            f"/api/products/{self.product.slug}/",
+            f"/api/v1/store/products/{self.product.slug}/",
             {"description": "Still editable."},
             format="json",
         )
@@ -323,7 +323,7 @@ class StockMovementProtectTests(ApiTestCase):
         bare = self.make_product(name="Variant Bare", stock=2)
         ProductVariant.objects.create(product=bare, name="Std", sku="VB-001")
         self.api_login("staff")
-        res = self.client.delete(f"/api/products/{bare.slug}/")
+        res = self.client.delete(f"/api/v1/store/products/{bare.slug}/")
         self.assertEqual(res.status_code, 204, getattr(res, "data", res.content))
         self.assertFalse(ProductVariant.objects.filter(sku="VB-001").exists())
 

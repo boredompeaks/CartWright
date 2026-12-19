@@ -500,9 +500,9 @@ class ProductVariantStockBoundaryTests(ApiTestCase):
         self.make_user("buyer")
         self.api_login("buyer")
         self.razorpay_mock()
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         res = self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {"product_id": product.id, "variant_id": default_variant.id, "quantity": 1},
             format="json",
         )
@@ -511,11 +511,11 @@ class ProductVariantStockBoundaryTests(ApiTestCase):
         self.assertEqual(res.status_code, 201, res.data)
 
         payment = self.client.post(
-            "/api/orders/payment/", {"order_id": res.data["id"]}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": res.data["id"]}, format="json"
         )
         self.assertEqual(payment.status_code, 200, payment.data)
         verified = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": res.data["id"],
                 "razorpay_order_id": "order_TEST0001",

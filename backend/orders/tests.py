@@ -134,7 +134,7 @@ class CurrencyStoreConfigTests(OrderTestBase):
         client_mock = self.razorpay_mock(order_id="order_USD001")
 
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
 
         self.assertEqual(res.status_code, 200, res.data)
@@ -219,7 +219,7 @@ class CurrencyExposureTests(OrderTestBase):
 
         order = self.create_order()
 
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["results"][0]["currency"], "INR")
         self.assertEqual(res.data["results"][0]["id"], order.id)
@@ -241,7 +241,7 @@ class CurrencyExposureTests(OrderTestBase):
         with override_settings(DEFAULT_CURRENCY="USD"):
             order = self.create_order()
 
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["results"][0]["id"], order.id)
         self.assertEqual(res.data["results"][0]["currency"], "USD")
@@ -273,7 +273,7 @@ class CurrencyExposureTests(OrderTestBase):
 class ApplyCouponTests(OrderTestBase):
     def _preview(self, code):
         return self.client.post(
-            "/api/orders/apply-coupon/", {"code": code}, format="json"
+            "/api/v1/store/orders/apply-coupon/", {"code": code}, format="json"
         )
 
     # Every rejection shares one uniform body so coupon existence and validation state never leak to
@@ -317,7 +317,7 @@ class ApplyCouponTests(OrderTestBase):
                 )
 
     def test_missing_code_rejected(self):
-        res = self.client.post("/api/orders/apply-coupon/", {}, format="json")
+        res = self.client.post("/api/v1/store/orders/apply-coupon/", {}, format="json")
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["error"], "Coupon code is required")
 
@@ -325,10 +325,10 @@ class ApplyCouponTests(OrderTestBase):
         self.make_coupon(code="SAVE10", discount_value="10")
         fresh = self.fresh_client()
         known = fresh.post(
-            "/api/orders/apply-coupon/", {"code": "SAVE10"}, format="json"
+            "/api/v1/store/orders/apply-coupon/", {"code": "SAVE10"}, format="json"
         )
         unknown = fresh.post(
-            "/api/orders/apply-coupon/", {"code": "SAVE404"}, format="json"
+            "/api/v1/store/orders/apply-coupon/", {"code": "SAVE404"}, format="json"
         )
         self.assertEqual(known.status_code, unknown.status_code)
         self.assertEqual(known.data, unknown.data)
@@ -390,7 +390,7 @@ class ApplyCouponTests(OrderTestBase):
     def test_preview_without_session_or_cart(self):
         self.make_coupon(code="SAVE10", discount_value="10")
         res = self.fresh_client().post(
-            "/api/orders/apply-coupon/", {"code": "SAVE10"}, format="json"
+            "/api/v1/store/orders/apply-coupon/", {"code": "SAVE10"}, format="json"
         )
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Cart not found")
@@ -402,7 +402,7 @@ class ApplyCouponThrottleTests(OrderTestBase):
 
     def _preview(self, code):
         return self.client.post(
-            "/api/orders/apply-coupon/", {"code": code}, format="json"
+            "/api/v1/store/orders/apply-coupon/", {"code": code}, format="json"
         )
 
     def test_coupon_scope_and_rate_are_configured(self):
@@ -442,7 +442,7 @@ class ApplyCouponThrottleTests(OrderTestBase):
 
         def preview(client, forwarded_for):
             return client.post(
-                "/api/orders/apply-coupon/",
+                "/api/v1/store/orders/apply-coupon/",
                 {"code": "GHOST404"},
                 format="json",
                 REMOTE_ADDR="10.0.0.5",
@@ -504,7 +504,7 @@ class MoneyWireFormatTests(OrderTestBase):
     def test_preview_money_is_two_decimal_strings_on_the_wire(self):
         self.make_coupon(code="SAVE10", discount_value="10")
         response = self.client.post(
-            "/api/orders/apply-coupon/", {"code": "SAVE10"}, format="json"
+            "/api/v1/store/orders/apply-coupon/", {"code": "SAVE10"}, format="json"
         )
         self.assertEqual(response.status_code, 200, response.data)
 
@@ -579,7 +579,7 @@ class CheckoutTests(OrderTestBase):
         coupon = self.make_coupon(code="PCT30", discount_value="30")
 
         preview = self.client.post(
-            "/api/orders/apply-coupon/", {"code": "PCT30"}, format="json"
+            "/api/v1/store/orders/apply-coupon/", {"code": "PCT30"}, format="json"
         )
         order = self.create_order(coupon=coupon)
 
@@ -592,7 +592,7 @@ class CheckoutTests(OrderTestBase):
     def test_rounding_parity_holds_for_clean_amounts(self):
         coupon = self.make_coupon(code="PCT10", discount_value="10")
         preview = self.client.post(
-            "/api/orders/apply-coupon/", {"code": "PCT10"}, format="json"
+            "/api/v1/store/orders/apply-coupon/", {"code": "PCT10"}, format="json"
         )
         order = self.create_order(coupon=coupon)
         self.assertEqual(Decimal(preview.data["discount"]), order.discount_amount)
@@ -641,7 +641,7 @@ class CheckoutTests(OrderTestBase):
                 payload = self.checkout_payload()
                 payload.pop(field)
                 res = self.client.post(
-                    "/api/orders/checkout/",
+                    "/api/v1/store/orders/checkout/",
                     payload,
                     format="json",
                     HTTP_IDEMPOTENCY_KEY="missing-field-checkout",
@@ -660,7 +660,7 @@ class CheckoutTests(OrderTestBase):
         self.api_login("buyer", client=client)
         self.current_cart(client).delete()
         res = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="cartless-checkout",
@@ -674,7 +674,7 @@ class CheckoutTests(OrderTestBase):
         guest = self.fresh_client()
         self.seed_session_cart([(self.product, 1)], client=guest)
         res = guest.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="guest-no-email-checkout",
@@ -775,7 +775,7 @@ class CheckoutStockGateTests(OrderTestBase):
         self.seed_session_cart([(self.product, 2)], client=client)
 
         res = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="stock-gate-second-checkout",
@@ -859,7 +859,9 @@ class CheckoutDedupTests(OrderTestBase):
 
         client_mock = self.razorpay_mock()
         payment = self.client.post(
-            "/api/orders/payment/", {"order_id": replay.data["id"]}, format="json"
+            "/api/v1/store/orders/payment/",
+            {"order_id": replay.data["id"]},
+            format="json",
         )
         self.assertEqual(payment.status_code, 200, payment.data)
         client_mock.order.create.assert_called_once()
@@ -873,7 +875,7 @@ class CheckoutDedupTests(OrderTestBase):
         self.api_login("other", client=other_client)
         self.seed_session_cart([(self.product, 2)], client=other_client)
         res = other_client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="other-user-checkout",
@@ -953,7 +955,7 @@ class CreatePaymentTests(OrderTestBase):
         order = self.create_order()
 
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
 
         self.assertEqual(res.status_code, 200, res.data)
@@ -984,7 +986,7 @@ class CreatePaymentTests(OrderTestBase):
         order.refresh_from_db()
 
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
 
         self.assertEqual(res.status_code, 200, res.data)
@@ -1008,10 +1010,10 @@ class CreatePaymentTests(OrderTestBase):
         order.refresh_from_db()
 
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         again = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
 
         self.assertEqual(res.status_code, 200, res.data)
@@ -1041,7 +1043,7 @@ class CreatePaymentTests(OrderTestBase):
         order.refresh_from_db()
 
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
 
         self.assertEqual(res.status_code, 400, res.data)
@@ -1056,7 +1058,7 @@ class CreatePaymentTests(OrderTestBase):
         order.refresh_from_db()
 
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
 
         self.assertEqual(res.status_code, 200, res.data)
@@ -1069,10 +1071,10 @@ class CreatePaymentTests(OrderTestBase):
         order = self.create_order()
 
         first = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         second = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
 
         self.assertEqual(first.status_code, 200)
@@ -1084,14 +1086,14 @@ class CreatePaymentTests(OrderTestBase):
 
     def test_payment_requires_order_id(self):
         self.razorpay_mock()
-        res = self.client.post("/api/orders/payment/", {}, format="json")
+        res = self.client.post("/api/v1/store/orders/payment/", {}, format="json")
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["error"], "order_id is required")
 
     def test_payment_unknown_order_404(self):
         self.razorpay_mock()
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": 999999}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": 999999}, format="json"
         )
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Order not found")
@@ -1110,7 +1112,7 @@ class CreatePaymentTests(OrderTestBase):
             total_amount=Decimal("10.00"),
         )
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": other_order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": other_order.id}, format="json"
         )
         self.assertEqual(res.status_code, 404, res.data)
         client_mock.order.create.assert_not_called()
@@ -1122,7 +1124,7 @@ class CreatePaymentTests(OrderTestBase):
         order.save(update_fields=["status"])
 
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["error"], "This order cannot be paid")
@@ -1147,10 +1149,10 @@ class CreatePaymentThrottleTests(OrderTestBase):
         with mock.patch.object(ScopedRateThrottle, "THROTTLE_RATES", rates):
             cache.clear()
             first = self.client.post(
-                "/api/orders/payment/", {"order_id": order.id}, format="json"
+                "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
             )
             throttled = self.client.post(
-                "/api/orders/payment/", {"order_id": order.id}, format="json"
+                "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
             )
             cache.clear()
         self.assertEqual(first.status_code, 200, first.data)
@@ -1183,7 +1185,7 @@ class CreatePaymentAtomicityTests(OrderTestBase):
 
         with mock.patch.object(Order, "save", flaky_save):
             res = self.client.post(
-                "/api/orders/payment/", {"order_id": order.id}, format="json"
+                "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
             )
 
         self.assertEqual(res.status_code, 200, res.data)
@@ -1217,7 +1219,9 @@ class CreatePaymentAtomicityTests(OrderTestBase):
         with mock.patch.object(Order, "save", flaky_save):
             with self.assertRaises(IntegrityError):
                 self.client.post(
-                    "/api/orders/payment/", {"order_id": order.id}, format="json"
+                    "/api/v1/store/orders/payment/",
+                    {"order_id": order.id},
+                    format="json",
                 )
 
         order.refresh_from_db()
@@ -1240,7 +1244,7 @@ class CreatePaymentAtomicityTests(OrderTestBase):
         locked.get.return_value = winner
         with mock.patch.object(Order.objects, "select_for_update", return_value=locked):
             res = self.client.post(
-                "/api/orders/payment/", {"order_id": order.id}, format="json"
+                "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
             )
 
         self.assertEqual(res.status_code, 200, res.data)
@@ -1266,7 +1270,7 @@ class VerifyPaymentTests(OrderTestBase):
         client_mock = self.razorpay_mock(order_id=order_id)
         order = self.create_order(coupon=coupon)
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
@@ -1291,7 +1295,7 @@ class VerifyPaymentTests(OrderTestBase):
         ):
             with self.assertLogs("orders.inventory", level="ERROR") as logs:
                 res = self.client.post(
-                    "/api/orders/payment/verify/", payload, format="json"
+                    "/api/v1/store/orders/payment/verify/", payload, format="json"
                 )
         self.assertEqual(res.status_code, 503, res.data)
         self.assertEqual(res.headers.get("Retry-After"), "1")
@@ -1307,7 +1311,9 @@ class VerifyPaymentTests(OrderTestBase):
         client_mock, order, payload = self._prepare_paid_setup()
         self.razorpay_fail_signature(client_mock)
 
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["error"], "Payment verification failed")
@@ -1321,7 +1327,9 @@ class VerifyPaymentTests(OrderTestBase):
         client_mock, order, payload = self._prepare_paid_setup()
         self.razorpay_fail_signature(client_mock)
 
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 400, res.data)
         order.refresh_from_db()
@@ -1335,12 +1343,16 @@ class VerifyPaymentTests(OrderTestBase):
     def test_retry_after_failure_captures_normally(self):
         client_mock, order, payload = self._prepare_paid_setup()
         self.razorpay_fail_signature(client_mock)
-        first = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        first = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
         self.assertEqual(first.status_code, 400, first.data)
         self.product.refresh_from_db()
 
         self.razorpay_mock(order_id=order.razorpay_order_id)
-        second = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        second = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(second.status_code, 200, second.data)
         order.refresh_from_db()
@@ -1356,7 +1368,9 @@ class VerifyPaymentTests(OrderTestBase):
         self.razorpay_fail_signature(client_mock)
 
         forged = dict(payload, razorpay_order_id="order_NOTYOURS")
-        res = self.client.post("/api/orders/payment/verify/", forged, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", forged, format="json"
+        )
 
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["error"], "Payment verification failed")
@@ -1371,11 +1385,15 @@ class VerifyPaymentTests(OrderTestBase):
     def test_failed_verify_writes_nothing_on_an_already_processed_order(self):
         client_mock, order, payload = self._prepare_paid_setup()
         self.razorpay_mock(order_id=order.razorpay_order_id)
-        ok = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        ok = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
         self.assertEqual(ok.status_code, 200, ok.data)
 
         self.razorpay_fail_signature(client_mock)
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 400, res.data)
         order.refresh_from_db()
@@ -1396,7 +1414,7 @@ class VerifyPaymentTests(OrderTestBase):
             with self.subTest(missing=missing):
                 payload = {k: v for k, v in full.items() if k != missing}
                 res = self.client.post(
-                    "/api/orders/payment/verify/", payload, format="json"
+                    "/api/v1/store/orders/payment/verify/", payload, format="json"
                 )
                 self.assertEqual(res.status_code, 400, res.data)
                 self.assertEqual(res.data["error"], "Payment details are required")
@@ -1411,7 +1429,7 @@ class VerifyPaymentTests(OrderTestBase):
         self.razorpay_mock(order_id="order_PAYOK")
 
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200)
         order.refresh_from_db()
@@ -1421,7 +1439,9 @@ class VerifyPaymentTests(OrderTestBase):
             "razorpay_payment_id": "pay_OK123",
             "razorpay_signature": "sig",
         }
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["status"], "confirmed")
@@ -1445,13 +1465,15 @@ class VerifyPaymentTests(OrderTestBase):
     def test_verify_sweeps_a_legacy_session_cart_with_no_order_link(self):
         """Orders minted before Cart.order existed have no link, so the browser verify's own session sweep is the only clear those legacy rows get."""
         self.auth(None)
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         legacy = self.current_cart()
         CartItem.objects.create(cart=legacy, product=self.product, quantity=2)
         self.auth(self.token)
 
         _client_mock, order, payload = self._prepare_paid_setup()
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(legacy.items.count(), 0)
@@ -1459,12 +1481,14 @@ class VerifyPaymentTests(OrderTestBase):
     def test_verify_succeeds_when_the_session_has_no_cart_row(self):
         """The legacy sweep is best-effort: a browser with a session cookie but no cart row must not turn a successful capture into an error."""
         self.auth(None)
-        self.client.get("/api/cart/")
+        self.client.get("/api/v1/store/cart/")
         self.current_cart().delete()
         self.auth(self.token)
 
         _client_mock, order, payload = self._prepare_paid_setup()
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
@@ -1476,7 +1500,9 @@ class VerifyPaymentTests(OrderTestBase):
         CartItem.objects.create(cart=cart, product=second, quantity=1)
         order = self.create_order()
         self.razorpay_mock(order_id="order_LEDGER")
-        self.client.post("/api/orders/payment/", {"order_id": order.id}, format="json")
+        self.client.post(
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
+        )
         order.refresh_from_db()
         payload = {
             "order_id": order.id,
@@ -1485,7 +1511,9 @@ class VerifyPaymentTests(OrderTestBase):
             "razorpay_signature": "sig",
         }
 
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 200, res.data)
         movements = list(StockMovement.objects.order_by("product_id"))
@@ -1518,7 +1546,7 @@ class VerifyPaymentTests(OrderTestBase):
         self.razorpay_mock(order_id="order_NOPAY")
 
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         order.refresh_from_db()
         payload = {
@@ -1529,7 +1557,9 @@ class VerifyPaymentTests(OrderTestBase):
         }
         no_cookie = self.fresh_client()
         no_cookie.credentials(HTTP_AUTHORIZATION=f"Bearer {self.token}")
-        res = no_cookie.post("/api/orders/payment/verify/", payload, format="json")
+        res = no_cookie.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(
@@ -1539,10 +1569,14 @@ class VerifyPaymentTests(OrderTestBase):
     def test_second_verify_rejected_idempotent(self):
         coupon = self.make_coupon(code="PCT10", discount_value="10", usage_limit=5)
         _, order, payload = self._prepare_paid_setup(coupon=coupon)
-        first = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        first = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
         self.assertEqual(first.status_code, 200, first.data)
 
-        second = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        second = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
         self.assertEqual(second.status_code, 400, second.data)
         self.assertEqual(second.data["error"], "This order has already been processed")
 
@@ -1560,7 +1594,9 @@ class VerifyPaymentTests(OrderTestBase):
         pre-#86 pin left it pending and unbound to hide the charge."""
         order = self.create_order()
         self.razorpay_mock(order_id="order_RACE")
-        self.client.post("/api/orders/payment/", {"order_id": order.id}, format="json")
+        self.client.post(
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
+        )
         order.refresh_from_db()
         Product.objects.filter(pk=self.product.pk).update(
             stock=1
@@ -1573,7 +1609,9 @@ class VerifyPaymentTests(OrderTestBase):
             "razorpay_payment_id": "pay_RACE",
             "razorpay_signature": "sig",
         }
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(
@@ -1593,7 +1631,9 @@ class VerifyPaymentTests(OrderTestBase):
         coupon = self.make_coupon(code="PCT10", discount_value="10", usage_limit=1)
         order = self.create_order(coupon=coupon)
         self.razorpay_mock(order_id="order_CP")
-        self.client.post("/api/orders/payment/", {"order_id": order.id}, format="json")
+        self.client.post(
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
+        )
 
         Coupon.objects.filter(pk=coupon.pk).update(used_count=1)
         order.refresh_from_db()
@@ -1604,7 +1644,9 @@ class VerifyPaymentTests(OrderTestBase):
             "razorpay_payment_id": "pay_CP",
             "razorpay_signature": "sig",
         }
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(res.data["error"], "The coupon is no longer valid")
@@ -1620,7 +1662,9 @@ class VerifyPaymentTests(OrderTestBase):
         coupon = self.make_coupon(code="RACED", discount_value="10", usage_limit=1)
         order = self.create_order(coupon=coupon)
         self.razorpay_mock(order_id="order_RACED")
-        self.client.post("/api/orders/payment/", {"order_id": order.id}, format="json")
+        self.client.post(
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
+        )
         order.refresh_from_db()
 
         payload = {
@@ -1635,7 +1679,7 @@ class VerifyPaymentTests(OrderTestBase):
             side_effect=CouponUsageExceeded(coupon.pk, 1, 1),
         ):
             res = self.client.post(
-                "/api/orders/payment/verify/", payload, format="json"
+                "/api/v1/store/orders/payment/verify/", payload, format="json"
             )
 
         self.assertEqual(res.status_code, 409, res.data)
@@ -1654,7 +1698,9 @@ class VerifyPaymentTests(OrderTestBase):
         _, order, payload = self._prepare_paid_setup()
         payload["razorpay_order_id"] = "order_SOMEONE_ELSE"
 
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertEqual(res.data["error"], "Payment does not belong to this order")
         order.refresh_from_db()
@@ -1671,7 +1717,7 @@ class VerifyPaymentTests(OrderTestBase):
         order.refresh_from_db()
 
         res = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": "order_LEGACY",
@@ -1690,7 +1736,7 @@ class VerifyPaymentTests(OrderTestBase):
     def test_verify_requires_order_id_and_known_order(self):
         self.razorpay_mock()
         res = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "razorpay_order_id": "order_X",
                 "razorpay_payment_id": "pay_X",
@@ -1702,7 +1748,7 @@ class VerifyPaymentTests(OrderTestBase):
         self.assertEqual(res.data["error"], "order_id is required")
 
         res = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": 999999,
                 "razorpay_order_id": "order_X",
@@ -1728,7 +1774,7 @@ class VerifyPaymentTests(OrderTestBase):
         )
         self.razorpay_mock(order_id="order_THEIRS")
         res = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": other_order.id,
                 "razorpay_order_id": "order_THEIRS",
@@ -1749,7 +1795,7 @@ class VerifyPaymentTests(OrderTestBase):
                     notifications, "dispatch_on_commit"
                 ) as post_commit_dispatch:
                     res = self.client.post(
-                        "/api/orders/payment/verify/", payload, format="json"
+                        "/api/v1/store/orders/payment/verify/", payload, format="json"
                     )
 
         self.assertEqual(res.status_code, 200, res.data)
@@ -1785,7 +1831,7 @@ class VerifyPaymentTests(OrderTestBase):
                     notifications, "_intent_enqueued", aborting_check
                 ):
                     res = self.client.post(
-                        "/api/orders/payment/verify/", payload, format="json"
+                        "/api/v1/store/orders/payment/verify/", payload, format="json"
                     )
         except DatabaseError:
             res = None
@@ -1827,7 +1873,9 @@ class VerifyPaymentTests(OrderTestBase):
         client_mock, order, payload = self._prepare_paid_setup()
         mail.outbox.clear()
 
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
@@ -1859,7 +1907,7 @@ class VerifyPaymentTests(OrderTestBase):
             side_effect=RuntimeError("outbox unavailable"),
         ):
             res = self.client.post(
-                "/api/orders/payment/verify/", payload, format="json"
+                "/api/v1/store/orders/payment/verify/", payload, format="json"
             )
 
         self.assertEqual(res.status_code, 200, res.data)
@@ -1941,7 +1989,7 @@ class CheckoutCartLookupTests(OrderTestBase):
         self.make_coupon(code="SAVE10", discount_value="10")
         Cart.objects.all().delete()
         res = self.client.post(
-            "/api/orders/apply-coupon/", {"code": "SAVE10"}, format="json"
+            "/api/v1/store/orders/apply-coupon/", {"code": "SAVE10"}, format="json"
         )
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Cart not found")
@@ -1950,7 +1998,7 @@ class CheckoutCartLookupTests(OrderTestBase):
 @tag("orders")
 class OrderListTests(OrderTestBase):
     def test_order_list_requires_authentication(self):
-        res = self.fresh_client().get("/api/orders/")
+        res = self.fresh_client().get("/api/v1/store/orders/")
         self.assertEqual(res.status_code, 401, res.data)
 
     def test_order_list_scoped_to_owner(self):
@@ -1968,7 +2016,7 @@ class OrderListTests(OrderTestBase):
             total_amount=Decimal("10.00"),
         )
 
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         self.assertEqual(res.status_code, 200, res.data)
         ids = [row["id"] for row in res.data["results"]]
         self.assertEqual(ids, [mine.id])
@@ -1989,7 +2037,7 @@ class OrderDetailTests(OrderTestBase):
 
     def test_owner_gets_own_order_detail(self):
         order = self.create_order()
-        res = self.client.get(f"/api/orders/{order.id}/")
+        res = self.client.get(f"/api/v1/store/orders/{order.id}/")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["id"], order.id)
         self.assertEqual(res.data["order_number"], order.order_number)
@@ -2002,18 +2050,18 @@ class OrderDetailTests(OrderTestBase):
         self.make_user("intruder")
         intruder = self.fresh_client()
         self.api_login("intruder", client=intruder)
-        res = intruder.get(f"/api/orders/{mine.id}/")
+        res = intruder.get(f"/api/v1/store/orders/{mine.id}/")
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Order not found")
 
     def test_unknown_order_id_is_404(self):
-        res = self.client.get("/api/orders/999999/")
+        res = self.client.get("/api/v1/store/orders/999999/")
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Order not found")
 
     def test_order_detail_requires_authentication(self):
         order = self.create_order()
-        res = self.fresh_client().get(f"/api/orders/{order.id}/")
+        res = self.fresh_client().get(f"/api/v1/store/orders/{order.id}/")
         self.assertEqual(res.status_code, 401, res.data)
 
     def test_order_detail_served_on_the_v1_mirror(self):
@@ -2036,7 +2084,7 @@ class OrderHistoryPaginationTests(OrderTestBase):
 
     def test_history_envelope_shape_and_default_page(self):
         self._checkout_distinct_orders(3)
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(
             set(res.data.keys()),
@@ -2062,20 +2110,20 @@ class OrderHistoryPaginationTests(OrderTestBase):
         newer = Order.objects.get(id=res.data["id"])
 
         with override_settings(ORDER_HISTORY_PAGE_SIZE=1):
-            page1 = self.client.get("/api/orders/")
+            page1 = self.client.get("/api/v1/store/orders/")
             self.assertEqual(page1.data["total_pages"], 2)
             self.assertEqual([row["id"] for row in page1.data["results"]], [newer.id])
             self.assertTrue(page1.data["next_page"])
             self.assertFalse(page1.data["previous_page"])
 
-            page2 = self.client.get("/api/orders/?page=2")
+            page2 = self.client.get("/api/v1/store/orders/?page=2")
             self.assertEqual([row["id"] for row in page2.data["results"]], [older.id])
             self.assertTrue(page2.data["previous_page"])
             self.assertFalse(page2.data["next_page"])
 
     def test_page_size_param_overrides_default(self):
         self._checkout_distinct_orders(3)
-        res = self.client.get("/api/orders/?page_size=2")
+        res = self.client.get("/api/v1/store/orders/?page_size=2")
         self.assertEqual(len(res.data["results"]), 2)
         self.assertEqual(res.data["total_pages"], 2)
         self.assertEqual(res.data["current_page"], 1)
@@ -2083,24 +2131,24 @@ class OrderHistoryPaginationTests(OrderTestBase):
     def test_page_size_is_capped(self):
         self._checkout_distinct_orders(3)
         with override_settings(ORDER_HISTORY_MAX_PAGE_SIZE=2):
-            res = self.client.get("/api/orders/?page_size=1000")
+            res = self.client.get("/api/v1/store/orders/?page_size=1000")
         self.assertEqual(len(res.data["results"]), 2)
 
     def test_invalid_page_size_falls_back_to_default(self):
         self._checkout_distinct_orders(2)
         for raw in ("abc", "0", "-5"):
             with self.subTest(page_size=raw):
-                res = self.client.get(f"/api/orders/?page_size={raw}")
+                res = self.client.get(f"/api/v1/store/orders/?page_size={raw}")
                 self.assertEqual(len(res.data["results"]), 2)
 
     def test_invalid_page_number_falls_back_to_first_page(self):
         self._checkout_distinct_orders(2)
-        res = self.client.get("/api/orders/?page=not-a-page")
+        res = self.client.get("/api/v1/store/orders/?page=not-a-page")
         self.assertEqual(res.data["current_page"], 1)
         self.assertEqual(len(res.data["results"]), 2)
 
     def test_empty_history_is_a_valid_first_page(self):
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         self.assertEqual(res.data["count"], 0)
         self.assertEqual(res.data["total_pages"], 1)
         self.assertEqual(res.data["results"], [])
@@ -2170,13 +2218,15 @@ class BusinessEventTimestampTests(OrderTestBase):
         order = self.create_order()
         self.razorpay_mock(order_id="order_TS")
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
 
         first = self.client.post(
-            "/api/orders/payment/verify/", self._verify_payload(order), format="json"
+            "/api/v1/store/orders/payment/verify/",
+            self._verify_payload(order),
+            format="json",
         )
         self.assertEqual(first.status_code, 200, first.data)
         order.refresh_from_db()
@@ -2187,7 +2237,9 @@ class BusinessEventTimestampTests(OrderTestBase):
         # The already-processed gate rejects the replay, and paid_at must keep the exact first value --
         # a re-verify never re-stamps the event.
         replay = self.client.post(
-            "/api/orders/payment/verify/", self._verify_payload(order), format="json"
+            "/api/v1/store/orders/payment/verify/",
+            self._verify_payload(order),
+            format="json",
         )
         self.assertEqual(replay.status_code, 400, replay.data)
         order.refresh_from_db()
@@ -2197,14 +2249,16 @@ class BusinessEventTimestampTests(OrderTestBase):
         order = self.create_order()
         client_mock = self.razorpay_mock(order_id="order_TSFAIL")
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
         self.razorpay_fail_signature(client_mock)
 
         res = self.client.post(
-            "/api/orders/payment/verify/", self._verify_payload(order), format="json"
+            "/api/v1/store/orders/payment/verify/",
+            self._verify_payload(order),
+            format="json",
         )
 
         self.assertEqual(res.status_code, 400, res.data)
@@ -2427,7 +2481,7 @@ class BusinessEventTimestampTests(OrderTestBase):
         self.assertIn("paid_at", OrderAdmin.list_display)
         self.assertIn("cancelled_at", OrderAdmin.list_display)
 
-        listing = self.client.get("/api/orders/")
+        listing = self.client.get("/api/v1/store/orders/")
         self.assertEqual(listing.status_code, 200, listing.data)
         row = listing.data["results"][0]
         self.assertEqual(row["id"], order.id)
@@ -2513,7 +2567,7 @@ class OrderIndexSchemaTests(ApiTestCase):
 
 @tag("orders")
 class AdminOrdersApiTests(ApiTestCase):
-    LIST_URL = "/api/admin/orders/"
+    LIST_URL = "/api/v1/admin/orders/"
     V1_LIST_URL = "/api/v1/admin/orders/"
 
     def setUp(self):
@@ -2981,10 +3035,10 @@ class PaymentMethodExposureTests(OrderTestBase):
         order = self.create_order()
         self.assertEqual(order.payment_method, order_state.PAYMENT_METHOD_PREPAID)
 
-        listing = self.client.get("/api/orders/")
+        listing = self.client.get("/api/v1/store/orders/")
         self.assertEqual(listing.status_code, 200, listing.data)
         self.assertEqual(listing.data["results"][0]["payment_method"], "prepaid")
-        detail = self.client.get(f"/api/orders/{order.id}/")
+        detail = self.client.get(f"/api/v1/store/orders/{order.id}/")
         self.assertEqual(detail.status_code, 200, detail.data)
         self.assertEqual(detail.data["payment_method"], "prepaid")
 
@@ -3039,7 +3093,7 @@ class LifecycleDimensionsFieldTests(OrderTestBase):
 
         order = self.create_order()
 
-        res = self.client.get("/api/orders/")
+        res = self.client.get("/api/v1/store/orders/")
         self.assertEqual(res.status_code, 200, res.data)
         row = next(r for r in res.data["results"] if r["id"] == order.id)
         self.assertEqual(row["payment_status"], "pending")
@@ -3149,13 +3203,15 @@ class LifecycleWiringTests(OrderTestBase):
         order = self.create_order()
         self.razorpay_mock(order_id="order_DIM")
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
 
         res = self.client.post(
-            "/api/orders/payment/verify/", self._verify_payload(order), format="json"
+            "/api/v1/store/orders/payment/verify/",
+            self._verify_payload(order),
+            format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
@@ -3168,14 +3224,14 @@ class LifecycleWiringTests(OrderTestBase):
         order = self.create_order()
         self.razorpay_mock(order_id="order_DIMRB")
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
         self.client.raise_request_exception = False
         with mock.patch.object(AuditEvent, "record", side_effect=RuntimeError("down")):
             res = self.client.post(
-                "/api/orders/payment/verify/",
+                "/api/v1/store/orders/payment/verify/",
                 self._verify_payload(order),
                 format="json",
             )
@@ -3512,7 +3568,7 @@ class LifecycleWiringTests(OrderTestBase):
             if expected_status == "shipped":
                 order.payment_status = "captured"
                 order.save(update_fields=["payment_status"])
-            res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
+            res = support.post(f"/api/v1/admin/orders/{order.id}/fulfill/")
             self.assertEqual(res.status_code, 200, res.data)
             self.assertEqual(res.data["status"], expected_status)
             order.refresh_from_db()
@@ -3523,7 +3579,7 @@ class LifecycleWiringTests(OrderTestBase):
         order = self.create_order()
         support = self._staff_client("dimcancel")
 
-        res = support.post(f"/api/admin/orders/{order.id}/cancel/")
+        res = support.post(f"/api/v1/admin/orders/{order.id}/cancel/")
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
         self.assertEqual(order.status, "cancelled")
@@ -3534,26 +3590,28 @@ class LifecycleWiringTests(OrderTestBase):
         order = self.create_order()
         self.razorpay_mock(order_id="order_DIMSER")
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
         res = self.client.post(
-            "/api/orders/payment/verify/", self._verify_payload(order), format="json"
+            "/api/v1/store/orders/payment/verify/",
+            self._verify_payload(order),
+            format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
 
         support = self._staff_client("dimser")
         for _ in range(2):
-            res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
+            res = support.post(f"/api/v1/admin/orders/{order.id}/fulfill/")
             self.assertEqual(res.status_code, 200, res.data)
 
-        detail = support.get(f"/api/admin/orders/{order.id}/")
+        detail = support.get(f"/api/v1/admin/orders/{order.id}/")
         self.assertEqual(detail.status_code, 200, detail.data)
         self.assertEqual(detail.data["payment_status"], "captured")
         self.assertEqual(detail.data["fulfilment_status"], "fulfilled")
 
-        listing = self.client.get("/api/orders/")
+        listing = self.client.get("/api/v1/store/orders/")
         self.assertEqual(listing.status_code, 200, listing.data)
         row = next(r for r in listing.data["results"] if r["id"] == order.id)
         self.assertEqual(row["payment_status"], "captured")
@@ -3642,13 +3700,15 @@ class TransitionAuditTrailTests(OrderTestBase):
         order = self.create_order()
         self.razorpay_mock(order_id="order_AUDV")
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
 
         res = self.client.post(
-            "/api/orders/payment/verify/", self._verify_payload(order), format="json"
+            "/api/v1/store/orders/payment/verify/",
+            self._verify_payload(order),
+            format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
         events = list(order.status_events.order_by("created_at", "id"))
@@ -3665,14 +3725,16 @@ class TransitionAuditTrailTests(OrderTestBase):
         order = self.create_order()
         client_mock = self.razorpay_mock(order_id="order_AUDFAIL")
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
         self.razorpay_fail_signature(client_mock)
 
         res = self.client.post(
-            "/api/orders/payment/verify/", self._verify_payload(order), format="json"
+            "/api/v1/store/orders/payment/verify/",
+            self._verify_payload(order),
+            format="json",
         )
         self.assertEqual(res.status_code, 400, res.data)
         events = list(order.status_events.order_by("created_at", "id"))
@@ -3693,14 +3755,14 @@ class TransitionAuditTrailTests(OrderTestBase):
         order = self.create_order()
         self.razorpay_mock(order_id="order_AUDRB")
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
         self.client.raise_request_exception = False
         with mock.patch.object(AuditEvent, "record", side_effect=RuntimeError("down")):
             res = self.client.post(
-                "/api/orders/payment/verify/",
+                "/api/v1/store/orders/payment/verify/",
                 self._verify_payload(order),
                 format="json",
             )
@@ -3820,12 +3882,12 @@ class TransitionAuditTrailTests(OrderTestBase):
         order = self.create_order()
         support = self._staff_client("auditsupp")
 
-        res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
+        res = support.post(f"/api/v1/admin/orders/{order.id}/fulfill/")
         self.assertEqual(res.status_code, 200, res.data)
         # PR162-delta1: capture lands after confirm (pending+captured = held).
         order.payment_status = "captured"
         order.save(update_fields=["payment_status"])
-        res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
+        res = support.post(f"/api/v1/admin/orders/{order.id}/fulfill/")
         self.assertEqual(res.status_code, 200, res.data)
 
         events = order.status_events.filter(
@@ -3842,9 +3904,9 @@ class TransitionAuditTrailTests(OrderTestBase):
         order = self.create_order()
         support = self._staff_client("auditcancel")
 
-        res = support.post(f"/api/admin/orders/{order.id}/cancel/")
+        res = support.post(f"/api/v1/admin/orders/{order.id}/cancel/")
         self.assertEqual(res.status_code, 200, res.data)
-        res = support.post(f"/api/admin/orders/{order.id}/cancel/")
+        res = support.post(f"/api/v1/admin/orders/{order.id}/cancel/")
         self.assertEqual(res.status_code, 200, res.data)
 
         cancel_events = order.status_events.filter(
@@ -4159,7 +4221,7 @@ class ShippedPreconditionTests(OrderTestBase):
         order = self._confirmed_row(paid=False, with_item=True)
         support = self._staff_client("shipseam")
 
-        res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
+        res = support.post(f"/api/v1/admin/orders/{order.id}/fulfill/")
         self.assertEqual(res.status_code, 409, res.data)
         order.refresh_from_db()
         self.assertEqual(order.status, "confirmed")
@@ -4173,7 +4235,7 @@ class ShippedPreconditionTests(OrderTestBase):
         order = self._confirmed_row(paid=True, with_item=True)
         support = self._staff_client("shipseamok")
 
-        res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
+        res = support.post(f"/api/v1/admin/orders/{order.id}/fulfill/")
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
         self.assertEqual(order.status, "shipped")
@@ -4387,7 +4449,7 @@ class TransitionNotificationTests(OrderTestBase):
         support = self._staff_client("notifyfulfil")
 
         with mock.patch.object(notifications, "enqueue") as enqueue_mock:
-            res = support.post(f"/api/admin/orders/{order.id}/fulfill/")
+            res = support.post(f"/api/v1/admin/orders/{order.id}/fulfill/")
             self.assertEqual(res.status_code, 200, res.data)
             enqueue_mock.assert_called_once_with("order.shipped", {"order": order})
         order.refresh_from_db()
@@ -4411,7 +4473,7 @@ class TransitionNotificationTests(OrderTestBase):
         self.assertEqual(bulk_order.status, "cancelled")
 
         with mock.patch.object(notifications, "enqueue") as enqueue_mock:
-            res = support.post(f"/api/admin/orders/{seam_order.id}/cancel/")
+            res = support.post(f"/api/v1/admin/orders/{seam_order.id}/cancel/")
             self.assertEqual(res.status_code, 200, res.data)
             enqueue_mock.assert_called_once_with(
                 "order.cancelled", {"order": seam_order}
@@ -4502,7 +4564,7 @@ class ReservationLifecycleTests(OrderTestBase):
         client_mock = self.razorpay_mock(order_id=order_id)
         order = self.create_order(**checkout_overrides)
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
@@ -4591,7 +4653,9 @@ class ReservationLifecycleTests(OrderTestBase):
         """Confirmation converts the holds; the decrement and its SALE ledger row stay the stock authority, and a replayed verify cannot convert twice."""
         _, order, payload = self._checkout_and_pay()
 
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
         self.assertEqual(res.status_code, 200, res.data)
 
         hold = order.stock_reservations.get()
@@ -4606,7 +4670,9 @@ class ReservationLifecycleTests(OrderTestBase):
                 note=f"Order #{order.id}",
             ).exists()
         )
-        replay = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        replay = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
         self.assertEqual(replay.status_code, 400, replay.data)
         self.assertEqual(
             order.stock_reservations.filter(
@@ -4622,7 +4688,9 @@ class ReservationLifecycleTests(OrderTestBase):
             expires_at=timezone.now() - timedelta(seconds=1)
         )
 
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(
@@ -4645,7 +4713,7 @@ class ReservationLifecycleTests(OrderTestBase):
         self.api_login("other", client=client)
         self.seed_session_cart([(self.product, 2)], client=client)
         res = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="late-capture-second-checkout",
@@ -4674,7 +4742,7 @@ class ReservationLifecycleTests(OrderTestBase):
         late_client.payment.fetch.side_effect = _late_fetch
 
         late = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": first.id,
                 "razorpay_order_id": "order_LATE_A",
@@ -4696,7 +4764,7 @@ class ReservationLifecycleTests(OrderTestBase):
         self.assertEqual(self.product.variants.get().stock, 2)
 
         captured = client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": second.id,
                 "razorpay_order_id": "order_LATE_B",
@@ -4718,7 +4786,9 @@ class ReservationLifecycleTests(OrderTestBase):
         _, order, payload = self._checkout_and_pay()
         order.stock_reservations.all().delete()
 
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
@@ -4731,7 +4801,9 @@ class ReservationLifecycleTests(OrderTestBase):
         client_mock, order, payload = self._checkout_and_pay()
         self.razorpay_fail_signature(client_mock)
 
-        first = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        first = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
         self.assertEqual(first.status_code, 400, first.data)
         order.refresh_from_db()
         self.assertEqual(order.payment_status, "failed")
@@ -4744,7 +4816,9 @@ class ReservationLifecycleTests(OrderTestBase):
         self.assertEqual(self.product.variants.get().stock, 10)
 
         self.razorpay_mock(order_id=order.razorpay_order_id)
-        second = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        second = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
         self.assertEqual(second.status_code, 200, second.data)
         order.refresh_from_db()
         self.assertEqual(order.status, "confirmed")
@@ -4763,7 +4837,9 @@ class ReservationLifecycleTests(OrderTestBase):
         Product.objects.filter(pk=self.product.pk).update(stock=1)
         self.product.variants.update(stock=1)
 
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(
             res.data["error"],
@@ -4778,7 +4854,9 @@ class ReservationLifecycleTests(OrderTestBase):
         Product.objects.filter(pk=self.product.pk).update(stock=10)
         self.product.variants.update(stock=10)
 
-        retry = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        retry = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
         # #86: the first refusal bound the capture held, so the restocked
         # retry is already-processed; stock is untouched (no second sale).
         self.assertEqual(retry.status_code, 400, retry.data)
@@ -4805,7 +4883,9 @@ class ReservationLifecycleTests(OrderTestBase):
         """The handler's 409 in the uniform error envelope, and the audit row carries the SUMMED demand -- requested=4 proves it came from the service's conflict, not the per-line backstop."""
         order, payload = self._twin_line_stock_race_setup()
 
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(
@@ -4831,7 +4911,9 @@ class ReservationLifecycleTests(OrderTestBase):
         movements_before = StockMovement.objects.count()
         transitions_before = OrderStatusEvent.objects.filter(order=order).count()
 
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 409, res.data)
         # No half-applied sale: stock keeps the degraded value and the movement ledger gains no row.
@@ -4860,13 +4942,17 @@ class ReservationLifecycleTests(OrderTestBase):
         already-processed (400) and nothing sells; the hold stays released."""
         order, payload = self._twin_line_stock_race_setup()
 
-        first = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        first = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
         self.assertEqual(first.status_code, 409, first.data)
 
         Product.objects.filter(pk=self.product.pk).update(stock=10)
         self.product.variants.update(stock=10)
 
-        second = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        second = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
         self.assertEqual(second.status_code, 400, second.data)
 
         order.refresh_from_db()
@@ -4888,7 +4974,9 @@ class ReservationLifecycleTests(OrderTestBase):
         _, order, payload = self._checkout_and_pay(coupon=coupon)
         Coupon.objects.filter(pk=coupon.pk).update(used_count=1)
 
-        res = self.client.post("/api/orders/payment/verify/", payload, format="json")
+        res = self.client.post(
+            "/api/v1/store/orders/payment/verify/", payload, format="json"
+        )
 
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(res.data["error"], "The coupon is no longer valid")
@@ -4912,7 +5000,7 @@ class ReservationLifecycleTests(OrderTestBase):
         support.groups.add(Group.objects.get_or_create(name=ROLE_SUPPORT)[0])
         self.client.force_authenticate(support)
 
-        res = self.client.post(f"/api/admin/orders/{order.id}/cancel/")
+        res = self.client.post(f"/api/v1/admin/orders/{order.id}/cancel/")
 
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
@@ -5189,7 +5277,7 @@ class CartOrderCaptureClearTests(OrderTestBase):
         self.seed_session_cart([(self.product, 1)], client=guest)
 
         res = guest.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email="guest@example.com"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="guest-cart-link-checkout",
@@ -5313,12 +5401,12 @@ class CouponUsageReservationTests(OrderTestBase):
 
     def _capture(self, client, order, payment_id):
         paid = client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(paid.status_code, 200, paid.data)
         order.refresh_from_db()
         verified = client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": order.razorpay_order_id,
@@ -5336,7 +5424,7 @@ class CouponUsageReservationTests(OrderTestBase):
 
         loser, loser_client = self._separate_buyer("coupon-loser")
         second = loser_client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="ONCE"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="coupon-checkout-once",
@@ -5369,7 +5457,7 @@ class CouponUsageReservationTests(OrderTestBase):
 
         _buyer, client = self._separate_buyer("coupon-after-ttl")
         res = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="STALE"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="coupon-checkout-stale",
@@ -5391,7 +5479,7 @@ class CouponUsageReservationTests(OrderTestBase):
 
         _buyer, client = self._separate_buyer("coupon-old-capture")
         res = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="OLDCAP"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="coupon-checkout-oldcap",
@@ -5407,7 +5495,7 @@ class CouponUsageReservationTests(OrderTestBase):
         expired = self.create_order(coupon=coupon)
         self.razorpay_mock(order_id="order_CBEXP")
         paid = self.client.post(
-            "/api/orders/payment/", {"order_id": expired.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": expired.id}, format="json"
         )
         self.assertEqual(paid.status_code, 200, paid.data)
         expired.refresh_from_db()
@@ -5420,7 +5508,7 @@ class CouponUsageReservationTests(OrderTestBase):
         )
         _buyer, client = self._separate_buyer("callback-valid")
         admitted = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="CBEXP"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="coupon-checkout-cbexp",
@@ -5428,7 +5516,7 @@ class CouponUsageReservationTests(OrderTestBase):
         self.assertEqual(admitted.status_code, 201, admitted.data)
 
         verified = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": expired.id,
                 "razorpay_order_id": expired.razorpay_order_id,
@@ -5460,7 +5548,7 @@ class CouponUsageReservationTests(OrderTestBase):
         )
         _buyer, client = self._separate_buyer("pay-valid")
         admitted = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="PAYEXP"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="coupon-checkout-payexp",
@@ -5469,7 +5557,7 @@ class CouponUsageReservationTests(OrderTestBase):
 
         with mock.patch.object(razorpay, "Client") as gateway:
             res = self.client.post(
-                "/api/orders/payment/", {"order_id": expired.id}, format="json"
+                "/api/v1/store/orders/payment/", {"order_id": expired.id}, format="json"
             )
 
         self.assertEqual(res.status_code, 409, res.data)
@@ -5481,7 +5569,7 @@ class CouponUsageReservationTests(OrderTestBase):
         order = self.create_order(coupon=coupon)
         self.razorpay_mock(order_id="order_EXISTING")
         first = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(first.status_code, 200, first.data)
 
@@ -5490,7 +5578,7 @@ class CouponUsageReservationTests(OrderTestBase):
         )
         _buyer, client = self._separate_buyer("pay-old-valid")
         admitted = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="PAYOLD"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="coupon-checkout-payold",
@@ -5499,7 +5587,7 @@ class CouponUsageReservationTests(OrderTestBase):
 
         with mock.patch.object(razorpay, "Client") as gateway:
             res = self.client.post(
-                "/api/orders/payment/", {"order_id": order.id}, format="json"
+                "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
             )
 
         self.assertEqual(res.status_code, 409, res.data)
@@ -5515,7 +5603,7 @@ class CouponUsageReservationTests(OrderTestBase):
         self.razorpay_mock(order_id="order_LATEPAY")
 
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
 
         self.assertEqual(res.status_code, 200, res.data)
@@ -5530,7 +5618,7 @@ class CouponUsageReservationTests(OrderTestBase):
         )
         _buyer, client = self._separate_buyer("lapsed-second")
         admitted = client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="LAPSED2"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="coupon-checkout-lapsed2",
@@ -5556,7 +5644,7 @@ class CouponUsageReservationTests(OrderTestBase):
         loser, loser_client = self._separate_buyer("coupon-loser-2")
         with mock.patch.object(razorpay, "Client") as gateway:
             second = loser_client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 self.checkout_payload(coupon_code="ONCE2"),
                 format="json",
                 HTTP_IDEMPOTENCY_KEY="coupon-checkout-once2",
@@ -5577,7 +5665,7 @@ class CouponUsageReservationTests(OrderTestBase):
         first = self.create_order(coupon=coupon)
         _loser, loser_client = self._separate_buyer("coupon-loser-audit")
         second = loser_client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code="ONCE-AUDIT"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="coupon-checkout-once-audit",
@@ -5608,7 +5696,7 @@ class CouponUsageReservationRaceTests(TransactionTestCase):
     @staticmethod
     def _checkout(client, coupon):
         return client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             {
                 "full_name": "Race Buyer",
                 "phone": "9876543210",
@@ -5771,7 +5859,7 @@ class MaintenanceModeTests(OrderTestBase):
         self._set_maintenance(True)
 
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
 
         self.assertEqual(res.status_code, 503, res.data)
@@ -5792,7 +5880,7 @@ class MaintenanceModeTests(OrderTestBase):
         self._set_maintenance(True)
 
         res = guest.post(
-            "/api/orders/checkout/", self.checkout_payload(), format="json"
+            "/api/v1/store/orders/checkout/", self.checkout_payload(), format="json"
         )
 
         self.assertEqual(res.status_code, 503, res.data)
@@ -5814,7 +5902,9 @@ class MaintenanceModeTests(OrderTestBase):
         self._set_maintenance(True)
         guest = self.fresh_client()
 
-        res = guest.post("/api/orders/payment/", {"order_id": order.id}, format="json")
+        res = guest.post(
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
+        )
 
         self.assertEqual(res.status_code, 503, res.data)
         self.assertEqual(
@@ -5829,7 +5919,7 @@ class MaintenanceModeTests(OrderTestBase):
         gateway = self.razorpay_mock(order_id="order_MAINT_VERIFY")
         order = self.create_order()
         intent = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(intent.status_code, 200, intent.data)
         order.refresh_from_db()
@@ -5837,7 +5927,7 @@ class MaintenanceModeTests(OrderTestBase):
         self._set_maintenance(True)
 
         res = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": order.razorpay_order_id,
@@ -5871,7 +5961,7 @@ class MaintenanceModeTests(OrderTestBase):
 
         health = self.client.get("/health/")
         self.assertEqual(health.status_code, 200, health.content)
-        catalogue = self.client.get("/api/products/")
+        catalogue = self.client.get("/api/v1/store/products/")
         self.assertEqual(catalogue.status_code, 200, catalogue.content)
         self.assertIn(
             "Rose Aurum",
@@ -5905,21 +5995,21 @@ class MaintenanceModeTests(OrderTestBase):
 
         responses = (
             self.client.post(
-                "/api/orders/checkout/", self.checkout_payload(), format="json"
+                "/api/v1/store/orders/checkout/", self.checkout_payload(), format="json"
             ),
             other_client.post(
-                "/api/orders/checkout/",
+                "/api/v1/store/orders/checkout/",
                 self.checkout_payload(full_name="Other Person", pincode="999999"),
                 format="json",
             ),
             guest_client.post(
-                "/api/orders/checkout/", self.checkout_payload(), format="json"
+                "/api/v1/store/orders/checkout/", self.checkout_payload(), format="json"
             ),
             self.client.post(
-                "/api/orders/payment/", {"order_id": order.id}, format="json"
+                "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
             ),
             self.client.post(
-                "/api/orders/payment/", {"order_id": 999999}, format="json"
+                "/api/v1/store/orders/payment/", {"order_id": 999999}, format="json"
             ),
         )
 

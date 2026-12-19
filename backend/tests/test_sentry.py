@@ -252,7 +252,7 @@ class DenylistTests(SimpleTestCase):
     def test_a_normal_path_and_exception_pass(self):
         guard = self.build()
         event = {
-            "request": {"url": "https://shop.example.test/api/products/"},
+            "request": {"url": "https://shop.example.test/api/v1/store/products/"},
             "exception": {"values": [{"type": "ValueError", "value": "x"}]},
         }
         self.assertIs(guard(event, exception_hint(ValueError, "x")), event)

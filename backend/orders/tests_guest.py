@@ -40,7 +40,7 @@ class GuestCheckoutTestBase(ApiTestCase):
     def guest_post(
         self,
         client=None,
-        path="/api/orders/checkout/",
+        path="/api/v1/store/orders/checkout/",
         idempotency_key=None,
         **overrides,
     ):
@@ -69,7 +69,7 @@ class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
         self.razorpay_mock(order_id="order_ACCTOK")
 
         res = self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(coupon_code=coupon.code),
             format="json",
             HTTP_IDEMPOTENCY_KEY="account-e2e-checkout",
@@ -84,13 +84,13 @@ class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
         self.assertEqual(order.total_amount, Decimal("900.00"))
 
         intent = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(intent.status_code, 200, intent.data)
         order.refresh_from_db()
 
         verify = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": order.razorpay_order_id,
@@ -127,7 +127,7 @@ class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
         self.guest.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
 
         ok = self.guest.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="same-client-account-checkout",
@@ -149,7 +149,7 @@ class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
         self.api_login("buyer")
         self.seed_session_cart([(self.product, 1)])
         res = self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="after-refusals-checkout",
@@ -167,7 +167,7 @@ class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
         self.seed_session_cart([(self.product, 1)])
 
         res = self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email="impostor@example.com"),
             format="json",
             HTTP_IDEMPOTENCY_KEY="account-ignores-guest-email",
@@ -186,7 +186,7 @@ class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
         self,
     ):
         res = self.guest.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email="guest@example.com"),
             format="json",
             HTTP_AUTHORIZATION="Bearer not-a-real-token",
@@ -221,7 +221,7 @@ class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
         key = {"HTTP_IDEMPOTENCY_KEY": "account-drift-001"}
 
         first = self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(guest_email="impostor@example.com"),
             format="json",
             **key,
@@ -229,7 +229,7 @@ class AuthenticatedCheckoutRegressionTests(GuestCheckoutTestBase):
         self.assertEqual(first.status_code, 201, first.data)
 
         replay = self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(city="Pune", guest_email="another@example.com"),
             format="json",
             **key,
@@ -307,7 +307,7 @@ class GuestOrderLookupTests(GuestOrderRowTestBase):
         order = self.make_guest_order()
 
         res = self.guest.get(
-            "/api/orders/guest/", **self.guest_token_header(order.guest_token)
+            "/api/v1/store/orders/guest/", **self.guest_token_header(order.guest_token)
         )
 
         self.assertEqual(res.status_code, 200, res.data)
@@ -320,7 +320,7 @@ class GuestOrderLookupTests(GuestOrderRowTestBase):
         order = self.make_guest_order()
 
         res = self.guest.get(
-            f"/api/orders/guest/{order.order_number}/",
+            f"/api/v1/store/orders/guest/{order.order_number}/",
             **self.guest_token_header(order.guest_token),
         )
 
@@ -341,7 +341,7 @@ class GuestOrderLookupTests(GuestOrderRowTestBase):
     def test_no_token_is_refused(self):
         self.make_guest_order()
 
-        res = self.guest.get("/api/orders/guest/")
+        res = self.guest.get("/api/v1/store/orders/guest/")
 
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Order not found")
@@ -350,7 +350,7 @@ class GuestOrderLookupTests(GuestOrderRowTestBase):
         self.make_guest_order()
 
         res = self.guest.get(
-            "/api/orders/guest/", **self.guest_token_header("not-the-token")
+            "/api/v1/store/orders/guest/", **self.guest_token_header("not-the-token")
         )
 
         self.assertEqual(res.status_code, 404, res.data)
@@ -361,10 +361,10 @@ class GuestOrderLookupTests(GuestOrderRowTestBase):
         mine = self.make_guest_order(email="mine@example.com")
 
         stolen = self.guest.get(
-            f"/api/orders/guest/{theirs.order_number}/",
+            f"/api/v1/store/orders/guest/{theirs.order_number}/",
             **self.guest_token_header(mine.guest_token),
         )
-        anonymous = self.guest.get(f"/api/orders/guest/{theirs.order_number}/")
+        anonymous = self.guest.get(f"/api/v1/store/orders/guest/{theirs.order_number}/")
 
         self.assertEqual(stolen.status_code, 404, stolen.data)
         self.assertEqual(anonymous.status_code, 404, anonymous.data)
@@ -372,7 +372,7 @@ class GuestOrderLookupTests(GuestOrderRowTestBase):
         # so the probe cannot learn whether the order exists.
         self.assertEqual(stolen.data, anonymous.data)
         own = self.guest.get(
-            f"/api/orders/guest/{mine.order_number}/",
+            f"/api/v1/store/orders/guest/{mine.order_number}/",
             **self.guest_token_header(mine.guest_token),
         )
         self.assertEqual(own.status_code, 200, own.data)
@@ -383,7 +383,7 @@ class GuestOrderLookupTests(GuestOrderRowTestBase):
         other = self.make_guest_order(email="other@example.com")
 
         res = self.guest.get(
-            f"/api/orders/guest/{other.order_number}/",
+            f"/api/v1/store/orders/guest/{other.order_number}/",
             **self.guest_token_header(order.guest_token),
         )
 
@@ -393,7 +393,7 @@ class GuestOrderLookupTests(GuestOrderRowTestBase):
         order = self.make_guest_order()
 
         res = self.guest.get(
-            "/api/orders/guest/ORD-1999-999999/",
+            "/api/v1/store/orders/guest/ORD-1999-999999/",
             **self.guest_token_header(order.guest_token),
         )
 
@@ -404,7 +404,7 @@ class GuestOrderLookupTests(GuestOrderRowTestBase):
         self.api_login("buyer")
         self.seed_session_cart([(self.product, 1)])
         res = self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="account-order-checkout",
@@ -414,19 +414,23 @@ class GuestOrderLookupTests(GuestOrderRowTestBase):
         self.assertIsNone(account_order.guest_token)
 
         probe = self.guest.get(
-            f"/api/orders/guest/{account_order.order_number}/",
+            f"/api/v1/store/orders/guest/{account_order.order_number}/",
             **self.guest_token_header("anything-at-all"),
         )
 
         self.assertEqual(probe.status_code, 404, probe.data)
 
     def test_an_oversized_token_is_refused_before_the_index(self):
-        res = self.guest.get("/api/orders/guest/", **self.guest_token_header("x" * 65))
+        res = self.guest.get(
+            "/api/v1/store/orders/guest/", **self.guest_token_header("x" * 65)
+        )
 
         self.assertEqual(res.status_code, 404, res.data)
 
     def test_a_blank_token_header_is_refused(self):
-        res = self.guest.get("/api/orders/guest/", **self.guest_token_header("   "))
+        res = self.guest.get(
+            "/api/v1/store/orders/guest/", **self.guest_token_header("   ")
+        )
 
         self.assertEqual(res.status_code, 404, res.data)
 
@@ -434,7 +438,7 @@ class GuestOrderLookupTests(GuestOrderRowTestBase):
         order = self.make_guest_order()
 
         res = self.guest.get(
-            "/api/orders/guest/", **self.guest_token_header(order.guest_token)
+            "/api/v1/store/orders/guest/", **self.guest_token_header(order.guest_token)
         )
 
         self.assertNotIn("guest_token", res.data)
@@ -447,8 +451,8 @@ class GuestOrderStaffSurfaceTests(GuestOrderRowTestBase):
         order = self.make_guest_order()
         self.client.force_authenticate(self.user_with_role("finmgr", ROLE_FINANCE))
 
-        listing = self.client.get("/api/admin/orders/")
-        detail = self.client.get(f"/api/admin/orders/{order.id}/")
+        listing = self.client.get("/api/v1/admin/orders/")
+        detail = self.client.get(f"/api/v1/admin/orders/{order.id}/")
 
         self.assertEqual(listing.status_code, 200, listing.data)
         self.assertIn(order.id, [row["id"] for row in listing.data["results"]])
@@ -524,7 +528,7 @@ class GuestOrderStaffSurfaceTests(GuestOrderRowTestBase):
         self.api_login("buyer")
         self.seed_session_cart([(self.product, 1)])
         res = self.client.post(
-            "/api/orders/checkout/",
+            "/api/v1/store/orders/checkout/",
             self.checkout_payload(),
             format="json",
             HTTP_IDEMPOTENCY_KEY="account-order-checkout",
@@ -639,7 +643,7 @@ class GuestOrderNullUserPathTests(GuestOrderRowTestBase):
         client.refund.create.return_value = {"id": "rfnd_GUEST"}
 
         res = self.client.post(
-            f"/api/admin/orders/{order.id}/refund/",
+            f"/api/v1/admin/orders/{order.id}/refund/",
             {"reason": "guest changed their mind"},
             format="json",
             HTTP_IDEMPOTENCY_KEY="guest-refund-seam",
@@ -658,7 +662,7 @@ class GuestOrderNullUserPathTests(GuestOrderRowTestBase):
         order = self.make_guest_order()
         self.client.force_authenticate(self.user_with_role("supp", ROLE_SUPPORT))
 
-        res = self.client.post(f"/api/admin/orders/{order.id}/cancel/")
+        res = self.client.post(f"/api/v1/admin/orders/{order.id}/cancel/")
 
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
@@ -677,10 +681,10 @@ class GuestOrderNullUserPathTests(GuestOrderRowTestBase):
         self.razorpay_mock()
 
         intent = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         verify = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": "order_GUEST1",
@@ -702,8 +706,8 @@ class GuestOrderNullUserPathTests(GuestOrderRowTestBase):
         self.make_user("buyer")
         self.api_login("buyer")
 
-        history = self.client.get("/api/orders/")
-        detail = self.client.get(f"/api/orders/{order.id}/")
+        history = self.client.get("/api/v1/store/orders/")
+        detail = self.client.get(f"/api/v1/store/orders/{order.id}/")
 
         self.assertEqual(history.status_code, 200, history.data)
         self.assertEqual(history.data["count"], 0)

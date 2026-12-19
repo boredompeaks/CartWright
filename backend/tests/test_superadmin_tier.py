@@ -450,7 +450,7 @@ class InventoryFulfilmentAuthorityTests(ApiTestCase):
                 order.payment_status = "captured"
                 order.save(update_fields=["payment_status"])
             with self.subTest(status=expected):
-                res = self.client.post(f"/api/admin/orders/{order.id}/fulfill/")
+                res = self.client.post(f"/api/v1/admin/orders/{order.id}/fulfill/")
                 self.assertEqual(res.status_code, 200, res.data)
                 self.assertEqual(res.data["status"], expected)
         order.refresh_from_db()
@@ -465,10 +465,10 @@ class InventoryFulfilmentAuthorityTests(ApiTestCase):
 
         for path in ("cancel", "refund"):
             with self.subTest(path=path):
-                res = self.client.post(f"/api/admin/orders/{order.id}/{path}/")
+                res = self.client.post(f"/api/v1/admin/orders/{order.id}/{path}/")
                 self.assertEqual(res.status_code, 403)
                 self.assertEqual(res.data["code"], "permission_denied")
-        self.assertEqual(self.client.get("/api/admin/orders/").status_code, 403)
+        self.assertEqual(self.client.get("/api/v1/admin/orders/").status_code, 403)
 
     def test_the_operator_keeps_its_stock_authority(self):
         self.assertTrue(user_has_capability(self.operator, "inventory.adjust"))
@@ -486,7 +486,7 @@ class InventoryFulfilmentAuthorityTests(ApiTestCase):
         order = self._order()
         self.client.force_authenticate(self.support)
 
-        res = self.client.post(f"/api/admin/orders/{order.id}/fulfill/")
+        res = self.client.post(f"/api/v1/admin/orders/{order.id}/fulfill/")
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["status"], "confirmed")
@@ -498,12 +498,12 @@ class InventoryFulfilmentAuthorityTests(ApiTestCase):
         self.client.force_authenticate(self.operator)
 
         settled_before = settled.status
-        res = self.client.post(f"/api/admin/orders/{settled.id}/fulfill/")
+        res = self.client.post(f"/api/v1/admin/orders/{settled.id}/fulfill/")
 
         self.assertEqual(res.status_code, 404, res.data)
         settled.refresh_from_db()
         self.assertEqual(settled.status, settled_before)
-        queued = self.client.post(f"/api/admin/orders/{order.id}/fulfill/")
+        queued = self.client.post(f"/api/v1/admin/orders/{order.id}/fulfill/")
         self.assertEqual(queued.status_code, 200, queued.data)
         order.refresh_from_db()
         self.assertEqual(order.status, "confirmed")
@@ -512,7 +512,7 @@ class InventoryFulfilmentAuthorityTests(ApiTestCase):
         settled = self._order(status="delivered", total_amount="250.00")
         self.client.force_authenticate(self.support)
 
-        res = self.client.post(f"/api/admin/orders/{settled.id}/fulfill/")
+        res = self.client.post(f"/api/v1/admin/orders/{settled.id}/fulfill/")
 
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(res.data["details"]["allowed"], "")

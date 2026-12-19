@@ -692,7 +692,7 @@ class StaffHealthEndpointTests(ApiTestCase):
 class SettingsEndpointTests(ApiTestCase):
     def test_settings_returns_singleton_values(self):
 
-        res = self.client.get("/api/settings/")
+        res = self.client.get("/api/v1/store/config/")
         self.assertEqual(res.status_code, 200)
         data = res.json()
         for key in (
@@ -715,7 +715,7 @@ class SettingsEndpointTests(ApiTestCase):
         row.instagram_url = "https://instagram.com/maison.example"
         row.save()
 
-        data = self.client.get("/api/settings/").json()
+        data = self.client.get("/api/v1/store/config/").json()
         self.assertEqual(data["support_email"], "care@maison.example")
         self.assertEqual(data["whatsapp_message"], "Hi there!")
         self.assertEqual(data["instagram_url"], "https://instagram.com/maison.example")
@@ -770,7 +770,7 @@ class SiteSettingsIdentityTests(ApiTestCase):
         self.assertIs(maintenance.default, False)
 
     def test_payload_publishes_identity_and_maintenance_without_a_model_dump(self):
-        data = self.client.get("/api/settings/").json()
+        data = self.client.get("/api/v1/store/config/").json()
 
         self.assertEqual(
             set(data),
@@ -802,9 +802,9 @@ class SiteSettingsIdentityTests(ApiTestCase):
         self.addCleanup(tmp.cleanup)
         with self.settings(MEDIA_ROOT=Path(tmp.name)):
             row = SiteSettings.load()
-            self.assertIsNone(self.client.get("/api/settings/").json()["logo"])
+            self.assertIsNone(self.client.get("/api/v1/store/config/").json()["logo"])
             row.logo.save("wordmark.png", ContentFile(TINY_PNG), save=True)
-            data = self.client.get("/api/settings/").json()
+            data = self.client.get("/api/v1/store/config/").json()
 
         self.assertEqual(
             data["logo"],
@@ -815,20 +815,20 @@ class SiteSettingsIdentityTests(ApiTestCase):
         from ops.models import SiteSettings
 
         self.assertIs(
-            self.client.get("/api/settings/").json()["maintenance_mode"], False
+            self.client.get("/api/v1/store/config/").json()["maintenance_mode"], False
         )
 
         row = SiteSettings.load()
         row.maintenance_mode = True
         row.save()
         self.assertIs(
-            self.client.get("/api/settings/").json()["maintenance_mode"], True
+            self.client.get("/api/v1/store/config/").json()["maintenance_mode"], True
         )
 
         row.maintenance_mode = False
         row.save()
         self.assertIs(
-            self.client.get("/api/settings/").json()["maintenance_mode"], False
+            self.client.get("/api/v1/store/config/").json()["maintenance_mode"], False
         )
 
     def test_identity_does_not_disturb_the_existing_contact_keys(self):
@@ -840,7 +840,7 @@ class SiteSettingsIdentityTests(ApiTestCase):
         row.maintenance_mode = True
         row.save()
 
-        data = self.client.get("/api/settings/").json()
+        data = self.client.get("/api/v1/store/config/").json()
 
         self.assertEqual(data["support_email"], "")
         self.assertEqual(data["support_phone"], "")
@@ -859,7 +859,7 @@ class SiteSettingsIdentityTests(ApiTestCase):
         row.save()
 
         self.assertEqual(
-            self.client.get("/api/settings/").json()["return_window_days"], 0
+            self.client.get("/api/v1/store/config/").json()["return_window_days"], 0
         )
 
 
@@ -1509,7 +1509,7 @@ class SiteSettingsAdminTests(ApiTestCase):
         self.assertEqual(row.name, "Atelier Test")
         self.assertEqual(row.locale, "fr")
         self.assertTrue(row.maintenance_mode)
-        data = self.client.get("/api/settings/").json()
+        data = self.client.get("/api/v1/store/config/").json()
         self.assertEqual(data["name"], "Atelier Test")
         self.assertEqual(data["locale"], "fr")
         self.assertIs(data["maintenance_mode"], True)
@@ -1531,7 +1531,7 @@ class SiteSettingsAdminTests(ApiTestCase):
         row = SiteSettings.load()
         self.assertEqual(row.name, "")
         self.assertFalse(row.maintenance_mode)
-        self.assertEqual(self.client.get("/api/settings/").json()["name"], "")
+        self.assertEqual(self.client.get("/api/v1/store/config/").json()["name"], "")
 
     def test_api_settings_serves_admin_edited_values(self):
         from ops.models import SiteSettings
@@ -1550,7 +1550,7 @@ class SiteSettingsAdminTests(ApiTestCase):
             },
             follow=True,
         )
-        data = self.client.get("/api/settings/").json()
+        data = self.client.get("/api/v1/store/config/").json()
         self.assertEqual(data["support_email"], "care@maison.example")
 
 

@@ -103,7 +103,7 @@ class CollapseSavesTests(OrderTestBase):
         updated_at_before = order.updated_at
         states = self._record_persisted_states(order)
 
-        res = client.post(f"/api/admin/orders/{order.id}/fulfill/")
+        res = client.post(f"/api/v1/admin/orders/{order.id}/fulfill/")
 
         self.assertEqual(res.status_code, 200, res.data)
         # Base persists (shipped, captured, unfulfilled) first: a row whose
@@ -139,7 +139,7 @@ class CollapseSavesTests(OrderTestBase):
         updated_at_before = order.updated_at
         states = self._record_persisted_states(order)
 
-        res = client.post(f"/api/admin/orders/{order.id}/cancel/")
+        res = client.post(f"/api/v1/admin/orders/{order.id}/cancel/")
 
         self.assertEqual(res.status_code, 200, res.data)
         # Base persists the same tuple twice (status+cancelled_at, then
@@ -171,7 +171,7 @@ class CollapseSavesTests(OrderTestBase):
         order = self.create_order()
         self.razorpay_mock(order_id="order_COLLAPSE")
         res = self.client.post(
-            "/api/orders/payment/", {"order_id": order.id}, format="json"
+            "/api/v1/store/orders/payment/", {"order_id": order.id}, format="json"
         )
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
@@ -180,7 +180,7 @@ class CollapseSavesTests(OrderTestBase):
         states = self._record_persisted_states(order)
 
         res = self.client.post(
-            "/api/orders/payment/verify/",
+            "/api/v1/store/orders/payment/verify/",
             {
                 "order_id": order.id,
                 "razorpay_order_id": order.razorpay_order_id,

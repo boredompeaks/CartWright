@@ -235,7 +235,7 @@ class HeldCaptureShipPreconditionTests(ApiTestCase):
 
         # PR172-merge: #162 refuses pending->confirmed first (409, stays
         # pending); confirmed marker-less then isolates the #172 gate.
-        res = client.post(f"/api/admin/orders/{order.id}/fulfill/", {})
+        res = client.post(f"/api/v1/admin/orders/{order.id}/fulfill/", {})
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(
             res.data["details"]["preconditions"],
@@ -247,7 +247,7 @@ class HeldCaptureShipPreconditionTests(ApiTestCase):
 
         confirmed = self._order(payment_id="pay_HELDSEAM")
         self._hold(confirmed, StockReservation.Status.RELEASED)
-        res = client.post(f"/api/admin/orders/{confirmed.id}/fulfill/", {})
+        res = client.post(f"/api/v1/admin/orders/{confirmed.id}/fulfill/", {})
         self.assertEqual(res.status_code, 409, res.data)
         self.assertEqual(
             res.data["details"]["preconditions"],
@@ -263,7 +263,7 @@ class HeldCaptureShipPreconditionTests(ApiTestCase):
         self._movement(order)
         client = self._support_client("supp-sold")
 
-        res = client.post(f"/api/admin/orders/{order.id}/fulfill/", {})
+        res = client.post(f"/api/v1/admin/orders/{order.id}/fulfill/", {})
 
         self.assertEqual(res.status_code, 200, res.data)
         order.refresh_from_db()
@@ -291,7 +291,7 @@ class HeldCaptureShipPreconditionTests(ApiTestCase):
         self._hold(order, StockReservation.Status.RELEASED)
 
         res = client.post(
-            f"/api/admin/orders/{order.id}/refund/",
+            f"/api/v1/admin/orders/{order.id}/refund/",
             {"reason": "Held capture: no sale committed"},
             format="json",
             HTTP_IDEMPOTENCY_KEY=f"held-refund-{uuid.uuid4().hex}",

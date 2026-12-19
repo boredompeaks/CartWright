@@ -59,7 +59,7 @@ class BackoffCase(ApiTestCase):
         payload = {"username": username, "password": password}
         payload.update(extra)
         return self.client.post(
-            path or "/api/accounts/login/",
+            path or "/api/v1/account/login/",
             payload,
             format="json",
             **kwargs,
@@ -202,7 +202,7 @@ class BackoffApiTests(BackoffCase):
         for _ in range(4):
             self.assertEqual(self.login("alice").status_code, 401)
         storefront = self.login(
-            "alice", PASSWORD, path="/api/accounts/storefront/login/"
+            "alice", PASSWORD, path="/api/v1/account/storefront/login/"
         )
         self.assertEqual(storefront.status_code, 429, storefront.data)
 
@@ -242,7 +242,7 @@ class BackoffApiTests(BackoffCase):
 
     def test_malformed_logins_are_never_account_bucketed(self):
         for _ in range(5):
-            response = self.client.post("/api/accounts/login/", {}, format="json")
+            response = self.client.post("/api/v1/account/login/", {}, format="json")
             self.assertEqual(response.status_code, 400, response.data)
             response = self.login("")
             self.assertEqual(response.status_code, 400, response.data)
@@ -250,8 +250,8 @@ class BackoffApiTests(BackoffCase):
 
 class EnrollmentBackoffTests(BackoffCase):
     # PR191-delta1: the MFA setup/confirm password door shares the bucket.
-    SETUP = "/api/accounts/mfa/setup/"
-    CONFIRM = "/api/accounts/mfa/confirm/"
+    SETUP = "/api/v1/account/mfa/setup/"
+    CONFIRM = "/api/v1/account/mfa/confirm/"
 
     def enroll(self, path, username, password=PASSWORD, ip=None, **extra):
         payload = {"username": username, "password": password}
@@ -357,8 +357,8 @@ class EnrollmentBackoffTests(BackoffCase):
 
 class EnrollmentGateBackoffTests(BackoffCase):
     # PR191-delta2: the post-password enrollment gate is not a failed login.
-    SETUP = "/api/accounts/mfa/setup/"
-    STOREFRONT = "/api/accounts/storefront/login/"
+    SETUP = "/api/v1/account/mfa/setup/"
+    STOREFRONT = "/api/v1/account/storefront/login/"
 
     def history(self, username):
         return cache.get(self.backoff.cache_key(username), [])

@@ -360,7 +360,7 @@ class CodCheckoutTests(ApiTestCase):
         self.assertEqual(res.status_code, 201, res.data)
         with mock.patch.object(payment_views, "get_provider_adapter") as adapter_for:
             verify = self.client.post(
-                "/api/orders/payment/verify/",
+                "/api/v1/store/orders/payment/verify/",
                 {
                     "order_id": res.data["id"],
                     "razorpay_order_id": "order_CODVERIFY",
@@ -383,7 +383,9 @@ class CodCheckoutTests(ApiTestCase):
         self.assertEqual(res.status_code, 201, res.data)
         with mock.patch.object(payment_views, "get_provider_adapter") as adapter_for:
             pay = self.client.post(
-                "/api/orders/payment/", {"order_id": res.data["id"]}, format="json"
+                "/api/v1/store/orders/payment/",
+                {"order_id": res.data["id"]},
+                format="json",
             )
         self.assertEqual(pay.status_code, 400, pay.data)
         adapter_for.assert_not_called()
@@ -1393,7 +1395,7 @@ class CodScanOutcomeTests(CodOrderFactory):
 @tag("orders")
 class CodRefundGuardTests(CodOrderFactory):
     def _request(self):
-        request = RequestFactory().post("/api/admin/orders/1/refund/")
+        request = RequestFactory().post("/api/v1/admin/orders/1/refund/")
         request.user = self.buyer
         return request
 
@@ -1463,7 +1465,7 @@ class CodCancelTests(ApiTestCase):
         res = self.checkout(payment_method="cod")
         self.assertEqual(res.status_code, 201, res.data)
         cancel = self._staff_client().post(
-            f"/api/admin/orders/{res.data['id']}/cancel/"
+            f"/api/v1/admin/orders/{res.data['id']}/cancel/"
         )
         self.assertEqual(cancel.status_code, 200, cancel.data)
         order = Order.objects.get(id=res.data["id"])
@@ -1515,7 +1517,7 @@ class CodCancelTests(ApiTestCase):
         with mock.patch.object(
             shipping_lifecycle, "cancel_shipment_booking"
         ) as cancel_booking:
-            res = self._staff_client().post(f"/api/admin/orders/{cod.id}/cancel/")
+            res = self._staff_client().post(f"/api/v1/admin/orders/{cod.id}/cancel/")
         cancel_booking.assert_called_once_with(booked)
         self.assertEqual(res.status_code, 200, res.data)
         cod.refresh_from_db()
@@ -1539,7 +1541,9 @@ class CodCancelTests(ApiTestCase):
             total_amount=Decimal("500.00"),
             razorpay_payment_id="pay_COD303",
         )
-        refused = self._staff_client().post(f"/api/admin/orders/{prepaid.id}/cancel/")
+        refused = self._staff_client().post(
+            f"/api/v1/admin/orders/{prepaid.id}/cancel/"
+        )
         self.assertEqual(refused.status_code, 409, refused.data)
         prepaid.refresh_from_db()
         self.assertEqual(prepaid.status, "confirmed")
@@ -1568,7 +1572,7 @@ class CodCancelTests(ApiTestCase):
             quantity=1,
             subtotal=self.product.price,
         )
-        cancel = self._staff_client().post(f"/api/admin/orders/{order.id}/cancel/")
+        cancel = self._staff_client().post(f"/api/v1/admin/orders/{order.id}/cancel/")
         self.assertEqual(cancel.status_code, 409, cancel.data)
         order.refresh_from_db()
         self.assertEqual(order.status, "shipped")

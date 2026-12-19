@@ -30,7 +30,7 @@ class BlankVariantParityTests(ApiTestCase):
 
     def _add(self, variant_id, quantity):
         return self.client.post(
-            "/api/cart/",
+            "/api/v1/store/cart/",
             {
                 "product_id": self.product.id,
                 "variant_id": variant_id,
@@ -57,7 +57,7 @@ class BlankVariantParityTests(ApiTestCase):
         self.assertEqual(add.status_code, 201, add.data)
         item_id = add.data["items"][0]["id"]
         res = self.client.patch(
-            f"/api/cart/{item_id}/",
+            f"/api/v1/store/cart/{item_id}/",
             {"quantity": 2, "variant_id": ""},
             format="json",
         )
@@ -76,7 +76,7 @@ class BlankVariantParityTests(ApiTestCase):
         self.assertEqual(self._line(), (self.variant_b.id, 2))
         # PATCH "" quantity set: same attribution, quantity set.
         patched = self.client.patch(
-            f"/api/cart/{item_id}/",
+            f"/api/v1/store/cart/{item_id}/",
             {"quantity": 3, "variant_id": ""},
             format="json",
         )
@@ -84,7 +84,7 @@ class BlankVariantParityTests(ApiTestCase):
         self.assertEqual(self._line(), (self.variant_b.id, 3))
         # Null is the other blank form POST treats as no-variant-named.
         nulled = self.client.patch(
-            f"/api/cart/{item_id}/",
+            f"/api/v1/store/cart/{item_id}/",
             {"quantity": 4, "variant_id": None},
             format="json",
         )
@@ -100,7 +100,7 @@ class BlankVariantParityTests(ApiTestCase):
         # 3 > variant_b stock (2) but <= aggregate (10 + 2): the kept
         # variant, not the product aggregate, is the gate.
         res = self.client.patch(
-            f"/api/cart/{item_id}/",
+            f"/api/v1/store/cart/{item_id}/",
             {"quantity": 3, "variant_id": ""},
             format="json",
         )
@@ -115,7 +115,7 @@ class BlankVariantParityTests(ApiTestCase):
         self.variant_b.is_active = False
         self.variant_b.save(update_fields=["is_active"])
         res = self.client.patch(
-            f"/api/cart/{item_id}/",
+            f"/api/v1/store/cart/{item_id}/",
             {"quantity": 2, "variant_id": ""},
             format="json",
         )
