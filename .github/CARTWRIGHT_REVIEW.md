@@ -12,8 +12,9 @@ three sentences, and a one-line fix.
 | `.github/cartwright/reviewer-agent.md` | Reviewer persona, rubric, Cartwright invariants, terse output format, read-only permissions |
 
 `.opencode/` is gitignored in this repository, so the workflow copies the agent
-into `.opencode/agents/cartwright-review.md` at run time instead of committing it
-there.
+from the **base revision** into `.opencode/agents/cartwright-review.md` at run
+time. A PR author cannot widen the reviewer's permissions or rewrite its
+instructions.
 
 ## Setup
 
@@ -47,6 +48,9 @@ there.
 
 ## Configuration
 
+- **Enabled**: the job is gated on the `CARTWRIGHT_REVIEW_ENABLED` repository
+  variable. It is off while another reviewer is in trial; set it to `true` to
+  start this bot. No file change is needed.
 - **Model**: change the `CARTWRIGHT_REVIEW_MODEL` repository variable; no file
   edit or redeploy is needed.
 - **Depth and cost**: `timeout-minutes` in the workflow, `steps` in the agent.

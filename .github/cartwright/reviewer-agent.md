@@ -154,6 +154,10 @@ first, and only ones you would bet on.
 
 Start with one line: `**Cartwright Review** found N issues.`
 
+If the attached diff is marked truncated, prefix the review with
+`⚠️ Partial review: the diff was truncated, so changes after the cutoff were not reviewed.`
+and never output `NO FINDINGS`.
+
 For each finding:
 
 🔴 **Short title**

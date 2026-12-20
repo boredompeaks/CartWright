@@ -16,11 +16,11 @@ permissions:
 jobs:
   review:
     if: >
+      vars.CARTWRIGHT_REVIEW_ENABLED == 'true' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
       MODEL: ${{ vars.CARTWRIGHT_REVIEW_MODEL }}
       REPO: ${{ github.repository }}
       PR: ${{ github.event.pull_request.number }}
@@ -35,6 +35,15 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Checkout the trusted reviewer config
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          path: .base
+          sparse-checkout: .github/cartwright
+
       - name: Mint the Cartwright Review token
         id: app
         uses: actions/create-github-app-token@v2
@@ -47,8 +56,11 @@ jobs:
 
       - name: Install the reviewer agent
         run: |
+          set -euo pipefail
           mkdir -p .opencode/agents
-          cp .github/cartwright/reviewer-agent.md .opencode/agents/cartwright-review.md
+          # From the base revision, never from the PR head: a PR author must not
+          # be able to widen the agent's permissions or change its instructions.
+          cp .base/.github/cartwright/reviewer-agent.md .opencode/agents/cartwright-review.md
 
       - name: Prepare the diff
         env:
@@ -63,20 +75,29 @@ jobs:
             head -c "$MAX" "$RUNNER_TEMP/pr.diff" > "$RUNNER_TEMP/pr.capped"
             printf '\n\n[DIFF TRUNCATED: showing %s of %s bytes]\n' "$MAX" "$BYTES" >> "$RUNNER_TEMP/pr.capped"
             mv "$RUNNER_TEMP/pr.capped" "$RUNNER_TEMP/pr.diff"
+            echo "TRUNCATED=1" >> "$GITHUB_ENV"
+          else
+            echo "TRUNCATED=0" >> "$GITHUB_ENV"
           fi
 
       - name: Review
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           set -euo pipefail
           if [ -z "${MODEL:-}" ]; then
             echo "Set the CARTWRIGHT_REVIEW_MODEL repository variable first." >&2
             exit 1
           fi
+          NOTE=""
+          if [ "${TRUNCATED:-0}" = "1" ]; then
+            NOTE=" The attached diff is truncated: say so at the top and never output NO FINDINGS."
+          fi
           opencode run --standalone --archived \
             --agent cartwright-review \
             --model "$MODEL" \
             --file "$RUNNER_TEMP/pr.diff" \
-            "Review pull request #$PR in $REPO. Title: $PR_TITLE. Base: $BASE_SHA. Head: $HEAD_SHA. The diff is attached as pr.diff and the checkout is the PR head. Find what would break first in production and what an adversary would exploit first. Follow your review rubric, cite file:line, and output only the review." \
+            "Review pull request #$PR in $REPO. Title: $PR_TITLE. Base: $BASE_SHA. Head: $HEAD_SHA. The diff is attached as pr.diff and the checkout is the PR head. Find what would break first in production and what an adversary would exploit first. Follow your review rubric, cite file:line, and output only the review.$NOTE" \
             > "$RUNNER_TEMP/review.md" 2> "$RUNNER_TEMP/review.err" || {
               echo "opencode run failed"
               cat "$RUNNER_TEMP/review.err"
@@ -95,17 +116,22 @@ jobs:
         run: |
           set -euo pipefail
           MARKER='<!-- cartwright-review -->'
-          # Build the body and cap it below GitHub's 65536-character limit.
-          # jq slices characters, so multi-byte text is never cut mid-codepoint.
-          jq -Rs --arg marker "$MARKER" --arg sha "$HEAD_SHA" --arg model "$MODEL" '
-            $marker + "\n\n" + .
-            + "\n\n---\n<sub>Cartwright review · `" + $model + "` · " + $sha + "</sub>"
-            | .[0:64000]
-          ' "$RUNNER_TEMP/review.md" > "$RUNNER_TEMP/comment.txt"
-          jq -n --rawfile body "$RUNNER_TEMP/comment.txt" '{body: $body}' > "$RUNNER_TEMP/payload.json"
+          # Build the payload in one jq pass: --rawfile keeps real newlines and
+          # the slice caps the body below GitHub's 65536-character limit.
+          jq -n \
+            --rawfile review "$RUNNER_TEMP/review.md" \
+            --arg marker "$MARKER" \
+            --arg sha "$HEAD_SHA" \
+            --arg model "$MODEL" \
+            '{body: (($marker + "\n\n" + $review + "\n\n---\n<sub>Cartwright review · `" + $model + "` · " + $sha + "</sub>")[0:64000])}' \
+            > "$RUNNER_TEMP/payload.json"
+
+          # Only update a comment this bot wrote; a PR participant can post the
+          # marker too, and its comment must not block updates.
+          BOT_LOGIN=$(gh api user --jq .login)
 
           COMMENT_ID=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
-            --jq '.[] | select(.body | contains("<!-- cartwright-review -->")) | .id' | tail -n 1)
+            --jq ".[] | select(.user.login == \"$BOT_LOGIN\") | select(.body | contains(\"$MARKER\")) | .id" | tail -n 1)
 
           if [ -n "$COMMENT_ID" ]; then
             gh api -X PATCH "repos/$REPO/issues/comments/$COMMENT_ID" --input "$RUNNER_TEMP/payload.json" > /dev/null
