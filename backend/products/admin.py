@@ -13,6 +13,7 @@ from django.utils.html import format_html, mark_safe
 from common.admin import DEFAULT_CONFIRM_WARNING, RoleAwareModelAdmin
 from common.saved_filters import SavedFilterMixin
 
+from .catalogue import invalidate_catalogue
 from .models import (
     Product,
     ProductVariant,
@@ -313,6 +314,8 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 is_active=on_sale
             )
             self.log_bulk_action(request, targets, log_message)
+            # The bulk update skips the model's post_save invalidation.
+            invalidate_catalogue()
             if on_sale:
                 # Relist makes "you can buy it again" true: register the same
                 # fan-out for in-stock rows (the claim machinery dedupes).

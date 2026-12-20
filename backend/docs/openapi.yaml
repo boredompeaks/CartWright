@@ -1140,7 +1140,7 @@ paths:
                     additionalProperties:
                       oneOf:
                       - type: boolean
-                      - type: integer
+                      - type: number
                       - type: string
                   pending_orders:
                     type: integer
@@ -1156,6 +1156,9 @@ paths:
                     type: integer
                   stock_alert_checked:
                     type: boolean
+                  admission:
+                    type: object
+                    additionalProperties: true
                 required:
                 - status
                 - checks
@@ -3497,6 +3500,7 @@ components:
         id:
           type: integer
           readOnly: true
+          nullable: true
         items:
           type: array
           items:
@@ -3510,10 +3514,12 @@ components:
           type: string
           format: date-time
           readOnly: true
+          nullable: true
         updated_at:
           type: string
           format: date-time
           readOnly: true
+          nullable: true
       required:
       - coupon_code
       - created_at

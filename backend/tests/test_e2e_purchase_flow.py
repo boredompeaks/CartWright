@@ -96,13 +96,13 @@ class CartPersistenceTests(ApiTestCase):
         self.api_login("buyer")
         product = self.make_product(price="100.00", stock=5)
 
-        res = self.client.get("/api/v1/store/cart/")
-        cart_id = res.data["id"]
-        self.client.post(
+        res = self.client.post(
             "/api/v1/store/cart/",
             {"product_id": product.id, "quantity": 3},
             format="json",
         )
+        self.assertEqual(res.status_code, 201, res.data)
+        cart_id = res.data["id"]
 
         res = self.client.get("/api/v1/store/cart/")
         self.assertEqual(res.data["id"], cart_id)

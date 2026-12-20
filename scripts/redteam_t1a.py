@@ -213,10 +213,37 @@ def browser_csrf(jar, origin=None, with_token=True):
     return hdrs
 
 
+def cart_id(jar):
+    """The jar's cart id, seeding one when the boot GET answered write-free.
+
+    The boot GET no longer mints a session or cart (PR #381), so a fresh jar
+    reads ``id: None``. One refused mutation still resolves the identity
+    before it rejects the product, so it creates the session cart the next
+    read reports; probes must not mistake the empty boot answer for a failure.
+    """
+
+    def current():
+        try:
+            return json.loads(jar.request("/api/v1/store/cart/")["body"]).get("id")
+        except ValueError:
+            return None
+
+    found = current()
+    if found is None:
+        jar.request(
+            "/api/v1/store/cart/",
+            "POST",
+            {"product_id": 99999999, "quantity": 1},
+            headers=browser_csrf(jar, origin=TRUSTED_ORIGIN),
+        )
+        found = current()
+    return found
+
+
 def ensure_session(H):
     """Give an identity its cart session (ids the CSRF token comes from)."""
     if not any(c.name == "sessionid" for c in H.jar):
-        H.request("/api/v1/store/cart/")
+        cart_id(H)
 
 
 def phase_env(H: Http, F: Ledger, base):
@@ -1046,13 +1073,9 @@ def phase4(H: Http, F: Ledger, cart_ref: Http):
     )
     ids = {}
     for tag, jar in (("A", jarA), ("B", jarB), ("C", jarC)):
-        r1 = jar.request("/api/v1/store/cart/")
-        r2 = jar.request("/api/v1/store/cart/")
-        try:
-            ids[tag] = (json.loads(r1["body"]).get("id"),
-                        json.loads(r2["body"]).get("id"))
-        except ValueError:
-            ids[tag] = (None, None)
+        # The boot GET is write-free, so the first read seeds the cart with a
+        # refused mutation; then two reads must agree within one identity.
+        ids[tag] = (cart_id(jar), cart_id(jar))
     distinct = (
         len({v[0] for v in ids.values()}) == 3
         and all(v[0] == v[1] for v in ids.values())
@@ -1144,12 +1167,9 @@ def phase4(H: Http, F: Ledger, cart_ref: Http):
     fix = Http(cart_ref.base, "fixated")
     # Session fixation probes. urllib only sends cookies it was SET with, so
     # both legs replay a Cookie header manually: a stolen (but genuine)
-    # sessionid and a fabricated one.
-    fix_first = fix.request("/api/v1/store/cart/")
-    try:
-        fix_cart = json.loads(fix_first["body"]).get("id")
-    except ValueError:
-        fix_cart = None
+    # sessionid and a fabricated one. The session is seeded by a mutation:
+    # the write-free boot GET mints no sessionid to replay.
+    fix_cart = cart_id(fix)
     planted = next(
         (c.value for c in fix.jar if c.name == "sessionid"), ""
     )

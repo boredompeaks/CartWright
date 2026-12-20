@@ -69,6 +69,24 @@ between digits (`" 2"`, `"+2"`, `"1_0"`) are accepted and normalized,
 while a value `int()` cannot parse is refused by name at startup.
 That refusal is deliberately louder than silently serving at the wrong size.
 
+Admission control (`ADMISSION_*` in `backend/.env.example`) is adaptive: the
+concurrency limit moves with AIMD from the measured window p99 and queue
+delay, so it grows while latency stays under target and shrinks when it
+inflates; there is no static slot count to tune. The ceiling must stay below
+`GUNICORN_THREADS`, because a request needs a thread before Django can shed it
+- a gate that can fill every thread turns a burst into a queue instead of 503s
+and leaves `/health/` waiting behind it. Cores are detected from the cgroup
+quota or the host to derive the defaults. A one-thread pool cannot keep a
+thread outside the gate, so admission defaults off when `GUNICORN_THREADS=1`;
+explicitly setting `ADMISSION_ENABLED=true` there is refused at boot. A money
+request holds a slot for at most `ADMISSION_MONEY_HOLD_MS`; the lease then
+returns the slot even if the request is stuck. Per-class shares of the
+ordinary pool are bounded as well (`ADMISSION_CLASS_LIMITS`, a JSON object
+merged over the shipped budgets: positive integers only, anything else is
+ignored with a warning, and a budget above the adaptive ceiling is clamped),
+so one class's burst cannot hold every
+ordinary slot and the staff health detail keeps one slot of its own.
+
 ### Why 2 x 4, and the connection arithmetic
 
 Concurrency is `workers x threads`: the defaults give **2 x 4 = 8**

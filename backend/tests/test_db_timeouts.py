@@ -11,6 +11,7 @@ from django.test import RequestFactory, SimpleTestCase, TransactionTestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import path
 
+from common import middleware as common_middleware
 from common.db_timeouts import (
     database_timeout_response,
     option_settings,
@@ -336,6 +337,38 @@ class DatabaseTimeoutMappingTests(SimpleTestCase):
         self.assertEqual(other.status_code, 409)
         self.assertEqual(other["Retry-After"], "1")
 
+    def test_dead_connection_retry_reapplies_the_same_class_budget(self):
+        """A retry after a dead pooled connection must not drop the budget:
+        PostgreSQL rejects ``'None'`` for statement_timeout, so the request
+        would silently run with the session defaults."""
+        calls = []
+
+        def failing_then_ok(statement_ms, lock_ms):
+            calls.append((statement_ms, lock_ms))
+            if len(calls) == 1:
+                raise OperationalError("server closed the connection unexpectedly")
+
+        factory = RequestFactory()
+        middleware = DatabaseTimeoutMiddleware(lambda request: HttpResponse("ok"))
+        with (
+            mock.patch.object(
+                common_middleware, "set_session_timeouts", side_effect=failing_then_ok
+            ),
+            mock.patch.object(
+                common_middleware, "connection", mock.Mock(vendor="postgresql")
+            ),
+            mock.patch.object(common_middleware, "reset_session_timeouts"),
+        ):
+            for url, expected in (
+                ("/api/v1/store/products/", (1500, 250)),
+                ("/api/v1/store/orders/checkout/", (15000, 3000)),
+            ):
+                with self.subTest(path=url):
+                    calls.clear()
+                    response = middleware(factory.get(url))
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(calls, [expected, expected])
+
     def test_other_database_errors_are_left_alone(self):
         from psycopg.errors import UniqueViolation
 
@@ -343,6 +376,62 @@ class DatabaseTimeoutMappingTests(SimpleTestCase):
             database_timeout_response(self._wrapped(UniqueViolation("duplicate")))
         )
         self.assertIsNone(database_timeout_response(OperationalError("down")))
+
+
+class DatabaseTimeoutSetupFailureTests(SimpleTestCase):
+    """A failed session-timeout SET: who may run without the path budget.
+
+    Only a catalogue read can still answer from its cache (the breaker counts
+    the outage), so only it is let through; a money path keeps the loud failure
+    instead of running at the 5000/1000 session defaults. When nothing was
+    applied there is nothing to RESET, so the finally must not reconnect to the
+    connection just closed.
+    """
+
+    def setUp(self):
+        self.factory = RequestFactory()
+        self.view = mock.Mock(return_value=HttpResponse("ok"))
+        self.middleware = DatabaseTimeoutMiddleware(self.view)
+
+    def _run(self, request):
+        with (
+            mock.patch.object(
+                common_middleware, "connection", mock.Mock(vendor="postgresql")
+            ),
+            mock.patch.object(
+                common_middleware,
+                "set_session_timeouts",
+                side_effect=OperationalError("database is unreachable"),
+            ),
+            mock.patch.object(common_middleware, "reset_session_timeouts") as reset,
+        ):
+            response = self.middleware(request)
+        return response, reset
+
+    def test_a_catalogue_read_runs_when_the_budget_cannot_be_set(self):
+        response, reset = self._run(self.factory.get("/api/v1/store/products/"))
+        self.assertEqual(response.status_code, 200)
+        self.view.assert_called_once()
+        reset.assert_not_called()
+
+    def test_a_money_path_keeps_the_setup_failure(self):
+        with (
+            mock.patch.object(
+                common_middleware, "connection", mock.Mock(vendor="postgresql")
+            ),
+            mock.patch.object(
+                common_middleware,
+                "set_session_timeouts",
+                side_effect=OperationalError("database is unreachable"),
+            ),
+            mock.patch.object(common_middleware, "reset_session_timeouts") as reset,
+        ):
+            with self.assertRaises(OperationalError):
+                self.middleware(
+                    self.factory.post("/api/v1/store/orders/payment/verify/")
+                )
+        self.view.assert_not_called()
+        reset.assert_not_called()
 
 
 class MoneyTaskBudgetPinTests(SimpleTestCase):
@@ -621,11 +710,19 @@ class DatabaseTimeoutMiddlewareLiveTests(TransactionTestCase):
                 if rows == 0:
                     break
 
-        response = DatabaseTimeoutMiddleware(lambda request: HttpResponse("ok"))(
+        observed = {}
+
+        def show_view(request):
+            observed["timeouts"] = self.session_timeouts()
+            return HttpResponse("ok")
+
+        response = DatabaseTimeoutMiddleware(show_view)(
             self.factory.get("/api/v1/store/products/")
         )
 
         self.assertEqual(response.status_code, 200)
+        # The retry after the dead connection reapplied the catalogue budget.
+        self.assertEqual(observed["timeouts"], (1500, 250))
         with connection.cursor() as cursor:
             cursor.execute("SELECT pg_backend_pid()")
             self.assertNotEqual(cursor.fetchone()[0], dead_pid)

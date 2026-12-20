@@ -29,6 +29,7 @@ from dotenv import load_dotenv
 
 # The repo's one money-rounding rule; common.money is pure decimal, so importing
 # it here cannot touch a model before the apps are ready.
+from common.capacity import detect_cpu_cores
 from common.db_timeouts import merge_session_options
 from common.money import currency_exponent, is_supported_currency, quantize_money
 
@@ -178,6 +179,10 @@ MIDDLEWARE = [
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "common.middleware.ResilientSessionMiddleware",
     "corsheaders.middleware.CorsMiddleware",
+    # Bounded per-process admission (backpressure slice 2): sheds excess with
+    # 503 + Retry-After before auth/DB work. After CORS so shed responses keep
+    # their CORS headers; before the CSRF/auth stack so shedding is cheap.
+    "common.admission.AdmissionControlMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
@@ -1049,6 +1054,27 @@ PAYMENT_FAILURE_SPIKE_WINDOW_SECONDS = _env_int(
 # artifact).
 PRODUCTS_PAGE_SIZE = _env_int("PRODUCTS_PAGE_SIZE", 12)
 
+# Catalogue read degradation (backpressure slice 4): a short versioned cache
+# and a breaker over the expensive catalogue GET. Entries stay readable for the
+# stale window, so an open breaker answers from cache instead of 503. The
+# defaults are the design's measured values and stay env-tunable for bench runs.
+# A fresh window of 0 is meaningful (every entry rebuilds, still served stale);
+# a stale window of 0 would disable the degradation answer itself, so it is
+# refused.
+CATALOGUE_CACHE_SECONDS = _env_int("CATALOGUE_CACHE_SECONDS", 10)
+CATALOGUE_STALE_SECONDS = _env_positive_int("CATALOGUE_STALE_SECONDS", 60)
+CATALOGUE_BREAKER_WINDOW_SECONDS = _env_positive_int(
+    "CATALOGUE_BREAKER_WINDOW_SECONDS", 30
+)
+CATALOGUE_BREAKER_FAILURES = _env_positive_int("CATALOGUE_BREAKER_FAILURES", 5)
+CATALOGUE_BREAKER_OPEN_SECONDS = _env_positive_int("CATALOGUE_BREAKER_OPEN_SECONDS", 30)
+CATALOGUE_RETRY_AFTER_SECONDS = _env_positive_int("CATALOGUE_RETRY_AFTER_SECONDS", 5)
+# Per-class budget for one catalogue GET (design 2.1): list 800 ms, search
+# 1200 ms, facets 1500 ms. A build slower than its budget is a breaker failure.
+CATALOGUE_LIST_DEADLINE_MS = _env_positive_int("CATALOGUE_LIST_DEADLINE_MS", 800)
+CATALOGUE_SEARCH_DEADLINE_MS = _env_positive_int("CATALOGUE_SEARCH_DEADLINE_MS", 1200)
+CATALOGUE_FACETS_DEADLINE_MS = _env_positive_int("CATALOGUE_FACETS_DEADLINE_MS", 1500)
+
 # Duplicate checkout submissions collapse onto the still-payable pending order
 # with the identical payload inside this window.
 CHECKOUT_DEDUP_WINDOW_SECONDS = _env_int("CHECKOUT_DEDUP_WINDOW_SECONDS", 300)
@@ -1343,6 +1369,139 @@ REST_FRAMEWORK = {
 }
 
 
+def _env_float(name, default):
+    """Resolve an env float, falling back with a warning instead of raising."""
+    raw = (os.getenv(name) or "").strip() or str(default)
+    try:
+        return float(raw)
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "Ignoring unparseable %s value %r; using %s", name, raw, default
+        )
+        return default
+
+
+# Admission control (#357): adaptive concurrency, not a fixed cap - AIMD on the
+# window p99 and queue delay, so low CPU with low latency never sheds. Off under
+# the test runner (its deliberate races would be shaped by the gate);
+# tests/test_admission_control.py pins the mechanism and defaults.
+# The gate must leave one gthread outside it (health and the shed path run
+# there), so a one-thread pool defaults admission off and an explicit opt-in
+# still fails the cap check below (PR364-r4).
+GUNICORN_THREADS = _env_positive_int("GUNICORN_THREADS", 4)
+ADMISSION_ENABLED = _env_bool(
+    "ADMISSION_ENABLED", not _is_test_run() and GUNICORN_THREADS > 1
+)
+# Cores are detected, never hardcoded: the cgroup quota wins inside a
+# container, the host count otherwise; the env override is for a wrong probe.
+ADMISSION_CPU_CORES = _env_int("ADMISSION_CPU_CORES", 0) or detect_cpu_cores()
+ADMISSION_MIN_SLOTS = _env_positive_int(
+    "ADMISSION_MIN_SLOTS", max(2, ADMISSION_CPU_CORES)
+)
+_default_max_slots = max(ADMISSION_MIN_SLOTS, ADMISSION_CPU_CORES * 16)
+if ADMISSION_ENABLED and GUNICORN_THREADS > 1:
+    _default_max_slots = min(_default_max_slots, GUNICORN_THREADS - 1)
+ADMISSION_MAX_SLOTS = _env_positive_int("ADMISSION_MAX_SLOTS", _default_max_slots)
+if ADMISSION_MIN_SLOTS > ADMISSION_MAX_SLOTS:
+    ADMISSION_MIN_SLOTS = ADMISSION_MAX_SLOTS
+ADMISSION_INITIAL_SLOTS = _env_positive_int(
+    "ADMISSION_INITIAL_SLOTS",
+    min(ADMISSION_MAX_SLOTS, max(ADMISSION_MIN_SLOTS, ADMISSION_CPU_CORES * 4)),
+)
+if not ADMISSION_MIN_SLOTS <= ADMISSION_INITIAL_SLOTS <= ADMISSION_MAX_SLOTS:
+    raise ImproperlyConfigured(
+        f"ADMISSION_MIN_SLOTS ({ADMISSION_MIN_SLOTS}) <= "
+        f"ADMISSION_INITIAL_SLOTS ({ADMISSION_INITIAL_SLOTS}) <= "
+        f"ADMISSION_MAX_SLOTS ({ADMISSION_MAX_SLOTS}) must hold."
+    )
+# Only the live gate needs a thread outside it: with admission disabled no
+# request enters the gate, but the staff health detail still snapshots it, so a
+# disabled cap at or above the pool must boot and render instead of 500ing.
+if ADMISSION_ENABLED and ADMISSION_MAX_SLOTS >= GUNICORN_THREADS:
+    raise ImproperlyConfigured(
+        f"ADMISSION_MAX_SLOTS ({ADMISSION_MAX_SLOTS}) must be smaller than "
+        f"GUNICORN_THREADS ({GUNICORN_THREADS}); with no thread outside the gate "
+        "excess requests queue in gunicorn instead of being shed and health "
+        "cannot run. Lower ADMISSION_MAX_SLOTS or raise GUNICORN_THREADS."
+    )
+# Kept free for the protected class (money); a one-slot deployment has none.
+ADMISSION_RESERVED_SLOTS = _env_int(
+    "ADMISSION_RESERVED_SLOTS", min(1, ADMISSION_MIN_SLOTS - 1)
+)
+if ADMISSION_RESERVED_SLOTS >= ADMISSION_MIN_SLOTS:
+    raise ImproperlyConfigured(
+        f"ADMISSION_RESERVED_SLOTS ({ADMISSION_RESERVED_SLOTS}) must be smaller "
+        f"than ADMISSION_MIN_SLOTS ({ADMISSION_MIN_SLOTS}); otherwise every "
+        "ordinary request is shed even when idle."
+    )
+# AIMD control: p99 or queue delay over target multiplies the limit down by the
+# factor; under target it adds a slot while Little's Law load uses half of it.
+ADMISSION_TARGET_LATENCY_MS = _env_positive_int("ADMISSION_TARGET_LATENCY_MS", 250)
+ADMISSION_TARGET_QUEUE_MS = _env_positive_int("ADMISSION_TARGET_QUEUE_MS", 50)
+ADMISSION_DECREASE_FACTOR = _env_float("ADMISSION_DECREASE_FACTOR", 0.7)
+ADMISSION_ADJUST_EVERY = _env_positive_int("ADMISSION_ADJUST_EVERY", 20)
+ADMISSION_EWMA_ALPHA = _env_float("ADMISSION_EWMA_ALPHA", 0.2)
+ADMISSION_QUEUE_DECAY = _env_float("ADMISSION_QUEUE_DECAY", 0.5)
+ADMISSION_WAIT_MS = _env_int("ADMISSION_WAIT_MS", 50)
+ADMISSION_PROTECTED_WAIT_MS = _env_int("ADMISSION_PROTECTED_WAIT_MS", 100)
+ADMISSION_MAX_WAITERS = _env_int("ADMISSION_MAX_WAITERS", max(2, GUNICORN_THREADS))
+
+
+def _admission_class_limits():
+    """Shipped per-class budgets with ADMISSION_CLASS_LIMITS JSON on top.
+
+    Every shed-able class is bounded so one burst cannot hold the whole
+    ordinary pool; the staff detail keeps its single slot. An override is
+    validated, not coerced: a typo or a JSON bool must not silently become a
+    budget, and a budget above the adaptive ceiling is clamped because the
+    global cap already bounds every class at grant time.
+    """
+    limits = {
+        "catalogue_search": 1,
+        "catalogue_list": 2,
+        "cart": 2,
+        "auth": 2,
+        "admin": 1,
+        "default": 2,
+        "health_detail": 1,
+    }
+    for cls, raw in _env_json_dict("ADMISSION_CLASS_LIMITS").items():
+        if cls not in limits:
+            logging.getLogger(__name__).warning(
+                "Ignoring unknown ADMISSION_CLASS_LIMITS[%s]=%r; classes are %s",
+                cls,
+                raw,
+                ", ".join(sorted(limits)),
+            )
+            continue
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            logging.getLogger(__name__).warning(
+                "Ignoring ADMISSION_CLASS_LIMITS[%s]=%r; budgets are positive ints",
+                cls,
+                raw,
+            )
+            continue
+        if raw > ADMISSION_MAX_SLOTS:
+            logging.getLogger(__name__).warning(
+                "Clamping ADMISSION_CLASS_LIMITS[%s]=%r to ADMISSION_MAX_SLOTS=%s",
+                cls,
+                raw,
+                ADMISSION_MAX_SLOTS,
+            )
+            raw = ADMISSION_MAX_SLOTS
+        limits[cls] = raw
+    return limits
+
+
+ADMISSION_CLASS_LIMITS = _admission_class_limits()
+ADMISSION_RETRY_AFTER_SECONDS = max(1, _env_int("ADMISSION_RETRY_AFTER_SECONDS", 2))
+# A money lease returns its slot after this hold, so one stuck payment cannot
+# pin capacity forever. The request itself keeps running (Python threads cannot
+# be preempted); gunicorn's worker timeout stays the crash-stop. Exceeds the
+# designed 10 s checkout/payment and 20 s webhook budgets.
+ADMISSION_MONEY_HOLD_MS = _env_positive_int("ADMISSION_MONEY_HOLD_MS", 30000)
+
+
 def _version_from(*candidates):
     """The first readable VERSION stamp among candidates, stripped.
 
@@ -1460,10 +1619,11 @@ SIMPLE_JWT = {
 
 # The refresh token rides an HttpOnly cookie instead of localStorage;
 # SameSite=Lax blocks cross-site POST attachment. Path stays /api/ rather than
-# the v1 account mount: an already-issued /api/ cookie is sent next to a
-# narrower one and sorts last (Django keeps the last duplicate), so the stale
-# token would shadow the rotated one and log the user out. Narrow it via the
-# env var once every issued cookie has rotated.
+# the v1 account mount: setting a narrower path does not delete an
+# already-issued /api/ cookie, which is still sent and sorts last (Django
+# keeps the last duplicate), so the stale token would shadow the rotated one
+# and log the user out. Before narrowing, either wait out the old cookie's
+# lifetime or expire the /api/ cookie explicitly.
 JWT_REFRESH_COOKIE_NAME = os.getenv("JWT_REFRESH_COOKIE_NAME", "refresh_token")
 JWT_REFRESH_COOKIE_PATH = os.getenv("JWT_REFRESH_COOKIE_PATH", "/api/")
 JWT_REFRESH_COOKIE_SAMESITE = os.getenv("JWT_REFRESH_COOKIE_SAMESITE", "Lax")
@@ -1593,7 +1753,7 @@ CORS_ALLOW_CREDENTIALS = True
 
 # Browsers cannot read a cross-origin response header unless it is named here;
 # a test pins this to the middleware's constant.
-CORS_EXPOSE_HEADERS = ["X-Request-ID"]
+CORS_EXPOSE_HEADERS = ["X-Request-ID", "Retry-After"]
 
 # The browser refuses to send a header missing from the preflight list, so
 # extend the package defaults with the checkout/guest headers rather than
@@ -1678,18 +1838,6 @@ LOGGING = _build_logging(APP_LOG_LEVEL, os.getenv("LOG_FILE"))
 
 # Error tracking is optional and env-gated: with no SENTRY_DSN nothing is
 # imported or initialised. The DSN lives in the environment, never the repo.
-
-
-def _env_float(name, default):
-    """Resolve an env float, falling back with a warning instead of raising."""
-    raw = (os.getenv(name) or "").strip() or str(default)
-    try:
-        return float(raw)
-    except ValueError:
-        logging.getLogger(__name__).warning(
-            "Ignoring unparseable %s value %r; using %s", name, raw, default
-        )
-        return default
 
 
 # The declared deployment environment is the default label, so a staging error

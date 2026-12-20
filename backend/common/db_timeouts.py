@@ -9,6 +9,7 @@ milliseconds.
 import functools
 from contextlib import contextmanager
 
+from django.db import connection
 from django.http import JsonResponse
 
 # Global session defaults; a DATABASE_URL -c pair overrides each.
@@ -188,8 +189,9 @@ def merge_session_options(url_options, pgoptions=""):
 def timeouts_for_request(path, method):
     """``(statement_ms, lock_ms)`` for this request, or None for the default.
 
-    Only the v1 prefixes above are classified: the kept legacy alias
-    (restock-unsubscribe) falls through to the session defaults.
+    Every prefix in PATH_TIMEOUTS is classified, the admin money paths
+    included; the kept legacy restock-unsubscribe alias is not one, so it
+    falls through to the session defaults.
     """
     for prefix, timeouts in PATH_TIMEOUTS:
         if path.startswith(prefix):
@@ -259,8 +261,6 @@ def raw_session_sql(sql, params=None):
     These are connection settings, not application queries; keeping them off
     the ORM cursor leaves query-count pins (and the debug log) about the view.
     """
-    from django.db import connection
-
     connection.ensure_connection()
     with connection.wrap_database_errors:
         with connection.connection.cursor() as cursor:
@@ -283,8 +283,6 @@ def reset_session_timeouts():
 @contextmanager
 def money_session_timeouts():
     """The money path's session budget, for work with no HTTP middleware."""
-    from django.db import connection
-
     if connection.vendor != "postgresql":
         yield
         return

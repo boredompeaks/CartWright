@@ -220,7 +220,7 @@ class ReviewVariantGateTests(ApiTestCase):
         self.update_variants(self.product, is_active=False)
         # Seed the line directly: the cart gate now reads active-variant
         # stock, so the API add itself would (correctly) refuse first.
-        self.client.get("/api/v1/store/cart/")
+        self.seed_session_cart([])
         from cart.models import CartItem
 
         CartItem.objects.create(

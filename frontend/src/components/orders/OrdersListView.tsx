@@ -17,8 +17,10 @@ export default function OrdersListView() {
   const { status: authStatus } = useAuth();
   const [page, setPage] = useState(1);
   const { data, isPending, isError, error, refetch } = useQuery({
-    queryKey: ["orders", page],
+    // Keyed on the auth state so a recovered session refetches the 401'd page.
+    queryKey: ["orders", page, authStatus],
     queryFn: () => fetchOrderHistoryPage(page),
+    enabled: authStatus === "authenticated",
     retry: false,
   });
 

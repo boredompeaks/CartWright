@@ -30,8 +30,10 @@ export default function OrderDetailView({
   const { data: order, isPending, isError, error, refetch } = useQuery({
     // Keyed under ["orders"] so PaymentLauncher's prefix invalidation
     // refreshes it after verify; "detail" keeps it clear of ["orders", page].
-    queryKey: ["orders", "detail", orderId],
+    // Keyed on the auth state so a recovered session refetches the 401'd page.
+    queryKey: ["orders", "detail", orderId, authStatus],
     queryFn: () => fetchOrder(orderId),
+    enabled: authStatus === "authenticated",
     retry: false,
   });
 

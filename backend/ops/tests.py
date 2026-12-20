@@ -13,7 +13,13 @@ from django.core.management import call_command
 from django.core.management.base import SystemCheckError
 from django.db import connection, models
 from django.template import RequestContext, Template
-from django.test import TestCase, TransactionTestCase, override_settings, tag
+from django.test import (
+    SimpleTestCase,
+    TestCase,
+    TransactionTestCase,
+    override_settings,
+    tag,
+)
 from django.test.client import RequestFactory
 from django.utils import timezone
 
@@ -55,6 +61,13 @@ STAFF_HEALTH_CHECKS = {
     "notification_failed_backoff",
     "notification_expired_undelivered",
     "notification_oldest_pending_intent_age_seconds",
+    "catalogue_breaker_state",
+    "catalogue_latency_ms",
+    "catalogue_served",
+    "catalogue_shed",
+    "catalogue_cache_hits",
+    "catalogue_cache_misses",
+    "catalogue_degraded",
 }
 
 
@@ -581,6 +594,23 @@ class HealthEndpointPreHeartbeatSchemaTests(TransactionTestCase):
         self.assertEqual(res.json()["status"], "ok")
 
 
+class HealthDetailSchemaTests(SimpleTestCase):
+    """The declared staff-health schema must admit every value get_health emits."""
+
+    def test_checks_admit_the_catalogue_latency_float(self):
+        import jsonschema
+
+        from ops.views import _HEALTH_DETAIL_SCHEMA
+
+        checks = _HEALTH_DETAIL_SCHEMA["properties"]["checks"]
+        # catalogue_latency_ms is a rounded EWMA float.
+        jsonschema.validate({"catalogue_latency_ms": 123.4}, checks)
+        # An integral value matches both `integer` and `number`, which `oneOf`
+        # rejects: `number` must replace `integer`, not join it.
+        jsonschema.validate({"catalogue_latency_ms": 0.0}, checks)
+        jsonschema.validate({"catalogue_latency_ms": 7}, checks)
+
+
 @tag("ops")
 class StaffHealthEndpointTests(ApiTestCase):
     URL = "/api/v1/admin/health/"
@@ -659,6 +689,66 @@ class StaffHealthEndpointTests(ApiTestCase):
         for leaked in ("ops@example.test", "oncall@example.test", "SENTRY_DSN"):
             with self.subTest(leaked=leaked):
                 self.assertNotIn(leaked, str(res.data))
+
+    def test_admission_counters_are_reported(self):
+        from common.admission import CLASSES
+
+        client = self.fresh_client()
+        client.force_authenticate(self._role_user("admission-reader", ROLE_FINANCE))
+        res = client.get(self.URL)
+        self.assertEqual(res.status_code, 200, res.data)
+        admission = res.data["admission"]
+        self.assertEqual(
+            set(admission),
+            {
+                "limit",
+                "min_limit",
+                "max_limit",
+                "reserved",
+                "ordinary_limit",
+                "inflight",
+                "waiters",
+                "max_waiters",
+                "expired",
+                "latency_ms",
+                "p99_ms",
+                "queue_delay_ms",
+                "adjustments",
+                "by_class",
+                "admitted",
+                "rejected",
+                "shed",
+                "completed",
+                "cpu_cores",
+            },
+        )
+        for key in ("by_class", "admitted", "rejected", "shed", "completed"):
+            self.assertEqual(set(admission[key]), set(CLASSES))
+        self.assertIsInstance(admission["inflight"], int)
+        self.assertIsInstance(admission["limit"], int)
+        self.assertGreaterEqual(admission["cpu_cores"], 1)
+
+    def test_admission_counters_render_with_admission_disabled_at_the_thread_cap(self):
+        # PR364-r2: the off switch must not 500 staff health when the cap
+        # equals the thread pool; the snapshot is still served.
+        from common.admission import reset_admission_controller
+
+        client = self.fresh_client()
+        client.force_authenticate(self._role_user("disabled-reader", ROLE_FINANCE))
+        reset_admission_controller()
+        try:
+            with override_settings(
+                ADMISSION_ENABLED=False,
+                ADMISSION_MIN_SLOTS=2,
+                ADMISSION_MAX_SLOTS=8,
+                ADMISSION_INITIAL_SLOTS=4,
+                GUNICORN_THREADS=4,
+            ):
+                res = client.get(self.URL)
+        finally:
+            reset_admission_controller()
+        self.assertEqual(res.status_code, 200, res.data)
+        self.assertEqual(res.data["admission"]["limit"], 4)
 
     def test_health_counts_pending_orders_and_carts(self):
         from cart.models import Cart

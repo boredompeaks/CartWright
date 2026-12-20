@@ -226,5 +226,11 @@
     "reason_code": "OBSOLETE_BEHAVIOUR",
     "covered_by": "backend/tests/test_db_timeouts.py::DatabaseTimeoutMiddlewareLiveTests::test_legacy_alias_keeps_the_session_defaults",
     "reason": "The legacy-to-v1 remap is dropped from the DB-timeout middleware itself; the added live test drives the middleware with former aliases and pins the session defaults (5s/1s) in force at the view, while the v1 twins keep their classes. The classifier-table pin test_legacy_api_aliases_fall_through_to_session_defaults stays."
+  },
+  {
+    "test_id": "ClassificationTests.test_legacy_aliases_map_to_the_same_class",
+    "reason_code": "RENAMED_TEST",
+    "covered_by": "backend/tests/test_admission_control.py::ClassificationTests::test_legacy_aliases_are_not_remapped",
+    "reason": "The legacy-to-v1 remap is gone from admission too (#79 removed the mount), so the successor pins that a legacy path borrows no v1 class (money reserve, logout exemption) instead of asserting the removed mapping."
   }
 ]
