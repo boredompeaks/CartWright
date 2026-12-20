@@ -1,5 +1,5 @@
 import { API_BASE } from "./config";
-import { clearTokens, getAccessToken, refreshAccessToken } from "./tokens";
+import { getAccessToken, refreshSession } from "./tokens";
 
 export type FieldErrors = Record<string, string[]>;
 
@@ -35,6 +35,19 @@ type Opts = {
 };
 
 const MUTATION_METHODS = new Set(["POST", "PATCH", "PUT", "DELETE"]);
+
+/**
+ * True for a load-shed (503 `overloaded`): the server refused before doing
+ * the work, so the caller should keep its state and retry, never treat it as
+ * a completed or rejected operation.
+ */
+export function isOverload(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    err.status === 503 &&
+    err.extras?.code === "overloaded"
+  );
+}
 
 /**
  * Double-submit CSRF: the backend requires `X-CSRFToken` matching the
@@ -135,12 +148,18 @@ export async function apiFetch<T>(
 
   const res = await fetch(`${API_BASE}${path}`, init);
 
-  // Single silent refresh, then one retry. No loops, no silent failures —
-  // a failed refresh clears tokens and the caller handles logged-out state.
+  // Single silent refresh, then one retry. No loops: the refresh itself
+  // clears the session only on a definitive rejection, so a shed or network
+  // failure is surfaced as a retryable overload instead of a 401 that reads
+  // as a sign-out.
   if (res.status === 401 && opts.auth && !isRetry) {
-    const refreshed = await refreshAccessToken();
-    if (refreshed) return apiFetch<T>(path, opts, true);
-    clearTokens();
+    const refresh = await refreshSession();
+    if (refresh.access) return apiFetch<T>(path, opts, true);
+    if (refresh.retryable) {
+      throw new ApiError(503, "The server is busy. Retry shortly.", undefined, {
+        code: "overloaded",
+      });
+    }
   }
 
   if (!res.ok) {

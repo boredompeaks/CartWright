@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/lib/auth";
 import { site } from "@/lib/site";
 import { templateConfig } from "@/lib/template.config";
@@ -21,6 +21,13 @@ export default function MenuOverlay({
 }) {
   const { status, logout } = useAuth();
   const panelRef = useRef<HTMLDivElement>(null);
+  const [signingOut, setSigningOut] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+
+  // A failure notice belongs to one menu visit, not the next.
+  useEffect(() => {
+    if (open) setSignOutError(null);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -115,16 +122,35 @@ export default function MenuOverlay({
 
       <div className="border-t border-hairline px-6 py-6 text-sm">
         {status === "authenticated" ? (
-          <button
-            type="button"
-            onClick={() => {
-              logout();
-              onClose();
-            }}
-            className="text-ink-secondary transition-colors hover:text-bronze"
-          >
-            Sign out
-          </button>
+          <>
+            <button
+              type="button"
+              disabled={signingOut}
+              onClick={async () => {
+                setSigningOut(true);
+                setSignOutError(null);
+                const signedOut = await logout();
+                setSigningOut(false);
+                if (signedOut) {
+                  onClose();
+                  return;
+                }
+                // The server session is still valid: say so instead of
+                // dismissing the menu as if sign-out had happened (PR364-r5).
+                setSignOutError(
+                  "Still signed in - sign-out failed. Please retry.",
+                );
+              }}
+              className="text-ink-secondary transition-colors hover:text-bronze disabled:opacity-60"
+            >
+              {signingOut ? "Signing out…" : "Sign out"}
+            </button>
+            {signOutError && (
+              <p role="alert" className="mt-2 text-danger">
+                {signOutError}
+              </p>
+            )}
+          </>
         ) : status === "anonymous" ? (
           <Link
             href="/login"
