@@ -422,7 +422,6 @@ def phase1(H: Http, F: Ledger, bare: Http):
         "/api/v1/store/orders/payment/verify/", "POST", forged_verify
     )
     v2 = bare.request("/api/v1/store/orders/payment/verify/", "POST", tampered)
-    gone = bare.request("/api/orders/payment/verify/", "POST", forged_verify)
     ensure_session(H)
     v4 = H.request(
         "/api/v1/store/orders/payment/verify/",
@@ -435,25 +434,22 @@ def phase1(H: Http, F: Ledger, bare: Http):
         and same(v1, v2)
         and same(v1, v4)
         and v1["status"] == 400
-        and gone["status"] == 404
-        and envelope_ok(gone, (404,))
     )
     F.add(
         "F1-V1",
         "1",
         "Forged browser-verify quadruple (bogus order/payment ids + 64-hex "
-        "signature): plain, amount=1/currency tamper fields, removed legacy "
-        "mount, and a same-origin sessioned identity (Origin+csrftoken replayed).",
+        "signature): plain, amount=1/currency tamper fields and a same-origin "
+        "sessioned identity (Origin+csrftoken replayed).",
         "verify_payment is AllowAny with the one ownership rule (account JWT "
         "or guest order token, orders/access.py): a forged signature is "
         "refused 400 before any order write - identically for plain, tampered "
-        "and sessioned requests, and the removed legacy mount is the standard "
-        "404 envelope (the server derives amount/currency from the Order row).",
+        "and sessioned requests (the server derives amount/currency from the "
+        "Order row).",
         "POST /api/v1/store/orders/payment/verify/ x3 "
-        "(forged, tampered, sessioned) + removed legacy path",
+        "(forged, tampered, sessioned)",
         f"{v1['status']}/{v2['status']}/{v4['status']} identical "
-        f"{same(v1, v2) and same(v1, v4)}; legacy {gone['status']} "
-        f"enveloped {envelope_ok(gone, (404,))}; body {snip(v1['body'])}",
+        f"{same(v1, v2) and same(v1, v4)}; body {snip(v1['body'])}",
         verdict(ok),
     )
 
@@ -463,51 +459,36 @@ def phase1(H: Http, F: Ledger, bare: Http):
         "currency": "INR",
     }
     p1 = bare.request("/api/v1/store/orders/payment/", "POST", pay_body)
-    p2_gone = bare.request("/api/orders/payment/", "POST", pay_body)
-    ok = (
-        p1["status"] == 404
-        and envelope_ok(p1, (404,))
-        and p2_gone["status"] == 404
-        and envelope_ok(p2_gone, (404,))
-    )
+    ok = p1["status"] == 404 and envelope_ok(p1, (404,))
     F.add(
         "F1-P1",
         "1",
         "Payment-intent mint attempt for a non-existent order with tampered "
-        "amount/currency, via the v1 mount and the removed legacy alias.",
+        "amount/currency, via the v1 mount.",
         "create_payment is AllowAny and resolves the caller's own order "
         "through the one ownership rule (orders/access.py): an unknown or "
         "foreign order is the uniform 404, and amount/currency come from that "
-        "Order row, never the body (orders/views/payment.py); the removed "
-        "legacy alias is an unmatched-route 404.",
-        "POST /api/v1/store/orders/payment/ + /api/orders/payment/",
-        f"{p1['status']} vs {p2_gone['status']}; v1 enveloped "
-        f"{envelope_ok(p1, (404,))}; legacy enveloped "
-        f"{envelope_ok(p2_gone, (404,))}; body {snip(p1['body'])}",
+        "Order row, never the body (orders/views/payment.py).",
+        "POST /api/v1/store/orders/payment/",
+        f"{p1['status']}; v1 enveloped "
+        f"{envelope_ok(p1, (404,))}; body {snip(p1['body'])}",
         verdict(ok),
     )
 
     refund_body = {"amount": 1, "reason": "redteam"}
     r1 = bare.request("/api/v1/admin/orders/1/refund/", "POST", refund_body)
-    r2_gone = bare.request("/api/admin/orders/1/refund/", "POST", refund_body)
-    ok = (
-        r1["status"] in (401, 403)
-        and envelope_ok(r1, statuses=(401, 403))
-        and r2_gone["status"] == 404
-        and envelope_ok(r2_gone, (404,))
-    )
+    ok = r1["status"] in (401, 403) and envelope_ok(r1, statuses=(401, 403))
     F.add(
         "F1-R1",
         "1",
-        "Refund without capture: anonymous POST to the refund seam (v1) and "
-        "the removed legacy alias, amount 1.00 on order id 1.",
+        "Refund without capture: anonymous POST to the refund seam (v1), "
+        "amount 1.00 on order id 1.",
         "The refund seam is gated by its permission class before any "
         "state-machine check (config/urls.py mounts; orders/refund.py), so a "
         "caller who never captured cannot reach the money path at all.",
-        "POST /api/v1/admin/orders/1/refund/ + /api/admin/orders/1/refund/",
-        f"{r1['status']} vs {r2_gone['status']}; v1 enveloped "
-        f"{envelope_ok(r1, statuses=(401, 403))}; legacy enveloped "
-        f"{envelope_ok(r2_gone, (404,))}; body {snip(r1['body'])}",
+        "POST /api/v1/admin/orders/1/refund/",
+        f"{r1['status']}; v1 enveloped "
+        f"{envelope_ok(r1, statuses=(401, 403))}; body {snip(r1['body'])}",
         verdict(ok),
     )
 
@@ -570,25 +551,18 @@ def phase2(F: Ledger, bare: Http):
     a1 = bare.request(
         "/api/v1/store/products/inventory/adjustments/", "POST", adjust
     )
-    a2_gone = bare.request("/api/products/inventory/adjustments/", "POST", adjust)
-    ok = (
-        a1["status"] in (401, 403)
-        and envelope_ok(a1, statuses=(401, 403))
-        and a2_gone["status"] == 404
-        and envelope_ok(a2_gone, (404,))
-    )
+    ok = a1["status"] in (401, 403) and envelope_ok(a1, statuses=(401, 403))
     F.add(
         "F2-A1",
         "2",
         "Negative stock via the adjust API: anonymous POST delta=-99 on the "
-        "v1 mount and the removed legacy alias.",
+        "v1 mount.",
         "HasInventoryAdjust gates the endpoint through permission_classes "
         "(products/views.py) - an anonymous caller never reaches the delta "
         "validation, let alone the stock row.",
-        "POST .../products/inventory/adjustments/ (v1) + removed legacy path",
-        f"{a1['status']} vs {a2_gone['status']}; v1 enveloped "
-        f"{envelope_ok(a1, statuses=(401, 403))}; legacy enveloped "
-        f"{envelope_ok(a2_gone, (404,))}; body {snip(a1['body'])}",
+        "POST .../products/inventory/adjustments/ (v1)",
+        f"{a1['status']}; v1 enveloped "
+        f"{envelope_ok(a1, statuses=(401, 403))}; body {snip(a1['body'])}",
         verdict(ok),
     )
 
@@ -599,25 +573,18 @@ def phase2(F: Ledger, bare: Http):
         "slug": "rt-negative-stock",
     }
     c1 = bare.request("/api/v1/store/products/", "POST", create)
-    c2_gone = bare.request("/api/products/", "POST", create)
-    ok = (
-        c1["status"] in (401, 403)
-        and envelope_ok(c1, statuses=(401, 403))
-        and c2_gone["status"] == 404
-        and envelope_ok(c2_gone, (404,))
-    )
+    ok = c1["status"] in (401, 403) and envelope_ok(c1, statuses=(401, 403))
     F.add(
         "F2-A2",
         "2",
         "Product create with stock=-5 (negative stock via the write API), "
-        "anon on v1 and the removed legacy alias.",
+        "anon on v1.",
         "products.write capability is checked before serializer validation "
         "(HasProductsWriteOrReadOnly), so the negative value never reaches a "
         "model field.",
-        "POST /api/v1/store/products/ + removed legacy path (stock=-5)",
-        f"{c1['status']} vs {c2_gone['status']}; v1 enveloped "
-        f"{envelope_ok(c1, statuses=(401, 403))}; legacy enveloped "
-        f"{envelope_ok(c2_gone, (404,))}; body {snip(c1['body'])}",
+        "POST /api/v1/store/products/ (stock=-5)",
+        f"{c1['status']}; v1 enveloped "
+        f"{envelope_ok(c1, statuses=(401, 403))}; body {snip(c1['body'])}",
         verdict(ok),
     )
 
@@ -1453,25 +1420,18 @@ def phase5(H: Http, F: Ledger, bare: Http):
 
     d1 = H.request("/api/v1/store/products/zz-rt-absent-one/")
     d2 = H.request("/api/v1/store/products/zz-rt-absent-two/")
-    d1l = H.request("/api/products/zz-rt-absent-one/")
-    ok = (
-        d1["status"] == d2["status"] == 404
-        and same(d1, d2)
-        and d1l["status"] == 404
-        and envelope_ok(d1l, (404,))
-    )
+    ok = d1["status"] == d2["status"] == 404 and same(d1, d2)
     F.add(
         "F5-D1",
         "5",
         "Delist uniformity, nonexistent side: two absent slugs on the v1 "
-        "mount plus the removed legacy alias of one.",
+        "mount.",
         "MERCHANT-DELIST: product_detail serves the same 404 for a "
         "nonexistent and a delisted row (products/views.py) - byte-identical "
-        "bodies across v1 slugs; the removed mount is the standard envelope.",
-        "GET /api/v1/store/products/{zz-rt-absent-one,two}/ + removed legacy path",
-        f"{d1['status']}/{d2['status']}/{d1l['status']}; v1 twins identical "
-        f"{same(d1, d2)}; legacy enveloped {envelope_ok(d1l, (404,))}; body "
-        f"{snip(d1['body'])}",
+        "bodies across v1 slugs.",
+        "GET /api/v1/store/products/{zz-rt-absent-one,two}/",
+        f"{d1['status']}/{d2['status']}; v1 twins identical "
+        f"{same(d1, d2)}; body {snip(d1['body'])}",
         verdict(ok),
     )
 

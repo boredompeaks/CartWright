@@ -189,7 +189,9 @@ def merge_session_options(url_options, pgoptions=""):
 def timeouts_for_request(path, method):
     """``(statement_ms, lock_ms)`` for this request, or None for the default.
 
-    ``path`` is expected in its canonical ``/api/v1/`` form.
+    Every prefix in PATH_TIMEOUTS is classified, the admin money paths
+    included; the kept legacy restock-unsubscribe alias is not one, so it
+    falls through to the session defaults.
     """
     for prefix, timeouts in PATH_TIMEOUTS:
         if path.startswith(prefix):

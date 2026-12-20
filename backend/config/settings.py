@@ -170,9 +170,6 @@ MIDDLEWARE = [
     # First so X-Request-ID is on every response, including ones produced above
     # the view and the unhandled-exception 500.
     "common.middleware.RequestIDMiddleware",
-    # Outside the error-envelope middleware so legacy /api/ error responses
-    # also carry the #79 deprecation headers + census log; v1 untouched.
-    "common.middleware.LegacyAPIDeprecationMiddleware",
     "django.middleware.security.SecurityMiddleware",
     # Above WhiteNoise, or static short-circuits would escape the policy. The
     # nonce reaches admin templates through the csp context processor below.
@@ -1620,9 +1617,13 @@ SIMPLE_JWT = {
     "BLACKLIST_AFTER_ROTATION": True,
 }
 
-# The refresh token rides an HttpOnly cookie instead of localStorage. Path /api/
-# covers both account mount families; SameSite=Lax blocks cross-site POST
-# attachment.
+# The refresh token rides an HttpOnly cookie instead of localStorage;
+# SameSite=Lax blocks cross-site POST attachment. Path stays /api/ rather than
+# the v1 account mount: setting a narrower path does not delete an
+# already-issued /api/ cookie, which is still sent and sorts last (Django
+# keeps the last duplicate), so the stale token would shadow the rotated one
+# and log the user out. Before narrowing, either wait out the old cookie's
+# lifetime or expire the /api/ cookie explicitly.
 JWT_REFRESH_COOKIE_NAME = os.getenv("JWT_REFRESH_COOKIE_NAME", "refresh_token")
 JWT_REFRESH_COOKIE_PATH = os.getenv("JWT_REFRESH_COOKIE_PATH", "/api/")
 JWT_REFRESH_COOKIE_SAMESITE = os.getenv("JWT_REFRESH_COOKIE_SAMESITE", "Lax")

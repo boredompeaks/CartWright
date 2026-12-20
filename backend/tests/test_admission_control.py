@@ -149,13 +149,16 @@ class ClassificationTests(SimpleTestCase):
             },
         )
 
-    def test_legacy_aliases_map_to_the_same_class(self):
+    def test_legacy_aliases_are_not_remapped(self):
+        # #79 removed the legacy mount: a legacy path is a plain 404 and must
+        # not borrow a v1 class (money reserve, logout exemption).
         recorder = RecordingController()
         middleware = AdmissionControlMiddleware(ok_view, controller=recorder)
         middleware(request_for(LEGACY_PRODUCTS, "GET"))
         middleware(request_for(LEGACY_ORDERS_PAYMENT, "POST"))
         middleware(request_for("/api/accounts/login/", "POST"))
-        self.assertEqual(recorder.acquired, [CATALOGUE_LIST, MONEY, AUTH])
+        middleware(request_for("/api/accounts/logout/", "POST"))
+        self.assertEqual(recorder.acquired, [DEFAULT, DEFAULT, DEFAULT, DEFAULT])
 
     def test_health_never_touches_the_gate(self):
         for path in ("/health/", "/health"):
@@ -174,7 +177,7 @@ class ClassificationTests(SimpleTestCase):
         self.assertTrue(controller.acquire(DEFAULT))
         try:
             middleware = AdmissionControlMiddleware(ok_view, controller=controller)
-            for path in ("/api/v1/account/logout/", "/api/accounts/logout/"):
+            for path in ("/api/v1/account/logout/",):
                 with self.subTest(path=path):
                     self.assertEqual(
                         middleware(request_for(path, "POST")).status_code, 200

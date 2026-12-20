@@ -17,7 +17,7 @@ from urllib.parse import parse_qs
 from django.conf import settings
 from django.http import JsonResponse
 
-from common.middleware import log_safe, v1_path_for_legacy_path
+from common.middleware import log_safe
 
 logger = logging.getLogger(__name__)
 
@@ -673,9 +673,9 @@ class AdmissionControlMiddleware:
     def __call__(self, request):
         if self.controller is None:
             return self.get_response(request)
-        path = v1_path_for_legacy_path(request.path) or request.path
+        # #79 removed the legacy mount: request.path is the only form left.
         cls = classify_request(
-            path, request.method, request.META.get("QUERY_STRING", "")
+            request.path, request.method, request.META.get("QUERY_STRING", "")
         )
         if cls in EXEMPT_CLASSES:
             return self.get_response(request)

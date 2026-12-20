@@ -38,7 +38,8 @@ in, and how to extend.
 - The API surface is `/api/v1/{store,account,admin,webhooks}/...`; the legacy
   `/api/...` mount is removed. The only `/api/...` spellings left are the
   already-emailed `/api/products/restock-unsubscribe/` alias and the refresh
-  cookie's `Path=/api/` (which covers v1 too).
+  cookie's `Path=/api/` (kept because an already-issued cookie would shadow a
+  narrower one and log users out).
 - Auth: JWT for customer/order endpoints, Django session for the anonymous cart
   (checkout needs both cookies and the Bearer token), capability checks for
   staff. The admin UI additionally requires TOTP.
