@@ -32,18 +32,14 @@ there.
    The provider must be available to the API key. Free models have no input
    price, but the provider still has to be connected.
 
-3. (Optional) Give the bot its own identity. By default comments come from
-   `github-actions[bot]`. To post as a separate reviewer, create a bot account
-   or a GitHub App and store its token:
+3. Give the bot its own identity. The workflow mints a token from the
+   **Cartwright Review** GitHub App, so it needs:
 
-   ```sh
-   gh secret set CARTWRIGHT_BOT_TOKEN
-   ```
+   - `CARTWRIGHT_REVIEW_APP_ID` (variable)
+   - `CARTWRIGHT_APP_PRIVATE_KEY` (secret)
 
-   A fine-grained PAT for a bot account needs `Contents: read` and
-   `Issues: write` / `Pull requests: write` on this repository. For a GitHub App,
-   mint an installation token instead, for example with
-   `actions/create-github-app-token@v2`, and set the step output as `GH_TOKEN`.
+   Install the app on this repository once. Without these the review job fails
+   rather than silently posting as `github-actions[bot]`.
 
 4. Open a PR. The workflow runs on every PR and every push to it, cancels
    superseded runs for the same PR, and updates its own comment instead of

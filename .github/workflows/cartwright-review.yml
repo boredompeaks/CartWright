@@ -21,9 +21,6 @@ jobs:
     timeout-minutes: 10
     env:
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-      # A bot-account PAT or GitHub App token gives the reviewer its own
-      # identity. Without it, comments come from github-actions[bot].
-      GH_TOKEN: ${{ secrets.CARTWRIGHT_BOT_TOKEN || github.token }}
       MODEL: ${{ vars.CARTWRIGHT_REVIEW_MODEL }}
       REPO: ${{ github.repository }}
       PR: ${{ github.event.pull_request.number }}
@@ -38,6 +35,13 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Mint the Cartwright Review token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.CARTWRIGHT_REVIEW_APP_ID }}
+          private-key: ${{ secrets.CARTWRIGHT_APP_PRIVATE_KEY }}
+
       - name: Install OpenCode
         run: npm install --global @opencode/cli
 
@@ -47,6 +51,8 @@ jobs:
           cp .github/cartwright/reviewer-agent.md .opencode/agents/cartwright-review.md
 
       - name: Prepare the diff
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
           gh pr diff "$PR" > "$RUNNER_TEMP/pr.diff"
@@ -84,6 +90,8 @@ jobs:
           cat "$RUNNER_TEMP/review.md"
 
       - name: Post or update the review comment
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           set -euo pipefail
           MARKER='<!-- cartwright-review -->'
