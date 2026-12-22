@@ -165,6 +165,14 @@ def _merge_items(source, target):
     return changed
 
 
+def _is_active_cart_conflict(exc):
+    """True only for the one-account-cart unique constraint."""
+    message = str(exc)
+    return "unique_active_cart_per_user" in message or (
+        "UNIQUE constraint failed: cart_cart.user_id" in message
+    )
+
+
 def merge_session_cart_into_user_cart(request, user):
     """Move this browser's guest cart into ``user``'s account cart.
 
@@ -189,7 +197,7 @@ def merge_session_cart_into_user_cart(request, user):
             return Cart.objects.filter(user=user).first()
 
         target = Cart.objects.select_for_update().filter(user=user).first()
-        if target is None:
+        while target is None:
             # ADOPT: the guest row becomes the account cart with its rows
             # intact. The partial unique constraint arbitrates a concurrent
             # adopt or first mutation; this savepoint turns that collision
@@ -200,8 +208,12 @@ def merge_session_cart_into_user_cart(request, user):
                     source.session_id = None
                     source.save(update_fields=["user", "session_id", "updated_at"])
                     return source
-            except IntegrityError:
-                target = Cart.objects.select_for_update().get(user=user)
+            except IntegrityError as exc:
+                if not _is_active_cart_conflict(exc):
+                    raise
+                # The constraint named the winner; lock it. A winner deleted
+                # before this lock leaves the next pass to adopt instead.
+                target = Cart.objects.select_for_update().filter(user=user).first()
 
         items_changed = _merge_items(source, target)
         if target.coupon_id is None and source.coupon_id is not None:

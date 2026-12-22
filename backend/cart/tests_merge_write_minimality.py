@@ -12,14 +12,16 @@ import re
 import threading
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest import mock
 
 from django.contrib.auth.models import User
 from django.contrib.sessions.backends.db import SessionStore
 from django.core.cache import cache, caches
-from django.db import close_old_connections, connection
-from django.test import TransactionTestCase, tag
+from django.db import IntegrityError, close_old_connections, connection
+from django.test import TransactionTestCase, override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
+from rest_framework.test import APIClient
 
 from cart.models import Cart, CartItem
 from cart.services import merge_session_cart_into_user_cart
@@ -284,11 +286,48 @@ class MergeWriteMinimalityTests(ApiTestCase):
         self.assertFalse(Cart.objects.filter(pk=source.pk).exists())
         self.assertGreater(Cart.objects.get(pk=target.pk).updated_at, self.stale)
 
+    def test_adopt_conflict_fallback_ignores_other_errors_and_missing_winner(self):
+        source = Cart.objects.create(session_id="adopt-guest")
+        request = SimpleNamespace(session=SimpleNamespace(session_key="adopt-guest"))
+        real_save = Cart.save
+        calls = []
+
+        def save_fails_unrelated_once(cart, *args, **kwargs):
+            calls.append(cart.pk)
+            if len(calls) == 1:
+                raise IntegrityError("NOT NULL constraint failed: cart_cart.user_id")
+            return real_save(cart, *args, **kwargs)
+
+        with mock.patch.object(Cart, "save", new=save_fails_unrelated_once):
+            with self.assertRaisesMessage(IntegrityError, "NOT NULL"):
+                merge_session_cart_into_user_cart(request, self.buyer)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(Cart.objects.filter(pk=source.pk, user__isnull=True).exists())
+
+        saves = []
+
+        def save_conflicts_once(cart, *args, **kwargs):
+            saves.append(cart.pk)
+            if len(saves) == 1:
+                raise IntegrityError("UNIQUE constraint failed: cart_cart.user_id")
+            return real_save(cart, *args, **kwargs)
+
+        with mock.patch.object(Cart, "save", new=save_conflicts_once):
+            cart = merge_session_cart_into_user_cart(request, self.buyer)
+
+        self.assertEqual(len(saves), 2)
+        self.assertEqual(cart.pk, source.pk)
+        adopted = Cart.objects.get(pk=source.pk)
+        self.assertEqual(adopted.user, self.buyer)
+        self.assertIsNone(adopted.session_id)
+        self.assertEqual(Cart.objects.filter(user=self.buyer).count(), 1)
+
 
 @ApiSettings
 @tag("cart")
+@override_settings(ADMISSION_ENABLED=False)
 class ConcurrentSignInMergeWriteTests(TransactionTestCase):
-    """Two real browsers sign one account in at once: one cart, all lines."""
+    """Two browsers sign one account in at once: one cart, all lines."""
 
     def setUp(self):
         cache.clear()
@@ -336,6 +375,103 @@ class ConcurrentSignInMergeWriteTests(TransactionTestCase):
 
     def _request(self, session_key):
         return SimpleNamespace(session=SimpleNamespace(session_key=session_key))
+
+    def _browser(self, items):
+        client = APIClient()
+        cart_id = None
+        for product, quantity in items:
+            res = client.post(
+                "/api/v1/store/cart/",
+                {"product_id": product.id, "quantity": quantity},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 201, res.data)
+            cart_id = res.data["id"]
+        return client, cart_id
+
+    def test_concurrent_storefront_logins_converge_on_one_cart_with_all_lines(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("real row locks are required; sqlite serialises writers")
+
+        client_a, cart_a = self._browser([(self.product_a, 1), (self.product_b, 1)])
+        client_b, cart_b = self._browser([(self.product_b, 2), (self.product_c, 1)])
+        barrier = threading.Barrier(2)
+        results = {}
+        lock = threading.Lock()
+
+        def worker(label, client):
+            close_old_connections()
+            try:
+                with CaptureQueriesContext(connection) as ctx:
+                    barrier.wait(timeout=10)
+                    response = client.post(
+                        "/api/v1/account/storefront/login/",
+                        {"username": "racebuyer", "password": PASSWORD},
+                        format="json",
+                    )
+                entry = {
+                    "status": response.status_code,
+                    "mutations": cart_mutations(ctx),
+                    "deletes": [
+                        query["sql"]
+                        for query in ctx.captured_queries
+                        if query["sql"].lstrip().upper().startswith("DELETE")
+                        and '"cart_cart"' in query["sql"]
+                    ],
+                }
+                if response.status_code == 200:
+                    entry["cart_id"] = response.data.get("cart_id")
+            except Exception as exc:  # noqa: BLE001 - surfaced in the assertions below
+                entry = {"error": repr(exc)}
+            finally:
+                connection.close()
+            with lock:
+                results[label] = entry
+
+        threads = [
+            threading.Thread(target=worker, args=("a", client_a)),
+            threading.Thread(target=worker, args=("b", client_b)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertFalse(
+            [thread for thread in threads if thread.is_alive()],
+            "a concurrent sign-in thread hung",
+        )
+
+        self.assertEqual(set(results), {"a", "b"})
+        for entry in results.values():
+            self.assertNotIn("error", entry, results)
+            self.assertEqual(entry["status"], 200, results)
+            self.assertIsNotNone(entry["cart_id"], results)
+
+        account_cart = Cart.objects.get(user=self.buyer)
+        self.assertEqual(Cart.objects.filter(user=self.buyer).count(), 1)
+        self.assertFalse(Cart.objects.filter(user__isnull=True).exists())
+        self.assertFalse(Cart.objects.filter(session_id__isnull=False).exists())
+        self.assertEqual(
+            {entry["cart_id"] for entry in results.values()},
+            {account_cart.pk},
+            results,
+        )
+        quantities = {
+            item.product_id: item.quantity for item in account_cart.items.all()
+        }
+        self.assertEqual(
+            quantities,
+            {self.product_a.id: 1, self.product_b.id: 3, self.product_c.id: 1},
+        )
+
+        all_ops = [op for entry in results.values() for op in entry["mutations"]]
+        self.assertNotIn(("INSERT", "cart_cart"), all_ops, results)
+        deleted_ids = []
+        for sql in [q for entry in results.values() for q in entry["deletes"]]:
+            match = re.search(r'"cart_cart"\."id" IN \((\d+)\)', sql)
+            self.assertIsNotNone(match, sql)
+            deleted_ids.append(int(match.group(1)))
+        self.assertEqual(deleted_ids, [cart_a if cart_a != account_cart.pk else cart_b])
 
     def test_concurrent_sign_ins_converge_on_one_cart_with_all_lines(self):
         if connection.vendor != "postgresql":
