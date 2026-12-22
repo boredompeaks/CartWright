@@ -1037,10 +1037,21 @@ class BulkLockOrderShapeTests(ApiTestCase):
         # The first product lock is the ascending pre-lock; later product locks
         # inside adjust_stock are already-held row re-locks.
         self.assertLess(min(product_locks), min(variant_locks))
-        product_sql = "\n".join(statements[index] for index in product_locks)
-        self.assertIn('ORDER BY "products_products"."id" ASC', product_sql)
-        variant_sql = "\n".join(statements[index] for index in variant_locks)
-        self.assertIn('ORDER BY "products_productvariant"."id" ASC', variant_sql)
+        self.assertIn(
+            'ORDER BY "products_products"."id" ASC',
+            statements[min(product_locks)],
+        )
+        for index in product_locks:
+            if "ORDER BY" in statements[index]:
+                self.assertIn(
+                    'ORDER BY "products_products"."id" ASC',
+                    statements[index],
+                )
+        for index in variant_locks:
+            self.assertIn(
+                'ORDER BY "products_productvariant"."id" ASC',
+                statements[index],
+            )
 
     def test_bulk_price_takes_advisory_lock_before_product_locks(self):
         if connection.vendor != "postgresql":
