@@ -8,7 +8,7 @@ from unittest import mock
 from django.contrib.admin.models import LogEntry
 from django.contrib.auth.models import Group, User
 from django.db import close_old_connections, connection
-from django.test import TransactionTestCase, tag
+from django.test import TransactionTestCase, override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -1149,6 +1149,7 @@ class BulkLockOrderShapeTests(ApiTestCase):
 
 @tag("products")
 @tag("e2e")
+@override_settings(ADMISSION_ENABLED=False)
 class BulkAdminConcurrencyTests(TransactionTestCase):
     """Real PostgreSQL threads/barriers: bulk paths serialize without deadlock."""
 
