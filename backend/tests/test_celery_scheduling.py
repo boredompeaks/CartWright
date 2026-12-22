@@ -601,6 +601,11 @@ class CadenceTests(SimpleTestCase):
 
 
 class EnvDocumentationTests(SimpleTestCase):
+    # The optional knobs live in .env.reference (override-only, commented) while
+    # .env.example keeps the essentials; documenting a key in either template
+    # satisfies these pins, and dropping it from both still fails them.
+    ENV_TEMPLATES = (".env.example", ".env.reference")
+
     EXPECTED_KEYS = (
         "REDIS_URL",
         "CELERY_BROKER_URL",
@@ -615,9 +620,14 @@ class EnvDocumentationTests(SimpleTestCase):
         "RECORDED_CAPTURE_BACKLOG_ALERT_SECONDS",
     )
 
+    def env_template_text(self):
+        backend = pathlib.Path(__file__).resolve().parent.parent
+        return "\n".join(
+            (backend / name).read_text(encoding="utf-8") for name in self.ENV_TEMPLATES
+        )
+
     def test_every_new_key_is_documented(self):
-        example = pathlib.Path(__file__).resolve().parent.parent / ".env.example"
-        text = example.read_text(encoding="utf-8")
+        text = self.env_template_text()
         for key in self.EXPECTED_KEYS:
             with self.subTest(key=key):
                 self.assertIn(key, text)
@@ -638,8 +648,7 @@ class EnvDocumentationTests(SimpleTestCase):
     def test_no_broker_credential_is_written_into_the_template(self):
         from urllib.parse import urlparse
 
-        example = pathlib.Path(__file__).resolve().parent.parent / ".env.example"
-        for line in example.read_text(encoding="utf-8").splitlines():
+        for line in self.env_template_text().splitlines():
             stripped = line.strip()
             if not stripped.startswith(("REDIS_URL=", "CELERY_BROKER_URL=")):
                 continue

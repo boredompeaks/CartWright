@@ -1,3 +1,7 @@
+# Cartwright base app stack: db, redis, backend (gunicorn web), worker and beat.
+# Start from the repo root: docker compose up -d --build   (migrations: scripts/release.sh).
+# Env comes from the repo-root .env, derived from backend/.env.example.
+#
 # Orchestration: backend image, PostgreSQL, and the async substrate (Redis
 # broker, Celery worker, Celery beat). The storefront deploys separately
 # (frontend-deploy.yml). App configuration comes only from the env contract in

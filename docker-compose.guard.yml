@@ -1,3 +1,6 @@
+# Image override for scripts/deploy_guard.sh, layered AFTER the base file
+# (and after compose.uat.yml where the guard runs on UAT).
+#
 # Guard-only image override for scripts/deploy_guard.sh.
 #
 # docker-compose.yml (app, untouched) pins cartwright-backend:latest; this
