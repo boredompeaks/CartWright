@@ -789,10 +789,6 @@ _BULK_STOCK_ITEM_FIELDS = frozenset(
 )
 
 
-class _BulkRequestError(Exception):
-    """Whole-batch refusal; raised inside the transaction so every write rolls back."""
-
-
 def _positive_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
@@ -800,23 +796,20 @@ def _positive_int(value):
 def _bulk_items(body):
     items = body.get("items")
     if not isinstance(items, list) or not items:
-        raise _BulkRequestError("items must be a non-empty list")
+        return None, "items must be a non-empty list"
     if len(items) > BULK_ITEMS_LIMIT:
-        raise _BulkRequestError(
-            f"items must contain at most {BULK_ITEMS_LIMIT} entries"
-        )
+        return None, f"items must contain at most {BULK_ITEMS_LIMIT} entries"
     for index, item in enumerate(items):
         if not isinstance(item, dict):
-            raise _BulkRequestError(f"items[{index}] must be an object")
-    return items
+            return None, f"items[{index}] must be an object"
+    return items, None
 
 
 def _bulk_unknown_fields(item, index, allowed):
     unknown = sorted(set(item) - allowed)
     if unknown:
-        raise _BulkRequestError(
-            f"items[{index}] has unexpected fields: {', '.join(unknown)}"
-        )
+        return f"items[{index}] has unexpected fields: {', '.join(unknown)}"
+    return None
 
 
 def _first_error_message(errors):
@@ -845,62 +838,74 @@ def bulk_price(request):
     column for variant-less rows, audit) under one transaction and one advisory
     lock; an invalid item rolls the whole batch back.
     """
-    try:
-        items = _bulk_items(_object_body(request.data))
-        seen = set()
-        for index, item in enumerate(items):
-            _bulk_unknown_fields(item, index, _BULK_PRICE_ITEM_FIELDS)
-            product_id = item.get("product_id")
-            if not _positive_int(product_id):
-                raise _BulkRequestError(
-                    f"items[{index}].product_id must be a positive integer"
-                )
-            if product_id in seen:
-                raise _BulkRequestError(
-                    f"items[{index}].product_id duplicates an earlier item"
-                )
-            seen.add(product_id)
-            if "price" not in item:
-                raise _BulkRequestError(f"items[{index}].price is required")
+    items, error = _bulk_items(_object_body(request.data))
+    if error is not None:
+        return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
+    seen = set()
+    for index, item in enumerate(items):
+        error = _bulk_unknown_fields(item, index, _BULK_PRICE_ITEM_FIELDS)
+        if error is not None:
+            return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
+        product_id = item.get("product_id")
+        if not _positive_int(product_id):
+            return Response(
+                {"error": f"items[{index}].product_id must be a positive integer"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if product_id in seen:
+            return Response(
+                {"error": f"items[{index}].product_id duplicates an earlier item"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        seen.add(product_id)
+        if "price" not in item:
+            return Response(
+                {"error": f"items[{index}].price is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        with transaction.atomic():
-            lock_catalogue_aggregates()
-            locked = {
-                product.pk: product
-                for product in Product.objects.select_for_update()
-                .filter(pk__in=sorted(seen))
-                .order_by("id")
-            }
-            missing = sorted(seen - set(locked))
-            if missing:
-                raise _BulkRequestError(f"Product not found: {missing[0]}")
-            prepared = []
-            for index, item in enumerate(items):
-                serializer = _ProductWriteSerializer(
-                    locked[item["product_id"]],
-                    data={"price": item["price"]},
-                    partial=True,
-                    context={"request": request},
-                )
-                if not serializer.is_valid():
-                    raise _BulkRequestError(
-                        f"items[{index}].price: "
-                        f"{_first_error_message(serializer.errors)}"
-                    )
-                prepared.append(serializer)
-            updated = []
-            for serializer in prepared:
-                product = _save_product_update(request, serializer)
-                updated.append(
+    with transaction.atomic():
+        lock_catalogue_aggregates()
+        locked = {
+            product.pk: product
+            for product in Product.objects.select_for_update()
+            .filter(pk__in=sorted(seen))
+            .order_by("id")
+        }
+        missing = sorted(seen - set(locked))
+        if missing:
+            return Response(
+                {"error": f"Product not found: {missing[0]}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        prepared = []
+        for index, item in enumerate(items):
+            serializer = _ProductWriteSerializer(
+                locked[item["product_id"]],
+                data={"price": item["price"]},
+                partial=True,
+                context={"request": request},
+            )
+            if not serializer.is_valid():
+                return Response(
                     {
-                        "product_id": product.id,
-                        "price": ProductSerializer(
-                            product, context={"staff": True}
-                        ).data["price"],
-                    }
+                        "error": f"items[{index}].price: "
+                        f"{_first_error_message(serializer.errors)}"
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
-    except _BulkRequestError as error:
-        return Response({"error": str(error)}, status=status.HTTP_400_BAD_REQUEST)
+            prepared.append(serializer)
+        updated = []
+        for serializer in prepared:
+            product = _save_product_update(request, serializer)
+            updated.append(
+                {
+                    "product_id": product.id,
+                    "price": ProductSerializer(product, context={"staff": True}).data[
+                        "price"
+                    ],
+                }
+            )
     return Response({"updated": updated}, status=status.HTTP_200_OK)
 
 
@@ -923,117 +928,167 @@ def bulk_stock(request):
     adjustments run through ``adjust_stock`` inside one transaction, so any
     refusal or failure rolls the whole batch back.
     """
-    try:
-        items = _bulk_items(_object_body(request.data))
-        parsed = []
-        for index, item in enumerate(items):
-            _bulk_unknown_fields(item, index, _BULK_STOCK_ITEM_FIELDS)
-            product_id = item.get("product_id")
-            if not _positive_int(product_id):
-                raise _BulkRequestError(
-                    f"items[{index}].product_id must be a positive integer"
-                )
-            variant_id = item.get("variant_id")
-            if variant_id is not None and not _positive_int(variant_id):
-                raise _BulkRequestError(
-                    f"items[{index}].variant_id must be a positive integer or null"
-                )
-            delta = item.get("delta")
-            if delta is None:
-                raise _BulkRequestError(f"items[{index}].delta is required")
-            if not isinstance(delta, int) or isinstance(delta, bool):
-                raise _BulkRequestError(f"items[{index}].delta must be an integer")
-            reason = item.get("reason")
-            if reason is None:
-                raise _BulkRequestError(f"items[{index}].reason is required")
-            if not isinstance(reason, str) or reason not in _VALID_ADJUSTMENT_REASONS:
-                raise _BulkRequestError(
-                    f"items[{index}].reason must be one of: "
-                    + ", ".join(StockMovement.Reason.values)
-                )
-            note = item.get("note", "")
-            if not isinstance(note, str):
-                raise _BulkRequestError(f"items[{index}].note must be a string")
-            note_limit = StockMovement._meta.get_field("note").max_length
-            if len(note) > note_limit:
-                raise _BulkRequestError(
-                    f"items[{index}].note must be at most {note_limit} characters"
-                )
-            parsed.append(
+    items, error = _bulk_items(_object_body(request.data))
+    if error is not None:
+        return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
+    parsed = []
+    for index, item in enumerate(items):
+        error = _bulk_unknown_fields(item, index, _BULK_STOCK_ITEM_FIELDS)
+        if error is not None:
+            return Response({"error": error}, status=status.HTTP_400_BAD_REQUEST)
+        product_id = item.get("product_id")
+        if not _positive_int(product_id):
+            return Response(
+                {"error": f"items[{index}].product_id must be a positive integer"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        variant_id = item.get("variant_id")
+        if variant_id is not None and not _positive_int(variant_id):
+            return Response(
                 {
-                    "index": index,
-                    "product_id": product_id,
-                    "variant_id": variant_id,
-                    "delta": delta,
-                    "reason": reason,
-                    "note": note,
-                }
+                    "error": (
+                        f"items[{index}].variant_id must be a positive integer or null"
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
             )
-
-        with transaction.atomic():
-            lock_catalogue_aggregates()
-            product_ids = sorted({row["product_id"] for row in parsed})
-            products = {
-                product.pk: product
-                for product in Product.objects.select_for_update()
-                .filter(pk__in=product_ids)
-                .order_by("id")
+        delta = item.get("delta")
+        if delta is None:
+            return Response(
+                {"error": f"items[{index}].delta is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not isinstance(delta, int) or isinstance(delta, bool):
+            return Response(
+                {"error": f"items[{index}].delta must be an integer"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        reason = item.get("reason")
+        if reason is None:
+            return Response(
+                {"error": f"items[{index}].reason is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not isinstance(reason, str) or reason not in _VALID_ADJUSTMENT_REASONS:
+            return Response(
+                {
+                    "error": f"items[{index}].reason must be one of: "
+                    + ", ".join(StockMovement.Reason.values)
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        note = item.get("note", "")
+        if not isinstance(note, str):
+            return Response(
+                {"error": f"items[{index}].note must be a string"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        note_limit = StockMovement._meta.get_field("note").max_length
+        if len(note) > note_limit:
+            return Response(
+                {
+                    "error": (
+                        f"items[{index}].note must be at most {note_limit} characters"
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        parsed.append(
+            {
+                "index": index,
+                "product_id": product_id,
+                "variant_id": variant_id,
+                "delta": delta,
+                "reason": reason,
+                "note": note,
             }
-            missing = sorted(set(product_ids) - set(products))
-            if missing:
-                raise _BulkRequestError(f"Product not found: {missing[0]}")
-            variants = list(
-                ProductVariant.objects.select_for_update()
-                .filter(product_id__in=product_ids)
-                .order_by("id")
+        )
+
+    refused_index = None
+    with transaction.atomic():
+        lock_catalogue_aggregates()
+        product_ids = sorted({row["product_id"] for row in parsed})
+        products = {
+            product.pk: product
+            for product in Product.objects.select_for_update()
+            .filter(pk__in=product_ids)
+            .order_by("id")
+        }
+        missing = sorted(set(product_ids) - set(products))
+        if missing:
+            return Response(
+                {"error": f"Product not found: {missing[0]}"},
+                status=status.HTTP_400_BAD_REQUEST,
             )
-            by_id = {variant.pk: variant for variant in variants}
-            variants_by_product = {}
-            for variant in variants:
-                variants_by_product.setdefault(variant.product_id, []).append(variant)
-            targets = set()
-            resolved = []
-            for row in parsed:
-                index = row["index"]
-                product_id = row["product_id"]
-                variant_id = row["variant_id"]
-                if variant_id is not None:
-                    variant = by_id.get(variant_id)
-                    if variant is None or variant.product_id != product_id:
-                        raise _BulkRequestError(f"items[{index}]: Variant not found")
-                    key = ("variant", variant_id)
+        variants = list(
+            ProductVariant.objects.select_for_update()
+            .filter(product_id__in=product_ids)
+            .order_by("id")
+        )
+        by_id = {variant.pk: variant for variant in variants}
+        variants_by_product = {}
+        for variant in variants:
+            variants_by_product.setdefault(variant.product_id, []).append(variant)
+        targets = set()
+        resolved = []
+        for row in parsed:
+            index = row["index"]
+            product_id = row["product_id"]
+            variant_id = row["variant_id"]
+            if variant_id is not None:
+                variant = by_id.get(variant_id)
+                if variant is None or variant.product_id != product_id:
+                    return Response(
+                        {"error": f"items[{index}]: Variant not found"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                key = ("variant", variant_id)
+            else:
+                rows = variants_by_product.get(product_id, [])
+                if len(rows) == 1:
+                    variant = rows[0]
+                    key = ("variant", rows[0].pk)
+                elif rows:
+                    return Response(
+                        {
+                            "error": (
+                                f"items[{index}]: adjustment requires an "
+                                "explicit variant"
+                            )
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
                 else:
-                    rows = variants_by_product.get(product_id, [])
-                    if len(rows) == 1:
-                        variant = rows[0]
-                        key = ("variant", rows[0].pk)
-                    elif rows:
-                        variant = None
-                        key = ("ambiguous", product_id)
-                    else:
-                        variant = None
-                        key = ("legacy", product_id)
-                if key in targets:
-                    raise _BulkRequestError(
-                        f"items[{index}] duplicates an earlier target"
-                    )
-                targets.add(key)
-                resolved.append((row, products[product_id], variant))
-            movements = []
-            for row, product, variant in resolved:
-                try:
-                    movement = product.adjust_stock(
-                        request.user,
-                        row["delta"],
-                        row["reason"],
-                        row["note"],
-                        variant=variant,
-                    )
-                except ValueError as error:
-                    raise _BulkRequestError(f"items[{row['index']}]: {error}") from None
-                movements.append(movement)
-    except _BulkRequestError as error:
-        return Response({"error": str(error)}, status=status.HTTP_400_BAD_REQUEST)
+                    variant = None
+                    key = ("legacy", product_id)
+            if key in targets:
+                return Response(
+                    {"error": f"items[{index}] duplicates an earlier target"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            targets.add(key)
+            resolved.append((row, products[product_id], variant))
+        movements = []
+        for row, product, variant in resolved:
+            try:
+                movement = product.adjust_stock(
+                    request.user,
+                    row["delta"],
+                    row["reason"],
+                    row["note"],
+                    variant=variant,
+                )
+            except ValueError:
+                refused_index = row["index"]
+                break
+            movements.append(movement)
+        if refused_index is not None:
+            transaction.set_rollback(True)
+    if refused_index is not None:
+        return Response(
+            {"error": f"items[{refused_index}]: stock adjustment refused"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
     return Response(
         {
             "adjusted": [

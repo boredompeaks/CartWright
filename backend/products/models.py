@@ -347,6 +347,14 @@ class Product(models.Model):
         unambiguous target), and a product with no variant rows keeps the
         legacy column path.
         """
+        delta_min, delta_max = connection.ops.integer_field_range(
+            StockMovement._meta.get_field("delta").get_internal_type()
+        )
+        if not delta_min <= delta <= delta_max:
+            raise ValueError(
+                f"{self.name}: adjustment of {delta:+d} is outside the ledger "
+                f"range ({delta_min}..{delta_max})."
+            )
         with transaction.atomic():
             # Locked re-reads: the instance snapshot is stale once payment
             # decrements under a lock, so guard and ledger see real values.
@@ -378,6 +386,15 @@ class Product(models.Model):
                         f"{delta:+d} would push stock below zero "
                         f"(current: {target.stock})."
                     )
+                stock_max = connection.ops.integer_field_range(
+                    ProductVariant._meta.get_field("stock").get_internal_type()
+                )[1]
+                if new_stock > stock_max:
+                    raise ValueError(
+                        f"{locked.name} ({target.name}): adjustment of "
+                        f"{delta:+d} would exceed the stock maximum "
+                        f"({stock_max})."
+                    )
                 target.stock = new_stock
                 target.save(update_fields=["stock"])
                 movement: StockMovement = StockMovement.objects.create(
@@ -399,6 +416,14 @@ class Product(models.Model):
                     raise ValueError(
                         f"{locked.name}: adjustment of {delta:+d} would push stock "
                         f"below zero (current: {locked.stock})."
+                    )
+                stock_max = connection.ops.integer_field_range(
+                    Product._meta.get_field("stock").get_internal_type()
+                )[1]
+                if new_stock > stock_max:
+                    raise ValueError(
+                        f"{locked.name}: adjustment of {delta:+d} would exceed "
+                        f"the stock maximum ({stock_max})."
                     )
                 locked.stock = new_stock
                 locked.save(update_fields=["stock"])

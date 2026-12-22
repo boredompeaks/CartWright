@@ -607,7 +607,7 @@ class BulkStockApiTests(ApiTestCase):
         )
         self.assertEqual(res.status_code, 400, res.data)
         self.assertIn("items[1]", res.data["error"])
-        self.assertIn("below zero", res.data["error"])
+        self.assertIn("stock adjustment refused", res.data["error"])
         self._assert_stock_state()
 
     def test_ambiguous_multi_variant_without_variant_id_is_400(self):
@@ -816,6 +816,98 @@ class BulkStockApiTests(ApiTestCase):
             {2},
         )
         self.assertEqual(StockMovement.objects.count(), 100)
+
+    def test_oversized_delta_is_400_not_500(self):
+        for delta in (3_000_000_000, 2_147_483_648, -2_147_483_649):
+            with self.subTest(delta=delta):
+                bulk = self._post(
+                    [
+                        {
+                            "product_id": self.legacy.id,
+                            "delta": delta,
+                            "reason": "correction",
+                        }
+                    ]
+                )
+                self.assertEqual(bulk.status_code, 400, bulk.data)
+                self.assertIn("stock adjustment refused", bulk.data["error"])
+                single = self.client.post(
+                    SINGLE_ADJUST_URL,
+                    {
+                        "product_id": self.legacy.id,
+                        "delta": delta,
+                        "reason": "correction",
+                    },
+                    format="json",
+                )
+                self.assertEqual(single.status_code, 400, single.data)
+                self.assertIn("ledger range", single.data["error"])
+        self._assert_stock_state()
+
+    def test_ledger_range_boundaries_are_accepted(self):
+        upper = 2_147_483_647
+        bulk = self._post(
+            [
+                {
+                    "product_id": self.legacy.id,
+                    "delta": upper,
+                    "reason": "correction",
+                }
+            ]
+        )
+        self.assertEqual(bulk.status_code, 201, bulk.data)
+        self.assertEqual(bulk.data["adjusted"][0]["stock_after"], 10 + upper)
+        self.assertEqual(StockMovement.objects.get().delta, upper)
+        lower = -2_147_483_648
+        single = self.client.post(
+            SINGLE_ADJUST_URL,
+            {
+                "product_id": self.legacy.id,
+                "delta": lower,
+                "reason": "correction",
+            },
+            format="json",
+        )
+        self.assertEqual(single.status_code, 201, single.data)
+        self.assertEqual(single.data["stock_after"], 10 + upper + lower)
+        self.assertEqual(
+            StockMovement.objects.order_by("id").last().delta,
+            lower,
+        )
+
+    def test_stock_overflow_is_400_not_500(self):
+        stock_max = 9223372036854775807
+        Product.objects.filter(pk=self.legacy.pk).update(stock=stock_max)
+        ProductVariant.objects.filter(pk=self.sole_variant.pk).update(stock=stock_max)
+        for product_id in (self.legacy.id, self.sole.id):
+            with self.subTest(product_id=product_id):
+                bulk = self._post(
+                    [
+                        {
+                            "product_id": product_id,
+                            "delta": 1,
+                            "reason": "restock",
+                        }
+                    ]
+                )
+                self.assertEqual(bulk.status_code, 400, bulk.data)
+                self.assertIn("stock adjustment refused", bulk.data["error"])
+                single = self.client.post(
+                    SINGLE_ADJUST_URL,
+                    {
+                        "product_id": product_id,
+                        "delta": 1,
+                        "reason": "restock",
+                    },
+                    format="json",
+                )
+                self.assertEqual(single.status_code, 400, single.data)
+                self.assertIn("stock maximum", single.data["error"])
+        self.legacy.refresh_from_db()
+        self.sole_variant.refresh_from_db()
+        self.assertEqual(self.legacy.stock, stock_max)
+        self.assertEqual(self.sole_variant.stock, stock_max)
+        self.assertEqual(StockMovement.objects.count(), 0)
 
     def test_malformed_payloads_are_400_never_500(self):
         base_item = {
@@ -1374,7 +1466,11 @@ class BulkAdminConcurrencyTests(TransactionTestCase):
         movements = list(StockMovement.objects.order_by("id"))
         self.assertEqual(len(movements), 2)
         self.assertEqual(sorted(row.delta for row in movements), [-3, -2])
-        self.assertEqual(movements[0].stock_after, 7)
+        self.assertEqual(movements[0].stock_after, 10 + movements[0].delta)
+        self.assertEqual(
+            movements[1].stock_after,
+            movements[0].stock_after + movements[1].delta,
+        )
         self.assertEqual(movements[1].stock_after, 5)
         sale_row = StockMovement.objects.get(reason=StockMovement.Reason.SALE)
         self.assertEqual(sale_row.variant_id, variant.id)
