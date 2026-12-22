@@ -861,10 +861,11 @@ def bulk_price(request):
 
     with transaction.atomic():
         lock_catalogue_aggregates()
+        product_ids = sorted(seen)
         locked = {
             product.pk: product
             for product in Product.objects.select_for_update(no_key=True)
-            .filter(pk__in=sorted(seen))
+            .filter(pk__in=product_ids)
             .order_by("id")
         }
         missing = sorted(seen - set(locked))
@@ -873,6 +874,11 @@ def bulk_price(request):
                 {"error": f"Product not found: {missing[0]}"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        list(
+            ProductVariant.objects.select_for_update(no_key=True)
+            .filter(product_id__in=product_ids)
+            .order_by("id")
+        )
         prepared = []
         for index, item in enumerate(items):
             serializer = _ProductWriteSerializer(

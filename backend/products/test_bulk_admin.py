@@ -1215,16 +1215,29 @@ class BulkLockOrderShapeTests(ApiTestCase):
             if "products_products" in sql
             and ("FOR NO KEY UPDATE" in sql or "FOR UPDATE" in sql)
         ]
+        variant_locks = [
+            index
+            for index, sql in enumerate(statements)
+            if "products_productvariant" in sql
+            and ("FOR NO KEY UPDATE" in sql or "FOR UPDATE" in sql)
+        ]
         self.assertTrue(advisory, "no catalogue advisory lock taken")
         self.assertTrue(product_locks, "no product row lock taken")
-        for index in product_locks:
+        self.assertTrue(variant_locks, "no variant row lock taken")
+        for index in product_locks + variant_locks:
             self.assertIn("FOR NO KEY UPDATE", statements[index])
             self.assertNotIn("FOR UPDATE", statements[index])
         self.assertLess(min(advisory), min(product_locks))
+        self.assertLess(min(product_locks), min(variant_locks))
         self.assertIn(
             'ORDER BY "products_products"."id" ASC',
             "\n".join(statements[index] for index in product_locks),
         )
+        for index in variant_locks:
+            self.assertIn(
+                'ORDER BY "products_productvariant"."id" ASC',
+                statements[index],
+            )
 
     def test_bulk_stock_takes_advisory_then_products_then_variants_ascending(self):
         if connection.vendor != "postgresql":
