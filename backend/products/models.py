@@ -337,7 +337,7 @@ class Product(models.Model):
 
     def adjust_stock(
         self, user, delta: int, reason: str, note: str = "", *, variant=None, order=None
-    ) -> None:
+    ) -> "StockMovement":
         """Admin-side manual inventory adjustment; raises ValueError below zero.
 
         Every stock mutation lands a StockMovement row — no silent inventory
@@ -380,7 +380,7 @@ class Product(models.Model):
                     )
                 target.stock = new_stock
                 target.save(update_fields=["stock"])
-                StockMovement.objects.create(
+                movement: StockMovement = StockMovement.objects.create(
                     product=locked,
                     variant=target,
                     order=order,
@@ -403,7 +403,7 @@ class Product(models.Model):
                 locked.stock = new_stock
                 locked.save(update_fields=["stock"])
                 self.stock = locked.stock
-                StockMovement.objects.create(
+                movement = StockMovement.objects.create(
                     product=locked,
                     order=order,
                     delta=delta,
@@ -441,6 +441,7 @@ class Product(models.Model):
                 self._enqueue_back_in_stock_notifications(locked)
             elif aggregate_after == 0 and previous_stock > 0:
                 self._rearm_restock_notifications(locked)
+            return movement
 
     @staticmethod
     def _rearm_restock_notifications(product):

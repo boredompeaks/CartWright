@@ -26,7 +26,7 @@ from orders.views.refund import admin_order_refund
 # signature over the raw request body.
 from orders.webhooks import razorpay_webhook
 from products.restock_views import restock_unsubscribe
-from products.views import inventory_adjust
+from products.views import bulk_price, bulk_stock, inventory_adjust
 
 # Issue #79: the legacy /api/ mount is gone; v1 is the only surface. The one
 # kept alias is the already-emailed restock-unsubscribe link (cutover plan
@@ -58,6 +58,16 @@ v1_admin_patterns = [
         "inventory/adjustments/",
         inventory_adjust,
         name="inventory-adjust",
+    ),
+    path(
+        "products/bulk-price/",
+        bulk_price,
+        name="products-bulk-price",
+    ),
+    path(
+        "products/bulk-stock/",
+        bulk_stock,
+        name="products-bulk-stock",
     ),
 ]
 

@@ -49,7 +49,8 @@ bare-body exceptions (204 deletes, carrier-webhook status codes, and the
 cart-item DELETE that really returns the cart) -- so an annotation that
 drifts from its view fails here, not in a generated client. They also pin
 that annotation changed no endpoint: same 60 paths / 75 operations the
-S11 file carried.
+S11 file carried when annotated (the admin bulk price/stock endpoints added
+later raise the exact pin to 62 paths / 77 operations).
 """
 
 import difflib
@@ -812,7 +813,8 @@ def _request_ref(operation):
 class S12AnnotationContractTests(SimpleTestCase):
     """S12: annotated wire contracts, hand-read off the views (not captured).
 
-    Counts are the S11 file's exact shape (60 paths / 75 operations):
+    Counts are the S11 file's exact shape (60 paths / 75 operations), raised
+    to 62 paths / 77 operations by the two additive admin bulk endpoints:
     annotation must enrich descriptions, never add/remove an endpoint.
     """
 
@@ -825,15 +827,73 @@ class S12AnnotationContractTests(SimpleTestCase):
     def _op(self, path, method):
         return self.paths[path][method]
 
-    def test_endpoint_set_is_unchanged_at_60_paths_75_operations(self):
-        self.assertEqual(len(self.paths), 60)
+    def test_endpoint_set_is_at_62_paths_77_operations(self):
+        self.assertEqual(len(self.paths), 62)
         operation_count = sum(
             1
             for path_item in self.paths.values()
             for method in path_item
             if method.lower() in HTTP_METHODS
         )
-        self.assertEqual(operation_count, 75)
+        self.assertEqual(operation_count, 77)
+
+    def test_admin_bulk_price_and_stock_contracts(self):
+        price = self._op("/api/v1/admin/products/bulk-price/", "post")
+        self.assertEqual(_request_ref(price), {"$ref": REF + "BulkPriceRequest"})
+        self.assertEqual(set(self.schemas["BulkPriceRequest"]["required"]), {"items"})
+        self.assertEqual(
+            self.schemas["BulkPriceRequest"]["properties"]["items"]["items"],
+            {"$ref": REF + "BulkPriceItem"},
+        )
+        self.assertEqual(
+            set(self.schemas["BulkPriceItem"]["required"]), {"product_id", "price"}
+        )
+        self.assertEqual(
+            self.schemas["BulkPriceUpdated"]["properties"]["price"]["nullable"], True
+        )
+        self.assertEqual(
+            _ref_schema(price["responses"], 200),
+            {"$ref": REF + "BulkPriceResponse"},
+        )
+        for code in (400, 401, 403):
+            self.assertEqual(_ref_schema(price["responses"], code), ERROR_REF, code)
+
+        stock = self._op("/api/v1/admin/products/bulk-stock/", "post")
+        self.assertEqual(_request_ref(stock), {"$ref": REF + "BulkStockRequest"})
+        self.assertEqual(set(self.schemas["BulkStockRequest"]["required"]), {"items"})
+        self.assertEqual(
+            self.schemas["BulkStockRequest"]["properties"]["items"]["items"],
+            {"$ref": REF + "BulkStockItem"},
+        )
+        self.assertEqual(
+            set(self.schemas["BulkStockItem"]["required"]),
+            {"product_id", "delta", "reason"},
+        )
+        self.assertEqual(
+            self.schemas["BulkStockItem"]["properties"]["reason"],
+            {"$ref": REF + "ReasonEnum"},
+        )
+        self.assertEqual(
+            self.schemas["BulkStockItem"]["properties"]["note"]["maxLength"], 200
+        )
+        self.assertEqual(
+            _ref_schema(stock["responses"], 201),
+            {"$ref": REF + "BulkStockResponse"},
+        )
+        for code in (400, 401, 403):
+            self.assertEqual(_ref_schema(stock["responses"], code), ERROR_REF, code)
+        self.assertEqual(
+            set(self.schemas["BulkStockAdjusted"]["required"]),
+            {
+                "product_id",
+                "variant_id",
+                "movement_id",
+                "delta",
+                "stock_after",
+                "reason",
+                "note",
+            },
+        )
 
     def test_only_legitimate_bare_responses_have_no_body(self):
         # Every other operation now describes its body. The exceptions are

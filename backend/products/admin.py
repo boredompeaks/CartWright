@@ -27,6 +27,10 @@ INLINE_STOCK_REASON = StockMovement.Reason.CORRECTION
 INLINE_STOCK_NOTE = "changelist inline stock edit"
 
 
+class _BulkAdjustRollback(Exception):
+    """One failed item aborts the whole admin batch adjustment."""
+
+
 class AdjustStockForm(forms.Form):
     delta = forms.IntegerField(
         label="Change in stock",
@@ -226,26 +230,44 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 delta = form.cleaned_data["delta"]
                 reason = form.cleaned_data["reason"]
                 note = form.cleaned_data["note"]
-                adjusted, failed = [], []
-                for product in queryset:
-                    try:
-                        product.adjust_stock(request.user, delta, reason, note)
-                        adjusted.append(product)
-                    except ValueError as exc:
-                        failed.append(str(exc))
-                if adjusted:
-                    self.log_bulk_action(
+                adjusted = []
+                try:
+                    with transaction.atomic():
+                        # Advisory lock before any product row lock, then
+                        # products and variants ascending: the same lock order
+                        # the sale writer and catalogue writers hold.
+                        lock_catalogue_aggregates()
+                        products = list(queryset.select_for_update().order_by("id"))
+                        list(
+                            ProductVariant.objects.select_for_update()
+                            .filter(product_id__in=[product.pk for product in products])
+                            .order_by("id")
+                        )
+                        for product in products:
+                            try:
+                                product.adjust_stock(request.user, delta, reason, note)
+                            except ValueError as exc:
+                                raise _BulkAdjustRollback(str(exc)) from None
+                            adjusted.append(product)
+                        if adjusted:
+                            self.log_bulk_action(
+                                request,
+                                adjusted,
+                                f"Bulk action: stock adjusted ({delta:+d}).",
+                            )
+                except _BulkAdjustRollback as error:
+                    self.message_user(
                         request,
-                        adjusted,
-                        f"Bulk action: stock adjusted ({delta:+d}).",
+                        f"No stock was changed: {error}",
+                        messages.ERROR,
                     )
+                    return None
+                if adjusted:
                     self.message_user(
                         request,
                         f"Stock adjusted ({delta:+d}) for {len(adjusted)} product(s).",
                         messages.SUCCESS,
                     )
-                for message in failed:
-                    self.message_user(request, message, messages.ERROR)
                 return None
         else:
             form = AdjustStockForm(
