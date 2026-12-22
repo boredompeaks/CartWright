@@ -1,5 +1,6 @@
 # Image override for scripts/deploy_guard.sh, layered AFTER the base file
 # (and after compose.uat.yml where the guard runs on UAT).
+# Carries no env of its own: the app env is the base file's repo-root .env.
 #
 # Guard-only image override for scripts/deploy_guard.sh.
 #
