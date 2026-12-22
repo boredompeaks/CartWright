@@ -292,7 +292,11 @@ class Product(models.Model):
         # update), but on a variant product a disagreeing stale stock is
         # refused rather than silently overwritten.
         with transaction.atomic():
-            persisted = Product.objects.select_for_update().filter(pk=self.pk).first()
+            persisted = (
+                Product.objects.select_for_update(no_key=True)
+                .filter(pk=self.pk)
+                .first()
+            )
             self._guard_legacy_frozen(update_fields, persisted=persisted)
             if persisted is not None:
                 if update_fields is None:
@@ -358,9 +362,12 @@ class Product(models.Model):
         with transaction.atomic():
             # Locked re-reads: the instance snapshot is stale once payment
             # decrements under a lock, so guard and ledger see real values.
-            # Lock order product -> variants id ASC matches the sale writer.
-            locked = Product.objects.select_for_update().get(pk=self.pk)
-            variants = list(locked.variants.select_for_update().order_by("id"))
+            # Lock order product -> variants id ASC matches the sale writer;
+            # FOR NO KEY UPDATE admits concurrent FK KEY SHARE commits.
+            locked = Product.objects.select_for_update(no_key=True).get(pk=self.pk)
+            variants = list(
+                locked.variants.select_for_update(no_key=True).order_by("id")
+            )
             if variant is not None:
                 target = next((row for row in variants if row.pk == variant.pk), None)
                 if target is None:
@@ -794,7 +801,7 @@ class ProductVariant(models.Model):
             if source_id is not None:
                 lock_ids.add(source_id)
             list(
-                Product.objects.select_for_update()
+                Product.objects.select_for_update(no_key=True)
                 .filter(pk__in=lock_ids)
                 .order_by("id")
             )

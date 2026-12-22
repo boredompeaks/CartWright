@@ -1,13 +1,14 @@
 """Atomic admin bulk price/stock: hand-oracle API tests, admin batch pin, PG races."""
 
 import threading
+import time
 from datetime import timedelta
 from decimal import Decimal
 from unittest import mock
 
 from django.contrib.admin.models import LogEntry
 from django.contrib.auth.models import Group, User
-from django.db import close_old_connections, connection
+from django.db import OperationalError, close_old_connections, connection, transaction
 from django.test import TransactionTestCase, override_settings, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -18,7 +19,7 @@ from common.testing import ApiTestCase
 from orders.inventory import commit_order_sale
 from orders.models import Order, OrderItem
 from products import views as products_views
-from products.models import Product, ProductVariant, StockMovement
+from products.models import Product, ProductVariant, StockMovement, StockReservation
 
 TEST_PASSWORD = "S3cure-Passphrase!"
 BULK_PRICE_URL = "/api/v1/admin/products/bulk-price/"
@@ -130,33 +131,33 @@ class AdminBulkAdjustAtomicTests(ApiTestCase):
             self.assertEqual(movement.note, "ok")
 
     def test_ambiguous_variant_item_rolls_back_the_earlier_admin_adjustment(self):
-        older = _variant_product(
-            "admin-ambiguous-older",
+        earlier = _bare_product(
+            "admin-ambiguous-earlier", stock=10, name="Earlier Success"
+        )
+        later = _variant_product(
+            "admin-ambiguous-later",
             [{"name": "A", "sku": "amb-a", "price": Decimal("1.00"), "stock": 2}],
             name="Ambiguous Fail",
-        )
-        newer = _bare_product(
-            "admin-ambiguous-newer", stock=10, name="Ambiguous Success"
-        )
-        Product.objects.filter(pk=older.pk).update(
-            created_at=timezone.now() - timedelta(days=1)
         )
         # A second variant makes the product ambiguous for an implicit-variant
         # action (the admin action carries no variant selector).
         ProductVariant.objects.create(
-            product=older,
+            product=later,
             name="B",
             sku="amb-b",
             price=Decimal("1.00"),
             stock=1,
         )
-        res = self._post_action([newer, older], delta="1", reason="restock")
+        # Head iterates id ascending: `earlier` is adjusted before `later`
+        # refuses, so this only passes when the refusal rolls the earlier
+        # adjustment back. Base catches the ValueError and commits `earlier`.
+        res = self._post_action([earlier, later], delta="1", reason="restock")
         self.assertEqual(res.status_code, 200)
-        newer.refresh_from_db()
-        older.refresh_from_db()
-        self.assertEqual(newer.stock, 10)
-        self.assertEqual(older.variants.get(name="A").stock, 2)
-        self.assertEqual(older.variants.get(name="B").stock, 1)
+        earlier.refresh_from_db()
+        later.refresh_from_db()
+        self.assertEqual(earlier.stock, 10)
+        self.assertEqual(later.variants.get(name="A").stock, 2)
+        self.assertEqual(later.variants.get(name="B").stock, 1)
         self.assertEqual(StockMovement.objects.count(), 0)
 
 
@@ -355,6 +356,11 @@ class BulkPriceApiTests(ApiTestCase):
             ("not-list", {"items": "x"}, "items must be a non-empty list"),
             ("empty", {"items": []}, "items must be a non-empty list"),
             ("item-not-object", {"items": [1]}, "items[0] must be an object"),
+            (
+                "top-level-unexpected-field",
+                {"items": [{"product_id": self.legacy.id, "price": "1.00"}], "x": 1},
+                "body has unexpected fields: x",
+            ),
             (
                 "unexpected-field",
                 {"items": [{"product_id": self.legacy.id, "price": "1.00", "x": 1}]},
@@ -938,6 +944,11 @@ class BulkStockApiTests(ApiTestCase):
             ("empty", {"items": []}, "items must be a non-empty list"),
             ("item-not-object", {"items": [1]}, "items[0] must be an object"),
             (
+                "top-level-unexpected-field",
+                {"items": [base_item], "extra": 1},
+                "body has unexpected fields: extra",
+            ),
+            (
                 "unexpected-field",
                 {"items": [{**base_item, "extra": 1}]},
                 "items[0] has unexpected fields: extra",
@@ -1134,16 +1145,21 @@ class BulkLockOrderShapeTests(ApiTestCase):
         product_locks = [
             index
             for index, sql in enumerate(statements)
-            if "FOR UPDATE" in sql and "products_products" in sql
+            if "products_products" in sql
+            and ("FOR NO KEY UPDATE" in sql or "FOR UPDATE" in sql)
         ]
         variant_locks = [
             index
             for index, sql in enumerate(statements)
-            if "FOR UPDATE" in sql and "products_productvariant" in sql
+            if "products_productvariant" in sql
+            and ("FOR NO KEY UPDATE" in sql or "FOR UPDATE" in sql)
         ]
         self.assertTrue(advisory, "no catalogue advisory lock taken")
         self.assertTrue(product_locks, "no product row lock taken")
         self.assertTrue(variant_locks, "no variant row lock taken")
+        for index in product_locks + variant_locks:
+            self.assertIn("FOR NO KEY UPDATE", statements[index])
+            self.assertNotIn("FOR UPDATE", statements[index])
         self.assertLess(min(advisory), min(product_locks))
         # The first product lock is the ascending pre-lock; later product locks
         # inside adjust_stock are already-held row re-locks.
@@ -1196,10 +1212,14 @@ class BulkLockOrderShapeTests(ApiTestCase):
         product_locks = [
             index
             for index, sql in enumerate(statements)
-            if "FOR UPDATE" in sql and "products_products" in sql
+            if "products_products" in sql
+            and ("FOR NO KEY UPDATE" in sql or "FOR UPDATE" in sql)
         ]
         self.assertTrue(advisory, "no catalogue advisory lock taken")
         self.assertTrue(product_locks, "no product row lock taken")
+        for index in product_locks:
+            self.assertIn("FOR NO KEY UPDATE", statements[index])
+            self.assertNotIn("FOR UPDATE", statements[index])
         self.assertLess(min(advisory), min(product_locks))
         self.assertIn(
             'ORDER BY "products_products"."id" ASC',
@@ -1269,6 +1289,9 @@ class BulkAdminConcurrencyTests(TransactionTestCase):
             self.skipTest("row locks and advisory locks require PostgreSQL")
         self.invmgr = _role_user(ROLE_INVENTORY, "conc-inv")
         self.catmgr = _role_user(ROLE_CATALOGUE, "conc-cat")
+        User.objects.create_superuser(
+            "conc-admin", "conc-admin@example.com", TEST_PASSWORD
+        )
 
     def _threads(self, targets):
         barrier = threading.Barrier(len(targets))
@@ -1306,6 +1329,152 @@ class BulkAdminConcurrencyTests(TransactionTestCase):
 
     def _api_post(self, user_id, url, items):
         return self._api_post_body(user_id, url, {"items": items})
+
+    def _admin_batch(self, first, second):
+        client = APIClient()
+        self.assertTrue(client.login(username="conc-admin", password=TEST_PASSWORD))
+        return client.post(
+            ADMIN_PRODUCT_URL,
+            {
+                "action": "adjust_stock",
+                "_selected_action": [str(first.pk), str(second.pk)],
+                "select_across": "0",
+                "apply": "1",
+                "delta": "5",
+                "reason": "restock",
+                "note": "conc",
+            },
+            follow=True,
+        )
+
+    def _wait_until_row_locked(self, product):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                with transaction.atomic():
+                    Product.objects.select_for_update(nowait=True).get(pk=product.pk)
+            except OperationalError:
+                return
+            time.sleep(0.01)
+        self.fail(f"product {product.pk} was never locked by the batch")
+
+    def _wait_for_blocked_product_locks(self, count):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT COUNT(*) FROM pg_locks "
+                    "WHERE NOT granted AND locktype = 'transactionid'"
+                )
+                if cursor.fetchone()[0] >= count:
+                    return
+            time.sleep(0.01)
+        self.fail(f"fewer than {count} writers blocked on product rows")
+
+    @staticmethod
+    def _long_lock_timeout():
+        with connection.cursor() as cursor:
+            cursor.execute("SET lock_timeout = '10s'")
+
+    def _wait_for_blocked_advisory(self):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT COUNT(*) FROM pg_locks "
+                    "WHERE NOT granted AND locktype = 'advisory'"
+                )
+                if cursor.fetchone()[0] >= 1:
+                    return
+            time.sleep(0.01)
+        self.fail("no writer blocked on the catalogue advisory lock")
+
+    def _run_while_batch_blocked(self, start_batch, while_locked):
+        """Run a batch that locks `first` then blocks on `second`'s row lock.
+
+        The returned ``while_locked(first, second)`` runs while the batch
+        transaction is open and holding the product row locks.
+        """
+        first = _bare_product("conc-first", stock=10, name="Conc First")
+        second = _bare_product("conc-second", stock=10, name="Conc Second")
+        self.assertLess(first.pk, second.pk)
+        q_locked = threading.Event()
+        release_q = threading.Event()
+        blocker_errors = {}
+        batch_outcome = {}
+
+        def hold_second():
+            close_old_connections()
+            try:
+                with transaction.atomic():
+                    Product.objects.select_for_update().get(pk=second.pk)
+                    q_locked.set()
+                    release_q.wait(timeout=30)
+            except Exception as exc:  # pragma: no cover - surfaced below
+                blocker_errors["error"] = exc
+            finally:
+                connection.close()
+
+        def run_batch():
+            close_old_connections()
+            try:
+                self._long_lock_timeout()
+                batch_outcome["response"] = start_batch(first, second)
+            except Exception as exc:  # pragma: no cover - surfaced below
+                batch_outcome["error"] = exc
+            finally:
+                connection.close()
+
+        blocker = threading.Thread(target=hold_second)
+        blocker.start()
+        try:
+            self.assertTrue(q_locked.wait(timeout=30), "blocker never locked second")
+            batch_thread = threading.Thread(target=run_batch)
+            batch_thread.start()
+            try:
+                self._wait_until_row_locked(first)
+                result = while_locked(first, second)
+            finally:
+                release_q.set()
+                batch_thread.join(timeout=30)
+                blocker.join(timeout=30)
+        finally:
+            release_q.set()
+            blocker.join(timeout=30)
+        self.assertFalse(batch_thread.is_alive(), "batch request hung")
+        self.assertFalse(blocker.is_alive(), "blocker thread hung")
+        self.assertEqual(blocker_errors, {})
+        self.assertNotIn("error", batch_outcome, batch_outcome.get("error"))
+        return first, second, result, batch_outcome["response"]
+
+    def _fk_insert_against(self, first, _second):
+        buyer = User.objects.create_user(
+            "conc-fk-buyer", "conc-fk-buyer@example.com", TEST_PASSWORD
+        )
+        order = Order.objects.create(
+            user=buyer,
+            full_name="Conc FK Buyer",
+            phone="9876543210",
+            address="1 Test Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            total_amount=Decimal("20.00"),
+        )
+        outcome = {}
+        try:
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute("SET LOCAL lock_timeout = '1000ms'")
+                StockReservation.objects.create(
+                    product=first,
+                    order=order,
+                    quantity=1,
+                    expires_at=timezone.now() + timedelta(minutes=5),
+                )
+        except Exception as exc:
+            outcome["error"] = exc
+        return outcome
 
     def test_two_bulk_stock_batches_in_opposite_order_do_not_deadlock(self):
         first = _bare_product("conc-stock-a", stock=10, name="Conc A")
@@ -1550,3 +1719,200 @@ class BulkAdminConcurrencyTests(TransactionTestCase):
         movement = StockMovement.objects.get()
         self.assertEqual(movement.delta, 2)
         self.assertEqual(movement.stock_after, 7)
+
+    def test_bulk_stock_key_share_commit_succeeds_while_batch_holds_rows(self):
+        def start_batch(first, second):
+            return self._api_post(
+                self.invmgr.id,
+                BULK_STOCK_URL,
+                [
+                    {"product_id": first.id, "delta": 5, "reason": "restock"},
+                    {"product_id": second.id, "delta": 1, "reason": "restock"},
+                ],
+            )
+
+        first, second, outcome, response = self._run_while_batch_blocked(
+            start_batch, self._fk_insert_against
+        )
+        self.assertNotIn("error", outcome, outcome.get("error"))
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(StockReservation.objects.filter(product=first).count(), 1)
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(first.stock, 15)
+        self.assertEqual(second.stock, 11)
+
+    def test_bulk_price_key_share_commit_succeeds_while_batch_holds_rows(self):
+        def start_batch(first, second):
+            return self._api_post(
+                self.catmgr.id,
+                BULK_PRICE_URL,
+                [
+                    {"product_id": first.id, "price": "8.00"},
+                    {"product_id": second.id, "price": "9.00"},
+                ],
+            )
+
+        first, second, outcome, response = self._run_while_batch_blocked(
+            start_batch, self._fk_insert_against
+        )
+        self.assertNotIn("error", outcome, outcome.get("error"))
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(StockReservation.objects.filter(product=first).count(), 1)
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(first.price, Decimal("8.00"))
+        self.assertEqual(second.price, Decimal("9.00"))
+
+    def test_admin_bulk_adjust_key_share_commit_succeeds_while_batch_holds_rows(
+        self,
+    ):
+        first, second, outcome, response = self._run_while_batch_blocked(
+            self._admin_batch, self._fk_insert_against
+        )
+        self.assertNotIn("error", outcome, outcome.get("error"))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(StockReservation.objects.filter(product=first).count(), 1)
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(first.stock, 15)
+        self.assertEqual(second.stock, 15)
+
+    def test_bulk_stock_excludes_concurrent_writer_without_lost_update(self):
+        def start_batch(first, second):
+            return self._api_post(
+                self.invmgr.id,
+                BULK_STOCK_URL,
+                [
+                    {"product_id": first.id, "delta": 5, "reason": "restock"},
+                    {"product_id": second.id, "delta": 1, "reason": "restock"},
+                ],
+            )
+
+        writer = {}
+
+        def start_writer(first, second):
+            def run_writer():
+                close_old_connections()
+                try:
+                    self._long_lock_timeout()
+                    writer["response"] = self._api_post_body(
+                        self.invmgr.id,
+                        SINGLE_ADJUST_URL,
+                        {"product_id": first.pk, "delta": -4, "reason": "damage"},
+                    )
+                except Exception as exc:  # pragma: no cover - surfaced below
+                    writer["error"] = exc
+                finally:
+                    connection.close()
+
+            writer["thread"] = threading.Thread(target=run_writer)
+            writer["thread"].start()
+            self._wait_for_blocked_product_locks(2)
+
+        first, second, _, response = self._run_while_batch_blocked(
+            start_batch, start_writer
+        )
+        writer["thread"].join(timeout=30)
+        self.assertFalse(writer["thread"].is_alive())
+        self.assertNotIn("error", writer, writer.get("error"))
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(writer["response"].status_code, 201, writer["response"].data)
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(first.stock, 11)
+        self.assertEqual(second.stock, 11)
+        movements = list(StockMovement.objects.order_by("id"))
+        self.assertEqual(sorted(movement.delta for movement in movements), [-4, 1, 5])
+        product_moves = [
+            movement for movement in movements if movement.product_id == first.pk
+        ]
+        self.assertEqual([movement.stock_after for movement in product_moves], [15, 11])
+
+    def test_admin_bulk_adjust_excludes_concurrent_writer_without_lost_update(self):
+        writer = {}
+
+        def start_writer(first, second):
+            def run_writer():
+                close_old_connections()
+                try:
+                    self._long_lock_timeout()
+                    writer["response"] = self._api_post_body(
+                        self.invmgr.id,
+                        SINGLE_ADJUST_URL,
+                        {"product_id": first.pk, "delta": -4, "reason": "damage"},
+                    )
+                except Exception as exc:  # pragma: no cover - surfaced below
+                    writer["error"] = exc
+                finally:
+                    connection.close()
+
+            writer["thread"] = threading.Thread(target=run_writer)
+            writer["thread"].start()
+            self._wait_for_blocked_product_locks(2)
+
+        first, second, _, response = self._run_while_batch_blocked(
+            self._admin_batch, start_writer
+        )
+        writer["thread"].join(timeout=30)
+        self.assertFalse(writer["thread"].is_alive())
+        self.assertNotIn("error", writer, writer.get("error"))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(writer["response"].status_code, 201, writer["response"].data)
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(first.stock, 11)
+        self.assertEqual(second.stock, 15)
+        movements = list(StockMovement.objects.order_by("id"))
+        product_moves = [
+            movement for movement in movements if movement.product_id == first.pk
+        ]
+        self.assertEqual([movement.delta for movement in product_moves], [5, -4])
+        self.assertEqual([movement.stock_after for movement in product_moves], [15, 11])
+
+    def test_bulk_price_batch_excludes_second_price_writer(self):
+        def start_batch(first, second):
+            return self._api_post(
+                self.catmgr.id,
+                BULK_PRICE_URL,
+                [
+                    {"product_id": first.id, "price": "8.00"},
+                    {"product_id": second.id, "price": "9.00"},
+                ],
+            )
+
+        writer = {}
+
+        def start_writer(first, second):
+            def run_writer():
+                close_old_connections()
+                try:
+                    self._long_lock_timeout()
+                    client = APIClient()
+                    client.force_authenticate(user=User.objects.get(pk=self.catmgr.id))
+                    writer["response"] = client.patch(
+                        f"/api/v1/store/products/{first.slug}/",
+                        {"price": "6.00"},
+                        format="json",
+                    )
+                except Exception as exc:  # pragma: no cover - surfaced below
+                    writer["error"] = exc
+                finally:
+                    connection.close()
+
+            writer["thread"] = threading.Thread(target=run_writer)
+            writer["thread"].start()
+            self._wait_for_blocked_advisory()
+
+        first, second, _, response = self._run_while_batch_blocked(
+            start_batch, start_writer
+        )
+        writer["thread"].join(timeout=30)
+        self.assertFalse(writer["thread"].is_alive())
+        self.assertNotIn("error", writer, writer.get("error"))
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(writer["response"].status_code, 200, writer["response"].data)
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(first.price, Decimal("6.00"))
+        self.assertEqual(second.price, Decimal("9.00"))

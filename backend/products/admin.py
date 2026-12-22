@@ -237,9 +237,11 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                         # products and variants ascending: the same lock order
                         # the sale writer and catalogue writers hold.
                         lock_catalogue_aggregates()
-                        products = list(queryset.select_for_update().order_by("id"))
+                        products = list(
+                            queryset.select_for_update(no_key=True).order_by("id")
+                        )
                         list(
-                            ProductVariant.objects.select_for_update()
+                            ProductVariant.objects.select_for_update(no_key=True)
                             .filter(product_id__in=[product.pk for product in products])
                             .order_by("id")
                         )

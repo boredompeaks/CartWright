@@ -794,6 +794,9 @@ def _positive_int(value):
 
 
 def _bulk_items(body):
+    unknown = sorted(set(body) - {"items"})
+    if unknown:
+        return None, f"body has unexpected fields: {', '.join(unknown)}"
     items = body.get("items")
     if not isinstance(items, list) or not items:
         return None, "items must be a non-empty list"
@@ -860,7 +863,7 @@ def bulk_price(request):
         lock_catalogue_aggregates()
         locked = {
             product.pk: product
-            for product in Product.objects.select_for_update()
+            for product in Product.objects.select_for_update(no_key=True)
             .filter(pk__in=sorted(seen))
             .order_by("id")
         }
@@ -999,7 +1002,7 @@ def bulk_stock(request):
         product_ids = sorted({row["product_id"] for row in parsed})
         products = {
             product.pk: product
-            for product in Product.objects.select_for_update()
+            for product in Product.objects.select_for_update(no_key=True)
             .filter(pk__in=product_ids)
             .order_by("id")
         }
@@ -1010,7 +1013,7 @@ def bulk_stock(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         variants = list(
-            ProductVariant.objects.select_for_update()
+            ProductVariant.objects.select_for_update(no_key=True)
             .filter(product_id__in=product_ids)
             .order_by("id")
         )
