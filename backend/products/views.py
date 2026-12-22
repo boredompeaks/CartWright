@@ -812,14 +812,6 @@ def _bulk_unknown_fields(item, index, allowed):
     return None
 
 
-def _first_error_message(errors):
-    for value in errors.values():
-        if isinstance(value, list) and value:
-            return str(value[0])
-        return str(value)
-    return "invalid"
-
-
 @extend_schema(
     request=BulkPriceRequestSerializer,
     responses={
@@ -888,10 +880,7 @@ def bulk_price(request):
             )
             if not serializer.is_valid():
                 return Response(
-                    {
-                        "error": f"items[{index}].price: "
-                        f"{_first_error_message(serializer.errors)}"
-                    },
+                    {"error": f"items[{index}].price: {serializer.errors['price'][0]}"},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             prepared.append(serializer)

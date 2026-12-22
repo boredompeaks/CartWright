@@ -253,7 +253,9 @@ class BulkPriceApiTests(ApiTestCase):
             ]
         )
         self.assertEqual(res.status_code, 400, res.data)
-        self.assertTrue(res.data["error"].startswith("items[1].price"), res.data)
+        self.assertEqual(
+            res.data["error"], "items[1].price: A valid number is required."
+        )
         self.legacy.refresh_from_db()
         self.assertEqual(self.legacy.price, Decimal("10.00"))
         self.sole_variant.refresh_from_db()
@@ -269,7 +271,11 @@ class BulkPriceApiTests(ApiTestCase):
             ]
         )
         self.assertEqual(res.status_code, 400, res.data)
-        self.assertIn("exactly one active variant", res.data["error"])
+        self.assertEqual(
+            res.data["error"],
+            "items[1].price: Price can only be set directly when the product has "
+            "exactly one active variant; set variant prices instead.",
+        )
         self.legacy.refresh_from_db()
         self.assertEqual(self.legacy.price, Decimal("10.00"))
         for variant in self.multi_variants:
@@ -288,7 +294,7 @@ class BulkPriceApiTests(ApiTestCase):
                     {"product_id": self.legacy.id, "price": "12.34"},
                     {"product_id": self.legacy.id, "price": "13.34"},
                 ],
-                "duplicates an earlier item",
+                "items[1].product_id duplicates an earlier item",
             ),
             (
                 "unknown",
@@ -303,7 +309,7 @@ class BulkPriceApiTests(ApiTestCase):
             with self.subTest(label=label):
                 res = self._post(items)
                 self.assertEqual(res.status_code, 400, res.data)
-                self.assertIn(expected, res.data["error"])
+                self.assertEqual(res.data["error"], expected)
         self.legacy.refresh_from_db()
         self.assertEqual(self.legacy.price, Decimal("10.00"))
         self.assertEqual(LogEntry.objects.count(), 0)
@@ -312,7 +318,7 @@ class BulkPriceApiTests(ApiTestCase):
         items = [{"product_id": self.legacy.id, "price": "12.34"}] * 101
         res = self._post(items)
         self.assertEqual(res.status_code, 400, res.data)
-        self.assertIn("at most 100", res.data["error"])
+        self.assertEqual(res.data["error"], "items must contain at most 100 entries")
         self.legacy.refresh_from_db()
         self.assertEqual(self.legacy.price, Decimal("10.00"))
 
@@ -352,44 +358,44 @@ class BulkPriceApiTests(ApiTestCase):
             (
                 "unexpected-field",
                 {"items": [{"product_id": self.legacy.id, "price": "1.00", "x": 1}]},
-                "unexpected fields: x",
+                "items[0] has unexpected fields: x",
             ),
             (
                 "product-id-bool",
                 {"items": [{"product_id": True, "price": "1.00"}]},
-                "product_id must be a positive integer",
+                "items[0].product_id must be a positive integer",
             ),
             (
                 "product-id-string",
                 {"items": [{"product_id": "1", "price": "1.00"}]},
-                "product_id must be a positive integer",
+                "items[0].product_id must be a positive integer",
             ),
             (
                 "product-id-zero",
                 {"items": [{"product_id": 0, "price": "1.00"}]},
-                "product_id must be a positive integer",
+                "items[0].product_id must be a positive integer",
             ),
             (
                 "price-missing",
                 {"items": [{"product_id": self.legacy.id}]},
-                "price is required",
+                "items[0].price is required",
             ),
             (
                 "price-null",
                 {"items": [{"product_id": self.legacy.id, "price": None}]},
-                "items[0].price",
+                "items[0].price: This field may not be null.",
             ),
             (
                 "price-too-many-decimals",
                 {"items": [{"product_id": self.legacy.id, "price": "1.234"}]},
-                "items[0].price",
+                "items[0].price: Ensure that there are no more than 2 decimal places.",
             ),
         ]
         for label, payload, expected in cases:
             with self.subTest(label=label):
                 res = self.client.post(self.URL, payload, format="json")
                 self.assertEqual(res.status_code, 400, res.data)
-                self.assertIn(expected, res.data["error"])
+                self.assertEqual(res.data["error"], expected)
         self.legacy.refresh_from_db()
         self.assertEqual(self.legacy.price, Decimal("10.00"))
         self.assertEqual(LogEntry.objects.count(), 0)
@@ -397,6 +403,7 @@ class BulkPriceApiTests(ApiTestCase):
     def test_non_object_body_is_400_like_empty_object(self):
         expected = self.client.post(self.URL, "{}", content_type="application/json")
         self.assertEqual(expected.status_code, 400, expected.data)
+        self.assertEqual(expected.data["error"], "items must be a non-empty list")
         for body in RAW_BODIES:
             with self.subTest(body=body):
                 res = self.client.post(self.URL, body, content_type="application/json")
@@ -606,8 +613,7 @@ class BulkStockApiTests(ApiTestCase):
             ]
         )
         self.assertEqual(res.status_code, 400, res.data)
-        self.assertIn("items[1]", res.data["error"])
-        self.assertIn("stock adjustment refused", res.data["error"])
+        self.assertEqual(res.data["error"], "items[1]: stock adjustment refused")
         self._assert_stock_state()
 
     def test_ambiguous_multi_variant_without_variant_id_is_400(self):
@@ -615,8 +621,10 @@ class BulkStockApiTests(ApiTestCase):
             [{"product_id": self.multi.id, "delta": 1, "reason": "restock"}]
         )
         self.assertEqual(res.status_code, 400, res.data)
-        self.assertIn("items[0]", res.data["error"])
-        self.assertIn("requires an explicit variant", res.data["error"])
+        self.assertEqual(
+            res.data["error"],
+            "items[0]: adjustment requires an explicit variant",
+        )
         self._assert_stock_state()
 
     def test_ambiguous_later_item_rolls_back_earlier_adjustment(self):
@@ -627,8 +635,10 @@ class BulkStockApiTests(ApiTestCase):
             ]
         )
         self.assertEqual(res.status_code, 400, res.data)
-        self.assertIn("items[1]", res.data["error"])
-        self.assertIn("requires an explicit variant", res.data["error"])
+        self.assertEqual(
+            res.data["error"],
+            "items[1]: adjustment requires an explicit variant",
+        )
         self._assert_stock_state()
 
     def test_foreign_or_unknown_variant_targets_are_400(self):
@@ -643,7 +653,7 @@ class BulkStockApiTests(ApiTestCase):
                         "reason": "restock",
                     }
                 ],
-                "Variant not found",
+                "items[0]: Variant not found",
             ),
             (
                 "unknown",
@@ -655,14 +665,14 @@ class BulkStockApiTests(ApiTestCase):
                         "reason": "restock",
                     }
                 ],
-                "Variant not found",
+                "items[0]: Variant not found",
             ),
         )
         for label, items, expected in cases:
             with self.subTest(label=label):
                 res = self._post(items)
                 self.assertEqual(res.status_code, 400, res.data)
-                self.assertIn(expected, res.data["error"])
+                self.assertEqual(res.data["error"], expected)
         self._assert_stock_state()
 
     def test_unknown_product_target_is_400_with_no_writes(self):
@@ -681,7 +691,7 @@ class BulkStockApiTests(ApiTestCase):
             ]
         )
         self.assertEqual(res.status_code, 400, res.data)
-        self.assertIn("Product not found: 999999", res.data["error"])
+        self.assertEqual(res.data["error"], "Product not found: 999999")
         self._assert_stock_state()
 
     def test_duplicate_targets_are_400_with_no_writes(self):
@@ -754,7 +764,9 @@ class BulkStockApiTests(ApiTestCase):
             with self.subTest(label=label):
                 res = self._post(items)
                 self.assertEqual(res.status_code, 400, res.data)
-                self.assertIn("duplicates an earlier target", res.data["error"])
+                self.assertEqual(
+                    res.data["error"], "items[1] duplicates an earlier target"
+                )
         self._assert_stock_state()
 
     def test_two_distinct_variants_of_one_product_are_allowed(self):
@@ -788,7 +800,7 @@ class BulkStockApiTests(ApiTestCase):
         ] * 101
         res = self._post(items)
         self.assertEqual(res.status_code, 400, res.data)
-        self.assertIn("at most 100", res.data["error"])
+        self.assertEqual(res.data["error"], "items must contain at most 100 entries")
         self._assert_stock_state()
 
     def test_batch_at_the_limit_is_accepted(self):
@@ -830,7 +842,9 @@ class BulkStockApiTests(ApiTestCase):
                     ]
                 )
                 self.assertEqual(bulk.status_code, 400, bulk.data)
-                self.assertIn("stock adjustment refused", bulk.data["error"])
+                self.assertEqual(
+                    bulk.data["error"], "items[0]: stock adjustment refused"
+                )
                 single = self.client.post(
                     SINGLE_ADJUST_URL,
                     {
@@ -891,7 +905,9 @@ class BulkStockApiTests(ApiTestCase):
                     ]
                 )
                 self.assertEqual(bulk.status_code, 400, bulk.data)
-                self.assertIn("stock adjustment refused", bulk.data["error"])
+                self.assertEqual(
+                    bulk.data["error"], "items[0]: stock adjustment refused"
+                )
                 single = self.client.post(
                     SINGLE_ADJUST_URL,
                     {
@@ -924,94 +940,97 @@ class BulkStockApiTests(ApiTestCase):
             (
                 "unexpected-field",
                 {"items": [{**base_item, "extra": 1}]},
-                "unexpected fields: extra",
+                "items[0] has unexpected fields: extra",
             ),
             (
                 "product-id-missing",
                 {"items": [{"delta": 1, "reason": "restock"}]},
-                "product_id must be a positive integer",
+                "items[0].product_id must be a positive integer",
             ),
             (
                 "product-id-zero",
                 {"items": [{**base_item, "product_id": 0}]},
-                "product_id must be a positive integer",
+                "items[0].product_id must be a positive integer",
             ),
             (
                 "product-id-bool",
                 {"items": [{**base_item, "product_id": True}]},
-                "product_id must be a positive integer",
+                "items[0].product_id must be a positive integer",
             ),
             (
                 "product-id-string",
                 {"items": [{**base_item, "product_id": "1"}]},
-                "product_id must be a positive integer",
+                "items[0].product_id must be a positive integer",
             ),
             (
                 "variant-id-zero",
                 {"items": [{**base_item, "variant_id": 0}]},
-                "variant_id must be a positive integer or null",
+                "items[0].variant_id must be a positive integer or null",
             ),
             (
                 "variant-id-bool",
                 {"items": [{**base_item, "variant_id": True}]},
-                "variant_id must be a positive integer or null",
+                "items[0].variant_id must be a positive integer or null",
             ),
             (
                 "delta-missing",
                 {"items": [{"product_id": self.legacy.id, "reason": "restock"}]},
-                "delta is required",
+                "items[0].delta is required",
             ),
             (
                 "delta-bool",
                 {"items": [{**base_item, "delta": True}]},
-                "delta must be an integer",
+                "items[0].delta must be an integer",
             ),
             (
                 "delta-string",
                 {"items": [{**base_item, "delta": "2"}]},
-                "delta must be an integer",
+                "items[0].delta must be an integer",
             ),
             (
                 "delta-float",
                 {"items": [{**base_item, "delta": 1.5}]},
-                "delta must be an integer",
+                "items[0].delta must be an integer",
             ),
             (
                 "reason-missing",
                 {"items": [{"product_id": self.legacy.id, "delta": 1}]},
-                "reason is required",
+                "items[0].reason is required",
             ),
             (
                 "reason-invalid",
                 {"items": [{**base_item, "reason": "smuggled"}]},
-                "reason must be one of",
+                "items[0].reason must be one of: sale, restock, correction, "
+                "damage, returned, other",
             ),
             (
                 "reason-non-string",
                 {"items": [{**base_item, "reason": ["restock"]}]},
-                "reason must be one of",
+                "items[0].reason must be one of: sale, restock, correction, "
+                "damage, returned, other",
             ),
             (
                 "note-non-string",
                 {"items": [{**base_item, "note": 5}]},
-                "note must be a string",
+                "items[0].note must be a string",
             ),
             (
                 "note-too-long",
                 {"items": [{**base_item, "note": "x" * 201}]},
-                "note must be at most 200 characters",
+                "items[0].note must be at most 200 characters",
             ),
         ]
         for label, payload, expected in cases:
             with self.subTest(label=label):
                 res = self.client.post(self.URL, payload, format="json")
                 self.assertEqual(res.status_code, 400, res.data)
-                self.assertIn(expected, res.data["error"])
+                self.assertEqual(res.data["error"], expected)
         self._assert_stock_state()
 
     def test_non_object_body_is_400_like_empty_object(self):
         expected = self.client.post(self.URL, "{}", content_type="application/json")
         self.assertEqual(expected.status_code, 400, expected.data)
+        self.assertEqual(expected.data["error"], "items must be a non-empty list")
         for body in RAW_BODIES:
             with self.subTest(body=body):
                 res = self.client.post(self.URL, body, content_type="application/json")
