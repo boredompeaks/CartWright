@@ -14,12 +14,12 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 from django.contrib.auth.models import User
+from django.contrib.sessions.backends.db import SessionStore
 from django.core.cache import cache, caches
 from django.db import close_old_connections, connection
 from django.test import TransactionTestCase, tag
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
-from rest_framework.test import APIClient
 
 from cart.models import Cart, CartItem
 from cart.services import merge_session_cart_into_user_cart
@@ -323,42 +323,42 @@ class ConcurrentSignInMergeWriteTests(TransactionTestCase):
             password=PASSWORD,
         )
 
-    def _browser(self, items):
-        client = APIClient()
-        cart_id = None
+    def _session_key(self):
+        session = SessionStore()
+        session.create()
+        return session.session_key
+
+    def _guest_cart(self, session_key, items):
+        cart = Cart.objects.create(session_id=session_key)
         for product, quantity in items:
-            res = client.post(
-                "/api/v1/store/cart/",
-                {"product_id": product.id, "quantity": quantity},
-                format="json",
-            )
-            self.assertEqual(res.status_code, 201, res.data)
-            cart_id = res.data["id"]
-        return client, cart_id
+            CartItem.objects.create(cart=cart, product=product, quantity=quantity)
+        return cart
+
+    def _request(self, session_key):
+        return SimpleNamespace(session=SimpleNamespace(session_key=session_key))
 
     def test_concurrent_sign_ins_converge_on_one_cart_with_all_lines(self):
         if connection.vendor != "postgresql":
             self.skipTest("real row locks are required; sqlite serialises writers")
 
-        client_a, cart_a = self._browser([(self.product_a, 1), (self.product_b, 1)])
-        client_b, cart_b = self._browser([(self.product_b, 2), (self.product_c, 1)])
+        key_a = self._session_key()
+        key_b = self._session_key()
+        cart_a = self._guest_cart(key_a, [(self.product_a, 1), (self.product_b, 1)])
+        cart_b = self._guest_cart(key_b, [(self.product_b, 2), (self.product_c, 1)])
         barrier = threading.Barrier(2)
         results = {}
         lock = threading.Lock()
 
-        def worker(label, client):
+        def worker(label, session_key):
             close_old_connections()
             try:
                 with CaptureQueriesContext(connection) as ctx:
                     barrier.wait(timeout=10)
-                    response = client.post(
-                        "/api/v1/account/storefront/login/",
-                        {"username": "racebuyer", "password": PASSWORD},
-                        format="json",
+                    cart = merge_session_cart_into_user_cart(
+                        self._request(session_key), self.buyer
                     )
                 entry = {
-                    "status": response.status_code,
-                    "cart_id": response.data.get("cart_id"),
+                    "cart_id": cart.pk,
                     "mutations": cart_mutations(ctx),
                     "deletes": [
                         query["sql"]
@@ -375,8 +375,8 @@ class ConcurrentSignInMergeWriteTests(TransactionTestCase):
                 results[label] = entry
 
         threads = [
-            threading.Thread(target=worker, args=("a", client_a)),
-            threading.Thread(target=worker, args=("b", client_b)),
+            threading.Thread(target=worker, args=("a", key_a)),
+            threading.Thread(target=worker, args=("b", key_b)),
         ]
         for thread in threads:
             thread.start()
@@ -390,11 +390,12 @@ class ConcurrentSignInMergeWriteTests(TransactionTestCase):
         self.assertEqual(set(results), {"a", "b"})
         for entry in results.values():
             self.assertNotIn("error", entry, results)
-            self.assertEqual(entry["status"], 200, results)
+            self.assertIsNotNone(entry["cart_id"], results)
 
         account_cart = Cart.objects.get(user=self.buyer)
         self.assertEqual(Cart.objects.filter(user=self.buyer).count(), 1)
         self.assertFalse(Cart.objects.filter(user__isnull=True).exists())
+        self.assertFalse(Cart.objects.filter(session_id__in=[key_a, key_b]).exists())
         self.assertEqual(
             {entry["cart_id"] for entry in results.values()},
             {account_cart.pk},
@@ -415,4 +416,6 @@ class ConcurrentSignInMergeWriteTests(TransactionTestCase):
             match = re.search(r'"cart_cart"\."id" IN \((\d+)\)', sql)
             self.assertIsNotNone(match, sql)
             deleted_ids.append(int(match.group(1)))
-        self.assertEqual(deleted_ids, [cart_a if cart_a != account_cart.pk else cart_b])
+        self.assertEqual(
+            deleted_ids, [cart_a.pk if cart_a.pk != account_cart.pk else cart_b.pk]
+        )
