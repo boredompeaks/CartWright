@@ -414,18 +414,14 @@ class ProductVariantAdmin(RoleAwareModelAdmin):
                     "Cannot delete the last variant of a product; "
                     "retire it (set active off) instead."
                 )
-        # Bulk delete bypasses ProductVariant.delete(), so the sellout
-        # re-arm runs here under the parent product locks (#241 gate).
+        # Bulk delete bypasses ProductVariant.delete(), so re-arm here.
         with transaction.atomic():
-            # The advisory lock is the catalogue aggregate-writer order and
-            # must precede every product row lock: the queryset delete below
-            # takes it anyway, and a concurrent catalogue edit takes it
-            # before Product.save()'s row lock, so locking rows first here
-            # is an ABBA deadlock (#355 P2).
+            # Before any product row lock: catalogue edits take the advisory
+            # lock first, so the reverse order here deadlocks.
             lock_catalogue_aggregates()
             locked = {
                 product.pk: product
-                for product in Product.objects.select_for_update()
+                for product in Product.objects.select_for_update(no_key=True)
                 .filter(pk__in=by_product)
                 .order_by("id")
             }

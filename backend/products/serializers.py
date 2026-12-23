@@ -425,31 +425,20 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         return ready, pending_new
 
     def _replace_variants(self, product, variants, *, opening=False):
-        """Replace the variant set. The legacy price/stock columns are NOT
-        refreshed (post-flip they are frozen; the replaced rows are the
-        authority), so no write-through cache remains.
+        """Replace the variant set.
 
-        An update whose aggregate stock moves lands one product-level
-        StockMovement (``variant`` NULL: the replacement churns variant
-        identities, and a movement must never point at a row about to be
-        deleted) with ``stock_after`` the new aggregate. A constant-total
-        redistribution instead lands one variant-keyed movement per
-        variant whose active contribution changed (#187-F4), so per-variant
-        sellable stock never moves silently; the capability gate in
-        ``validate`` already ran. Creation is the opening balance and
-        stays ledger-exempt.
+        An aggregate stock move lands one product-level StockMovement; a
+        constant-total redistribution lands one per variant whose active
+        contribution moved. Creation is the opening balance: ledger-exempt.
         """
-        # Lock the product row first (adjust_stock's product->variant
-        # order), then the existing variant rows (id order): the reconcile
-        # below writes absolute stocks for rows the payload names, and
-        # an unlocked read-modify-write could resurrect units a sale
-        # committed between the view's prefetch and this save. Omitted
-        # stocks resolve against these locked rows ("unchanged"). The
-        # product lock also serializes the variant-less legacy balance
-        # below, which no variant lock covers (#241 gate).
+        # Product before variants. Variant rows stay FOR UPDATE because the
+        # reconcile below may delete them; it also resolves omitted stocks
+        # against these locked rows.
         locked_product = None
         if not opening:
-            locked_product = Product.objects.select_for_update().get(pk=product.pk)
+            locked_product = Product.objects.select_for_update(no_key=True).get(
+                pk=product.pk
+            )
         existing = (
             list(product.variants.select_for_update().order_by("id"))
             if not opening
