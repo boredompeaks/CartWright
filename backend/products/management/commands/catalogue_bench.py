@@ -11,9 +11,13 @@ empty)::
 
 Each line reports the request's SQL query count plus the variant rows its
 PostgreSQL plan actually reads (all scan nodes, and the seq-scan subset).
+``--search`` adds ``search_case`` lines: the median execution time and
+product-table scan nodes of each search shape, with ``--plans`` the full plans.
 ``products/test_catalogue_bench.py`` runs this in CI and pins the result.
 """
 
+import hashlib
+import statistics
 from decimal import Decimal
 
 from django.core.management.base import BaseCommand, CommandError
@@ -32,9 +36,47 @@ from django.db.models import (
 from django.test.utils import CaptureQueriesContext
 
 from products.models import Product, ProductVariant
-from products.views import _apply_search, _catalogue_queryset
+from products.views import (
+    _apply_search,
+    _catalogue_queryset,
+    _facets_for,
+    _order_by_relevance,
+)
 
 PAGE_SIZE = 20
+EXPLAIN_RUNS = 5
+ADJECTIVES = ("Silver", "Velvet", "Golden", "Quiet", "Wild", "Midnight", "Coastal")
+NOUNS = ("Harbor", "Meadow", "Temple", "Orchard", "Voyage", "Lantern", "Canyon")
+NOTES = (
+    "rose",
+    "oud",
+    "saffron",
+    "jasmine",
+    "musk",
+    "amber",
+    "vanilla",
+    "cedar",
+    "bergamot",
+    "neroli",
+    "patchouli",
+    "sandalwood",
+    "iris",
+    "lavender",
+    "leather",
+    "tobacco",
+    "citrus",
+    "pepper",
+)
+RARE_EVERY = 1000
+SEARCH_CASES = (
+    ("selective", "ambrette"),
+    ("common", "rose"),
+    ("sku", None),
+    ("typo", "ambrete"),
+    ("no_match", "zzqxv"),
+    ("two_chars", "ro"),
+    ("one_char", "q"),
+)
 CATEGORIES = ("Floral", "Oriental", "Woody", "Fresh", "Gourmand")
 
 
@@ -76,12 +118,48 @@ def _explain(sql, params):
         return [row[0] for row in cursor.fetchall()]
 
 
+def _bench_sku(product_id, slot):
+    return hashlib.sha256(f"{product_id}-{slot}".encode()).hexdigest()[:12].upper()
+
+
+def _bench_description(index):
+    notes = [NOTES[(index * step + step) % len(NOTES)] for step in (1, 5, 7)]
+    if index % RARE_EVERY == 0:
+        notes.append("ambrette")
+    return f"A fragrance with {', '.join(notes)} notes."
+
+
+def _execution_ms(lines):
+    return float(lines[-1].split("Execution Time:")[1].split()[0])
+
+
+def _product_scans(lines):
+    return sorted(
+        {
+            line.split("->")[-1].split("  (")[0].strip()
+            for line in lines
+            if "Scan" in line
+            and ("products_product" in line or "products_variant" in line)
+        }
+    )
+
+
+def _bench_sku_in_db():
+    return (
+        ProductVariant.objects.filter(is_active=True)
+        .order_by("id")
+        .values_list("sku", flat=True)[ProductVariant.objects.count() // 3]
+    )
+
+
 class Command(BaseCommand):
     help = "Report catalogue query count and variant rows read, legacy vs current."
 
     def add_arguments(self, parser):
         parser.add_argument("--products", type=int, default=10000)
         parser.add_argument("--variants-per-product", type=int, default=2)
+        parser.add_argument("--search", action="store_true")
+        parser.add_argument("--plans", action="store_true")
 
     def handle(self, *args, **options):
         if connection.vendor != "postgresql":
@@ -100,6 +178,34 @@ class Command(BaseCommand):
                 self._measure(
                     shape, request_kind, filtered.order_by("-created_at", "-id")
                 )
+        if options["search"]:
+            for case, term in SEARCH_CASES:
+                self._measure_search(case, term or _bench_sku_in_db(), options["plans"])
+
+    def _measure_search(self, case, term, show_plans):
+        filtered = _apply_search(_catalogue_queryset(), term)
+        with CaptureQueriesContext(connection) as page_queries:
+            paginator = Paginator(_order_by_relevance(filtered, term), PAGE_SIZE)
+            list(paginator.get_page(1).object_list)
+        with CaptureQueriesContext(connection) as facet_queries:
+            _facets_for(filtered)
+        for part, captured in (("page", page_queries), ("facets", facet_queries)):
+            total = 0.0
+            scans = set()
+            plans = []
+            for query in captured.captured_queries:
+                runs = [_explain(query["sql"], None) for _ in range(EXPLAIN_RUNS)]
+                total += statistics.median(_execution_ms(run) for run in runs)
+                scans.update(_product_scans(runs[-1]))
+                plans.append(runs[-1])
+            self.stdout.write(
+                f"search_case {case} term={term!r} part={part} "
+                f"count={paginator.count} queries={len(captured)} "
+                f"ms={total:.2f} scans={sorted(scans)}"
+            )
+            if show_plans:
+                for plan in plans:
+                    self.stdout.write("\n".join(plan))
 
     def _seed(self, products, variants_per_product):
         if Product.objects.exists():
@@ -111,11 +217,12 @@ class Command(BaseCommand):
             Product.objects.bulk_create(
                 [
                     Product(
-                        name=f"Bench Product {index}",
-                        slug=f"bench-product-{index}",
-                        description=(
-                            "A fragrance with rose and oud notes for the bench."
+                        name=(
+                            f"{ADJECTIVES[index % len(ADJECTIVES)]} "
+                            f"{NOUNS[(index // 7) % len(NOUNS)]} {index}"
                         ),
+                        slug=f"bench-product-{index}",
+                        description=_bench_description(index),
                         price=Decimal("999.00"),
                         size=50 + (index % 5) * 10,
                         stock=0,
@@ -134,7 +241,7 @@ class Command(BaseCommand):
                     ProductVariant(
                         product_id=product_id,
                         name=f"{slot + 1}00ml",
-                        sku=f"bench-{product_id}-{slot}",
+                        sku=_bench_sku(product_id, slot),
                         price=Decimal("100.00")
                         + Decimal((product_id * 7 + slot) % 500),
                         stock=(product_id + slot) % 9,

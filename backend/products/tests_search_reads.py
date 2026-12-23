@@ -1,0 +1,173 @@
+"""Catalogue search: the result set, its wildcard handling and its plan."""
+
+import unittest
+from decimal import Decimal
+
+from django.db import connection
+from django.db.models import Exists, OuterRef, Q
+from django.test import tag
+
+from common.testing import ApiTestCase
+from products.models import Product, ProductVariant
+from products.views import _apply_search, _catalogue_queryset, _facets_for
+
+IS_PG = connection.vendor == "postgresql"
+PG_ONLY = unittest.skipUnless(IS_PG, "EXPLAIN index proof (PostgreSQL only)")
+
+
+def _or_predicate(queryset, search):
+    """The single-OR ``icontains`` form, frozen as the equivalence reference."""
+    sku = Q(sku__icontains=search)
+    match = (
+        Q(name__icontains=search)
+        | Q(description__icontains=search)
+        | Q(category__icontains=search)
+    )
+    if IS_PG:
+        sku |= Q(sku__trigram_similar=search)
+        match |= (
+            Q(name__trigram_similar=search)
+            | Q(description__trigram_word_similar=search)
+            | Q(category__trigram_similar=search)
+        )
+    variants = ProductVariant.objects.filter(product=OuterRef("pk"), is_active=True)
+    return queryset.filter(match | Exists(variants.filter(sku)))
+
+
+@tag("products")
+class CatalogueSearchMatchTests(ApiTestCase):
+    def setUp(self):
+        rows = (
+            ("percent", "Pure 100% Oil", "Plain."),
+            ("hundred", "Pure 1000 Oil", "Plain."),
+            ("underscore", "Lot a_b", "Plain."),
+            ("letter", "Lot axb", "Plain."),
+            ("backslash", "Path c\\d", "Plain."),
+            ("accent", "ÉCLAT Noir", "Plain."),
+            ("body", "Quartz", "Hints of VETIVER."),
+        )
+        self.ids = {
+            key: self.make_product(name=name, description=text, category="Woody").pk
+            for key, name, text in rows
+        }
+        for key, sku, active in (
+            ("body", "ZX-LIVE-1", True),
+            ("body", "ZX-LIVE-2", True),
+            ("letter", "ZX-GONE-9", False),
+        ):
+            self.make_variant(
+                product=Product.objects.get(pk=self.ids[key]),
+                name=sku,
+                sku=sku,
+                price="10.00",
+                is_active=active,
+            )
+
+    def _found(self, search):
+        queryset = _apply_search(_catalogue_queryset(), search)
+        return list(queryset.order_by("pk").values_list("pk", flat=True))
+
+    def _expect(self, *keys):
+        return sorted(self.ids[key] for key in keys)
+
+    def test_wildcards_in_the_term_are_literal(self):
+        for term, keys in (
+            ("0%", ("percent",)),
+            ("a_b", ("underscore",)),
+            ("c\\d", ("backslash",)),
+            ("%", ("percent",)),
+            ("_", ("underscore",)),
+            ("\\", ("backslash",)),
+        ):
+            with self.subTest(term=term):
+                self.assertEqual(self._found(term), self._expect(*keys))
+
+    def test_case_insensitive_over_each_column_and_active_skus(self):
+        for term, keys in (
+            ("vetiver", ("body",)),
+            ("zx-live", ("body",)),
+            ("ZX-GONE-9", ()),
+            ("qqqqqq", ()),
+        ):
+            with self.subTest(term=term):
+                self.assertEqual(self._found(term), self._expect(*keys))
+
+    @PG_ONLY
+    def test_non_ascii_folding(self):
+        self.assertEqual(self._found("éclat"), self._expect("accent"))
+
+    def test_same_rows_as_the_single_or_predicate(self):
+        for term in (
+            "pure",
+            "PURE 100",
+            "lot",
+            "oil",
+            "o",
+            "zx",
+            "ZX-LIVE-2",
+            "ZX-GONE-9",
+            "woody",
+            "Wody",
+            "vetivr",
+            "Quarz",
+            "éclat",
+            "ÉCLAT",
+            "%",
+            "_",
+            "\\",
+            "plain.",
+            "nothing here",
+        ):
+            with self.subTest(term=term):
+                reference = _or_predicate(_catalogue_queryset(), term)
+                self.assertEqual(
+                    self._found(term),
+                    list(reference.order_by("pk").values_list("pk", flat=True)),
+                )
+
+    def test_facets_query_count(self):
+        queryset = _apply_search(_catalogue_queryset(), "pure")
+        with self.assertNumQueries(5):
+            facets = _facets_for(queryset)
+        self.assertEqual(facets["categories"], [{"value": "Woody", "count": 2}])
+
+
+@tag("products")
+@PG_ONLY
+class CatalogueSearchPlanTests(ApiTestCase):
+    def setUp(self):
+        products = Product.objects.bulk_create(
+            [
+                Product(
+                    name=f"Item {n}",
+                    slug=f"item-{n}",
+                    description="A long plain description of an ordinary item. " * 4,
+                    price=Decimal("10.00"),
+                    size=50,
+                    category="Woody",
+                )
+                for n in range(10000)
+            ],
+            batch_size=1000,
+        )
+        ProductVariant.objects.bulk_create(
+            [
+                ProductVariant(product=product, name="One", sku=f"{product.pk:012d}")
+                for product in products
+            ],
+            batch_size=1000,
+        )
+        with connection.cursor() as cursor:
+            # Fresh rows sit in the GIN pending list, which inflates index cost.
+            for column in ("name", "description", "category", "variant_sku"):
+                cursor.execute(
+                    f"SELECT gin_clean_pending_list('products_{column}_trgm_idx')"
+                )
+            cursor.execute("ANALYZE products_products")
+            cursor.execute("ANALYZE products_productvariant")
+
+    def test_selective_term_is_served_by_the_trigram_indexes(self):
+        plan = _apply_search(Product.objects.all(), "zzqxv").explain()
+        for column in ("name", "description", "category", "variant_sku"):
+            self.assertIn(f"products_{column}_trgm_idx", plan, plan)
+        self.assertNotIn("Seq Scan on products_", plan, plan)
