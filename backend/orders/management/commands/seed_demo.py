@@ -136,8 +136,8 @@ def _seed_staff_users(credentials):
 def _seed_products():
     """Create the three catalog rows the demo programs expect."""
     p_plenty = Product.objects.create(
-        name=f"{DEMO_TAG}Plenty Cartwright",
-        slug=f"{DEMO_TAG}plenty-cartwright",
+        name=f"{DEMO_TAG}Plenty Item",
+        slug=f"{DEMO_TAG}plenty-item",
         description="Demo product with ample stock.",
         price=Decimal("499.00"),
         size=100,
@@ -145,8 +145,8 @@ def _seed_products():
         category="demo",
     )
     p_last = Product.objects.create(
-        name=f"{DEMO_TAG}Last Unit Cartwright",
-        slug=f"{DEMO_TAG}last-unit-cartwright",
+        name=f"{DEMO_TAG}Last Unit Item",
+        slug=f"{DEMO_TAG}last-unit-item",
         description="Demo product with exactly one unit left.",
         price=Decimal("999.00"),
         size=50,
@@ -154,8 +154,8 @@ def _seed_products():
         category="demo",
     )
     p_low = Product.objects.create(
-        name=f"{DEMO_TAG}Low Stock Cartwright",
-        slug=f"{DEMO_TAG}low-stock-cartwright",
+        name=f"{DEMO_TAG}Low Stock Item",
+        slug=f"{DEMO_TAG}low-stock-item",
         description="Demo product with low stock.",
         price=Decimal("299.00"),
         size=30,

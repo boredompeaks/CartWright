@@ -88,28 +88,27 @@ export default async function HomePage() {
           aria-hidden="true"
           className="text-ghost pointer-events-none absolute -right-8 top-6 hidden select-none font-display text-[20rem] leading-none lg:block"
         >
-          A
+          {site.name.charAt(0)}
         </span>
         <div className="mx-auto max-w-6xl px-4 sm:px-6">
           <div className="flex min-h-[62svh] max-w-4xl flex-col justify-center py-16 md:py-24 lg:py-32">
             <p className="text-label uppercase text-bronze">
-              Eau de parfum · Small batches
+              New arrivals and favourites
             </p>
             <h1 className="mt-6 font-display text-display">
-              Cartwrights composed with{" "}
-              <em className="italic text-bronze">restraint</em>.
+              Chosen with{" "}
+              <em className="italic text-bronze">care</em>.
             </h1>
             <p className="mt-8 max-w-(--measure) text-body-lg text-ink-secondary">
-              {site.name} is a small cartwright house. Fewer materials, longer
-              macerations, no seasonal noise — fragrances built to be worn
-              often.
+              {site.name} keeps a small, considered range with clear prices and
+              secure checkout.
             </p>
             <div className="mt-8 flex flex-wrap items-center gap-6">
               <Link
                 href="/products"
                 className="inline-flex min-h-12 items-center bg-ink px-8 text-label-sm uppercase text-paper transition-colors hover:bg-bronze"
               >
-                Shop all fragrances
+                Shop all products
               </Link>
               <Link
                 href="/products?ordering=-created_at"
@@ -132,21 +131,20 @@ export default async function HomePage() {
         <div className="grid gap-6 border-t border-hairline pt-8 md:grid-cols-12 md:gap-8">
           <div className="md:col-span-5">
             <p className="text-label uppercase text-bronze">
-              The house position
+              Our approach
             </p>
             <h2 className="mt-4 font-display text-h1">
-              Built around a single idea, worked until it holds.
+              Fewer products, described plainly.
             </h2>
           </div>
           <div className="space-y-4 text-body text-ink-secondary md:col-span-7 md:pt-8">
             <p className="max-w-(--measure)">
-              Every fragrance is built around a single idea, worked until it
-              holds. We would rather release three cartwrights we stand behind
-              than thirty that fill a catalogue.
+              We would rather stock a few things we stand behind than fill a
+              catalogue.
             </p>
             <p className="max-w-(--measure)">
-              What you read on the page is what you get: the materials, the
-              concentration, the volume. Nothing is implied that we cannot
+              What you read on the page is what you get: the product, the size
+              and the price. Nothing is implied that we cannot
               show.
             </p>
           </div>

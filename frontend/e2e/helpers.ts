@@ -90,7 +90,7 @@ export async function apiLogin(
  * its authenticated state. `page.request` and the page share one jar, so
  * subsequent browser fetches ride the same session.
  *
- * The API origin MUST be same-site with the frontend origin (PLAN.md §1):
+ * The API origin MUST be same-site with the frontend origin:
  * run the storefront with NEXT_PUBLIC_API_BASE_URL=http://localhost:8000 or
  * Lax cookies will not cross the localhost ↔ 127.0.0.1 line.
  */

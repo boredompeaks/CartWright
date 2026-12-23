@@ -2,9 +2,7 @@ import Link from "next/link";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import AddToCartButton from "@/components/AddToCartButton";
-import OlfactoryPyramid from "@/components/OlfactoryPyramid";
 import ProductImage from "@/components/ProductImage";
-import ProtocolTrio from "@/components/ProtocolTrio";
 import RestockForm from "@/components/RestockForm";
 import StickyPurchaseBar from "@/components/StickyPurchaseBar";
 import { ApiError } from "@/lib/api";
@@ -12,10 +10,11 @@ import { mediaUrl } from "@/lib/config";
 import { toJsonLdScriptContent } from "@/lib/json-ld";
 import { cspNonce } from "@/lib/nonce";
 import { formatINR } from "@/lib/money";
-import { fetchProduct, toOlfactoryTiers } from "@/lib/products-api";
+import { fetchProduct } from "@/lib/products-api";
 import { getReturnWindow, shippingPolicy } from "@/lib/policies";
 import { site } from "@/lib/site";
 import { templateConfig } from "@/lib/template.config";
+import { sizeLine, sizeValue } from "@/lib/size";
 
 type Props = { params: Promise<{ slug: string }> };
 
@@ -29,7 +28,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     const product = await fetchProduct(slug);
     const image = mediaUrl(product.image);
     return {
-      title: `${product.name} — Eau de Parfum ${product.size} ml`,
+      title: `${product.name} — ${sizeLine(product.size)}`,
       description: product.description.slice(0, 155),
       alternates: { canonical: `/products/${product.slug}` },
       openGraph: {
@@ -63,10 +62,6 @@ export default async function ProductPage({ params }: Props) {
     !inStock && templateConfig.featureFlags.restockNotifications;
 
   const { days } = await getReturnWindow();
-
-  // Description is free text, never parsed into tiers; the pyramid renders
-  // only when the server publishes notes.
-  const pyramidTiers = toOlfactoryTiers(product.notes);
 
   const hasDescription = product.description.trim().length > 0;
 
@@ -181,18 +176,17 @@ export default async function ProductPage({ params }: Props) {
             {formatINR(product.price)}
           </p>
 
-          {/* One SKU per product, so the single real volume renders as the
-              selected option; no other size is fabricated. */}
+          {/* One SKU per product, so its one size renders as selected. */}
           <div className="mt-6">
             <p className="text-eyebrow uppercase text-ink-secondary">
-              Volume
+              Size
             </p>
             <div
               role="group"
-              aria-label="Volume"
+              aria-label="Size"
               className="mt-3 flex items-center justify-between border border-ink px-4 py-3.5"
             >
-              <span className="text-label text-ink">{product.size} ml</span>
+              <span className="text-label text-ink">{sizeValue(product.size)}</span>
             </div>
           </div>
 
@@ -236,8 +230,6 @@ export default async function ProductPage({ params }: Props) {
         </div>
       </div>
 
-      <OlfactoryPyramid tiers={pyramidTiers} />
-
       {/* Description prose plus the product's one real image, gated on the
           free-text field itself: with no description this renders nothing. */}
       {hasDescription && (
@@ -248,21 +240,18 @@ export default async function ProductPage({ params }: Props) {
           {/* The screen's formulation micro-label is mockup copy with no
               field behind it. */}
           <div className="lg:col-span-5">
-            <p className="text-eyebrow uppercase text-bronze">
-              Fragrance notes
-            </p>
             <h2
               id="pdp-philosophy-heading"
-              className="mt-4 font-display text-h2"
+              className="font-display text-h2"
             >
-              The Philosophy of the Scent
+              About this product
             </h2>
             <p className="mt-6 max-w-(--measure) text-body-lg text-ink-secondary">
               {product.description}
             </p>
           </div>
 
-          {/* Caption uses real name and volume; the screen's material caption
+          {/* Caption uses real name and size; the screen's material caption
               has no field behind it. */}
           <div className="lg:col-span-7">
             <div className="story-drift relative aspect-[4/3] overflow-hidden bg-hairline">
@@ -273,13 +262,11 @@ export default async function ProductPage({ params }: Props) {
               />
             </div>
             <p className="mt-4 text-small text-ink-secondary">
-              {product.name} · {product.size} ml
+              {product.name} · {sizeLine(product.size)}
             </p>
           </div>
         </section>
       )}
-
-      <ProtocolTrio />
 
       {/* The screen's integrity band and concierge CTA are not shipped: their
           claims are false here, and the real channels live on /contact. */}
@@ -303,7 +290,7 @@ function ProductLoadFailed({ slug }: { slug: string }) {
   return (
     <div className="mx-auto max-w-6xl px-4 py-16 text-center sm:px-6">
       <p className="font-display text-2xl tracking-tight">
-        We couldn&apos;t load this fragrance.
+        We couldn&apos;t load this product.
       </p>
       <p className="mx-auto mt-3 max-w-sm text-ink-secondary">
         The request failed. Retry, or come back in a moment.

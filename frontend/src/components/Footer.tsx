@@ -15,8 +15,7 @@ export default async function Footer() {
             {site.name}<span aria-hidden="true">™</span>
           </p>
           <p className="mt-2 max-w-xs text-sm leading-relaxed text-ink-secondary">
-            {site.tagline}. Fewer materials, longer macerations, no seasonal
-            noise.
+            {site.tagline}.
           </p>
           <p className="mt-6 text-xs uppercase tracking-[0.15em] text-ink-secondary">
             Get in touch

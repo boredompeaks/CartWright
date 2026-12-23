@@ -8,5 +8,4 @@
 /scripts/doc_metrics_baseline.json @boredompeaks
 /scripts/changelog_figures_baseline.json @boredompeaks
 /backend/docs/spec-contracts.md @boredompeaks
-/backend/docs/spec-run-state.md @boredompeaks
 /backend/docs/adr/0001-spec-contract-addendum.md @boredompeaks

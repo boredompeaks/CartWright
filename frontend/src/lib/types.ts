@@ -1,19 +1,3 @@
-/** One note in a pyramid tier, with optional provenance copy. */
-export type OlfactoryNote = {
-  name: string;
-  detail?: string;
-};
-
-/**
- * Optional by design: GET does not publish tiers yet, and the PDP must never
- * invent them from the free-text description.
- */
-export type ProductNotes = {
-  top?: OlfactoryNote[];
-  heart?: OlfactoryNote[];
-  base?: OlfactoryNote[];
-};
-
 export type Product = {
   id: number;
   name: string;
@@ -27,8 +11,6 @@ export type Product = {
   /** Relative /media/ path or null; resolve with mediaUrl(). */
   image: string | null;
   created_at: string;
-  /** Absent from the API today; drives the optional pyramid section. */
-  notes?: ProductNotes;
 };
 
 export type CartItem = {

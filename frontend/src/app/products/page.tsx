@@ -30,7 +30,7 @@ export async function generateMetadata({
   const narrowed = isFiltered(filters);
   const qs = filtersToParams(filters).toString();
   return {
-    title: narrowed ? "Search results" : "Shop all fragrances",
+    title: narrowed ? "Search results" : "Shop all products",
     description: site.description,
     // Faceted views are crawl-traps: canonical to /products, noindex when narrowed.
     alternates: {
@@ -48,7 +48,7 @@ export default async function ProductsPage({ searchParams }: Props) {
     <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6">
       <header>
         <p className="text-eyebrow uppercase text-bronze">Catalogue Raisonné</p>
-        <h1 className="mt-1 font-display text-display">All fragrances</h1>
+        <h1 className="mt-1 font-display text-display">All products</h1>
       </header>
 
       <FilterBar />
@@ -153,7 +153,7 @@ function LoadFailed({ filters }: { filters: ProductFilters }) {
   return (
     <div className="mt-16 py-16 text-center">
       <p className="font-display text-2xl tracking-tight">
-        We couldn&apos;t load the fragrances.
+        We couldn&apos;t load the products.
       </p>
       <p className="mx-auto mt-3 max-w-sm text-ink-secondary">
         The request failed. Retry, or come back in a moment.

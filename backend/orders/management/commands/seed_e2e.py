@@ -99,22 +99,22 @@ _LOCAL_DATABASE_HOSTS = frozenset({"localhost", "127.0.0.1"})
 
 TEST_PRODUCTS = (
     {
-        "slug": "marj",
-        "name": "Marj",
-        "description": "E2E test data only: floral reference product.",
+        "slug": "sample-item",
+        "name": "Sample Item",
+        "description": "E2E test data only: first reference product.",
         "price": Decimal("2499.00"),
         "size": 50,
         "stock": 50,
-        "category": "floral",
+        "category": "apparel",
     },
     {
-        "slug": "oud-noir",
-        "name": "Oud Noir",
-        "description": "E2E test data only: woody reference product.",
+        "slug": "sample-premium",
+        "name": "Sample Premium",
+        "description": "E2E test data only: second reference product.",
         "price": Decimal("4999.00"),
         "size": 100,
         "stock": 20,
-        "category": "woody",
+        "category": "home",
     },
 )
 
@@ -194,7 +194,7 @@ TEST_ORDERS = (
         "pincode": "400001",
         "shipping_method_code": "standard",
         "shipping_amount": Decimal("49.00"),
-        "item_slug": "marj",
+        "item_slug": "sample-item",
         "item_quantity": 1,
     },
     {
@@ -209,7 +209,7 @@ TEST_ORDERS = (
         "pincode": "411001",
         "shipping_method_code": "standard",
         "shipping_amount": Decimal("99.00"),
-        "item_slug": "oud-noir",
+        "item_slug": "sample-premium",
         "item_quantity": 1,
     },
     {
@@ -224,7 +224,7 @@ TEST_ORDERS = (
         "pincode": "110001",
         "shipping_method_code": "standard",
         "shipping_amount": Decimal("99.00"),
-        "item_slug": "marj",
+        "item_slug": "sample-item",
         "item_quantity": 2,
     },
 )
@@ -271,7 +271,7 @@ LIFECYCLE_ORDERS = (
         "pincode": "400001",
         "shipping_method_code": "standard",
         "shipping_amount": Decimal("49.00"),
-        "item_slug": "marj",
+        "item_slug": "sample-item",
         "item_quantity": 1,
     },
     {
@@ -286,7 +286,7 @@ LIFECYCLE_ORDERS = (
         "pincode": "411001",
         "shipping_method_code": "standard",
         "shipping_amount": Decimal("99.00"),
-        "item_slug": "oud-noir",
+        "item_slug": "sample-premium",
         "item_quantity": 1,
     },
     {
@@ -301,7 +301,7 @@ LIFECYCLE_ORDERS = (
         "pincode": "110001",
         "shipping_method_code": "standard",
         "shipping_amount": Decimal("99.00"),
-        "item_slug": "marj",
+        "item_slug": "sample-item",
         "item_quantity": 1,
     },
 )

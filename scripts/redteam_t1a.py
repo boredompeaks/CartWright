@@ -276,7 +276,7 @@ def phase_env(H: Http, F: Ledger, base):
             {"username": "demo-customer", "password": "demo-account"},
             {},
         ),
-        ("seeded-demo-slug", "GET", "/api/v1/store/products/demo-plenty-cartwright/",
+        ("seeded-demo-slug", "GET", "/api/v1/store/products/demo-plenty-item/",
          UNSET, {}),
         (
             "username-probe-existing",
@@ -547,7 +547,7 @@ def phase1(H: Http, F: Ledger, bare: Http):
 
 
 def phase2(F: Ledger, bare: Http):
-    adjust = {"sku_or_slug": "demo-plenty-cartwright", "delta": -99}
+    adjust = {"sku_or_slug": "demo-plenty-item", "delta": -99}
     a1 = bare.request(
         "/api/v1/store/products/inventory/adjustments/", "POST", adjust
     )

@@ -936,7 +936,7 @@ class SiteSettingsIdentityTests(ApiTestCase):
         self.assertEqual(data["support_phone"], "")
         self.assertEqual(data["whatsapp_number"], "")
         self.assertEqual(
-            data["whatsapp_message"], "Hi! I have a question about a fragrance."
+            data["whatsapp_message"], "Hi! I have a question about a product."
         )
         self.assertEqual(data["instagram_url"], "")
         self.assertEqual(data["return_window_days"], 30)

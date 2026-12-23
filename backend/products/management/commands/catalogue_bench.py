@@ -114,7 +114,7 @@ class Command(BaseCommand):
                         name=f"Bench Product {index}",
                         slug=f"bench-product-{index}",
                         description=(
-                            "A fragrance with rose and oud notes for the bench."
+                            "A rose and oak product for the bench."
                         ),
                         price=Decimal("999.00"),
                         size=50 + (index % 5) * 10,

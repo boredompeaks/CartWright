@@ -112,20 +112,20 @@ class SeedE2ETests(CredentialEnvMixin, TestCase):
         self.assertEqual(res.status_code, 200, res.content)
         self.assertIn("access", res.json())
 
-        marj = Product.objects.get(slug="marj")
-        self.assertEqual(marj.name, "Marj")
-        self.assertEqual(marj.price, Decimal("2499.00"))
-        self.assertEqual(marj.size, 50)
-        self.assertEqual(marj.stock, 50)
-        self.assertEqual(marj.category, "floral")
-        self.assertTrue(marj.is_active)
-        oud = Product.objects.get(slug="oud-noir")
-        self.assertEqual(oud.name, "Oud Noir")
-        self.assertEqual(oud.price, Decimal("4999.00"))
-        self.assertEqual(oud.size, 100)
-        self.assertEqual(oud.stock, 20)
-        self.assertEqual(oud.category, "woody")
-        self.assertTrue(oud.is_active)
+        sample = Product.objects.get(slug="sample-item")
+        self.assertEqual(sample.name, "Sample Item")
+        self.assertEqual(sample.price, Decimal("2499.00"))
+        self.assertEqual(sample.size, 50)
+        self.assertEqual(sample.stock, 50)
+        self.assertEqual(sample.category, "apparel")
+        self.assertTrue(sample.is_active)
+        premium = Product.objects.get(slug="sample-premium")
+        self.assertEqual(premium.name, "Sample Premium")
+        self.assertEqual(premium.price, Decimal("4999.00"))
+        self.assertEqual(premium.size, 100)
+        self.assertEqual(premium.stock, 20)
+        self.assertEqual(premium.category, "home")
+        self.assertTrue(premium.is_active)
 
         free_ship = Coupon.objects.get(code="FREESHIP")
         self.assertEqual(free_ship.discount_type, "free_shipping")
@@ -191,16 +191,16 @@ class SeedE2ETests(CredentialEnvMixin, TestCase):
         self.assertEqual(order_a.currency, "INR")
         self.assertEqual(order_a.payment_status, "captured")
         item = order_a.items.get()
-        self.assertEqual(item.product, marj)
+        self.assertEqual(item.product, sample)
         self.assertEqual(item.quantity, 1)
-        self.assertEqual(item.price, Decimal("2499.00"))
+        self.assertEqual(sample.price, Decimal("2499.00"))
         self.assertEqual(item.subtotal, Decimal("2499.00"))
 
         order_b = by_status["pending"]
         self.assertEqual(order_b.pincode, "411001")
         self.assertEqual(order_b.total_amount, Decimal("5098.00"))
         self.assertEqual(order_b.payment_status, "pending")
-        self.assertEqual(order_b.items.get().product, oud)
+        self.assertEqual(order_b.items.get().product, premium)
 
         order_c = by_status["delivered"]
         self.assertEqual(order_c.pincode, "110001")
@@ -322,7 +322,7 @@ class SeedE2ETests(CredentialEnvMixin, TestCase):
         counts = {
             "users": User.objects.filter(username="superadmin").count(),
             "customers": User.objects.filter(username="customer").count(),
-            "products": Product.objects.filter(slug__in=["marj", "oud-noir"]).count(),
+            "products": Product.objects.filter(slug__in=["sample-item", "sample-premium"]).count(),
             "coupons": Coupon.objects.filter(code__in=["FREESHIP", "SAVE10"]).count(),
             "providers": ShippingProvider.objects.filter(
                 code__in=["delhivery", "bluedart"]
@@ -464,7 +464,7 @@ class SeedE2ECleanupTests(CredentialEnvMixin, TestCase):
         self.assertFalse(User.objects.filter(username="superadmin").exists())
         self.assertFalse(User.objects.filter(username="customer").exists())
         self.assertEqual(TOTPDevice.objects.count(), 0)
-        self.assertFalse(Product.objects.filter(slug__in=["marj", "oud-noir"]).exists())
+        self.assertFalse(Product.objects.filter(slug__in=["sample-item", "sample-premium"]).exists())
         self.assertFalse(
             Coupon.objects.filter(code__in=["FREESHIP", "SAVE10"]).exists()
         )
@@ -639,7 +639,7 @@ class SeedE2ELifecycleTests(CredentialEnvMixin, TestCase):
                 ]
             ).exists()
         )
-        self.assertFalse(Product.objects.filter(slug="marj").exists())
+        self.assertFalse(Product.objects.filter(slug="sample-item").exists())
         # F5: cleanup removes only seed_e2e's TEST_PROVIDERS; the
         # migration-seeded india_post row (shipping/0007) is not its row.
         self.assertEqual(

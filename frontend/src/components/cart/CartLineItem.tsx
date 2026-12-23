@@ -12,6 +12,7 @@ import { formatINR } from "@/lib/money";
 import type { Cart, CartItem } from "@/lib/types";
 import ProductImage from "../ProductImage";
 import { useToast } from "../toast";
+import { sizeLine } from "@/lib/size";
 
 /**
  * View Transition for row removal. The UA's transition animation reads no
@@ -116,7 +117,7 @@ export default function CartLineItem({
       <div className="flex min-w-0 flex-1 flex-col">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            {/* The API exposes category (scent family), not concentration, so
+            {/* The API exposes category but no variant name, so
                 the variant line degrades to size and unit price. */}
             <Link
               href={`/products/${item.product.slug}`}
@@ -125,7 +126,7 @@ export default function CartLineItem({
               {item.product.name}
             </Link>
             <p className="mt-0.5 text-sm tabular-nums text-ink-secondary">
-              {item.product.size} ml · {formatINR(item.product.price)} each
+              {sizeLine(item.product.size)} · {formatINR(item.product.price)} each
             </p>
           </div>
           <p className="shrink-0 text-money tabular-nums">

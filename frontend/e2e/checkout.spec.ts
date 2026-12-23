@@ -21,7 +21,7 @@ import {
  *
  * 1. MONEY IS DERIVED, NEVER LITERAL. The WP0 specs assumed ~₹6–7k products
  *    (₹14,000/₹11,800 orders, a ₹1,200 coupon) that drifted from the seeded
- *    catalogue (marj = ₹2,000). Every expected figure is now computed from
+ *    catalogue (item = ₹2,000). Every expected figure is now computed from
  *    (a) the product the test itself fetches from the API and (b) the
  *    server's own coupon-preview / checkout responses — so seed drift can
  *    never stale the spec, while a UI that renders the wrong number still
@@ -69,7 +69,7 @@ async function trackPaymentCalls(page: Page): Promise<PaymentCall[]> {
 }
 
 async function addMarjToCart(page: Page) {
-  await page.goto("/products/marj");
+  await page.goto("/products/sample-item");
   await page.getByRole("button", { name: "Add to cart" }).click();
   await expect(page.getByText("Added to cart")).toBeVisible();
 }
@@ -274,7 +274,7 @@ async function payViaWallet(
 
 test.describe.serial("checkout → payment (payment legs gated on RAZORPAY_TEST=1, E2E-4)", () => {
   test("PII: saved checkout details prefill on return; forget removes them", async ({ page }) => {
-    const prod = await fetchProduct(page, "marj");
+    const prod = await fetchProduct(page, "sample-item");
 
     await loginCustomer(page);
     await addMarjToCart(page);
@@ -307,8 +307,8 @@ test.describe.serial("checkout → payment (payment legs gated on RAZORPAY_TEST=
   });
 
   test("pre-payment: coupon → login via ?next= → address → order creation (server money)", async ({ page }) => {
-    const prod = await fetchProduct(page, "marj");
-    // One flacon added below — the merchandise total is the catalogue price
+    const prod = await fetchProduct(page, "sample-item");
+    // One item added below — the merchandise total is the catalogue price
     // the test itself read, never a literal (E2E-4).
     const merchandise = Number(prod.price);
 
@@ -355,7 +355,7 @@ test.describe.serial("checkout → payment (payment legs gated on RAZORPAY_TEST=
     test.skip(!RAZORPAY_LIVE, RAZORPAY_SKIP_REASON);
 
     test("happy path: coupon → login → test-mode payment → confirmed", async ({ page }) => {
-      const prod = await fetchProduct(page, "marj");
+      const prod = await fetchProduct(page, "sample-item");
       const merchandise = Number(prod.price);
       const stockBefore = prod.stock;
 
@@ -393,7 +393,7 @@ test.describe.serial("checkout → payment (payment legs gated on RAZORPAY_TEST=
       expect(paid.coupon).toBe(E2ECHECK10);
 
       // Stock decremented exactly once; cart cleaned.
-      const prodAfter = await fetchProduct(page, "marj");
+      const prodAfter = await fetchProduct(page, "sample-item");
       expect(prodAfter.stock).toBe(stockBefore - 1);
       const cart = await (await page.request.get(`${API}/api/v1/store/cart/`)).json();
       expect(cart.items).toHaveLength(0);
@@ -450,7 +450,7 @@ test.describe.serial("checkout → payment (payment legs gated on RAZORPAY_TEST=
     });
 
     test("409 captured-but-unfulfillable → dead end, no retry path exists", async ({ page }) => {
-      const prod = await fetchProduct(page, "marj");
+      const prod = await fetchProduct(page, "sample-item");
       const originalStock = prod.stock;
 
       await loginCustomer(page);
@@ -469,11 +469,11 @@ test.describe.serial("checkout → payment (payment legs gated on RAZORPAY_TEST=
       // since SPEC-6-02 `stock` is read-only on REST product updates — this
       // PATCH is accepted but does not mutate stock — so the 409 cannot
       // trigger until the backend exposes an e2e-reachable inventory adjust
-      // (logged in BACKEND_REQUESTS.md). The test stays gated on
+      // through the public API. The test stays gated on
       // RAZORPAY_TEST=1 and fails loudly in a full run rather than faking a
       // green it cannot prove.
       const staff = await apiLogin(page, STAFF, "staff");
-      await page.request.patch(`${API}/api/v1/store/products/marj/`, {
+      await page.request.patch(`${API}/api/v1/store/products/sample-item/`, {
         headers: { Authorization: `Bearer ${staff.access}` },
         data: { stock: 0 },
       });
@@ -502,11 +502,11 @@ test.describe.serial("checkout → payment (payment legs gated on RAZORPAY_TEST=
       const latest = await fetchLatestOrder(page, access);
       expect(latest.id).toBe(created.id);
       expect(latest.status).toBe("pending");
-      const prodAfter = await fetchProduct(page, "marj");
+      const prodAfter = await fetchProduct(page, "sample-item");
       expect(prodAfter.stock).toBe(0);
 
       // Restore stock for cleanup (the test-mode capture is not undone — V-03).
-      await page.request.patch(`${API}/api/v1/store/products/marj/`, {
+      await page.request.patch(`${API}/api/v1/store/products/sample-item/`, {
         headers: { Authorization: `Bearer ${staff.access}` },
         data: { stock: originalStock },
       });

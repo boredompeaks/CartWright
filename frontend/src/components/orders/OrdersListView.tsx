@@ -71,7 +71,7 @@ export default function OrdersListView() {
           href="/products"
           className="mt-6 inline-block bg-ink px-6 py-3 text-sm text-paper transition-colors hover:bg-bronze"
         >
-          Shop fragrances
+          Shop products
         </Link>
       </div>
     );

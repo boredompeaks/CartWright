@@ -19,6 +19,7 @@ import ProductImage from "../ProductImage";
 import AddressForm from "./AddressForm";
 import CouponForm from "../cart/CouponForm";
 import PaymentLauncher from "./PaymentLauncher";
+import { sizeLine } from "@/lib/size";
 
 type Step = "details" | "review" | "pay";
 
@@ -221,7 +222,7 @@ export default function CheckoutView() {
           href="/products"
           className="mt-6 inline-block bg-ink px-6 py-3 text-sm text-paper transition-colors hover:bg-bronze"
         >
-          Shop fragrances
+          Shop products
         </Link>
       </div>
     );
@@ -645,7 +646,7 @@ export default function CheckoutView() {
                   {item.product.name}
                 </p>
                 <p className="text-small text-ink-secondary">
-                  {item.product.size} ml · Qty {item.quantity}
+                  {sizeLine(item.product.size)} · Qty {item.quantity}
                 </p>
               </div>
               <span className="text-money tabular-nums">

@@ -85,7 +85,7 @@ class RegisterSerializer(serializers.ModelSerializer):
 class MFATokenObtainPairSerializer(TokenObtainPairSerializer):
     """Login serializer with mandatory TOTP for the MFA population (SPEC-17-05).
 
-    BACKEND_REQUESTS.md defines no MFA contract, so the simpler
+    No separate MFA step is defined, so the simpler
     single-request shape is used and declared: the population
     :func:`common.permissions.requires_mfa` names (PRISTINE-13b: superusers,
     ``staff.manage`` holders, and every role holding a capability that moves

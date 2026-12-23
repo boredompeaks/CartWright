@@ -5,6 +5,7 @@ import Link from "next/link";
 import ProductImage from "@/components/ProductImage";
 import { formatINR } from "@/lib/money";
 import type { Product } from "@/lib/types";
+import { sizeLine, sizeValue } from "@/lib/size";
 
 /**
  * Server passes the newest products; slides, counter and bars all derive from
@@ -128,7 +129,7 @@ export default function HomeCarousel({ products }: { products: Product[] }) {
                 className="w-full shrink-0"
               >
                 <div className="grid grid-cols-1 border border-hairline bg-paper lg:grid-cols-12">
-                  {/* Flacon plate: the screen's 3/4 frame below lg, stretched
+                  {/* Image plate: the screen's 3/4 frame below lg, stretched
                       by the grid row at lg (code.html:231). Hairline plate,
                       never a shadow — and no priority hint: this sits under
                       the hero, so the hero keeps LCP (§10). */}
@@ -143,15 +144,12 @@ export default function HomeCarousel({ products }: { products: Product[] }) {
                     </span>
                   </div>
 
-                  {/* Olfactory & acquisition column. The screen shows an
-                      olfactory pyramid; there is no notes endpoint (§12-G8
-                      class), so the hairline block carries the two facts we
-                      DO hold: volume and availability. No invented notes. */}
+                  {/* Details and acquisition column. */}
                   <div className="flex flex-col justify-between gap-8 p-6 sm:p-8 lg:col-span-7 lg:p-16">
                     <div>
                       <div className="flex flex-wrap items-baseline justify-between gap-4">
                         <span className="text-eyebrow uppercase text-bronze">
-                          {product.category} · {product.size} ml
+                          {product.category} · {sizeLine(product.size)}
                         </span>
                         {/* §2.2.3 / DESIGN.md: the display price is the one
                             serif money moment — tabular so it cannot jitter. */}
@@ -167,10 +165,10 @@ export default function HomeCarousel({ products }: { products: Product[] }) {
                       </p>
                       <dl className="mt-6 grid grid-cols-12 gap-2 border-y border-hairline py-4">
                         <dt className="col-span-4 text-label-sm uppercase text-ink-secondary">
-                          Volume
+                          Size
                         </dt>
                         <dd className="col-span-8 text-small tabular-nums lining-nums">
-                          {product.size} ml
+                          {sizeValue(product.size)}
                         </dd>
                         <dt className="col-span-4 text-label-sm uppercase text-ink-secondary">
                           Availability
@@ -190,7 +188,7 @@ export default function HomeCarousel({ products }: { products: Product[] }) {
                         tabIndex={active ? undefined : -1}
                         className="inline-flex min-h-12 items-center bg-ink px-8 text-label-sm uppercase text-paper transition-colors duration-(--motion-state-dur) hover:bg-bronze"
                       >
-                        View flacon
+                        View product
                         <span className="sr-only">: {product.name}</span>
                       </Link>
                     </div>

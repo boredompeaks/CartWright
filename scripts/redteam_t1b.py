@@ -237,7 +237,7 @@ def phase_env(H: Http, F, base=None):
         (
             "seeded-demo-slug",
             "GET",
-            "/api/v1/store/products/demo-plenty-cartwright/",
+            "/api/v1/store/products/demo-plenty-item/",
             UNSET,
             {},
         ),
@@ -1619,7 +1619,7 @@ def phase9(H: Http, F, bare: Http):
         body={"guest_email": "s@example.com"},
     )
     triggers.append(f"checkout={checkout['status']}")
-    restock_path = "/api/v1/store/products/demo-plenty-cartwright/restock-notifications/"
+    restock_path = "/api/v1/store/products/demo-plenty-item/restock-notifications/"
     restock = matrix.request(
         restock_path, method="POST", body={"email": "guest@redteam.invalid"}
     )

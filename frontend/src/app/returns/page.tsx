@@ -53,7 +53,7 @@ export default async function ReturnsPage() {
           {days && (
             <div className="min-w-56">
               <dt className="text-eyebrow uppercase text-ink-secondary">
-                Return window (unopened bottles)
+                Return window (unopened items)
               </dt>
               <dd className="mt-1 font-display text-h3 text-ink">
                 {days} days from delivery

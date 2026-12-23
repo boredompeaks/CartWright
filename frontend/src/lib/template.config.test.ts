@@ -30,15 +30,15 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-describe("templateConfig defaults (Maison Aurel)", () => {
+describe("templateConfig defaults (neutral store)", () => {
   it("brand defaults match the shipped tenant", async () => {
     const { templateConfig } = await import("./template.config");
 
-    expect(templateConfig.brand.name).toBe("Maison Aurel");
+    expect(templateConfig.brand.name).toBe("Cartwright Store");
     expect(templateConfig.brand.tagline).toBe(
-      "Cartwrights composed with restraint",
+      "Chosen with care",
     );
-    expect(templateConfig.brand.description).toContain("Maison Aurel");
+    expect(templateConfig.brand.description).toContain("Browse our products");
     expect(templateConfig.brand.url).toBe("http://localhost:3000");
   });
 
@@ -49,7 +49,7 @@ describe("templateConfig defaults (Maison Aurel)", () => {
     expect(templateConfig.contact.supportPhone).toBe("");
     expect(templateConfig.contact.whatsappNumber).toBe("");
     expect(templateConfig.contact.whatsappMessage).toBe(
-      "Hi! I have a question about a fragrance.",
+      "Hi! I have a question about a product.",
     );
     expect(templateConfig.contact.instagramUrl).toBe("");
   });
@@ -183,7 +183,7 @@ describe("NEXT_PUBLIC_* overrides", () => {
     vi.stubEnv("NEXT_PUBLIC_SUPPORT_EMAIL", "");
     const { templateConfig } = await import("./template.config");
 
-    expect(templateConfig.brand.name).toBe("Maison Aurel");
+    expect(templateConfig.brand.name).toBe("Cartwright Store");
     expect(templateConfig.contact.supportEmail).toBe("biochem1981@gmail.com");
   });
 });

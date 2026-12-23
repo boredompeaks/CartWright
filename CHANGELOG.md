@@ -9,6 +9,8 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Changed
 
+- chore: the storefront copy, default brand and seed data no longer assume a perfume store; product sizes show with an optional `NEXT_PUBLIC_SIZE_UNIT`.
+
 - chore(api): the legacy `/api/...` mount is gone, so its `Deprecation`/`Sunset` headers and migration census log are removed with it; the already-emailed restock-unsubscribe alias and the refresh cookie's `/api/` path stay (#79).
 
 ## [0.1.0] - 2026-12-13

@@ -17,7 +17,7 @@ test("orders list and detail render; pending order shows resume panel", async ({
   // Fixture derived from the catalogue the test itself reads — no hardcoded
   // product id, name or price (E2E-4: seed drift used to stale the ₹
   // literals the WP0 spec hardcoded).
-  const prod = await fetchProduct(page, "marj");
+  const prod = await fetchProduct(page, "sample-item");
   const qty = 2;
   const merchandise = Number(prod.price) * qty;
 

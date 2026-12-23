@@ -50,11 +50,10 @@ export default async function ContactPage() {
         </p>
       </LegalSection>
 
-      <LegalSection title="The house">
+      <LegalSection title="About us">
         <p>
-          {site.name} is a small cartwright house selling eau de parfum across
-          India. Everything on this site is dispatched from our workshop —
-          if you want to know what&apos;s in a bottle before buying, ask.
+          {site.name} sells online across India. If you want to know more about
+          a product before buying, ask.
         </p>
       </LegalSection>
     </LegalShell>

@@ -40,10 +40,9 @@ backend/    Django project (this app)
   shipping/   methods, rates, shipments, shipping providers
   common/     audit events, notification outbox, money helpers
   ops/        health, dashboard, reconciliation commands
-  docs/       architecture, conventions, audit, runbooks, changelog
+  docs/       architecture, conventions, runbooks, changelog
   requirements.txt
-frontend/   Next.js 16 storefront (see frontend/PLAN.md)
-BACKEND_REQUESTS.md   cross-repo backend gaps logged by the frontend team
+frontend/   Next.js 16 storefront 
 ```
 
 ## API map
@@ -67,8 +66,6 @@ the `api/...` paths above remain as legacy aliases until the frontend cutover.
 - `docs/api-contract.md` — write-endpoint permission/idempotency semantics (not in the schema)
 - `docs/architecture.md` — system design and data flow
 - `docs/conventions.md` — coding standards for contributions
-- `docs/audit.md` — full technical audit with runtime verification results
 - `docs/vulnerabilities.md` — flagged security findings with severity
 - `docs/test-gaps.md` — missing unit/e2e coverage, flagged per endpoint
-- `docs/fix-plan.md` — phase-by-phase remediation plan
 - `docs/changes.md` — running changelog

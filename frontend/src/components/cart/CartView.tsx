@@ -126,7 +126,7 @@ export default function CartView() {
             href="/products"
             className="mt-8 inline-block bg-ink px-6 py-3 text-sm text-paper transition-colors hover:bg-bronze"
           >
-            Shop fragrances
+            Shop products
           </Link>
         </div>
       ) : (
@@ -187,8 +187,7 @@ export default function CartView() {
                         position, same primary-ink block, same target — the cart
                         still promises the door, not the outcome (CheckoutView
                         owns the redirect; it surfaces the backend's own refusal
-                        verbatim when an anonymous order is refused —
-                        BACKEND_REQUESTS P1, TIER1-GUEST-DEADEND). */}
+                        verbatim when an anonymous order is refused). */}
                     <Link
                       href="/checkout"
                       className="block bg-ink px-6 py-3 text-center text-sm text-paper transition-colors hover:bg-bronze"

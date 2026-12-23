@@ -63,7 +63,7 @@ class SiteSettings(models.Model):
     whatsapp_message = models.CharField(
         max_length=200,
         blank=True,
-        default="Hi! I have a question about a fragrance.",
+        default="Hi! I have a question about a product.",
         help_text="Pre-filled message for the WhatsApp deep link.",
     )
     instagram_url = models.URLField(blank=True, default="")

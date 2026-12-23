@@ -256,14 +256,14 @@ export default function FilterBar() {
       <div className="flex flex-wrap items-center gap-3 md:flex-nowrap">
         <div className="w-full min-w-0 md:w-80 lg:w-96">
           <label htmlFor="product-search" className="sr-only">
-            Search fragrances
+            Search products
           </label>
           <input
             id="product-search"
             type="search"
             value={term}
             onChange={(e) => setTerm(e.target.value)}
-            placeholder="Search formulations or notes…"
+            placeholder="Search products…"
             className={`${inputClass} w-full`}
           />
         </div>

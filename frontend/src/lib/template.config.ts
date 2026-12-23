@@ -51,12 +51,12 @@ export interface TemplateManifest {
 
 export const templateConfig = {
   brand: {
-    name: env("NEXT_PUBLIC_SITE_NAME") || "Maison Aurel",
+    name: env("NEXT_PUBLIC_SITE_NAME") || "Cartwright Store",
     tagline:
-      env("NEXT_PUBLIC_SITE_TAGLINE") || "Cartwrights composed with restraint",
+      env("NEXT_PUBLIC_SITE_TAGLINE") || "Chosen with care",
     description:
       env("NEXT_PUBLIC_SITE_DESCRIPTION") ||
-      "Maison Aurel is a small cartwright house. Explore eau de parfum, browse new arrivals, and order with secure checkout.",
+      "Browse our products, see new arrivals, and order with secure checkout.",
     url: env("NEXT_PUBLIC_SITE_URL") || "http://localhost:3000",
   },
 
@@ -66,7 +66,7 @@ export const templateConfig = {
     whatsappNumber: env("NEXT_PUBLIC_WHATSAPP_NUMBER"),
     whatsappMessage:
       env("NEXT_PUBLIC_WHATSAPP_MESSAGE") ||
-      "Hi! I have a question about a fragrance.",
+      "Hi! I have a question about a product.",
     instagramUrl: env("NEXT_PUBLIC_INSTAGRAM_URL"),
   },
 

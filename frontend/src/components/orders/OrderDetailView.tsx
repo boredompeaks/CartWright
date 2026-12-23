@@ -153,16 +153,14 @@ export default function OrderDetailView({
           <OrderJourney order={order} />
           <ShipmentTracking orderNumber={order.order_number} />
 
-          {/* Screen's "Items in Consignment" header rule; the count is the
-              real line quantity (P5), "flacons" the house vocabulary
-              (HomeCarousel "View flacon"). */}
+          {/* The count is the real line quantity. */}
           <section aria-labelledby="order-items-heading" className="mt-12">
             <div className="flex items-baseline justify-between border-b border-hairline pb-3">
               <h2 id="order-items-heading" className="text-eyebrow uppercase text-ink">
                 Items
               </h2>
               <span className="text-label-sm uppercase text-bronze">
-                {order.items.reduce((s, i) => s + i.quantity, 0)} flacons
+                {order.items.reduce((s, i) => s + i.quantity, 0)} items
               </span>
             </div>
             <ul className="divide-y divide-hairline">

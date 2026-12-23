@@ -33,7 +33,7 @@ export const pages: readonly PageEntry[] = [
   },
   {
     path: "/products",
-    title: "Shop all fragrances",
+    title: "Shop all products",
     description: site.description,
     indexable: true,
     navGroup: "shop",

@@ -109,7 +109,7 @@ describe("cart title band and step rail (U-W12-T7)", () => {
   it("keeps the designed empty state distinct from the error state", () => {
     // Empty and error panels must keep distinct copy and actions.
     expect(cartCode).toContain("Your cart is empty.");
-    expect(cartCode).toContain("Shop fragrances");
+    expect(cartCode).toContain("Shop products");
     expect(cartCode).toContain("We couldn&apos;t load your cart.");
     expect(cartCode).toContain("Try again");
   });

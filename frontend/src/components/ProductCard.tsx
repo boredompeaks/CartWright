@@ -2,6 +2,7 @@ import Link from "next/link";
 import { formatINR } from "@/lib/money";
 import type { Product } from "@/lib/types";
 import ProductImage from "./ProductImage";
+import { sizeLine } from "@/lib/size";
 
 /**
  * The API exposes only `size`, so the screen's lot/concentration slots are
@@ -45,10 +46,10 @@ export default function ProductCard({
           {formatINR(product.price)}
         </p>
       </div>
-      {/* Screen meta line: hairline rule, `{size} ml` in secondary ink;
-          §2.2.3 volumes are tabular too. */}
+      {/* Screen meta line: hairline rule, the size in secondary ink,
+          tabular. */}
       <p className="mt-2 border-t border-hairline pt-2 text-sm tabular-nums lining-nums text-ink-secondary">
-        {product.size} ml
+        {sizeLine(product.size)}
       </p>
     </Link>
   );

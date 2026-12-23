@@ -42,9 +42,9 @@ STAFF_USERNAMES = {
 }
 CUSTOMER_USERNAME = "demo-customer"
 PRODUCT_SLUGS = {
-    "demo-plenty-cartwright": 50,
-    "demo-last-unit-cartwright": 1,
-    "demo-low-stock-cartwright": 3,
+    "demo-plenty-item": 50,
+    "demo-last-unit-item": 1,
+    "demo-low-stock-item": 3,
 }
 COUPON_CODE = "DEMO-ONCE"
 
@@ -134,7 +134,7 @@ class SeedDemoTests(TestCase):
             )
         )
         self.assertEqual(OrderItem.objects.count(), 3)
-        plenty = Product.objects.get(slug="demo-plenty-cartwright")
+        plenty = Product.objects.get(slug="demo-plenty-item")
         self.assertTrue(
             all(
                 item.product == plenty
@@ -271,7 +271,7 @@ class SeedDemoCleanupTests(TestCase):
     def test_cleanup_removes_exactly_the_marked_set(self):
         foreign = self._make_foreign_rows()
         _run()
-        demo_product = Product.objects.get(slug="demo-plenty-cartwright")
+        demo_product = Product.objects.get(slug="demo-plenty-item")
         demo_movement = StockMovement.objects.create(
             product=demo_product,
             delta=-1,

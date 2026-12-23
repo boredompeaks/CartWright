@@ -17,11 +17,10 @@ deployment URL lives in code.
   API docs: the committed OpenAPI schema at `backend/docs/openapi.yaml`
   (staff-only live UI at `/api/v1/schema/swagger-ui/`); CI fails when the
   file no longer matches the generator output.
-- **`frontend/`** — Next.js 16 storefront deployed to Cloudflare. Start at
-  `frontend/PLAN.md` (route map, API surface, money rules).
+- **`frontend/`** — Next.js 16 storefront deployed to Cloudflare. Routes live
+  in `frontend/src/app/`.
 - **`backend/docs/`** — the documentation ledger set (see
   [Documentation gates & ledgers](#documentation-gates--ledgers)).
-- **`BACKEND_REQUESTS.md`** — cross-repo gaps the frontend team logged.
 
 > Deployment identifiers (container image, compose network, Cloudflare worker,
 > backup filenames, database users) still carry the historical project name
@@ -146,8 +145,7 @@ and wait for `/health/` → recreate worker and beat on the released image.
 The claim scan runs in CI (`backend-tests.yml`) and nightly over the whole
 corpus (`doc-claims-nightly.yml`); the figure gate runs in CI
 (`backend-tests.yml`). The ledgers live in `backend/docs/`:
-`spec-run-state.md` (status and certified-floor index), `run/` (per-section
-evidence files), `changes.md` (append-only changelog, one row per task) and
+`changes.md` (append-only changelog, one row per task) and
 `conventions.md` (the coding rules every change is held to).
 
 ## Branch model

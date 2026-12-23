@@ -11,8 +11,8 @@ from .models import (
     SiteSettings,
 )
 
-admin.site.site_header = "Maison Aurel — store admin"
-admin.site.site_title = "Maison Aurel admin"
+admin.site.site_header = "Cartwright store admin"
+admin.site.site_title = "Cartwright admin"
 admin.site.index_title = "Store operations"
 
 

@@ -21,18 +21,13 @@ const gridSkeletonSource = readFileSync(
   join(srcDir, "components/GridSkeleton.tsx"),
   "utf8",
 );
-const pyramidSource = readFileSync(
-  join(srcDir, "components/OlfactoryPyramid.tsx"),
-  "utf8",
-);
-const protocolSource = readFileSync(
-  join(srcDir, "components/ProtocolTrio.tsx"),
-  "utf8",
-);
-const productsApiSource = readFileSync(
-  join(srcDir, "lib/products-api.ts"),
-  "utf8",
-);
+
+/** Code-only scan: prose may name retired or future tokens. */
+function stripComments(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "");
+}
 
 /** Source contracts for the PDP redesign. */
 
@@ -113,7 +108,7 @@ describe("restock preservation (U-W4-F3, §5.2 item 4)", () => {
 describe("SEO metadata kept verbatim (§8.1)", () => {
   it("pins the title shape and the not-found fallback", () => {
     expect(pageSource).toContain(
-      "`${product.name} — Eau de Parfum ${product.size} ml`",
+      "`${product.name} — ${sizeLine(product.size)}`",
     );
     expect(pageSource).toContain('return { title: "Product not found" };');
     expect(pageSource).toContain("https://schema.org/InStock");
@@ -126,9 +121,9 @@ describe("designed states (§6)", () => {
     expect(pageSource).toContain(
       "error instanceof ApiError && error.status === 404",
     );
-    expect(pageSource).toContain("We couldn&apos;t load this fragrance.");
+    expect(pageSource).toContain("We couldn&apos;t load this product.");
     // One product's failure copy, not the listing's.
-    expect(pageSource).not.toContain("We couldn&apos;t load the fragrances.");
+    expect(pageSource).not.toContain("We couldn&apos;t load the products.");
   });
 
   it("holds the delivery line to published numbers only (P5 / G11)", () => {
@@ -195,54 +190,6 @@ describe("wave-6 P3 comment fixes (comment-prose, zero behaviour)", () => {
   });
 });
 
-/** Hero/purchase panel and olfactory pyramid pins. */
-
-/** Code-only scan: prose may name retired or future tokens. */
-function stripComments(source: string): string {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/^\s*\/\/.*$/gm, "");
-}
-
-describe("olfactory pyramid (U-W11-T6, §5.2 item 5 / §12-G10 honesty)", () => {
-  it("renders the section only when the server publishes structured notes", () => {
-    expect(pageSource).toContain("toOlfactoryTiers(product.notes)");
-    expect(pageSource).toContain("<OlfactoryPyramid");
-    // The component's own data guard: no tiers, no section.
-    expect(pyramidSource).toMatch(
-      /if \(tiers\.length === 0\) return null;/,
-    );
-  });
-
-  it("never typesets the free-text prose field into tiers", () => {
-    // Parsing prose into top/heart/base is the banned icon grid in disguise.
-    expect(stripComments(productsApiSource)).not.toMatch(/description/);
-    expect(stripComments(pyramidSource)).not.toMatch(/description/);
-    expect(pageSource).not.toMatch(/description\.(split|match|search)/);
-  });
-
-  it("toOlfactoryTiers is empty without data, one tier per populated level with it", async () => {
-    const { toOlfactoryTiers } = await import("./products-api");
-    expect(toOlfactoryTiers(undefined)).toEqual([]);
-    expect(toOlfactoryTiers({})).toEqual([]);
-    expect(toOlfactoryTiers({ top: [], heart: [], base: [] })).toEqual([]);
-    const tiers = toOlfactoryTiers({
-      top: [{ name: "Bitter Sicilian Neroli" }],
-      base: [{ name: "Baltic Amber", detail: "Pine resin tincture" }],
-    });
-    expect(tiers.map((tier) => tier.key)).toEqual(["top", "base"]);
-    expect(tiers[0]?.index).toBe("N° 01");
-    expect(tiers[0]?.notes[0]?.name).toBe("Bitter Sicilian Neroli");
-    expect(tiers[1]?.notes[0]?.detail).toBe("Pine resin tincture");
-  });
-
-  it("types the tiers from the product's optional notes field, not a guess", () => {
-    const typesSource = readFileSync(join(srcDir, "lib/types.ts"), "utf8");
-    expect(typesSource).toContain("notes?: ProductNotes");
-    expect(typesSource).toContain("export type ProductNotes");
-  });
-});
-
 describe("purchase panel (U-W11-T6 hero slice, design screen hero_flow)", () => {
   it("frames the purchase block in a hairline panel and keeps the sticky bar anchor", () => {
     expect(pageSource).toContain(
@@ -257,10 +204,10 @@ describe("purchase panel (U-W11-T6 hero slice, design screen hero_flow)", () => 
     expect(pageSource).toContain("id={PURCHASE_ANCHOR_ID}");
   });
 
-  it("renders the single real volume as the selected option, never a second SKU", () => {
-    expect(pageSource).toContain('aria-label="Volume"');
+  it("renders the single real size as the selected option, never a second SKU", () => {
+    expect(pageSource).toContain('aria-label="Size"');
     expect(pageSource).toContain("border border-ink px-4 py-3.5");
-    expect(pageSource).toContain("{product.size} ml");
+    expect(pageSource).toContain("{sizeValue(product.size)}");
     // One SKU per product: the screen's 100 ml sibling has no product row.
     expect(pageSource).not.toMatch(/100\s*ml/);
     expect(pageSource).not.toContain("€");
@@ -273,7 +220,7 @@ describe("purchase panel (U-W11-T6 hero slice, design screen hero_flow)", () => 
   });
 });
 
-/** Philosophy section, protocol trio and guarantee-band omission pins. */
+/** Description section and guarantee-band omission pins. */
 
 /** The philosophy `<section>` block, for scoped assertions. */
 function philosophyBlock(): string {
@@ -284,7 +231,7 @@ function philosophyBlock(): string {
   return block ?? "";
 }
 
-describe("philosophy section (U-W15-T18, screen 'The Philosophy of the Scent')", () => {
+describe("philosophy section (U-W15-T18, description section)", () => {
   it("renders only when the server publishes a non-empty description", () => {
     // The whole section sits behind `hasDescription`: with none, nothing
     // renders at all (no shell, border or empty heading).
@@ -292,7 +239,7 @@ describe("philosophy section (U-W15-T18, screen 'The Philosophy of the Scent')",
       /\{hasDescription && \(\s*<section\s+aria-labelledby="pdp-philosophy-heading"/,
     );
     expect(pageSource).toContain('id="pdp-philosophy-heading"');
-    expect(pageSource).toContain("The Philosophy of the Scent");
+    expect(pageSource).toContain("About this product");
   });
 
   it("typesets the product's own description field as prose, exactly once", () => {
@@ -307,45 +254,13 @@ describe("philosophy section (U-W15-T18, screen 'The Philosophy of the Scent')",
   });
 
   it("captions the figure with real product data, never the screen's material claims", () => {
-    expect(philosophyBlock()).toContain("{product.name} · {product.size} ml");
+    expect(philosophyBlock()).toContain("{product.name} · {sizeLine(product.size)}");
     expect(stripComments(pageSource)).not.toMatch(
       /Matières Premières|Fig\. 04|Grasse|Formulateur/,
     );
   });
 });
 
-describe("protocol trio (U-W15-T18, screen 'WEAR GUIDANCE & TECHNICAL PROTOCOLS')", () => {
-  it("ships the three cards, wired after the philosophy section", () => {
-    expect(pageSource).toContain("<ProtocolTrio");
-    const philosophyAt = pageSource.indexOf(
-      'aria-labelledby="pdp-philosophy-heading"',
-    );
-    const trioAt = pageSource.indexOf("<ProtocolTrio");
-    expect(philosophyAt).toBeGreaterThan(-1);
-    expect(trioAt).toBeGreaterThan(philosophyAt);
-  });
-
-  it("holds every body string to universal copy: no digits, no em-dash", () => {
-    // Product-specific numbers/places have no API field; a digit would be
-    // one smuggling back in.
-    const bodies = [...protocolSource.matchAll(/body: "([^"]+)"/g)].map(
-      (m) => m[1],
-    );
-    expect(bodies).toHaveLength(3);
-    for (const body of bodies) {
-      expect(body).not.toMatch(/\d/);
-      expect(body).not.toContain("—");
-    }
-    const titles = [...protocolSource.matchAll(/title: "([^"]+)"/g)].map(
-      (m) => m[1],
-    );
-    expect(titles).toEqual([
-      "Application",
-      "Longevity & Sillage",
-      "Maceration & Care",
-    ]);
-  });
-});
 
 describe("guarantee-band omission (U-W15-T18, P5 / spec §12.D removals)", () => {
   it("ships none of the screen's unsourced guarantee claims", () => {
