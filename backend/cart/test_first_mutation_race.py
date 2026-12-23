@@ -46,7 +46,9 @@ def browser_clients(count):
     return clients
 
 
+# pytest (mutmut) leaves admission control on, which sheds the second request.
 @tag("cart")
+@override_settings(ADMISSION_ENABLED=False)
 class ConcurrentFirstMutationTests(TransactionTestCase):
     """TransactionTestCase: both requests need real commits and row locks."""
 

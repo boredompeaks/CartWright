@@ -11,7 +11,7 @@ from unittest.mock import patch
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.db import connection
-from django.test import TransactionTestCase, tag
+from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -78,7 +78,9 @@ def _settle(thread, pids):
     raise AssertionError("second writer neither finished nor blocked")
 
 
+# pytest (mutmut) leaves admission control on, which sheds the second writer.
 @tag("cart")
+@override_settings(ADMISSION_ENABLED=False)
 @unittest.skipUnless(connection.vendor == "postgresql", "real row locks")
 class CartWriteRaceTests(TransactionTestCase):
     def setUp(self):
