@@ -258,6 +258,17 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
             effective(variant) for variant in variants if effective_active(variant)
         )
 
+    def _price_has_one_destination(self):
+        """The sole active variant, or the legacy column of a variant-less row."""
+        locked = self.context.get("locked_variants")
+        if locked is None:
+            return (
+                self.instance.variants.filter(is_active=True).count() == 1
+                or not self.instance.variants.exists()
+            )
+        rows = locked.get(self.instance.pk, [])
+        return not rows or sum(row.is_active for row in rows) == 1
+
     def validate(self, attrs):
         # task: T-20261206-001 — aggregate variant stock is the sellable
         # quantity, so changing it is an inventory adjustment, not a
@@ -266,19 +277,13 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         # checkout sellable stock, so any active per-name stock change
         # (add/remove/retire included) requires inventory.adjust.
         variants = attrs.get("variants")
-        # #187 F3: a submitted product-level price routes to the sole
-        # ACTIVE variant in update() (retired rows do not count; a
-        # variant-less product keeps the legacy column). When variant
-        # rows exist but the active count is not exactly one there is
-        # no unambiguous destination, so refuse here — before any
-        # write — instead of returning 200 with the price unchanged.
-        # A submitted ``variants`` set carries its own prices and wins.
+        # Refused before any write: with no single destination the price would
+        # be dropped behind a 200. Submitted ``variants`` carry their own.
         if (
             self.instance is not None
             and variants is None
             and "price" in attrs
-            and self.instance.variants.filter(is_active=True).count() != 1
-            and self.instance.variants.exists()
+            and not self._price_has_one_destination()
         ):
             raise serializers.ValidationError(
                 {

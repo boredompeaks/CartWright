@@ -193,6 +193,25 @@ class AuditEvent(models.Model):
         ``ValueError`` loudly. The detail is sanitized here so no caller can
         bypass the scrubber.
         """
+        fields = cls._fields_for(event_type, actor, order, detail, source)
+        event = cls.objects.create(**fields)
+        event._announce()
+        return event
+
+    @classmethod
+    def record_many(cls, event_type, details, actor=None, source=None):
+        """``record`` for many details of one event type, in one insert."""
+        events = [
+            cls(**cls._fields_for(event_type, actor, None, detail, source))
+            for detail in details
+        ]
+        # The default manager refuses bulk inserts to force them through here.
+        models.QuerySet(cls).bulk_create(events)
+        for event in events:
+            event._announce()
+
+    @classmethod
+    def _fields_for(cls, event_type, actor, order, detail, source):
         # The registry leaf derives from the event's prefix without importing
         # this module, so the lookup is safe at call time.
         category = category_for_event(event_type)
@@ -201,28 +220,29 @@ class AuditEvent(models.Model):
                 f"unknown audit event {event_type!r}: no registered category "
                 "and its prefix is not an AuditEvent.Category"
             )
-        event = cls.objects.create(
-            category=cls.Category(category),
-            event_type=event_type,
-            actor=actor if getattr(actor, "is_authenticated", False) else None,
-            order=order,
-            detail=clean_audit_payload(detail or {}),
-            source=source or cls.Source.SYSTEM,
-            request_id=current_request_id(),
-        )
+        return {
+            "category": cls.Category(category),
+            "event_type": event_type,
+            "actor": actor if getattr(actor, "is_authenticated", False) else None,
+            "order": order,
+            "detail": clean_audit_payload(detail or {}),
+            "source": source or cls.Source.SYSTEM,
+            "request_id": current_request_id(),
+        }
+
+    def _announce(self):
         # Emit after the insert with the stored identity, so a log reader has a
         # surface for the DB-only trail. Usernames are retained; email, phone,
         # address and full name are FORBIDDEN (docs/retention.md).
         audit_logger.info(
             "audit %s id=%s actor=%s order=%s request_id=%s detail=%s",
-            event.event_type,
-            event.pk,
-            event.actor.username if event.actor else None,
-            event.order_id,
-            event.request_id or NO_REQUEST_ID,
-            event.detail,
+            self.event_type,
+            self.pk,
+            self.actor.username if self.actor else None,
+            self.order_id,
+            self.request_id or NO_REQUEST_ID,
+            self.detail,
         )
-        return event
 
     def save(self, *args, **kwargs):
         if self.pk is not None:

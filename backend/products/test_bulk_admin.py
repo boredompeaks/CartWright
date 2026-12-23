@@ -14,6 +14,7 @@ from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
+from common.models import AuditEvent
 from common.roles import ROLE_ADMIN, ROLE_CATALOGUE, ROLE_INVENTORY
 from common.testing import ApiTestCase
 from orders.inventory import commit_order_sale
@@ -446,19 +447,17 @@ class BulkPriceApiTests(ApiTestCase):
                 self.assertEqual(res.status_code, 200, res.data)
 
     def test_mid_request_failure_rolls_back_earlier_product_update(self):
-        original = products_views._save_product_update
-        calls = {"count": 0}
+        original = products_views.log_api_mutations
+        events_before = AuditEvent.objects.count()
 
-        def fail_second(request, serializer):
-            calls["count"] += 1
-            if calls["count"] == 2:
-                raise RuntimeError("mid-batch failure")
-            return original(request, serializer)
+        def fail_after_writes(*args, **kwargs):
+            original(*args, **kwargs)
+            raise RuntimeError("mid-batch failure")
 
         self.client.raise_request_exception = False
         try:
             with mock.patch.object(
-                products_views, "_save_product_update", side_effect=fail_second
+                products_views, "log_api_mutations", side_effect=fail_after_writes
             ):
                 res = self._post(
                     [
@@ -474,6 +473,7 @@ class BulkPriceApiTests(ApiTestCase):
         self.assertEqual(self.legacy.price, Decimal("10.00"))
         self.assertEqual(self.sole_variant.price, Decimal("5.00"))
         self.assertEqual(LogEntry.objects.count(), 0)
+        self.assertEqual(AuditEvent.objects.count(), events_before)
         self.assertEqual(StockMovement.objects.count(), 0)
 
 

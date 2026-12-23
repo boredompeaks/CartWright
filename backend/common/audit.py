@@ -28,15 +28,8 @@ def log_mutation(request, obj, event_type, action, source, changes=()):
     ``source`` is required so no call site can mislabel the surface. Call inside
     the same transaction as the write, so trail and effect commit together.
     """
-    detail = {
-        "action": action,
-        "model": obj._meta.label_lower,
-        "object_id": str(obj.pk),
-        "object_repr": clean_audit_value(obj),
-    }
-    structured = field_changes(changes)
-    if structured:
-        detail["changes"] = structured
+    detail = _mutation_detail(obj, action, changes)
+    structured = detail.get("changes", [])
     event = AuditEvent.record(
         event_type,
         actor=request.user,
@@ -57,6 +50,39 @@ def log_mutation(request, obj, event_type, action, source, changes=()):
             ],
         )
     return event
+
+
+def _mutation_detail(obj, action, changes):
+    detail = {
+        "action": action,
+        "model": obj._meta.label_lower,
+        "object_id": str(obj.pk),
+        "object_repr": clean_audit_value(obj),
+    }
+    structured = field_changes(changes)
+    if structured:
+        detail["changes"] = structured
+    return detail
+
+
+def log_api_mutations(request, rows, event_type, action):
+    """``log_mutation`` for many API ``(obj, changes)`` rows in one insert."""
+    AuditEvent.record_many(
+        event_type,
+        [_mutation_detail(obj, action, changes) for obj, changes in rows],
+        actor=request.user,
+        source=AuditEvent.Source.API,
+    )
+
+
+def log_api_actions(request, objs, action_flag, change_message):
+    """``log_api_action`` for many objects in one insert."""
+    actor = getattr(request, "user", None)
+    if actor is None or actor.pk is None:
+        return
+    LogEntry.objects.log_actions(
+        actor.pk, objs, action_flag, change_message=change_message
+    )
 
 
 def log_api_action(request, obj, action_flag, change_message):

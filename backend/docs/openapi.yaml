@@ -1531,9 +1531,8 @@ paths:
       description: |-
         POST /admin/products/bulk-price: all-or-nothing price update.
 
-        Every item runs the single-product write path (sole-variant routing, legacy
-        column for variant-less rows, audit) under one transaction and one advisory
-        lock; an invalid item rolls the whole batch back.
+        Targets are locked and validated as a set and written in bulk; an invalid
+        item refuses the whole batch.
       tags:
       - admin
       requestBody:
