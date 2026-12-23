@@ -6,10 +6,12 @@ from decimal import Decimal
 
 from django.core.management import call_command
 from django.db import connection
+from django.db.backends.sqlite3.base import DatabaseWrapper
 from django.db.models import Exists, OuterRef, Q
-from django.test import tag
+from django.test import SimpleTestCase, tag
 
 from common.testing import ApiTestCase
+from products.management.commands.catalogue_bench import _product_scans
 from products.models import Product, ProductVariant
 from products.views import _apply_search, _catalogue_queryset, _facets_for
 
@@ -34,6 +36,35 @@ def _or_predicate(queryset, search):
         )
     variants = ProductVariant.objects.filter(product=OuterRef("pk"), is_active=True)
     return queryset.filter(match | Exists(variants.filter(sku)))
+
+
+@tag("products")
+class SubstringLookupSqlTests(SimpleTestCase):
+    def test_other_engines_compile_to_an_escaped_like(self):
+        sqlite = DatabaseWrapper({"NAME": ":memory:"}, "compile_only")
+        query = Product.objects.filter(name__substring="a%b_c\\d").query
+        (lookup,) = query.where.children
+        sql, params = query.get_compiler(connection=sqlite).compile(lookup)
+        self.assertEqual(sql, '"products_products"."name" LIKE %s ESCAPE \'\\\'')
+        self.assertEqual(list(params), ["%a\\%b\\_c\\\\d%"])
+
+
+@tag("bench")
+class BenchScanSummaryTests(SimpleTestCase):
+    def test_keeps_only_product_table_scan_nodes(self):
+        plan = [
+            "Nested Loop  (cost=0.00..1.00 rows=1 width=8)",
+            "  ->  Seq Scan on products_products  (cost=0.00..1.00 rows=1)",
+            "  ->  Bitmap Index Scan on products_variant_sku_trgm_idx  (cost=0.00)",
+            "  ->  Seq Scan on orders_order  (cost=0.00..1.00 rows=1)",
+        ]
+        self.assertEqual(
+            _product_scans(plan),
+            [
+                "Bitmap Index Scan on products_variant_sku_trgm_idx",
+                "Seq Scan on products_products",
+            ],
+        )
 
 
 @tag("products")
@@ -189,8 +220,15 @@ class CatalogueSearchBenchTests(ApiTestCase):
         )
         return output.getvalue()
 
-    def test_sku_case_is_measured(self):
-        self.assertIn("search_case sku term=", self._report(2))
+    def test_sku_case_is_measured_for_page_and_facets(self):
+        report = self._report(2)
+        for part, queries in (("page", 2), ("facets", 5)):
+            with self.subTest(part=part):
+                self.assertRegex(
+                    report,
+                    rf"search_case sku term='[0-9A-F]{{12}}' part={part} "
+                    rf"count=1 queries={queries} ",
+                )
 
     def test_sku_case_is_skipped_without_an_active_sku(self):
         report = self._report(0)

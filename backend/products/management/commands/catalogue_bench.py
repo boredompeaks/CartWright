@@ -202,8 +202,9 @@ class Command(BaseCommand):
             for query in captured.captured_queries:
                 runs = [_explain(query["sql"], None) for _ in range(EXPLAIN_RUNS)]
                 total += statistics.median(_execution_ms(run) for run in runs)
-                scans.update(_product_scans(runs[-1]))
-                plans.append(runs[-1])
+                *_, plan = runs
+                scans.update(_product_scans(plan))
+                plans.append(plan)
             self.stdout.write(
                 f"search_case {case} term={term!r} part={part} "
                 f"count={paginator.count} queries={len(captured)} "
