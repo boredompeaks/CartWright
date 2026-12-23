@@ -81,7 +81,7 @@ CUSTOMER_USERNAME = "customer"
 CUSTOMER_EMAIL = "customer@example.com"
 
 # Credentials are configuration, never literals: an operator supplies these, or
-# this command generates one and prints it once. `.env.example` documents them.
+# this command generates one and prints it once. `.env.reference` documents them.
 SUPERADMIN_PASSWORD_ENV = "SEED_E2E_SUPERADMIN_PASSWORD"
 CUSTOMER_PASSWORD_ENV = "SEED_E2E_CUSTOMER_PASSWORD"
 TOTP_SECRET_ENV = "SEED_E2E_TOTP_SECRET"

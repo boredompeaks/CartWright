@@ -17,7 +17,7 @@ venv\Scripts\python manage.py runserver
 
 ## Environment variables
 
-See `.env.example`. Required in production: `DJANGO_SECRET_KEY`,
+See `.env.example` (essentials) and `.env.reference` (optional keys). Required in production: `DJANGO_SECRET_KEY`,
 `DJANGO_DEBUG=false`, `DJANGO_ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`, SMTP
 vars, `FRONTEND_URL`, and the payment keys for the configured adapter
 (`RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` for the

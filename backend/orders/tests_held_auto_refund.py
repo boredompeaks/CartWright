@@ -162,7 +162,13 @@ class SettingsDefaultTests(SimpleTestCase):
         self.assertIn('_env_bool("PAYMENT_HELD_CAPTURE_AUTO_REFUND", False)', source)
 
     def test_env_example_documents_the_flag_default_false(self):
-        text = (Path(dj_settings.BASE_DIR) / ".env.example").read_text()
+        # Documented in either template: essentials in .env.example, the
+        # optional flags in the override-only .env.reference.
+        base = Path(dj_settings.BASE_DIR)
+        text = "\n".join(
+            (base / name).read_text(encoding="utf-8")
+            for name in (".env.example", ".env.reference")
+        )
         self.assertIn("PAYMENT_HELD_CAPTURE_AUTO_REFUND=false", text)
 
 

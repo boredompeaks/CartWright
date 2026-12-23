@@ -1125,7 +1125,12 @@ class DurableIntentReplayTests(ApiTestCase):
         settings_module = importlib.import_module("config.settings")
         self.assertIn("NOTIFICATION_INTENT_MAX_ATTEMPTS", vars(settings_module))
         self.assertEqual(settings.NOTIFICATION_INTENT_MAX_ATTEMPTS, 5)
-        env_text = (settings.BASE_DIR / ".env.example").read_text()
+        # Documented in either template: essentials in .env.example, the
+        # optional knobs in the override-only .env.reference.
+        env_text = "\n".join(
+            (settings.BASE_DIR / name).read_text(encoding="utf-8")
+            for name in (".env.example", ".env.reference")
+        )
         self.assertIn("NOTIFICATION_INTENT_MAX_ATTEMPTS=5", env_text)
 
     def test_health_reports_pending_intent_count_without_gating_status(self):

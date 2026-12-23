@@ -1,3 +1,8 @@
+# Optional monitoring stack: its own compose project, joins the app network read-only,
+# never modifies or starts the app stack, and runs on the host that owns that network
+# (monitoring/README.md: single-box overlay, no second host).
+# monitoring/.env: POSTGRES_PASSWORD + GRAFANA_PASSWORD are `:?`-required; ALERTMANAGER_WEBHOOK_URL defaults to empty (deliveries fail loudly in the log).
+#
 # Optional observability overlay for Cartwright -- separate compose project,
 # joins the app network read-only, never modifies/restarts app containers,
 # and its startup never blocks app startup.

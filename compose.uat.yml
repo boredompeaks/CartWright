@@ -1,3 +1,6 @@
+# UAT overlay: layered AFTER the base file (-f docker-compose.yml -f compose.uat.yml).
+# Joins the external cartwright-net and carries no environment of its own.
+#
 # UAT overlay for scripts/release-uat.sh (`-f docker-compose.yml -f compose.uat.yml`).
 # PostgreSQL/Redis run as standalone containers on the external `cartwright-net`,
 # while the base file's services join the project-default network; without this
