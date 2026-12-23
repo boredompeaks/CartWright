@@ -193,7 +193,8 @@ def _create_cart_line(cart, product, variant, quantity):
     with transaction.atomic():
         lock_cart(cart)
         lines = cart.items.filter(product=product)
-        line = _matching_line(lines, variant)
+        # Sale cleanup deletes without the cart lock: lock the match or miss it.
+        line = _matching_line(lines.select_for_update(), variant)
         if line is None:
             if variant is None and lines.exists():
                 return Response(
@@ -243,7 +244,7 @@ def _save_cart_line(cart_item, named_variant, quantity):
     """
     with transaction.atomic():
         cart = lock_cart(cart_item.cart)
-        line = cart.items.filter(pk=cart_item.pk).first()
+        line = cart.items.select_for_update().filter(pk=cart_item.pk).first()
         if line is None:
             return Response(
                 {"error": "Cart item not found"}, status=status.HTTP_404_NOT_FOUND

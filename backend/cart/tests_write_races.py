@@ -1,24 +1,33 @@
 """Cart writers against each other and the sign-in merge, on real PostgreSQL."""
 
+import re
 import threading
 import unittest
 from contextlib import contextmanager
 from datetime import timedelta
 from decimal import Decimal
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.core.cache import cache
-from django.db import connection
+from django.core.management import call_command
+from django.db import connection, transaction
+from django.db.backends.signals import connection_created
 from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from cart.models import Cart, CartItem
 from cart.services import merge_session_cart_into_user_cart
-from orders.models import Coupon
+from orders.inventory import commit_order_sale
+from orders.models import Coupon, Order, OrderItem
 from products.models import Product
+from shipping.fake import FakeShippingAdapter
+from shipping.lifecycle import sync_shipment_tracking
+from shipping.models import Shipment
+from shipping.provider import CarrierScan
 
 CART_URL = "/api/v1/store/cart/"
 COUPON_URL = "/api/v1/store/cart/coupon/"
@@ -40,6 +49,31 @@ def paused(model, method, after=False):
 
     with patch.object(model, method, gated):
         yield reached, release
+
+
+@contextmanager
+def paused_at_sql(pattern, after=False, name="first"):
+    """Hold thread ``name`` at its first statement matching ``pattern``."""
+    reached, release = threading.Event(), threading.Event()
+
+    def gate(execute, sql, params, many, context):
+        if reached.is_set() or not re.search(pattern, sql, re.S):
+            return execute(sql, params, many, context)
+        result = execute(sql, params, many, context) if after else None
+        reached.set()
+        assert release.wait(timeout=20), "never released"
+        return result if after else execute(sql, params, many, context)
+
+    def install(sender, connection, **kwargs):
+        if threading.current_thread().name == name:
+            connection.execute_wrappers.append(gate)
+
+    # Each thread opens its own connection, so this wraps only that thread's.
+    connection_created.connect(install)
+    try:
+        yield reached, release
+    finally:
+        connection_created.disconnect(install)
 
 
 def _spawn(name, call, outcome, started=None):
@@ -415,3 +449,167 @@ class CartWriteRaceTests(TransactionTestCase):
 
         self.assertEqual(response, (201, None))
         self.assertEqual(self._lines(cart), [(None, 5)])
+
+    def _sold_order(self, cart, payment_method="prepaid"):
+        """An order for two units, linked to ``cart`` and awaiting its cleanup."""
+        cod = payment_method == "cod"
+        order = Order.objects.create(
+            user=self.user,
+            order_number="ORD-2026-RACE01",
+            full_name="Racer",
+            phone="9876500011",
+            address="12 Rose Lane",
+            city="Mumbai",
+            state="Maharashtra",
+            pincode="400001",
+            status="shipped" if cod else "pending",
+            payment_status="cod_pending" if cod else "pending",
+            payment_method=payment_method,
+            total_amount=Decimal("20.00"),
+        )
+        OrderItem.objects.create(
+            order=order,
+            product=self.product,
+            product_name=self.product.name,
+            price=self.product.price,
+            quantity=2,
+            subtotal=Decimal("20.00"),
+        )
+        Cart.objects.filter(pk=cart.pk).update(order=order)
+        return order
+
+    def _capture(self, order):
+        def call():
+            with transaction.atomic():
+                commit_order_sale(order)
+            return "swept"
+
+        return call
+
+    def _cod_delivery(self, order):
+        shipment = Shipment.objects.create(
+            order=order,
+            tracking_number="RACE-COD-1",
+            carrier="Fake",
+            status=Shipment.Status.IN_TRANSIT,
+            cod_amount=order.total_amount,
+        )
+        adapter = FakeShippingAdapter(scans=[CarrierScan(status="delivered")])
+
+        def call():
+            sync_shipment_tracking(shipment, adapter)
+            return "swept"
+
+        return call
+
+    def _sold_cart(self, payment_method):
+        """A fresh two-unit cart and the path that will delete its line."""
+        Order.objects.all().delete()
+        Cart.objects.all().delete()
+        cache.clear()
+        cart = self._account_cart((None, 2))
+        sweep = self._cod_delivery if payment_method == "cod" else self._capture
+        return cart, sweep(self._sold_order(cart, payment_method))
+
+    def test_update_after_a_sale_cleanup_is_404_not_500(self):
+        for method in ("prepaid", "cod"):
+            with self.subTest(method):
+                cart, sweep = self._sold_cart(method)
+                url = f"{CART_URL}{cart.items.get().id}/"
+                with paused_at_sql('DELETE FROM "cart_cartitem"', after=True) as gate:
+                    swept, response = self._interleave(
+                        gate, sweep, self._account("patch", url, {"quantity": 5})
+                    )
+
+                self.assertEqual(swept, "swept")
+                self.assertEqual(response, (404, "Cart item not found"))
+                self.assertEqual(self._lines(cart), [])
+
+    def test_sale_cleanup_waits_for_an_update_holding_the_line(self):
+        for method in ("prepaid", "cod"):
+            with self.subTest(method):
+                cart, sweep = self._sold_cart(method)
+                url = f"{CART_URL}{cart.items.get().id}/"
+                with paused_at_sql('UPDATE "cart_cartitem"') as gate:
+                    response, swept = self._interleave(
+                        gate, self._account("patch", url, {"quantity": 5}), sweep
+                    )
+
+                self.assertEqual(response, (200, None))
+                self.assertEqual(swept, "swept")
+                self.assertEqual(self._lines(cart), [])
+
+    def test_add_folding_into_a_line_under_cleanup_still_adds_its_units(self):
+        cart = self._account_cart()
+        sweep = self._capture(self._sold_order(cart))
+        add = self._account("post", CART_URL, self._add_body(3))
+        outcome, pids = {}, []
+
+        # Park the add between its empty lookup and its cart lock.
+        with paused_at_sql('FROM "cart_cart" .*FOR UPDATE', name="add") as lookup_gate:
+            adder = _spawn("add", add, outcome, pids)
+            self.assertTrue(lookup_gate[0].wait(timeout=20), outcome)
+            CartItem.objects.create(cart=cart, product=self.product, quantity=2)
+            with paused_at_sql('DELETE FROM "cart_cartitem"', after=True) as gate:
+                reached, release = gate
+                sweeper = _spawn("first", sweep, outcome)
+                self.assertTrue(reached.wait(timeout=20), outcome)
+                lookup_gate[1].set()
+                _settle(adder, pids)
+                release.set()
+                sweeper.join(timeout=30)
+                adder.join(timeout=30)
+
+        self.assertEqual(outcome, {"first": "swept", "add": (201, None)})
+        self.assertEqual(self._lines(cart), [(None, 3)])
+
+    def _stale_guest_cart(self):
+        client, cart = self._guest_cart()
+        Cart.objects.filter(pk=cart.pk).update(
+            updated_at=timezone.now() - timedelta(days=40)
+        )
+        return client, cart
+
+    def _prune(self):
+        out = StringIO()
+        call_command("prune_carts", stdout=out)
+        return out.getvalue().strip()
+
+    def test_prune_skips_a_cart_an_add_is_writing(self):
+        client, cart = self._stale_guest_cart()
+        add = self._request(client, "post", CART_URL, self._add_body(1))
+        outcome = {}
+
+        with paused_at_sql('INSERT INTO "cart_cartitem"', after=True) as gate:
+            reached, release = gate
+            adder = _spawn("first", add, outcome)
+            self.assertTrue(reached.wait(timeout=20), outcome)
+            pruner = _spawn("second", self._prune, outcome)
+            pruner.join(timeout=10)
+            finished_while_parked = not pruner.is_alive()
+            release.set()
+            adder.join(timeout=30)
+            pruner.join(timeout=30)
+
+        self.assertTrue(finished_while_parked, "prune waited for the writer")
+        self.assertEqual(
+            outcome,
+            {
+                "first": (201, None),
+                "second": "Deleted 0 empty anonymous cart(s) older than 30 day(s).",
+            },
+        )
+        self.assertEqual(self._lines(cart), [(None, 1)])
+
+    def test_prune_keeps_a_cart_filled_before_it_took_the_lock(self):
+        client, cart = self._stale_guest_cart()
+        add = self._request(client, "post", CART_URL, self._add_body(1))
+
+        with paused_at_sql("FOR UPDATE SKIP LOCKED") as gate:
+            pruned, response = self._interleave(gate, self._prune, add)
+
+        self.assertEqual(response, (201, None))
+        self.assertEqual(
+            pruned, "Deleted 0 empty anonymous cart(s) older than 30 day(s)."
+        )
+        self.assertEqual(self._lines(cart), [(None, 1)])

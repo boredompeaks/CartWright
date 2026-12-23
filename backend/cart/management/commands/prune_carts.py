@@ -9,6 +9,7 @@ is never pruned for being old.
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand, CommandError
+from django.db import transaction
 from django.utils import timezone
 
 from cart.models import Cart
@@ -42,17 +43,24 @@ class Command(BaseCommand):
             items__isnull=True,
             updated_at__lt=cutoff,
         )
-        matched = stale.count()
-
         if options["dry_run"]:
+            matched = stale.count()
             self.stdout.write(
                 f"Dry run: {matched} empty anonymous cart(s) older than "
                 f"{days} day(s) would be deleted."
             )
             return
 
-        stale.delete()
-        # Report the matched count, not the ORM's cascade-inclusive delete count.
+        candidates = list(stale.values_list("pk", flat=True))
+        with transaction.atomic():
+            # A cart a writer holds is in use: skip it rather than wait.
+            locked = list(
+                Cart.objects.select_for_update(skip_locked=True)
+                .filter(pk__in=candidates)
+                .values_list("pk", flat=True)
+            )
+            # Filter again: an add may have committed since the candidate read.
+            matched = stale.filter(pk__in=locked).delete()[1].get("cart.Cart", 0)
         self.stdout.write(
             f"Deleted {matched} empty anonymous cart(s) older than {days} day(s)."
         )
