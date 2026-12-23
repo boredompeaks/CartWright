@@ -1286,7 +1286,7 @@ class VerifyPaymentTests(OrderTestBase):
         _client_mock, order, payload = self._prepare_paid_setup()
         attempts = []
 
-        def always_deadlocked(locked_order):
+        def always_deadlocked(locked_order, **kwargs):
             attempts.append(locked_order.pk)
             raise OperationalError("deadlock detected (40P01)")
 
