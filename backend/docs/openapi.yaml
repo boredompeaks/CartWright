@@ -1525,6 +1525,107 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: ''
+  /api/v1/admin/products/bulk-price/:
+    post:
+      operationId: admin_products_bulk_price_create
+      description: |-
+        POST /admin/products/bulk-price: all-or-nothing price update.
+
+        Every item runs the single-product write path (sole-variant routing, legacy
+        column for variant-less rows, audit) under one transaction and one advisory
+        lock; an invalid item rolls the whole batch back.
+      tags:
+      - admin
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkPriceRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/BulkPriceRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/BulkPriceRequest'
+        required: true
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkPriceResponse'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+  /api/v1/admin/products/bulk-stock/:
+    post:
+      operationId: admin_products_bulk_stock_create
+      description: |-
+        POST /admin/products/bulk-stock: all-or-nothing ledgered stock adjustment.
+
+        Locks the catalogue aggregate advisory lock, then every selected product row
+        ascending and every variant row ascending before validating targets; all
+        adjustments run through ``adjust_stock`` inside one transaction, so any
+        refusal or failure rolls the whole batch back.
+      tags:
+      - admin
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkStockRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/BulkStockRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/BulkStockRequest'
+        required: true
+      security:
+      - jwtAuth: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkStockResponse'
+          description: ''
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+          description: ''
   /api/v1/schema/:
     get:
       operationId: schema_retrieve
@@ -3494,6 +3595,113 @@ components:
           type: string
       required:
       - code
+    BulkPriceItem:
+      type: object
+      properties:
+        product_id:
+          type: integer
+          minimum: 1
+        price:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,8}(?:\.\d{0,2})?$
+      required:
+      - price
+      - product_id
+    BulkPriceRequest:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/BulkPriceItem'
+      required:
+      - items
+    BulkPriceResponse:
+      type: object
+      properties:
+        updated:
+          type: array
+          items:
+            $ref: '#/components/schemas/BulkPriceUpdated'
+      required:
+      - updated
+    BulkPriceUpdated:
+      type: object
+      properties:
+        product_id:
+          type: integer
+        price:
+          type: string
+          nullable: true
+      required:
+      - price
+      - product_id
+    BulkStockAdjusted:
+      type: object
+      properties:
+        product_id:
+          type: integer
+        variant_id:
+          type: integer
+          nullable: true
+        movement_id:
+          type: integer
+        delta:
+          type: integer
+        stock_after:
+          type: integer
+        reason:
+          $ref: '#/components/schemas/ReasonEnum'
+        note:
+          type: string
+      required:
+      - delta
+      - movement_id
+      - note
+      - product_id
+      - reason
+      - stock_after
+      - variant_id
+    BulkStockItem:
+      type: object
+      properties:
+        product_id:
+          type: integer
+          minimum: 1
+        variant_id:
+          type: integer
+          minimum: 1
+          nullable: true
+        delta:
+          type: integer
+        reason:
+          $ref: '#/components/schemas/ReasonEnum'
+        note:
+          type: string
+          maxLength: 200
+      required:
+      - delta
+      - product_id
+      - reason
+    BulkStockRequest:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/BulkStockItem'
+      required:
+      - items
+    BulkStockResponse:
+      type: object
+      properties:
+        adjusted:
+          type: array
+          items:
+            $ref: '#/components/schemas/BulkStockAdjusted'
+      required:
+      - adjusted
     Cart:
       type: object
       properties:

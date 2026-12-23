@@ -292,7 +292,11 @@ class Product(models.Model):
         # update), but on a variant product a disagreeing stale stock is
         # refused rather than silently overwritten.
         with transaction.atomic():
-            persisted = Product.objects.select_for_update().filter(pk=self.pk).first()
+            persisted = (
+                Product.objects.select_for_update(no_key=True)
+                .filter(pk=self.pk)
+                .first()
+            )
             self._guard_legacy_frozen(update_fields, persisted=persisted)
             if persisted is not None:
                 if update_fields is None:
@@ -337,7 +341,7 @@ class Product(models.Model):
 
     def adjust_stock(
         self, user, delta: int, reason: str, note: str = "", *, variant=None, order=None
-    ) -> None:
+    ) -> "StockMovement":
         """Admin-side manual inventory adjustment; raises ValueError below zero.
 
         Every stock mutation lands a StockMovement row — no silent inventory
@@ -347,12 +351,23 @@ class Product(models.Model):
         unambiguous target), and a product with no variant rows keeps the
         legacy column path.
         """
+        delta_min, delta_max = connection.ops.integer_field_range(
+            StockMovement._meta.get_field("delta").get_internal_type()
+        )
+        if not delta_min <= delta <= delta_max:
+            raise ValueError(
+                f"{self.name}: adjustment of {delta:+d} is outside the ledger "
+                f"range ({delta_min}..{delta_max})."
+            )
         with transaction.atomic():
             # Locked re-reads: the instance snapshot is stale once payment
             # decrements under a lock, so guard and ledger see real values.
-            # Lock order product -> variants id ASC matches the sale writer.
-            locked = Product.objects.select_for_update().get(pk=self.pk)
-            variants = list(locked.variants.select_for_update().order_by("id"))
+            # Lock order product -> variants id ASC matches the sale writer;
+            # FOR NO KEY UPDATE admits concurrent FK KEY SHARE commits.
+            locked = Product.objects.select_for_update(no_key=True).get(pk=self.pk)
+            variants = list(
+                locked.variants.select_for_update(no_key=True).order_by("id")
+            )
             if variant is not None:
                 target = next((row for row in variants if row.pk == variant.pk), None)
                 if target is None:
@@ -378,9 +393,18 @@ class Product(models.Model):
                         f"{delta:+d} would push stock below zero "
                         f"(current: {target.stock})."
                     )
+                stock_max = connection.ops.integer_field_range(
+                    ProductVariant._meta.get_field("stock").get_internal_type()
+                )[1]
+                if new_stock > stock_max:
+                    raise ValueError(
+                        f"{locked.name} ({target.name}): adjustment of "
+                        f"{delta:+d} would exceed the stock maximum "
+                        f"({stock_max})."
+                    )
                 target.stock = new_stock
                 target.save(update_fields=["stock"])
-                StockMovement.objects.create(
+                movement: StockMovement = StockMovement.objects.create(
                     product=locked,
                     variant=target,
                     order=order,
@@ -400,10 +424,18 @@ class Product(models.Model):
                         f"{locked.name}: adjustment of {delta:+d} would push stock "
                         f"below zero (current: {locked.stock})."
                     )
+                stock_max = connection.ops.integer_field_range(
+                    Product._meta.get_field("stock").get_internal_type()
+                )[1]
+                if new_stock > stock_max:
+                    raise ValueError(
+                        f"{locked.name}: adjustment of {delta:+d} would exceed "
+                        f"the stock maximum ({stock_max})."
+                    )
                 locked.stock = new_stock
                 locked.save(update_fields=["stock"])
                 self.stock = locked.stock
-                StockMovement.objects.create(
+                movement = StockMovement.objects.create(
                     product=locked,
                     order=order,
                     delta=delta,
@@ -441,6 +473,7 @@ class Product(models.Model):
                 self._enqueue_back_in_stock_notifications(locked)
             elif aggregate_after == 0 and previous_stock > 0:
                 self._rearm_restock_notifications(locked)
+            return movement
 
     @staticmethod
     def _rearm_restock_notifications(product):
@@ -768,7 +801,7 @@ class ProductVariant(models.Model):
             if source_id is not None:
                 lock_ids.add(source_id)
             list(
-                Product.objects.select_for_update()
+                Product.objects.select_for_update(no_key=True)
                 .filter(pk__in=lock_ids)
                 .order_by("id")
             )

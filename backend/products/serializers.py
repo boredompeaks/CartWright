@@ -6,6 +6,7 @@ from rest_framework.exceptions import PermissionDenied
 
 from common.money import quantize_money
 from common.permissions import user_has_capability
+from config.openapi import enum_ref_field
 
 from .models import (
     Product,
@@ -20,6 +21,57 @@ from .models import (
 # leaves through the same 2-dp representation that field publishes.
 def _money_string(value):
     return f"{quantize_money(value):f}"
+
+
+BULK_ITEMS_LIMIT = 100
+
+
+class BulkPriceItemSerializer(serializers.Serializer):
+    product_id = serializers.IntegerField(min_value=1)
+    price = serializers.DecimalField(max_digits=10, decimal_places=2)
+
+
+class BulkPriceRequestSerializer(serializers.Serializer):
+    items = BulkPriceItemSerializer(
+        many=True, allow_empty=False, max_length=BULK_ITEMS_LIMIT
+    )
+
+
+class BulkPriceUpdatedSerializer(serializers.Serializer):
+    product_id = serializers.IntegerField()
+    price = serializers.CharField(allow_null=True)
+
+
+class BulkPriceResponseSerializer(serializers.Serializer):
+    updated = BulkPriceUpdatedSerializer(many=True)
+
+
+class BulkStockItemSerializer(serializers.Serializer):
+    product_id = serializers.IntegerField(min_value=1)
+    variant_id = serializers.IntegerField(min_value=1, required=False, allow_null=True)
+    delta = serializers.IntegerField()
+    reason = enum_ref_field("ReasonEnum")
+    note = serializers.CharField(required=False, allow_blank=True, max_length=200)
+
+
+class BulkStockRequestSerializer(serializers.Serializer):
+    items = BulkStockItemSerializer(
+        many=True, allow_empty=False, max_length=BULK_ITEMS_LIMIT
+    )
+
+
+class BulkStockAdjustedSerializer(serializers.Serializer):
+    product_id = serializers.IntegerField()
+    variant_id = serializers.IntegerField(allow_null=True)
+    movement_id = serializers.IntegerField()
+    delta = serializers.IntegerField()
+    stock_after = serializers.IntegerField()
+    reason = enum_ref_field("ReasonEnum")
+    note = serializers.CharField()
+
+
+class BulkStockResponseSerializer(serializers.Serializer):
+    adjusted = BulkStockAdjustedSerializer(many=True)
 
 
 class _ProductVariantSerializer(serializers.ModelSerializer):
