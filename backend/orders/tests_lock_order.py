@@ -558,7 +558,8 @@ class LockOrderDeadlockTests(TransactionTestCase):
         linked_line = CartItem.objects.create(
             cart=linked, product=self.product, quantity=3
         )
-        consume_sold_lines(order, session_key="linked-session")
+        with transaction.atomic():
+            consume_sold_lines(order, session_key="linked-session")
         linked_line.refresh_from_db()
         self.assertEqual(linked_line.quantity, 2)
 
@@ -566,7 +567,8 @@ class LockOrderDeadlockTests(TransactionTestCase):
         other_line = CartItem.objects.create(
             cart=other, product=self.product, quantity=1
         )
-        consume_sold_lines(order, session_key="other-session")
+        with transaction.atomic():
+            consume_sold_lines(order, session_key="other-session")
         self.assertFalse(CartItem.objects.filter(pk=other_line.pk).exists())
 
     def test_a_retried_sale_takes_the_cart_units_once(self):
