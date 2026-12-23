@@ -33,7 +33,7 @@ from shipping import lifecycle as shipping_lifecycle
 # Per-transition side effects, shared with the payment writer.
 from ..events import notify_transition
 from ..models import Order, OrderStatusEvent
-from ..serializers import OrderSerializer
+from ..serializers import OrderSerializer, with_order_read_relations
 
 # Order machine (transition table, gate, step map) lives in orders.state.
 from ..state import (
@@ -94,7 +94,7 @@ _PAGE_PARAMS = [
 def admin_order_list(request):
     """GET /api/v1/admin/orders/ — every order, staff eyes only: ``orders.read``
     is the gate, so the queryset is unscoped unlike the customer list."""
-    orders = Order.objects.select_related("coupon").order_by("-created_at", "-id")
+    orders = with_order_read_relations(Order.objects).order_by("-created_at", "-id")
 
     paginator = Paginator(
         orders,
@@ -130,7 +130,7 @@ def admin_order_detail(request, order_id):
     customer detail there is no ownership scoping, so an unknown id is a
     plain uniform 404."""
     try:
-        order = Order.objects.select_related("coupon").get(id=order_id)
+        order = with_order_read_relations(Order.objects).get(id=order_id)
     except Order.DoesNotExist:
         return Response({"error": "Order not found"}, status=status.HTTP_404_NOT_FOUND)
 

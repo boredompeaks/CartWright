@@ -15,7 +15,7 @@ from rest_framework.response import Response
 from config.openapi import ERROR_ENVELOPE_REF
 
 from ..models import Order
-from ..serializers import OrderSerializer
+from ..serializers import OrderSerializer, with_order_read_relations
 
 logger = logging.getLogger(__name__)
 
@@ -71,12 +71,10 @@ _ORDER_HISTORY_PAGE = inline_serializer(
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def order_list(request: Request) -> Response:
-
-    orders = Order.objects.filter(user=request.user).order_by("-created_at")
-
-    # The unique id tiebreaker makes the sort total, so a paginated partition
-    # never repeats or skips a row across requests.
-    orders = orders.order_by("-created_at", "-id")
+    # The id tiebreaker makes the sort total: no row repeats or skips across pages.
+    orders = with_order_read_relations(
+        Order.objects.filter(user=request.user)
+    ).order_by("-created_at", "-id")
 
     paginator = Paginator(
         orders,
@@ -114,11 +112,10 @@ def order_detail(request: Request, order_id: int) -> Response:
     of the lookup, so a foreign order and an unknown id get the same uniform
     404 (never a 403 that would leak the id's existence)."""
     try:
-        order = Order.objects.get(id=order_id, user=request.user)
-
+        order = with_order_read_relations(Order.objects).get(
+            id=order_id, user=request.user
+        )
     except Order.DoesNotExist:
         return Response({"error": "Order not found"}, status=status.HTTP_404_NOT_FOUND)
 
-    serializer = OrderSerializer(order)
-
-    return Response(serializer.data)
+    return Response(OrderSerializer(order).data)
