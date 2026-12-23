@@ -238,22 +238,22 @@ class ProductWriterKeyShareTests(TransactionTestCase):
             )
         )
 
-    def _commit_line(self, variant):
+    def _commit_line(self, variant, product=None):
         def add_line():
             with transaction.atomic():
                 with connection.cursor() as cursor:
                     cursor.execute("SET LOCAL lock_timeout = '500ms'")
                 CartItem.objects.create(
                     cart=self.cart,
-                    product=self.product,
+                    product=product or self.product,
                     variant=variant,
                     quantity=1,
                 )
 
         return self._in_thread(add_line)
 
-    def _assert_line_refused(self, variant):
-        error = self._commit_line(variant)
+    def _assert_line_refused(self, variant, product=None):
+        error = self._commit_line(variant, product)
         self.assertIsInstance(error, OperationalError)
         self.assertEqual(error.__cause__.sqlstate, "55P03")
 
@@ -357,11 +357,11 @@ class ProductWriterKeyShareTests(TransactionTestCase):
         request.user = self.staff
         return request
 
-    def _assert_delete_refuses_late_lines(self, delete, table, variant):
+    def _assert_delete_refuses_late_lines(self, delete, table, variant, product=None):
         self._paused_at(
             lambda sql: sql.startswith(f'DELETE FROM "{table}"'),
             delete,
-            lambda: self._assert_line_refused(variant),
+            lambda: self._assert_line_refused(variant, product),
         )
         self.assertFalse(ProductVariant.objects.filter(pk=self.second.pk).exists())
         self.assertFalse(self.cart.items.exists())
@@ -388,6 +388,31 @@ class ProductWriterKeyShareTests(TransactionTestCase):
             Product.objects.get(pk=self.product.pk).delete,
             "products_productvariant",
             self.second,
+        )
+
+    def test_product_delete_refuses_a_late_variantless_line(self):
+        # No variant reference: only the product lock can refuse it.
+        self._assert_delete_refuses_late_lines(
+            Product.objects.get(pk=self.product.pk).delete,
+            "products_productvariant",
+            None,
+        )
+
+    def test_product_delete_refuses_a_late_line_filed_under_another_product(self):
+        # The schema does not tie a line's product to its variant's, so only
+        # the variant lock can refuse this one.
+        other = Product.objects.create(
+            name="Other",
+            description="d",
+            price=Decimal("1.00"),
+            size=50,
+            category="Floral",
+        )
+        self._assert_delete_refuses_late_lines(
+            Product.objects.get(pk=self.product.pk).delete,
+            "products_productvariant",
+            self.second,
+            other,
         )
 
     def test_admin_product_bulk_delete_refuses_a_late_line(self):
