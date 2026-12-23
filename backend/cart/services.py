@@ -9,7 +9,7 @@ between the two, run once at sign-in.
 from django.conf import settings
 from django.contrib.sessions.backends.base import CreateError
 from django.core.signing import BadSignature, Signer
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils.crypto import get_random_string
 
 from common.authentication import GUEST_ID_COOKIE
@@ -114,7 +114,9 @@ def _merge_items(source, target):
     one (falling back to the target line's variant, then the aggregate).
     Distinct variants never merge: only a legacy target line adopts a
     named variant, and a legacy source folds into a sole existing line.
+    Returns whether any target line was created, changed or deleted.
     """
+    changed = False
     for item in source.items.select_related("product", "variant"):
         existing = CartItem.objects.filter(
             cart=target, product=item.product, variant=item.variant
@@ -138,6 +140,7 @@ def _merge_items(source, target):
         if quantity <= 0:
             if existing is not None:
                 existing.delete()
+                changed = True
             continue
         if existing is None:
             CartItem.objects.create(
@@ -146,13 +149,28 @@ def _merge_items(source, target):
                 variant=item.variant,
                 quantity=quantity,
             )
-        else:
+            changed = True
+            continue
+        fields = []
+        if existing.variant_id is None and item.variant_id is not None:
+            existing.variant = item.variant
+            fields.append("variant")
+        if existing.quantity != quantity:
             existing.quantity = quantity
-            if existing.variant_id is None and item.variant_id is not None:
-                existing.variant = item.variant
-                existing.save(update_fields=["quantity", "variant"])
-            else:
-                existing.save(update_fields=["quantity"])
+            fields.append("quantity")
+        if not fields:
+            continue
+        existing.save(update_fields=fields)
+        changed = True
+    return changed
+
+
+def _is_active_cart_conflict(exc):
+    """True only for the one-account-cart unique constraint."""
+    message = str(exc)
+    return "unique_active_cart_per_user" in message or (
+        "UNIQUE constraint failed: cart_cart.user_id" in message
+    )
 
 
 def merge_session_cart_into_user_cart(request, user):
@@ -178,24 +196,31 @@ def merge_session_cart_into_user_cart(request, user):
         if source is None:
             return Cart.objects.filter(user=user).first()
 
-        target, target_created = Cart.objects.select_for_update().get_or_create(
-            user=user
-        )
+        target = Cart.objects.select_for_update().filter(user=user).first()
+        while target is None:
+            # ADOPT: the guest row becomes the account cart with its rows
+            # intact. The partial unique constraint arbitrates a concurrent
+            # adopt or first mutation; this savepoint turns that collision
+            # into the merge path below instead of a failed request.
+            try:
+                with transaction.atomic():
+                    source.user = user
+                    source.session_id = None
+                    source.save(update_fields=["user", "session_id", "updated_at"])
+                    return source
+            except IntegrityError as exc:
+                if not _is_active_cart_conflict(exc):
+                    raise
+                # The constraint named the winner; lock it. A winner deleted
+                # before this lock leaves the next pass to adopt instead.
+                target = Cart.objects.select_for_update().filter(user=user).first()
 
-        if target_created:
-            # ADOPT: the guest row becomes the account cart with its rows intact.
-            # The empty row just minted must go first — the partial unique
-            # constraint admits exactly one row per user.
-            target.delete()
-            source.user = user
-            source.session_id = None
-            source.save(update_fields=["user", "session_id", "updated_at"])
-            return source
-
-        _merge_items(source, target)
+        items_changed = _merge_items(source, target)
         if target.coupon_id is None and source.coupon_id is not None:
             # An explicit account coupon is never overwritten by a pre-login one.
             target.coupon = source.coupon
-        target.save(update_fields=["coupon", "updated_at"])
+            target.save(update_fields=["coupon", "updated_at"])
+        elif items_changed:
+            target.save(update_fields=["updated_at"])
         source.delete()
         return target
