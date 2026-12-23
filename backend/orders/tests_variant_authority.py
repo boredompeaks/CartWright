@@ -1140,20 +1140,19 @@ class VariantOversellRaceTests(TransactionTestCase):
         sale_ready = threading.Event()
         release_sale = threading.Event()
         errors = {}
-        real_filter = Cart.objects.filter
+        real_consume = inventory_module.consume_sold_lines
 
-        class PausedCart:
-            class objects:
-                @staticmethod
-                def filter(*args, **kwargs):
-                    sale_ready.set()
-                    release_sale.wait(timeout=15)
-                    return real_filter(*args, **kwargs)
+        def paused_consume(*args, **kwargs):
+            sale_ready.set()
+            release_sale.wait(timeout=15)
+            return real_consume(*args, **kwargs)
 
         def sale_side():
             close_old_connections()
             try:
-                with mock.patch.object(inventory_module, "Cart", PausedCart):
+                with mock.patch.object(
+                    inventory_module, "consume_sold_lines", paused_consume
+                ):
                     commit_order_sale(order)
             except Exception as exc:  # noqa: BLE001 - surfaced below
                 errors["sale"] = repr(exc)
@@ -1203,7 +1202,15 @@ class VariantOversellRaceTests(TransactionTestCase):
         self.assertEqual(errors, {})
         self.variant_a.refresh_from_db()
         self.assertEqual(self.variant_a.stock, 4)
-        self.assertEqual(CartItem.objects.filter(cart=target).count(), 0)
+        # The merge relabelled the line to the variant this order did not buy.
+        self.assertEqual(
+            list(
+                CartItem.objects.filter(cart=target).values_list(
+                    "variant_id", "quantity"
+                )
+            ),
+            [(self.variant_b.id, 2)],
+        )
 
 
 @tag("orders")
