@@ -193,7 +193,7 @@ def _create_cart_line(cart, product, variant, quantity):
     with transaction.atomic():
         lock_cart(cart)
         lines = cart.items.filter(product=product)
-        line = _matching_line(lines.select_for_update(), variant)
+        line = _matching_line(lines, variant)
         if line is None:
             if variant is None and lines.exists():
                 return Response(
@@ -219,7 +219,6 @@ def _merge_locked_line(cart_item, product, variant, explicit_variant, quantity):
         lock_cart(cart_item.cart)
         locked = CartItem.objects.select_for_update().filter(pk=cart_item.pk).first()
         if locked is None:
-            cart_item.save()
             return _MERGE_MISSING
         if explicit_variant and locked.variant_id != variant.id:
             return _MERGE_RETARGET
@@ -236,11 +235,43 @@ def _merge_locked_line(cart_item, product, variant, explicit_variant, quantity):
         return _MERGE_APPLIED
 
 
-def _save_cart_line(cart_item):
-    """Persist the view's absolute line state in its own retried transaction."""
+def _save_cart_line(cart_item, named_variant, quantity):
+    """Gate and write one edit under the cart lock; a refusal Response or None.
+
+    The line is re-read: the sign-in merge or a removal may have changed it
+    while this request waited, and an unnamed variant keeps the current one.
+    """
     with transaction.atomic():
-        lock_cart(cart_item.cart)
-        cart_item.save()
+        cart = lock_cart(cart_item.cart)
+        line = cart.items.filter(pk=cart_item.pk).first()
+        if line is None:
+            return Response(
+                {"error": "Cart item not found"}, status=status.HTTP_404_NOT_FOUND
+            )
+        product = cart_item.product
+        variant = named_variant or line.variant
+
+        refusal = _line_variant_unavailable(product, variant)
+        if refusal is not None:
+            return refusal
+
+        others = cart.items.filter(product=product, variant=variant)
+        if others.exclude(pk=line.pk).exists():
+            return Response(
+                {"error": "Product already in cart with a different variant"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Advisory like the add path: payment's summed re-check is the authority.
+        if quantity > _cart_available(product, variant):
+            return Response(
+                {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
+            )
+
+        line.quantity = quantity
+        line.variant = variant
+        line.save(update_fields=["quantity", "variant"])
+        return None
 
 
 def _delete_cart_line(cart_item):
@@ -416,8 +447,8 @@ def cart_detail(request):
                 )
                 if isinstance(outcome, Response):
                     return outcome
-                if outcome == _MERGE_RETARGET:
-                    # The line moved to another variant: add the requested one.
+                if outcome in (_MERGE_RETARGET, _MERGE_MISSING):
+                    # The line moved or was removed: add afresh under the lock.
                     refusal = _line_variant_unavailable(
                         product, variant
                     ) or with_deadlock_retries(
@@ -487,46 +518,25 @@ def cart_item_detail(request, item_id):
             )
 
         # Only a named variant re-targets; a blank never clears the attribution.
+        variant = None
         if body.get("variant_id") not in (None, ""):
             variant, refusal = _resolve_cart_variant(
                 cart_item.product, body.get("variant_id")
             )
             if refusal is not None:
                 return refusal
-        else:
-            variant = cart_item.variant
 
-        refusal = _line_variant_unavailable(cart_item.product, variant)
-        if refusal is not None:
-            return refusal
-
-        if (
-            CartItem.objects.filter(
-                cart=cart, product=cart_item.product, variant=variant
+        try:  # A lost retarget race reads as a duplicate line.
+            refusal = with_deadlock_retries(
+                _save_cart_line, cart_item, variant, quantity
             )
-            .exclude(pk=cart_item.pk)
-            .exists()
-        ):
-            return Response(
-                {"error": "Product already in cart with a different variant"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # Advisory like the add path: payment's summed re-check is the authority.
-        if quantity > _cart_available(cart_item.product, variant):
-            return Response(
-                {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
-            )
-
-        cart_item.quantity = quantity
-        cart_item.variant = variant
-        try:  # A lost retarget race reads as the sequential 400 above.
-            with_deadlock_retries(_save_cart_line, cart_item)
         except IntegrityError:
             return Response(
                 {"error": "Product already in cart with a different variant"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if refusal is not None:
+            return refusal
 
         return Response(serialize_cart(cart))
 

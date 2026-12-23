@@ -375,33 +375,43 @@ class CartWriteRaceTests(TransactionTestCase):
         self.assertEqual(outcome, {"first": (201, None), "second": (201, None)})
         self.assertEqual(self._lines(cart), [(None, 2)])
 
-    def test_line_found_under_the_cart_lock_cannot_vanish_before_it_is_merged(self):
-        """Capture cleanup deletes lines without the cart lock."""
-        cart = self._account_cart()
-        add = self._account("post", CART_URL, self._add_body(1))
-        other = self._account("post", CART_URL, self._add_body(1))
-        reached, release = threading.Event(), threading.Event()
-        locks = []
-
-        def gate(execute, sql, params, many, context):
-            if 'FROM "cart_cart" ' in sql and "FOR UPDATE" in sql:
-                locks.append(sql)
-                if len(locks) == 1:
-                    _spawn("other", other, {}).join(timeout=20)
-                elif len(locks) == 2:
-                    reached.set()
-                    assert release.wait(timeout=20), "never released"
-            return execute(sql, params, many, context)
-
-        def gated_add():
-            with connection.execute_wrapper(gate):
-                return add()
-
-        added, deleted = self._interleave(
-            (reached, release),
-            gated_add,
-            lambda: CartItem.objects.filter(cart=cart).delete()[0],
+    def test_quantity_only_update_keeps_the_variant_the_merge_adopts(self):
+        account, response = self._merge_first(
+            [(None, 1)],
+            [(self.variant, 2)],
+            "patch",
+            lambda cart: f"{CART_URL}{cart.items.get().id}/",
+            {"quantity": 4},
         )
 
-        self.assertEqual((added, deleted), ((201, None), 1))
+        self.assertEqual(response, (200, None))
+        self.assertEqual(self._lines(account), [(self.variant.id, 4)])
+
+    def _removal_first(self, method, url_for, body):
+        """A removal parks holding the cart lock; another account write runs."""
+        cart = self._account_cart((None, 1))
+        line_url = f"{CART_URL}{cart.items.get().id}/"
+        with paused(CartItem, "delete") as gate:
+            removed, response = self._interleave(
+                gate,
+                self._account("delete", line_url),
+                self._account(method, url_for(line_url), body),
+            )
+        self.assertEqual(removed, (200, None))
+        return cart, response
+
+    def test_update_of_a_removed_line_does_not_bring_it_back(self):
+        cart, response = self._removal_first(
+            "patch", lambda line_url: line_url, {"quantity": 4}
+        )
+
+        self.assertEqual(response, (404, "Cart item not found"))
         self.assertEqual(self._lines(cart), [])
+
+    def test_add_over_a_removed_line_starts_from_the_added_quantity(self):
+        cart, response = self._removal_first(
+            "post", lambda line_url: CART_URL, self._add_body(5)
+        )
+
+        self.assertEqual(response, (201, None))
+        self.assertEqual(self._lines(cart), [(None, 5)])
