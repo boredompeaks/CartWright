@@ -92,6 +92,7 @@ class RowMoneyField(MoneyField):
 class OrderItemSerializer(serializers.ModelSerializer):
     price = RowMoneyField()
     subtotal = RowMoneyField()
+    tax_amount = RowMoneyField()
 
     class Meta:
         model = OrderItem
@@ -105,6 +106,7 @@ class OrderItemSerializer(serializers.ModelSerializer):
             "price",
             "quantity",
             "subtotal",
+            "tax_amount",
             "currency",
         ]
 
@@ -116,6 +118,7 @@ class OrderItemSerializer(serializers.ModelSerializer):
             "variant_name",
             "price",
             "subtotal",
+            "tax_amount",
             "currency",
         ]
 
@@ -145,6 +148,7 @@ class OrderSerializer(serializers.ModelSerializer):
     discount_amount = RowMoneyField()
     total_amount = RowMoneyField()
     shipping_amount = RowMoneyField()
+    tax_amount = RowMoneyField()
 
     class Meta:
         model = Order
@@ -175,6 +179,9 @@ class OrderSerializer(serializers.ModelSerializer):
             # method is retired; null method means a real zero charge.
             "shipping_method",
             "shipping_amount",
+            # Frozen tax snapshot copies: read-only, additive fields.
+            "tax_amount",
+            "tax_inclusive",
             # Frozen label: a hard-deleted ShippingMethod nulls the method but
             # this still names what the customer bought.
             "shipping_method_code",
@@ -205,6 +212,8 @@ class OrderSerializer(serializers.ModelSerializer):
             "total_amount",
             "shipping_method",
             "shipping_amount",
+            "tax_amount",
+            "tax_inclusive",
             "shipping_method_code",
             "currency",
             "items",
