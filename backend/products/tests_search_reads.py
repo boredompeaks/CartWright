@@ -211,7 +211,7 @@ class CatalogueSearchPlanTests(ApiTestCase):
 @tag("bench")
 @PG_ONLY
 class CatalogueSearchBenchTests(ApiTestCase):
-    def _report(self, variants):
+    def _report(self, variants, **options):
         output = io.StringIO()
         call_command(
             "catalogue_bench",
@@ -219,6 +219,7 @@ class CatalogueSearchBenchTests(ApiTestCase):
             products=20,
             variants_per_product=variants,
             stdout=output,
+            **options,
         )
         return output.getvalue()
 
@@ -232,6 +233,11 @@ class CatalogueSearchBenchTests(ApiTestCase):
                     rf"search_case sku term='[0-9A-F]{{12}}' part={part} "
                     rf"count=1 queries={queries} ms={ms} ",
                 )
+
+    def test_plans_rank_by_the_term_one_node_per_line(self):
+        report = self._report(2, plans=True)
+        self.assertRegex(report, r"Sort Key: .*similarity\(.*'rose'")
+        self.assertIn("\nExecution Time: ", report)
 
     def test_sku_case_is_skipped_without_an_active_sku(self):
         report = self._report(0)
