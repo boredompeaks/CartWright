@@ -145,11 +145,13 @@ def _product_scans(lines):
 
 
 def _bench_sku_in_db():
-    return (
+    skus = (
         ProductVariant.objects.filter(is_active=True)
         .order_by("id")
-        .values_list("sku", flat=True)[ProductVariant.objects.count() // 3]
+        .values_list("sku", flat=True)
     )
+    active = skus.count()
+    return skus[active // 3] if active else None
 
 
 class Command(BaseCommand):
@@ -180,7 +182,11 @@ class Command(BaseCommand):
                 )
         if options["search"]:
             for case, term in SEARCH_CASES:
-                self._measure_search(case, term or _bench_sku_in_db(), options["plans"])
+                term = term or _bench_sku_in_db()
+                if term is None:
+                    self.stdout.write(f"search_case {case} skipped: no active SKU")
+                    continue
+                self._measure_search(case, term, options["plans"])
 
     def _measure_search(self, case, term, show_plans):
         filtered = _apply_search(_catalogue_queryset(), term)

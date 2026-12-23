@@ -1,8 +1,10 @@
 """Catalogue search: the result set, its wildcard handling and its plan."""
 
+import io
 import unittest
 from decimal import Decimal
 
+from django.core.management import call_command
 from django.db import connection
 from django.db.models import Exists, OuterRef, Q
 from django.test import tag
@@ -171,3 +173,26 @@ class CatalogueSearchPlanTests(ApiTestCase):
         for column in ("name", "description", "category", "variant_sku"):
             self.assertIn(f"products_{column}_trgm_idx", plan, plan)
         self.assertNotIn("Seq Scan on products_", plan, plan)
+
+
+@tag("bench")
+@PG_ONLY
+class CatalogueSearchBenchTests(ApiTestCase):
+    def _report(self, variants):
+        output = io.StringIO()
+        call_command(
+            "catalogue_bench",
+            "--search",
+            products=20,
+            variants_per_product=variants,
+            stdout=output,
+        )
+        return output.getvalue()
+
+    def test_sku_case_is_measured(self):
+        self.assertIn("search_case sku term=", self._report(2))
+
+    def test_sku_case_is_skipped_without_an_active_sku(self):
+        report = self._report(0)
+        self.assertIn("search_case sku skipped: no active SKU", report)
+        self.assertIn("search_case one_char term='q'", report)
