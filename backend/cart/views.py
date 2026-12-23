@@ -22,9 +22,9 @@ from orders._deadlock import map_deadlock_exhaustion, with_deadlock_retries
 from orders.views.checkout import validate_redeemable_coupon
 from products.models import Product, ProductVariant
 
-from .models import Cart, CartItem
+from .models import CartItem
 from .serializers import CartSerializer, serialize_cart
-from .services import issue_guest_id, resolve_cart
+from .services import issue_guest_id, lock_cart, resolve_cart
 
 
 class CartMutationRateThrottle(ScopedRateThrottle):
@@ -69,7 +69,6 @@ def _resolve_cart_variant(product, variant_id):
 def _line_variant_unavailable(product, variant):
     """The uniform 404 for a variant checkout would refuse on this line.
 
-    task: PR174-delta2
     A re-add or quantity-only PATCH keeps the line's variant, so one retired
     after the add must be refused here exactly as checkout refuses it
     (``_cart_line_variant_unavailable``) instead of reporting success.
@@ -135,6 +134,24 @@ _MERGE_RETARGET = "retarget"
 _MERGE_APPLIED = "applied"
 
 
+def _matching_line(lines, variant):
+    """The line an add of ``variant`` folds into, if any.
+
+    A named variant takes its own line, else the legacy one; an unnamed add
+    takes the legacy line, else the sole line.
+    """
+    if variant is not None:
+        return (
+            lines.filter(variant=variant).first()
+            or lines.filter(variant__isnull=True).first()
+        )
+    candidates = list(lines)
+    for line in candidates:
+        if line.variant_id is None:
+            return line
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _adopt_locked_line(lines, cart_item, product, variant, quantity):
     """Adopt an explicit variant onto a locked legacy line, exactly once.
 
@@ -143,6 +160,7 @@ def _adopt_locked_line(lines, cart_item, product, variant, quantity):
     and never replays a stale quantity.
     """
     with transaction.atomic():
+        lock_cart(cart_item.cart)
         locked = (
             lines.select_for_update()
             .filter(pk=cart_item.pk, variant__isnull=True)
@@ -167,19 +185,41 @@ def _adopt_locked_line(lines, cart_item, product, variant, quantity):
 
 
 def _create_cart_line(cart, product, variant, quantity):
-    """Insert one cart line in its own retried transaction."""
+    """Add under the cart lock; returns a refusal Response or None.
+
+    The caller's lookup was unlocked, so a line that appeared since (another
+    add, the sign-in merge) is folded into instead of duplicated.
+    """
     with transaction.atomic():
-        return CartItem.objects.create(
-            cart=cart, product=product, variant=variant, quantity=quantity
-        )
+        lock_cart(cart)
+        lines = cart.items.filter(product=product)
+        # Sale cleanup deletes without the cart lock: lock the match or miss it.
+        line = _matching_line(lines.select_for_update(), variant)
+        if line is None:
+            if variant is None and lines.exists():
+                return Response(
+                    {"error": "variant_id is required"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            CartItem.objects.create(
+                cart=cart, product=product, variant=variant, quantity=quantity
+            )
+            return None
+        if variant is not None and line.variant_id is None:
+            outcome = _adopt_locked_line(lines, line, product, variant, quantity)
+        else:
+            outcome = _merge_locked_line(
+                line, product, variant, variant is not None, quantity
+            )
+        return outcome if isinstance(outcome, Response) else None
 
 
 def _merge_locked_line(cart_item, product, variant, explicit_variant, quantity):
     """One locked merge attempt: an outcome marker or a refusal Response."""
     with transaction.atomic():
+        lock_cart(cart_item.cart)
         locked = CartItem.objects.select_for_update().filter(pk=cart_item.pk).first()
         if locked is None:
-            cart_item.save()
             return _MERGE_MISSING
         if explicit_variant and locked.variant_id != variant.id:
             return _MERGE_RETARGET
@@ -196,38 +236,68 @@ def _merge_locked_line(cart_item, product, variant, explicit_variant, quantity):
         return _MERGE_APPLIED
 
 
-def _save_cart_line(cart_item):
-    """Persist the view's absolute line state in its own retried transaction."""
+def _save_cart_line(cart_item, named_variant, quantity):
+    """Gate and write one edit under the cart lock; a refusal Response or None.
+
+    The line is re-read: the sign-in merge or a removal may have changed it
+    while this request waited, and an unnamed variant keeps the current one.
+    """
     with transaction.atomic():
-        cart_item.save()
+        cart = lock_cart(cart_item.cart)
+        line = cart.items.select_for_update().filter(pk=cart_item.pk).first()
+        if line is None:
+            return Response(
+                {"error": "Cart item not found"}, status=status.HTTP_404_NOT_FOUND
+            )
+        product = cart_item.product
+        variant = named_variant or line.variant
+
+        refusal = _line_variant_unavailable(product, variant)
+        if refusal is not None:
+            return refusal
+
+        others = cart.items.filter(product=product, variant=variant)
+        if others.exclude(pk=line.pk).exists():
+            return Response(
+                {"error": "Product already in cart with a different variant"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Advisory like the add path: payment's summed re-check is the authority.
+        if quantity > _cart_available(product, variant):
+            return Response(
+                {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
+            )
+
+        line.quantity = quantity
+        line.variant = variant
+        line.save(update_fields=["quantity", "variant"])
+        return None
 
 
 def _delete_cart_line(cart_item):
     """Delete one line in its own retried transaction."""
     with transaction.atomic():
+        lock_cart(cart_item.cart)
         cart_item.delete()
 
 
-def _clear_coupon(cart_pk):
+def _clear_coupon(cart):
     """Remove the applied coupon under the cart lock; returns the cart body."""
     with transaction.atomic():
-        locked = Cart.objects.select_for_update().get(pk=cart_pk)
+        locked = lock_cart(cart)
         if locked.coupon_id:
             locked.coupon = None
             locked.save(update_fields=["coupon"])
-        # PR361: prefetch the response graph before serializing, like every
-        # other cart response path.
         return serialize_cart(locked)
 
 
-def _apply_coupon(cart_pk, coupon):
+def _apply_coupon(cart, coupon):
     """Store the validated coupon under the cart lock; returns the cart body."""
     with transaction.atomic():
-        locked = Cart.objects.select_for_update().get(pk=cart_pk)
+        locked = lock_cart(cart)
         locked.coupon = coupon
         locked.save(update_fields=["coupon"])
-        # PR361: prefetch the response graph before serializing, like every
-        # other cart response path.
         return serialize_cart(locked)
 
 
@@ -251,9 +321,7 @@ def _apply_coupon(cart_pk, coupon):
 @map_deadlock_exhaustion
 def cart_detail(request):
 
-    # Ownership lives in one place: a signed-in caller gets the account cart, a
-    # guest the session cart. A GET is the SPA's boot call and must not mint
-    # either row: no session or cart exists until the first mutation.
+    # The boot GET must not mint a session or cart row.
     if request.method == "GET":
         response = Response(serialize_cart(resolve_cart(request, create=False)))
         issue_guest_id(request, response)
@@ -303,9 +371,7 @@ def cart_detail(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # #108/#130 slice E: the line may name a variant; an omitted one
-        # resolves to the sole active variant. Unknown/foreign/retired
-        # variants answer the uniform product 404.
+        # Unknown, foreign and retired variants answer the uniform product 404.
         variant_id = body.get("variant_id")
         explicit_variant = variant_id not in (None, "")
         variant, refusal = _resolve_cart_variant(product, variant_id)
@@ -318,68 +384,45 @@ def cart_detail(request):
                 {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
             )
 
-        # One line per (product, variant): an exact variant merges into its
-        # line, a legacy line adopts an explicit variant, and a
-        # variant-less re-add merges into its legacy line or the sole
-        # existing line; any other variant mints its own line.
-        lines = CartItem.objects.filter(cart=cart, product=product)
-        cart_item = None
-        quantity_applied = False  # PR198-delta2: adoption already added qty.
-        if explicit_variant:
-            cart_item = lines.filter(variant=variant).first()
-            if cart_item is None:
-                cart_item = lines.filter(variant__isnull=True).first()
-            if cart_item is not None and cart_item.variant_id is None:
-                if cart_item.quantity + quantity > _cart_available(product, variant):
-                    return Response(
-                        {"error": "Not enough stock"},
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
-                # PR198-delta3: locked qty gates F() (+delta2 one UPDATE, no torn read).
-                try:
-                    adopted = with_deadlock_retries(
-                        _adopt_locked_line,
-                        lines,
-                        cart_item,
-                        product,
-                        variant,
-                        quantity,
-                    )
-                except IntegrityError:
-                    adopted = False
-                if isinstance(adopted, Response):
-                    return adopted
-                if not adopted:
-                    cart_item = None
-                else:
-                    quantity_applied = True
-        else:
-            cart_item = lines.filter(variant__isnull=True).first()
-            if cart_item is None and lines.count() == 1:
-                cart_item = lines.first()
-            if cart_item is None and lines.exists():
+        # The related manager caches ``cart`` on each line for the writers' lock.
+        lines = cart.items.filter(product=product)
+        cart_item = _matching_line(lines, variant)
+        quantity_applied = False  # Adoption already added the quantity.
+        if explicit_variant and cart_item is not None and cart_item.variant_id is None:
+            if cart_item.quantity + quantity > _cart_available(product, variant):
                 return Response(
-                    {"error": "variant_id is required"},
+                    {"error": "Not enough stock"},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-        created = cart_item is None
-        if created:
             try:
-                cart_item = with_deadlock_retries(
-                    _create_cart_line, cart, product, variant, quantity
+                adopted = with_deadlock_retries(
+                    _adopt_locked_line,
+                    lines,
+                    cart_item,
+                    product,
+                    variant,
+                    quantity,
                 )
             except IntegrityError:
-                created = False
-                cart_item = CartItem.objects.get(
-                    cart=cart, product=product, variant=variant
-                )
+                adopted = False
+            if isinstance(adopted, Response):
+                return adopted
+            if not adopted:
+                cart_item = None
+            else:
+                quantity_applied = True
 
-        if not created:
+        if cart_item is None:
+            refusal = with_deadlock_retries(
+                _create_cart_line, cart, product, variant, quantity
+            )
+            if refusal is not None:
+                return refusal
+        else:
             gate_variant = variant if explicit_variant else cart_item.variant
             refusal = _line_variant_unavailable(product, gate_variant)
             if refusal is not None:
                 return refusal
-            # PR198-delta3: adoption already folded qty into the locked row.
             new_quantity = (
                 cart_item.quantity
                 if quantity_applied
@@ -395,35 +438,25 @@ def cart_detail(request):
             if explicit_variant:
                 cart_item.variant = variant
             if not quantity_applied:
-                # PR198-delta4: locked row alone gates/merges; a retargeted
-                # explicit line falls through to create/refetch below.
-                while True:
-                    outcome = with_deadlock_retries(
-                        _merge_locked_line,
-                        cart_item,
-                        product,
-                        variant,
-                        explicit_variant,
-                        quantity,
+                outcome = with_deadlock_retries(
+                    _merge_locked_line,
+                    cart_item,
+                    product,
+                    variant,
+                    explicit_variant,
+                    quantity,
+                )
+                if isinstance(outcome, Response):
+                    return outcome
+                if outcome in (_MERGE_RETARGET, _MERGE_MISSING):
+                    # The line moved or was removed: add afresh under the lock.
+                    refusal = _line_variant_unavailable(
+                        product, variant
+                    ) or with_deadlock_retries(
+                        _create_cart_line, cart, product, variant, quantity
                     )
-                    if outcome in (_MERGE_APPLIED, _MERGE_MISSING):
-                        break
-                    if isinstance(outcome, Response):
-                        return outcome
-                    refusal = _line_variant_unavailable(product, variant)
                     if refusal is not None:
                         return refusal
-                    try:
-                        with_deadlock_retries(
-                            _create_cart_line, cart, product, variant, quantity
-                        )
-                    except IntegrityError:
-                        cart_item = CartItem.objects.get(
-                            cart=cart, product=product, variant=variant
-                        )
-                        cart_item.quantity += quantity
-                    else:
-                        break
 
         return Response(serialize_cart(cart), status=status.HTTP_201_CREATED)
 
@@ -454,7 +487,7 @@ def cart_item_detail(request, item_id):
         return Response({"error": "Cart not found"}, status=status.HTTP_404_NOT_FOUND)
 
     try:
-        cart_item = CartItem.objects.get(id=item_id, cart=cart)
+        cart_item = cart.items.get(id=item_id)
 
     except CartItem.DoesNotExist:
         return Response(
@@ -485,59 +518,30 @@ def cart_item_detail(request, item_id):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # #108/#130 slice E: a PATCH may re-target the line at another
-        # variant of the same product (validated exactly like the add
-        # path); an absent or blank key keeps the line's current variant.
-        # Blank (""/None) names no variant, exactly as POST treats it
-        # (its ``explicit_variant`` check): only a named variant
-        # re-targets, so a blank never silently clears attribution to a
-        # legacy line.
+        # Only a named variant re-targets; a blank never clears the attribution.
+        variant = None
         if body.get("variant_id") not in (None, ""):
             variant, refusal = _resolve_cart_variant(
                 cart_item.product, body.get("variant_id")
             )
             if refusal is not None:
                 return refusal
-        else:
-            variant = cart_item.variant
 
-        refusal = _line_variant_unavailable(cart_item.product, variant)
-        if refusal is not None:
-            return refusal
-
-        if (
-            CartItem.objects.filter(
-                cart=cart, product=cart_item.product, variant=variant
+        try:  # A lost retarget race reads as a duplicate line.
+            refusal = with_deadlock_retries(
+                _save_cart_line, cart_item, variant, quantity
             )
-            .exclude(pk=cart_item.pk)
-            .exists()
-        ):
-            return Response(
-                {"error": "Product already in cart with a different variant"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # Advisory like the add path: payment's summed re-check is the authority.
-        if quantity > _cart_available(cart_item.product, variant):
-            return Response(
-                {"error": "Not enough stock"}, status=status.HTTP_400_BAD_REQUEST
-            )
-
-        cart_item.quantity = quantity
-        cart_item.variant = variant
-        try:  # PR198-delta1: a lost retarget race reads as the sequential 400 above.
-            with_deadlock_retries(_save_cart_line, cart_item)
         except IntegrityError:
             return Response(
                 {"error": "Product already in cart with a different variant"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if refusal is not None:
+            return refusal
 
-        return Response(serialize_cart(cart_item.cart))
+        return Response(serialize_cart(cart))
 
     elif request.method == "DELETE":
-        cart = cart_item.cart
-
         with_deadlock_retries(_delete_cart_line, cart_item)
 
         return Response(serialize_cart(cart), status=status.HTTP_200_OK)
@@ -575,7 +579,7 @@ def cart_coupon(request):
     if request.method == "DELETE":
         # Idempotent by contract: removing with no coupon applied still succeeds
         # and returns the cart body so the client can re-render without a GET.
-        data = with_deadlock_retries(_clear_coupon, cart.pk)
+        data = with_deadlock_retries(_clear_coupon, cart)
 
         return Response(data)
 
@@ -593,8 +597,6 @@ def cart_coupon(request):
     if rejection is not None:
         return rejection
 
-    # Lock the cart row around the write: this serializes a concurrent
-    # apply/remove pair (double submit) on the cart.
-    data = with_deadlock_retries(_apply_coupon, cart.pk, coupon)
+    data = with_deadlock_retries(_apply_coupon, cart, coupon)
 
     return Response(data, status=status.HTTP_200_OK)

@@ -46,7 +46,9 @@ def browser_clients(count):
     return clients
 
 
+# pytest (mutmut) leaves admission control on, which sheds the second request.
 @tag("cart")
+@override_settings(ADMISSION_ENABLED=False)
 class ConcurrentFirstMutationTests(TransactionTestCase):
     """TransactionTestCase: both requests need real commits and row locks."""
 
@@ -90,7 +92,7 @@ class ConcurrentFirstMutationTests(TransactionTestCase):
             except Exception as exc:  # noqa: BLE001 - surfaced in the assertion below
                 entry = ("error", repr(exc), None)
             finally:
-                close_old_connections()
+                connection.close()
             with results_lock:
                 results[index] = entry
 
