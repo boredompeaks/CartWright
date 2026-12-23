@@ -11,6 +11,7 @@ from django.contrib.sessions.backends.base import CreateError
 from django.core.signing import BadSignature, Signer
 from django.db import IntegrityError, transaction
 from django.utils.crypto import get_random_string
+from rest_framework.exceptions import NotFound
 
 from common.authentication import GUEST_ID_COOKIE
 
@@ -103,6 +104,22 @@ def resolve_cart(request, create=True):
         return Cart.objects.filter(session_id=session_key).first()
     cart, _created = Cart.objects.get_or_create(session_id=session_key)
     return cart
+
+
+def lock_cart(cart):
+    """Lock ``cart``'s row before its lines, or 404 if it changed owner.
+
+    Every line writer takes this lock, so none can interleave with the sign-in
+    merge, which may adopt or delete a guest cart while the writer waits.
+    """
+    locked = (
+        Cart.objects.select_for_update()
+        .filter(pk=cart.pk, user_id=cart.user_id, session_id=cart.session_id)
+        .first()
+    )
+    if locked is None:
+        raise NotFound("Cart not found")
+    return locked
 
 
 def _merge_items(source, target):

@@ -90,7 +90,7 @@ class ConcurrentFirstMutationTests(TransactionTestCase):
             except Exception as exc:  # noqa: BLE001 - surfaced in the assertion below
                 entry = ("error", repr(exc), None)
             finally:
-                close_old_connections()
+                connection.close()
             with results_lock:
                 results[index] = entry
 
