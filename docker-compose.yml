@@ -4,9 +4,9 @@
 #
 # Orchestration: backend image, PostgreSQL, and the async substrate (Redis
 # broker, Celery worker, Celery beat). The storefront deploys separately
-# (frontend-deploy.yml). App configuration comes only from the env contract in
-# backend/.env.example and backend/.env.reference, passed through via env_file; nothing here can drift
-# from what settings.py reads.
+# (frontend-deploy.yml). env_file passes through the repo-root .env only:
+# backend/.env.example and backend/.env.reference document the keys, and a key from
+# .env.reference takes effect only once copied into .env.
 #
 # Local: docker compose up -d --build; then curl http://localhost:8000/health/
 # Release (migrations): scripts/release.sh - this file never migrates.
