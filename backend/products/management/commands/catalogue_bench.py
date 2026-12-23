@@ -192,7 +192,7 @@ class Command(BaseCommand):
         filtered = _apply_search(_catalogue_queryset(), term)
         with CaptureQueriesContext(connection) as page_queries:
             paginator = Paginator(_order_by_relevance(filtered, term), PAGE_SIZE)
-            list(paginator.get_page(1).object_list)
+            list(paginator.page(1).object_list)
         with CaptureQueriesContext(connection) as facet_queries:
             _facets_for(filtered)
         for part, captured in (("page", page_queries), ("facets", facet_queries)):

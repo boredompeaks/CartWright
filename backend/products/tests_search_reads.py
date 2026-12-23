@@ -1,8 +1,10 @@
 """Catalogue search: the result set, its wildcard handling and its plan."""
 
 import io
+import statistics
 import unittest
 from decimal import Decimal
+from unittest.mock import patch
 
 from django.core.management import call_command
 from django.db import connection
@@ -221,13 +223,14 @@ class CatalogueSearchBenchTests(ApiTestCase):
         return output.getvalue()
 
     def test_sku_case_is_measured_for_page_and_facets(self):
-        report = self._report(2)
-        for part, queries in (("page", 2), ("facets", 5)):
+        with patch.object(statistics, "median", return_value=2.0):
+            report = self._report(2)
+        for part, queries, ms in (("page", 2, "4.00"), ("facets", 5, "10.00")):
             with self.subTest(part=part):
                 self.assertRegex(
                     report,
                     rf"search_case sku term='[0-9A-F]{{12}}' part={part} "
-                    rf"count=1 queries={queries} ",
+                    rf"count=1 queries={queries} ms={ms} ",
                 )
 
     def test_sku_case_is_skipped_without_an_active_sku(self):
