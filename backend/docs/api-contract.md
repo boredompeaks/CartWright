@@ -59,8 +59,8 @@ the status-family label (`validation_error`, `not_authenticated`,
   so the envelope is uniform there too.
 
 Catalogue search (`GET /api/v1/store/products/?search=`) accepts at most
-`CATALOGUE_SEARCH_MAX_LENGTH` characters (default 100). A longer term is a 400
-with the message under `details.search`.
+100 characters (Unicode code points). A longer term is a 400 with the message
+under `details.search`.
 
 | Method & path | 1. Required permission | 2. Required request fields | 3. Validation constraints | 4. Expected state transition | 5. Transaction boundaries | 6. Idempotency requirements | 7. Audit-log behaviour | 8. Success response | 9. Possible errors | 10. Notifications / background jobs |
 |---|---|---|---|---|---|---|---|---|---|---|

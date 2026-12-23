@@ -10,7 +10,7 @@ from django.core.management import call_command
 from django.db import connection
 from django.db.backends.sqlite3.base import DatabaseWrapper
 from django.db.models import Exists, OuterRef, Q
-from django.test import SimpleTestCase, override_settings, tag
+from django.test import SimpleTestCase, tag
 
 from common.testing import ApiTestCase
 from products.management.commands.catalogue_bench import _product_scans
@@ -218,14 +218,6 @@ class CatalogueSearchLengthTests(ApiTestCase):
             with self.subTest(character=character):
                 self.assertEqual(self._get(character * 100).status_code, 200)
                 self.assertEqual(self._get(character * 101).status_code, 400)
-
-    @override_settings(CATALOGUE_SEARCH_MAX_LENGTH=5)
-    def test_cap_is_read_from_settings(self):
-        self.assertEqual(self._get("abcde").status_code, 200)
-        response = self._get("abcdef")
-        self.assertEqual(
-            response.json()["details"], {"search": ["must be at most 5 characters"]}
-        )
 
 
 @tag("products")

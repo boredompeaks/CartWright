@@ -1054,9 +1054,6 @@ PAYMENT_FAILURE_SPIKE_WINDOW_SECONDS = _env_int(
 # artifact).
 PRODUCTS_PAGE_SIZE = _env_int("PRODUCTS_PAGE_SIZE", 12)
 
-# Search cost grows with term length. The default is Product.name's max_length.
-CATALOGUE_SEARCH_MAX_LENGTH = _env_positive_int("CATALOGUE_SEARCH_MAX_LENGTH", 100)
-
 # Catalogue read degradation (backpressure slice 4): a short versioned cache
 # and a breaker over the expensive catalogue GET. Entries stay readable for the
 # stale window, so an open breaker answers from cache instead of 503. The

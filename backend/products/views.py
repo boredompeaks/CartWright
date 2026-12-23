@@ -88,10 +88,16 @@ def _is_postgres():
     return connection.vendor == "postgresql"
 
 
+# Search cost grows with term length. Part of the API contract, mirrored by the
+# storefront's search box; the value is Product.name's max_length.
+_MAX_SEARCH_LENGTH = 100
+
+
 def _check_search_length(search):
-    limit = settings.CATALOGUE_SEARCH_MAX_LENGTH
-    if search and len(search) > limit:
-        raise DRFValidationError({"search": [f"must be at most {limit} characters"]})
+    if search and len(search) > _MAX_SEARCH_LENGTH:
+        raise DRFValidationError(
+            {"search": [f"must be at most {_MAX_SEARCH_LENGTH} characters"]}
+        )
 
 
 def _apply_search(queryset, search):
@@ -406,11 +412,7 @@ def _catalogue_payload(request):
     get=extend_schema(
         parameters=[
             _qparam(
-                "search",
-                type_={
-                    "type": "string",
-                    "maxLength": settings.CATALOGUE_SEARCH_MAX_LENGTH,
-                },
+                "search", type_={"type": "string", "maxLength": _MAX_SEARCH_LENGTH}
             ),
             _qparam("category"),
             _qparam("min_price", description="Decimal lower bound on the from-price."),
