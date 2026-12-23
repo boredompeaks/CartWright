@@ -88,6 +88,12 @@ def _is_postgres():
     return connection.vendor == "postgresql"
 
 
+def _check_search_length(search):
+    limit = settings.CATALOGUE_SEARCH_MAX_LENGTH
+    if search and len(search) > limit:
+        raise DRFValidationError({"search": [f"must be at most {limit} characters"]})
+
+
 def _apply_search(queryset, search):
     """Substring match on name, description, category or active-variant SKU,
     widened to typo tolerance by the trigram operators on PostgreSQL."""
@@ -399,7 +405,13 @@ def _catalogue_payload(request):
 @extend_schema_view(
     get=extend_schema(
         parameters=[
-            _qparam("search"),
+            _qparam(
+                "search",
+                type_={
+                    "type": "string",
+                    "maxLength": settings.CATALOGUE_SEARCH_MAX_LENGTH,
+                },
+            ),
             _qparam("category"),
             _qparam("min_price", description="Decimal lower bound on the from-price."),
             _qparam("max_price", description="Decimal upper bound on the from-price."),
@@ -431,6 +443,7 @@ def _catalogue_payload(request):
 def product_list(request):
 
     if request.method == "GET":
+        _check_search_length(request.query_params.get("search"))
         return catalogue_get(request, _catalogue_payload)
 
     # The GET branch above always returns, so a plain ``if`` is the

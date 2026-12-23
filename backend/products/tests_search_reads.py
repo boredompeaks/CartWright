@@ -10,7 +10,7 @@ from django.core.management import call_command
 from django.db import connection
 from django.db.backends.sqlite3.base import DatabaseWrapper
 from django.db.models import Exists, OuterRef, Q
-from django.test import SimpleTestCase, tag
+from django.test import SimpleTestCase, override_settings, tag
 
 from common.testing import ApiTestCase
 from products.management.commands.catalogue_bench import _product_scans
@@ -131,6 +131,24 @@ class CatalogueSearchMatchTests(ApiTestCase):
     def test_non_ascii_folding(self):
         self.assertEqual(self._found("éclat"), self._expect("accent"))
 
+    @PG_ONLY
+    def test_mistyped_sku_finds_its_product(self):
+        self.make_variant(
+            product=Product.objects.get(pk=self.ids["accent"]),
+            name="Numbered",
+            sku="QKV7-NERO-5083",
+            price="10.00",
+        )
+        self.assertEqual(self._found("QKV7-NERO-5038"), self._expect("accent"))
+
+    def test_description_matches_a_fragment_inside_a_word(self):
+        self.ids["blend"] = self.make_product(
+            name="Plume",
+            description="A patchoulivetiverblend accord.",
+            category="Woody",
+        ).pk
+        self.assertEqual(self._found("ulivet"), self._expect("blend"))
+
     def test_same_rows_as_the_single_or_predicate(self):
         for term in (
             "pure",
@@ -165,6 +183,49 @@ class CatalogueSearchMatchTests(ApiTestCase):
         with self.assertNumQueries(5):
             facets = _facets_for(queryset)
         self.assertEqual(facets["categories"], [{"value": "Woody", "count": 2}])
+
+
+@tag("products")
+class CatalogueSearchLengthTests(ApiTestCase):
+    url = "/api/v1/store/products/"
+
+    def _get(self, search, **params):
+        return self.client.get(self.url, {"search": search, **params})
+
+    def test_term_at_the_cap_is_searched(self):
+        name = "n" * 100
+        pk = self.make_product(name=name).pk
+        response = self._get(name)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual([row["id"] for row in response.data["results"]], [pk])
+
+    def test_term_over_the_cap_is_refused_before_any_query(self):
+        for params in ({}, {"facets": "1"}):
+            with self.subTest(params=params), self.assertNumQueries(0):
+                response = self._get("n" * 101, **params)
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(
+                response.json(),
+                {
+                    "error": "Validation failed.",
+                    "code": "validation_error",
+                    "details": {"search": ["must be at most 100 characters"]},
+                },
+            )
+
+    def test_cap_counts_characters_not_bytes(self):
+        for character in ("é", "क", "🌹"):
+            with self.subTest(character=character):
+                self.assertEqual(self._get(character * 100).status_code, 200)
+                self.assertEqual(self._get(character * 101).status_code, 400)
+
+    @override_settings(CATALOGUE_SEARCH_MAX_LENGTH=5)
+    def test_cap_is_read_from_settings(self):
+        self.assertEqual(self._get("abcde").status_code, 200)
+        response = self._get("abcdef")
+        self.assertEqual(
+            response.json()["details"], {"search": ["must be at most 5 characters"]}
+        )
 
 
 @tag("products")

@@ -261,6 +261,7 @@ export default function FilterBar() {
           <input
             id="product-search"
             type="search"
+            maxLength={100}
             value={term}
             onChange={(e) => setTerm(e.target.value)}
             placeholder="Search formulations or notes…"

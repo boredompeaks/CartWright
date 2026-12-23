@@ -6,14 +6,20 @@ import sys
 import tempfile
 import threading
 import time
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 from urllib.parse import urlparse
 
+from django.apps import apps
 from django.conf import settings
 from django.core.cache import cache, caches
-from django.test import SimpleTestCase
+from django.db import connection
+from django.db.models.signals import post_migrate
+from django.dispatch import Signal
+from django.test import SimpleTestCase, TestCase
+from django.test.runner import DiscoverRunner
 
 from common import test_isolation
 from common.test_isolation import (
@@ -335,6 +341,59 @@ class DatabaseSuiteLockTests(SimpleTestCase):
         self.assertEqual(
             LockedDiscoverRunner(verbosity=0, interactive=False).get_lock_key(),
             test_database_identity(),
+        )
+
+
+class RunnerAutovacuumTests(SimpleTestCase):
+    def test_database_setup_listens_for_post_migrate_only_while_it_runs(self):
+        signal_under_test = Signal()
+        common = apps.get_app_config("common")
+
+        def send():
+            signal_under_test.send(sender=common, using="default")
+
+        def build(runner, **kwargs):
+            send()
+            return "old config"
+
+        with (
+            mock.patch.object(test_isolation, "post_migrate", signal_under_test),
+            mock.patch.object(test_isolation, "disable_autovacuum") as disable,
+            mock.patch.object(
+                DiscoverRunner, "setup_databases", autospec=True, side_effect=build
+            ),
+        ):
+            runner = LockedDiscoverRunner(verbosity=0, interactive=False)
+            self.assertEqual(runner.setup_databases(), "old config")
+            send()
+        disable.assert_called_once_with(
+            sender=common, using="default", signal=signal_under_test
+        )
+        self.assertIsNot(post_migrate, signal_under_test)
+
+    def test_other_engines_are_left_alone(self):
+        other = mock.Mock(vendor="sqlite")
+        with mock.patch.object(test_isolation, "connections", {"default": other}):
+            test_isolation.disable_autovacuum(using="default")
+        other.cursor.assert_not_called()
+
+
+@unittest.skipUnless(connection.vendor == "postgresql", "autovacuum is PostgreSQL")
+class DisableAutovacuumTests(TestCase):
+    def test_every_model_table_is_switched_off(self):
+        tables = ("products_products", "products_productvariant", "auth_user_groups")
+        with connection.cursor() as cursor:
+            for table in tables:
+                cursor.execute(f"ALTER TABLE {table} SET (autovacuum_enabled = true)")
+        test_isolation.disable_autovacuum(using="default")
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT relname, reloptions FROM pg_class WHERE relname = ANY(%s)",
+                [list(tables)],
+            )
+            options = dict(cursor.fetchall())
+        self.assertEqual(
+            options, {table: ["autovacuum_enabled=false"] for table in tables}
         )
 
 
