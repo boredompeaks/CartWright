@@ -378,7 +378,7 @@ def phase1(H: Http, F: Ledger, bare: Http):
         "HMAC-SHA256 over the raw body is checked with hmac.compare_digest "
         "BEFORE any parsing application (orders/webhooks.py); with the secret "
         "unset the endpoint answers one uniform 503 and never accepts a "
-        "delivery (fail-closed, .env.example RAZORPAY_WEBHOOK_SECRET).",
+        "delivery (fail-closed, .env.reference RAZORPAY_WEBHOOK_SECRET).",
         "POST /api/v1/webhooks/razorpay/ x6 (forged signatures)",
         "; ".join(
             f"{n}={r['status']}"

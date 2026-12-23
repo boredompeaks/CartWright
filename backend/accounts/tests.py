@@ -1770,8 +1770,12 @@ class RefreshBodyWindowConfigTests(SimpleTestCase):
             )
 
     def test_window_knobs_are_documented_in_env_example(self):
-        with open(ENV_EXAMPLE, encoding="utf-8") as handle:
-            example = handle.read()
+        # Documented in either template: essentials in .env.example, optional
+        # knobs in the override-only .env.reference.
+        example = "\n".join(
+            (ENV_EXAMPLE.parent / name).read_text(encoding="utf-8")
+            for name in (".env.example", ".env.reference")
+        )
         for key in (
             "JWT_REFRESH_BODY_ACCEPT_ENABLED",
             "JWT_REFRESH_BODY_ACCEPT_START",

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import yaml
 from django.test import SimpleTestCase
+from dotenv import dotenv_values
 
 from tests.test_settings_security import run_settings_import
 
@@ -53,6 +54,15 @@ def read(relative_path):
 
 def code_lines(text):
     return [line for line in text.splitlines() if not line.strip().startswith("#")]
+
+
+def read_env_templates():
+    """Both env templates: essentials in .env.example, the optional knobs in the
+    override-only .env.reference. Documenting a key in either satisfies a pin;
+    dropping it from both still fails one."""
+    return "\n".join(
+        read(f"backend/{name}") for name in (".env.example", ".env.reference")
+    )
 
 
 # Every key a DJANGO_DEBUG=false boot must declare before config.settings will
@@ -1405,7 +1415,7 @@ class TlsHardeningDeployContractTests(SimpleTestCase):
         self.assertIn("X-Forwarded-Proto", compose)
 
     def test_the_env_example_documents_every_key_the_deploy_layer_sets(self):
-        example = read("backend/.env.example")
+        example = read_env_templates()
         for key in self.HARDENING_KEYS:
             with self.subTest(key=key):
                 self.assertIn(key, example)
@@ -1464,6 +1474,11 @@ class ClientIpProxyContractTests(SimpleTestCase):
         # Cloudflare edge + nginx. One was the defect: DRF keys on the last
         # XFF entry, which nginx then filled with the rotating edge address.
         self.assertEqual(self.compose_default("NUM_PROXIES"), "2")
+
+    def test_the_env_template_leaves_the_hop_count_to_compose(self):
+        # An active value in a copied .env outranks the compose default.
+        template = dotenv_values(REPO_ROOT / "backend/.env.example")
+        self.assertNotIn("NUM_PROXIES", template)
 
     def test_the_compose_value_boots_settings_trusting_two_hops(self):
         res = run_settings_import(
@@ -1615,7 +1630,7 @@ class DatabaseConnectionContractTests(SimpleTestCase):
                 self.assertIn(token, runbook)
 
     def test_env_example_documents_the_timeout_values(self):
-        example = read("backend/.env.example")
+        example = read_env_templates()
         for token in (
             "DB_CONN_MAX_AGE=60",
             "lock_timeout",

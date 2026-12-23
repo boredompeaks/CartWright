@@ -217,7 +217,7 @@ def _drain_interval_seconds() -> int:
 
     Celery beat is the default scheduler, so an undeclared cadence follows
     ``CELERY_BEAT_DRAIN_OUTBOX_SECONDS`` and the stale window stays five
-    beat ticks. A cron deployment (minute-based; see .env.example) declares
+    beat ticks. A cron deployment (minute-based; see .env.reference) declares
     its real period via ``NOTIFICATION_DRAIN_INTERVAL_SECONDS`` instead:
     expiring stamps on a shorter Celery interval 503s health between
     successful cron drains. Non-positive/unparseable values are ignored

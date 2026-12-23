@@ -1,3 +1,4 @@
+from django.db.models import Prefetch
 from rest_framework import serializers
 
 from common.money import is_exact_minor_units, quantize_money
@@ -223,6 +224,13 @@ class OrderSerializer(serializers.ModelSerializer):
         if not self.context.get("include_guest_token"):
             data.pop("guest_token", None)
         return data
+
+
+def with_order_read_relations(orders):
+    """Load what :class:`OrderSerializer` reads in a fixed number of queries."""
+    return orders.select_related("coupon", "shipping_method").prefetch_related(
+        Prefetch("items", queryset=OrderItem.objects.order_by("id"))
+    )
 
 
 class CouponPreviewSerializer(serializers.Serializer):

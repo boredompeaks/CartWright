@@ -6,7 +6,8 @@ ship independently through their own CI paths — a Django/DRF commerce API
 swappable provider, shipping, returns, audit) and a Next.js storefront on
 Cloudflare. The core is meant to be extended, not forked: storefronts and
 integrations sit on top of the API. Configuration is environment-driven
-(`.env` at runtime; the `.env.example` files document the keys); no secret or
+(`.env` at runtime; the `.env.example` files and `backend/.env.reference` document
+the keys); no secret or
 deployment URL lives in code.
 
 - **`backend/`** — Django 6.1 / Django REST Framework commerce API: JWT
@@ -99,7 +100,7 @@ npm run build         # next build
 
 The background sweeps — reservation expiry, notification-outbox drain and
 purge — are Celery tasks scheduled by beat (`CELERY_BEAT_*` cadences in
-`backend/.env.example`; the tasks in `backend/common/tasks.py` call the same
+`backend/.env.reference`; the tasks in `backend/common/tasks.py` call the same
 management commands a manual run uses). Compose ships the whole substrate:
 
 | service | image | command |

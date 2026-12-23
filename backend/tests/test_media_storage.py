@@ -210,7 +210,12 @@ class SettingsSourceHygieneTests(SimpleTestCase):
             self.assertNotIn(banned, source)
 
     def test_env_example_carries_no_tenant_literal_and_empty_s3_keys(self):
-        env_example = (BACKEND_DIR / ".env.example").read_text(encoding="utf-8")
+        # Scans both templates: the S3 knobs are optional, so they are documented
+        # in the override-only .env.reference (commented examples).
+        env_example = "\n".join(
+            (BACKEND_DIR / name).read_text(encoding="utf-8")
+            for name in (".env.example", ".env.reference")
+        )
         for banned in self._BANNED_LITERALS:
             self.assertNotIn(banned, env_example)
         for line in env_example.splitlines():

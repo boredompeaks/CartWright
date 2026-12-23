@@ -22,6 +22,8 @@ alert_cache/
 .env
 .env.*
 !.env.example
+# Override-only reference contract: commented examples, never a real .env.
+!.env.reference
 
 # Testing / coverage
 .coverage

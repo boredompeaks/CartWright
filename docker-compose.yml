@@ -1,8 +1,14 @@
+# Cartwright base app stack: db, redis, backend (gunicorn web), worker and beat.
+# Start from the repo root: docker compose up -d --build   (migrations: scripts/release.sh).
+# Env comes from the repo-root .env, derived from backend/.env.example.
+# Base file: compose.uat.yml, then docker-compose.guard.yml, stack over it with -f
+# (later files win); the monitoring and test files are standalone.
+#
 # Orchestration: backend image, PostgreSQL, and the async substrate (Redis
 # broker, Celery worker, Celery beat). The storefront deploys separately
-# (frontend-deploy.yml). App configuration comes only from the env contract in
-# backend/.env.example, passed through via env_file; nothing here can drift
-# from what settings.py reads.
+# (frontend-deploy.yml). env_file passes through the repo-root .env only:
+# backend/.env.example and backend/.env.reference document the keys, and a key from
+# .env.reference takes effect only once copied into .env.
 #
 # Local: docker compose up -d --build; then curl http://localhost:8000/health/
 # Release (migrations): scripts/release.sh - this file never migrates.
@@ -264,7 +270,7 @@ services:
     # env cadences), and after a recreate at most one due sweep fires early -
     # safe because each sweep is the same idempotent management command a
     # manual run executes, and a queue drained twice per tick was already
-    # declared safe when the drain was written (backend/.env.example).
+    # declared safe when the drain was written (backend/.env.reference).
     command: celery -A config beat -l info -s /tmp/celerybeat-schedule
     # Same inherited-HEALTHCHECK problem as the worker; same fix.
     healthcheck:

@@ -338,7 +338,7 @@ class Command(BaseCommand):
         if not raw:
             raise CommandError(
                 "backup_db refuses to run without a backup directory: set "
-                "BACKUP_DIR (see backend/.env.example) or pass "
+                "BACKUP_DIR (see backend/.env.reference) or pass "
                 "--output-dir. A dump written to a container's writable "
                 "layer is lost when the container is replaced, which is the "
                 "failure this command exists to prevent."
