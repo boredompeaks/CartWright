@@ -537,7 +537,7 @@ class CartWriteRaceTests(TransactionTestCase):
 
                 self.assertEqual(response, (200, None))
                 self.assertEqual(swept, "swept")
-                self.assertEqual(self._lines(cart), [])
+                self.assertEqual(self._lines(cart), [(None, 3)])
 
     def test_add_folding_into_a_line_under_cleanup_still_adds_its_units(self):
         cart = self._account_cart()

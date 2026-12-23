@@ -13,7 +13,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import F, Q
 from django.utils import timezone
 
-from cart.models import Cart
+from cart.services import consume_sold_lines
 from common.models import AuditEvent
 from orders.events import notify_transition
 from orders.inventory import coupon_committed_uses
@@ -473,14 +473,12 @@ def _decrement_cod_sale_stock(order, shipment):
 def _record_cod_collection_side_effects(order, shipment):
     """The sale-commit bookkeeping collection owes and capture normally pays.
 
-    ``commit_order_sale`` cannot run here (its stock/coupon eligibility
-    refusals would roll back a scan that already happened at the door), so
-    collection records the facts that are already true: units sold
-    (decremented, logged-not-raised), the coupon slot redeemed, and the
-    linked cart's ordered lines consumed. Runs only on the
-    cod_pending->cod_collected transition, so replays cannot recount,
-    re-empty, or re-decrement.
+    ``commit_order_sale`` cannot run here: its stock/coupon refusals would roll
+    back a scan that already happened at the door. Runs only on the
+    cod_pending->cod_collected transition, so replays cannot repeat it.
     """
+    # Cart lines first: docs/conventions.md, "Lock order".
+    consume_sold_lines(order)
     _decrement_cod_sale_stock(order, shipment)
     if order.coupon_id is not None:
         coupon = Coupon.objects.select_for_update().get(pk=order.coupon_id)
@@ -512,43 +510,6 @@ def _record_cod_collection_side_effects(order, shipment):
                 coupon.usage_limit,
                 coupon.used_count,
             )
-    linked_cart = Cart.objects.filter(order=order).first()
-    if linked_cart is not None:
-        # Consume only the ordered lines: the cart stayed live between
-        # COD checkout and delivery, so anything the buyer added since
-        # must survive collection (prepaid's blanket empty is safe only
-        # because capture follows checkout by minutes, not days).
-        owed: dict[tuple[int, int | None], int] = {}
-        for item in order.items.all():
-            key = (item.product_id, item.variant_id)
-            owed[key] = owed.get(key, 0) + item.quantity
-        for cart_item in linked_cart.items.all().order_by("pk"):
-            key = (cart_item.product_id, cart_item.variant_id)
-            if cart_item.variant_id is None:
-                # A legacy cart line carries no variant; checkout resolved
-                # it onto the order line's variant, so it consumes from
-                # the owed entry for its product (exact-None first).
-                key = next(
-                    (
-                        candidate
-                        for candidate in sorted(
-                            owed,
-                            key=lambda candidate: (candidate[0], candidate[1] or 0),
-                        )
-                        if candidate[0] == cart_item.product_id and owed[candidate] > 0
-                    ),
-                    key,
-                )
-            remaining = owed.get(key, 0)
-            if remaining <= 0:
-                continue
-            if cart_item.quantity <= remaining:
-                owed[key] = remaining - cart_item.quantity
-                cart_item.delete()
-            else:
-                cart_item.quantity -= remaining
-                cart_item.save(update_fields=["quantity"])
-                owed[key] = 0
 
 
 def _apply_cod_scan_outcome(shipment, carrier_status):
