@@ -13,6 +13,7 @@ from .models import (
     ProductVariant,
     StockMovement,
     lock_catalogue_aggregates,
+    lock_variants_for_delete,
 )
 
 
@@ -424,6 +425,15 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
                 ready.append((old, -old_contrib, 0))
         return ready, pending_new
 
+    @staticmethod
+    def _is_referenced(variant):
+        return (
+            variant.cart_items.exists()
+            or variant.order_items.exists()
+            or variant.stock_movements.exists()
+            or variant.stock_reservations.exists()
+        )
+
     def _replace_variants(self, product, variants, *, opening=False):
         """Replace the variant set.
 
@@ -431,16 +441,15 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
         constant-total redistribution lands one per variant whose active
         contribution moved. Creation is the opening balance: ledger-exempt.
         """
-        # Product before variants. Variant rows stay FOR UPDATE because the
-        # reconcile below may delete them; it also resolves omitted stocks
-        # against these locked rows.
+        # Product before variants. Omitted stocks resolve against these locked
+        # rows; only rows about to be deleted are later raised to FOR UPDATE.
         locked_product = None
         if not opening:
             locked_product = Product.objects.select_for_update(no_key=True).get(
                 pk=product.pk
             )
         existing = (
-            list(product.variants.select_for_update().order_by("id"))
+            list(product.variants.select_for_update(no_key=True).order_by("id"))
             if not opening
             else list(product.variants.all())
         )
@@ -517,16 +526,13 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
                         delta=move_delta,
                         stock_after=stock_after,
                     )
-        for old in existing:
-            if old.id in claimed_ids:
-                continue
-            referenced = (
-                old.cart_items.exists()
-                or old.order_items.exists()
-                or old.stock_movements.exists()
-                or old.stock_reservations.exists()
-            )
-            if referenced:
+        unclaimed = [old for old in existing if old.id not in claimed_ids]
+        # Lock what looks deletable, then look again: a reference committed
+        # since the first look is seen, and none can commit after the lock.
+        doomed = {old.id for old in unclaimed if not self._is_referenced(old)}
+        lock_variants_for_delete(doomed)
+        for old in unclaimed:
+            if old.id not in doomed or self._is_referenced(old):
                 old.is_active = False
                 old.save(update_fields=["is_active"])
             else:

@@ -309,6 +309,11 @@ class Product(models.Model):
                         setattr(self, name, getattr(persisted, name))
             self._save_with_generated_slug(*args, **kwargs)
 
+    def delete(self, *args, **kwargs):
+        with transaction.atomic():
+            lock_products_for_delete([self.pk])
+            return super().delete(*args, **kwargs)
+
     def _save_with_generated_slug(self, *args, **kwargs):
         if self.slug:
             super().save(*args, **kwargs)
@@ -587,6 +592,30 @@ class Product(models.Model):
         return self.name
 
 
+def lock_variants_for_delete(variant_ids):
+    """Lock doomed variants FOR UPDATE, ascending, after their product.
+
+    A child row committed between the delete's collection and its DELETE would
+    fail the foreign key; FOR UPDATE makes that commit wait.
+    """
+    for chunk in _aggregate_chunks(sorted(variant_ids)):
+        list(
+            ProductVariant.objects.select_for_update()
+            .filter(pk__in=chunk)
+            .order_by("id")
+        )
+
+
+def lock_products_for_delete(product_ids):
+    """Lock doomed products, then their variants, before a cascading delete."""
+    ids = sorted(product_ids)
+    for chunk in _aggregate_chunks(ids):
+        list(Product.objects.select_for_update().filter(pk__in=chunk).order_by("id"))
+    lock_variants_for_delete(
+        ProductVariant.objects.filter(product_id__in=ids).values_list("pk", flat=True)
+    )
+
+
 class ProductVariantQuerySet(models.QuerySet):
     """Bulk writes keep Product's variant aggregates exact or are refused.
 
@@ -644,6 +673,7 @@ class ProductVariantQuerySet(models.QuerySet):
             lock_catalogue_aggregates()
             product_ids = set(self.values_list("product_id", flat=True))
             ids = self._lock_products(product_ids)
+            lock_variants_for_delete(self.values_list("pk", flat=True))
             result = super().delete()
             Product.refresh_aggregate_rows(ids)
         return result
@@ -880,6 +910,7 @@ class ProductVariant(models.Model):
                 .filter(pk=product_id)
                 .first()
             )
+            lock_variants_for_delete([self.pk])
             aggregate_before = (
                 ProductVariant.objects.filter(
                     product_id=product_id, is_active=True

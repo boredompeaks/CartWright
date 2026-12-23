@@ -5,18 +5,20 @@ not yet committed) and commits a child row from a second connection.
 """
 
 import threading
+import time
 import unittest
 from datetime import timedelta
 from decimal import Decimal
 
 from django.contrib import admin
-from django.contrib.auth.models import User
+from django.contrib.auth.models import Group, User
 from django.core.management import call_command
 from django.db import OperationalError, connection, transaction
 from django.test import RequestFactory, TransactionTestCase, tag
 from django.utils import timezone
 
 from cart.models import Cart, CartItem
+from common.roles import ROLE_ADMIN
 from orders.models import Order
 from products.models import Product, ProductVariant, StockMovement, StockReservation
 from products.serializers import _ProductWriteSerializer
@@ -51,6 +53,7 @@ class ProductWriterKeyShareTests(TransactionTestCase):
         self.staff = User.objects.create_superuser(
             "ks-staff", "ks-staff@example.com", "S3cure-Passphrase!"
         )
+        self.staff.groups.add(Group.objects.get_or_create(name=ROLE_ADMIN)[0])
         self.cart = Cart.objects.create(session_id="ks-cart")
 
     def _in_thread(self, target):
@@ -235,35 +238,244 @@ class ProductWriterKeyShareTests(TransactionTestCase):
             )
         )
 
-    def test_catalogue_variant_edit_admits_product_but_not_variant_references(self):
-        def edit():
+    def _commit_line(self, variant):
+        def add_line():
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute("SET LOCAL lock_timeout = '500ms'")
+                CartItem.objects.create(
+                    cart=self.cart,
+                    product=self.product,
+                    variant=variant,
+                    quantity=1,
+                )
+
+        return self._in_thread(add_line)
+
+    def _assert_line_refused(self, variant):
+        error = self._commit_line(variant)
+        self.assertIsInstance(error, OperationalError)
+        self.assertEqual(error.__cause__.sqlstate, "55P03")
+
+    def _paused_at(self, matches, work, during):
+        """Stall ``work`` before its first statement matching ``matches``."""
+        reached, resume, errors = threading.Event(), threading.Event(), []
+
+        def stall(execute, sql, params, many, context):
+            if not reached.is_set() and matches(sql):
+                reached.set()
+                resume.wait(timeout=60)
+            return execute(sql, params, many, context)
+
+        def run():
+            try:
+                with connection.execute_wrapper(stall):
+                    work()
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        try:
+            self.assertTrue(reached.wait(timeout=30), errors or "never paused")
+            during()
+        finally:
+            resume.set()
+            thread.join(timeout=30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+
+    def _wait_for_blocked_backend(self):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                )
+                if cursor.fetchone()[0]:
+                    return
+            time.sleep(0.01)
+        self.fail("the second writer never waited")
+
+    def _blocked_behind(self, holder, waiter):
+        """``waiter`` must queue behind ``holder``'s open transaction and finish."""
+        errors = []
+
+        def run():
+            try:
+                waiter()
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=run)
+
+        def probe():
+            thread.start()
+            self._wait_for_blocked_backend()
+
+        self._while_held(holder, probe)
+        thread.join(timeout=30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+
+    def _line_in_commit(self, variant):
+        """A cart line holding the KEY SHARE locks its COMMIT would take."""
+
+        def write():
+            CartItem.objects.create(
+                cart=self.cart, product=self.product, variant=variant, quantity=1
+            )
+            with connection.cursor() as cursor:
+                cursor.execute("SET CONSTRAINTS ALL IMMEDIATE")
+
+        return write
+
+    def _edit(self, rows, **data):
+        def run():
             serializer = _ProductWriteSerializer(
                 Product.objects.get(pk=self.product.pk),
-                data={
-                    "variants": [
-                        {"name": "First", "price": "100.00", "stock": 10},
-                        {"name": "Second", "price": "90.00", "stock": 4},
-                    ]
-                },
+                data={"variants": rows, **data},
+                context={"request": self._staff_request()},
                 partial=True,
             )
             serializer.is_valid(raise_exception=True)
-            serializer.save()
+            with transaction.atomic():
+                serializer.save()
 
+        return run
+
+    FIRST = {"name": "First", "price": "100.00", "stock": 10}
+    SECOND = {"name": "Second", "price": "100.00", "stock": 4}
+
+    def _staff_request(self):
+        request = RequestFactory().post("/admin/")
+        request.user = self.staff
+        return request
+
+    def _assert_delete_refuses_late_lines(self, delete, table, variant):
+        self._paused_at(
+            lambda sql: sql.startswith(f'DELETE FROM "{table}"'),
+            delete,
+            lambda: self._assert_line_refused(variant),
+        )
+        self.assertFalse(ProductVariant.objects.filter(pk=self.second.pk).exists())
+        self.assertFalse(self.cart.items.exists())
+
+    def test_variant_instance_delete_refuses_a_late_line(self):
+        self._assert_delete_refuses_late_lines(
+            ProductVariant.objects.get(pk=self.second.pk).delete,
+            "products_productvariant",
+            self.second,
+        )
+
+    def test_admin_variant_bulk_delete_refuses_a_late_line(self):
+        self._assert_delete_refuses_late_lines(
+            lambda: admin.site._registry[ProductVariant].delete_queryset(
+                self._staff_request(),
+                ProductVariant.objects.filter(pk=self.second.pk),
+            ),
+            "products_productvariant",
+            self.second,
+        )
+
+    def test_product_delete_refuses_a_late_line(self):
+        self._assert_delete_refuses_late_lines(
+            Product.objects.get(pk=self.product.pk).delete,
+            "products_productvariant",
+            self.second,
+        )
+
+    def test_admin_product_bulk_delete_refuses_a_late_line(self):
+        self._assert_delete_refuses_late_lines(
+            lambda: admin.site._registry[Product].delete_queryset(
+                self._staff_request(), Product.objects.filter(pk=self.product.pk)
+            ),
+            "products_productvariant",
+            self.second,
+        )
+
+    def test_catalogue_edit_admits_references_to_retained_variants(self):
         def probe():
-            self._assert_child_commits(None)
-            self._assert_refused(
-                lambda: Product.objects.select_for_update(
-                    no_key=True, nowait=True
-                ).filter(pk=self.product.pk)
-            )
-            # The reconcile may delete variants, so their lock stays exclusive.
-            self._assert_refused(
-                lambda: ProductVariant.objects.raw(
-                    "SELECT * FROM products_productvariant WHERE id = %s "
-                    "FOR KEY SHARE NOWAIT",
-                    [self.first.pk],
+            self.assertIsNone(self._commit_line(self.first))
+            for model, pk in (
+                (Product, self.product.pk),
+                (ProductVariant, self.first.pk),
+            ):
+                self._assert_refused(
+                    lambda model=model, pk=pk: model.objects.select_for_update(
+                        no_key=True, nowait=True
+                    ).filter(pk=pk)
                 )
-            )
 
-        self._while_held(edit, probe)
+        self._while_held(
+            self._edit([self.FIRST, {**self.SECOND, "price": "90.00"}]), probe
+        )
+        self.assertEqual(self.cart.items.get().variant_id, self.first.pk)
+
+    def _assert_second_retired_with_its_line(self):
+        self.second.refresh_from_db()
+        self.assertFalse(self.second.is_active)
+        self.assertEqual(self.cart.items.get().variant_id, self.second.pk)
+
+    def test_edit_keeps_a_line_committed_before_the_doomed_lock(self):
+        self._paused_at(
+            lambda sql: (
+                'FROM "products_productvariant"' in sql and sql.endswith(" FOR UPDATE")
+            ),
+            self._edit([self.FIRST]),
+            lambda: self.assertIsNone(self._commit_line(self.second)),
+        )
+        self._assert_second_retired_with_its_line()
+
+    def test_edit_waits_for_a_line_in_commit_on_a_doomed_variant(self):
+        self._blocked_behind(
+            self._line_in_commit(self.second), self._edit([self.FIRST])
+        )
+        self._assert_second_retired_with_its_line()
+
+    def test_edit_refuses_a_line_after_its_last_reference_check(self):
+        checked = []
+
+        def inside_the_delete(sql):
+            checked.append('FROM "cart_cartitem"' in sql)
+            return any(checked) and "pg_advisory_xact_lock" in sql
+
+        self._paused_at(
+            inside_the_delete,
+            self._edit([self.FIRST]),
+            lambda: self._assert_line_refused(self.second),
+        )
+        self.assertFalse(ProductVariant.objects.filter(pk=self.second.pk).exists())
+
+    def test_concurrent_edits_of_one_product_queue_without_deadlock(self):
+        self._blocked_behind(
+            self._edit([self.FIRST, {**self.SECOND, "price": "90.00"}]),
+            self._edit([self.FIRST]),
+        )
+        self.assertEqual(
+            list(self.product.variants.values_list("name", flat=True)), ["First"]
+        )
+
+    def test_key_changing_edits_still_refuse_references(self):
+        for data, first in (
+            ({}, {**self.FIRST, "sku": "KS-RENAMED"}),
+            ({"slug": "held-rose-renamed"}, self.FIRST),
+        ):
+            with self.subTest(data=data or "sku"):
+                self._while_held(
+                    self._edit([first, self.SECOND], **data),
+                    lambda: self._assert_line_refused(self.first),
+                )
+
+    def test_sku_change_waits_for_a_line_in_commit(self):
+        self._blocked_behind(
+            self._line_in_commit(self.first),
+            self._edit([{**self.FIRST, "sku": "KS-RENAMED"}, self.SECOND]),
+        )
+        self.first.refresh_from_db()
+        self.assertEqual(self.first.sku, "KS-RENAMED")

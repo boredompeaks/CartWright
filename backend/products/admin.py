@@ -19,6 +19,7 @@ from .models import (
     ProductVariant,
     StockMovement,
     lock_catalogue_aggregates,
+    lock_products_for_delete,
 )
 from .serializers import ProductSerializer
 
@@ -221,6 +222,12 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                 obj.image.url,
             )
         return "No image uploaded."
+
+    def delete_queryset(self, request, queryset):
+        # The bulk action skips Product.delete(), which takes these locks.
+        with transaction.atomic():
+            lock_products_for_delete(queryset.values_list("pk", flat=True))
+            super().delete_queryset(request, queryset)
 
     @admin.action(description="Adjust stock of selected products…")
     def adjust_stock(self, request, queryset):
