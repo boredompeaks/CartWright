@@ -46,6 +46,7 @@ from common.permissions import (
 )
 from config.openapi import ERROR_ENVELOPE_REF, enum_ref_field
 
+from . import lookups  # noqa: F401  (registers __substring)
 from .catalogue import catalogue_get
 from .models import (
     Product,
@@ -88,30 +89,33 @@ def _is_postgres():
 
 
 def _apply_search(queryset, search):
-    """Substring search on every engine; on PostgreSQL the trigram
-    operators (``%%``/``%%>``, GIN-indexed) widen it to typo tolerance.
-    SQLite keeps the pre-F7 icontains semantics byte-for-byte."""
-    sku_match = Q(sku__icontains=search)
-    if _is_postgres():
-        sku_match |= Q(sku__trigram_similar=search)
-    sku_exists = Exists(
-        ProductVariant.objects.filter(product=OuterRef("pk"), is_active=True).filter(
-            sku_match
-        )
+    """Substring match on name, description, category or active-variant SKU,
+    widened to typo tolerance by the trigram operators on PostgreSQL."""
+    product_match = (
+        Q(name__substring=search)
+        | Q(description__substring=search)
+        | Q(category__substring=search)
     )
-    match = (
-        Q(name__icontains=search)
-        | Q(description__icontains=search)
-        | Q(category__icontains=search)
-        | sku_exists
-    )
+    sku_match = Q(sku__substring=search)
     if _is_postgres():
-        match |= (
+        product_match |= (
             Q(name__trigram_similar=search)
             | Q(description__trigram_word_similar=search)
             | Q(category__trigram_similar=search)
         )
-    return queryset.filter(match)
+        sku_match |= Q(sku__trigram_similar=search)
+    # A union, not one OR: an OR across two tables cannot use either's indexes.
+    matches = (
+        Product.objects.filter(product_match)
+        .values("pk")
+        .order_by()
+        .union(
+            ProductVariant.objects.filter(sku_match, is_active=True)
+            .values("product_id")
+            .order_by()
+        )
+    )
+    return queryset.filter(pk__in=matches)
 
 
 def _order_by_relevance(queryset, search):
