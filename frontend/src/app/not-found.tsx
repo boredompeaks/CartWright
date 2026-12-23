@@ -14,7 +14,7 @@ export default function NotFound() {
         href="/"
         className="mt-8 inline-block bg-ink px-6 py-3 text-sm text-paper transition-colors hover:bg-bronze"
       >
-        Back to the house
+        Back to the store
       </Link>
     </section>
   );

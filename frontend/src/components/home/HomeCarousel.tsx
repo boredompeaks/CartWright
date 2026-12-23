@@ -46,7 +46,7 @@ export default function HomeCarousel({ products }: { products: Product[] }) {
           two square controls right, closed by a hairline (code.html:201). */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-hairline pb-6">
         <div>
-          <p className="text-eyebrow uppercase text-bronze">Formulations 2024</p>
+          <p className="text-eyebrow uppercase text-bronze">Just in</p>
           <h2 id={headingId} className="mt-2 font-display text-h1">
             New arrivals
           </h2>

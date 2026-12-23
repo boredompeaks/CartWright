@@ -282,9 +282,9 @@ describe("D1 checkout screen restyle (U-W12-T8)", () => {
 
   it("pairs each screen eyebrow with the focused step heading", () => {
     for (const [eyebrow, heading] of [
-      ["Lieu de Réception", "Carriage Destination"],
-      ["Inventaire Raisonné", "Order Verification"],
-      ["Règlement Scellé", "Payment Authorization"],
+      ["Delivery", "Delivery details"],
+      ["Review", "Check your order"],
+      ["Payment", "Pay securely"],
     ]) {
       expect(viewSource).toContain(
         `<p className="text-eyebrow text-bronze">${eyebrow}</p>`,

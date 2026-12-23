@@ -18,7 +18,7 @@ export default function AuthShell({
         <div className="mt-8">{children}</div>
       </div>
       <p className="mt-10 text-center text-eyebrow uppercase text-ink-secondary">
-        No. 04 · Formulation registers
+        Secure account
       </p>
     </div>
   );

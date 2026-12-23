@@ -120,7 +120,7 @@ function ParcelPanel({
     <article data-testid="shipment-parcel">
       <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-2">
         <p className="text-eyebrow uppercase text-ink">
-          {total > 1 ? `Parcel ${index + 1} of ${total}` : "Consignment"}
+          {total > 1 ? `Parcel ${index + 1} of ${total}` : "Parcel"}
         </p>
         <span className="border border-hairline px-2 py-0.5 text-xs uppercase tracking-wide text-ink-secondary">
           {humanizeStatus(parcel.status)}

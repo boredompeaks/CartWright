@@ -83,7 +83,7 @@ export default function ShippingPage() {
       <header className="flex flex-col gap-8 border-b border-hairline pb-10 lg:flex-row lg:items-end lg:justify-between">
         <div className="max-w-2xl">
           <p className="text-eyebrow uppercase text-bronze">
-            {site.name} · Shipping &amp; consignment
+            {site.name} · Shipping &amp; delivery
           </p>
           <h1 className="mt-3 font-display text-display tracking-tight">
             Shipping &amp; Delivery

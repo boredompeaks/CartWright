@@ -175,8 +175,8 @@ export default function AddressForm({
         ) : null}
         <div className="mt-2 flex flex-col gap-2 border-b border-hairline pb-4 sm:flex-row sm:items-start sm:justify-between sm:gap-6">
           <p className="max-w-2xl italic">
-            These carriage records are saved on this device only and remain
-            uncommitted until order transmission.
+            These details are saved on this device only and are not sent until
+            you place the order.
           </p>
           {!forgotten && (prefilledAtMount || hasStoredShipping()) ? (
             <button

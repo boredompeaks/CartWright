@@ -252,6 +252,12 @@ export default function CheckoutView() {
         : formatINR(chosenOption.amount)
       : null;
 
+  const estimatedTotal =
+    clientSubtotal +
+    (chosenOption && !chosenOption.free_shipping
+      ? Number(chosenOption.amount)
+      : 0);
+
   const requestEstimate = (details: ShippingDetails) => {
     const state = details.state.trim();
     const pincode = details.pincode.trim();
@@ -405,14 +411,14 @@ export default function CheckoutView() {
 
         {step === "details" && (
           <section aria-labelledby="step-details">
-            <p className="text-eyebrow text-bronze">Lieu de Réception</p>
+            <p className="text-eyebrow text-bronze">Delivery</p>
             <h2
               id="step-details"
               ref={stepHeading}
               tabIndex={-1}
               className="mt-1 font-display text-h2 tracking-tight"
             >
-              Carriage Destination
+              Delivery details
             </h2>
             <div className="mt-6">
               <AddressForm
@@ -434,14 +440,14 @@ export default function CheckoutView() {
 
         {step === "review" && shipping && (
           <section aria-labelledby="step-review">
-            <p className="text-eyebrow text-bronze">Inventaire Raisonné</p>
+            <p className="text-eyebrow text-bronze">Review</p>
             <h2
               id="step-review"
               ref={stepHeading}
               tabIndex={-1}
               className="mt-1 font-display text-h2 tracking-tight"
             >
-              Order Verification
+              Check your order
             </h2>
             <ul className="mt-6 divide-y divide-hairline border-y border-hairline">
               {cart.items.map((item) => (
@@ -533,14 +539,14 @@ export default function CheckoutView() {
 
         {step === "pay" && order && shipping && (
           <section aria-labelledby="step-pay">
-            <p className="text-eyebrow text-bronze">Règlement Scellé</p>
+            <p className="text-eyebrow text-bronze">Payment</p>
             <h2
               id="step-pay"
               ref={stepHeading}
               tabIndex={-1}
               className="mt-1 font-display text-h2 tracking-tight"
             >
-              Payment Authorization
+              Pay securely
             </h2>
             {/* D1 screen's reference box: a ruled two-column header carrying
                 the SERVER's reference and total (never derived here), then
@@ -685,7 +691,7 @@ export default function CheckoutView() {
             {order ? "Confirmed Total" : "Estimated Total"}
           </span>
           <span className="font-display text-h3 tabular-nums">
-            {formatINR(order ? order.total_amount : clientSubtotal)}
+            {formatINR(order ? order.total_amount : estimatedTotal)}
           </span>
         </div>
         <p className="mt-4 border-t border-hairline pt-4 text-small text-ink-secondary">

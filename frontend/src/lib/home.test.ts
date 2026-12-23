@@ -259,7 +259,7 @@ describe("carousel ARIA (§7 / xias components.md state + keyboard rules)", () =
 
 describe("screen composition (D1: eyebrow, hairlines, tabular money)", () => {
   it("carries the screen's section head: eyebrow, Playfair h2, counter", () => {
-    expect(carouselSource).toContain("Formulations 2024");
+    expect(carouselSource).toContain("Just in");
     expect(carouselSource).toMatch(
       /<h2 id=\{headingId\} className="mt-2 font-display text-h1">/,
     );
