@@ -57,7 +57,7 @@ class Command(BaseCommand):
         if not allowlist:
             raise CommandError(
                 "no probe recipient is allowlisted: set ALERT_RECIPIENTS to "
-                "your own staff mailboxes first (.env.example documents the "
+                "your own staff mailboxes first (.env.reference documents the "
                 "key). This command will not send to any other address."
             )
         recipients = self._recipients(options["recipient"], allowlist)

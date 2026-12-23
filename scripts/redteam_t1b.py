@@ -1024,7 +1024,7 @@ def phase7(H: Http, F, bare: Http):
         "the S3/media storage layer",
         "MAX_UPLOAD_MB validation, Pillow content verification and "
         "suffixed-key storage all fire on a real staff upload "
-        "(products.validate_image_size, .env.example media contract)",
+        "(products.validate_image_size, .env.reference media contract)",
         "the upload seam is reachable only through products.write (staff) "
         "and the Django admin (session+MFA); no staff account exists on "
         "this deployment (seed absent, R-17.9 MFA door)",

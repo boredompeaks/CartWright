@@ -1,7 +1,7 @@
 # Deploy runbook
 
 Operator-facing notes for the SPEC-2-04 / SPEC-22-03 deployment configuration.
-Every value named here is an env key; the full contract is `backend/.env.example`
+Every value named here is an env key; the full contract is `backend/.env.example` plus `backend/.env.reference`,
 and the repo-root `.env` (git-ignored, never committed) that `docker compose` and
 `scripts/release.sh` read.
 
@@ -69,7 +69,7 @@ between digits (`" 2"`, `"+2"`, `"1_0"`) are accepted and normalized,
 while a value `int()` cannot parse is refused by name at startup.
 That refusal is deliberately louder than silently serving at the wrong size.
 
-Admission control (`ADMISSION_*` in `backend/.env.example`) is adaptive: the
+Admission control (`ADMISSION_*` in `backend/.env.reference`) is adaptive: the
 concurrency limit moves with AIMD from the measured window p99 and queue
 delay, so it grows while latency stays under target and shrinks when it
 inflates; there is no static slot count to tune. The ceiling must stay below
@@ -92,7 +92,7 @@ ordinary slot and the staff health detail keeps one slot of its own.
 Concurrency is `workers x threads`: the defaults give **2 x 4 = 8**
 concurrent requests, replacing the old 3 sync workers where three slow
 outbound calls (a stalled Razorpay or SMTP wait, bounded by the
-`RAZORPAY_TIMEOUT` / `EMAIL_TIMEOUT` defaults in `backend/.env.example`)
+`RAZORPAY_TIMEOUT` / `EMAIL_TIMEOUT` defaults in `backend/.env.reference`)
 pinned the whole site. Raise threads first for that failure mode - a
 waiting thread costs almost nothing - and raise workers only with the
 CPU/RAM to feed them: a worker is a process, Python CPU work is GIL-bound
@@ -260,7 +260,7 @@ confirm them (that confirmation gap is #63). Two traps, both probed
 live: a bare `?lock_timeout=5000` is forwarded into `OPTIONS` by
 `settings.py` but psycopg rejects it at connect (`invalid connection
 option`) - only the `?options=-c …` form reaches the server (URL-encode
-it, see `backend/.env.example`); and `SET LOCAL lock_timeout` inside
+it, see `backend/.env.reference`); and `SET LOCAL lock_timeout` inside
 backup/migration code is per-transaction, not a session value.
 
 Verify on a live connection (`manage.py shell`):
@@ -287,7 +287,7 @@ default), probed on the pinned Django. Setting those env names changes
 nothing until `settings.py` reads them. The sign-in lifetimes that do
 read env are the JWT pair: access 900s and refresh 604800s (seven days;
 the refresh cookie's `Max-Age` is synced to it), rotatable/revocable per
-`backend/.env.example`. `DatabaseConnectionContractTests` pins every
+`backend/.env.reference`. `DatabaseConnectionContractTests` pins every
 literal in this section against compose, the boot env and this file, so
 changing a value without updating its pin fails the deployment contract.
 
@@ -630,7 +630,7 @@ threshold, or raise the sample rate, when the full error count matters.
 The DSN carries a public ingest key: it is configuration, but still
 environment-only - repo-root `.env` / your platform's secret store, never the
 repository. It is the one string in this section a scanner may flag; it belongs
-in `.env`, and the committed `.env.example` shows it commented out.
+in `.env`, and the committed `.env.reference` shows it commented out.
 
 #### The status surface: two booleans, never the values
 
@@ -1223,7 +1223,7 @@ volumetric floods before they cost a worker:
 - `limit_conn` per IP (e.g. 20) to cap keep-alive abuse, not per account.
 - Connection and request-body ceilings, which the app cannot enforce before
   reading: `client_max_body_size` should match or slightly exceed
-  `MAX_UPLOAD_MB` (`backend/.env.example`) so the proxy does not reject a
+  `MAX_UPLOAD_MB` (`backend/.env.reference`) so the proxy does not reject a
   product image the app would have accepted.
 
 The proxy is also the right place for the rules the app must never see:
@@ -1278,7 +1278,7 @@ Where the secrets live today: the repo-root `.env` on the deploy host
 (git-ignored, chmod 600, owned by the deploying user), GitHub Actions secrets
 for CI (dummy Razorpay values only - the suite never uses live credentials),
 and each provider's own console for Razorpay / SMTP / Sentry. `.env.example`
-documents the names; no value is in the repository. The scans that protect
+and `.env.reference` document the names; no value is in the repository. The scans that protect
 this are real and already wired: `gitleaks.toml`, `.gitguardian.yml`, and
 `.github/workflows/secret-scan.yml`. **None of them rotates a secret** - they
 find a leak after the fact. Rotation is the procedure below, and it is manual
@@ -1394,7 +1394,8 @@ A rotation nobody checked is an assumption:
    has been updated.
 3. One real flow per rotated credential: a login, a checkout, a password-reset
    email.
-4. `git log -p -- backend/.env.example docker-compose.yml Procfile scripts/` and
+4. `git log -p -- backend/.env.example backend/.env.reference docker-compose.yml
+   Procfile scripts/` and
    a `gitleaks detect` sweep show no value was introduced into the repository
    while rotating.
 5. The deployment still passes its own gates: a release, a green

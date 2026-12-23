@@ -11,6 +11,7 @@ from pathlib import Path
 
 import yaml
 from django.test import SimpleTestCase
+from dotenv import dotenv_values
 
 from tests.test_settings_security import run_settings_import
 
@@ -1473,6 +1474,11 @@ class ClientIpProxyContractTests(SimpleTestCase):
         # Cloudflare edge + nginx. One was the defect: DRF keys on the last
         # XFF entry, which nginx then filled with the rotating edge address.
         self.assertEqual(self.compose_default("NUM_PROXIES"), "2")
+
+    def test_the_env_template_leaves_the_hop_count_to_compose(self):
+        # An active value in a copied .env outranks the compose default.
+        template = dotenv_values(REPO_ROOT / "backend/.env.example")
+        self.assertNotIn("NUM_PROXIES", template)
 
     def test_the_compose_value_boots_settings_trusting_two_hops(self):
         res = run_settings_import(

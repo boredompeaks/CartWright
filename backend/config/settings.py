@@ -489,7 +489,7 @@ RAZORPAY_TIMEOUT = _env_positive_int("RAZORPAY_TIMEOUT", 10)
 NOTIFICATION_OUTBOX_TTL_SECONDS = _env_positive_int(
     "NOTIFICATION_OUTBOX_TTL_SECONDS", 3 * 24 * 60 * 60
 )
-# The five drain knobs are all deployment properties; see .env.example.
+# The five drain knobs are all deployment properties; see .env.reference.
 # Batch size bounds one pass (a ceiling; the pass stops early when idle).
 NOTIFICATION_OUTBOX_DRAIN_BATCH_SIZE = _env_positive_int(
     "NOTIFICATION_OUTBOX_DRAIN_BATCH_SIZE", 100
@@ -876,7 +876,7 @@ def _env_media_storage_options(backend):
         raise ImproperlyConfigured(
             "DJANGO_MEDIA_BACKEND selects the S3-compatible storage backend "
             "but AWS_STORAGE_BUCKET_NAME is unset or empty; set it (see "
-            ".env.example) or point DJANGO_MEDIA_BACKEND at another backend."
+            ".env.reference) or point DJANGO_MEDIA_BACKEND at another backend."
         )
     options = {
         "bucket_name": bucket,
