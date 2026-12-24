@@ -18,11 +18,12 @@ from .models import (
     NON_NEGATIVE_PRICE,
     Product,
     ProductVariant,
+    StockAdjustmentRefused,
     StockMovement,
     lock_catalogue_aggregates,
     lock_products_for_delete,
 )
-from .serializers import ProductSerializer
+from .serializers import BULK_ITEMS_LIMIT, ProductSerializer
 
 INLINE_STOCK_FIELD = "stock"
 INLINE_STOCK_REASON = StockMovement.Reason.CORRECTION
@@ -35,10 +36,6 @@ class _NonNegativePriceMixin:
         if db_field.name == "price" and formfield is not None:
             formfield.validators.append(NON_NEGATIVE_PRICE)
         return formfield
-
-
-class _BulkAdjustRollback(Exception):
-    """One failed item aborts the whole admin batch adjustment."""
 
 
 class AdjustStockForm(forms.Form):
@@ -241,40 +238,50 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
 
     @admin.action(description="Adjust stock of selected products…")
     def adjust_stock(self, request, queryset):
+        if queryset.count() > BULK_ITEMS_LIMIT:
+            self.message_user(
+                request,
+                f"No stock was changed: select at most {BULK_ITEMS_LIMIT} "
+                "products for a stock adjustment.",
+                messages.ERROR,
+            )
+            return None
         if "apply" in request.POST:
             form = AdjustStockForm(request.POST)
             if form.is_valid():
                 delta = form.cleaned_data["delta"]
                 reason = form.cleaned_data["reason"]
                 note = form.cleaned_data["note"]
-                adjusted = []
                 try:
                     with transaction.atomic():
                         # Advisory lock before any product row lock, then
                         # products and variants ascending: the same lock order
                         # the sale writer and catalogue writers hold.
                         lock_catalogue_aggregates()
-                        products = list(
+                        adjusted = list(
                             queryset.select_for_update(no_key=True).order_by("id")
                         )
-                        list(
+                        variants_by_product = {}
+                        for variant in (
                             ProductVariant.objects.select_for_update(no_key=True)
-                            .filter(product_id__in=[product.pk for product in products])
+                            .filter(product_id__in=[row.pk for row in adjusted])
                             .order_by("id")
+                        ):
+                            variants_by_product.setdefault(
+                                variant.product_id, []
+                            ).append(variant)
+                        Product.bulk_adjust_stock(
+                            request.user,
+                            [(row, None, delta, reason, note) for row in adjusted],
+                            variants_by_product,
                         )
-                        for product in products:
-                            try:
-                                product.adjust_stock(request.user, delta, reason, note)
-                            except ValueError as exc:
-                                raise _BulkAdjustRollback(str(exc)) from None
-                            adjusted.append(product)
                         if adjusted:
-                            self.log_bulk_action(
+                            self.log_bulk_action_set(
                                 request,
                                 adjusted,
                                 f"Bulk action: stock adjusted ({delta:+d}).",
                             )
-                except _BulkAdjustRollback as error:
+                except StockAdjustmentRefused as error:
                     self.message_user(
                         request,
                         f"No stock was changed: {error}",

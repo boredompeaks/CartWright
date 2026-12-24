@@ -668,9 +668,8 @@ class CheckoutTests(OrderTestBase):
         self.assertEqual(res.status_code, 404, res.data)
         self.assertEqual(res.data["error"], "Cart not found")
 
-        # [T-20261120-004] The anonymous caller is no longer refused at the
-        # door: the guest identity is now required input, and a submission
-        # without it is a validation 400 before any row exists.
+        # Guest identity is required input; a checkout without it is a
+        # validation 400 before any row exists.
         guest = self.fresh_client()
         self.seed_session_cart([(self.product, 1)], client=guest)
         res = guest.post(
@@ -980,8 +979,8 @@ class CreatePaymentTests(OrderTestBase):
     def test_payment_amount_uses_the_order_currency_minor_unit(self):
         client_mock = self.razorpay_mock(order_id="order_JPY001")
         order = self.create_order()
-        # A historical row can carry a currency the store no longer accepts
-        # at boot; its conversion must still use that currency's exponent.
+        # A historical row can carry a currency the store does not accept at
+        # boot; its conversion must still use that currency's exponent.
         Order.objects.filter(pk=order.pk).update(currency="JPY")
         order.refresh_from_db()
 
@@ -1192,7 +1191,7 @@ class CreatePaymentAtomicityTests(OrderTestBase):
         self.assertEqual(res.data["razorpay_order_id"], "order_RETRY01")
         self.assertEqual(len(calls), 2)
         # The retry reuses this request's mint instead of minting a second
-        # gateway order to orphan (#111 C2, Devin review on #178).
+        # gateway order to orphan.
         client_mock.order.create.assert_called_once_with(
             {
                 "amount": 100000,
@@ -1249,9 +1248,8 @@ class CreatePaymentAtomicityTests(OrderTestBase):
 
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["razorpay_order_id"], "order_WINNER")
-        # The mint moved under the row lock (#111 C2): the locked re-check
-        # adopts the winner before any gateway call, so the loser mints
-        # nothing instead of minting an orphan to discard.
+        # The mint runs under the row lock: the locked re-check adopts the winner
+        # before any gateway call, so the loser mints nothing instead of an orphan.
         client_mock.order.create.assert_not_called()
         self.assertEqual(
             AuditEvent.objects.filter(
@@ -1539,7 +1537,8 @@ class VerifyPaymentTests(OrderTestBase):
         self.assertEqual(second.variants.get().stock, 3)
 
     def test_verify_without_session_cookie_clears_the_linked_cart(self):
-        """Cart cleanup follows the Cart.order link inside commit_order_sale, so it no longer depends on the request carrying the session cookie."""
+        """Cart cleanup follows the Cart.order link inside commit_order_sale, so
+        it does not depend on the request carrying the session cookie."""
         coupon = self.make_coupon(code="PCT10", discount_value="10")
         order = self.create_order(coupon=coupon)
         self.razorpay_mock(order_id="order_NOPAY")
@@ -1588,9 +1587,8 @@ class VerifyPaymentTests(OrderTestBase):
         self.assertEqual(StockMovement.objects.count(), 1)
 
     def test_insufficient_stock_at_verify_returns_409(self):
-        """V-03, as updated by #86: stock gone at verify binds the captured
-        money held-for-refund (pending order, captured payment), where the
-        pre-#86 pin left it pending and unbound to hide the charge."""
+        """Stock gone at verify binds the captured money held-for-refund
+        (pending order, captured payment)."""
         order = self.create_order()
         self.razorpay_mock(order_id="order_RACE")
         self.client.post(
@@ -1621,7 +1619,7 @@ class VerifyPaymentTests(OrderTestBase):
         self.product.refresh_from_db()
         self.assertEqual(order.status, "pending")
         self.assertEqual(self.product.stock, 1)
-        # #86: the confirmed capture binds held instead of vanishing unbound.
+        # The confirmed capture binds held instead of vanishing unbound.
         self.assertEqual(order.payment_status, "captured")
         self.assertEqual(order.razorpay_payment_id, "pay_RACE")
         self.assertEqual(StockMovement.objects.count(), 0)
@@ -1685,7 +1683,7 @@ class VerifyPaymentTests(OrderTestBase):
         self.assertEqual(res.data["error"], "The coupon is no longer valid")
         order.refresh_from_db()
         self.assertEqual(order.status, "pending")
-        # #86: a refused capture after provider confirmation binds held.
+        # A refused capture after provider confirmation binds held.
         self.assertEqual(order.payment_status, "captured")
         self.assertEqual(order.razorpay_payment_id, "pay_RACED")
         self.assertEqual(
@@ -1805,14 +1803,8 @@ class VerifyPaymentTests(OrderTestBase):
         post_commit_dispatch.assert_not_called()
 
     def test_verify_payment_contains_a_real_database_error_from_the_outbox_check(self):
-        """PR271-delta2: a real DatabaseError in the outbox check aborts the capture.
-
-        The check SELECT is the only statement enqueue_durable runs outside a
-        savepoint, so on PostgreSQL its failure poisons the caller's money
-        transaction: the view still answers 200 while the capture rolls back.
-        The pin asserts the money row (not the status code) and that the
-        intent recorded the failure for replay.
-        """
+        """A real DatabaseError in the outbox check aborts the capture: its failure
+        rolls back the money transaction, and the intent records it for replay."""
         client_mock, order, payload = self._prepare_paid_setup()
         real_check = notifications._intent_enqueued
 
@@ -1890,7 +1882,7 @@ class VerifyPaymentTests(OrderTestBase):
             notifications.drain_notifications()
         self.assertEqual(len(mail.outbox), 1)
         self.assertEqual(mail.outbox[0].to, [order.user.email])
-        # PR #148: confirmation subject carries order_number, never the pk.
+        # Confirmation subject carries order_number, never the pk.
         self.assertIn(order.order_number, mail.outbox[0].subject)
         self.assertNotIn(f"#{order.id}", mail.outbox[0].subject)
         row.refresh_from_db()
@@ -2288,9 +2280,8 @@ class BusinessEventTimestampTests(OrderTestBase):
         self.assertEqual(order.cancelled_at, first_cancelled_at)
 
     def test_admin_bulk_cancel_spares_a_pending_order_with_a_held_capture(self):
-        # task: T-20261210-006 — pending-plus-captured is held money, not an
-        # unpaid order, so the bulk unpaid-cancel must skip it under the
-        # lock and leave it for the refund seam.
+        # Pending-plus-captured is held money, not an unpaid order, so the bulk
+        # unpaid-cancel must skip it under the lock and leave it for the refund seam.
         order = self.create_order()
         order.payment_status = "captured"
         order.razorpay_payment_id = "pay_HELD_BULK"

@@ -87,6 +87,78 @@ def _send_bulk_save(signal, sender, instances, update_fields, **extra):
         )
 
 
+class StockAdjustmentRefused(ValueError):
+    """One item of a batch adjustment was refused; ``index`` names it."""
+
+    def __init__(self, index, message):
+        super().__init__(message)
+        self.index = index
+
+
+def _check_ledger_range(name, delta):
+    delta_min, delta_max = connection.ops.integer_field_range(
+        StockMovement._meta.get_field("delta").get_internal_type()
+    )
+    if not delta_min <= delta <= delta_max:
+        raise ValueError(
+            f"{name}: adjustment of {delta:+d} is outside the ledger "
+            f"range ({delta_min}..{delta_max})."
+        )
+
+
+def _adjustment_target(name, variants, variant):
+    if variant is not None:
+        target = next((row for row in variants if row.pk == variant.pk), None)
+        if target is None:
+            raise ValueError(
+                f"{name}: variant {variant.pk} does not belong to this product."
+            )
+        return target
+    if len(variants) > 1:
+        raise ValueError(
+            f"{name}: adjustment requires an explicit variant; "
+            f"the product has {len(variants)} variants."
+        )
+    return variants[0] if variants else None
+
+
+def _adjusted_stock(model, label, stock, delta):
+    new_stock = stock + delta
+    if new_stock < 0:
+        raise ValueError(
+            f"{label}: adjustment of {delta:+d} would push stock below zero "
+            f"(current: {stock})."
+        )
+    stock_max = connection.ops.integer_field_range(
+        model._meta.get_field("stock").get_internal_type()
+    )[1]
+    if new_stock > stock_max:
+        raise ValueError(
+            f"{label}: adjustment of {delta:+d} would exceed the stock maximum "
+            f"({stock_max})."
+        )
+    return new_stock
+
+
+def _stock_crossing(variants, target, stock, delta):
+    """1 if the product came back into stock, -1 if it sold out, else 0.
+
+    Judged on the aggregate sellable stock after the write (restock opt-ins are
+    product-scoped): a stocked sibling means it never sold out, and an inactive
+    target changes nothing sellable. ``stock`` is the written row's new value.
+    """
+    if variants:
+        after = sum(row.stock for row in variants if row.is_active)
+        before = after - delta if target.is_active else after
+    else:
+        after, before = stock, stock - delta
+    if after > 0 and before <= 0:
+        return 1
+    if after == 0 and before > 0:
+        return -1
+    return 0
+
+
 class Product(models.Model):
     name = models.CharField(max_length=100)
 
@@ -394,14 +466,7 @@ class Product(models.Model):
         unambiguous target), and a product with no variant rows keeps the
         legacy column path.
         """
-        delta_min, delta_max = connection.ops.integer_field_range(
-            StockMovement._meta.get_field("delta").get_internal_type()
-        )
-        if not delta_min <= delta <= delta_max:
-            raise ValueError(
-                f"{self.name}: adjustment of {delta:+d} is outside the ledger "
-                f"range ({delta_min}..{delta_max})."
-            )
+        _check_ledger_range(self.name, delta)
         with transaction.atomic():
             # Locked re-reads: the instance snapshot is stale once payment
             # decrements under a lock, so guard and ledger see real values.
@@ -411,40 +476,15 @@ class Product(models.Model):
             variants = list(
                 locked.variants.select_for_update(no_key=True).order_by("id")
             )
-            if variant is not None:
-                target = next((row for row in variants if row.pk == variant.pk), None)
-                if target is None:
-                    raise ValueError(
-                        f"{locked.name}: variant {variant.pk} does not belong "
-                        f"to this product."
-                    )
-            elif len(variants) == 1:
-                target = variants[0]
-            elif len(variants) > 1:
-                raise ValueError(
-                    f"{locked.name}: adjustment requires an explicit variant; "
-                    f"the product has {len(variants)} variants."
-                )
-            else:
-                target = None
+            target = _adjustment_target(locked.name, variants, variant)
 
             if target is not None:
-                new_stock = target.stock + delta
-                if new_stock < 0:
-                    raise ValueError(
-                        f"{locked.name} ({target.name}): adjustment of "
-                        f"{delta:+d} would push stock below zero "
-                        f"(current: {target.stock})."
-                    )
-                stock_max = connection.ops.integer_field_range(
-                    ProductVariant._meta.get_field("stock").get_internal_type()
-                )[1]
-                if new_stock > stock_max:
-                    raise ValueError(
-                        f"{locked.name} ({target.name}): adjustment of "
-                        f"{delta:+d} would exceed the stock maximum "
-                        f"({stock_max})."
-                    )
+                new_stock = _adjusted_stock(
+                    ProductVariant,
+                    f"{locked.name} ({target.name})",
+                    target.stock,
+                    delta,
+                )
                 target.stock = new_stock
                 target.save(update_fields=["stock"])
                 movement: StockMovement = StockMovement.objects.create(
@@ -461,20 +501,7 @@ class Product(models.Model):
                 )
                 current_stock = target.stock
             else:
-                new_stock = locked.stock + delta
-                if new_stock < 0:
-                    raise ValueError(
-                        f"{locked.name}: adjustment of {delta:+d} would push stock "
-                        f"below zero (current: {locked.stock})."
-                    )
-                stock_max = connection.ops.integer_field_range(
-                    Product._meta.get_field("stock").get_internal_type()
-                )[1]
-                if new_stock > stock_max:
-                    raise ValueError(
-                        f"{locked.name}: adjustment of {delta:+d} would exceed "
-                        f"the stock maximum ({stock_max})."
-                    )
+                new_stock = _adjusted_stock(Product, locked.name, locked.stock, delta)
                 locked.stock = new_stock
                 locked.save(update_fields=["stock"])
                 self.stock = locked.stock
@@ -490,41 +517,105 @@ class Product(models.Model):
                     else None,
                 )
                 current_stock = locked.stock
-            # Product-wide notification crossing (restock opt-ins are
-            # product-scoped): compare the AGGREGATE sellable stock
-            # before/after, not the touched variant alone — a sibling
-            # still stocked means the product never sold out, and an
-            # inactive target changes no sellable stock at all.
-            if variants:
-                previous_stock = sum(row.stock for row in variants if row.is_active)
-                if target is not None and target.is_active:
-                    previous_stock -= delta
-            else:
-                previous_stock = current_stock - delta
-            aggregate_after = (
-                sum(row.stock for row in variants if row.is_active)
-                if variants
-                else current_stock
-            )
-            # Fires on the aggregate 0 -> positive crossing (inverse
-            # re-arms spent rows). The episode counter bump and the durable
-            # enqueue land in this transaction (DB rows only, no SMTP under
-            # the lock verify_payment shares); rollback drops both.
-            if aggregate_after > 0 and previous_stock <= 0:
+            crossing = _stock_crossing(variants, target, current_stock, delta)
+            # The episode counter bump and the durable enqueue land in this
+            # transaction (DB rows only, no SMTP under the lock verify_payment
+            # shares); rollback drops both.
+            if crossing > 0:
                 locked.restock_cycle += 1
                 locked.save(update_fields=["restock_cycle"])
                 self._enqueue_back_in_stock_notifications(locked)
-            elif aggregate_after == 0 and previous_stock > 0:
+            elif crossing < 0:
                 self._rearm_restock_notifications(locked)
             return movement
 
+    @classmethod
+    def bulk_adjust_stock(cls, user, items, variants_by_product):
+        """``adjust_stock`` for many rows, validated in memory and written set-wise.
+
+        ``items`` are ``(product, variant or None, delta, reason, note)``, one per
+        target row. Signals still fire once per written row. All or nothing:
+        ``StockAdjustmentRefused`` is raised before the first write.
+
+        Takes no lock: the caller holds, in one transaction, the aggregate
+        advisory lock, the product rows and every variant of them.
+        """
+        actor = user if getattr(user, "is_authenticated", False) else None
+        movements, variant_rows, legacy, inactive_ids = [], [], [], set()
+        restocked, sold_out = [], []
+        for index, (product, variant, delta, reason, note) in enumerate(items):
+            variants = variants_by_product.get(product.pk, [])
+            try:
+                _check_ledger_range(product.name, delta)
+                target = _adjustment_target(product.name, variants, variant)
+                if target is None:
+                    row = product
+                    label = product.name
+                    legacy.append(product)
+                else:
+                    row = target
+                    label = f"{product.name} ({target.name})"
+                    variant_rows.append(target)
+                    if not target.is_active:
+                        inactive_ids.add(product.pk)
+                row.stock = _adjusted_stock(type(row), label, row.stock, delta)
+            except ValueError as error:
+                raise StockAdjustmentRefused(index, str(error)) from None
+            movements.append(
+                StockMovement(
+                    product=product,
+                    variant=target,
+                    delta=delta,
+                    reason=reason,
+                    note=note,
+                    stock_after=row.stock,
+                    created_by=actor,
+                )
+            )
+            crossing = _stock_crossing(variants, target, row.stock, delta)
+            if crossing > 0:
+                product.restock_cycle += 1
+                restocked.append(product)
+            elif crossing < 0:
+                sold_out.append(product)
+
+        fields = frozenset({"stock"})
+        _send_bulk_save(pre_save, ProductVariant, variant_rows, fields)
+        ProductVariant.objects.bulk_update(variant_rows, ["stock"])
+        _send_bulk_save(post_save, ProductVariant, variant_rows, fields, created=False)
+        cls.refresh_aggregate_rows(inactive_ids)
+        cls._bulk_save_column(legacy, "stock")
+        _send_bulk_save(pre_save, StockMovement, movements, None)
+        StockMovement.objects.bulk_create(movements)
+        _send_bulk_save(post_save, StockMovement, movements, None, created=True)
+        cls._bulk_save_column(restocked, "restock_cycle")
+        # Before the claims, so an opt-in re-armed by this batch can be claimed.
+        cls._rearm_restock_notifications(*sold_out)
+        cls._bulk_enqueue_back_in_stock(restocked)
+        return movements
+
+    @classmethod
+    def _bulk_save_column(cls, products, field):
+        """``save(update_fields=[field])`` for many product rows."""
+        slugged = [product for product in products if product.slug]
+        fields = frozenset({field})
+        _send_bulk_save(pre_save, cls, slugged, fields)
+        cls.objects.bulk_update(slugged, [field])
+        _send_bulk_save(post_save, cls, slugged, fields, created=False)
+        for product in products:
+            if not product.slug:
+                # Slug generation retries per row on the unique constraint.
+                product.save(update_fields=[field])
+
     @staticmethod
-    def _rearm_restock_notifications(product):
+    def _rearm_restock_notifications(*products):
         """Sell-out re-arm (positive -> 0): clear the spent stamp so the next
         restock re-mails opted-in customers — one email per stock cycle.
         """
+        if not products:
+            return
         RestockNotification.objects.filter(
-            product=product, active=True, notified_at__isnull=False
+            product__in=products, active=True, notified_at__isnull=False
         ).update(notified_at=None)
 
     @classmethod
@@ -564,30 +655,47 @@ class Product(models.Model):
             notified_at__isnull=True,
         ).select_related("user")
         for preference in armed:
-            # Re-check the whole arming predicate at claim time: an opt-out
-            # or a competing cycle that landed first must not be enqueued.
-            claimed = RestockNotification.objects.filter(
-                pk=preference.pk, active=True, notified_at__isnull=True
-            ).update(notified_at=timezone.now())
-            if not claimed:
-                continue
-            intent = notifications.enqueue_durable(
-                BACK_IN_STOCK_EVENT,
-                {"preference": preference, "restock_cycle": cycle},
-                occurrence=f"restock:{product.pk}:{cycle}:{preference.pk}",
+            cls._claim_and_enqueue(preference, cycle)
+
+    @classmethod
+    def _bulk_enqueue_back_in_stock(cls, products):
+        """The batch form: ``products`` are locked rows already in memory."""
+        cycles = {row.pk: row.restock_cycle for row in products if row.is_active}
+        if not cycles:
+            return
+        armed = RestockNotification.objects.filter(
+            product_id__in=cycles,
+            active=True,
+            notified_at__isnull=True,
+        ).select_related("user")
+        for preference in armed:
+            cls._claim_and_enqueue(preference, cycles[preference.product_id])
+
+    @staticmethod
+    def _claim_and_enqueue(preference, cycle):
+        # Re-check the whole arming predicate at claim time: an opt-out
+        # or a competing cycle that landed first must not be enqueued.
+        claimed = RestockNotification.objects.filter(
+            pk=preference.pk, active=True, notified_at__isnull=True
+        ).update(notified_at=timezone.now())
+        if not claimed:
+            return
+        intent = notifications.enqueue_durable(
+            BACK_IN_STOCK_EVENT,
+            {"preference": preference, "restock_cycle": cycle},
+            occurrence=f"restock:{preference.product_id}:{cycle}:{preference.pk}",
+        )
+        if intent is None:
+            # task: PR250-delta1 — a failed notification write must
+            # never roll back stock truth; release the claim to re-arm.
+            RestockNotification.objects.filter(pk=preference.pk).update(
+                notified_at=None
             )
-            if intent is None:
-                # task: PR250-delta1 — a failed notification write must
-                # never roll back stock truth; release the claim to re-arm.
-                RestockNotification.objects.filter(pk=preference.pk).update(
-                    notified_at=None
-                )
-                logger.error(
-                    "back-in-stock intent could not be persisted "
-                    "product=%s preference=%s",
-                    product.pk,
-                    preference.pk,
-                )
+            logger.error(
+                "back-in-stock intent could not be persisted product=%s preference=%s",
+                preference.product_id,
+                preference.pk,
+            )
 
     @property
     def stock_health(self) -> str:

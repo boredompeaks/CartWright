@@ -1,4 +1,4 @@
-"""#86 held-capture auto-refund subscriber (flag default OFF, PR193-delta1).
+"""Held-capture auto-refund subscriber (flag default OFF).
 
 Invariant: flag ON -> durable intent reserved DB-only in the hook (ZERO
 provider calls in the request path), one Celery task enqueued; the worker
@@ -58,7 +58,7 @@ def _event(order_pk, gateway="pay_TEST9", amount_minor=120050):
 
 
 class CountingAdapter:
-    """Provider-adapter fake counting every call (PR193-delta1 pin).
+    """Provider-adapter fake counting every call.
 
     ``create_refund`` dedupes by provider idempotency key like a real
     gateway: re-presenting a key returns the first refund id, never a
@@ -72,7 +72,7 @@ class CountingAdapter:
     attempted = set()
     mode = "ok"
     fetch_record = None
-    on_create = None  # PR193-delta3: mid-flight interleaving hook
+    on_create = None  # mid-flight interleaving hook
     stall_entered = threading.Event()
     stall_release = threading.Event()
 
@@ -106,7 +106,7 @@ class CountingAdapter:
         )
         if type(self).mode == "refuse":
             raise ProviderRefundRefused("provider says no")
-        # task: PR193-delta2 modes -- ambiguous_always (bounded-cycle pin),
+        # Modes: ambiguous_always (bounded-cycle pin),
         # stall_first (claim-exclusivity interleaving pin).
         if idempotency_key in type(self).created:
             if type(self).mode == "ambiguous_always":
@@ -223,7 +223,7 @@ class BeatWiringTests(SimpleTestCase):
         self.assertEqual(entry["schedule"].run_every.total_seconds(), 60)
 
     def test_refund_drain_task_and_beat_entry_are_pinned(self):
-        # Devin #299 thread 2: the recorded refund event is the durable retry.
+        # The recorded refund event is the durable retry.
         self.assertEqual(
             held_tasks.drain_recorded_refunds.name,
             "orders.tasks.drain_recorded_refunds",
@@ -349,8 +349,7 @@ class HeldAutoRefundTests(WebhookTestCase):
 
     def test_flag_on_amount_is_remaining_and_hook_makes_zero_adapter_calls(self):
         # Event amount_minor disagrees with the order total; the reserved
-        # remaining balance is authoritative. Counting adapter proves the
-        # hook itself never reaches the provider (PR193-delta1).
+        # remaining balance is authoritative and the hook makes zero provider calls.
         order, _client_mock = self._stock_held_via_verify(flag=False)
         with override_settings(
             PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
@@ -452,10 +451,8 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(Refund.objects.count(), 1)
 
     def test_transition_refused_capture_binds_held_and_auto_refunds(self):
-        # Owner-reported gap pin: a capture that passes every money-proof
-        # gate but is refused by the transition machine (cancelled order,
-        # maintenance off) binds held AND the auto-refund subscriber is
-        # reachable: held stamp, keyed intent and one enqueued task.
+        # A capture refused by the transition machine (cancelled order,
+        # maintenance off) sets the held stamp, keyed intent and one enqueue.
         order = self.make_pending_order()
         order.status = "cancelled"
         order.cancelled_at = order.created_at
@@ -482,9 +479,8 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(self.enqueued, [(order.pk, "pay_TEST9")])
 
     def test_reconcile_failure_defers_dispatch_and_the_heal_tick_recovers(self):
-        # Devin #299: an unprovable balance reserves nothing; the stamped
-        # order is durable intent and the 60s heal tick reconciles then
-        # reserves it.
+        # An unprovable balance reserves nothing; the stamped order is durable
+        # intent and the 60s heal tick reconciles then reserves it.
         from io import StringIO
 
         from orders import held_auto_refund
@@ -706,9 +702,8 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(self.enqueued, [(order.pk, "pay_OTHERKEY")])
 
     def test_refused_reserve_still_commits_the_reconciled_refund(self):
-        # Devin #299: an existing PENDING intent refuses the reserve, but the
-        # reconcile that ran before it must not roll back -- the worker's
-        # claim re-admission then sees the net balance.
+        # An existing PENDING intent refuses the reserve, but the reconcile before
+        # it must not roll back: the worker's claim re-admission sees the net balance.
         from orders.models import PaymentEvent
         from orders.webhooks import _minimised_payload
 
@@ -766,9 +761,8 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(CountingAdapter.create_calls()[0][2], 100050)
 
     def test_oversized_refused_intent_is_narrowed_to_the_proven_balance(self):
-        # Devin #299: a partial refund booked after the intent was reserved
-        # leaves it oversized; the definitive provider refusal moved no
-        # money, so the retry reconciles and narrows the row first.
+        # A partial refund booked after the intent was reserved leaves it oversized;
+        # the definitive refusal moved no money, so the retry narrows the row first.
         from common.models import AuditEvent
 
         order, _client_mock = self._stock_held_via_verify(flag=False)
@@ -879,10 +873,8 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(audit.detail["narrowed_amount"], "900.50")
 
     def test_narrowing_defers_while_another_refund_reservation_is_live(self):
-        # Devin #299 short refund: a staff refund's webhook echo can be booked
-        # while its own reservation is still pending, so the raw remaining
-        # deducts that money twice. The refused held retry must wait for the
-        # reservation to settle instead of sending a short amount.
+        # A staff refund's webhook echo can be booked while its reservation is
+        # pending, so the raw remaining deducts it twice; the refused retry waits.
         from common.models import AuditEvent
 
         order, _client_mock = self._stock_held_via_verify(flag=False)
@@ -968,11 +960,8 @@ class HeldAutoRefundTests(WebhookTestCase):
         )
 
     def test_narrowing_proceeds_past_a_legacy_null_reservation(self):
-        # P3 r4: a PENDING row with reserved_until=NULL is "held indefinitely"
-        # and the sweep never touches it, so treating it as live defers every
-        # drain forever. Past any possible live claim, with no gateway attempt
-        # evidence, it stops deferring: its money still deducts from
-        # refundable_remaining, so the narrowed retry stays conservative.
+        # A NULL-reserved PENDING row is held indefinitely by the sweep; past any live
+        # claim with no attempt evidence it stops deferring but still deducts remaining.
         order, _client_mock = self._stock_held_via_verify(flag=False)
         self._legacy_null_reservation(order)
         intent = self._refused_held_intent(order)
@@ -1314,15 +1303,15 @@ class HeldAutoRefundTests(WebhookTestCase):
             self.assertEqual(CountingAdapter.calls, [])
             refund = Refund.objects.get(order=order)
             self.assertEqual(refund.status, Refund.Status.PENDING)
-            # task: PR193-delta2 -- reconcile is bounded: a live PENDING intent
-            # is never re-enqueued (a worker may be in the gateway already).
+            # Reconcile is bounded: a live PENDING intent is never re-enqueued
+            # (a worker may be in the gateway already).
             with self._capture_enqueue():
                 from io import StringIO
 
                 call_command("reconcile_held_capture_refunds", stdout=StringIO())
                 self.assertEqual(self.enqueued, [])
             # Heal path: reservation lapses, sweep records the expiry, then
-            # reconcile re-enqueues the swept intent for #179 verification.
+            # reconcile re-enqueues the swept intent for provider verification.
             Refund.objects.filter(pk=refund.pk).update(
                 reserved_until=timezone.now() - timedelta(minutes=1)
             )
@@ -1400,8 +1389,8 @@ class HeldAutoRefundTests(WebhookTestCase):
             # The gateway call was attempted: the sweep must not call it a
             # plain expiry, and the held reconcile still verifies it.
             self.assertEqual(refund.failure_code, Refund.FailureCode.RECONCILE_REQUIRED)
-            # Reconcile re-enqueues; worker verifies clean at the provider
-            # (#179/#189) and settles the SAME row with NO new create call.
+            # Reconcile re-enqueues; worker verifies clean at the provider and
+            # settles the SAME row with NO new create call.
             CountingAdapter.fetch_record = RefundRecord(
                 id=provider_id,
                 payment_id="pay_TEST9",
@@ -1504,9 +1493,8 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(len(CountingAdapter.create_calls()), 1)
 
     def test_a_retry_after_the_marker_never_resizes_the_issued_amount(self):
-        # task: PR356-r3 -- the marker pins what the gateway issued. A
-        # refund booked between the settle timeout and the retry must not
-        # shrink the amount the provider actually paid.
+        # The marker pins what the gateway issued. A refund booked between the
+        # settle timeout and the retry must not shrink the amount the provider paid.
         from django.db import OperationalError
 
         from orders import refunds
@@ -1607,8 +1595,6 @@ class HeldAutoRefundTests(WebhookTestCase):
         )
         self.assertEqual(precondition_failures(order, "confirmed"), [])
 
-    # task: PR193-delta2 pins (auditor P2/P3 set on delta1).
-
     def test_ambiguous_cycles_bounded_by_original_expiry_then_verify_settles(self):
         order, _client_mock = self._stock_held_via_verify(flag=False)
         with override_settings(
@@ -1626,13 +1612,13 @@ class HeldAutoRefundTests(WebhookTestCase):
                     self._drain(order.pk)
                 refund.refresh_from_db()
                 self.assertEqual(refund.status, Refund.Status.PENDING)
-                # Claim must NOT renew the reservation (delta1 renewed it).
+                # Claim must NOT renew the reservation.
                 self.assertEqual(refund.reserved_until, original_expiry)
                 with self._capture_enqueue():
                     self.assertEqual(reconcile_held_capture_refunds(), 0)
             self.assertEqual(len(CountingAdapter.create_calls()), 3)
             self.assertEqual(len(CountingAdapter.created), 1)
-            # Lapse -> sweep -> FAILED(expired) -> reconcile -> #179 verify.
+            # Lapse -> sweep -> FAILED(expired) -> reconcile -> provider verify.
             Refund.objects.filter(pk=refund.pk).update(
                 reserved_until=timezone.now() - timedelta(minutes=1)
             )
@@ -1755,7 +1741,7 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(Refund.objects.filter(order=order).count(), 2)
         self.assertEqual(CountingAdapter.calls, [])
 
-    # task: PR299-deadlock-fix -- a lost held emit heals from the stamp.
+    # A lost held emit heals from the stamp.
 
     def _held_without_intent(self, gateway="pay_LOSTINTENT"):
         order = self.make_pending_order()
@@ -1793,8 +1779,8 @@ class HeldAutoRefundTests(WebhookTestCase):
             self.assertEqual(self.enqueued, [(order.pk, "pay_LOSTINTENT")])
 
     def test_reconcile_heal_books_a_committed_refund_before_reserving(self):
-        # task: PR299-overreserve -- the healed intent derives from committed
-        # state too: a bare recorded refund is booked before the reserve.
+        # The healed intent derives from committed state too: a bare recorded
+        # refund is booked before the reserve.
         order = self._held_without_intent("pay_HEALBOOK")
         self._recorded_refund("pay_HEALBOOK", "rfnd_HEALBOOK", 20000)
         with override_settings(PAYMENT_HELD_CAPTURE_AUTO_REFUND=True):
@@ -1833,8 +1819,8 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(self.enqueued, [])
 
     def test_flag_off_after_reserve_queued_intent_drains_by_design(self):
-        # Decision pin (PR193-delta2): flag gates new intents (hook) only;
-        # an already-reserved intent drains so held money is never stranded.
+        # Flag gates new intents (hook) only; an already-reserved intent drains
+        # so held money is never stranded.
         order, _client_mock = self._stock_held_via_verify(flag=False)
         with override_settings(
             PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
@@ -1852,7 +1838,7 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(refund.status, Refund.Status.PROCESSED)
         self.assertEqual(len(CountingAdapter.create_calls()), 1)
 
-    # PR193-delta3 pins: claim lease, settle overdraw, self-heal, crashed holder.
+    # Claim lease, settle overdraw, self-heal, crashed holder.
 
     def test_midflight_lapse_settle_overdrawn_never_exceeds_total(self):
         from common.models import AuditEvent
@@ -2004,8 +1990,8 @@ class HeldAutoRefundTests(WebhookTestCase):
         self.assertEqual(order.payment_status, "refunded")
 
     def test_provider_refused_after_notfound_reopen_heals_via_reconcile(self):
-        # PR193-delta4 (P3): NotFound reopen refused at create rewrites to
-        # provider_refused; the held reconcile must still re-enqueue it.
+        # A NotFound reopen refused at create rewrites to provider_refused; the
+        # held reconcile must still re-enqueue it.
         order, _client_mock = self._stock_held_via_verify(flag=False)
         with override_settings(
             PAYMENT_HELD_CAPTURE_AUTO_REFUND=True,
@@ -2137,10 +2123,8 @@ class HeldAutoRefundTests(WebhookTestCase):
         )
 
     def test_a_later_refund_clamps_then_supersedes_the_held_intent(self):
-        # task: PR299-overreserve -- the held intent is reserved before a
-        # partial refund books; booking it must resize the promise under the
-        # order lock, and the last refund must void it, not leave it
-        # oversized for the provider to refuse forever.
+        # A partial refund booked after the intent is reserved resizes the promise
+        # under the order lock; the last refund voids it rather than leave it oversized.
         order, _client_mock = self._stock_held_via_verify(flag=True)
         intent = Refund.objects.get(order=order)
         self.assertEqual(intent.amount, Decimal("1200.50"))
@@ -2176,7 +2160,7 @@ class HeldAutoRefundTests(WebhookTestCase):
 
 @tag("orders")
 class ClampPairingTests(WebhookTestCase):
-    """task: PR299-overreserve2 -- an echo and its reservation are one money."""
+    """An echo and its reservation are one money."""
 
     def _captured_order(self):
         order = self.make_pending_order()
@@ -2239,11 +2223,8 @@ class ClampPairingTests(WebhookTestCase):
         self.assertEqual(CountingAdapter.create_calls()[0][2], 90050)
 
     def test_reservation_with_a_gateway_id_is_never_amount_paired(self):
-        # Devin #299 thread 8: a reservation that already knows its provider
-        # refund id is only ever released by THAT echo. A same-amount echo of
-        # a different provider refund must not be credited to it, or its
-        # reservation is dropped from the accounting and the attempt is
-        # refused later with nothing left to retry.
+        # A reservation that knows its provider refund id is released only by THAT
+        # echo; crediting another same-amount echo drops it and leaves nothing to retry.
         from orders.refunds import _unrepresented_reserved_total
 
         order = self._captured_order()
@@ -2303,12 +2284,8 @@ class ClampPairingTests(WebhookTestCase):
         return order, staff, held
 
     def test_worker_defers_while_an_echo_cannot_be_attributed(self):
-        # Devin #299 thread 8: crediting an unattributable echo to the live
-        # staff reservation over-sizes the held call (900.50 instead of the
-        # 600.50 unreserved balance); if the gateway accepts the held refund
-        # first the staff attempt is refused with nothing left to retry.
-        # Admission defers instead and the 60s sweep retries once the
-        # competing reservation has settled.
+        # Crediting an unattributable echo to the live staff reservation over-sizes
+        # the held call (900.50 not 600.50); admission defers until staff settles.
         order, _staff, held = self._ambiguous_echo_scene()
 
         CountingAdapter.reset()
@@ -2321,9 +2298,8 @@ class ClampPairingTests(WebhookTestCase):
         self.assertEqual(CountingAdapter.create_calls(), [])
 
     def test_worker_sends_the_true_balance_once_the_competing_reservation_settles(self):
-        # Liveness for the deferral above: once the staff attempt settles the
-        # echo is no longer ambiguous, and the held call is sized from money
-        # actually returned (echo + staff row), not over- or under-sized.
+        # Liveness for the deferral above: once the staff attempt settles, the echo
+        # is unambiguous and the held call is sized from money actually returned.
         order, staff, held = self._ambiguous_echo_scene()
         Refund.objects.filter(pk=staff.pk).update(
             status=Refund.Status.PROCESSED,
@@ -2391,12 +2367,8 @@ class ClampPairingTests(WebhookTestCase):
             execute_held_capture_refund(order.pk, "pay_TEST9")
 
     def test_expired_held_intent_does_not_adopt_a_staff_echo(self):
-        # r5 finding A: admission defers on the unattributable echo, the held
-        # intent lapses and is swept reservation_expired, and verify-then-
-        # reopen adopted the staff echo by amount+window: the held intent
-        # became PROCESSED under the STAFF gateway id with zero create calls,
-        # so its own 600.25 was never sent and the sweep never re-issues it.
-        # The echo stays the staff attempt's; this row stays unresolved.
+        # Admission defers on the unattributable echo; after the held intent lapses
+        # and is swept, verify-then-reopen leaves it FAILED without adopting the echo.
         order, held, staff, echo = self._lapsed_held_and_staff_with_echo()
 
         CountingAdapter.reset()
@@ -2455,9 +2427,8 @@ class ClampPairingTests(WebhookTestCase):
         self.assertFalse(Refund.objects.filter(pk=echo.pk).exists())
 
     def test_expired_held_intent_does_not_adopt_a_swept_staff_echo(self):
-        # r6 finding A: once the real sweep marks the staff attempt FAILED
-        # reconcile_required, it must still count as a possible echo owner -
-        # a FAILED attempt with gateway evidence may have moved money too.
+        # Once the sweep marks the staff attempt FAILED reconcile_required, it still
+        # counts as a possible echo owner; a FAILED attempt may have moved money.
         from io import StringIO
 
         from django.core.management import call_command
@@ -2493,10 +2464,8 @@ class ClampPairingTests(WebhookTestCase):
         self.assertEqual(CountingAdapter.create_calls(), [])
 
     def test_echo_vanishing_between_candidate_and_guard_is_not_adopted(self):
-        # r6 finding B: a concurrent coalescer can delete the echo after
-        # _echo_candidate read it and before the ownership check re-reads it.
-        # The check runs under the order lock with the echo locked, and a
-        # vanished echo is never adoptable.
+        # A concurrent coalescer can delete the echo after _echo_candidate read it
+        # and before the locked ownership recheck, so a vanished echo is not adopted.
         from orders import held_auto_refund as held_module
 
         order, held, staff, echo = self._lapsed_held_and_staff_with_echo()
@@ -2536,9 +2505,8 @@ class ClampPairingTests(WebhookTestCase):
 @tag("orders")
 @override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
 class HeldOverReserveRaceTests(TransactionTestCase):
-    """Devin #299 inventory.py:628: a partial refund committing between the
-    bind's balance read and the held reservation must not oversize the held
-    intent. Two connections and a commit ordering, so PostgreSQL only."""
+    """A partial refund committing between the bind's balance read and the held
+    reservation must not oversize the intent; two connections, so PostgreSQL only."""
 
     reset_sequences = True
 
@@ -2762,8 +2730,8 @@ class ConcurrentEmitTests(TransactionTestCase):
 
 @tag("orders")
 class ClaimExclusivityTests(TransactionTestCase):
-    """task: PR193-delta2 -- A stalls in the gateway, B tries, A resumes:
-    exactly one create call and one refund.settled emit."""
+    """A stalls in the gateway, B tries, A resumes: exactly one create call
+    and one refund.settled emit."""
 
     def test_stalled_executor_blocks_second_claim_one_create_one_settle(self):
         CountingAdapter.reset()
@@ -2819,7 +2787,7 @@ class ClaimExclusivityTests(TransactionTestCase):
                 "executor A never reached the gateway",
             )
             # B tries while A is stalled inside the gateway call: claim must
-            # fail with no second provider call (delta1 claimed again).
+            # fail with no second provider call.
             thread_b = threading.Thread(target=run_worker)
             thread_b.start()
             thread_b.join(timeout=10)
@@ -2841,10 +2809,8 @@ class ClaimExclusivityTests(TransactionTestCase):
 @tag("orders")
 @override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
 class OversizedHeldRefundRaceTests(TransactionTestCase):
-    """Devin #299: a partial refund committed during the bind is net before
-    the held intent's amount is fixed, even with the worker running inside
-    the hook (eager). Two connections and a commit ordering are the proof,
-    so only PostgreSQL makes it real."""
+    """A partial refund committed during the bind is net before the held intent's
+    amount is fixed, even with the worker eager; two connections, PostgreSQL only."""
 
     reset_sequences = True
 

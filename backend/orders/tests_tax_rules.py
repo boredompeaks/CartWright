@@ -11,13 +11,7 @@ from django.contrib import admin
 from django.contrib.auth.models import User
 from django.core import checks
 from django.core.exceptions import ValidationError
-from django.db import (
-    IntegrityError,
-    OperationalError,
-    connection,
-    connections,
-    transaction,
-)
+from django.db import IntegrityError, connection, connections, transaction
 from django.db.models.signals import pre_save
 from django.test import (
     Client,
@@ -549,16 +543,21 @@ class ConcurrentTaxPolicySaveTests(TransactionTestCase):
         self.assertEqual(TaxPolicy.objects.count(), 1)
 
     def test_the_database_refuses_concurrent_unvalidated_writes(self):
-        start = threading.Barrier(2)
+        first_written = threading.Event()
+        both_written = threading.Barrier(2)
 
         def save(index):
-            start.wait(timeout=30)
-            _policy(code=f"c{index}", place_of_supply="IN").save()
+            if index:
+                first_written.wait(timeout=30)
+            with transaction.atomic():
+                _policy(code=f"c{index}", place_of_supply="IN").save()
+                first_written.set()
+                # Times out while the second write is blocked behind the first.
+                with contextlib.suppress(threading.BrokenBarrierError):
+                    both_written.wait(timeout=0.3)
 
         results = self.race(save)
 
-        # Simultaneous exclusion checks can also resolve as a deadlock.
-        winner, loser = sorted(results, key=lambda r: r is not None)
-        self.assertIsNone(winner)
-        self.assertIsInstance(loser, (IntegrityError, OperationalError))
+        self.assertIsNone(results[0])
+        self.assertIsInstance(results[1], IntegrityError)
         self.assertEqual(TaxPolicy.objects.count(), 1)
