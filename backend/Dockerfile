@@ -112,11 +112,8 @@ sys.exit(0 if urllib.request.urlopen(req, timeout=5).status == 200 else 1)"
 
 # Shell form so $PORT expands at container start; --bind 0.0.0.0 makes the
 # port reachable outside, and --access-logfile - keeps logs on stdout.
-# Capacity (issue #64): workers/threads are env-tunable without a rebuild
-# (GUNICORN_WORKERS/GUNICORN_THREADS, defaults 2 x 4 = 8 concurrent requests
-# and at most 8 web DB connections, vs Postgres' default 100
-# max_connections; arithmetic in backend/docs/deploy-runbook.md, pinned by
-# tests/test_gunicorn_threads_contract.py). The shared scripts/gunicorn-web.sh
-# (also the Procfile web command) refuses zero/non-positive counts before
-# binding (PR285-devin).
+# Capacity (issue #64): unset GUNICORN_WORKERS/GUNICORN_THREADS are computed from
+# the database connection limits and the machine (common/connection_budget.py).
+# The shared scripts/gunicorn-web.sh (also the Procfile web command) refuses
+# zero/non-positive counts before binding (PR285-devin).
 CMD ["sh", "-c", "exec sh scripts/gunicorn-web.sh"]
