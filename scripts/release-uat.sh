@@ -35,6 +35,7 @@ echo "WARNING (#121): PAUSE catalogue/variant-admin writes NOW - migrate is abou
 echo "WARNING (#121): a variant created mid-run can leave an extra Default variant - delete the unintended Default afterwards."
 # Long index/backfill migrations outlive the request caps; PGOPTIONS is
 # appended last to the connection options, so it wins for this command.
+# Table-lock waits stay short regardless (common/lock_safe_migrate.py).
 export PGOPTIONS='-c statement_timeout=0 -c lock_timeout=0 -c idle_in_transaction_session_timeout=0'
 run_manage migrate --noinput
 unset PGOPTIONS

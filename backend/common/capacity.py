@@ -1,5 +1,6 @@
 """Effective CPU capacity from the environment, never a hardcoded box."""
 
+import contextlib
 import os
 from pathlib import Path
 
@@ -35,3 +36,23 @@ def detect_cpu_cores(host_cores=None, cgroup_limit=None):
     if not cgroup_limit or cgroup_limit <= 0:
         return max(1, int(host_cores))
     return max(1, min(int(host_cores), int(cgroup_limit)))
+
+
+CGROUP_V2_MEMORY_MAX = Path("/sys/fs/cgroup/memory.max")
+CGROUP_V1_MEMORY_LIMIT = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+MEMINFO = Path("/proc/meminfo")
+
+
+def detect_memory_mb():
+    """MB allowed by the cgroup or the host, whichever is lower; None if unknown."""
+    limits = []
+    for path in (CGROUP_V2_MEMORY_MAX, CGROUP_V1_MEMORY_LIMIT):
+        with contextlib.suppress(OSError, ValueError):  # v2 says "max"
+            limits.append(int(path.read_text(encoding="utf-8").strip()) // 2**20)
+    try:
+        for line in MEMINFO.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                limits.append(int(line.split()[1]) // 1024)
+    except (OSError, ValueError, IndexError):
+        pass
+    return min(limits, default=None)

@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -11,8 +12,9 @@ BACKEND_DIR = REPO_ROOT / "backend"
 SCRIPT_PATH = BACKEND_DIR / "scripts/gunicorn-web.sh"
 SCRIPT_REF = "scripts/gunicorn-web.sh"
 
-# Issue #64: workers/threads are env-tunable (no rebuild/redeploy of code);
-# the committed defaults are 2 workers x 4 threads = 8 slots: two Python
+# Issue #64: workers/threads are env-tunable (no rebuild/redeploy of code).
+# Unset they come from common/connection_budget.py; with no database to ask it
+# is 2 workers x 4 threads = 8 slots: two Python
 # processes for a 2-vCPU box (more workers than cores mostly buys context
 # switching) with four threads each to hide DB round trips. Each web
 # thread can hold one pooled DB connection (DB_CONN_MAX_AGE=60 default), so
@@ -26,8 +28,9 @@ SCRIPT_REF = "scripts/gunicorn-web.sh"
 # (0 workers would listen without serving; 0 threads fail worker boot).
 # PR285-devin-delta1: the script parses counts with Python int() semantics
 # and normalizes them, so accepted forms (+2, " 2", 1_0) keep working.
-WORKERS = "${GUNICORN_WORKERS:-2}"
-THREADS = "${GUNICORN_THREADS:-4}"
+WORKERS = "${GUNICORN_WORKERS:-${auto% *}}"
+THREADS = "${GUNICORN_THREADS:-${auto#* }}"
+FALLBACK = 'auto="2 4"'
 WORKER_CLASS = "gthread"
 WORKERS_FRAGMENT = '--workers "$workers"'
 THREADS_FRAGMENT = '--threads "$threads"'
@@ -75,7 +78,7 @@ class GunicornThreadsContractTests(SimpleTestCase):
         )
         return SCRIPT_PATH.read_text(encoding="utf-8")
 
-    def run_entrypoint(self, argv, cwd, overrides):
+    def run_entrypoint(self, argv, cwd, overrides, first_on_path=None):
         with tempfile.TemporaryDirectory() as stub_dir:
             stub = Path(stub_dir) / "gunicorn"
             stub.write_text('#!/bin/sh\necho "GUNICORN-STUB:$*"\n', encoding="utf-8")
@@ -83,9 +86,11 @@ class GunicornThreadsContractTests(SimpleTestCase):
             env = {
                 key: value
                 for key, value in os.environ.items()
-                if key not in ("GUNICORN_WORKERS", "GUNICORN_THREADS")
+                if key not in ("GUNICORN_WORKERS", "GUNICORN_THREADS", "DATABASE_URL")
             }
             env["PATH"] = stub_dir + os.pathsep + env.get("PATH", "")
+            if first_on_path:
+                env["PATH"] = first_on_path + os.pathsep + env["PATH"]
             env["PORT"] = "18099"
             env.update(overrides)
             return subprocess.run(
@@ -119,6 +124,7 @@ class GunicornThreadsContractTests(SimpleTestCase):
         # Literal config lines, hand-written (deployment-contract style).
         self.assertIn(f"workers={WORKERS}", script)
         self.assertIn(f"threads={THREADS}", script)
+        self.assertIn(FALLBACK, script)
         self.assertIn(WORKERS_FRAGMENT, script)
         self.assertIn(THREADS_FRAGMENT, script)
         self.assertIn("--worker-class gthread", script)
@@ -140,10 +146,8 @@ class GunicornThreadsContractTests(SimpleTestCase):
                 self.assertEqual(argv[argv.index(flag) + 1], value)
 
     def test_committed_defaults_fit_the_db_connection_budget(self):
-        # The literals above carry the defaults; parse them out of the pin
-        # constants themselves so a changed default cannot pass silently.
-        workers = int(WORKERS.rsplit(":-", 1)[1].rstrip("}"))
-        threads = int(THREADS.rsplit(":-", 1)[1].rstrip("}"))
+        # Parsed from the pinned literal so a changed fallback cannot pass.
+        workers, threads = map(int, FALLBACK.split('"')[1].split())
         self.assertEqual(workers, DEFAULT_WORKERS)
         self.assertEqual(threads, DEFAULT_THREADS)
         web_connections = workers * threads
@@ -279,6 +283,21 @@ class GunicornThreadsContractTests(SimpleTestCase):
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertIn("GUNICORN_WORKERS", result.stderr)
                     self.assertNotIn("GUNICORN-STUB", result.stdout + result.stderr)
+
+    def test_unset_counts_start_gunicorn_with_the_computed_sizes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "python3"
+            stub.write_text(
+                '#!/bin/sh\n[ "$1" = -m ] && { echo "7 3"; exit; }\n'
+                f'exec {shutil.which("python3")} "$@"\n'
+            )
+            stub.chmod(0o755)
+            for label, argv, cwd in self.entrypoint_commands():
+                with self.subTest(entrypoint=label):
+                    result = self.run_entrypoint(argv, cwd, {}, first_on_path=tmp)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("--workers 7 ", result.stdout)
+                    self.assertIn("--threads 3 ", result.stdout)
 
     def test_unset_or_empty_counts_keep_documented_defaults(self):
         cases = (
