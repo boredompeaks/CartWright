@@ -161,6 +161,8 @@ INSTALLED_APPS = [
     # Shipping methods/rates and the server-side pricing both estimate and
     # checkout read.
     "shipping",
+    # The policy-driven tax engine and its owner-maintained rate table.
+    "tax",
     "ops",
     "common",
     "corsheaders",
@@ -170,6 +172,8 @@ MIDDLEWARE = [
     # First so X-Request-ID is on every response, including ones produced above
     # the view and the unhandled-exception 500.
     "common.middleware.RequestIDMiddleware",
+    # Above admission, so shed requests are counted too.
+    "common.metrics_http.MetricsMiddleware",
     "django.middleware.security.SecurityMiddleware",
     # Above WhiteNoise, or static short-circuits would escape the policy. The
     # nonce reaches admin templates through the csp context processor below.
@@ -799,6 +803,18 @@ CELERY_BEAT_EXTRA_SCHEDULE = {
     },
 }
 
+# Gauges behind the load alerts; an unexecuted tick expires instead of piling up.
+CELERY_BEAT_EXTRA_SCHEDULE["collect_load_metrics"] = {
+    "task": "ops.tasks.collect_load_metrics",
+    "schedule": _interval_schedule(60),
+    "options": {"expires": 55},
+}
+CELERY_BEAT_EXTRA_SCHEDULE["collect_drift_metrics"] = {
+    "task": "ops.tasks.collect_drift_metrics",
+    "schedule": _interval_schedule(900),
+    "options": {"expires": 850},
+}
+
 # Tracking poll (F2/F4): registered ONLY when a carrier adapter is enabled,
 # so the disabled-by-default beat schedule is byte-identical to before F2.
 # The poll task resolves adapters by provider code, so one entry serves both.
@@ -1285,6 +1301,16 @@ def _env_currency(name, default):
 # The store currency orders are minted and charged in. Env-driven, not
 # merchant-editable, because changing it would reprice historical rows.
 DEFAULT_CURRENCY = _env_currency("DEFAULT_CURRENCY", "INR")
+
+# Off by default. Once on, an unresolvable rate refuses checkout.
+TAX_POLICY_ENABLED = _env_bool("TAX_POLICY_ENABLED", False)
+# The registered regime used when a policy row does not name one; GST is the
+# launch regime, VAT the second shipped one, downstream registers more.
+TAX_REGIME = (os.getenv("TAX_REGIME") or "IN-GST").strip().upper()
+# Seller's own jurisdiction (e.g. IN-KA) and the destination country used when
+# the checkout address has only a state; both feed place-of-supply resolution.
+TAX_SELLER_JURISDICTION = (os.getenv("TAX_SELLER_JURISDICTION") or "").strip().upper()
+TAX_DEFAULT_COUNTRY = (os.getenv("TAX_DEFAULT_COUNTRY") or "").strip().upper()
 
 REST_FRAMEWORK = {
     # Fail closed: DRF's own default is AllowAny, so an endpoint that forgets

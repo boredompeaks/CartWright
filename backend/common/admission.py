@@ -20,6 +20,7 @@ from urllib.parse import parse_qs
 from django.conf import settings
 from django.http import JsonResponse
 
+from common import metrics
 from common.middleware import log_safe
 
 logger = logging.getLogger(__name__)
@@ -356,7 +357,19 @@ class AdmissionController:
             deadline = time.monotonic() + self.money_hold_seconds
         permit = Permit(cls, deadline)
         self._permits.append(permit)
+        metrics.ADMITTED.labels(cls).inc()
+        self._publish_locked()
         return permit
+
+    def _publish_locked(self):
+        metrics.INFLIGHT.set(self._inflight)
+        metrics.LIMIT.set(self.global_limit)
+        metrics.WAITERS.set(len(self._waiters))
+
+    def _reject_locked(self, cls, reason):
+        self._rejected[cls] += 1
+        metrics.SHED.labels(cls, reason).inc()
+        return False
 
     def _wait_seconds_for(self, cls):
         if cls in PROTECTED_CLASSES:
@@ -391,6 +404,7 @@ class AdmissionController:
         self._waiters.remove(victim)
         victim.evicted = True
         self._shed[victim.cls] += 1
+        metrics.SHED.labels(victim.cls, "evicted").inc()
         victim.event.set()
 
     def _evict_parked_search_locked(self):
@@ -437,29 +451,26 @@ class AdmissionController:
             # protected classes and health entry, nor in the detail's slot.
             if self._is_patient(cls):
                 if not self._can_park_search_locked():
-                    self._rejected[cls] += 1
-                    return False
+                    return self._reject_locked(cls, "no_thread")
             elif cls not in PROTECTED_CLASSES and self._pool_full_locked(
                 cls, sum(not self._is_patient(w.cls) for w in self._waiters)
             ):
-                self._rejected[cls] += 1
-                return False
+                return self._reject_locked(cls, "pool_full")
             if cls in PROTECTED_CLASSES and self._no_thread_left_locked():
                 self._evict_parked_search_locked()
             if self._no_thread_left_locked():
-                self._rejected[cls] += 1
-                return False
+                return self._reject_locked(cls, "no_thread")
             if len(self._waiters) >= self.max_waiters:
                 victim = self._eviction_victim_locked(cls)
                 if victim is None:
-                    self._rejected[cls] += 1
-                    return False
+                    return self._reject_locked(cls, "queue_full")
                 self._evict_locked(victim)
             self._seq += 1
             waiter = _Waiter(
                 cls, CLASS_RANKS[cls], self._seq, enqueued_at=time.monotonic()
             )
             self._waiters.append(waiter)
+            self._publish_locked()
         deadline = waiter.enqueued_at + self._wait_seconds_for(cls)
         while True:
             remaining = deadline - time.monotonic()
@@ -477,8 +488,8 @@ class AdmissionController:
             if waiter.evicted:
                 return False
             self._waiters.remove(waiter)
-            self._rejected[cls] += 1
-            return False
+            self._publish_locked()
+            return self._reject_locked(cls, "wait_timeout")
 
     def _no_thread_left_locked(self):
         """True when parking another waiter could take the last free thread.
@@ -523,6 +534,7 @@ class AdmissionController:
         if elapsed_seconds is not None:
             self._observe_locked(elapsed_seconds)
         self._grant_waiters_locked()
+        self._publish_locked()
 
     def _observe_locked(self, elapsed_seconds):
         sample = max(float(elapsed_seconds), 0.0) * 1000.0
@@ -550,6 +562,7 @@ class AdmissionController:
         self._window_completed = 0
         # A past queue spike must not pin every later window.
         self._queue_ewma *= self.queue_decay
+        previous_limit = self.global_limit
         self.global_limit = next_limit(
             self.global_limit,
             self.minimum,
@@ -561,6 +574,8 @@ class AdmissionController:
             self.target_queue_ms,
             self.decrease_factor,
         )
+        if self.global_limit < previous_limit:
+            metrics.LIMIT_DECREASES.inc()
         self._adjustments += 1
 
     def _grant_waiters_locked(self):

@@ -40,6 +40,7 @@ threads=$(positive_int GUNICORN_THREADS "$threads")
 # Crash-stop bounds, not a request deadline: liveness kill, bounded
 # shutdown, and jittered request-count recycling to shed slow leaks.
 exec gunicorn config.wsgi:application --bind "0.0.0.0:${PORT:-8000}" \
+    --config python:config.gunicorn_conf \
     --workers "$workers" --worker-class gthread --threads "$threads" \
     --timeout 30 --graceful-timeout 25 \
     --max-requests 2000 --max-requests-jitter 200 \

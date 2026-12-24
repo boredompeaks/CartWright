@@ -80,22 +80,31 @@ PENDING_FULFILMENT_STATUS = "confirmed"
 
 
 def _net_paid_orders(queryset):
-    """Annotate per-order net revenue: captured minus PROCESSED refunds, clamped at 0.00.
+    """Annotate per-order gross payable (GMV) and net revenue, clamped at 0.00.
 
-    Attribution is by order created_at (existing period semantics): a late refund restates the order day rather than making the refund day negative."""
+    Revenue is total_amount less tax, less PROCESSED refunds net of the tax
+    they returned. Both are attributed to the order's created_at day.
+    """
     # Subquery (not a join-aggregate) so the clamped net can be Sum()ed by day.
-    refunded_subquery = (
+    processed = (
         Refund.objects.filter(order=OuterRef("pk"), status=Refund.Status.PROCESSED)
         .values("order")
-        .annotate(total=Sum("amount"))
-        .values("total")[:1]
+        .annotate(amounts=Sum("amount"), nets=Sum(F("amount") - F("tax_amount")))
     )
-    return queryset.annotate(
-        _refunded_total=Coalesce(Subquery(refunded_subquery), Decimal("0.00"))
+    # alias(): only the over-capture check reads the gross refunded total, so the
+    # dashboard aggregate carries one refund subquery per order, not two.
+    return queryset.alias(
+        _refunded_total=Coalesce(
+            Subquery(processed.values("amounts")[:1]), Decimal("0.00")
+        ),
     ).annotate(
+        _gross_payable=F("total_amount"),
         _net_revenue=Greatest(
-            F("total_amount") - F("_refunded_total"), Value(Decimal("0.00"))
-        )
+            F("total_amount")
+            - F("tax_amount")
+            - Coalesce(Subquery(processed.values("nets")[:1]), Decimal("0.00")),
+            Value(Decimal("0.00")),
+        ),
     )
 
 
@@ -145,7 +154,9 @@ def get_sales_series(days=None):
     rows = (
         paid_in_window.annotate(day=TruncDate("created_at"))
         .values("day")
-        .annotate(revenue=Sum("_net_revenue"), orders=Count("id"))
+        .annotate(
+            revenue=Sum("_net_revenue"), gmv=Sum("_gross_payable"), orders=Count("id")
+        )
         .order_by("day")
     )
     by_day = {row["day"]: row for row in rows}
@@ -159,6 +170,13 @@ def get_sales_series(days=None):
                 "revenue": (
                     quantize_money(
                         row["revenue"] or Decimal("0.00"), settings.DEFAULT_CURRENCY
+                    )
+                    if row
+                    else Decimal("0.00")
+                ),
+                "gmv": (
+                    quantize_money(
+                        row["gmv"] or Decimal("0.00"), settings.DEFAULT_CURRENCY
                     )
                     if row
                     else Decimal("0.00")
@@ -553,9 +571,12 @@ def get_stats() -> dict:
 
     paid_qs = _net_paid_orders(Order.objects.filter(status__in=REVENUE_STATUSES))
     _log_refund_over_capture(paid_qs)
-    paid = paid_qs.aggregate(total=Sum("_net_revenue"), n=Count("id"))
+    paid = paid_qs.aggregate(
+        total=Sum("_net_revenue"), gross=Sum("_gross_payable"), n=Count("id")
+    )
     paid_orders = paid["n"]
     revenue = quantize_money(paid["total"]) if paid_orders else Decimal("0")
+    gmv = quantize_money(paid["gross"]) if paid_orders else Decimal("0")
     # AOV is net revenue per paid order; paid_orders guards the division.
     average_order_value = (
         quantize_money(revenue / paid_orders, settings.DEFAULT_CURRENCY)
@@ -572,6 +593,7 @@ def get_stats() -> dict:
         "average_order_value": str(average_order_value),
         "orders_pending_fulfilment": by_status[PENDING_FULFILMENT_STATUS],
         "revenue": str(revenue),
+        "gmv": str(gmv),
         "recent_orders": list(
             Order.objects.order_by("-created_at").values(
                 "id", "status", "total_amount", "created_at", "user_id"

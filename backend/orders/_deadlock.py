@@ -15,6 +15,8 @@ from django.db import OperationalError
 from rest_framework import status
 from rest_framework.response import Response
 
+from common.metrics import record_deadlock_retry, record_retry_exhausted
+
 # Historical channel, kept on purpose: this block moved out of
 # orders.inventory and operators/tests pin that logger name for the retry
 # lines. The module is the leaf; the log channel is not renamed by the move.
@@ -66,6 +68,7 @@ def with_deadlock_retries(fn, /, *args, attempts=SALE_COMMIT_ATTEMPTS, **kwargs)
                 # integration reports it (an OperationalError exc_info
                 # would be denylisted in common.sentry) without turning
                 # every DB-outage OperationalError into an event.
+                record_retry_exhausted(fn)
                 subject_pk = getattr(args[0], "pk", None) if args else None
                 logger.error(
                     "Sale commit deadlock retries exhausted for %s "
@@ -76,6 +79,7 @@ def with_deadlock_retries(fn, /, *args, attempts=SALE_COMMIT_ATTEMPTS, **kwargs)
                     exc,
                 )
                 raise
+            record_deadlock_retry(fn)
             delay = 0.05 * (2**attempt) * (0.5 + random.random())
             logger.info(
                 "Sale commit deadlocked (attempt %s/%s); retrying in %.3fs",

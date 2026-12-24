@@ -14,8 +14,10 @@ from django.conf import settings
 from django.db import connections
 from django.db.models.signals import post_migrate
 from django.test.runner import DiscoverRunner
+from django.test.utils import override_settings
 
 _IN_MEMORY_MARKERS = (":memory:", "mode=memory")
+_ALERT_CACHE_KEY = "ALERT_CACHE_LOCATION"
 
 
 class SuiteLockError(RuntimeError):
@@ -235,6 +237,8 @@ class LockedDiscoverRunner(DiscoverRunner):
         self._lock_timeout_override = kwargs.pop("lock_timeout", None)
         super().__init__(*args, **kwargs)
         self._suite_lock = None
+        self._alert_cache = None
+        self._alert_override: Any = None
 
     def get_lock_key(self):
         if self._lock_key_override is not None:
@@ -259,12 +263,36 @@ class LockedDiscoverRunner(DiscoverRunner):
     def setup_test_environment(self, **kwargs):
         self._acquire_suite_lock()
         super().setup_test_environment(**kwargs)
+        self._isolate_alert_cache()
 
     def teardown_test_environment(self, **kwargs):
         try:
+            self._restore_alert_cache()
             super().teardown_test_environment(**kwargs)
         finally:
             self._release_suite_lock()
+
+    def _isolate_alert_cache(self):
+        """A directory per run: cooldown marks in the shared default would
+        silence another run's alerts. An explicit location is left alone."""
+        if (os.environ.get(_ALERT_CACHE_KEY) or "").strip():
+            return
+        self._alert_cache = tempfile.TemporaryDirectory(prefix="alert_cache-test-")
+        # The environment reaches spawned --parallel workers and subprocesses.
+        os.environ[_ALERT_CACHE_KEY] = self._alert_cache.name
+        alerts = {**settings.CACHES["alerts"], "LOCATION": self._alert_cache.name}
+        self._alert_override = override_settings(
+            CACHES={**settings.CACHES, "alerts": alerts}
+        )
+        self._alert_override.enable()
+
+    def _restore_alert_cache(self):
+        if self._alert_cache is None:
+            return
+        self._alert_override.disable()
+        del os.environ[_ALERT_CACHE_KEY]
+        self._alert_cache.cleanup()
+        self._alert_cache = None
 
     def _release_suite_lock(self):
         if self._suite_lock is not None:
