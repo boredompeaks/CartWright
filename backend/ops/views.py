@@ -10,6 +10,7 @@ from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 
+from common import pressure
 from common.admission import admission_snapshot
 from common.models import AuditEvent
 from common.permissions import HasReportsRead, capability_required
@@ -76,9 +77,8 @@ def health(request):
     probe that may be polled by every release waiter and blackbox check.
     """
     health = get_health()
-    return JsonResponse(
-        _public_health(health), status=200 if health["status"] == "ok" else 503
-    )
+    body = {**_public_health(health), "load": pressure.current()["state"]}
+    return JsonResponse(body, status=200 if health["status"] == "ok" else 503)
 
 
 # The staff probe payload (ops.services.get_health). ``checks`` is a named
@@ -108,6 +108,14 @@ _HEALTH_DETAIL_SCHEMA = {
         "low_stock_threshold": {"type": "integer"},
         "stock_alert_checked": {"type": "boolean"},
         "admission": {"type": "object", "additionalProperties": True},
+        "pressure": {
+            "type": "object",
+            "properties": {
+                "state": {"type": "string", "enum": list(pressure.STATES)},
+                "reasons": {"type": "array", "items": {"type": "string"}},
+                "window_seconds": {"type": "integer"},
+            },
+        },
     },
     "required": [
         "status",
@@ -136,7 +144,13 @@ _HEALTH_DETAIL_SCHEMA = {
 @permission_classes([HasReportsRead])
 def health_detail(request):
     """GET /api/v1/admin/health/ — the full probe payload behind ``reports.read``, the same capability that gates the dashboard."""
-    return Response({**get_health(), "admission": admission_snapshot()})
+    return Response(
+        {
+            **get_health(),
+            "admission": admission_snapshot(),
+            "pressure": pressure.current(),
+        }
+    )
 
 
 def _absolute_media_url(request, file_field):

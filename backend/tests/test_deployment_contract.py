@@ -13,6 +13,7 @@ import yaml
 from django.test import SimpleTestCase
 from dotenv import dotenv_values
 
+from common import metrics_store
 from tests.test_settings_security import run_settings_import
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1000,14 +1001,17 @@ class ProdLockContractTests(SimpleTestCase):
         )
         self.assertIn("-r requirements.lock", code)
 
-    # Counts derived by hand from the current tree: 25 in .in, 19 in
-    # prod.in, 86 in .lock, 56 in prod.lock, 808 prod.lock --hash= lines.
+    # Counts derived by hand from the current tree: 26 in .in, 20 in
+    # prod.in, 87 in .lock, 57 in prod.lock, 810 prod.lock --hash= lines.
+    # (S10: +1 direct pin in each .in -- drf-spectacular[sidecar] -- and its
+    # transitive closure, +9 in the full lock / +10 in prod incl. PyYAML;
+    # base PR234's packaging direct pin is counted on both sides.)
 
     def test_prod_in_is_subset_of_runtime_pins_with_matching_versions(self):
         prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
         runtime = parse_requirement_pins(read("backend/requirements.in"))
-        self.assertEqual(len(prod_in), 19)
-        self.assertEqual(len(runtime), 25)
+        self.assertEqual(len(prod_in), 20)
+        self.assertEqual(len(runtime), 26)
         missing, mismatched = pin_drift(prod_in, runtime)
         self.assertEqual(missing, {})
         self.assertEqual(mismatched, {})
@@ -1018,8 +1022,8 @@ class ProdLockContractTests(SimpleTestCase):
         prod_lock = parse_requirement_pins(prod_lock_text)
         full_lock = parse_requirement_pins(full_lock_text)
         prod_in = parse_requirement_pins(read("backend/requirements-prod.in"))
-        self.assertEqual(len(prod_lock), 56)
-        self.assertEqual(len(full_lock), 86)
+        self.assertEqual(len(prod_lock), 57)
+        self.assertEqual(len(full_lock), 87)
         for direct, lock in ((prod_lock, full_lock), (prod_in, prod_lock)):
             with self.subTest(direct=len(direct)):
                 missing, mismatched = pin_drift(direct, lock)
@@ -1041,8 +1045,8 @@ class ProdLockContractTests(SimpleTestCase):
             with self.subTest(package=name):
                 self.assertTrue(spec.startswith("=="), f"{name}: {spec!r}")
         counts = lock_hash_counts(text)
-        self.assertEqual(len(counts), 56)
-        self.assertEqual(sum(counts.values()), 808)
+        self.assertEqual(len(counts), 57)
+        self.assertEqual(sum(counts.values()), 810)
         self.assertTrue(all(count >= 1 for count in counts.values()), counts)
 
     def test_both_dockerfiles_match_their_pinned_base_and_pin_source(self):
@@ -1683,6 +1687,16 @@ EXPECTED_ALERTS = {
     "ContainerOOM",
     "ContainerMemoryLimitHits",
     "ContainerVanished",
+    "MoneyRequestsShed",
+    "DbConnectionsNearLimit",
+    "MoneyRetryExhausted",
+    "BacklogTooOld",
+    "BreakerOpen",
+    "RequestShedRate",
+    "DbTimeoutRate",
+    "VariantAggregateDrift",
+    "LoadCollectStale",
+    "DriftCollectStale",
 }
 
 # Alert name -> metric token its expr must use (all verified against the
@@ -1700,6 +1714,10 @@ ALERT_METRICS = {
     "RedisEvictions": "redis_evicted_keys_total",
     "RedisLatencyHigh": "redis_latency_percentiles_usec",
     "NetdataUnreachable": 'up{job="netdata"}',
+    "MoneyRequestsShed": "cartwright_admission_shed_total",
+    "DbConnectionsNearLimit": "cartwright_db_connections",
+    "MoneyRetryExhausted": "cartwright_deadlock_retry_exhausted_total",
+    "BacklogTooOld": "cartwright_backlog_oldest_age_seconds",
 }
 
 
@@ -1872,8 +1890,60 @@ class MonitoringOverlayContractTests(SimpleTestCase):
         # so its default network is cartwright-store_default -- override only
         # for the UAT cartwright-net layout.
         self.assertIn("cartwright-store_default", app["name"])
-        # Prometheus itself gets no egress-bearing network.
-        self.assertEqual(self.services["prometheus"].get("networks"), ["monitoring"])
+        # Prometheus joins the app segment only to scrape the app's /metrics.
+        self.assertEqual(
+            self.services["prometheus"].get("networks"), ["monitoring", "app"]
+        )
+        self.assertFalse(self.services["prometheus"].get("ports"))
+
+    def test_dashboard_port_opens_and_alerts_can_leave(self):
+        networks = self.doc["networks"]
+        for name, service in self.services.items():
+            if service.get("ports"):
+                with self.subTest(service=name):
+                    self.assertTrue(
+                        any(
+                            not (networks[net] or {}).get("internal")
+                            for net in service["networks"]
+                        )
+                    )
+        members = {
+            net: [n for n, s in self.services.items() if net in s["networks"]]
+            for net in ("grafana-access", "alert-egress")
+        }
+        self.assertEqual(
+            members,
+            {"grafana-access": ["grafana"], "alert-egress": ["alertmanager"]},
+        )
+        self.assertEqual(
+            networks["grafana-access"]["driver_opts"],
+            {"com.docker.network.bridge.enable_ip_masquerade": "false"},
+        )
+
+    def test_the_metrics_listeners_are_reachable_only_inside_compose(self):
+        for compose in ("docker-compose.yml", "compose.uat.yml"):
+            services = yaml.safe_load(read(compose))["services"]
+            for name in ("backend", "worker"):
+                with self.subTest(compose=compose, service=name):
+                    published = str(services.get(name, {}).get("ports", []))
+                    self.assertNotIn(str(metrics_store.PORT), published)
+        self.assertNotIn(
+            str(metrics_store.PORT), read("backend/deploy/nginx/perfume-api.conf")
+        )
+        jobs = {
+            job["job_name"]: job
+            for job in yaml.safe_load(read("monitoring/prometheus/prometheus.yml"))[
+                "scrape_configs"
+            ]
+        }
+        for job, service in (("backend", "backend"), ("worker", "worker")):
+            self.assertEqual(
+                jobs[job]["static_configs"][0]["targets"],
+                [f"{service}:{metrics_store.PORT}"],
+            )
+        self.assertNotIn(
+            "--web.enable-lifecycle", self.services["prometheus"]["command"]
+        )
 
     def test_grafana_datasource_uid_matches_dashboard_refs(self):
         ds = yaml.safe_load(

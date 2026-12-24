@@ -12,6 +12,8 @@ import uuid
 
 from django.core.cache import cache
 
+from common import metrics
+
 logger = logging.getLogger(__name__)
 
 CLOSED = "closed"
@@ -41,6 +43,10 @@ class CircuitBreaker:
         self._failures_key = f"breaker:{name}:failures"
         self._open_key = f"breaker:{name}:open"
         self._probe_key = f"breaker:{name}:probe"
+        metrics.BREAKER_OPENINGS.labels(name)
+
+    def _publish(self, refusing_until):
+        metrics.BREAKER_OPEN_UNTIL.labels(self.name).set(refusing_until)
 
     def _cache_unavailable(self, operation):
         logger.warning(
@@ -67,12 +73,18 @@ class CircuitBreaker:
             now = self._clock()
             open_until = cache.get(self._open_key)
             if open_until is None:
+                self._publish(0)
                 return True
             if now < open_until:
+                self._publish(open_until)
                 return False
-            return bool(
-                cache.add(self._probe_key, uuid.uuid4().hex, timeout=self.open_for)
+            probing = cache.add(
+                self._probe_key, uuid.uuid4().hex, timeout=self.open_for
             )
+            if probing:
+                # Everyone else is refused while the probe runs.
+                self._publish(now + self.open_for)
+            return bool(probing)
         except Exception:
             self._cache_unavailable("allow")
             return True
@@ -105,6 +117,8 @@ class CircuitBreaker:
                 timeout=self.open_for + self.window,
             )
             cache.delete_many([self._probe_key, self._failures_key])
+            metrics.BREAKER_OPENINGS.labels(self.name).inc()
+            self._publish(now + self.open_for)
             logger.warning("breaker_open name=%s failures=%s", self.name, len(failures))
 
     def record_success(self):
@@ -115,6 +129,7 @@ class CircuitBreaker:
         except Exception:
             self._cache_unavailable("record_success")
             return
+        self._publish(0)
         logger.info("breaker_closed name=%s", self.name)
 
     def release_probe(self):
@@ -128,6 +143,8 @@ class CircuitBreaker:
             cache.delete(self._probe_key)
         except Exception:
             self._cache_unavailable("release_probe")
+            return
+        self._publish(0)
 
     def failure_count(self):
         """Failures still inside the window (never more than ``threshold``)."""
@@ -139,3 +156,4 @@ class CircuitBreaker:
     def reset(self):
         """Drop every key; the next request starts closed."""
         cache.delete_many([self._failures_key, self._open_key, self._probe_key])
+        self._publish(0)
