@@ -20,6 +20,7 @@ import {
   exclusiveTax,
   ExclusiveTaxRows,
   InclusiveTaxNote,
+  itemsSubtotal,
   orderMoney,
 } from "../orders/OrderTax";
 import AddressForm from "./AddressForm";
@@ -245,11 +246,14 @@ export default function CheckoutView() {
   const chosenOption =
     estimate?.find((option) => option.method === selectedMethod) ?? null;
 
+  // Before an order exists no response carries a currency.
+  const money = order ? orderMoney(order) : formatINR;
+
   // Courier figure from server truth only; unknown renders no row rather than
   // inventing the screen's static ₹0/complimentary line.
   const courierValue = order
     ? Number(order.shipping_amount) > 0
-      ? formatINR(order.shipping_amount)
+      ? money(order.shipping_amount)
       : "Complimentary"
     : chosenOption
       ? chosenOption.free_shipping
@@ -575,9 +579,7 @@ export default function CheckoutView() {
                   <div className="flex justify-between gap-4">
                     <dt className="text-ink-secondary">Subtotal</dt>
                     <dd className="tabular-nums lining-nums">
-                      {orderMoney(order)(
-                        order.items.reduce((s, i) => s + Number(i.subtotal), 0),
-                      )}
+                      {orderMoney(order)(itemsSubtotal(order))}
                     </dd>
                   </div>
                   {Number(order.discount_amount) > 0 && (
@@ -677,7 +679,7 @@ export default function CheckoutView() {
                 </p>
               </div>
               <span className="text-money tabular-nums">
-                {formatINR(Number(item.product.price) * item.quantity)}
+                {money(Number(item.product.price) * item.quantity)}
               </span>
             </div>
           ))}
@@ -689,7 +691,11 @@ export default function CheckoutView() {
               {cartItemCount === 1 ? "item" : "items"})
             </span>
             <span className="tabular-nums text-ink">
-              {formatINR(clientSubtotal)}
+              {money(
+                order && exclusiveTax(order).length > 0
+                  ? itemsSubtotal(order)
+                  : clientSubtotal,
+              )}
             </span>
           </div>
           {courierValue && (
@@ -702,9 +708,14 @@ export default function CheckoutView() {
             <div className="flex items-baseline justify-between gap-3">
               <span>Coupon discount</span>
               <span className="tabular-nums text-ink">
-                −{formatINR(order.discount_amount)}
+                −{money(order.discount_amount)}
               </span>
             </div>
+          )}
+          {order && exclusiveTax(order).length > 0 && (
+            <dl className="space-y-1">
+              <ExclusiveTaxRows order={order} />
+            </dl>
           )}
         </div>
         <div className="mt-6 flex items-baseline justify-between gap-3 border-t border-hairline pt-4">
@@ -712,9 +723,10 @@ export default function CheckoutView() {
             {order ? "Confirmed Total" : "Estimated Total"}
           </span>
           <span className="font-display text-h3 tabular-nums">
-            {formatINR(order ? order.total_amount : clientSubtotal)}
+            {money(order ? order.total_amount : clientSubtotal)}
           </span>
         </div>
+        {order && <InclusiveTaxNote order={order} />}
         <p className="mt-4 border-t border-hairline pt-4 text-small text-ink-secondary">
           Processed securely via Razorpay. Card credentials never reach our
           servers.

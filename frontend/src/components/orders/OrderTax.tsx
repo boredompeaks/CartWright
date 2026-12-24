@@ -1,13 +1,15 @@
-import { formatINR, formatMoney } from "@/lib/money";
+import { formatMoney } from "@/lib/money";
 import type { Order, TaxComponent } from "@/lib/types";
 
 const label = (c: TaxComponent) => `${c.tax_kind.toUpperCase()} (${c.rate}%)`;
 
-/** One currency per summary: a taxed order's amounts all follow its own. */
+/** Every amount of an order is in that order's currency. */
 export function orderMoney(order: Order): (value: string | number) => string {
-  return order.tax_components?.length
-    ? (value) => formatMoney(String(value), order.currency)
-    : formatINR;
+  return (value) => formatMoney(String(value), order.currency);
+}
+
+export function itemsSubtotal(order: Order): number {
+  return order.items.reduce((sum, item) => sum + Number(item.subtotal), 0);
 }
 
 /** Exclusive tax: one line per component, part of the sum to the total. */

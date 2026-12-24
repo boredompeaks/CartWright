@@ -115,6 +115,8 @@ they read `"0.00"` and `true`. An order that carries tax also has
 `tax_components` (`tax_kind`, `rate` percent, `amount`), summed from its frozen
 snapshot; other orders omit the key. The account export adds these keys, item
 and refund `tax_amount` to taxed orders only. Rules and refusals: [tax.md](tax.md).
+No endpoint previews tax: an API client placing a cash-on-delivery order learns
+the exclusive tax only from the order response.
 
 ## Out of scope, by decision
 

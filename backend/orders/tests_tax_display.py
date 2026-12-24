@@ -4,6 +4,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from django.db import connection
+from django.template import Context, Template
 from django.template.loader import render_to_string
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -122,6 +123,34 @@ class ExclusiveTaxDisplayTests(_DisplayCase):
         self.assertEqual(len(res.json()["results"]), 2)
         reads = [q for q in captured if "orders_ordertaxline" in q["sql"]]
         self.assertEqual(len(reads), 1)
+
+    def test_the_export_reads_the_snapshot_once_for_all_orders(self):
+        self.place()
+        self.cart_data = self.seed_session_cart([(self.product, 1)])
+        self.assertEqual(self.checkout().status_code, 201)
+        with CaptureQueriesContext(connection) as captured:
+            res = self.client.get(EXPORT_URL)
+        self.assertEqual(len(res.json()["orders"]), 2)
+        reads = [q for q in captured if "orders_ordertaxline" in q["sql"]]
+        self.assertEqual(len(reads), 1)
+
+
+@TAX_ON
+class TaxNameEscapingTests(_DisplayCase):
+    def assert_escaping(self, inclusive, tag):
+        self.make_policy(inclusive=inclusive, rules=[_rule(tax_kind="a&b", rate="18")])
+        _, order = self.place()
+        for name, body in self.emails(order).items():
+            with self.subTest(name):
+                self.assertIn("\nA&B (18%): ", body)
+        html = Template(f"{{% load order_tax %}}{{{{ order|{tag} }}}}")
+        self.assertIn("A&amp;B (18%)", html.render(Context({"order": order})))
+
+    def test_exclusive_tax_names_are_escaped_only_in_html(self):
+        self.assert_escaping(False, "tax_before_total")
+
+    def test_inclusive_tax_names_are_escaped_only_in_html(self):
+        self.assert_escaping(True, "tax_after_total")
 
 
 @TAX_ON

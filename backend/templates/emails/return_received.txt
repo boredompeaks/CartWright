@@ -1,7 +1,7 @@
 We received your return!
 
 Order number: {{ order.order_number }}
-{% load order_tax %}{{ order|tax_before_total }}Total: {{ order.total_amount }}{{ order|tax_after_total }}
+{% load order_tax %}{{ order|tax_before_total|safe }}Total: {{ order.total_amount }}{{ order|tax_after_total|safe }}
 {% if is_guest %}
 Track your order at {{ frontend_url }}/track-order using your order number and the guest token from checkout.
 {% else %}

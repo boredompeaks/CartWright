@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import CheckoutView from "../checkout/CheckoutView";
 import OrderDetailView from "./OrderDetailView";
+import OrdersListView from "./OrdersListView";
 
 /** The server's frozen tax, on the pay step and the order detail page. */
 
@@ -23,6 +24,7 @@ vi.mock("@/lib/use-cart", () => ({
 }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: vi.fn() }) }));
 vi.mock("@tanstack/react-query", () => ({
+  useQueryClient: () => ({ invalidateQueries: vi.fn() }),
   useQuery: () => ({ data: mocks.order, isPending: false, isError: false }),
 }));
 vi.mock("@/lib/orders-api", () => ({
@@ -39,7 +41,6 @@ vi.mock("../checkout/AddressForm", () => ({
   ),
 }));
 vi.mock("../cart/CouponForm", () => ({ default: () => null }));
-vi.mock("../checkout/PaymentLauncher", () => ({ default: () => null }));
 vi.mock("./ShipmentTracking", () => ({ default: () => null }));
 vi.mock("../ProductImage", () => ({ default: () => null }));
 
@@ -147,5 +148,67 @@ describe.each(Object.entries(views))("tax on the %s", (_name, show) => {
     mocks.order = BASE;
     await show();
     expect(container.textContent).not.toMatch(/tax|GST|VAT/i);
+  });
+});
+
+// The sidebar and the real PaymentLauncher on one screen.
+describe.each([
+  [
+    "exclusive tax",
+    EXCLUSIVE,
+    "Subtotal (2 items)₹1,000.00Courier delivery₹100.00Coupon discount−₹100.00" +
+      "CGST (9%)₹90.00SGST (9%)₹90.00Confirmed Total₹1,180.00",
+    "Pay ₹1,180.00",
+  ],
+  [
+    "inclusive tax",
+    INCLUSIVE,
+    "Subtotal (2 items)₹1,000.00Courier delivery₹100.00Coupon discount−₹100.00" +
+      "Confirmed Total₹1,000.00Total includes tax: VAT (18%) ₹152.54",
+    "Pay ₹1,000.00",
+  ],
+  [
+    "tax off",
+    BASE,
+    "Subtotal (2 items)₹1,000.00Courier delivery₹100.00Coupon discount−₹100.00" +
+      "Confirmed Total₹1,000.00Processed",
+    "Pay ₹1,000.00",
+  ],
+  [
+    "a non-INR order",
+    { ...EXCLUSIVE, currency: "USD" },
+    "Subtotal (2 items)$1,000.00Courier delivery$100.00Coupon discount−$100.00" +
+      "CGST (9%)$90.00SGST (9%)$90.00Confirmed Total$1,180.00",
+    "Pay $1,180.00",
+  ],
+  [
+    "an untaxed non-INR order",
+    { ...BASE, currency: "USD" },
+    "Confirmed Total$1,000.00",
+    "Pay $1,000.00",
+  ],
+])("pay step with %s", (_name, order, summary, button) => {
+  it("agrees between the sidebar and the pay button", async () => {
+    mocks.order = order;
+    await views["pay step"]();
+    expect(container.querySelector("aside")!.textContent).toContain(summary);
+    expect(
+      container.querySelector('[data-testid="pay-button"]')!.textContent,
+    ).toBe(button);
+    if (order.currency === "USD") {
+      expect(container.textContent).not.toContain("₹");
+    }
+  });
+});
+
+describe("order history", () => {
+  it("lists each total in its order's currency", async () => {
+    mocks.order = {
+      results: [{ ...BASE, currency: "USD" }],
+      total_pages: 1,
+    };
+    await act(async () => root.render(<OrdersListView />));
+    expect(container.textContent).toContain("$1,000.00");
+    expect(container.textContent).not.toContain("₹");
   });
 });
