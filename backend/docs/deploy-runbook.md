@@ -747,10 +747,12 @@ unreachable or the media mount is unwritable. Three things consume it:
    counters (pending orders, carts, stock) on every call - they left the wire,
    not the request path. Point it at the public URL through the TLS front door,
    not at `127.0.0.1` inside the container, or it measures nothing an outage
-   would break.
+   would break. Run it outside this host's provider and let it warn on TLS
+   expiry too. It answers "is the shop up"; overload is watched separately, see
+   "Where monitoring runs" in `monitoring/README.md`.
 
 **What the public body carries (Q-S2/F2).** Since the health split the
-anonymous body is exactly `{status, checks}`, with `checks` limited to the two
+anonymous body is exactly `{status, checks, load}`, with `checks` limited to the two
 keys that drive the status code (`database`, `media_writable`) plus the
 pre-launch marker `shipping_configured`. The business counters and
 configuration modes (`pending_orders`, `carts`, the stock counters,
