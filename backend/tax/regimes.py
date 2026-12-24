@@ -53,6 +53,23 @@ class TaxRegime:
         """Whether a normalised region is one this regime can price."""
         return True
 
+    def normalise_place(self, place):
+        """A policy place as checkout spells it, or None if it can never match."""
+        text = " ".join(str(place or "").split()).upper()
+        if not text:
+            return ""
+        country, _, region = text.partition("-")
+        if len(country) != 2 or not country.isalpha():
+            return None
+        region = self.normalise_region(region).upper()
+        if not region:
+            return country
+        return f"{country}-{region}" if self.accepts_region(region) else None
+
+    def conflicting_components(self, kinds):
+        """Components of ``kinds`` that would charge the same tax twice."""
+        return ()
+
     def build_policy(
         self,
         *,
@@ -108,6 +125,22 @@ class GSTRegime(TaxRegime):
 
     def accepts_region(self, region):
         return region in _INDIA_STATE_CODES.values()
+
+    def normalise_place(self, place):
+        text = " ".join(str(place or "").split()).upper()
+        if text in ("", "IN"):
+            return text
+        region = self.normalise_region(text)
+        return f"IN-{region}" if self.accepts_region(region) else None
+
+    def conflicting_components(self, kinds):
+        present = set(kinds)
+        intra = present & {"cgst", "sgst", "utgst"}
+        if "igst" in present and intra:
+            return ("igst", *sorted(intra))
+        if {"sgst", "utgst"} <= present:
+            return ("sgst", "utgst")
+        return ()
 
     def missing_components(self, kinds):
         central = "cgst" in kinds

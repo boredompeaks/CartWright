@@ -2,7 +2,7 @@
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import models
+from django.db import connection, models
 from django.db.models.functions import Trim
 
 from .policy import TAX_KIND_MAX_LENGTH
@@ -77,8 +77,17 @@ class TaxPolicy(models.Model):
         default=False,
         help_text="B2B reverse-charge hook; off until a B2B channel needs it.",
     )
-    effective_from = models.DateField()
-    effective_to = models.DateField(null=True, blank=True)
+    effective_from = models.DateField(
+        help_text=(
+            "First day charged. A day starts at 00:00 in the server's TIME_ZONE "
+            "(default UTC, which is 05:30 IST)."
+        ),
+    )
+    effective_to = models.DateField(
+        null=True,
+        blank=True,
+        help_text="Last day charged, on the same clock; blank = open-ended.",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -111,16 +120,36 @@ class TaxPolicy(models.Model):
                     )
                 }
             )
+        regime = get_regime(self.regime)
+        place = regime.normalise_place(self.place_of_supply)
+        if place is None:
+            raise ValidationError(
+                {
+                    "place_of_supply": (
+                        f"{self.place_of_supply!r} is not a place {self.regime} "
+                        "knows; use blank, a country (IN) or country-region (IN-KA)."
+                    )
+                }
+            )
+        self.place_of_supply = place
         self._refuse_overlap()
 
     def _refuse_overlap(self):
         if self.effective_from is None:
             return
+        if connection.vendor == "postgresql":
+            # Held to commit, so a second save sees the first one's row and gets
+            # a form error rather than the exclusion constraint's IntegrityError.
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(%s)::bigint)",
+                    ["tax_policy_overlap"],
+                )
         others = (
             TaxPolicy.objects.alias(place=Trim("place_of_supply"))
             .filter(
                 currency__iexact=self.currency,
-                place__iexact=self.place_of_supply.strip(),
+                place__iexact=self.place_of_supply,
             )
             .exclude(pk=self.pk)
         )
