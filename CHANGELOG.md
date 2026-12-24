@@ -13,6 +13,7 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Changed
 
+- perf(products): bulk stock adjustments write in bulk and hold row locks briefly. The admin "Adjust stock" action now takes at most 100 products at a time.
 - fix(products): the catalogue refuses a `search` term over 100 characters with a 400.
 - perf(products): catalogue search uses one indexed branch per match, and slow or canceled searches open their own breaker instead of the browsing one. It no longer matches typos of words found only in descriptions, and descriptions no longer affect result order. One mistyped word of a long product name still finds the product, but only when the search otherwise matches nothing. A substring search for a word in most product names is slower than before when ordered by name or price. A null byte in a catalogue filter or a text value is a 400, not a 500 (JSON fields excepted).
 - chore(api): the legacy `/api/...` mount is gone, so its `Deprecation`/`Sunset` headers and migration census log are removed with it; the already-emailed restock-unsubscribe alias and the refresh cookie's `/api/` path stay (#79).

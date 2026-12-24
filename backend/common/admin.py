@@ -12,11 +12,13 @@ from typing import Any
 
 from django import forms
 from django.contrib import admin
+from django.contrib.admin.models import CHANGE
 from django.contrib.admin.options import ActionLocation
 from django.db import transaction
 from django.shortcuts import render
 from django.urls import reverse
 
+from common.audit import log_api_actions
 from common.middleware import admin_audit_twin_covered, normalize_audit_field_name
 from common.models import AuditEvent
 from common.permissions import user_has_capability
@@ -185,6 +187,29 @@ class RoleAwareModelAdmin(admin.ModelAdmin):
         # paths audited.
         for obj in queryset:
             self.log_change(request, obj, message)
+
+    def log_bulk_action_set(self, request, objs, message):
+        """``log_bulk_action`` in two inserts, for a message with no free text."""
+        log_api_actions(request, objs, CHANGE, message)
+        try:
+            with transaction.atomic():
+                AuditEvent.record_many(
+                    "staff.admin_change",
+                    [
+                        {
+                            "model": obj._meta.label_lower,
+                            "object_id": str(obj.pk),
+                            "action": "change",
+                            "change_message": message,
+                            "object_repr": f"{obj._meta.verbose_name} #{obj.pk}",
+                        }
+                        for obj in objs
+                    ],
+                    actor=request.user,
+                    source=AuditEvent.Source.ADMIN,
+                )
+        except Exception:
+            logger.exception("Failed to mirror an admin bulk change into AuditEvent")
 
     # --- AuditEvent mirror for Django-admin auto-log (#186) -----------------
     # The ops audit page reads the AuditEvent ledger only. Django admin

@@ -1596,9 +1596,9 @@ paths:
         POST /admin/products/bulk-stock: all-or-nothing ledgered stock adjustment.
 
         Locks the catalogue aggregate advisory lock, then every selected product row
-        ascending and every variant row ascending before validating targets; all
-        adjustments run through ``adjust_stock`` inside one transaction, so any
-        refusal or failure rolls the whole batch back.
+        ascending and every variant row ascending; targets and new levels are
+        validated in memory and written in bulk, so a refusal writes nothing and a
+        failure rolls the whole batch back.
       tags:
       - admin
       requestBody:
