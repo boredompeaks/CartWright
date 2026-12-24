@@ -378,10 +378,14 @@ def merge_session_cart_into_user_cart(request, user):
         elif items_changed:
             target.save(update_fields=["updated_at"])
         order_id = source.order_id
-        # A guest order is only found through this link; an account order is
-        # also found by its owner, so the guest one may replace it.
+        # A guest order, and an account COD order until collected, are only
+        # found through this link; other account orders are found by owner.
         adopt_link = order_id is not None and (
-            target.order_id is None or target.order.user_id is not None
+            target.order_id is None
+            or (
+                target.order.user_id is not None
+                and target.order.payment_status != "cod_pending"
+            )
         )
         source.delete()
         if adopt_link:

@@ -532,6 +532,21 @@ class SaleCleanupTests(TransactionTestCase):
         self.assertEqual((sold, signed_in), ((200, "captured"), 200))
         self.assertEqual(self._lines(cart), [(self.b.id, 1)])
 
+    def test_sign_in_keeps_the_link_a_pending_cod_order_needs(self):
+        user, client, cart = self._shopper((self.rose, self.a, 2))
+        order, _ = self._checkout(client, "cod")
+        guest = APIClient()
+        guest.post(CART_URL, {"product_id": self.oud.id}, format="json")
+        self._checkout(guest, guest_email="g@example.com")
+        login = {"username": user.username, "password": PASSWORD}
+        self.assertEqual(
+            self._request(guest, "post", "/api/v1/account/login/", login)(), 200
+        )
+
+        self.assertEqual(self._delivery(order)(), (200, "cod_collected"))
+
+        self.assertEqual(self._lines(cart), [(None, 1)])
+
     def test_cod_collection_during_a_sibling_variant_delete(self):
         sibling = self.rose.variants.create(
             name="Big", sku="SALE-BIG", price=Decimal("10.00"), stock=10
