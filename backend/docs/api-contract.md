@@ -61,6 +61,9 @@ the status-family label (`validation_error`, `not_authenticated`,
 Catalogue search (`GET /api/v1/store/products/?search=`) accepts at most
 100 characters (Unicode code points). A longer term is a 400 with the message
 under `details.search`.
+A null byte in `search` or `category`, or in any text the database is asked to
+store or compare, is a 400. Searches have their own circuit breaker: when it is
+open they answer 503 with `Retry-After` while the rest of the catalogue serves.
 
 | Method & path | 1. Required permission | 2. Required request fields | 3. Validation constraints | 4. Expected state transition | 5. Transaction boundaries | 6. Idempotency requirements | 7. Audit-log behaviour | 8. Success response | 9. Possible errors | 10. Notifications / background jobs |
 |---|---|---|---|---|---|---|---|---|---|---|

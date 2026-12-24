@@ -4,13 +4,14 @@ import contextlib
 import random
 import threading
 import time
+import unittest
 from unittest import mock
 
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.cache.backends.locmem import LocMemCache
-from django.db import OperationalError, connection
+from django.db import OperationalError, connection, transaction
 from django.db.models.signals import post_delete, post_save
 from django.http import QueryDict
 from django.test import Client, override_settings
@@ -247,11 +248,18 @@ class CatalogueDegradationTests(ApiTestCase):
         self.assertEqual(catalogue.breaker.failure_count(), 0)
 
     def test_a_build_slower_than_its_budget_is_a_failure(self):
-        with mock.patch.object(catalogue, "_deadline_ms", return_value=0):
-            for index in range(5):
-                response = self.client.get(URL, {"search": f"rose-{index}"})
-                self.assertEqual(response.status_code, 200)
-        self.assertEqual(catalogue.breaker.state(), "open")
+        for param, gate, other in (
+            ("category", catalogue.breaker, catalogue.search_breaker),
+            ("search", catalogue.search_breaker, catalogue.breaker),
+        ):
+            with self.subTest(param=param):
+                catalogue.reset_catalogue_state()
+                with mock.patch.object(catalogue, "_deadline_ms", return_value=0):
+                    for index in range(5):
+                        response = self.client.get(URL, {param: f"rose-{index}"})
+                        self.assertEqual(response.status_code, 200)
+                self.assertEqual(gate.state(), "open")
+                self.assertEqual(other.state(), "closed")
 
     def test_breaker_defaults_and_closed_state(self):
         bare = CircuitBreaker("bare")
@@ -624,3 +632,110 @@ class ReadPathCacheOutageTests(ApiTestCase):
         with override_settings(CACHES=_caches("_PageWriteFailingCache")):
             response = self._get()
         self.assertEqual(response.status_code, 200)
+
+
+def _canceled():
+    error = OperationalError("canceling statement due to statement timeout")
+    cause = Exception()
+    cause.sqlstate = "57014"
+    error.__cause__ = cause
+    return error
+
+
+class SearchBreakerIsolationTests(ApiTestCase):
+    def setUp(self):
+        super().setUp()
+        self.product = self.make_product(name="Rose", price="10.00")
+        catalogue.reset_catalogue_state()
+
+    def tearDown(self):
+        catalogue.reset_catalogue_state()
+        super().tearDown()
+
+    def _fail(self, error, params, times=5):
+        with mock.patch.object(product_views, "_catalogue_payload", side_effect=error):
+            for attempt in range(times):
+                response = self.client.get(URL, {**params, "page": attempt})
+        return response
+
+    def _assert_browsing_is_up(self):
+        for url, params in (
+            (URL, {}),
+            (URL, {"category": self.product.category}),
+            (f"{URL}{self.product.slug}/", {}),
+        ):
+            with self.subTest(url=url, params=params):
+                self.assertEqual(self.client.get(url, params).status_code, 200)
+
+    def _assert_search_is_shed(self):
+        response = self.client.get(URL, {"search": "unseen"})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response["Retry-After"], "5")
+
+    @unittest.skipUnless(connection.vendor == "postgresql", "a real statement timeout")
+    def test_searches_canceled_by_postgres_leave_browsing_up(self):
+        build = product_views._catalogue_payload
+
+        def slow_search(request):
+            if request.query_params.get("search"):
+                with transaction.atomic(), connection.cursor() as cursor:
+                    cursor.execute("SET LOCAL statement_timeout = 20")
+                    cursor.execute("SELECT pg_sleep(1)")
+            return build(request)
+
+        with mock.patch.object(
+            product_views, "_catalogue_payload", side_effect=slow_search
+        ):
+            for attempt in range(5):
+                response = self.client.get(URL, {"search": f"rose {attempt}"})
+                self.assertEqual(response.status_code, 503)
+            self._assert_search_is_shed()
+            self._assert_browsing_is_up()
+        self.assertEqual(catalogue.search_breaker.state(), "open")
+        self.assertEqual(catalogue.breaker.failure_count(), 0)
+
+    def test_searches_over_their_deadline_leave_browsing_up(self):
+        with override_settings(CATALOGUE_SEARCH_DEADLINE_MS=-1):
+            for attempt in range(5):
+                self.client.get(URL, {"search": "rose", "page": attempt})
+        self._assert_search_is_shed()
+        self._assert_browsing_is_up()
+        self.assertEqual(catalogue.breaker.failure_count(), 0)
+
+    def test_an_outage_seen_by_searches_still_opens_the_main_breaker(self):
+        self._fail(OperationalError("connection refused"), {"search": "rose"})
+        self.assertEqual(catalogue.breaker.state(), "open")
+        self.assertEqual(catalogue.search_breaker.state(), "open")
+
+    def test_an_open_main_breaker_sheds_search(self):
+        self._fail(_canceled(), {})
+        self._assert_search_is_shed()
+        self.assertEqual(catalogue.search_breaker.state(), "closed")
+
+    def test_search_never_takes_the_main_probe(self):
+        self._fail(_canceled(), {})
+        later = time.time() + 31
+        with mock.patch.object(catalogue.breaker, "_clock", return_value=later):
+            self._assert_search_is_shed()
+            self.assertFalse(catalogue.breaker.probe_pending())
+            self.assertEqual(self.client.get(URL).status_code, 200)
+            self.assertEqual(self.client.get(URL, {"search": "rose"}).status_code, 200)
+
+    def test_a_good_probe_closes_the_search_breaker(self):
+        self._fail(_canceled(), {"search": "rose"})
+        later = time.time() + 31
+        with mock.patch.object(catalogue.search_breaker, "_clock", return_value=later):
+            response = self.client.get(URL, {"search": "rose", "page": 9})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(catalogue.search_breaker.state(), "closed")
+
+    def test_an_unexpected_error_in_a_search_probe_reopens_only_search(self):
+        self._fail(_canceled(), {"search": "rose"})
+        later = time.time() + 31
+        with (
+            mock.patch.object(catalogue.search_breaker, "_clock", return_value=later),
+            self.assertRaises(RuntimeError),
+        ):
+            self._fail(RuntimeError("boom"), {"search": "rose"}, times=1)
+        self.assertFalse(catalogue.search_breaker.probe_pending())
+        self.assertEqual(catalogue.breaker.failure_count(), 0)

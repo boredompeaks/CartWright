@@ -20,7 +20,8 @@ from django.db.models.signals import post_delete, post_save
 from django.http import JsonResponse
 from rest_framework.response import Response
 
-from common.breaker import HALF_OPEN, CircuitBreaker
+from common.breaker import HALF_OPEN, OPEN, CircuitBreaker
+from common.db_timeouts import SQLSTATE_QUERY_CANCELED, sqlstate_of
 from common.middleware import log_safe
 from common.permissions import user_has_capability
 
@@ -37,12 +38,20 @@ _counters = dict.fromkeys(_COUNTER_KEYS, 0)
 _counter_lock = threading.Lock()
 _latency_ewma_ms = 0.0
 
-breaker = CircuitBreaker(
-    "catalogue",
-    threshold=settings.CATALOGUE_BREAKER_FAILURES,
-    window=settings.CATALOGUE_BREAKER_WINDOW_SECONDS,
-    open_for=settings.CATALOGUE_BREAKER_OPEN_SECONDS,
-)
+
+def _new_breaker(name):
+    return CircuitBreaker(
+        name,
+        threshold=settings.CATALOGUE_BREAKER_FAILURES,
+        window=settings.CATALOGUE_BREAKER_WINDOW_SECONDS,
+        open_for=settings.CATALOGUE_BREAKER_OPEN_SECONDS,
+    )
+
+
+breaker = _new_breaker("catalogue")
+# A search's cost is chosen by its caller, so its slow and canceled builds must
+# not shed browsing.
+search_breaker = _new_breaker("catalogue-search")
 
 
 def _now():
@@ -123,6 +132,7 @@ def reset_catalogue_state():
     """Test helper: drop the breaker and version keys, zero the counters."""
     global _latency_ewma_ms
     breaker.reset()
+    search_breaker.reset()
     cache.delete(VERSION_KEY)
     with _counter_lock:
         for key in _COUNTER_KEYS:
@@ -190,6 +200,9 @@ def catalogue_get(request, build):
 
     ``build`` renders the payload; it runs only while the breaker admits and is
     never retried. A failure re-raises unless a stale entry can answer.
+
+    A search is gated by ``search_breaker`` and is also refused while
+    ``breaker`` is not closed, without ever taking its half-open probe.
     """
     staff = user_has_capability(request.user, "products.read")
     key = (
@@ -205,8 +218,11 @@ def catalogue_get(request, build):
         age = _now() - entry["stored_at"]
         if age <= settings.CATALOGUE_CACHE_SECONDS:
             return _served(entry["payload"])
-    if not breaker.allow():
-        return _degraded_or_shed(request, entry, staff)
+    searching = bool(request.query_params.get("search"))
+    gate = search_breaker if searching else breaker
+    database_down = searching and breaker.state() in (OPEN, HALF_OPEN)
+    if database_down or not gate.allow():
+        return _degraded_or_shed(request, entry, staff, gate)
     started = time.monotonic()
     try:
         payload = build(request)
@@ -214,28 +230,30 @@ def catalogue_get(request, build):
         # A half-open probe must always be released, or one bad exception
         # would pin every later catalogue request out; other exceptions only
         # count when they are dependency failures.
-        if _dependency_failed(exc) or breaker.state() == HALF_OPEN:
-            breaker.record_failure()
+        if _dependency_failed(exc) or gate.state() == HALF_OPEN:
+            gate.record_failure()
         if _dependency_failed(exc):
+            if searching and sqlstate_of(exc) != SQLSTATE_QUERY_CANCELED:
+                breaker.record_failure()
             logger.warning(
                 "catalogue_dependency_failed error=%s path=%s",
                 exc.__class__.__name__,
                 log_safe(request.path),
             )
-            return _degraded_or_shed(request, entry, staff)
+            return _degraded_or_shed(request, entry, staff, gate)
         raise
     if isinstance(payload, Response):
         # A rejected filter (400): not a catalogue answer, so neither cached
         # nor counted as goodput - and a half-open probe is released without a
         # verdict, because a client error proves nothing about the dependency.
-        breaker.release_probe()
+        gate.release_probe()
         return payload
     elapsed_ms = (time.monotonic() - started) * 1000
     _observe_latency(elapsed_ms)
     if elapsed_ms > _deadline_ms(request):
-        breaker.record_failure()
+        gate.record_failure()
     else:
-        breaker.record_success()
+        gate.record_success()
     if key is not None:
         _cache_set(
             key,
@@ -245,15 +263,16 @@ def catalogue_get(request, build):
     return _served(payload)
 
 
-def _degraded_or_shed(request, entry, staff):
+def _degraded_or_shed(request, entry, staff, gate):
     if not staff and entry is not None:
         age = _now() - entry["stored_at"]
         if age <= settings.CATALOGUE_STALE_SECONDS:
             return _degraded(entry, age)
     _bump("shed")
     logger.warning(
-        "catalogue_shed breaker_state=%s path=%s",
-        breaker.state(),
+        "catalogue_shed breaker=%s breaker_state=%s path=%s",
+        gate.name,
+        gate.state(),
         log_safe(request.path),
     )
     return _shed()

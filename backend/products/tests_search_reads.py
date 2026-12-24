@@ -170,6 +170,16 @@ class CatalogueSearchMatchTests(ApiTestCase):
             "\\",
             "plain.",
             "nothing here",
+            "a",
+            "of",
+            "ro",
+            "%%",
+            "a_",
+            "1",
+            "10",
+            "é",
+            "pure 1000 oil",
+            "lot axb",
         ):
             with self.subTest(term=term):
                 reference = _or_predicate(_catalogue_queryset(), term)
@@ -177,6 +187,13 @@ class CatalogueSearchMatchTests(ApiTestCase):
                     self._found(term),
                     list(reference.order_by("pk").values_list("pk", flat=True)),
                 )
+
+    @PG_ONLY
+    def test_one_and_two_letter_words_skip_the_fuzzy_operators(self):
+        for term, fuzzy in (("a", False), ("of", False), ("oil", True), ("a.", True)):
+            with self.subTest(term=term):
+                sql = str(_apply_search(_catalogue_queryset(), term).query)
+                self.assertEqual("<%" in sql or "%>" in sql, fuzzy, sql)
 
     def test_facets_query_count(self):
         queryset = _apply_search(_catalogue_queryset(), "pure")
@@ -221,6 +238,40 @@ class CatalogueSearchLengthTests(ApiTestCase):
 
 
 @tag("products")
+class CatalogueTextParamTests(ApiTestCase):
+    def test_a_null_byte_is_refused_before_any_query(self):
+        for name in ("search", "category"):
+            with self.subTest(name=name), self.assertNumQueries(0):
+                response = self.client.get(
+                    "/api/v1/store/products/", {name: "ro\x00se"}
+                )
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(
+                response.json()["details"],
+                {name: ["must not contain null characters"]},
+            )
+
+    @PG_ONLY
+    def test_a_null_byte_the_driver_refuses_is_a_400_elsewhere(self):
+        for path, body in (
+            ("account/login/", {"username": "a\x00b", "password": "x"}),
+            ("account/forgot-username/", {"email": "a\x00b@example.com"}),
+            ("account/password-reset/", {"email": "a\x00b@example.com"}),
+        ):
+            with self.subTest(path=path):
+                response = self.client.post(f"/api/v1/{path}", body, format="json")
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertEqual(
+                    response.json(),
+                    {
+                        "error": "Text fields cannot contain null characters.",
+                        "code": "validation_error",
+                        "details": {},
+                    },
+                )
+
+
+@tag("products")
 @PG_ONLY
 class CatalogueSearchPlanTests(ApiTestCase):
     def setUp(self):
@@ -253,6 +304,21 @@ class CatalogueSearchPlanTests(ApiTestCase):
                 )
             cursor.execute("ANALYZE products_products")
             cursor.execute("ANALYZE products_productvariant")
+
+    def test_a_common_word_in_long_descriptions_is_served_by_the_indexes(self):
+        long_text = "Top notes open bright then settle into a warm base on skin. " * 10
+        Product.objects.update(description=long_text)
+        Product.objects.filter(name__endswith="7").update(
+            description=long_text + "sandalwood"
+        )
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT gin_clean_pending_list('products_description_trgm_idx')"
+            )
+            cursor.execute("ANALYZE products_products")
+        plan = _apply_search(Product.objects.all(), "sandalwood").explain()
+        # The aliased scans are the search's own; the outer join may scan.
+        self.assertNotIn('Seq Scan on products_products "U', plan, plan)
 
     def test_selective_term_is_served_by_the_trigram_indexes(self):
         plan = _apply_search(Product.objects.all(), "zzqxv").explain()

@@ -1,4 +1,6 @@
 from decimal import Decimal, InvalidOperation
+from functools import reduce
+from operator import or_
 
 from django.conf import settings
 from django.contrib.admin.models import ADDITION, CHANGE, DELETION
@@ -93,41 +95,51 @@ def _is_postgres():
 _MAX_SEARCH_LENGTH = 100
 
 
-def _check_search_length(search):
-    if search and len(search) > _MAX_SEARCH_LENGTH:
-        raise DRFValidationError(
-            {"search": [f"must be at most {_MAX_SEARCH_LENGTH} characters"]}
-        )
+def _check_text_params(params):
+    errors = {
+        name: ["must not contain null characters"]
+        for name in ("search", "category")
+        if "\x00" in params.get(name, "")
+    }
+    if len(params.get("search", "")) > _MAX_SEARCH_LENGTH:
+        errors["search"] = [f"must be at most {_MAX_SEARCH_LENGTH} characters"]
+    if errors:
+        raise DRFValidationError(errors)
+
+
+def _fuzzy_can_add_matches(search):
+    """A one- or two-character word cannot pass a trigram threshold without
+    also being a substring, so fuzzy operators would only add cost."""
+    return len(search) > 2 or not search.isalnum()
 
 
 def _apply_search(queryset, search):
     """Substring match on name, description, category or active-variant SKU,
     widened to typo tolerance by the trigram operators on PostgreSQL."""
-    product_match = (
-        Q(name__substring=search)
-        | Q(description__substring=search)
-        | Q(category__substring=search)
-    )
-    sku_match = Q(sku__substring=search)
-    if _is_postgres():
-        product_match |= (
-            Q(name__trigram_similar=search)
-            | Q(description__trigram_word_similar=search)
-            | Q(category__trigram_similar=search)
-        )
-        sku_match |= Q(sku__trigram_similar=search)
-    # A union, not one OR: an OR across two tables cannot use either's indexes.
-    matches = (
-        Product.objects.filter(product_match)
-        .values("pk")
-        .order_by()
-        .union(
-            ProductVariant.objects.filter(sku_match, is_active=True)
-            .values("product_id")
-            .order_by()
-        )
-    )
-    return queryset.filter(pk__in=matches)
+    product_match = [
+        Q(name__substring=search),
+        Q(description__substring=search),
+        Q(category__substring=search),
+    ]
+    sku_match = [Q(sku__substring=search)]
+    if _is_postgres() and _fuzzy_can_add_matches(search):
+        product_match += [
+            Q(name__trigram_similar=search),
+            Q(description__trigram_word_similar=search),
+            Q(category__trigram_similar=search),
+        ]
+        sku_match.append(Q(sku__trigram_similar=search))
+    else:
+        # No index serves these, so one pass over the table beats one per column.
+        product_match = [reduce(or_, product_match)]
+    # One branch per predicate: OR-ed predicates make PostgreSQL seq-scan and
+    # run every operator on every row instead of using the indexes.
+    products = Product.objects.order_by().values("pk")
+    skus = ProductVariant.objects.order_by().values("product_id")
+    first, *rest = [products.filter(match) for match in product_match] + [
+        skus.filter(match, is_active=True) for match in sku_match
+    ]
+    return queryset.filter(pk__in=first.union(*rest))
 
 
 def _order_by_relevance(queryset, search):
@@ -445,7 +457,7 @@ def _catalogue_payload(request):
 def product_list(request):
 
     if request.method == "GET":
-        _check_search_length(request.query_params.get("search"))
+        _check_text_params(request.query_params)
         return catalogue_get(request, _catalogue_payload)
 
     # The GET branch above always returns, so a plain ``if`` is the
