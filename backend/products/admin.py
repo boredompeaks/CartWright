@@ -15,6 +15,7 @@ from common.saved_filters import SavedFilterMixin
 
 from .catalogue import invalidate_catalogue
 from .models import (
+    NON_NEGATIVE_PRICE,
     Product,
     ProductVariant,
     StockMovement,
@@ -26,6 +27,14 @@ from .serializers import ProductSerializer
 INLINE_STOCK_FIELD = "stock"
 INLINE_STOCK_REASON = StockMovement.Reason.CORRECTION
 INLINE_STOCK_NOTE = "changelist inline stock edit"
+
+
+class _NonNegativePriceMixin:
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        formfield = super().formfield_for_dbfield(db_field, request, **kwargs)
+        if db_field.name == "price" and formfield is not None:
+            formfield.validators.append(NON_NEGATIVE_PRICE)
+        return formfield
 
 
 class _BulkAdjustRollback(Exception):
@@ -59,7 +68,7 @@ class StockMovementInline(admin.TabularInline):
 
 
 @admin.register(Product)
-class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
+class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin):
     # SavedFilterMixin rides first so the saved-filter merge precedes both
     # changelist_view branches. Delete rides ``products.publish``.
     capability_map = {
@@ -375,7 +384,7 @@ class ProductAdmin(SavedFilterMixin, RoleAwareModelAdmin):
 
 
 @admin.register(ProductVariant)
-class ProductVariantAdmin(RoleAwareModelAdmin):
+class ProductVariantAdmin(_NonNegativePriceMixin, RoleAwareModelAdmin):
     """Role-gated like ProductAdmin; ``stock`` excluded so variant stock
     only moves through the ledger-keyed adjust_stock paths. The parent
     product is read-only on change (re-parenting would move sellable

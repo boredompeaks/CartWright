@@ -396,6 +396,9 @@ class SingleAndBulkPriceDifferentialTests(_BulkPriceCase):
                     bulk, partial(self.post, _body((bulk, price)))
                 )
                 self.assertEqual(one.status_code, many.status_code)
+                if price == "-1.00":
+                    self.assertEqual(one.status_code, 400)
+                    self.assertEqual(many.status_code, 400)
                 if one.status_code == 200:
                     self.assertEqual(
                         one.data["price"], many.data["updated"][0]["price"]
