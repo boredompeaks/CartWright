@@ -739,3 +739,16 @@ class SearchBreakerIsolationTests(ApiTestCase):
             self._fail(RuntimeError("boom"), {"search": "rose"}, times=1)
         self.assertFalse(catalogue.search_breaker.probe_pending())
         self.assertEqual(catalogue.breaker.failure_count(), 0)
+
+    @override_settings(
+        CATALOGUE_BREAKER_FAILURES=2,
+        CATALOGUE_BREAKER_WINDOW_SECONDS=7,
+        CATALOGUE_BREAKER_OPEN_SECONDS=9,
+    )
+    def test_a_catalogue_breaker_takes_the_configured_thresholds(self):
+        built = catalogue._new_breaker("probe")
+        self.assertEqual(
+            (built.name, built.threshold, built.window, built.open_for),
+            ("probe", 2, 7, 9),
+        )
+        self.assertEqual(catalogue.search_breaker.name, "catalogue-search")
