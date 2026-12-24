@@ -14,5 +14,16 @@ export function formatINR(value: string | number): string {
 export function formatMoney(value: string, currency = "INR"): string {
   const n = Number(value);
   if (Number.isNaN(n)) return value;
-  return new Intl.NumberFormat("en-IN", { style: "currency", currency }).format(n);
+  // A blank or malformed stored code would make Intl throw and blank the page.
+  const options = {
+    style: "currency",
+    currency: /^[a-z]{3}$/i.test(currency) ? currency : "INR",
+  } as const;
+  const usual = new Intl.NumberFormat("en-IN", options).resolvedOptions();
+  // A historical amount finer than its currency's unit is shown, not rounded.
+  const stored = Number(n.toFixed(2)).toString().split(".")[1]?.length ?? 0;
+  return new Intl.NumberFormat("en-IN", {
+    ...options,
+    maximumFractionDigits: Math.max(usual.maximumFractionDigits ?? 2, stored),
+  }).format(n);
 }
