@@ -2749,6 +2749,7 @@ paths:
         name: search
         schema:
           type: string
+          maxLength: 100
       - in: query
         name: size
         schema:

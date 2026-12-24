@@ -58,6 +58,10 @@ the status-family label (`validation_error`, `not_authenticated`,
   endpoint, but its `{"error": ...}` bodies go through the same middleware,
   so the envelope is uniform there too.
 
+Catalogue search (`GET /api/v1/store/products/?search=`) accepts at most
+100 characters (Unicode code points). A longer term is a 400 with the message
+under `details.search`.
+
 | Method & path | 1. Required permission | 2. Required request fields | 3. Validation constraints | 4. Expected state transition | 5. Transaction boundaries | 6. Idempotency requirements | 7. Audit-log behaviour | 8. Success response | 9. Possible errors | 10. Notifications / background jobs |
 |---|---|---|---|---|---|---|---|---|---|---|
 | POST `/api/accounts/register/` | Public (`AllowAny`); dedicated throttle scope `register` (default 5/min via `THROTTLE_REGISTER_RATE` — left the shared `auth` budget in Q-S3); optional env-gated signed challenge (`ACCOUNT_CHALLENGE_SECRET` unset = disabled = zero-config default; set = every request must carry a valid `challenge` token, contract in `.env.example`) | `username`, `email`, `password`; `challenge` additionally required when `ACCOUNT_CHALLENGE_SECRET` is set (JSON body or query string) | Username unique (case-insensitive); email required + unique (case-insensitive); `validate_password` policy incl. user-attribute similarity (same policy as reset) | New `User` row, `is_active=False` until email verification | User insert + `AUTH_REGISTERED` AuditEvent commit together | None — a retry with the same username is rejected 400 (no replay dedupe by design) | `AUTH_REGISTERED` beside the insert | 201 `{message, user{username, email}}` — no numeric `user.id` (auto-increment ids leaked sign-up ordering) | 400 field errors; 403 missing/invalid/stale challenge (one uniform refusal body); 503 account created but verification email failed | Verification email; SMTP failure → 503, account kept |

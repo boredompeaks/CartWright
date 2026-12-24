@@ -9,7 +9,10 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
 
+from django.apps import apps
 from django.conf import settings
+from django.db import connections
+from django.db.models.signals import post_migrate
 from django.test.runner import DiscoverRunner
 
 _IN_MEMORY_MARKERS = (":memory:", "mode=memory")
@@ -208,6 +211,21 @@ class DatabaseSuiteLock:
         raise SystemExit(128 + int(signum))
 
 
+def disable_autovacuum(using, **kwargs):
+    """Keep autovacuum off the test database's tables.
+
+    Its SHARE UPDATE EXCLUSIVE lock blocks a test's ANALYZE, and lock_timeout
+    fires no later than the deadlock check that would cancel the worker.
+    """
+    connection = connections[using]
+    if connection.vendor != "postgresql":
+        return
+    with connection.cursor() as cursor:
+        for table in connection.introspection.django_table_names(only_existing=True):
+            quoted = connection.ops.quote_name(table)
+            cursor.execute(f"ALTER TABLE {quoted} SET (autovacuum_enabled = false)")
+
+
 class LockedDiscoverRunner(DiscoverRunner):
     """Acquired in setup_test_environment before Django creates a database, released in teardown_test_environment."""
 
@@ -228,6 +246,15 @@ class LockedDiscoverRunner(DiscoverRunner):
 
     def get_lock_timeout(self):
         return self._lock_timeout_override
+
+    def setup_databases(self, **kwargs):
+        # post_migrate runs before --parallel clones the test database.
+        sender = apps.get_app_config("common")
+        post_migrate.connect(disable_autovacuum, sender=sender)
+        try:
+            return super().setup_databases(**kwargs)
+        finally:
+            post_migrate.disconnect(disable_autovacuum, sender=sender)
 
     def setup_test_environment(self, **kwargs):
         self._acquire_suite_lock()

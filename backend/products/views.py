@@ -88,6 +88,18 @@ def _is_postgres():
     return connection.vendor == "postgresql"
 
 
+# Search cost grows with term length. Part of the API contract, mirrored by the
+# storefront's search box; the value is Product.name's max_length.
+_MAX_SEARCH_LENGTH = 100
+
+
+def _check_search_length(search):
+    if search and len(search) > _MAX_SEARCH_LENGTH:
+        raise DRFValidationError(
+            {"search": [f"must be at most {_MAX_SEARCH_LENGTH} characters"]}
+        )
+
+
 def _apply_search(queryset, search):
     """Substring match on name, description, category or active-variant SKU,
     widened to typo tolerance by the trigram operators on PostgreSQL."""
@@ -399,7 +411,9 @@ def _catalogue_payload(request):
 @extend_schema_view(
     get=extend_schema(
         parameters=[
-            _qparam("search"),
+            _qparam(
+                "search", type_={"type": "string", "maxLength": _MAX_SEARCH_LENGTH}
+            ),
             _qparam("category"),
             _qparam("min_price", description="Decimal lower bound on the from-price."),
             _qparam("max_price", description="Decimal upper bound on the from-price."),
@@ -431,6 +445,7 @@ def _catalogue_payload(request):
 def product_list(request):
 
     if request.method == "GET":
+        _check_search_length(request.query_params.get("search"))
         return catalogue_get(request, _catalogue_payload)
 
     # The GET branch above always returns, so a plain ``if`` is the

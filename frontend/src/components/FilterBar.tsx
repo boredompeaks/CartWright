@@ -203,6 +203,13 @@ function SortControl({
   );
 }
 
+// The API caps `search` in code points; `maxLength` would count UTF-16 units.
+const MAX_SEARCH_LENGTH = 100;
+
+function clampSearch(value: string): string {
+  return Array.from(value).slice(0, MAX_SEARCH_LENGTH).join("");
+}
+
 /**
  * Writes filters to the URL so results are shareable; any change resets the
  * page param. Category is a removable chip only, since the backend has no
@@ -262,7 +269,7 @@ export default function FilterBar() {
             id="product-search"
             type="search"
             value={term}
-            onChange={(e) => setTerm(e.target.value)}
+            onChange={(e) => setTerm(clampSearch(e.target.value))}
             placeholder="Search formulations or notes…"
             className={`${inputClass} w-full`}
           />
