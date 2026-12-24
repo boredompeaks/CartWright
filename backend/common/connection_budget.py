@@ -12,6 +12,7 @@ import sys
 import threading
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
 
 from common.capacity import detect_cpu_cores, detect_memory_mb
 
@@ -140,7 +141,8 @@ def _limits_row(dsn):
     """The limits row, within a client-side deadline: a silent server obeys none."""
     import psycopg  # noqa: PLC0415 - optional: the web script survives without it
 
-    opened, outcome = [], []
+    opened: list[Any] = []
+    outcome: list[Any] = []  # the row, or what the lookup raised
 
     def look():
         try:
