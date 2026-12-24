@@ -124,6 +124,19 @@ class CartClaimTests(CartHelpers):
 
                 self.assertEqual(self._lines(account), [(self.a.id, 4)])
 
+    def test_units_removed_after_an_earlier_order_is_paid_come_off_the_rest(self):
+        user, client, account = self._shopper((self.rose, self.a, 3))
+        mine, _ = self._checkout(client)
+        guest, _ = self._guest(self.rose, self.a, 2)
+        theirs, _ = self._checkout(guest, guest_email="g@example.com")
+        self._sign_in(guest, user)
+
+        self._webhook(mine)()
+        self._patch(guest, account.items.get(), quantity=1)
+        self._webhook(theirs)()
+
+        self.assertEqual(self._lines(account), [])
+
     def test_two_guest_orders_paid_by_webhook_alone(self):
         user, _, account = self._shopper()
         orders = []
