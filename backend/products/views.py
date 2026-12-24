@@ -132,6 +132,8 @@ def _apply_search(queryset, search):
     if _is_postgres() and _fuzzy_can_add_matches(search):
         product_match += [
             Q(name__trigram_similar=search),
+            # Whole-string similarity misses one mistyped word of a long name.
+            Q(name__trigram_word_similar=search),
             Q(category__trigram_similar=search),
         ]
         sku_match.append(Q(sku__trigram_similar=search))

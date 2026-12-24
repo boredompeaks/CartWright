@@ -247,6 +247,36 @@ class BulkPriceApiTests(ApiTestCase):
         self.assertEqual(StockMovement.objects.count(), 0)
         self.assertEqual(LogEntry.objects.count(), 2)
 
+    def test_negative_price_item_rejected_with_no_changes_and_zero_allowed(self):
+        res = self._post(
+            [
+                {"product_id": self.legacy.id, "price": "12.34"},
+                {"product_id": self.sole.id, "price": "-1.00"},
+            ]
+        )
+        self.assertEqual(res.status_code, 400, res.data)
+        self.assertEqual(
+            res.data["error"],
+            "items[1].price: Ensure this value is greater than or equal to 0.",
+        )
+        self.legacy.refresh_from_db()
+        self.sole_variant.refresh_from_db()
+        self.assertEqual(self.legacy.price, Decimal("10.00"))
+        self.assertEqual(self.sole_variant.price, Decimal("5.00"))
+        self.assertEqual(LogEntry.objects.count(), 0)
+
+        res = self._post(
+            [
+                {"product_id": self.legacy.id, "price": "0"},
+                {"product_id": self.sole.id, "price": "7.50"},
+            ]
+        )
+        self.assertEqual(res.status_code, 200, res.data)
+        self.legacy.refresh_from_db()
+        self.sole_variant.refresh_from_db()
+        self.assertEqual(self.legacy.price, Decimal("0.00"))
+        self.assertEqual(self.sole_variant.price, Decimal("7.50"))
+
     def test_rejected_price_item_leaves_every_target_unchanged(self):
         res = self._post(
             [

@@ -32,7 +32,11 @@ def _or_predicate(queryset, search):
     )
     if IS_PG:
         sku |= Q(sku__trigram_similar=search)
-        match |= Q(name__trigram_similar=search) | Q(category__trigram_similar=search)
+        match |= (
+            Q(name__trigram_similar=search)
+            | Q(name__trigram_word_similar=search)
+            | Q(category__trigram_similar=search)
+        )
     variants = ProductVariant.objects.filter(product=OuterRef("pk"), is_active=True)
     return queryset.filter(match | Exists(variants.filter(sku)))
 
@@ -202,6 +206,15 @@ class CatalogueSearchMatchTests(ApiTestCase):
             with self.subTest(term=term):
                 sql = str(_apply_search(_catalogue_queryset(), term).query)
                 self.assertEqual('"name" % ' in sql, fuzzy, sql)
+
+    @PG_ONLY
+    def test_one_mistyped_word_of_a_long_name_still_matches(self):
+        pk = self.make_product(
+            name="Midnight Vanilla Eau de Parfum",
+            category="Woody",
+            description="Plain.",
+        ).pk
+        self.assertEqual(self._found("vanila"), [pk])
 
     @PG_ONLY
     def test_short_terms_with_characters_trigrams_drop_still_match(self):

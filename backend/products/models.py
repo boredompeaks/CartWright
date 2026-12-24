@@ -4,6 +4,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.validators import MinValueValidator
 from django.db import IntegrityError, connection, models, transaction
 from django.db.models.functions import Lower
 from django.db.models.signals import post_save, pre_save
@@ -13,6 +14,9 @@ from django.utils.text import slugify
 from common import notifications
 
 logger = logging.getLogger("products.models")
+
+
+NON_NEGATIVE_PRICE = MinValueValidator(0)
 
 
 # The type half is ImageField's Pillow check; this ceiling is the size half,

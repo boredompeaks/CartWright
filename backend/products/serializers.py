@@ -9,6 +9,7 @@ from common.permissions import user_has_capability
 from config.openapi import enum_ref_field
 
 from .models import (
+    NON_NEGATIVE_PRICE,
     Product,
     ProductVariant,
     StockMovement,
@@ -29,7 +30,9 @@ BULK_ITEMS_LIMIT = 100
 
 class BulkPriceItemSerializer(serializers.Serializer):
     product_id = serializers.IntegerField(min_value=1)
-    price = serializers.DecimalField(max_digits=10, decimal_places=2)
+    price = serializers.DecimalField(
+        max_digits=10, decimal_places=2, validators=[NON_NEGATIVE_PRICE]
+    )
 
 
 class BulkPriceRequestSerializer(serializers.Serializer):
@@ -76,6 +79,14 @@ class BulkStockResponseSerializer(serializers.Serializer):
 
 
 class _ProductVariantSerializer(serializers.ModelSerializer):
+    price = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        required=False,
+        allow_null=True,
+        validators=[NON_NEGATIVE_PRICE],
+    )
+
     class Meta:
         model = ProductVariant
         fields = [
@@ -93,7 +104,6 @@ class _ProductVariantSerializer(serializers.ModelSerializer):
         # price", exactly as the model's own contract reads.
         extra_kwargs = {
             "sku": {"required": False, "allow_blank": True},
-            "price": {"required": False, "allow_null": True},
         }
 
 
@@ -182,6 +192,9 @@ class _ProductWriteSerializer(serializers.ModelSerializer):
     """
 
     # task: T-20261120-009
+    price = serializers.DecimalField(
+        max_digits=10, decimal_places=2, validators=[NON_NEGATIVE_PRICE]
+    )
     variants = _ProductVariantSerializer(many=True, required=False, allow_empty=False)
 
     class Meta:
