@@ -100,7 +100,7 @@ class WebhookTestCase(ApiTestCase):
             total_amount=Decimal(total),
         )
         # Direct ORM skips create_order's mint; customers see
-        # order_number, never the pk (PR #148).
+        # order_number, never the pk.
         order.order_number = f"ORD-2026-{order.pk:08d}"
         order.razorpay_order_id = gateway_order
         order.razorpay_payment_id = gateway_payment
@@ -148,12 +148,8 @@ class WebhookTestCase(ApiTestCase):
         amount_minor=120050,
         currency="INR",
     ):
-        """A capture body both the pre-fix and the fixed reader can bind.
-
-        The pre-fix reader takes ``payload.payment`` as the payment; the fixed
-        reader takes ``payload.payment.entity``. Mirror the entity's fields one
-        level up so the currency decision, not the envelope fix, is what each
-        side observes.
+        """A capture body readable in both flat and nested payload shapes; the flat
+        payment mirrors the entity fields one level up.
         """
         body = self.capture_event(
             order, payment_id=payment_id, amount_minor=amount_minor
@@ -443,7 +439,7 @@ class SignatureVerificationTests(WebhookTestCase):
 
 
 class SignatureRejectionAuditTests(WebhookTestCase):
-    """AUD-026: unsigned or invalid deliveries leave one redacted durable row."""
+    """Unsigned or invalid deliveries leave one redacted durable row."""
 
     def rejection_events(self):
         return AuditEvent.objects.filter(
@@ -618,8 +614,7 @@ class ReplayProtectionTests(WebhookTestCase):
         )
 
     def test_same_signed_body_with_a_fresh_event_id_is_recorded_once(self):
-        # #113 inverts the old pin asserting a 2nd REFUSED row: the event-id
-        # header is unsigned, so dedup derives from the signed payload.
+        # The event-id header is unsigned, so dedup derives from the signed payload.
         order = self.make_pending_order()
         first = self.deliver(self.capture_event(order), event_id="evt_TEST0001")
         order.refresh_from_db()
@@ -682,8 +677,8 @@ class ReplayProtectionTests(WebhookTestCase):
         self.assertEqual(stored_entity["currency"], "INR")
 
     def test_stored_payload_drops_nested_contact_fields_under_entity(self):
-        # #147: PII nested under the whitelisted "entity" key (dicts and lists
-        # inside them) must not reach storage either.
+        # PII nested under the whitelisted "entity" key (dicts and lists inside it)
+        # must not reach storage.
         order = self.make_pending_order()
         body = self.capture_event(order)
         entity = body["payload"]["payment"]["entity"]
@@ -775,9 +770,6 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         self.assertFalse(NotificationOutbox.objects.exists())
 
     def test_recorded_capture_replays_through_the_same_handler(self):
-        # Imported here, not at module scope: the base tree has no replay
-        # symbol, and this test must fail by assertion there, not by
-        # collection error.
         from orders import webhooks as webhook_module
 
         self.assertTrue(hasattr(webhook_module, "replay_recorded_event"))
@@ -832,8 +824,8 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         self.assertEqual(OrderStatusEvent.objects.count(), 1)
 
     def test_oversized_deferred_capture_keeps_amount_and_replays(self):
-        # Devin #147: the >bound skeleton must retain amount/currency or the
-        # maintenance replay can never capture.
+        # The >bound skeleton must retain amount/currency or the maintenance
+        # replay can never capture.
         from orders import webhooks as webhook_module
 
         self.assertTrue(hasattr(webhook_module, "replay_recorded_event"))
@@ -870,9 +862,8 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
         self.assertEqual(order.status, "confirmed")
 
     def test_a_pre_upgrade_skeleton_capture_still_replays(self):
-        # Devin #179: an oversized capture stored BEFORE status joined the
-        # skeleton fields has no entity status; its replay must not strand
-        # on the C4 gate (it passed every other gate when recorded).
+        # An oversized capture whose stored skeleton has no entity status must
+        # still replay.
         from orders import webhooks as webhook_module
 
         order = self.make_pending_order()
@@ -942,7 +933,7 @@ class MaintenanceModeWebhookTests(WebhookTestCase):
             1,
         )
 
-        # The row is no longer RECORDED, so the next tick is a clean no-op.
+        # The row is APPLIED, so the next tick is a clean no-op.
         second = StringIO()
         call_command("drain_recorded_captures", stdout=second)
 
@@ -1296,10 +1287,8 @@ class CaptureReconciliationTests(WebhookTestCase):
         self.assertIsNone(order.paid_at)
 
     def test_capture_of_a_cancelled_order_is_recorded_and_refused(self):
-        # #86 S2/G4: the amount/currency/entity gates prove this cancelled
-        # order's captured money, so the capture is refused as a sale but
-        # bound held-for-refund (status unmoved, no sale) instead of
-        # vanishing unbound.
+        # The capture is refused as a sale but bound held-for-refund, with the
+        # order status unmoved and no sale.
         order = self.make_pending_order()
         order.status = "cancelled"
         order.cancelled_at = order.created_at
@@ -1355,9 +1344,8 @@ class CaptureReconciliationTests(WebhookTestCase):
         self.assertEqual(reservation.refund.amount, Decimal("1200.50"))
 
     def test_capture_of_an_advanced_order_binds_held_without_moving_it(self):
-        # #86 S2/G4: shipped/delivered are equally un-transitionable to
-        # confirmed; a provably-this-order capture binds held there too
-        # and the order's status/fulfilment do not move.
+        # Shipped/delivered cannot transition to confirmed; a provably-this-order
+        # capture binds held there too and status/fulfilment do not move.
         # Created in the advanced state: the save guards rightly refuse a
         # pending -> delivered shortcut after the fact.
         order = Order.objects.create(
@@ -1391,11 +1379,8 @@ class CaptureReconciliationTests(WebhookTestCase):
         self.assertFalse(OrderStatusEvent.objects.exists())
 
     def test_cancelled_capture_during_maintenance_binds_nothing(self):
-        # Devin #299 x #199-1: a closed store defers writes, and a deferred
-        # capture must not stay queued on a terminal order, so the
-        # transition-refused capture keeps the plain refusal and binds
-        # nothing; the gateway-side held detector covers the money until an
-        # operator acts after reopening. Guard pin: same shape on base.
+        # During maintenance, a transition-refused capture keeps the plain refusal
+        # and binds nothing; the gateway-side detector covers the money meanwhile.
         row = apps.get_model("ops", "SiteSettings").load()
         row.maintenance_mode = True
         row.save()
@@ -1427,10 +1412,8 @@ class CaptureReconciliationTests(WebhookTestCase):
         row.save()
 
     def test_cod_capture_transition_refusal_binds_nothing(self):
-        # #86 S2/G4 guard: COD money declares no captured edge and the
-        # refund seam refuses COD outright, so a gateway capture naming a
-        # COD order keeps the log-only refusal (its detector alert stays
-        # gateway-side) and binds nothing.
+        # COD money has no captured edge and the refund seam refuses COD, so a
+        # capture naming a COD order keeps the log-only refusal and binds nothing.
         # Created in the COD state: cod_pending is an initial value, not
         # a payment edge an existing pending row may move along.
         order = Order.objects.create(
@@ -1469,8 +1452,8 @@ class CaptureReconciliationTests(WebhookTestCase):
         )
 
     def test_early_refund_reconciles_when_a_cancelled_capture_binds_held(self):
-        # #86 S2/G4: bind_held_capture reconciles refunds recorded before
-        # the payment was bound, on the transition-refused site too.
+        # bind_held_capture reconciles refunds recorded before the payment was
+        # bound, on the transition-refused site too.
         order = self.make_pending_order()
         early = self.deliver(
             {
@@ -1508,9 +1491,8 @@ class CaptureReconciliationTests(WebhookTestCase):
         self.assertEqual(order.refundable_remaining, Decimal("1000.50"))
 
     def test_duplicate_capture_after_transition_bind_moves_nothing_twice(self):
-        # #86 S2/G4 idempotency: a second delivery (new event id) of the
-        # same captured payment lands on the already-captured branch; the
-        # bind, stamp and single settlement audit are unchanged.
+        # A second delivery (new event id) of the same captured payment lands on
+        # the already-captured branch; bind, stamp and audit are unchanged.
         order = self.make_pending_order()
         order.status = "cancelled"
         order.cancelled_at = order.created_at
@@ -1634,7 +1616,7 @@ class CaptureReconciliationTests(WebhookTestCase):
         self.assertEqual(row.status, NotificationOutbox.Status.PENDING)
         notifications.drain_notifications()
         self.assertEqual(len(mail.outbox), 1)
-        # PR #148: confirmation subject carries order_number, never the pk.
+        # Confirmation subject carries order_number, never the pk.
         self.assertIn(order.order_number, mail.outbox[0].subject)
         self.assertNotIn(f"#{order.id}", mail.outbox[0].subject)
 
@@ -1735,9 +1717,7 @@ class CaptureReconciliationTests(WebhookTestCase):
         self.assertIsNone(order.paid_at)
 
     def test_capture_in_a_different_currency_is_recorded_and_refused(self):
-        # AUD-008: the same numeric amount in another currency is not this
-        # order's money. The body is readable by the pre-fix and fixed parsers,
-        # so base applies the USD capture and head must refuse it.
+        # The same numeric amount in another currency is not this order's money.
         order = self.make_pending_order()
         order.currency = "INR"
         order.save(update_fields=["currency"])
@@ -1756,8 +1736,8 @@ class CaptureReconciliationTests(WebhookTestCase):
         self.assertIsNone(order.paid_at)
 
     def test_a_captured_event_whose_entity_is_not_captured_is_refused(self):
-        # C4: the event type alone is insufficient - an authorized (not
-        # captured) payment entity commits no sale and moves no stock.
+        # The event type alone is insufficient: an authorized (not captured)
+        # payment entity commits no sale and moves no stock.
         order = self.make_pending_order()
         product = self.add_item(order, quantity=2)
         self.hold_for(order, product, quantity=2)
@@ -1942,8 +1922,8 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
         self.assertEqual(hold.status, StockReservation.Status.RELEASED)
 
     def test_a_conflict_does_not_strand_the_order_as_paid(self):
-        # Fulfilment stays pending; the captured money is bound held-for-
-        # refund (task: GH-105/T3), so paid_at records the gateway capture.
+        # Fulfilment stays pending; the captured money is bound held-for-refund,
+        # so paid_at records the gateway capture.
         order = self.make_pending_order()
         product = self.add_item(order, quantity=4)
         Product.objects.filter(pk=product.pk).update(stock=1)
@@ -1960,9 +1940,8 @@ class WebhookStockSufficiencyTests(WebhookTestCase):
         self.assertEqual(order.razorpay_order_minor_units, 120050)
 
     def test_late_capture_blocked_by_rival_hold_binds_payment_for_refund(self):
-        # task: GH-105/T3 — gateway money is already captured, so a stock
-        # refusal must bind it (held, like the coupon path) rather than
-        # stranding an unrefundable pending order; stock is never sold.
+        # A stock refusal binds the captured gateway money held for refund (like
+        # the coupon path) rather than stranding an unrefundable order; no sale.
         from django.test import RequestFactory
 
         from orders.refunds import reserve_refund
@@ -2119,8 +2098,8 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.refundable_remaining, Decimal("0.00"))
 
     def test_refund_webhook_enqueues_settled_mail_once(self):
-        # Issue #110 (Devin #194): a webhook-recorded (out-of-band) refund
-        # mails the customer too, exactly once across redeliveries.
+        # A webhook-recorded (out-of-band) refund mails the customer exactly once
+        # across redeliveries.
         from django.core import mail as _mail
 
         from common import notifications as _notifications
@@ -2177,8 +2156,8 @@ class RefundEventTests(WebhookTestCase):
             self.assertIn("Refund amount: 1200.50", message.body)
 
     def test_a_refund_in_the_wrong_currency_is_refused_and_books_nothing(self):
-        # C6: a present entity currency that is not the order's is a
-        # different debt - REFUSED recorded, zero Refund rows.
+        # A present entity currency that is not the order's is a different debt:
+        # REFUSED recorded, zero Refund rows.
         order = self.make_pending_order(gateway_payment="pay_TEST9")
         order.payment_status = "captured"
         order.status = "confirmed"
@@ -2426,9 +2405,7 @@ class RefundEventTests(WebhookTestCase):
 
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 200)
-        # #113: same signed refund body under a fresh unsigned event-id is
-        # recorded once (previously this asserted 2 PaymentEvents while the
-        # Refund ledger correctly kept one row).
+        # The same signed refund body under a fresh unsigned event-id is recorded once.
         self.assertEqual(PaymentEvent.objects.count(), 1)
         self.assertEqual(Refund.objects.count(), 1)
         refund = Refund.objects.get()
@@ -2439,8 +2416,8 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.refundable_remaining, Decimal("0.00"))
 
     def test_incomplete_then_complete_refund_notice_both_record(self):
-        # Devin #147: amount/currency in the dedup key separates an
-        # amount-less notice from the complete one that supersedes it.
+        # amount/currency in the dedup key separates an amount-less notice from
+        # the complete one that supersedes it.
         order = self.make_pending_order(gateway_payment="pay_TEST9")
         order.payment_status = "captured"
         order.status = "confirmed"
@@ -2516,9 +2493,8 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.refundable_remaining, Decimal("1000.50"))
 
     def test_a_webhook_echo_never_adopts_the_pending_reservation(self):
-        # #168: adopt_pending=False at the webhook call site — the local
-        # PENDING reservation stays exactly as reserved; the provider echo
-        # lands on its own PROCESSED row until the seam settle coalesces it.
+        # adopt_pending=False at the webhook call site: the local PENDING
+        # reservation stays reserved; the provider echo lands on its own row.
         order = self.make_pending_order(gateway_payment="pay_TEST9")
         order.payment_status = "captured"
         order.status = "confirmed"
@@ -2567,12 +2543,8 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.refundable_remaining, Decimal("-1200.50"))
 
     def test_a_same_amount_webhook_echo_settles_the_attempt_that_called(self):
-        # Two equal partial refunds are in flight. The second attempt's
-        # webhook arrives before its gateway response. #168: it no longer
-        # adopts the oldest same-amount reservation (first attempt stays
-        # PENDING); settlement of the attempt that actually called
-        # coalesces the keyless echo row instead of dying on the unique
-        # provider id after the provider already moved the money.
+        # A webhook for one of two equal partial refunds does not adopt the other
+        # attempt's reservation; settling the caller coalesces its keyless echo.
         from django.test import RequestFactory
 
         from orders.refunds import issue_refund, reserve_refund
@@ -2800,8 +2772,8 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.payment_status, "partially_refunded")
         self.assertIsNotNone(order.refunded_at)
         self.assertEqual(order.refundable_remaining, Decimal("600.00"))
-        # Issue #110 (Devin #194): each reconciled early refund mails once;
-        # equal amounts stay distinct via the gateway-id occurrence.
+        # Each reconciled early refund mails once; equal amounts stay distinct
+        # via the gateway-id occurrence.
         from common.models import NotificationIntent, NotificationOutbox
 
         settled = NotificationOutbox.objects.filter(event_type="refund.settled")
@@ -2814,9 +2786,8 @@ class RefundEventTests(WebhookTestCase):
             ),
             {"rfnd_EARLY", "rfnd_EARLY2"},
         )
-        # Round 3 (mutmut3): the rendered reconcile mail itself is the
-        # behavior — amount/order_number come from the fixture inputs
-        # (20000 minor units, ORD-2026-<pk> mint in make_pending_order).
+        # The rendered reconcile mail uses the fixture inputs: 20000 minor units
+        # and the ORD-2026-<pk> order_number minted in make_pending_order.
         from django.core import mail as _mail
 
         from common import notifications as _notifications
@@ -2835,8 +2806,8 @@ class RefundEventTests(WebhookTestCase):
             self.assertIn("Refund amount: 200.00", message.body)
 
     def _early_refund_pending_order(self):
-        # Issue #86 S1/G3: a provider refund recorded (bare, RECORDED) before
-        # any capture binds pay_TEST9, on an order the callback will verify.
+        # A provider refund is recorded (bare, RECORDED) before any capture binds
+        # pay_TEST9, on an order the callback will verify.
         order = self.make_pending_order(
             total="1000.00", gateway_order="order_EARLYV", gateway_payment=None
         )
@@ -2931,10 +2902,8 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.refundable_remaining, Decimal("800.00"))
 
     def test_a_reconcile_failure_on_verify_success_rolls_back_the_capture(self):
-        # Gate-audit P3 pin: the reconcile call lives INSIDE the capture
-        # transaction, so a failure there rolls the whole capture back.
-        # Moved outside the transaction it would raise after `confirmed`
-        # committed, leaving paid money with no refund row.
+        # The reconcile call lives inside the capture transaction, so its failure
+        # rolls the capture back instead of leaving paid money with no refund row.
         order = self._early_refund_pending_order()
         self.api_login()
         self.razorpay_mock(order_id=order.razorpay_order_id)
@@ -2961,10 +2930,8 @@ class RefundEventTests(WebhookTestCase):
     def test_an_early_wrong_currency_refund_is_never_reconciled_into_the_ledger(
         self,
     ):
-        # C6 mirror on the capture-reconcile path: a refund recorded before
-        # capture with a present-but-wrong currency must not book when the
-        # capture binds the payment - and must not stop a later bindable
-        # recorded refund (continue, not break) from reconciling.
+        # A refund recorded before capture with a present-but-wrong currency must
+        # not book on bind, nor stop a later bindable recorded refund reconciling.
         order = self.make_pending_order(
             total="1000.00", gateway_order="order_EARLYCUR", gateway_payment=None
         )
@@ -3035,10 +3002,8 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(order.refundable_remaining, Decimal("700.00"))
 
     def test_early_wrong_currency_refund_audits_once_and_never_relogs(self):
-        # #186 A2: the reconcile mirror must audit a currency refusal like
-        # the direct path (PAYMENT_REFERENCE_MISMATCH AuditEvent) and mark
-        # the recorded event terminal, so a later bind does not re-log it.
-        # A successfully reconciled early refund likewise leaves RECORDED.
+        # Reconcile audits a currency refusal (PAYMENT_REFERENCE_MISMATCH), marks
+        # it terminal, and moves a reconciled early refund out of RECORDED.
         order = self.make_pending_order(
             total="1000.00", gateway_order="order_A186CUR", gateway_payment=None
         )
@@ -3132,10 +3097,8 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(Refund.objects.count(), 1)
 
     def test_reconciled_currency_omitted_refund_stores_order_scale_amount(self):
-        # Devin BUG: an early refund with no currency is recorded at the
-        # default (INR) scale; reconciling into a KWD (3dp) order must
-        # store the recalculated order-scale amount on the applied event,
-        # not leave the default-scale figure behind.
+        # An early refund with no currency is recorded at the default (INR) scale;
+        # reconciling into a KWD (3dp) order stores that amount on the applied event.
         from orders.webhooks import _reconcile_recorded_refunds
 
         order = self.make_pending_order(
@@ -3173,11 +3136,8 @@ class RefundEventTests(WebhookTestCase):
         self.assertEqual(Refund.objects.get().amount, Decimal("0.10"))
 
     def test_reconciled_currency_omitted_inexact_refund_books_nothing(self):
-        # Devin BUG on #114 S3: a KWD refund of 1015 fils is exact in the
-        # currency but not in the 2-dp column. Reconciliation must not fall
-        # back to the provisional default-scale amount (10.15 KWD, 100x the
-        # refund), which would book a bogus refund and mark the order fully
-        # refunded.
+        # A KWD refund of 1015 fils is exact in currency but not the 2-dp column;
+        # reconcile must not fall back to 10.15 KWD and book a bogus full refund.
         from orders.webhooks import _reconcile_recorded_refunds
 
         order = self.make_pending_order(
@@ -3727,8 +3687,7 @@ class WebhookCouponUsageTests(WebhookTestCase):
             PaymentEvent.Outcome.REFUSED,
         )
         second.refresh_from_db()
-        # The money is captured and held for reconciliation/refund; it is
-        # no longer a silently pending, unreferenced charge.
+        # The money is captured and held for reconciliation/refund.
         self.assertEqual(second.payment_status, "captured")
         self.assertEqual(second.razorpay_payment_id, "pay_TEST10")
         second_product.refresh_from_db()
@@ -3865,8 +3824,8 @@ class SaleCommitCouponTests(WebhookTestCase):
         self.assertEqual(coupon.used_count, 2)
 
     def test_the_coupon_is_locked_after_the_products_not_before(self):
-        # ABBA: both capture writers take the Coupon inside the service, so its lock order must be
-        # products first, coupon second -- the order verify_payment already used.
+        # ABBA: both capture writers lock the Coupon inside the service, so the
+        # lock order must be products first, coupon second.
         order = self.make_pending_order()
         coupon = self.make_coupon(code="LOCKORDER")
         self.add_item(order, quantity=1)
@@ -4067,10 +4026,8 @@ class CouponCaptureLimitTests(WebhookTestCase):
         self.assertEqual(self.over_limit_events().count(), 0)
 
     def test_an_early_refund_is_reconciled_when_a_coupon_refused_capture_binds(self):
-        # task: T-20261210-006 — the refund delivery lands before the
-        # payment is bound, so it is recorded without a ledger row; the
-        # coupon-refused (held) capture binds the payment and must
-        # reconcile that recorded refund in the same transaction.
+        # A refund arriving before the payment binds has no ledger row; the
+        # coupon-refused (held) capture binds the payment and reconciles it.
         order = self.make_pending_order(
             total="1000.00", gateway_order="order_HELD_EARLY", gateway_payment=None
         )
@@ -4136,8 +4093,8 @@ class SaleCommitServiceTests(WebhookTestCase):
         self.assertEqual(StockMovement.objects.count(), 1)
 
     def test_a_refunded_order_is_not_resold_by_a_later_commit(self):
-        # A refunded order's sale was committed once and then unwound by the refund seam, so a stray
-        # re-commit would take the units a second time for a sale that no longer exists.
+        # The refund seam unwinds a refunded order's committed sale, so a stray
+        # re-commit would take the units again for a sale that does not exist.
         order = self.make_pending_order()
         product = self.add_item(order, quantity=2)
         order.payment_status = "captured"
@@ -4288,15 +4245,8 @@ class SaleCommitServiceTests(WebhookTestCase):
 @tag("orders")
 @override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
 class RefundCaptureOverlapRaceTests(TransactionTestCase):
-    """Devin #299: a refund delivery overlapping the capture bind.
-
-    The refund handler looks its order up before the capture has committed
-    the payment reference (finds none) and commits after the capture's
-    in-transaction reconcile has already run. Left unhealed, the refund event
-    stays bare (order NULL, no Refund row) while the local balance still
-    shows the pre-refund amount. Two connections and a commit ordering are
-    the proof, so only PostgreSQL makes it real.
-    """
+    """A refund delivery racing the capture bind would stay bare while the
+    balance still shows the pre-refund amount; only PostgreSQL proves it."""
 
     reset_sequences = True
 
@@ -4526,13 +4476,8 @@ class RefundCaptureOverlapRaceTests(TransactionTestCase):
 @tag("orders")
 @override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
 class BareRefundHealingTests(WebhookTestCase):
-    """Devin #299: a bare refund is healed on redelivery, exactly once.
-
-    ``_captured_order_with_bare_refund`` builds the durable aftermath of the
-    overlap race without threads: the capture is already applied, and the
-    refund delivery exists only as its bare event row -- exactly what the
-    racing delivery committed before the fix.
-    """
+    """A bare refund is healed on redelivery, exactly once; the helper builds
+    that state without threads, with the capture applied and only the bare row."""
 
     REFUND_BODY = {
         "event": "payment.refunded",
@@ -4597,9 +4542,8 @@ class BareRefundHealingTests(WebhookTestCase):
         self.assertEqual(bare.outcome, PaymentEvent.Outcome.APPLIED)
 
     def test_the_refund_drain_heals_a_bare_refund_without_any_redelivery(self):
-        # Devin #299 thread 2: the post-commit reconcile is best-effort, so
-        # the committed refund event row is the durable retry -- the
-        # scheduled drain books it with no provider redelivery at all.
+        # The post-commit reconcile is best-effort, so the committed refund event
+        # row is the durable retry the scheduled drain books without redelivery.
         order, _capture_body, bare = self._captured_order_with_bare_refund()
         out = StringIO()
 
