@@ -54,7 +54,7 @@ ssh -L 19999:127.0.0.1:19999 -L 3001:127.0.0.1:3001 -L 3000:127.0.0.1:3000 user@
 | Postgres connections/locks/cache-hits/deadlocks/txn rates | postgres-exporter | job `postgres` |
 | Redis memory/evictions/hit-ratio/latency | redis-exporter | job `redis` |
 | App reachability | blackbox probes: `backend:8000/health/`, public storefront, TCP `db:5432`/`redis:6379` (SMTP job commented out by default -- uncomment its target in `prometheus.yml` to enable) | jobs `blackbox-http/tcp` (+`smtp` when enabled) |
-| App load: requests, shedding, breakers, database errors, retries, connections, backlog | the app's `/metrics` (web, merged over gunicorn workers) and the Celery worker's `:9808` | jobs `backend`/`worker`; set the same `METRICS_TOKEN` in the app `.env` and `monitoring/.env` |
+| App load: requests, shedding, breakers, database errors, retries, connections, backlog | `:9808` on backend (merged over gunicorn workers) and on the Celery worker; unpublished, nothing to configure | jobs `backend`/`worker` |
 | Netdata itself | its `/api/v1/allmetrics?format=prometheus` endpoint | job `netdata` (Grafana scrapes Prometheus, which scrapes Netdata) |
 | Monitoring self-health | Prometheus/Grafana/Alertmanager health endpoints are scraped jobs; Uptime Kuma watches them from outside Prometheus (see checklist) | jobs `prometheus`/`alertmanager` + Kuma |
 
@@ -90,7 +90,7 @@ the watchers. Internal names resolve because Kuma is on the app network:
 |---|---|---|
 | Availability | TargetDown, NetdataUnreachable, ProbeFailing, SlowProbe, ScrapeSlow | `docker ps`/logs for the named target; separate exporter-down from service-down before restarting anything |
 | Host | HostMemoryLow (<10% avail), HostMemoryPressure (<20%), HostSwapPressure (>25% swap), HostDiskHigh (>=85%), HostDiskCritical (>=95%), HostDiskFillForecast (empty <24h at fill rate), HostLoadHigh (>2x cores), HostOOMKill | cadvisor panel / `docker stats` to find the consumer; prune images/build cache for disk -- never the postgres volume |
-| App load (`cartwright-load`) | page: MoneyRequestsShed, DbConnectionsNearLimit, MoneyRetryExhausted, BacklogTooOld; warn: BreakerOpen, RequestShedRate, DbTimeoutRate, VariantAggregateDrift, LoadCollectStale | "Server is choking" in `backend/docs/runbook-incident-recovery.md` |
+| App load (`cartwright-load`) | page: MoneyRequestsShed, DbConnectionsNearLimit, MoneyRetryExhausted, BacklogTooOld; warn: BreakerOpen, RequestShedRate, DbTimeoutRate, VariantAggregateDrift, LoadCollectStale, DriftCollectStale | "Server is choking" in `backend/docs/runbook-incident-recovery.md` |
 | Services | PostgresDown, ConnectionsHigh, LongTransaction, Deadlocks, CacheHitLow; RedisDown, MemoryHigh, Evictions, HitRatioLow, LatencyHigh; ContainerOOM, ContainerVanished | DB/Redis: check the service container first; container OOM/vanished (crash-loop) on an app service is a deploy_guard rollback candidate. Note `ContainerVanished` uses cadvisor `container_last_seen` staleness -- `container_start_time_seconds` is Docker's Created time and cannot see restart-policy loops |
 
 ## Rollback: deploy_guard.sh trigger chain
@@ -135,7 +135,7 @@ roll forward onto a mutable tag to "fix" it.
 - Only loopback ports are published; use SSH tunnels. Prometheus and
   Alertmanager publish nothing at all.
 - Monitoring network is `internal: true` (no egress). Documented egress
-  exceptions via the app segment: Prometheus (scrapes the app's `/metrics`), Netdata (notifications/cloud if enabled --
+  exceptions via the app segment: Prometheus (scrapes the app's `:9808`), Netdata (notifications/cloud if enabled --
   disabled in shipped conf), Kuma (notification providers, public monitors),
   blackbox (public storefront/SMTP probes), exporters (app reachability).
 - Straitjacket per service: read-only rootfs + tmpfs where writable,

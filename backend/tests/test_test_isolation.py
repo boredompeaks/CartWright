@@ -563,3 +563,27 @@ class LockDiagnosticsTests(SimpleTestCase):
         fake_fcntl.flock.assert_has_calls(
             [mock.call(7, fake_fcntl.LOCK_EX | fake_fcntl.LOCK_NB), mock.call(7, 4)]
         )
+
+
+class AlertCacheIsolationTests(SimpleTestCase):
+    """Cooldown marks must not leak between runs sharing the temp dir."""
+
+    def test_each_run_gets_its_own_directory_and_restores_the_old_one(self):
+        shared = settings.CACHES["alerts"]["LOCATION"]
+        runner = LockedDiscoverRunner(verbosity=0, interactive=False)
+        with mock.patch.dict(os.environ, {"ALERT_CACHE_LOCATION": ""}):
+            runner._isolate_alert_cache()
+            mine = settings.CACHES["alerts"]["LOCATION"]
+            self.assertNotEqual(mine, shared)
+            self.assertEqual(os.environ["ALERT_CACHE_LOCATION"], mine)
+            runner._restore_alert_cache()
+        self.assertEqual(settings.CACHES["alerts"]["LOCATION"], shared)
+        self.assertFalse(os.path.exists(mine))
+
+    def test_an_explicit_location_is_left_alone(self):
+        before = settings.CACHES["alerts"]["LOCATION"]
+        runner = LockedDiscoverRunner(verbosity=0, interactive=False)
+        with mock.patch.dict(os.environ, {"ALERT_CACHE_LOCATION": before}):
+            runner._isolate_alert_cache()
+            self.assertEqual(settings.CACHES["alerts"]["LOCATION"], before)
+            runner._restore_alert_cache()

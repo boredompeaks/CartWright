@@ -13,6 +13,7 @@ import yaml
 from django.test import SimpleTestCase
 from dotenv import dotenv_values
 
+from common import metrics_store
 from tests.test_settings_security import run_settings_import
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1695,6 +1696,7 @@ EXPECTED_ALERTS = {
     "DbTimeoutRate",
     "VariantAggregateDrift",
     "LoadCollectStale",
+    "DriftCollectStale",
 }
 
 # Alert name -> metric token its expr must use (all verified against the
@@ -1893,6 +1895,31 @@ class MonitoringOverlayContractTests(SimpleTestCase):
             self.services["prometheus"].get("networks"), ["monitoring", "app"]
         )
         self.assertFalse(self.services["prometheus"].get("ports"))
+
+    def test_the_metrics_listeners_are_reachable_only_inside_compose(self):
+        for compose in ("docker-compose.yml", "compose.uat.yml"):
+            services = yaml.safe_load(read(compose))["services"]
+            for name in ("backend", "worker"):
+                with self.subTest(compose=compose, service=name):
+                    published = str(services.get(name, {}).get("ports", []))
+                    self.assertNotIn(str(metrics_store.PORT), published)
+        self.assertNotIn(
+            str(metrics_store.PORT), read("backend/deploy/nginx/perfume-api.conf")
+        )
+        jobs = {
+            job["job_name"]: job
+            for job in yaml.safe_load(read("monitoring/prometheus/prometheus.yml"))[
+                "scrape_configs"
+            ]
+        }
+        for job, service in (("backend", "backend"), ("worker", "worker")):
+            self.assertEqual(
+                jobs[job]["static_configs"][0]["targets"],
+                [f"{service}:{metrics_store.PORT}"],
+            )
+        self.assertNotIn(
+            "--web.enable-lifecycle", self.services["prometheus"]["command"]
+        )
 
     def test_grafana_datasource_uid_matches_dashboard_refs(self):
         ds = yaml.safe_load(

@@ -1,59 +1,34 @@
-"""The Celery worker's own /metrics listener, on the private network only.
+"""The Celery worker's own /metrics listener.
 
 The worker shares no filesystem with the web container, so it serves its values
 itself; prefork children write to the same ``PROMETHEUS_MULTIPROC_DIR``.
 """
 
 import logging
-import threading
-from wsgiref.simple_server import WSGIRequestHandler, make_server
+import os
 
 from celery.signals import worker_process_shutdown, worker_ready
-from django.conf import settings
-from prometheus_client import CONTENT_TYPE_LATEST, multiprocess
+from prometheus_client import multiprocess
 
-from common import metrics
-from common.metrics_http import METRICS_PATH, scrape_allowed
+from common import metrics_store
 
 logger = logging.getLogger(__name__)
 
 
-class _Quiet(WSGIRequestHandler):
-    def log_message(self, format, *args):
-        pass
-
-
-def application(environ, start_response):
-    if environ.get("PATH_INFO") != METRICS_PATH or not scrape_allowed(environ):
-        start_response("404 Not Found", [("Content-Length", "0")])
-        return [b""]
-    body = metrics.render()
-    start_response(
-        "200 OK",
-        [("Content-Type", CONTENT_TYPE_LATEST), ("Content-Length", str(len(body)))],
-    )
-    return [body]
-
-
 def start_worker_exporter(**kwargs):
-    """``worker_ready`` receiver. No token, no listener."""
-    if not settings.METRICS_TOKEN:
-        return None
-    try:
-        server = make_server(
-            "0.0.0.0", settings.METRICS_WORKER_PORT, application, handler_class=_Quiet
-        )
-    except OSError:
-        logger.warning("metrics_exporter_bind_failed", exc_info=True)
-        return None
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server
+    """``worker_ready`` receiver."""
+    directory = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+    return metrics_store.serve(directory) if directory else None
 
 
 def mark_child_dead(pid=None, **kwargs):
     """``worker_process_shutdown`` receiver: drop the child's live gauges."""
-    if pid:
+    if not pid:
+        return
+    try:
         multiprocess.mark_process_dead(pid)
+    except OSError:
+        logger.warning("metrics_child_not_cleared", exc_info=True)
 
 
 def connect():

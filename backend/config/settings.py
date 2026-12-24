@@ -170,7 +170,7 @@ MIDDLEWARE = [
     # First so X-Request-ID is on every response, including ones produced above
     # the view and the unhandled-exception 500.
     "common.middleware.RequestIDMiddleware",
-    # Answers /metrics above host validation and admission, and counts requests.
+    # Above admission, so shed requests are counted too.
     "common.metrics_http.MetricsMiddleware",
     "django.middleware.security.SecurityMiddleware",
     # Above WhiteNoise, or static short-circuits would escape the policy. The
@@ -812,10 +812,6 @@ CELERY_BEAT_EXTRA_SCHEDULE["collect_drift_metrics"] = {
     "schedule": _interval_schedule(900),
     "options": {"expires": 850},
 }
-
-# GET /metrics answers only this bearer token; empty disables it.
-METRICS_TOKEN = (os.getenv("METRICS_TOKEN") or "").strip()
-METRICS_WORKER_PORT = _env_positive_int("METRICS_WORKER_PORT", 9808)
 
 # Tracking poll (F2/F4): registered ONLY when a carrier adapter is enabled,
 # so the disabled-by-default beat schedule is byte-identical to before F2.

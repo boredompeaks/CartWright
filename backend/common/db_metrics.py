@@ -2,6 +2,7 @@
 
 import sys
 
+from celery.signals import task_failure, task_retry
 from django.core.signals import got_request_exception
 from django.db import DatabaseError, InterfaceError, OperationalError
 from django.db.backends.signals import connection_created
@@ -51,7 +52,8 @@ def _count_query_errors(execute, sql, params, many, context):
 def _wrap_connection(sender, connection, **kwargs):
     # Fires on every reconnect of the same wrapper object.
     if _count_query_errors not in connection.execute_wrappers:
-        connection.execute_wrappers.append(_count_query_errors)
+        # First, not last: ``execute_wrapper()`` pops whatever is last.
+        connection.execute_wrappers.insert(0, _count_query_errors)
 
 
 def _count_unhandled(sender, **kwargs):
@@ -61,7 +63,16 @@ def _count_unhandled(sender, **kwargs):
         count_db_error(exc)
 
 
+def _count_task_error(sender=None, exception=None, reason=None, **kwargs):
+    # The task boundary: a worker's connect and COMMIT failures surface here.
+    exc = exception or reason
+    if isinstance(exc, BaseException):
+        count_db_error(exc)
+
+
 def connect():
+    for signal in (task_failure, task_retry):
+        signal.connect(_count_task_error, dispatch_uid="cartwright_db_metrics")
     connection_created.connect(_wrap_connection, dispatch_uid="cartwright_db_metrics")
     got_request_exception.connect(
         _count_unhandled, dispatch_uid="cartwright_db_metrics"

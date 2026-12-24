@@ -1,32 +1,10 @@
-"""GET /metrics and per-request counting.
+"""Per-request counting. Scrapes never come through here (``metrics_store``)."""
 
-Answered here, above sessions, auth and admission, so it works during overload
-and for a scraper that reaches the app by its internal name.
-"""
-
-import hmac
 import time
-
-from django.conf import settings
-from django.http import HttpResponse
-from prometheus_client import CONTENT_TYPE_LATEST
 
 from common import metrics
 from common.admission import classify_request
 from common.db_timeouts import is_money_request
-
-METRICS_PATH = "/metrics"
-# Set by the public proxy chain; a private scraper sends none of them.
-_PROXY_HEADERS = ("HTTP_X_FORWARDED_FOR", "HTTP_FORWARDED", "HTTP_CF_CONNECTING_IP")
-
-
-def scrape_allowed(environ):
-    """Bearer token on a direct connection; no configured token refuses all."""
-    token = settings.METRICS_TOKEN
-    if not token or any(header in environ for header in _PROXY_HEADERS):
-        return False
-    offered = environ.get("HTTP_AUTHORIZATION", "")
-    return hmac.compare_digest(offered.encode(), f"Bearer {token}".encode())
 
 
 class MetricsMiddleware:
@@ -37,10 +15,6 @@ class MetricsMiddleware:
             metrics.SHED.labels("money", reason)
 
     def __call__(self, request):
-        if request.path == METRICS_PATH:
-            if request.method != "GET" or not scrape_allowed(request.META):
-                return HttpResponse(status=404)
-            return HttpResponse(metrics.render(), content_type=CONTENT_TYPE_LATEST)
         cls = classify_request(
             request.path, request.method, request.META.get("QUERY_STRING", "")
         )

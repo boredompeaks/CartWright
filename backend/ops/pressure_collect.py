@@ -17,25 +17,60 @@ from django.utils import timezone
 from common import metrics
 from common.models import NotificationOutbox
 from common.pressure import db_connection_usage
-from orders.models import PaymentEvent
-from orders.state import WEBHOOK_EVENT_CAPTURED, WEBHOOK_REFUND_EVENTS
+from orders.models import Order, PaymentEvent, Refund
+from orders.recorded_refunds import _bindable_refund, _entity, _store_money
+from orders.replay import recorded_capture_events, recorded_refund_events
 from products.models import Product, ProductVariant
 
 
-def _backlogs():
+def _bookable_refunds():
+    """pks of recorded refunds that the next drain pass can settle."""
+    events = recorded_refund_events().exclude(gateway_payment_id="")
+    orders = {
+        payment: (pk, currency)
+        for payment, pk, currency in Order.objects.filter(
+            razorpay_payment_id__in=events.values("gateway_payment_id")
+        ).values_list("razorpay_payment_id", "pk", "currency")
+    }
+    bound = []
+    for event in events.filter(gateway_payment_id__in=list(orders)):
+        entity = _entity(event.payload, "refund")
+        order_pk, order_currency = orders[event.gateway_payment_id]
+        amount = event.amount
+        if amount is None:
+            amount = _store_money(
+                entity.get("amount"), entity.get("currency") or order_currency
+            )
+        refund_id = str(entity.get("id") or "")
+        if _bindable_refund(event.gateway_payment_id, refund_id, amount):
+            bound.append((event.pk, refund_id, order_pk))
+    ledger = dict(
+        Refund.objects.filter(
+            gateway_refund_id__in=[refund_id for _, refund_id, _ in bound]
+        ).values_list("gateway_refund_id", "order_id")
+    )
+    # A refund id already booked to another order stays recorded for good.
+    return [
+        pk
+        for pk, refund_id, order_pk in bound
+        if ledger.get(refund_id, order_pk) == order_pk
+    ]
+
+
+def _backlogs(now):
+    """``{queue: owed rows}``: only work a drain can still complete."""
     return {
+        # Past expires_at a row is never claimed again, only purged.
         "notification_outbox": NotificationOutbox.objects.filter(
             status__in=(
                 NotificationOutbox.Status.PENDING,
                 NotificationOutbox.Status.FAILED,
-            )
+            ),
+            expires_at__gt=now,
         ),
-        # The replay queues of orders.replay. A refund naming no payment can
-        # never be booked by them, so it is not owed work.
         "payment_events": PaymentEvent.objects.filter(
-            Q(event_type=WEBHOOK_EVENT_CAPTURED)
-            | (Q(event_type__in=WEBHOOK_REFUND_EVENTS) & ~Q(gateway_payment_id="")),
-            outcome=PaymentEvent.Outcome.RECORDED,
+            Q(pk__in=recorded_capture_events().values("pk"))
+            | Q(pk__in=_bookable_refunds())
         ),
     }
 
@@ -46,11 +81,17 @@ def collect_load():
     if usage is not None:
         metrics.DB_CONNECTIONS.labels("in_use").set(usage[0])
         metrics.DB_CONNECTIONS.labels("limit").set(usage[1])
-    for queue, rows in _backlogs().items():
+    backlogs = _backlogs(now)
+    for queue, rows in backlogs.items():
         owed = rows.aggregate(depth=Count("pk"), oldest=Min("created_at"))
         age = (now - owed["oldest"]).total_seconds() if owed["oldest"] else 0
         metrics.BACKLOG_DEPTH.labels(queue).set(owed["depth"])
         metrics.BACKLOG_AGE.labels(queue).set(max(age, 0))
+    # Refunds for a payment no order holds: visible, never paged or discarded.
+    recorded = recorded_refund_events().count() + recorded_capture_events().count()
+    metrics.BACKLOG_WAITING.labels("payment_events").set(
+        max(recorded - backlogs["payment_events"].count(), 0)
+    )
     metrics.COLLECTED_AT.labels("load").set(now.timestamp())
 
 
@@ -80,3 +121,4 @@ def drifted_products():
 
 def collect_aggregate_drift():
     metrics.AGGREGATE_DRIFT.labels("catalogue").set(drifted_products().count())
+    metrics.COLLECTED_AT.labels("drift").set(timezone.now().timestamp())

@@ -108,19 +108,11 @@ scrape_configs:
   #     - target_label: __address__
   #       replacement: blackbox-exporter:9115
 
-  # The app's own metrics. Both answer only the METRICS_TOKEN bearer token
-  # (monitoring/.env must match the app's .env); unset means TargetDown. On
-  # UAT replace the two hostnames with the container names.
+  # The app's own metrics, on the unpublished :9808 listeners.
   - job_name: backend
-    metrics_path: /metrics
-    authorization:
-      credentials_file: /tmp/metrics_token
     static_configs:
-      - targets: ["backend:8000"]
+      - targets: ["backend:9808"]
 
   - job_name: worker
-    metrics_path: /metrics
-    authorization:
-      credentials_file: /tmp/metrics_token
     static_configs:
       - targets: ["worker:9808"]

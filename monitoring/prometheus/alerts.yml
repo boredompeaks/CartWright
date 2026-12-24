@@ -299,12 +299,21 @@ groups:
           action: "A write path skipped the aggregate refresh; find it, then call refresh_aggregate_rows for the affected products."
 
       - alert: LoadCollectStale
-        expr: time() - max(cartwright_collect_timestamp_seconds) > 600 or absent(cartwright_collect_timestamp_seconds)
+        expr: time() - max(cartwright_collect_timestamp_seconds{collector="load"}) > 600 or absent(cartwright_collect_timestamp_seconds{collector="load"})
         for: 5m
         labels: { severity: warning }
         annotations:
           summary: "Connection and backlog gauges are not being refreshed"
           action: "Check beat, then worker; until then the connection and backlog alerts are blind."
+
+      - alert: DriftCollectStale
+        expr: time() - max(cartwright_collect_timestamp_seconds{collector="drift"}) > 2700 or absent(cartwright_collect_timestamp_seconds{collector="drift"})
+        # The first drift tick of a fresh deploy is 15 minutes out.
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "The variant aggregate drift gauge is not being refreshed"
+          action: "Check the worker log for collect_drift_metrics; until then VariantAggregateDrift is blind."
 
   - name: cartwright-recording
     interval: 30s

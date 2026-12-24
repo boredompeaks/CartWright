@@ -1,6 +1,6 @@
 """Prometheus metric definitions and the helpers instrumented code calls.
 
-A leaf (no project imports). With ``PROMETHEUS_MULTIPROC_DIR`` set, values are
+Its only project import is the leaf ``metrics_store``. With ``PROMETHEUS_MULTIPROC_DIR`` set, values are
 per-process mmap files that any scrape merges. Gauges that only one kind of
 process writes carry a label, so others export no false zero for them.
 """
@@ -8,19 +8,27 @@ process writes carry a label, so others export no false zero for them.
 import os
 from contextvars import ContextVar
 
-_MULTIPROC_DIR = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
-if _MULTIPROC_DIR:
-    os.makedirs(_MULTIPROC_DIR, exist_ok=True)
-
-from prometheus_client import (  # noqa: E402 - the directory must exist first
+from prometheus_client import (
     REGISTRY,
-    CollectorRegistry,
     Counter,
     Gauge,
     Histogram,
     generate_latest,
-    multiprocess,
+    values,
 )
+
+from common import metrics_store
+
+_DIRECTORY = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+if _DIRECTORY and not metrics_store.prepare(_DIRECTORY):
+    del os.environ["PROMETHEUS_MULTIPROC_DIR"]
+    _DIRECTORY = None
+if not _DIRECTORY:
+    # prometheus_client may have picked its file class before the env was dropped.
+    values.ValueClass = values.MutexValue
+# Gunicorn workers arrive with a slot-named class already in place.
+elif not getattr(values.ValueClass, "fail_safe", False):
+    values.ValueClass = metrics_store.safe_value_class(os.getpid)
 
 # (admission class, money path) of the work in hand; the default is anything
 # outside an HTTP request, where the retried writers are money sweeps.
@@ -53,9 +61,10 @@ WAITERS = Gauge(
 LIMIT_DECREASES = Counter(
     "cartwright_admission_limit_decreases_total", "AIMD limit decreases"
 )
-BREAKER_OPEN = Gauge(
-    "cartwright_breaker_open",
-    "1 while a breaker is open or probing",
+# Exported as cartwright_breaker_open by comparing it with the scrape time.
+BREAKER_OPEN_UNTIL = Gauge(
+    "cartwright_breaker_open_until_seconds",
+    "Time until which a breaker refuses calls",
     ["name"],
     multiprocess_mode="livemax",
 )
@@ -96,6 +105,12 @@ BACKLOG_AGE = Gauge(
     ["queue"],
     multiprocess_mode="mostrecent",
 )
+BACKLOG_WAITING = Gauge(
+    "cartwright_backlog_waiting",
+    "Recorded rows that no drain can finish yet",
+    ["queue"],
+    multiprocess_mode="mostrecent",
+)
 AGGREGATE_DRIFT = Gauge(
     "cartwright_variant_aggregate_drift_products",
     "Products whose stored variant aggregates disagree with their variants",
@@ -112,11 +127,9 @@ COLLECTED_AT = Gauge(
 
 def registry():
     """Every process's values in multiprocess mode, else this process's."""
-    if not os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
-        return REGISTRY
-    merged = CollectorRegistry()
-    multiprocess.MultiProcessCollector(merged)
-    return merged
+    directory = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+    source = metrics_store.MergedFiles(directory) if directory else REGISTRY
+    return metrics_store.Exposition(source)
 
 
 def render():

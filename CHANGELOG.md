@@ -9,7 +9,7 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ### Added
 
-- feat(ops): Prometheus `GET /metrics` (bearer `METRICS_TOKEN`, off by default) plus a Celery worker listener, load alerts and Grafana panels; `/health/` gains `load` and the staff health detail gains `pressure`.
+- feat(ops): Prometheus metrics on an unpublished `:9808` listener (web and Celery worker), load alerts and Grafana panels; `/health/` gains `load` and the staff health detail gains `pressure`.
 
 ### Changed
 

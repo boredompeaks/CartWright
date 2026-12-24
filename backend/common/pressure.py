@@ -141,6 +141,9 @@ def _used_ratio():
 
 
 def _resample(previous, now):
+    # A state last sampled long ago says nothing about now.
+    if now - previous.get("sampled_at", now) > WINDOW_SECONDS + CALM_SECONDS:
+        previous = {}
     ratio = _used_ratio()
     totals, open_breakers = read_totals()
     samples = [
