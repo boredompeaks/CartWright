@@ -71,6 +71,18 @@ def lock_catalogue_aggregates():
         cursor.execute("SELECT pg_advisory_xact_lock(%s)", [_CATALOGUE_LOCK_KEY])
 
 
+def _send_bulk_save(signal, sender, instances, update_fields, **extra):
+    for instance in instances:
+        signal.send(
+            sender=sender,
+            instance=instance,
+            raw=False,
+            using=instance._state.db,
+            update_fields=update_fields,
+            **extra,
+        )
+
+
 class Product(models.Model):
     name = models.CharField(max_length=100)
 
@@ -186,6 +198,25 @@ class Product(models.Model):
                 has_active_variants=models.Exists(active_rows),
                 variant_min_price=models.Subquery(min_price),
             )
+
+    @classmethod
+    def bulk_save_prices(cls, products, legacy):
+        """``save()`` for many rows whose only movable column is a variant-less
+        row's price. ``legacy`` is that subset; signals still fire once per row.
+
+        Takes no lock: the caller holds, in one transaction, the aggregate
+        advisory lock and the product rows.
+        """
+        if legacy and ProductVariant.objects.filter(product__in=legacy).exists():
+            raise ValueError("products.price is frozen once variants exist")
+        slugged = [product for product in products if product.slug]
+        _send_bulk_save(pre_save, cls, slugged, None)
+        cls.objects.bulk_update([row for row in legacy if row.slug], ["price"])
+        _send_bulk_save(post_save, cls, slugged, None, created=False)
+        for product in products:
+            if not product.slug:
+                # Slug generation retries per row on the unique constraint.
+                product.save()
 
     def _slug_candidates(self):
         """Yield slug candidates for a row that arrived without one.
@@ -653,6 +684,25 @@ class ProductVariantQuerySet(models.QuerySet):
                 f"maintained there (fields: {', '.join(sorted(derived))})."
             )
         return super().bulk_update(objs, fields, *args, **kwargs)
+
+    def bulk_reprice(self, variants):
+        """Price-only ``save()`` for many variants, signals once per row.
+
+        A price write moves no stock, so no sell-out can need a restock re-arm.
+        """
+        variants = list(variants)
+        if not variants:
+            return
+        fields = frozenset({"price"})
+        with transaction.atomic(savepoint=False):
+            lock_catalogue_aggregates()
+            ids = self._lock_products(row.product_id for row in variants)
+            _send_bulk_save(pre_save, self.model, variants, fields)
+            # A plain queryset: this class refuses ``price`` in bulk_update
+            # because that path alone would not refresh the aggregates.
+            models.QuerySet(self.model).bulk_update(variants, ["price"])
+            Product.refresh_aggregate_rows(ids)
+            _send_bulk_save(post_save, self.model, variants, fields, created=False)
 
     def bulk_create(self, objs, *args, **kwargs):
         objs = list(objs)

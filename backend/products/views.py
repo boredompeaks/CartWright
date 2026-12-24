@@ -18,6 +18,7 @@ from django.db.models import (
     Q,
     Sum,
     When,
+    prefetch_related_objects,
 )
 from drf_spectacular.utils import (
     OpenApiParameter,
@@ -33,6 +34,8 @@ from rest_framework.response import Response
 
 from common.audit import (
     log_api_action,
+    log_api_actions,
+    log_api_mutations,
     log_mutation,
     model_field_changes,
 )
@@ -834,6 +837,40 @@ def _bulk_unknown_fields(item, index, allowed):
     return None
 
 
+def _apply_bulk_prices(request, prepared, variants_by_product):
+    """Set-wise ``_save_product_update`` for validated, locked price-only items."""
+    products, legacy, repriced, audit_rows = [], [], [], []
+    for serializer in prepared:
+        product = serializer.instance
+        price = serializer.validated_data["price"]
+        variants = variants_by_product.get(product.pk)
+        if variants:
+            target = next(row for row in variants if row.is_active)
+            repriced.append(target)
+        else:
+            target = product
+            legacy.append(product)
+        changes = [("price", target.price, price)] if target.price != price else []
+        target.price = price
+        products.append(product)
+        audit_rows.append((product, changes))
+    Product.bulk_save_prices(products, legacy)
+    ProductVariant.objects.bulk_reprice(repriced)
+    log_api_actions(request, products, CHANGE, "Updated via API.")
+    log_api_mutations(
+        request, audit_rows, AuditEvent.EventType.CATALOGUE_UPDATED, "updated"
+    )
+    # One fresh read, so the response shows the committed variant rows.
+    prefetch_related_objects(products, "variants")
+    return [
+        {
+            "product_id": product.id,
+            "price": ProductSerializer(product, context={"staff": True}).data["price"],
+        }
+        for product in products
+    ]
+
+
 @extend_schema(
     request=BulkPriceRequestSerializer,
     responses={
@@ -848,9 +885,8 @@ def _bulk_unknown_fields(item, index, allowed):
 def bulk_price(request):
     """POST /admin/products/bulk-price: all-or-nothing price update.
 
-    Every item runs the single-product write path (sole-variant routing, legacy
-    column for variant-less rows, audit) under one transaction and one advisory
-    lock; an invalid item rolls the whole batch back.
+    Targets are locked and validated as a set and written in bulk; an invalid
+    item refuses the whole batch.
     """
     items, error = _bulk_items(_object_body(request.data))
     if error is not None:
@@ -893,18 +929,21 @@ def bulk_price(request):
                 {"error": f"Product not found: {missing[0]}"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        list(
+        variants_by_product = {}
+        for variant in (
             ProductVariant.objects.select_for_update(no_key=True)
             .filter(product_id__in=product_ids)
             .order_by("id")
-        )
+        ):
+            variants_by_product.setdefault(variant.product_id, []).append(variant)
+        context = {"request": request, "locked_variants": variants_by_product}
         prepared = []
         for index, item in enumerate(items):
             serializer = _ProductWriteSerializer(
                 locked[item["product_id"]],
                 data={"price": item["price"]},
                 partial=True,
-                context={"request": request},
+                context=context,
             )
             if not serializer.is_valid():
                 return Response(
@@ -912,17 +951,7 @@ def bulk_price(request):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             prepared.append(serializer)
-        updated = []
-        for serializer in prepared:
-            product = _save_product_update(request, serializer)
-            updated.append(
-                {
-                    "product_id": product.id,
-                    "price": ProductSerializer(product, context={"staff": True}).data[
-                        "price"
-                    ],
-                }
-            )
+        updated = _apply_bulk_prices(request, prepared, variants_by_product)
     return Response({"updated": updated}, status=status.HTTP_200_OK)
 
 
