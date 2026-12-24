@@ -10,12 +10,10 @@ from celery import Celery
 from celery.signals import beat_init, celeryd_init
 from django.conf import settings
 
-from common.connection_budget import APP_NAME, current_budget
+from common.connection_budget import current_budget
 
 # setdefault, not assignment, so an explicit DJANGO_SETTINGS_MODULE override survives.
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
-# Names our PostgreSQL sessions, so the connection budget can tell them apart.
-os.environ.setdefault("PGAPPNAME", APP_NAME)
 
 # The app name makes `celery -A config` resolve through `config/__init__.py`'s re-export.
 app = Celery("config")

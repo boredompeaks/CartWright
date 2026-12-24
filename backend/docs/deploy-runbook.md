@@ -95,8 +95,8 @@ Web threads and Celery children each hold at most one PostgreSQL connection
 Both are computed at boot; nothing needs configuring.
 
 1. Free slots: `max_connections` less the reserved slots, or the role or
-   database connection limit if tighter, less sessions that are not this
-   application's (`PGAPPNAME=cartwright` marks ours).
+   database connection limit if tighter, less sessions of other roles or
+   databases (this role on this database counts as the application).
 2. Keep a spare of 10% (at least 5) for admin, cron, `migrate` and dumps, then
    halve the rest so a new release can start beside the old one.
 3. Celery gets `min(cores, 8)` (at least 2), never more than a quarter of that

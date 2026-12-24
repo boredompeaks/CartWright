@@ -77,17 +77,18 @@ class PlanTests(SimpleTestCase):
 
 @skipUnless(connection.vendor == "postgresql", "reads PostgreSQL limits")
 class ReadAvailableTests(TransactionTestCase):
-    def url(self):
+    def url(self, database=None):
         db = connection.settings_dict
         return (
             f"postgresql://{db['USER']}:{db['PASSWORD']}@{db['HOST']}:"
-            f"{db['PORT'] or 5432}/{db['NAME']}"
+            f"{db['PORT'] or 5432}/{database or db['NAME']}"
         )
 
     def test_other_clients_count_and_our_own_sessions_do_not(self):
         connection.close()
         before = budget_module.read_available(self.url())
-        with psycopg.connect(self.url(), application_name="cartwright"):
+        with psycopg.connect(self.url()):
             self.assertEqual(budget_module.read_available(self.url()), before)
-        with psycopg.connect(self.url(), application_name="reporting"):
+        # Another database on the same server is someone else.
+        with psycopg.connect(self.url("postgres")):
             self.assertEqual(budget_module.read_available(self.url()), before - 1)

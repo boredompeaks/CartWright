@@ -14,8 +14,6 @@ from common.capacity import detect_cpu_cores, detect_memory_mb
 
 logger = logging.getLogger(__name__)
 
-APP_NAME = "cartwright"  # PGAPPNAME: tells our sessions from everyone else's.
-
 WEB_THREADS = 4
 WEB_WORKERS_MAX = 16
 CELERY_MAX = 8
@@ -27,14 +25,15 @@ DEFAULT_CELERY = 2
 CONNECT_TIMEOUT_SECONDS = 3
 
 # Free slots are the tightest of the server, role and database limits, each less
-# the sessions that are not ours.
+# the sessions that are not ours. Ours is this role on this database: web, Celery,
+# cron and the previous release, which the spare and the halving already cover.
 _QUERY = """
 WITH others AS (
     SELECT usename, datname FROM pg_stat_activity
     WHERE usesysid IS NOT NULL
       AND coalesce(backend_type, 'client backend') = 'client backend'
       AND pid <> pg_backend_pid()
-      AND NOT (datname = current_database() AND application_name = %(app)s)
+      AND (datname, usename) IS DISTINCT FROM (current_database(), current_user)
 )
 SELECT
     current_setting('max_connections')::int
@@ -137,10 +136,10 @@ def read_available(url):
     if not url or not url.startswith(("postgres://", "postgresql://")):
         return None
     try:
-        import psycopg  # optional here: the web script must survive without it
+        import psycopg  # noqa: PLC0415 - optional: the web script survives without it
 
         with psycopg.connect(url, connect_timeout=CONNECT_TIMEOUT_SECONDS) as conn:
-            row = conn.execute(_QUERY, {"app": APP_NAME}).fetchone()
+            row = conn.execute(_QUERY).fetchone()
         assert row is not None  # a SELECT with no FROM returns one row
         return max(0, min(value for value in row if value is not None))
     except Exception as exc:  # never fail a boot over sizing
@@ -179,7 +178,7 @@ def main():
     """Print ``workers threads`` for scripts/gunicorn-web.sh."""
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
     try:
-        from dotenv import load_dotenv
+        from dotenv import load_dotenv  # noqa: PLC0415 - optional here too
 
         load_dotenv()
     except ImportError:
