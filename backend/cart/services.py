@@ -6,10 +6,13 @@ session-keyed cart; ``merge_session_cart_into_user_cart`` is the only bridge
 between the two, run once at sign-in.
 """
 
+from collections import Counter
+
 from django.conf import settings
 from django.contrib.sessions.backends.base import CreateError
 from django.core.signing import BadSignature, Signer
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils.crypto import get_random_string
 from rest_framework.exceptions import NotFound
 
@@ -122,6 +125,71 @@ def lock_cart(cart):
     return locked
 
 
+def _lock_lines(cart_ids, **filters):
+    """Lock these carts' lines, id-ascending: the one order every writer of
+    several lines takes them in.
+    """
+    return list(
+        CartItem.objects.select_for_update()
+        .filter(cart_id__in=cart_ids, **filters)
+        .order_by("pk")
+    )
+
+
+def _units_taken(lines, sold):
+    """Units each line of one cart gives up to ``sold``, keyed by line id.
+
+    Exact variants first; then an unnamed line or sale stands for any variant
+    of its product, as checkout resolves it.
+    """
+    owed = dict(sold)
+    taken: Counter[int] = Counter()
+    for exact_only in (True, False):
+        for line in lines:
+            for key, units in owed.items():
+                product_id, variant_id = key
+                if product_id != line.product_id:
+                    continue
+                if variant_id != line.variant_id and (
+                    exact_only or None not in (variant_id, line.variant_id)
+                ):
+                    continue
+                take = min(units, line.quantity - taken[line.pk])
+                owed[key] -= take
+                taken[line.pk] += take
+    return taken
+
+
+def consume_sold_lines(order, *, session_key=None):
+    """Take ``order``'s units out of its linked cart, and out of the paying
+    session's cart when that is another one.
+
+    Not idempotent: call once, in the transaction that records the sale. It
+    takes no cart row lock, because the caller already holds the order.
+    """
+    sold: Counter[tuple[int, int | None]] = Counter()
+    for item in order.items.all().order_by("pk"):
+        sold[(item.product_id, item.variant_id)] += item.quantity
+    owners = Q(order=order)
+    if session_key:
+        owners |= Q(session_id=session_key)
+    lines = _lock_lines(
+        Cart.objects.filter(owners).values("pk"),
+        product_id__in=[product_id for product_id, _ in sold if product_id],
+    )
+    for cart_id in {line.cart_id for line in lines}:
+        cart_lines = [line for line in lines if line.cart_id == cart_id]
+        taken = _units_taken(cart_lines, sold)
+        for line in cart_lines:
+            if not taken[line.pk]:
+                continue
+            if taken[line.pk] == line.quantity:
+                line.delete()
+                continue
+            line.quantity -= taken[line.pk]
+            line.save(update_fields=["quantity"])
+
+
 def _merge_items(source, target):
     """Fold ``source``'s lines into ``target``, one line per product.
 
@@ -232,6 +300,8 @@ def merge_session_cart_into_user_cart(request, user):
                 # before this lock leaves the next pass to adopt instead.
                 target = Cart.objects.select_for_update().filter(user=user).first()
 
+        # Sale cleanup writes lines without the cart lock: hold them before reading.
+        _lock_lines([source.pk, target.pk])
         items_changed = _merge_items(source, target)
         if target.coupon_id is None and source.coupon_id is not None:
             # An explicit account coupon is never overwritten by a pre-login one.

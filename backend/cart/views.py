@@ -193,7 +193,7 @@ def _create_cart_line(cart, product, variant, quantity):
     with transaction.atomic():
         lock_cart(cart)
         lines = cart.items.filter(product=product)
-        # Sale cleanup deletes without the cart lock: lock the match or miss it.
+        # Sale cleanup writes without the cart lock: lock the match or miss it.
         line = _matching_line(lines.select_for_update(), variant)
         if line is None:
             if variant is None and lines.exists():

@@ -7,11 +7,12 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.core.management import call_command
-from django.db import connection
+from django.db import DataError, connection
 from django.db.backends.sqlite3.base import DatabaseWrapper
 from django.db.models import Exists, OuterRef, Q
 from django.test import SimpleTestCase, tag
 
+from common.errors import error_envelope_exception_handler
 from common.testing import ApiTestCase
 from products.management.commands.catalogue_bench import _product_scans
 from products.models import Product, ProductVariant
@@ -195,10 +196,19 @@ class CatalogueSearchMatchTests(ApiTestCase):
             ("--- !", False),
             ("oil", True),
             ("a.", True),
+            ("m²", True),
+            ("é", True),
         ):
             with self.subTest(term=term):
                 sql = str(_apply_search(_catalogue_queryset(), term).query)
                 self.assertEqual('"name" % ' in sql, fuzzy, sql)
+
+    @PG_ONLY
+    def test_short_terms_with_characters_trigrams_drop_still_match(self):
+        for name, term in (("M", "m²"), ("X", "x³"), ("1", "1¼"), ("5", "5½")):
+            pk = self.make_product(name=name, category="Woody").pk
+            with self.subTest(term=term):
+                self.assertEqual(self._found(term), [pk])
 
     def test_facets_query_count(self):
         queryset = _apply_search(_catalogue_queryset(), "pure")
@@ -255,6 +265,10 @@ class CatalogueTextParamTests(ApiTestCase):
                 response.json()["details"],
                 {name: ["must not contain null characters"]},
             )
+
+    def test_any_other_data_error_stays_a_server_error(self):
+        error = DataError("value too long for type character varying(3)")
+        self.assertIsNone(error_envelope_exception_handler(error, {}))
 
     @PG_ONLY
     def test_a_null_byte_the_driver_refuses_is_a_400_elsewhere(self):

@@ -4,8 +4,8 @@ disagree about what committing a sale means.
 
 It re-locks the order and products (ascending pk, for deadlock avoidance), is
 idempotent on the order's captured-payment state, raises StockUnavailable or
-CouponUsageExceeded before writing anything, and empties the linked cart only
-past those gates."""
+CouponUsageExceeded having written nothing, and takes only the purchased units
+out of the cart."""
 
 import logging
 from datetime import timedelta
@@ -16,7 +16,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 # The string FK on Cart.order ("orders.Order") means no import cycle.
-from cart.models import Cart
+from cart.services import consume_sold_lines
 from products.models import (
     Product,
     ProductVariant,
@@ -394,13 +394,14 @@ def lock_available_products(lines, *, exclude_order=None):
     return locked_products, resolved_variants
 
 
-def commit_order_sale(order, *, actor=None):
+def commit_order_sale(order, *, actor=None, session_key=None):
     """Commit ``order``'s sale: convert holds, decrement stock, ledger the rows.
 
     Idempotent on the order's captured-payment state and must run inside the
     caller's atomic block that writes that state; raises StockUnavailable having
     written nothing. ``actor`` is the ``StockMovement.created_by`` (payment
-    captures are system mutations and pass none).
+    captures are system mutations and pass none). ``session_key`` names the
+    paying browser's cart, cleaned along with the order's linked one.
     """
     with transaction.atomic():
         # Re-locked rather than trusting the caller's instance: the guard reads
@@ -416,13 +417,9 @@ def commit_order_sale(order, *, actor=None):
             )
             return
 
-        # task: PR174-delta1
-        # Empty the linked cart before locking products/variants: the sign-in
-        # merge takes cart-item rows then the variant FK (no retry -> 500).
-        # Scoped and idempotent; the sale's atomic block rolls it back together.
-        linked_cart = Cart.objects.filter(order=locked_order).first()
-        if linked_cart is not None:
-            linked_cart.items.all().delete()
+        # Cart lines before products: the sign-in merge holds lines while its
+        # deferred FK checks wait on them.
+        consume_sold_lines(locked_order, session_key=session_key)
 
         # Re-read here, not taken from the caller, so the line set and the
         # decrement set are the same list by construction.
