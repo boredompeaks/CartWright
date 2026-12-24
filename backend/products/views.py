@@ -1,4 +1,7 @@
 from decimal import Decimal, InvalidOperation
+from functools import reduce
+from operator import or_
+from string import punctuation, whitespace
 
 from django.conf import settings
 from django.contrib.admin.models import ADDITION, CHANGE, DELETION
@@ -96,51 +99,82 @@ def _is_postgres():
 _MAX_SEARCH_LENGTH = 100
 
 
-def _check_search_length(search):
-    if search and len(search) > _MAX_SEARCH_LENGTH:
-        raise DRFValidationError(
-            {"search": [f"must be at most {_MAX_SEARCH_LENGTH} characters"]}
-        )
+def _check_text_params(params):
+    errors = {
+        name: ["must not contain null characters"]
+        for name in ("search", "category")
+        if "\x00" in params.get(name, "")
+    }
+    if len(params.get("search", "")) > _MAX_SEARCH_LENGTH:
+        errors["search"] = [f"must be at most {_MAX_SEARCH_LENGTH} characters"]
+    if errors:
+        raise DRFValidationError(errors)
+
+
+def _fuzzy_can_add_matches(search):
+    """pg_trgm finds no trigram in ASCII punctuation or space, and a one- or
+    two-character ASCII word cannot pass a threshold without also being a
+    substring. It drops characters such as "²", so those stay fuzzy."""
+    if not search.strip(punctuation + whitespace):
+        return False
+    return len(search) > 2 or not (search.isascii() and search.isalnum())
 
 
 def _apply_search(queryset, search):
-    """Substring match on name, description, category or active-variant SKU,
-    widened to typo tolerance by the trigram operators on PostgreSQL."""
-    product_match = (
-        Q(name__substring=search)
-        | Q(description__substring=search)
-        | Q(category__substring=search)
-    )
-    sku_match = Q(sku__substring=search)
-    if _is_postgres():
-        product_match |= (
-            Q(name__trigram_similar=search)
-            | Q(description__trigram_word_similar=search)
-            | Q(category__trigram_similar=search)
+    """Substring match on name, description, category or active-variant SKU;
+    PostgreSQL adds typo tolerance on all but description."""
+    product_match = [
+        Q(name__substring=search),
+        Q(description__substring=search),
+        Q(category__substring=search),
+    ]
+    sku_match = [Q(sku__substring=search)]
+    fuzzy = _is_postgres() and _fuzzy_can_add_matches(search)
+    if fuzzy:
+        product_match += [
+            Q(name__trigram_similar=search),
+            Q(category__trigram_similar=search),
+        ]
+        sku_match.append(Q(sku__trigram_similar=search))
+    else:
+        # No index serves these, so one pass over the table beats one per column.
+        product_match = [reduce(or_, product_match)]
+    # One branch per predicate: OR-ed predicates make PostgreSQL seq-scan and
+    # run every operator on every row instead of using the indexes.
+    products = Product.objects.order_by().values("pk")
+    skus = ProductVariant.objects.order_by().values("product_id")
+    first, *rest = [products.filter(match) for match in product_match] + [
+        skus.filter(match, is_active=True) for match in sku_match
+    ]
+    # Whole-string similarity misses one mistyped word of a long name, but word
+    # similarity also matches other words ("musk"/"Must"): fallback only, decided
+    # before the other filters so they never bring those in.
+    if fuzzy and not _has_match(queryset, product_match, sku_match):
+        return queryset.filter(
+            pk__in=products.filter(name__trigram_word_similar=search)
         )
-        sku_match |= Q(sku__trigram_similar=search)
-    # A union, not one OR: an OR across two tables cannot use either's indexes.
-    matches = (
-        Product.objects.filter(product_match)
-        .values("pk")
-        .order_by()
-        .union(
-            ProductVariant.objects.filter(sku_match, is_active=True)
-            .values("product_id")
-            .order_by()
-        )
-    )
-    return queryset.filter(pk__in=matches)
+    return queryset.filter(pk__in=first.union(*rest))
+
+
+def _has_match(queryset, product_match, sku_match):
+    """One query that stops at the first visible match. UNION ALL with the
+    visibility filter inside each branch: joining the catalogue to the union
+    instead can go quadratic."""
+    visible = queryset.order_by().values("pk")
+    skus = ProductVariant.objects.filter(is_active=True).values("product_id")
+    first, *rest = [visible.filter(match) for match in product_match] + [
+        visible.filter(pk__in=skus.filter(match)) for match in sku_match
+    ]
+    return first.union(*rest, all=True).exists()
 
 
 def _order_by_relevance(queryset, search):
-    # Relevance weights: name 3, category 1, description 1 (SKU excluded:
-    # its variant join would fan rows out, so SKU-only hits rank last).
+    # Weights: name 3, category 1. Description is too long to score per row;
+    # a SKU join would fan rows out.
     return queryset.annotate(
         _relevance=(
             3 * TrigramSimilarity(F("name"), search)
             + TrigramSimilarity(F("category"), search)
-            + TrigramSimilarity(F("description"), search)
         )
     ).order_by("-_relevance", "id")
 
@@ -448,7 +482,7 @@ def _catalogue_payload(request):
 def product_list(request):
 
     if request.method == "GET":
-        _check_search_length(request.query_params.get("search"))
+        _check_text_params(request.query_params)
         return catalogue_get(request, _catalogue_payload)
 
     # The GET branch above always returns, so a plain ``if`` is the

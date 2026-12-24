@@ -12,6 +12,7 @@ All notable changes to Cartwright are recorded here. The format follows
 - feat(ops): web and Celery concurrency size themselves from PostgreSQL's connection limits, cores and memory; `GUNICORN_*` and `CELERY_WORKER_CONCURRENCY` are optional overrides.
 - fix(ops): `migrate` waits at most 200 ms for a table lock and retries with backoff, so a release no longer stalls cart, checkout and catalogue behind a long query.
 - fix(products): the catalogue refuses a `search` term over 100 characters with a 400.
+- perf(products): catalogue search uses one indexed branch per match, and slow or canceled searches open their own breaker instead of the browsing one. It no longer matches typos of words found only in descriptions, and descriptions no longer affect result order. One mistyped word of a long product name still finds the product, but only when the search otherwise matches nothing. A substring search for a word in most product names is slower than before when ordered by name or price. A null byte in a catalogue filter or a text value is a 400, not a 500 (JSON fields excepted).
 - chore(api): the legacy `/api/...` mount is gone, so its `Deprecation`/`Sunset` headers and migration census log are removed with it; the already-emailed restock-unsubscribe alias and the refresh cookie's `/api/` path stay (#79).
 
 ## [0.1.0] - 2026-12-13
