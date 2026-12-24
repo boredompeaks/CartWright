@@ -1092,7 +1092,7 @@ class CatalogueLockOrderTests(ApiTestCase):
         product_locks = [
             index
             for index, sql in enumerate(statements)
-            if "FOR UPDATE" in sql and "products_products" in sql
+            if "FOR NO KEY UPDATE" in sql and "products_products" in sql
         ]
         self.assertTrue(advisory, "the catalogue update took no advisory lock")
         self.assertTrue(product_locks, "the catalogue update locked no product row")
@@ -1122,7 +1122,7 @@ class CatalogueLockOrderTests(ApiTestCase):
         product_locks = [
             index
             for index, sql in enumerate(statements)
-            if "FOR UPDATE" in sql and "products_products" in sql
+            if "FOR NO KEY UPDATE" in sql and "products_products" in sql
         ]
         self.assertTrue(advisory, "the bulk delete took no advisory lock")
         self.assertTrue(product_locks, "the bulk delete locked no product row")
@@ -1155,7 +1155,7 @@ class CatalogueLockOrderTests(ApiTestCase):
         product_locks = [
             index
             for index, sql in enumerate(statements)
-            if "FOR UPDATE" in sql and "products_products" in sql
+            if "FOR NO KEY UPDATE" in sql and "products_products" in sql
         ]
         self.assertTrue(advisory, "bulk_create took no advisory lock")
         self.assertTrue(product_locks, "bulk_create locked no product row")

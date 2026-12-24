@@ -8,6 +8,7 @@ checkout-session window.
 
 from django.core.management.base import BaseCommand
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from products.models import (
@@ -40,11 +41,8 @@ class Command(BaseCommand):
     def _expire_stale(self, now):
         """Flip active+lapsed holds to EXPIRED and land the ledger rows.
 
-        Locks products in ascending-pk order (matching verify_payment, so no
-        lock-order inversion) and re-checks status AND expiry in the
-        conditional UPDATE: a hold re-armed or released concurrently no
-        longer matches, so it is skipped rather than resurrected or
-        double-released.
+        Status and expiry are re-checked by the conditional UPDATE, so a hold
+        re-armed or released since the snapshot is skipped.
         """
         stale = list(
             StockReservation.objects.filter(
@@ -60,33 +58,43 @@ class Command(BaseCommand):
             key = (row["product_id"], row["variant_id"])
             by_sale_unit.setdefault(key, []).append(row)
 
+        product_ids = {row["product_id"] for row in stale}
+        named_ids = {variant_id for _, variant_id in by_sale_unit if variant_id}
+        unnamed_product_ids = {
+            product_id for product_id, variant_id in by_sale_unit if not variant_id
+        }
+
         released = 0
         with transaction.atomic():
+            # Every product, then every variant, ascending: the lock order.
+            products = {
+                product.pk: product
+                for product in Product.objects.select_for_update(no_key=True)
+                .filter(pk__in=product_ids)
+                .order_by("id")
+            }
+            variants = {}
+            active = {}
+            for variant in (
+                ProductVariant.objects.select_for_update(no_key=True)
+                .filter(
+                    Q(pk__in=named_ids) | Q(product_id__in=unnamed_product_ids),
+                    product_id__in=product_ids,
+                )
+                .order_by("id")
+            ):
+                variants[(variant.product_id, variant.pk)] = variant
+                if variant.is_active:
+                    active.setdefault(variant.product_id, []).append(variant)
+
             for product_id, variant_id in sorted(
                 by_sale_unit, key=lambda key: (key[0], key[1] or 0)
             ):
                 rows = by_sale_unit[(product_id, variant_id)]
-                product = Product.objects.select_for_update().get(pk=product_id)
-                variant = None
-                if variant_id is not None:
-                    variant = (
-                        ProductVariant.objects.select_for_update()
-                        .filter(pk=variant_id, product_id=product_id)
-                        .first()
-                    )
-                else:
-                    # task: PR174-delta2
-                    # A NULL hold belongs to the sole ACTIVE variant (inventory's
-                    # rule); lock rows ascending to keep the product -> variant
-                    # order the sale writer takes, and attribute the release to it.
-                    variant_rows = list(
-                        ProductVariant.objects.select_for_update()
-                        .filter(product_id=product_id)
-                        .order_by("id")
-                    )
-                    active = [row for row in variant_rows if row.is_active]
-                    if len(active) == 1:
-                        variant = active[0]
+                variant = variants.get((product_id, variant_id))
+                # A NULL hold belongs to the sole ACTIVE variant.
+                if variant_id is None and len(active.get(product_id, [])) == 1:
+                    variant = active[product_id][0]
                 flipped = StockReservation.objects.filter(
                     pk__in=[row["id"] for row in rows],
                     status=StockReservation.Status.ACTIVE,
@@ -94,7 +102,7 @@ class Command(BaseCommand):
                 ).update(status=StockReservation.Status.EXPIRED)
                 released += flipped
                 if flipped:
-                    self._record_release(product, variant, rows)
+                    self._record_release(products[product_id], variant, rows)
         return released
 
     @staticmethod

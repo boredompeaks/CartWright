@@ -222,18 +222,22 @@ def lock_product_rows(lines):
     order"): product rows before shipping rows. Checkout calls this before it
     prices delivery, so a checkout never waits for a shipping row while
     holding a product the way a capture (which locks products first) can.
-    Returns ``(products_by_id, variants_by_product_id)``.
+    NO KEY UPDATE rather than FOR UPDATE: writers still serialize against
+    each other and against products' FOR UPDATE writers, while the deferred
+    FK checks at COMMIT take KEY SHARE on these rows and would wait out
+    their lock_timeout behind a plain FOR UPDATE. Returns
+    ``(products_by_id, variants_by_product_id)``.
     """
     product_ids = {line.product_id for line in lines}
     locked_products = {
         product.id: product
-        for product in Product.objects.select_for_update()
+        for product in Product.objects.select_for_update(no_key=True)
         .filter(id__in=product_ids)
         .order_by("id")
     }
     variants_by_product: dict[int, list[ProductVariant]] = {}
     for variant in (
-        ProductVariant.objects.select_for_update()
+        ProductVariant.objects.select_for_update(no_key=True)
         .filter(product_id__in=product_ids)
         .order_by("id")
     ):

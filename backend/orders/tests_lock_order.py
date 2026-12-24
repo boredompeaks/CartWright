@@ -385,17 +385,19 @@ class LockOrderDeadlockTests(TransactionTestCase):
             )
         self.assertEqual(response.status_code, 201, response.data)
 
-        def first_lock(fragment):
+        def first_lock(fragment, mode):
             return next(
                 index
                 for index, sql in enumerate(statements)
-                if fragment in sql and "FOR UPDATE" in sql
+                if fragment in sql and mode in sql
             )
 
-        product_lock = first_lock('FROM "products_products"')
-        coupon_lock = first_lock('FROM "orders_coupon"')
-        shipping_lock = first_lock('FROM "shipping_shippingrate"')
-        self.assertLess(product_lock, coupon_lock, "stock before coupon")
+        product_lock = first_lock('FROM "products_products"', "FOR NO KEY UPDATE")
+        variant_lock = first_lock('FROM "products_productvariant"', "FOR NO KEY UPDATE")
+        coupon_lock = first_lock('FROM "orders_coupon"', "FOR UPDATE")
+        shipping_lock = first_lock('FROM "shipping_shippingrate"', "FOR UPDATE")
+        self.assertLess(product_lock, variant_lock, "products before variants")
+        self.assertLess(variant_lock, coupon_lock, "stock before coupon")
         self.assertLess(coupon_lock, shipping_lock, "coupon before shipping")
 
     def test_shipping_quote_locks_only_the_rate_row(self):
