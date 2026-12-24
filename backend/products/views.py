@@ -129,11 +129,10 @@ def _apply_search(queryset, search):
         Q(category__substring=search),
     ]
     sku_match = [Q(sku__substring=search)]
-    if _is_postgres() and _fuzzy_can_add_matches(search):
+    fuzzy = _is_postgres() and _fuzzy_can_add_matches(search)
+    if fuzzy:
         product_match += [
             Q(name__trigram_similar=search),
-            # Whole-string similarity misses one mistyped word of a long name.
-            Q(name__trigram_word_similar=search),
             Q(category__trigram_similar=search),
         ]
         sku_match.append(Q(sku__trigram_similar=search))
@@ -147,7 +146,26 @@ def _apply_search(queryset, search):
     first, *rest = [products.filter(match) for match in product_match] + [
         skus.filter(match, is_active=True) for match in sku_match
     ]
+    # Whole-string similarity misses one mistyped word of a long name, but word
+    # similarity also matches other words ("musk"/"Must"): fallback only, decided
+    # before the other filters so they never bring those in.
+    if fuzzy and not _has_match(queryset, product_match, sku_match):
+        return queryset.filter(
+            pk__in=products.filter(name__trigram_word_similar=search)
+        )
     return queryset.filter(pk__in=first.union(*rest))
+
+
+def _has_match(queryset, product_match, sku_match):
+    """One query that stops at the first visible match. UNION ALL with the
+    visibility filter inside each branch: joining the catalogue to the union
+    instead can go quadratic."""
+    visible = queryset.order_by().values("pk")
+    skus = ProductVariant.objects.filter(is_active=True).values("product_id")
+    first, *rest = [visible.filter(match) for match in product_match] + [
+        visible.filter(pk__in=skus.filter(match)) for match in sku_match
+    ]
+    return first.union(*rest, all=True).exists()
 
 
 def _order_by_relevance(queryset, search):

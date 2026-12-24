@@ -103,12 +103,15 @@ class CatalogueQueryShapeTests(ApiTestCase):
         self.assertEqual(len(self._variant_queries(captured)), 1)
         self.assertNotIn("GROUP BY", captured.captured_queries[1]["sql"])
 
-    def test_search_is_a_constant_three_queries_without_a_variant_group_by(self):
+    def test_search_is_a_constant_query_count_without_a_variant_group_by(self):
         captured, _response = self._capture({"search": "catalogue rose"})
-        self.assertEqual(len(captured.captured_queries), 3)
+        # PostgreSQL first checks whether to fall back to the word match.
+        expected = 4 if connection.vendor == "postgresql" else 3
+        self.assertEqual(len(captured.captured_queries), expected)
         # SKU search legitimately probes variants; the MIN/join aggregate that
         # blew the page up must not come back.
-        self.assertNotIn("GROUP BY", captured.captured_queries[1]["sql"])
+        for query in captured.captured_queries:
+            self.assertNotIn("GROUP BY", query["sql"])
 
 
 @tag("products")

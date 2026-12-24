@@ -60,7 +60,9 @@ the status-family label (`validation_error`, `not_authenticated`,
 
 Catalogue search (`GET /api/v1/store/products/?search=`) accepts at most
 100 characters (Unicode code points). A longer term is a 400 with the message
-under `details.search`.
+under `details.search`. On PostgreSQL, names are also matched word by word (so
+one mistyped word of a long name is found) only when the search itself finds no
+product; the other filters do not trigger it.
 A null byte in `search` or `category` is a 400, as is one the database driver
 refuses in a text value elsewhere; one inside a JSON field is not covered. Searches have their own circuit breaker: when it is
 open they answer 503 with `Retry-After` while the rest of the catalogue serves.
