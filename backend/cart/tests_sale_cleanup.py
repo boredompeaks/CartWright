@@ -20,7 +20,7 @@ from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from cart.models import Cart, CartItem, SaleCleanup
+from cart.models import Cart, CartClaim, CartItem, SaleCleanup
 from cart.services import drain_sale_cleanups
 from cart.tests_write_races import _settle, _spawn, paused_at_sql
 from orders.inventory import commit_order_sale
@@ -96,6 +96,22 @@ class SaleCleanupTests(TransactionTestCase):
         )
         self.assertEqual(response.status_code, 201, response.data)
         return Order.objects.get(pk=response.data["id"]), response.data
+
+    def _forget_record(self, order):
+        """Leave ``order`` as one placed before cart claims were recorded."""
+        CartClaim.objects.filter(order=order).delete()
+
+    def _checkout_keeping_lines(self, client, method, **extra):
+        """Check out; a COD order as the previous release left it, lines and all."""
+        if method != "cod":
+            return self._checkout(client, method, **extra)
+        lines = list(CartItem.objects.all())
+        order, body = self._checkout(client, method, **extra)
+        self._forget_record(order)
+        for line in lines:
+            if not CartItem.objects.filter(pk=line.pk).exists():
+                line.save(force_insert=True)
+        return order, body
 
     def _quantities(self, cart, quantity, product=None):
         CartItem.objects.filter(cart=cart, product=product or self.rose).update(
@@ -191,7 +207,7 @@ class SaleCleanupTests(TransactionTestCase):
 
     def _sale(self, method, client):
         """Check out ``client``'s cart; returns the order and what completes it."""
-        order, _ = self._checkout(client, method)
+        order, _ = self._checkout_keeping_lines(client, method)
         complete = self._delivery if method == "cod" else self._webhook
         return order, complete(order)
 
@@ -241,11 +257,16 @@ class SaleCleanupTests(TransactionTestCase):
 
     def test_the_bought_variant_is_taken_before_an_unnamed_line(self):
         _, client, cart = self._shopper((self.rose, self.a, 2))
-        _, capture = self._sale("prepaid", client)
+        order, capture = self._sale("prepaid", client)
+        self._forget_record(order)
         cart.items.all().delete()
         for variant in (None, self.a):
             CartItem.objects.create(
-                cart=cart, product=self.rose, variant=variant, quantity=5
+                cart=cart,
+                product=self.rose,
+                variant=variant,
+                quantity=5,
+                created_at=order.created_at,
             )
 
         self.assertEqual(capture(), (200, "captured"))
@@ -254,12 +275,18 @@ class SaleCleanupTests(TransactionTestCase):
 
     def test_a_sale_waiting_on_a_line_holds_no_later_one(self):
         _, client, cart = self._shopper((self.rose, self.a, 2), (self.oud, self.b, 1))
-        _, capture = self._sale("prepaid", client)
+        order, capture = self._sale("prepaid", client)
+        self._forget_record(order)
         cart.items.all().delete()
         # Stored highest id first, so table order cannot pass for id order.
         high, low = (
             CartItem.objects.create(
-                pk=pk, cart=cart, product=product, variant=variant, quantity=2
+                pk=pk,
+                cart=cart,
+                product=product,
+                variant=variant,
+                quantity=2,
+                created_at=order.created_at,
             )
             for pk, product, variant in (
                 (9002, self.rose, self.a),
@@ -310,6 +337,12 @@ class SaleCleanupTests(TransactionTestCase):
         self.assertEqual(self._lines(cart), [(None, 3)])
 
     def test_guest_verify_of_an_order_the_cart_moved_on_from(self):
+        for recorded in (True, False):
+            with self.subTest(recorded=recorded):
+                self._verify_an_earlier_guest_order(recorded)
+
+    def _verify_an_earlier_guest_order(self, recorded):
+        cache.clear()
         client = APIClient()
         added = client.post(
             CART_URL, {"product_id": self.rose.id, "quantity": 2}, format="json"
@@ -318,6 +351,8 @@ class SaleCleanupTests(TransactionTestCase):
         older, body = self._checkout(client, guest_email="g@example.com")
         self._quantities(cart, 5)
         self._checkout(client, guest_email="g@example.com")
+        if not recorded:
+            self._forget_record(older)
 
         self._verify(client, older, HTTP_X_GUEST_ORDER_TOKEN=body["guest_token"])
 
@@ -365,7 +400,7 @@ class SaleCleanupTests(TransactionTestCase):
     def _merging_shopper(self, method, guest_coupon=None, **extra):
         """An account with a sale pending and a guest browser about to sign in."""
         user, client, cart = self._shopper((self.rose, self.a, 2))
-        order, _ = self._checkout(client, method, **extra)
+        order, _ = self._checkout_keeping_lines(client, method, **extra)
         complete = self._delivery if method == "cod" else self._webhook
         self._quantities(cart, 5)
         guest = APIClient()
@@ -534,7 +569,7 @@ class SaleCleanupTests(TransactionTestCase):
 
     def test_sign_in_keeps_the_link_a_pending_cod_order_needs(self):
         user, client, cart = self._shopper((self.rose, self.a, 2))
-        order, _ = self._checkout(client, "cod")
+        order, _ = self._checkout_keeping_lines(client, "cod")
         guest = APIClient()
         guest.post(CART_URL, {"product_id": self.oud.id}, format="json")
         self._checkout(guest, guest_email="g@example.com")
@@ -552,7 +587,7 @@ class SaleCleanupTests(TransactionTestCase):
             name="Big", sku="SALE-BIG", price=Decimal("10.00"), stock=10
         )
         _, client, cart = self._shopper((self.rose, self.a, 2))
-        order, _ = self._checkout(client, "cod")
+        order, _ = self._checkout_keeping_lines(client, "cod")
         CartItem.objects.create(cart=cart, product=self.rose, variant=sibling)
         collect = self._delivery(order)
         before = self._stock(self.a)

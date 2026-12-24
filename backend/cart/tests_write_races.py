@@ -549,7 +549,13 @@ class CartWriteRaceTests(TransactionTestCase):
         with paused_at_sql('FROM "cart_cart" .*FOR UPDATE', name="add") as lookup_gate:
             adder = _spawn("add", add, outcome, pids)
             self.assertTrue(lookup_gate[0].wait(timeout=20), outcome)
-            CartItem.objects.create(cart=cart, product=self.product, quantity=2)
+            # The order has no cart record, so only a line that old is taken.
+            CartItem.objects.create(
+                cart=cart,
+                product=self.product,
+                quantity=2,
+                created_at=Order.objects.get().created_at,
+            )
             with paused_at_sql('DELETE FROM "cart_cartitem"', after=True) as gate:
                 reached, release = gate
                 sweeper = _spawn("first", sweep, outcome)

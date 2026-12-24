@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from django.contrib import admin
 from django.contrib.auth.models import User
 from django.db import connection, transaction
-from django.test import RequestFactory, TransactionTestCase, tag
+from django.test import RequestFactory, TransactionTestCase, override_settings, tag
 
 from cart.models import Cart, CartItem
 from cart.services import merge_session_cart_into_user_cart
@@ -17,6 +17,8 @@ from products.serializers import _ProductWriteSerializer
 
 
 @tag("cart")
+# Long enough to outwait the parked writer: these pin the lock order itself.
+@override_settings(CART_LOCK_WAIT_MS=900)
 @unittest.skipUnless(connection.vendor == "postgresql", "real row locks")
 class MergeLockTests(TransactionTestCase):
     def setUp(self):
@@ -46,9 +48,8 @@ class MergeLockTests(TransactionTestCase):
                 )
 
     def _sign_in(self):
-        merge_session_cart_into_user_cart(
-            SimpleNamespace(session=SimpleNamespace(session_key="guest")), self.user
-        )
+        session = SimpleNamespace(session_key="guest", cycle_key=self.fail)
+        merge_session_cart_into_user_cart(SimpleNamespace(session=session), self.user)
 
     def _during(self, writer, pattern, after=False):
         """Sign in while ``writer`` is parked at ``pattern``."""
@@ -68,6 +69,32 @@ class MergeLockTests(TransactionTestCase):
             (line.variant.name, line.quantity)
             for line in CartItem.objects.select_related("variant")
         )
+
+    def test_products_are_locked_lowest_first(self):
+        other = Product.objects.create(
+            name="Oud",
+            description="d",
+            price=Decimal("10.00"),
+            size=50,
+            stock=30,
+            category="Floral",
+        )
+        self._carts((0,))
+        # The higher product's line is read first, so line order is not id order.
+        source = Cart.objects.get(session_id="guest")
+        CartItem.objects.filter(cart=source).delete()
+        for product in (other, self.product):
+            CartItem.objects.create(cart=source, product=product)
+        outcome, pids = {}, []
+
+        with override_settings(CART_LOCK_WAIT_MS=20000), transaction.atomic():
+            Product.objects.select_for_update().get(pk=self.product.pk)
+            merge = _spawn("merge", self._sign_in, outcome, pids)
+            _settle(merge, pids)
+            Product.objects.select_for_update(nowait=True).get(pk=other.pk)
+        merge.join(timeout=30)
+
+        self.assertEqual(outcome, {"merge": None})
 
     def test_admin_product_delete(self):
         self._carts((0, 1), (0,))
