@@ -3,7 +3,8 @@
 # line, so both entrypoints validate identically before gunicorn binds.
 # task: PR285-devin - 0 workers binds without ever serving and 0 threads
 # fail worker boot, so non-positive GUNICORN_WORKERS/GUNICORN_THREADS are
-# refused here. Unset or empty keeps the documented defaults (2 x 4).
+# refused here. Unset or empty sizes from the connection budget
+# (common/connection_budget.py), 2 x 4 if that cannot run.
 # PR285-devin-delta1: parse with Python int() semantics (the parser
 # gunicorn itself uses) so previously accepted forms - surrounding
 # whitespace, an optional sign, underscores between digits - keep working
@@ -11,13 +12,14 @@
 # values are refused, by setting name.
 set -eu
 
-workers=${GUNICORN_WORKERS:-2}
-threads=${GUNICORN_THREADS:-4}
-
 command -v python3 >/dev/null 2>&1 || {
     echo "ERROR: python3 is required to validate GUNICORN_WORKERS/GUNICORN_THREADS" >&2
     exit 1
 }
+
+auto=$(python3 -m common.connection_budget) || auto="2 4"
+workers=${GUNICORN_WORKERS:-${auto% *}}
+threads=${GUNICORN_THREADS:-${auto#* }}
 
 positive_int() {
     normalized=$(python3 -c '
@@ -36,6 +38,8 @@ print(value)
 
 workers=$(positive_int GUNICORN_WORKERS "$workers")
 threads=$(positive_int GUNICORN_THREADS "$threads")
+# Settings read these (admission caps follow the thread count).
+export GUNICORN_WORKERS="$workers" GUNICORN_THREADS="$threads"
 
 # Crash-stop bounds, not a request deadline: liveness kill, bounded
 # shutdown, and jittered request-count recycling to shed slow leaks.

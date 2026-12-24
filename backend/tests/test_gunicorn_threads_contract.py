@@ -11,8 +11,9 @@ BACKEND_DIR = REPO_ROOT / "backend"
 SCRIPT_PATH = BACKEND_DIR / "scripts/gunicorn-web.sh"
 SCRIPT_REF = "scripts/gunicorn-web.sh"
 
-# Issue #64: workers/threads are env-tunable (no rebuild/redeploy of code);
-# the committed defaults are 2 workers x 4 threads = 8 slots: two Python
+# Issue #64: workers/threads are env-tunable (no rebuild/redeploy of code).
+# Unset they come from common/connection_budget.py; with no database to ask it
+# is 2 workers x 4 threads = 8 slots: two Python
 # processes for a 2-vCPU box (more workers than cores mostly buys context
 # switching) with four threads each to hide DB round trips. Each web
 # thread can hold one pooled DB connection (DB_CONN_MAX_AGE=60 default), so
@@ -26,8 +27,9 @@ SCRIPT_REF = "scripts/gunicorn-web.sh"
 # (0 workers would listen without serving; 0 threads fail worker boot).
 # PR285-devin-delta1: the script parses counts with Python int() semantics
 # and normalizes them, so accepted forms (+2, " 2", 1_0) keep working.
-WORKERS = "${GUNICORN_WORKERS:-2}"
-THREADS = "${GUNICORN_THREADS:-4}"
+WORKERS = "${GUNICORN_WORKERS:-${auto% *}}"
+THREADS = "${GUNICORN_THREADS:-${auto#* }}"
+FALLBACK = 'auto="2 4"'
 WORKER_CLASS = "gthread"
 WORKERS_FRAGMENT = '--workers "$workers"'
 THREADS_FRAGMENT = '--threads "$threads"'
@@ -83,7 +85,7 @@ class GunicornThreadsContractTests(SimpleTestCase):
             env = {
                 key: value
                 for key, value in os.environ.items()
-                if key not in ("GUNICORN_WORKERS", "GUNICORN_THREADS")
+                if key not in ("GUNICORN_WORKERS", "GUNICORN_THREADS", "DATABASE_URL")
             }
             env["PATH"] = stub_dir + os.pathsep + env.get("PATH", "")
             env["PORT"] = "18099"
@@ -119,6 +121,7 @@ class GunicornThreadsContractTests(SimpleTestCase):
         # Literal config lines, hand-written (deployment-contract style).
         self.assertIn(f"workers={WORKERS}", script)
         self.assertIn(f"threads={THREADS}", script)
+        self.assertIn(FALLBACK, script)
         self.assertIn(WORKERS_FRAGMENT, script)
         self.assertIn(THREADS_FRAGMENT, script)
         self.assertIn("--worker-class gthread", script)
@@ -140,10 +143,8 @@ class GunicornThreadsContractTests(SimpleTestCase):
                 self.assertEqual(argv[argv.index(flag) + 1], value)
 
     def test_committed_defaults_fit_the_db_connection_budget(self):
-        # The literals above carry the defaults; parse them out of the pin
-        # constants themselves so a changed default cannot pass silently.
-        workers = int(WORKERS.rsplit(":-", 1)[1].rstrip("}"))
-        threads = int(THREADS.rsplit(":-", 1)[1].rstrip("}"))
+        # Parsed from the pinned literal so a changed fallback cannot pass.
+        workers, threads = map(int, FALLBACK.split('"')[1].split())
         self.assertEqual(workers, DEFAULT_WORKERS)
         self.assertEqual(threads, DEFAULT_THREADS)
         web_connections = workers * threads

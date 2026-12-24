@@ -1,0 +1,192 @@
+"""Web and Celery concurrency, sized from PostgreSQL's limits and the machine.
+
+Each web thread and Celery child holds at most one connection. The web script
+runs this module before gunicorn starts; the Celery worker calls it at boot.
+"""
+
+import logging
+import os
+import sys
+from dataclasses import dataclass
+from functools import lru_cache
+
+from common.capacity import detect_cpu_cores, detect_memory_mb
+
+logger = logging.getLogger(__name__)
+
+APP_NAME = "cartwright"  # PGAPPNAME: tells our sessions from everyone else's.
+
+WEB_THREADS = 4
+WEB_WORKERS_MAX = 16
+CELERY_MAX = 8
+WEB_WORKER_MB = 200
+CELERY_CHILD_MB = 150
+# Used when the database cannot be asked.
+DEFAULT_WEB_WORKERS = 2
+DEFAULT_CELERY = 2
+CONNECT_TIMEOUT_SECONDS = 3
+
+# Free slots are the tightest of the server, role and database limits, each less
+# the sessions that are not ours.
+_QUERY = """
+WITH others AS (
+    SELECT usename, datname FROM pg_stat_activity
+    WHERE usesysid IS NOT NULL
+      AND coalesce(backend_type, 'client backend') = 'client backend'
+      AND pid <> pg_backend_pid()
+      AND NOT (datname = current_database() AND application_name = %(app)s)
+)
+SELECT
+    current_setting('max_connections')::int
+      - current_setting('superuser_reserved_connections')::int
+      - coalesce(current_setting('reserved_connections', true)::int, 0)
+      - (SELECT count(*) FROM others),
+    (SELECT CASE WHEN rolconnlimit >= 0 THEN rolconnlimit
+        - (SELECT count(*) FROM others WHERE usename = current_user) END
+     FROM pg_roles WHERE rolname = current_user),
+    (SELECT CASE WHEN datconnlimit >= 0 THEN datconnlimit
+        - (SELECT count(*) FROM others WHERE datname = current_database()) END
+     FROM pg_database WHERE datname = current_database())
+"""
+
+
+@dataclass(frozen=True)
+class Budget:
+    web_workers: int
+    web_threads: int
+    celery_concurrency: int
+    # Slots free for this application; None when the database was not reachable.
+    available: int | None = None
+    # Share of ``available`` one release may hold (web plus Celery).
+    per_release: int | None = None
+
+    @property
+    def connections(self):
+        return self.web_workers * self.web_threads + self.celery_concurrency
+
+    @property
+    def fits(self):
+        return self.per_release is None or self.connections <= self.per_release
+
+    def describe(self):
+        database = (
+            "database unreachable, safe defaults"
+            if self.available is None
+            else f"{self.available} slots free, {self.per_release} per release"
+        )
+        return (
+            f"connection budget: web {self.web_workers}x{self.web_threads}, "
+            f"celery {self.celery_concurrency}, {self.connections} connections "
+            f"({database})"
+        )
+
+
+def _override(env, name):
+    try:
+        value = int(env.get(name, ""))
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def plan(available, cores, memory_mb, env):
+    """Size one release. Web is served first; Celery gets at most a quarter."""
+    workers = _override(env, "GUNICORN_WORKERS")
+    threads = _override(env, "GUNICORN_THREADS")
+    celery = _override(env, "CELERY_WORKER_CONCURRENCY")
+    if available is None:
+        return Budget(
+            workers or DEFAULT_WEB_WORKERS,
+            threads or WEB_THREADS,
+            celery or DEFAULT_CELERY,
+        )
+    # Spare for admin, cron, migrate and dumps; the rest is halved so a release
+    # can start while the previous one still holds its connections.
+    spare = max(5, available // 10)
+    per_release = max(0, (available - spare) // 2)
+    # Each tier may plan on half the memory.
+    half_mb = memory_mb // 2 if memory_mb else WEB_WORKER_MB * 2
+    if celery is None:
+        celery = max(
+            1,
+            min(
+                max(2, cores),
+                CELERY_MAX,
+                half_mb // CELERY_CHILD_MB,
+                per_release // 4,
+            ),
+        )
+    web_share = per_release - celery
+    if threads is None:
+        threads = max(2, min(WEB_THREADS, web_share))
+    if workers is None:
+        workers = max(
+            1,
+            min(
+                max(2, cores),
+                WEB_WORKERS_MAX,
+                half_mb // WEB_WORKER_MB,
+                web_share // threads,
+            ),
+        )
+    return Budget(workers, threads, celery, available, per_release)
+
+
+def read_available(url):
+    """Free connection slots for the app, or None if the database will not say."""
+    if not url or not url.startswith(("postgres://", "postgresql://")):
+        return None
+    try:
+        import psycopg  # optional here: the web script must survive without it
+
+        with psycopg.connect(url, connect_timeout=CONNECT_TIMEOUT_SECONDS) as conn:
+            row = conn.execute(_QUERY, {"app": APP_NAME}).fetchone()
+        assert row is not None  # a SELECT with no FROM returns one row
+        return max(0, min(value for value in row if value is not None))
+    except Exception as exc:  # never fail a boot over sizing
+        # The class only: a connection error message can carry the URL.
+        logger.warning("connection budget: cannot read limits (%s)", type(exc).__name__)
+        return None
+
+
+def compute_budget(env=None):
+    env = os.environ if env is None else env
+    budget = plan(
+        read_available(env.get("DATABASE_URL")),
+        detect_cpu_cores(),
+        detect_memory_mb(),
+        env,
+    )
+    if not budget.fits:
+        logger.error(
+            "connection budget does not fit: %s connections needed, %s available "
+            "per release. Raise max_connections or the role/database limit.",
+            budget.connections,
+            budget.per_release,
+        )
+    return budget
+
+
+@lru_cache(maxsize=1)
+def current_budget():
+    """This process's budget, computed once and logged."""
+    budget = compute_budget()
+    logger.info(budget.describe())
+    return budget
+
+
+def main():
+    """Print ``workers threads`` for scripts/gunicorn-web.sh."""
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+    except ImportError:
+        pass
+    budget = current_budget()
+    print(budget.web_workers, budget.web_threads)
+
+
+if __name__ == "__main__":
+    main()
