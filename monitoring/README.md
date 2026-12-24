@@ -64,9 +64,9 @@ container CPU/MEM/OOM/restarts, Postgres, Redis, probe status, Netdata-up)
 are provisioned from `monitoring/grafana/` -- nothing that matters lives
 only in Grafana's DB. Alertmanager (`full` only, 64MB) routes `severity=
 critical` alerts (OOM kills, disk >=85/95%, target/probe down) to the
-env-driven `ALERTMANAGER_WEBHOOK_URL`; the receiver must be reachable from
-the internal monitoring network (an internet webhook needs a deliberate
-egress move for that one service -- documented, not silent).
+env-driven `ALERTMANAGER_WEBHOOK_URL`, which may be an internet address:
+Alertmanager alone joins the `alert-egress` network for it. Until that URL is
+set, alerts fire but reach nobody.
 
 ## Uptime Kuma monitors (click-ops checklist -- Kuma has no file config)
 
@@ -138,6 +138,9 @@ roll forward onto a mutable tag to "fix" it.
   exceptions via the app segment: Prometheus (scrapes the app's `:9808`), Netdata (notifications/cloud if enabled --
   disabled in shipped conf), Kuma (notification providers, public monitors),
   blackbox (public storefront/SMTP probes), exporters (app reachability).
+  Alertmanager reaches its webhook through `alert-egress`. Grafana joins
+  `grafana-access` so its loopback port works; that network has no internet
+  egress.
 - Straitjacket per service: read-only rootfs + tmpfs where writable,
   `cap_drop: ALL` (only Netdata `SYS_PTRACE` for process accounting,
   cadvisor `SYS_ADMIN` for cgroupfs walks, and Kuma `CHOWN`/`SETUID`/

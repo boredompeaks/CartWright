@@ -1896,6 +1896,30 @@ class MonitoringOverlayContractTests(SimpleTestCase):
         )
         self.assertFalse(self.services["prometheus"].get("ports"))
 
+    def test_dashboard_port_opens_and_alerts_can_leave(self):
+        networks = self.doc["networks"]
+        for name, service in self.services.items():
+            if service.get("ports"):
+                with self.subTest(service=name):
+                    self.assertTrue(
+                        any(
+                            not (networks[net] or {}).get("internal")
+                            for net in service["networks"]
+                        )
+                    )
+        members = {
+            net: [n for n, s in self.services.items() if net in s["networks"]]
+            for net in ("grafana-access", "alert-egress")
+        }
+        self.assertEqual(
+            members,
+            {"grafana-access": ["grafana"], "alert-egress": ["alertmanager"]},
+        )
+        self.assertEqual(
+            networks["grafana-access"]["driver_opts"],
+            {"com.docker.network.bridge.enable_ip_masquerade": "false"},
+        )
+
     def test_the_metrics_listeners_are_reachable_only_inside_compose(self):
         for compose in ("docker-compose.yml", "compose.uat.yml"):
             services = yaml.safe_load(read(compose))["services"]

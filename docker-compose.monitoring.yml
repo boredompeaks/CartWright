@@ -163,7 +163,8 @@ services:
         limits: {memory: 256m, cpus: "0.25", pids: "128"}
     memswap_limit: 256m
     tmpfs: ["/tmp:size=64m", "/var/log/grafana:size=32m"]
-    networks: [monitoring]
+    # Docker publishes no port from an internal-only network.
+    networks: [monitoring, grafana-access]
     depends_on:
       prometheus: {condition: service_healthy}
     environment:
@@ -186,9 +187,7 @@ services:
       - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
 
   # Routes criticals (OOM/disk/target-down) to an env-driven webhook.
-  # Monitoring network only: the receiver must be reachable from here
-  # (e.g. a webhook listener on the monitoring/app segment). An internet
-  # webhook needs a deliberate egress move -- see README.
+  # Its own egress network lets it reach an internet webhook.
   alertmanager:
     <<: *base
     image: prom/alertmanager:v0.27.0@sha256:e13b6ed5cb929eeaee733479dce55e10eb3bc2e9c4586c705a4e8da41e5eacf5
@@ -199,7 +198,7 @@ services:
         limits: {memory: 64m, cpus: "0.10", pids: "64"}
     memswap_limit: 64m
     tmpfs: ["/tmp:size=64m"]
-    networks: [monitoring]
+    networks: [monitoring, alert-egress]
     environment:
       # Empty = delivery attempts fail loudly in logs, never silently OK.
       ALERTMANAGER_WEBHOOK_URL: ${ALERTMANAGER_WEBHOOK_URL:-}
@@ -353,6 +352,12 @@ networks:
   monitoring:
     # No internet egress from this segment (see per-service exceptions).
     internal: true
+  # Host loopback to Grafana only: no masquerade, so no internet egress.
+  grafana-access:
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+  # Alertmanager only: outbound webhook delivery.
+  alert-egress: {}
   app:
     external: true
     # Matches docker-compose.yml (project cartwright-store -> default net).
