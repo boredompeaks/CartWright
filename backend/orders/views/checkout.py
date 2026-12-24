@@ -76,6 +76,7 @@ from ..state import (
 )
 from ..tax import (
     TaxUnavailable,
+    UnknownRegion,
     assert_order_tax_reconciles,
     quote_order_tax,
     record_tax_snapshot,
@@ -2253,6 +2254,12 @@ def _create_order_atomically(
         # never a silent free shipment.
         return Response(
             {"error": str(exc)},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    except UnknownRegion:
+        message = "Enter a recognised state or union territory."
+        return Response(
+            {"error": message, "state": [message]},
             status=status.HTTP_400_BAD_REQUEST,
         )
     except (

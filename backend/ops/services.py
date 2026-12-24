@@ -95,8 +95,10 @@ def _net_paid_orders(queryset):
         _refunded_total=Coalesce(
             Subquery(processed.values("amounts")[:1]), Decimal("0.00")
         ),
-        _refunded_tax=Coalesce(
-            Subquery(processed.values("taxes")[:1]), Decimal("0.00")
+        # CASE is lazy: an untaxed order never pays for the second subquery.
+        _refunded_tax=Case(
+            When(tax_amount=0, then=Value(Decimal("0.00"))),
+            default=Coalesce(Subquery(processed.values("taxes")[:1]), Decimal("0.00")),
         ),
     ).annotate(
         _gross_payable=F("total_amount"),

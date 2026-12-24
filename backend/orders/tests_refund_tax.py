@@ -15,6 +15,7 @@ from orders import refunds as refunds_module
 from orders.models import (
     Order,
     OrderItem,
+    OrderTaxLine,
     Refund,
     RefundRequest,
     ReturnRequest,
@@ -39,7 +40,7 @@ class TaxedOrderMixin:
 
 
 def add_item(order, product, *, subtotal, tax, quantity=1):
-    return OrderItem.objects.create(
+    item = OrderItem.objects.create(
         order=order,
         product=product,
         product_name=product.name,
@@ -48,6 +49,21 @@ def add_item(order, product, *, subtotal, tax, quantity=1):
         subtotal=Decimal(subtotal),
         tax_amount=Decimal(tax),
     )
+    if item.tax_amount:
+        OrderTaxLine.objects.create(
+            order=order,
+            order_item=item,
+            tax_kind="igst",
+            rate=(item.tax_amount * 100 / item.subtotal).quantize(Decimal("0.001")),
+            taxable_base=item.subtotal,
+            tax_amount=item.tax_amount,
+            currency="INR",
+            inclusive=False,
+            tax_code="standard",
+            policy_code="p",
+            policy_version="1",
+        )
+    return item
 
 
 def taxes(order):
@@ -165,7 +181,7 @@ class RefundTaxPortionTests(TaxedOrderMixin, RefundTestBase):
             requests.append(request)
         refund = Refund(
             order=order,
-            amount=Decimal("100.00"),
+            amount=Decimal("130.00"),
             idempotency_key=_refund_key(requests[1]),
         )
 

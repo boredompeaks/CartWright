@@ -7,6 +7,7 @@ from django.forms.models import BaseInlineFormSet
 from common.admin import RoleAwareModelAdmin
 
 from .models import TaxPolicy, TaxRate
+from .regimes import get_regime, is_registered
 
 TAX_MANAGE = "settings.manage"
 
@@ -41,6 +42,27 @@ class TaxRateFormSet(BaseInlineFormSet):
                         + "; make their targets disjoint (merchandise vs shipping)."
                     )
             seen.append((key, targets))
+        self._refuse_partial_rate()
+
+    def _refuse_partial_rate(self):
+        if not is_registered(self.instance.regime):
+            return
+        regime = get_regime(self.instance.regime)
+        kinds: dict[tuple, set] = {}
+        for form in self.forms:
+            data = form.cleaned_data
+            if not data or data.get("DELETE"):
+                continue
+            for target in data.get("applies_to") or ():
+                key = (data.get("tax_code"), target)
+                kinds.setdefault(key, set()).add(str(data.get("tax_kind")).casefold())
+        for (tax_code, target), present in sorted(kinds.items()):
+            missing = regime.missing_components(present)
+            if missing:
+                raise ValidationError(
+                    f"{tax_code} {target}: add the {', '.join(missing)} component; "
+                    "one half alone charges a partial rate."
+                )
 
 
 class TaxRateInline(admin.TabularInline):
@@ -51,7 +73,6 @@ class TaxRateInline(admin.TabularInline):
         "tax_kind",
         "rate",
         "jurisdiction",
-        "inclusive",
         "applies_to",
         "tax_code",
         "hsn_code",
@@ -83,5 +104,15 @@ class TaxPolicyAdmin(RoleAwareModelAdmin):
 class TaxRateAdmin(RoleAwareModelAdmin):
     capability_map = TAX_CAPABILITY_MAP
     list_display = ("policy", "tax_kind", "rate", "jurisdiction", "tax_code")
-    list_filter = ("policy__regime", "inclusive", "exempt")
+    list_filter = ("policy__regime", "exempt")
     search_fields = ("policy__code", "tax_kind", "tax_code", "hsn_code")
+
+    # Read-only: rates are edited on their policy, where the set is checked whole.
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

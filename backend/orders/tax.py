@@ -1,12 +1,12 @@
 """Order-facing tax seam: lines, quote, frozen snapshot, refund tax."""
 
 from dataclasses import replace
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 
 from django.conf import settings
 from django.db.models import Sum
 
-from common.money import quantize_money
+from common.money import currency_exponent, quantize_money
 from tax.policy import (
     InvalidTaxInput,
     TaxableLine,
@@ -38,6 +38,10 @@ REQUEST_KEY_PREFIX = "refund-request-"
 
 class TaxUnavailable(Exception):
     """Checkout cannot price tax: surfaced as a 400, never a silent zero."""
+
+
+class UnknownRegion(TaxUnavailable):
+    """The destination state is not one the regime knows."""
 
 
 def enabled():
@@ -74,8 +78,11 @@ def resolve_policy(
     regime=None,
 ):
     """Resolve the effective policy for this order (a plain read, pre-lock)."""
+    destination = destination_from(body, regime)
+    if regime is not None and not regime.accepts_region(destination.region):
+        raise UnknownRegion(f"unknown state {destination.region!r}")
     place = resolve_place_of_supply(
-        destination_from(body, regime),
+        destination,
         seller_jurisdiction=settings.TAX_SELLER_JURISDICTION,
         lines=lines,
         customer_tax_id=customer_tax_id,
@@ -123,7 +130,22 @@ def quote_order_tax(*, policy, lines, discount_amount, shipping_amount):
     lines = tuple(lines)
     shares = allocate_discount(lines, discount_amount, currency=policy.currency)
     allocated = tuple(replace(line, discount_share=shares[line.key]) for line in lines)
-    return quote_tax(policy=policy, lines=allocated, shipping_amount=shipping_amount)
+    quote = quote_tax(policy=policy, lines=allocated, shipping_amount=shipping_amount)
+    _refuse_partial_rate(policy, quote)
+    return quote
+
+
+def _refuse_partial_rate(policy, quote):
+    if not policy.regime:
+        return
+    regime = regime_for(policy.regime)
+    kinds: dict[tuple, set] = {}
+    for line in quote.lines:
+        kinds.setdefault((line.line_key, line.is_shipping), set()).add(line.tax_kind)
+    for present in kinds.values():
+        missing = regime.missing_components(present)
+        if missing:
+            raise TaxUnavailable(f"policy {policy.code} lacks " + ", ".join(missing))
 
 
 def record_tax_snapshot(*, order, quote, items_by_key, customer_tax_id=""):
@@ -218,9 +240,9 @@ def refund_tax_share(*, order, lines, prior_by_item=None):
 def refund_tax_portion(order, refund):
     """The tax ``refund`` returns; the caller holds the Order lock.
 
-    The refund that brings the total refunded up to the order total takes all
-    remaining tax. Before that, a refund naming items returns their frozen
-    share and any other returns the rounded cumulative pro-rata share.
+    Named items return their frozen share, other refunds the cumulative pro-rata
+    share; either is held between what this amount can contain and what the
+    amount still unrefunded cannot, so the last refund takes exactly the rest.
     """
     if not order.tax_amount:
         return Decimal("0.00")
@@ -232,8 +254,6 @@ def refund_tax_portion(order, refund):
     prior_amount = others["amount"] or Decimal("0.00")
     prior_tax = others["tax"] or Decimal("0.00")
     left = max(order.tax_amount - prior_tax, Decimal("0.00"))
-    if prior_amount + refund.amount >= order.total_amount:
-        return left
     share = _named_items_tax(order, refund.idempotency_key or "")
     if share is None:
         share = (
@@ -243,7 +263,29 @@ def refund_tax_portion(order, refund):
             )
             - prior_tax
         )
-    return max(min(share, left, refund.amount), Decimal("0.00"))
+    fraction = _max_tax_fraction(order)
+    unrefunded = max(order.total_amount - prior_amount - refund.amount, Decimal("0"))
+    ceiling = min(left, _containable(refund.amount, fraction, order.currency))
+    floor = left - _containable(unrefunded, fraction, order.currency)
+    return max(min(share, ceiling), floor, Decimal("0.00"))
+
+
+def _max_tax_fraction(order):
+    """The largest share of a paid amount that can be tax on this order."""
+    top = (
+        order.tax_lines.filter(tax_amount__gt=0)
+        .values("order_item_id")
+        .annotate(total_rate=Sum("rate"))
+        .order_by("-total_rate")
+        .first()
+    )
+    rate = top["total_rate"] if top else Decimal("0")
+    return max(rate / (100 + rate), order.tax_amount / order.total_amount)
+
+
+def _containable(amount, fraction, currency):
+    quantum = Decimal(1).scaleb(-currency_exponent(currency))
+    return (amount * fraction).quantize(quantum, rounding=ROUND_CEILING)
 
 
 def _named_items_tax(order, key):
@@ -294,6 +336,7 @@ def _named_items_tax(order, key):
 __all__ = [
     "InvalidTaxInput",
     "TaxUnavailable",
+    "UnknownRegion",
     "assert_order_tax_reconciles",
     "destination_from",
     "enabled",

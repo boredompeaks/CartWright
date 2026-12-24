@@ -48,14 +48,12 @@ def _rule(
     rate="9",
     tax_code="standard",
     applies=("merchandise", "shipping"),
-    inclusive=True,
     **overrides,
 ):
     values = {
         "tax_kind": tax_kind,
         "rate": Decimal(rate),
         "jurisdiction": "IN",
-        "inclusive": inclusive,
         "applies_to": list(applies),
         "tax_code": tax_code,
     }
@@ -210,7 +208,7 @@ class InclusiveGstCheckoutTests(TaxTestCase):
 class ExclusiveCheckoutTests(TaxTestCase):
     def test_exclusive_tax_is_added_to_the_total_and_the_gateway_amount(self):
         self.make_policy(
-            rules=[_rule(tax_kind="vat", rate="18", inclusive=False)],
+            rules=[_rule(tax_kind="vat", rate="18")],
             inclusive=False,
         )
         order = self.order()
@@ -222,7 +220,7 @@ class ExclusiveCheckoutTests(TaxTestCase):
     def test_cod_cap_is_judged_on_the_post_tax_total(self):
         with override_settings(COD_MAX_ORDER_TOTAL=Decimal("1100.00")):
             self.make_policy(
-                rules=[_rule(tax_kind="vat", rate="18", inclusive=False)],
+                rules=[_rule(tax_kind="vat", rate="18")],
                 inclusive=False,
             )
             res = self.checkout(payment_method="cod")
@@ -342,7 +340,7 @@ class ReturnTaxTests(TaxTestCase):
 
     def test_a_partial_return_of_an_exclusive_line_adds_its_tax_share(self):
         self.make_policy(
-            rules=[_rule(tax_kind="vat", rate="18", inclusive=False)],
+            rules=[_rule(tax_kind="vat", rate="18")],
             inclusive=False,
         )
         order = self.order()
@@ -360,7 +358,7 @@ class ReturnTaxTests(TaxTestCase):
 
     def test_a_rate_edit_cannot_move_a_return_refund(self):
         policy = self.make_policy(
-            rules=[_rule(tax_kind="vat", rate="18", inclusive=False)],
+            rules=[_rule(tax_kind="vat", rate="18")],
             inclusive=False,
         )
         order = self.order()
@@ -373,7 +371,7 @@ class ReturnTaxTests(TaxTestCase):
 
     def test_a_full_return_sweeps_the_remaining_balance(self):
         self.make_policy(
-            rules=[_rule(tax_kind="vat", rate="18", inclusive=False)],
+            rules=[_rule(tax_kind="vat", rate="18")],
             inclusive=False,
         )
         order = self.order()
@@ -384,7 +382,7 @@ class ReturnTaxTests(TaxTestCase):
 
     def test_refund_allocation_never_re_quotes_tax(self):
         self.make_policy(
-            rules=[_rule(tax_kind="vat", rate="18", inclusive=False)],
+            rules=[_rule(tax_kind="vat", rate="18")],
             inclusive=False,
         )
         order = self.order()
@@ -404,7 +402,7 @@ class ReturnTaxTests(TaxTestCase):
 
     def test_refund_ceiling_is_still_the_captured_total(self):
         self.make_policy(
-            rules=[_rule(tax_kind="vat", rate="18", inclusive=False)],
+            rules=[_rule(tax_kind="vat", rate="18")],
             inclusive=False,
         )
         order = self.order()
@@ -824,7 +822,7 @@ class TaxHelperTests(TaxTestCase):
         from orders.views.refund import refund_request_amount
 
         self.make_policy(
-            rules=[_rule(tax_kind="vat", rate="18", inclusive=False)],
+            rules=[_rule(tax_kind="vat", rate="18")],
             inclusive=False,
         )
         with TAX_ON:
@@ -843,7 +841,7 @@ class TaxHelperTests(TaxTestCase):
 
     def test_refund_tax_share_sums_every_returned_line(self):
         self.make_policy(
-            rules=[_rule(tax_kind="vat", rate="18", inclusive=False)],
+            rules=[_rule(tax_kind="vat", rate="18")],
             inclusive=False,
         )
         with TAX_ON:
@@ -1012,7 +1010,12 @@ class MutationPinOrderTests(TaxTestCase):
         self.product.tax_code = "product-code"
         self.product.hsn_code = "1111"
         self.product.save(update_fields=["tax_code", "hsn_code"])
-        self.make_policy(rules=[_rule(tax_kind="cgst", tax_code="variant-code")])
+        self.make_policy(
+            rules=[
+                _rule(tax_kind=kind, tax_code="variant-code")
+                for kind in ("cgst", "sgst")
+            ]
+        )
         with TAX_ON:
             order = self.order()
         line = order.tax_lines.first()
@@ -1035,7 +1038,10 @@ class MutationPinOrderTests(TaxTestCase):
         self.make_policy(
             regime="IN-GST",
             place="",
-            rules=[_rule(tax_kind="cgst", tax_code="variant-code")],
+            rules=[
+                _rule(tax_kind=kind, tax_code="variant-code")
+                for kind in ("cgst", "sgst")
+            ],
         )
         with override_settings(TAX_REGIME="EU-VAT"):
             with TAX_ON:
@@ -1111,7 +1117,6 @@ class TaxRateTargetScopeTests(TaxTestCase):
             tax_kind="cgst",
             rate=Decimal("9"),
             jurisdiction="IN",
-            inclusive=True,
             applies_to=["merchandise"],
             tax_code="standard",
         )
@@ -1120,13 +1125,19 @@ class TaxRateTargetScopeTests(TaxTestCase):
             tax_kind="cgst",
             rate=Decimal("9"),
             jurisdiction="IN",
-            inclusive=True,
             applies_to=["shipping"],
             tax_code="standard",
         )
+        for target in ("merchandise", "shipping"):
+            TaxRate.objects.create(
+                policy=policy,
+                tax_kind="sgst",
+                rate=Decimal("9"),
+                applies_to=[target],
+            )
         merchandise.full_clean()
         shipping.full_clean()
-        self.assertEqual(policy.rates.count(), 2)
+        self.assertEqual(policy.rates.count(), 4)
         method = ShippingMethod.objects.create(code="flat", name="Flat")
         ShippingRate.objects.create(
             method=method, amount=Decimal("118.00"), region="", postal_code_prefix=""
@@ -1145,7 +1156,6 @@ class TaxRateTargetScopeTests(TaxTestCase):
             tax_kind="cgst",
             rate=Decimal("5"),
             jurisdiction="IN",
-            inclusive=True,
             applies_to=["merchandise"],
             tax_code="standard",
         )
@@ -1159,7 +1169,6 @@ class TaxRateTargetScopeTests(TaxTestCase):
             tax_kind="cgst",
             rate=Decimal("5"),
             jurisdiction="IN",
-            inclusive=True,
             applies_to=["merchandise"],
             tax_code="standard",
             hsn_code="33",
@@ -1200,7 +1209,7 @@ class FinalGatePinTests(TaxTestCase):
         from orders.views.refund import refund_request_amount
 
         self.make_policy(
-            rules=[_rule(tax_kind="vat", rate="18", inclusive=False)],
+            rules=[_rule(tax_kind="vat", rate="18")],
             inclusive=False,
         )
         with TAX_ON:
@@ -1337,7 +1346,6 @@ class OverlapRefusalTests(TaxTestCase):
             tax_kind="cgst",
             rate=Decimal("5"),
             jurisdiction="IN",
-            inclusive=True,
             applies_to=["merchandise"],
             tax_code="standard",
         )
@@ -1354,7 +1362,6 @@ class OverlapRefusalTests(TaxTestCase):
                 tax_kind="cgst",
                 rate=Decimal(rate),
                 jurisdiction="IN",
-                inclusive=True,
                 applies_to=["merchandise"],
                 tax_code="standard",
                 hsn_code="3304",
@@ -1380,7 +1387,6 @@ class OverlapRefusalTests(TaxTestCase):
                 "tax_kind",
                 "rate",
                 "jurisdiction",
-                "inclusive",
                 "applies_to",
                 "tax_code",
                 "hsn_code",
@@ -1399,7 +1405,7 @@ class OverlapRefusalTests(TaxTestCase):
         for index in range(2):
             data.update(
                 {
-                    f"rates-{index}-tax_kind": "cgst",
+                    f"rates-{index}-tax_kind": "igst",
                     f"rates-{index}-rate": "9.00",
                     f"rates-{index}-jurisdiction": "IN",
                     f"rates-{index}-tax_code": "standard",
@@ -1434,7 +1440,7 @@ class OverlapRefusalTests(TaxTestCase):
         formset = factory(data, instance=policy)
         self.assertTrue(formset.is_valid(), formset.errors)
         data["rates-2-tax_code"] = "standard"
-        data["rates-2-tax_kind"] = "sgst"
+        data["rates-2-tax_kind"] = "cess"
         formset = factory(data, instance=policy)
         self.assertTrue(formset.is_valid(), formset.errors)
 
@@ -1708,17 +1714,30 @@ class RepeatedRefundRequestTaxTests(TaxTestCase):
             city="c",
             state="s",
             pincode="1",
-            total_amount=Decimal("1000.00"),
+            total_amount=Decimal("5000.00"),
             tax_amount=Decimal("90.00"),
         )
         item = OrderItem.objects.create(
             order=order,
             product=self.product,
             product_name=self.product.name,
-            price=Decimal("100.00"),
+            price=Decimal("500.00"),
             quantity=1,
-            subtotal=Decimal("100.00"),
+            subtotal=Decimal("500.00"),
             tax_amount=Decimal("90.00"),
+        )
+        OrderTaxLine.objects.create(
+            order=order,
+            order_item=item,
+            tax_kind="igst",
+            rate=Decimal("18"),
+            taxable_base=Decimal("500.00"),
+            tax_amount=Decimal("90.00"),
+            currency="INR",
+            inclusive=False,
+            tax_code="standard",
+            policy_code="p",
+            policy_version="1",
         )
         first = RefundRequest.objects.create(
             order=order, reason="r", items=[item.pk], status="approved"
@@ -1727,7 +1746,7 @@ class RepeatedRefundRequestTaxTests(TaxTestCase):
         for request, expected in ((first, "90.00"), (second, "0.00")):
             refund = Refund(
                 order=order,
-                amount=Decimal("100.00"),
+                amount=Decimal("590.00"),
                 idempotency_key=f"refund-request-{request.pk}",
             )
             self.assertEqual(refund_tax_portion(order, refund), Decimal(expected))

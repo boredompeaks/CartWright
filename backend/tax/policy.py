@@ -4,9 +4,7 @@ One order, one currency, no conversion. Within a tax kind the line amounts sum t
 the rounded kind total.
 """
 
-import re
 from dataclasses import dataclass, field
-from datetime import date
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 
 from common.money import currency_exponent, quantize_money
@@ -313,12 +311,6 @@ def _line_rules(policy, line):
     return _most_specific(matches)
 
 
-def _version_key(version):
-    """Order versions by their numbers, so "10" follows "9"."""
-    parts = re.split(r"(\d+)", str(version))
-    return [(int(part), "") if part.isdigit() else (-1, part) for part in parts]
-
-
 def select_policy(*, place_of_supply, currency, as_of, rates):
     """Choose by most specific place, then latest start, then highest version."""
     candidates = []
@@ -340,29 +332,27 @@ def select_policy(*, place_of_supply, currency, as_of, rates):
             f"effective {as_of}"
         )
 
-    def rank(row):
-        return (
-            len(_normalise_jurisdiction(getattr(row, "place_of_supply", ""))),
-            getattr(row, "effective_from", None) or date.min,
-            _version_key(getattr(row, "version", "")),
-        )
+    def specificity(row):
+        return len(_normalise_jurisdiction(getattr(row, "place_of_supply", "")))
 
-    best = max(rank(row) for row in candidates)
-    winners = [row for row in candidates if rank(row) == best]
+    best = max(specificity(row) for row in candidates)
+    winners = [row for row in candidates if specificity(row) == best]
     if len(winners) != 1:
-        # Two policies tied at the top means checkout would charge whichever
-        # the database happened to return first: refuse instead.
-        names = sorted({f"{row.code}/{row.version}" for row in winners})
+        # Choosing by date or version would silently pick a rate: refuse.
+        names = sorted(f"{row.code}/{getattr(row, 'version', '')}" for row in winners)
         raise TaxRateUnavailable(
             f"ambiguous tax policy for {place_of_supply or 'unknown'} in "
-            f"{currency} effective {as_of}: " + ", ".join(names)
+            f"{currency} effective {as_of} (overlapping): " + ", ".join(names)
         )
     return build_policy(winners[0])
 
 
 def build_policy(row):
     """Turn one loaded policy row (+ its rule rows) into the pure value."""
-    rules = tuple(_build_rule(rule) for rule in getattr(row, "rules", ()))
+    rules = tuple(
+        _build_rule(rule, inclusive=bool(row.inclusive))
+        for rule in getattr(row, "rules", ())
+    )
     return TaxPolicy(
         code=row.code,
         version=str(row.version),
@@ -385,12 +375,12 @@ def build_policy(row):
     )
 
 
-def _build_rule(rule):
+def _build_rule(rule, *, inclusive):
     return TaxRule(
         tax_kind=rule.tax_kind,
         rate=Decimal(rule.rate),
         jurisdiction=rule.jurisdiction,
-        inclusive=bool(rule.inclusive),
+        inclusive=inclusive,
         applies_to=frozenset(rule.applies_to),
         tax_code=rule.tax_code,
         reverse_charge=bool(rule.reverse_charge),
@@ -553,6 +543,7 @@ def quote_tax(*, policy, lines, shipping_amount):
         base = (
             line.gross - line.discount_share
             if policy.discount_basis == "before_tax"
+            or line.discount_share == line.gross
             else line.gross
         )
         for rule, exact, reverse, taxable in _exact_components(

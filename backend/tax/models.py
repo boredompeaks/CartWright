@@ -110,6 +110,30 @@ class TaxPolicy(models.Model):
                     )
                 }
             )
+        self._refuse_overlap()
+
+    def _refuse_overlap(self):
+        if self.effective_from is None:
+            return
+        others = TaxPolicy.objects.filter(
+            currency__iexact=self.currency,
+            place_of_supply__iexact=self.place_of_supply.strip(),
+        ).exclude(pk=self.pk)
+        others = others.filter(
+            models.Q(effective_to__isnull=True)
+            | models.Q(effective_to__gte=self.effective_from)
+        )
+        if self.effective_to is not None:
+            others = others.filter(effective_from__lte=self.effective_to)
+        other = others.first()
+        if other:
+            raise ValidationError(
+                {
+                    "effective_from": (
+                        f"overlaps {other}; end that policy before this one starts"
+                    )
+                }
+            )
 
 
 class TaxRate(models.Model):
@@ -130,7 +154,6 @@ class TaxRate(models.Model):
     rate = models.DecimalField(
         max_digits=6, decimal_places=3, help_text="Percent, e.g. 9.000 or 19.000."
     )
-    inclusive = models.BooleanField(default=True)
     applies_to = models.JSONField(
         default=list,
         help_text='List containing "merchandise" and/or "shipping".',

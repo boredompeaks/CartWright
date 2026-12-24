@@ -179,7 +179,6 @@ class Migration(migrations.Migration):
                         max_digits=6,
                     ),
                 ),
-                ("inclusive", models.BooleanField(default=True)),
                 (
                     "applies_to",
                     models.JSONField(

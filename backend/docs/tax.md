@@ -44,10 +44,10 @@ available per policy (`rounding_mode=half_even`).
   snapshot, using rounded cumulative shares. A completing return sweeps the
   remaining balance. `refundable_remaining` is unchanged.
 - **Refunded tax**: `Refund.tax_amount` is frozen when a refund becomes
-  PROCESSED, whoever settles it. The refund that brings the total refunded up
-  to the order total takes all remaining tax. Before that, a return or a
-  request naming items takes their frozen share, and any other refund the
-  rounded cumulative pro-rata share. Untaxed orders are 0.
+  PROCESSED: a return or request naming items takes their frozen share, any
+  other refund the rounded cumulative pro-rata share; untaxed orders are 0.
+  Either share is held between the most this amount can contain and the tax the
+  unrefunded amount cannot hold, so a full refund returns exactly all the tax.
 - **Held captures**: refund the remaining captured amount; tax is inside it.
   No tax code runs there.
 - **Refund requests**: a request naming items adds their frozen exclusive tax
@@ -56,6 +56,17 @@ available per policy (`rounding_mode=half_even`).
   `tax_amount` on items are additive read-only fields.
 - **Admin**: policy/rate tables editable; the snapshot view-only.
 - **Dashboard/GMV**: see below.
+
+## Configuration refusals
+
+- The policy's `inclusive` flag decides; rate rows have none.
+- IN-GST: `cgst` needs `sgst`/`utgst` on the same tax code and target, and the
+  reverse. The admin refuses to save one half; checkout refuses to charge it.
+- IN-GST: `state` must be a known state or union territory (name or code),
+  else checkout answers 400 on `state`.
+- A fully discounted line has no taxable value: a zero total carries zero tax.
+- `TAX_POLICY_ENABLED` without `TAX_DEFAULT_COUNTRY` and
+  `TAX_SELLER_JURISDICTION` fails `manage.py check` (`tax.E001`).
 
 ## GMV and KPIs
 
@@ -90,9 +101,10 @@ says why. The hook is present and **off by default**
    rows for one component may coexist only with disjoint targets (merchandise
    vs shipping); overlapping rows are refused by validation and fail closed
    in the engine.
-4. The policy itself: most specific `place_of_supply` (state over country),
-   then latest `effective_from`, then highest `version`; an exact tie is
-   refused as ambiguous. A selected policy with no rate rows is refused, never
+4. The policy itself: most specific `place_of_supply` (state over country).
+   Two policies of one place and currency must not overlap in time: saving one
+   is refused, and so is pricing. End the old policy (`effective_to`) before
+   the new one starts; neither date nor `version` picks a winner. A selected policy with no rate rows is refused, never
    silently replaced by a broader policy. Place of supply is the ship-to for
    goods (the customer's registration jurisdiction for B2B services), with GST
    state names normalized to state codes.

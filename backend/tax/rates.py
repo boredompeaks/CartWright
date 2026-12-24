@@ -37,7 +37,6 @@ RULE_VALUE_FIELDS = (
     "tax_kind",
     "rate",
     "jurisdiction",
-    "inclusive",
     "applies_to",
     "tax_code",
     "hsn_code",
@@ -54,7 +53,6 @@ class LoadedRule:
     tax_kind: str
     rate: object
     jurisdiction: str
-    inclusive: bool
     applies_to: tuple
     tax_code: str
     hsn_code: str
@@ -89,7 +87,6 @@ def _loaded_rule(rate):
         tax_kind=rate["rates__tax_kind"],
         rate=rate["rates__rate"],
         jurisdiction=rate["rates__jurisdiction"],
-        inclusive=rate["rates__inclusive"],
         applies_to=tuple(rate["rates__applies_to"] or ()),
         tax_code=rate["rates__tax_code"],
         hsn_code=rate["rates__hsn_code"],

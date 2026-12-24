@@ -664,26 +664,26 @@ class SelectPolicyTests(SimpleTestCase):
         )
         self.assertEqual(policy.version, "state")
 
-    def test_the_latest_effective_version_wins_a_tie(self):
+    def test_a_later_start_does_not_silently_win(self):
         old = self._row(version="old", effective_from=date(2026, 1, 1))
         new = self._row(version="new", effective_from=date(2026, 6, 1))
-        policy = select_policy(
-            place_of_supply="IN-KA",
-            currency="INR",
-            as_of=date(2026, 12, 17),
-            rates=[new, old],
-        )
-        self.assertEqual(policy.version, "new")
-
-    def test_versions_order_by_number_not_by_text(self):
-        for older, newer in (("9", "10"), ("v2", "v10"), ("2026-4-1", "2026-10-1")):
-            policy = select_policy(
-                place_of_supply="IN",
+        with self.assertRaises(TaxRateUnavailable):
+            select_policy(
+                place_of_supply="IN-KA",
                 currency="INR",
                 as_of=date(2026, 12, 17),
-                rates=[self._row(version=newer), self._row(version=older)],
+                rates=[new, old],
             )
-            self.assertEqual(policy.version, newer)
+
+    def test_a_higher_version_does_not_silently_win(self):
+        for older, newer in (("9", "10"), ("v2", "v10"), ("2026-4-1", "2026-10-1")):
+            with self.assertRaises(TaxRateUnavailable):
+                select_policy(
+                    place_of_supply="IN",
+                    currency="INR",
+                    as_of=date(2026, 12, 17),
+                    rates=[self._row(version=newer), self._row(version=older)],
+                )
 
     def test_no_effective_row_refuses(self):
         row = self._row(effective_to=date(2026, 1, 1))
@@ -870,7 +870,6 @@ class RateTableLoaderTests(TestCase):
             "tax_kind": "cgst",
             "rate": Decimal("9"),
             "jurisdiction": "IN",
-            "inclusive": True,
             "applies_to": ["merchandise", "shipping"],
             "tax_code": "standard",
         }
@@ -1175,7 +1174,8 @@ class BuildPolicyMappingTests(SimpleTestCase):
         self.assertEqual(rule.tax_kind, "igst")
         self.assertEqual(rule.rate, Decimal("18"))
         self.assertEqual(rule.jurisdiction, "IN")
-        self.assertFalse(rule.inclusive)
+        # The policy decides; a rate row has no say.
+        self.assertTrue(rule.inclusive)
         self.assertEqual(rule.applies_to, frozenset({"merchandise", "shipping"}))
         self.assertEqual(rule.tax_code, "luxury")
         self.assertTrue(rule.reverse_charge)
@@ -1302,16 +1302,16 @@ class SelectPolicyBoundaryTests(SimpleTestCase):
         )
         self.assertEqual(policy.code, "x")
 
-    def test_the_version_string_breaks_a_full_tie(self):
+    def test_the_version_string_does_not_break_a_tie(self):
         old = self._row(version="2026-01-01")
         new = self._row(version="2026-04-01")
-        policy = select_policy(
-            place_of_supply="IN-KA",
-            currency="INR",
-            as_of=date(2026, 6, 1),
-            rates=[new, old],
-        )
-        self.assertEqual(policy.version, "2026-04-01")
+        with self.assertRaisesMessage(TaxRateUnavailable, "overlapping"):
+            select_policy(
+                place_of_supply="IN-KA",
+                currency="INR",
+                as_of=date(2026, 6, 1),
+                rates=[new, old],
+            )
 
 
 class QuoteBoundaryTests(SimpleTestCase):
@@ -2108,7 +2108,7 @@ class MutationPinTests(SimpleTestCase):
         )
         self.assertEqual(policy.code, "valid")
 
-    def test_select_policy_version_tiebreak_with_a_versionless_row(self):
+    def test_a_versionless_row_still_overlaps(self):
         bare = type(
             "Row",
             (),
@@ -2132,14 +2132,13 @@ class MutationPinTests(SimpleTestCase):
                 "rules": [TaxRule("vat", Decimal("19"), "DE", True)],
             },
         )()
-        policy = select_policy(
-            place_of_supply="IN-KA",
-            currency="INR",
-            as_of=date(2026, 6, 1),
-            rates=[bare, versioned],
-        )
-        # "" sorts below "2026" (and "None" would not), so the versioned row wins.
-        self.assertEqual(policy.code, "versioned")
+        with self.assertRaisesMessage(TaxRateUnavailable, "bare/, versioned/2026"):
+            select_policy(
+                place_of_supply="IN-KA",
+                currency="INR",
+                as_of=date(2026, 6, 1),
+                rates=[bare, versioned],
+            )
 
 
 class GateFindingTests(SimpleTestCase):

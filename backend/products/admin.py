@@ -182,6 +182,7 @@ class ProductAdmin(_NonNegativePriceMixin, SavedFilterMixin, RoleAwareModelAdmin
                 )
             },
         ),
+        ("Tax", {"fields": ("tax_code", "hsn_code")}),
         ("Image", {"fields": ("image", "image_preview")}),
     )
 

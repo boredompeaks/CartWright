@@ -43,6 +43,14 @@ class TaxRegime:
         """The policy-table spelling of a free-text region."""
         return str(region or "").strip()
 
+    def missing_components(self, kinds):
+        """Components without which ``kinds`` would charge a partial rate."""
+        return ()
+
+    def accepts_region(self, region):
+        """Whether a normalised region is one this regime can price."""
+        return True
+
     def build_policy(
         self,
         *,
@@ -90,12 +98,20 @@ class GSTRegime(TaxRegime):
 
     def normalise_region(self, region):
         """Map a state name or alias to its GST code (``IN-KA`` passes through)."""
-        text = str(region or "").strip().upper()
+        text = " ".join(str(region or "").upper().replace("&", " AND ").split())
         if text.startswith("IN-"):
             text = text[3:]
-        if len(text) == 2:
-            return text
         return _INDIA_STATE_CODES.get(text, text)
+
+    def accepts_region(self, region):
+        return region in _INDIA_STATE_CODES.values()
+
+    def missing_components(self, kinds):
+        central = "cgst" in kinds
+        state = bool({"sgst", "utgst"} & set(kinds))
+        if central == state:
+            return ()
+        return ("sgst",) if central else ("cgst",)
 
     def gst_components(self, *, place_of_supply, seller_jurisdiction):
         """The components the intra/inter-state split implies, for seeding."""
@@ -167,6 +183,11 @@ _INDIA_STATE_CODES = {
     "LAKSHADWEEP": "LD",
     "PUDUCHERRY": "PY",
     "PONDICHERRY": "PY",
+    "NEW DELHI": "DL",
+    "TG": "TS",
+    "OD": "OR",
+    "CT": "CG",
+    "UT": "UK",
 }
 
 _REGISTRY: dict[str, TaxRegime] = {}
