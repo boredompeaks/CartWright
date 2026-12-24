@@ -97,4 +97,5 @@ class HotPathIndexResumeTests(TransactionTestCase):
             # Leave the shared test database at the leaf whatever happened.
             self._drop_leftovers()
             self._migrate(PREVIOUS)
-            self._migrate(MIGRATION)
+            executor = MigrationExecutor(connection)
+            executor.migrate(executor.loader.graph.leaf_nodes("orders"))

@@ -93,6 +93,7 @@ from .state import (
     REFUND_TARGET_PAYMENT_STATUSES,
     payment_transition_allowed,
 )
+from .tax import refund_tax_portion
 
 logger = logging.getLogger(__name__)
 
@@ -255,7 +256,14 @@ def _transition_refund(
     Attested exemptions off-table: PROCESSED->PENDING only as
     "coalesce_restore", any->PROCESSED only as "force_settle" (gateway
     money already moved) — both logged critical by their callers.
+
+    Every entry into PROCESSED freezes the refund's tax portion here, so the
+    caller must hold the Order lock for that edge.
     """
+    if target == Refund.Status.PROCESSED and expected_from != target:
+        fields["tax_amount"] = refund_tax_portion(refund.order, refund)
+    elif target != Refund.Status.PROCESSED and expected_from == Refund.Status.PROCESSED:
+        fields["tax_amount"] = Decimal("0.00")
     if expected_from is None:
         if target not in _REFUND_CREATE_STATUSES:
             raise ValueError(
@@ -2039,6 +2047,7 @@ def _settle_refund(
                         refund.pk,
                     )
                 return RefundReceipt(refund=refund, order=order, replayed=False)
+        refund.order = order
         updated = _transition_refund(
             refund,
             Refund.Status.PROCESSED,

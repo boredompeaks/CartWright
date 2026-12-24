@@ -175,6 +175,7 @@ def _upsert_refund(*, order, gateway_refund_id, amount, event_id, adopt_pending=
         refund.status != Refund.Status.PROCESSED
         or refund.gateway_refund_id != gateway_refund_id
     ):
+        refund.order = order
         _transition_refund(
             refund,
             Refund.Status.PROCESSED,

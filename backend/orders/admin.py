@@ -51,6 +51,7 @@ from .models import (
     Order,
     OrderItem,
     OrderStatusEvent,
+    OrderTaxLine,
     Refund,
     RefundRequest,
     ReturnRequest,
@@ -85,6 +86,7 @@ from .state import (
 # The amount a request asks for is derived beside the customer seam that writes
 # ``items``, so the staff decision cannot read the list by a drifting second
 # rule.
+from .tax import REQUEST_KEY_PREFIX
 from .views.refund import refund_request_amount
 
 logger = logging.getLogger(__name__)
@@ -110,6 +112,7 @@ class OrderItemInline(admin.TabularInline):
         "price",
         "quantity",
         "subtotal",
+        "tax_amount",
     )
     verbose_name = "Order item (snapshot)"
     verbose_name_plural = "Order items (snapshot)"
@@ -309,6 +312,8 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
         "refunded_at",
         "total_amount",
         "discount_amount",
+        "tax_amount",
+        "tax_inclusive",
         "currency",
         "coupon",
         "razorpay_order_id",
@@ -329,6 +334,8 @@ class OrderAdmin(SavedFilterMixin, RoleAwareModelAdmin):
                     "status",
                     "total_amount",
                     "discount_amount",
+                    "tax_amount",
+                    "tax_inclusive",
                     "currency",
                     "coupon",
                     "razorpay_order_id",
@@ -1024,6 +1031,56 @@ class OrderStatusEventAdmin(RoleAwareModelAdmin):
         return False  # audit history is never deletable
 
 
+@admin.register(OrderTaxLine)
+class OrderTaxLineAdmin(RoleAwareModelAdmin):
+    """View-only: no role may add, change or delete a tax snapshot."""
+
+    capability_map = {
+        "view": "orders.read",
+        "add": None,
+        "change": None,
+        "delete": None,
+    }
+    list_display = (
+        "order",
+        "order_item",
+        "tax_kind",
+        "rate",
+        "tax_amount",
+        "inclusive",
+        "policy_code",
+        "created_at",
+    )
+    list_filter = ("tax_kind", "inclusive", "reverse_charge")
+    search_fields = ("order__order_number", "order__id", "policy_code", "hsn_code")
+    readonly_fields = (
+        "order",
+        "order_item",
+        "tax_kind",
+        "jurisdiction",
+        "rate",
+        "taxable_base",
+        "tax_amount",
+        "currency",
+        "inclusive",
+        "reverse_charge",
+        "exemption_reason",
+        "tax_code",
+        "hsn_code",
+        "place_of_supply",
+        "customer_tax_id",
+        "policy_code",
+        "policy_version",
+        "created_at",
+    )
+
+    def has_add_permission(self, request):
+        return False  # snapshots are written by checkout only
+
+    def has_delete_permission(self, request, obj=None):
+        return False  # financial history is never deletable
+
+
 @admin.register(Coupon)
 class CouponAdmin(RoleAwareModelAdmin):
     # Promotions are marketing's domain and the map has no read-only split, so
@@ -1136,6 +1193,7 @@ class RefundAdmin(RoleAwareModelAdmin):
     readonly_fields = (
         "order",
         "amount",
+        "tax_amount",
         "reason",
         "kind",
         "status",
@@ -1386,7 +1444,7 @@ class RefundRequestAdmin(RoleAwareModelAdmin):
             order_id=order_pk,
             amount=amount,
             reason=note,
-            idempotency_key=f"refund-request-{request_pk}",
+            idempotency_key=f"{REQUEST_KEY_PREFIX}{request_pk}",
             source="admin",
             on_settled=on_settled,
         )
