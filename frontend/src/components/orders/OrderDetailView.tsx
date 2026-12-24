@@ -12,6 +12,7 @@ import OrderStatusBadge, {
   fulfilmentLabels,
   paymentLabels,
 } from "./OrderStatusBadge";
+import { ExclusiveTaxRows, InclusiveTaxNote } from "./OrderTax";
 import ShipmentTracking from "./ShipmentTracking";
 import PaymentLauncher from "../checkout/PaymentLauncher";
 
@@ -236,6 +237,7 @@ export default function OrderDetailView({
                   <dd>{order.shipping_method_code}</dd>
                 </div>
               )}
+              <ExclusiveTaxRows order={order} />
               {/* Screen's total treatment: eyebrow label, ink rule, serif
                   tabular figure (§2.2 permits Playfair on money-adjacent
                   display). */}
@@ -246,6 +248,7 @@ export default function OrderDetailView({
                 </dd>
               </div>
             </dl>
+            <InclusiveTaxNote order={order} />
           </section>
         </div>
 

@@ -16,6 +16,11 @@ import {
 } from "@/lib/shipping-store";
 import type { Order } from "@/lib/types";
 import ProductImage from "../ProductImage";
+import {
+  exclusiveTax,
+  ExclusiveTaxRows,
+  InclusiveTaxNote,
+} from "../orders/OrderTax";
 import AddressForm from "./AddressForm";
 import CouponForm from "../cart/CouponForm";
 import PaymentLauncher from "./PaymentLauncher";
@@ -564,6 +569,27 @@ export default function CheckoutView() {
                   </p>
                 </div>
               </div>
+              {exclusiveTax(order).length > 0 && (
+                <dl className="mt-4 space-y-1 text-small">
+                  <div className="flex justify-between gap-4">
+                    <dt className="text-ink-secondary">Subtotal</dt>
+                    <dd className="tabular-nums lining-nums">
+                      {formatINR(
+                        order.items.reduce((s, i) => s + Number(i.subtotal), 0),
+                      )}
+                    </dd>
+                  </div>
+                  {Number(order.discount_amount) > 0 && (
+                    <div className="flex justify-between gap-4">
+                      <dt className="text-ink-secondary">Coupon</dt>
+                      <dd className="tabular-nums lining-nums">
+                        −{formatINR(order.discount_amount)}
+                      </dd>
+                    </div>
+                  )}
+                  <ExclusiveTaxRows order={order} />
+                </dl>
+              )}
               <p className="mt-4 text-small text-ink-secondary">
                 Shipping{" "}
                 <span className="text-money tabular-nums">
@@ -572,6 +598,7 @@ export default function CheckoutView() {
                     : "Complimentary"}
                 </span>
               </p>
+              <InclusiveTaxNote order={order} />
               <p className="mt-2 text-small text-ink-secondary">
                 The cart is now frozen into this order. Editing it on the cart
                 page won&apos;t change this amount.
