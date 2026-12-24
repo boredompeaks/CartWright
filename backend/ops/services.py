@@ -501,6 +501,7 @@ def get_health() -> dict:
     # probe stays cheap under load.
     catalogue = catalogue_snapshot()
     checks["catalogue_breaker_state"] = catalogue["breaker_state"]
+    checks["catalogue_search_breaker_state"] = catalogue["search_breaker_state"]
     checks["catalogue_latency_ms"] = catalogue["latency_ms"]
     checks["catalogue_served"] = catalogue["served"]
     checks["catalogue_shed"] = catalogue["shed"]

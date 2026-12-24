@@ -1,8 +1,8 @@
-"""F2 Shiprocket pins: scripted transport, literal oracles, zero network.
+"""Shiprocket pins: scripted transport, literal oracles, zero network.
 
 Every HTTP answer is a FakeTransport script entry; call counts and payload
 subsets are asserted literally so a behaviour change cannot pass silently.
-Default-off pins prove the pre-F2 checkout/booking world is untouched.
+Default-off pins prove the disabled checkout/booking world is untouched.
 """
 
 from decimal import Decimal
@@ -144,7 +144,7 @@ def make_order(**overrides):
         "pincode": "411001",
         "total_amount": Decimal("1048.99"),
         "status": "confirmed",
-        # F3: the default row is a COD order, so its honest money state is
+        # The default row is a COD order, so its honest money state is
         # cod_pending - the only COD state the ship precondition admits.
         "payment_status": "cod_pending",
         "payment_method": "cod",
@@ -384,8 +384,8 @@ class ServiceabilityAndQuoteTests(CacheCleanTestCase):
             adapter.quote("999999", 500)
 
     def test_cod_quote_never_prices_off_a_prepaid_only_courier(self):
-        # Auditor probe fixture: cheapest overall is 65.00 (cod=0); the COD
-        # quote must take the 82.50 cod-capable courier with ITS eta (3).
+        # Cheapest overall is 65.00 (cod=0); the COD quote must take the
+        # 82.50 cod-capable courier with ITS eta (3).
         transport = FakeTransport([LOGIN_OK, SERVICEABLE])
         result = make_adapter(transport).quote("411001", 500, cod=True)
         self.assertEqual(result.price, Decimal("82.50"))
@@ -449,8 +449,7 @@ class ServiceabilityAndQuoteTests(CacheCleanTestCase):
             "pickup_postcode=400001",
             transport.last("/courier/serviceability/")["url"],
         )
-        # The destination pincode must reach the wire on BOTH entry points
-        # (auditor mutant: postal_code=None passed all serial tests).
+        # The destination pincode must reach the wire on BOTH entry points.
         self.assertIn(
             "delivery_postcode=411001",
             transport.last("/courier/serviceability/")["url"],
@@ -618,14 +617,14 @@ class BookingTests(CacheCleanTestCase):
             make_adapter(down).book_shipment(order=order, parcel=build_parcel(order))
 
     def test_assign_awb_refusal_maps_to_refused(self):
-        # task: PR215-delta2 -- the assign helper alone maps 422 to Refused;
-        # book_shipment post-create re-labels it ambiguous (next test).
+        # The assign helper alone maps 422 to Refused; book_shipment
+        # post-create re-labels it ambiguous (next test).
         transport = FakeTransport([LOGIN_OK, (422, {"message": "no courier"})])
         with self.assertRaises(ShippingProviderRefused):
             make_adapter(transport)._assign_awb(5516)
 
     def test_assign_failure_after_create_is_ambiguous_with_carrier_ids(self):
-        # task: PR215-delta2 -- create already succeeded, so any assign
+        # Create already succeeded, so any assign
         # failure (500 or 422) may leave a carrier order: never release.
         order = self._cod_order()
         for status in (500, 422):
@@ -732,7 +731,7 @@ class TrackingMappingTests(CacheCleanTestCase):
 
     def test_status_code_fallback_and_rto_prefix(self):
         self.assertEqual(map_carrier_status(None, "17"), "out_for_delivery")
-        # task #237 (Devin): in-flight returns are non-settling in_transit
+        # In-flight returns are non-settling in_transit
         # like Delhivery's; only completed returns are core `rto`.
         self.assertEqual(map_carrier_status("RTO IN TRANSIT"), "in_transit")
         self.assertEqual(map_carrier_status("RTO INITIATED"), "in_transit")
@@ -847,8 +846,8 @@ class WebhookEndpointTests(CacheCleanTestCase):
         self.assertEqual(
             ShipmentEvent.objects.filter(shipment=self.shipment).count(), 1
         )
-        # Literal trail pin (auditor mutant: dropping to_status=target
-        # silently corrupts the trail with the CharField "" default).
+        # Literal trail pin: dropping to_status=target silently corrupts the
+        # trail with the CharField "" default.
         event = ShipmentEvent.objects.get(shipment=self.shipment)
         self.assertEqual(event.from_status, "dispatched")
         self.assertEqual(event.to_status, "in_transit")
@@ -856,7 +855,7 @@ class WebhookEndpointTests(CacheCleanTestCase):
         self.assertEqual(self.order.status, "shipped")
 
     def test_delivered_first_scan_steps_order_through_shipped(self):
-        # Devin delta: the machine refuses confirmed -> delivered direct,
+        # The machine refuses confirmed -> delivered direct,
         # so a first-recorded delivered scan must step through shipped
         # instead of stranding a delivered parcel on a confirmed order.
         with self._enabled(FakeTransport([])):
@@ -1187,17 +1186,15 @@ class CheckoutHybridTests(CacheCleanTestCase):
         _quote, amount, _mid, _code, total = self._price(transport, **SR_SETTINGS)
         self.assertEqual(amount, Decimal("65.00"))
         self.assertEqual(total, Decimal("565.00"))
-        # The checkout body's pincode must reach the carrier wire
-        # (auditor mutant: postal_code=None priced the wrong destination).
+        # The checkout body's pincode must reach the carrier wire.
         self.assertIn(
             "delivery_postcode=411001",
             transport.last("/courier/serviceability/")["url"],
         )
 
     def test_client_sent_cod_selects_cod_pricing_via_validated_method(self):
-        # F3 supersedes the F2 premise (creation mints prepaid): checkout
-        # now mints COD orders, and the adapter quote's cod flag is derived
-        # server-side from the VALIDATED payment_method
+        # Checkout mints COD orders, and the adapter quote's cod flag is
+        # derived server-side from the VALIDATED payment_method
         # (_requested_payment_method in _resolve_adapter_amount), never a
         # raw client flag. The COD snapshot must price off the cod-capable
         # courier (82.50, wire cod=1), and the final total snapshots it.
@@ -1553,7 +1550,7 @@ class ConfirmationHookShiprocketTests(CacheCleanTestCase):
         with override_settings(**SR_SETTINGS, SHIPROCKET_TRANSPORT=transport):
             with mock.patch.object(book_shipment_task, "delay") as delay:
                 book_shipment_on_sale_committed(event)
-            # Owner ruling: zero carrier calls in the confirmation path.
+            # Zero carrier calls in the confirmation path.
             self.assertEqual(transport.calls, [])
             shipment = Shipment.objects.get(order=order)
             self.assertEqual(shipment.tracking_number, f"shiprocket-{order.pk}")
@@ -1675,7 +1672,7 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
             ]
         )
         with self._settings(transport):
-            # JSON-encodable result (Devin delta): the pk, never the model.
+            # JSON-encodable result: the pk, never the model.
             self.assertEqual(book_shipment_task.run(shipment.pk), shipment.pk)
             calls_after_first = len(transport.calls)
             self.assertEqual(book_shipment_task.run(shipment.pk), shipment.pk)
@@ -1760,7 +1757,7 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
         shipment = Shipment.objects.get(order=order)
         self.assertEqual(shipment.internal_note, "booking queued")
 
-    # task: PR215-delta1 -- duplicate emits enqueue/create only once.
+    # Duplicate emits enqueue/create only once.
     def test_duplicate_emit_before_booking_enqueues_once(self):
         from unittest import mock
 
@@ -1814,7 +1811,7 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
         self.assertEqual(Shipment.objects.filter(order_id=shipment.order_id).count(), 1)
         self.assertEqual(transport.count("/orders/create/adhoc"), 1)
 
-    # task: PR215-delta1 -- two pre-loaded instances of one intent: one create.
+    # Two pre-loaded instances of one intent: one create.
     def test_two_preloaded_instances_one_create(self):
         from shipping.lifecycle import BookingClaimLost, book_intent_shipment
         from shipping.provider import get_shipping_adapters
@@ -1838,7 +1835,7 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
         shipment.refresh_from_db()
         self.assertEqual(shipment.tracking_number, "SR-TWO")
 
-    # task: PR215-delta1 -- ambiguous timeout: park, never switch/re-create.
+    # Ambiguous timeout: park, never switch/re-create.
     def test_ambiguous_timeout_parks_and_retry_never_recreates(self):
 
         import requests
@@ -1889,7 +1886,7 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
         self.assertEqual(shipment.tracking_number, f"shiprocket-{order.pk}")
         self.assertEqual(shipment.provider.code, "shiprocket")
 
-    # task: PR215-delta2 -- post-create assign failure parks; retry no re-create.
+    # Post-create assign failure parks; retry no re-create.
     def test_post_create_assign_failure_parks_and_retry_never_recreates(self):
         from shipping.tasks import book_shipment_task
 
@@ -1919,7 +1916,7 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
         self.assertEqual(len(transport.calls), calls_after_first)
         self.assertEqual(transport.count("/orders/create/adhoc"), 1)
 
-    # task: PR215-delta2 characterization -- a definitive CREATE refusal
+    # A definitive CREATE refusal
     # (before any carrier order exists) still releases and falls through.
     def test_definitive_create_refusal_still_releases_to_next_adapter(self):
         from shipping.tasks import book_shipment_task
@@ -1947,7 +1944,7 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
         self.assertEqual(shipment.provider.code, "fake")
         self.assertEqual(transport.count("/orders/create/adhoc"), 1)
 
-    # task: PR215-delta2 -- login timeout: no order can exist, so retry.
+    # Login timeout: no order can exist, so retry.
     def test_login_timeout_releases_claim_and_retries(self):
         from unittest import mock
 
@@ -1986,7 +1983,7 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
         self.assertEqual(sum("/orders/create/adhoc" in u for u in transport.calls), 0)
         self.assertEqual(sum("/auth/login" in u for u in transport.calls), 2)
 
-    # task: PR215-delta2 -- staff text survives a successful booking.
+    # Staff text survives a successful booking.
     def test_staff_note_preserved_through_successful_booking(self):
         from shipping.tasks import book_shipment_task
 
@@ -2027,7 +2024,7 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
                 book_shipment_on_sale_committed(event)
         return Shipment.objects.get(order=order), transport
 
-    # task: PR215-delta1 (P3b) -- permanent refusal dead-letters at once.
+    # Permanent refusal dead-letters at once.
     def test_permanent_refusal_dead_letters_without_retry(self):
         from unittest import mock
 
@@ -2048,7 +2045,7 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
         self.assertIn("booking failed", shipment.internal_note)
         self.assertIn("ShippingProviderRefused", shipment.internal_note)
 
-    # task: PR215-delta1 -- a claimed intent makes no carrier call in worker 2.
+    # A claimed intent makes no carrier call in worker 2.
     def test_claimed_intent_task_makes_no_carrier_call(self):
         from shipping.lifecycle import claim_booking_intent
         from shipping.provider import get_shipping_adapters
@@ -2065,7 +2062,7 @@ class EnqueuedBookingTaskTests(CacheCleanTestCase):
 
 
 class StuckIntentHealTests(CacheCleanTestCase):
-    """task: PR215-delta1 (P3a) heal rides the tracking poll."""
+    """Heal rides the tracking poll."""
 
     def _intent(self, note="booking queued", age_minutes=30):
         from datetime import timedelta
@@ -2130,7 +2127,7 @@ class StuckIntentHealTests(CacheCleanTestCase):
                 poll_shipment_tracking()
         delay.assert_not_called()
 
-    # task: PR215-delta2 -- claim bumps updated_at, so heal sees a fresh claim.
+    # Claim bumps updated_at, so heal sees a fresh claim.
     def test_fresh_claim_on_old_row_not_parked_by_heal(self):
         from unittest import mock
 
@@ -2157,7 +2154,7 @@ class StuckIntentHealTests(CacheCleanTestCase):
                 shipment.internal_note,
             )
 
-    # task: PR215-delta2 -- staff replacing the note must not block heal/claim.
+    # Staff replacing the note must not block heal/claim.
     def test_staff_replaced_note_heal_and_claim_proceed(self):
         from unittest import mock
 
@@ -2182,7 +2179,7 @@ class StuckIntentHealTests(CacheCleanTestCase):
             )
             self.assertIn("warehouse: fragile, pack extra", shipment.internal_note)
 
-    # task: PR215-delta2 -- staff appending to the marker line is preserved.
+    # Staff appending to the marker line is preserved.
     def test_staff_appended_note_claim_and_release_preserve_text(self):
         from shipping.lifecycle import claim_booking_intent, release_booking_claim
         from shipping.provider import get_shipping_adapters
@@ -2207,7 +2204,7 @@ class StuckIntentHealTests(CacheCleanTestCase):
             )
             self.assertIn("warehouse: fragile, pack extra", shipment.internal_note)
 
-    # task: PR215-delta2 -- stale-claim park keeps staff text.
+    # Stale-claim park keeps staff text.
     def test_stale_claim_park_preserves_staff_text(self):
         from unittest import mock
 
@@ -2228,7 +2225,7 @@ class StuckIntentHealTests(CacheCleanTestCase):
         )
         self.assertIn("warehouse: fragile, pack extra", shipment.internal_note)
 
-    # task: PR215-delta3 -- stale markerless snapshot cannot re-claim a booked row.
+    # Stale markerless snapshot cannot re-claim a booked row.
     def test_stale_snapshot_cannot_reclaim_completed_row(self):
         from unittest import mock
 
@@ -2266,7 +2263,7 @@ class StuckIntentHealTests(CacheCleanTestCase):
             self.assertEqual(shipment.tracking_number, "SR-DONE")
             self.assertEqual(shipment.internal_note, "warehouse: fragile, pack extra")
 
-    # task: PR215-delta3 -- a dead-lettered row stays unclaimable.
+    # A dead-lettered row stays unclaimable.
     def test_dead_lettered_row_claim_refused_despite_staff_edit(self):
         from shipping.lifecycle import claim_booking_intent
         from shipping.provider import get_shipping_adapters
@@ -2296,7 +2293,7 @@ class StuckIntentHealTests(CacheCleanTestCase):
 
 
 class BlockingQuoteAdapter:
-    """Quote blocks mid-checkout so a probe can try the cart lock (PR215-delta1)."""
+    """Quote blocks mid-checkout so a probe can try the cart lock."""
 
     code = "blocking"
     entered = None
@@ -2318,7 +2315,7 @@ class BlockingQuoteAdapter:
 
 
 class CheckoutNoLockAcrossNetworkTests(TransactionTestCase):
-    """task: PR215-delta1 -- carrier call must not hold the cart row lock."""
+    """Carrier call must not hold the cart row lock."""
 
     def test_cart_lock_free_during_blocked_carrier_quote(self):
         import threading
@@ -2410,7 +2407,7 @@ class CheckoutNoLockAcrossNetworkTests(TransactionTestCase):
 
 
 class AdminCancelRefireTests(CacheCleanTestCase):
-    """task: PR215-delta1 (P3d) -- re-saving a cancelled order must not re-fire."""
+    """Re-saving a cancelled order must not re-fire."""
 
     def test_resave_of_cancelled_order_does_not_refire_carrier_cancel(self):
         from unittest import mock
