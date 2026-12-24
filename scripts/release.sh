@@ -85,6 +85,8 @@ log 'WARNING (#121): a variant created mid-run can leave an extra Default varian
 # session timeouts for this one command (PGOPTIONS is appended after the
 # defaults, so it wins them, but a timeout the DATABASE_URL itself names keeps
 # the URL value - do not pin caps in the URL if migrate must outlive them).
+# Table-lock waits stay short whatever is set here: migrate retries them and
+# exits non-zero if it cannot get through (common/lock_safe_migrate.py).
 export PGOPTIONS='-c statement_timeout=0 -c lock_timeout=0 -c idle_in_transaction_session_timeout=0'
 manage migrate --noinput
 unset PGOPTIONS

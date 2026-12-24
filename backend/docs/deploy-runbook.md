@@ -50,16 +50,17 @@ delegate to the one shared startup script, `backend/scripts/gunicorn-web.sh`
 gthread workers sized from the environment, so capacity is tunable
 without a code edit or an image rebuild:
 
-| Key | Committed default | Meaning |
+| Key | Unset | Meaning |
 | --- | --- | --- |
-| `GUNICORN_WORKERS` | `2` | worker **processes** (`--workers`) |
-| `GUNICORN_THREADS` | `4` | threads per worker (`--threads`, gthread) |
+| `GUNICORN_WORKERS` | computed | worker **processes** (`--workers`) |
+| `GUNICORN_THREADS` | computed, `4` unless slots are scarce | threads per worker (`--threads`, gthread) |
+| `CELERY_WORKER_CONCURRENCY` | computed | Celery pool size |
 
 Set them in the repo-root `.env` for a compose deployment (the backend
 service's `env_file` passes them through) or in the platform environment
 for a Procfile deployment. Gunicorn reads them once at boot, so a change
 takes effect on the next container recreate - `scripts/release.sh`'s
-restart step is enough; unset or empty falls back to the defaults above.
+restart step is enough; unset or empty is computed as below.
 A zero or negative count is refused by name before gunicorn binds
 (`scripts/gunicorn-web.sh` exits non-zero; PR285-devin) - 0 workers would
 listen without ever serving and 0 threads would fail worker boot.
@@ -87,45 +88,76 @@ ignored with a warning, and a budget above the adaptive ceiling is clamped),
 so one class's burst cannot hold every
 ordinary slot and the staff health detail keeps one slot of its own.
 
-### Why 2 x 4, and the connection arithmetic
+### Connection budget (`common/connection_budget.py`)
 
-Concurrency is `workers x threads`: the defaults give **2 x 4 = 8**
-concurrent requests, replacing the old 3 sync workers where three slow
-outbound calls (a stalled Razorpay or SMTP wait, bounded by the
-`RAZORPAY_TIMEOUT` / `EMAIL_TIMEOUT` defaults in `backend/.env.reference`)
-pinned the whole site. Raise threads first for that failure mode - a
-waiting thread costs almost nothing - and raise workers only with the
-CPU/RAM to feed them: a worker is a process, Python CPU work is GIL-bound
-per process, and two workers suit a 2-vCPU container (more workers than
-vCPUs mostly buys context-switching, not throughput). The script also
-passes crash-stop bounds, not a request deadline: `--timeout 30` (worker
-liveness kill), `--graceful-timeout 25` (bounded shutdown) and
-`--max-requests 2000 --max-requests-jitter 200` (recycle a worker after
-about 2000 requests, jittered so workers do not restart together).
+Web threads and Celery children each hold at most one PostgreSQL connection
+(`DB_CONN_MAX_AGE`, issue #63), so their counts are the app's database demand.
+Both are computed at boot; nothing needs configuring.
 
-The same product bounds database demand. With `DB_CONN_MAX_AGE=60` (the
-`DB_CONN_MAX_AGE` default; issue #63) each serving thread can hold one
-pooled connection, so the web tier needs at most **`workers x threads`
-connections**. The budget on one default Postgres (`max_connections=100`,
-97 usable after the 3 superuser-reserved slots) is:
+1. Free slots: `max_connections` less the reserved slots, or the role or
+   database connection limit if tighter, less sessions of other roles or
+   databases (this role on this database counts as the application).
+2. Keep a spare of 10% (at least 5) for admin, cron, `migrate` and dumps, then
+   halve the rest so a new release can start beside the old one.
+3. Celery gets `min(cores, 8)` (at least 2), never more than a quarter of that
+   share, so background work shrinks before checkout and webhooks do.
+4. Web gets what is left: `min(cores, 16)` workers (at least 2) of 4 threads.
+5. Each tier plans on at most half the memory quota (200 MB a web worker,
+   150 MB a Celery child, estimates).
 
-```
-replicas x workers x threads   (web, this knob)
-+ Celery worker concurrency    (defaults to the CPU count)
-+ beat / migrate / admin       (a handful of one-off sessions)
-<= max_connections - 3 reserved
-```
+| max_connections | cores, memory | web | Celery | connections per release |
+| --- | --- | --- | --- | --- |
+| 25 | 1, 1 GB | 1 x 4 | 2 | 6 |
+| 100 | 2, 4 GB | 2 x 4 | 2 | 10 |
+| 100 | 4, 8 GB | 4 x 4 | 4 | 20 |
+| 5000 | 64, 256 GB | 16 x 4 | 8 | 72 |
 
-Defaults: `1 x 2 x 4 = 8` web connections, leaving 89 slots for Celery,
-one-off sessions and growth. Keep the web share under half the budget on
-a default Postgres (the contract pin asserts the committed defaults do);
-if a load test ever shows connection saturation, raise `max_connections`
-deliberately or put PgBouncer in front - do not just multiply workers,
-and remember every extra replica multiplies the web term again.
+The log line `connection budget: ...` shows the result at each boot. If the
+database cannot be asked (the lookup is abandoned after 5 s), web is 2 x 4 and
+Celery 2.
+
+The smallest release is one worker of two threads and one Celery child, three
+connections. With 10 or fewer free slots a rolling release (old and new side by
+side) will not fit: the app still starts and logs that error. Raise the limit,
+or stop the old release before starting the new one.
+
+The server cannot tell the budget the following. Where one applies, set
+`GUNICORN_WORKERS`, `GUNICORN_THREADS` and `CELERY_WORKER_CONCURRENCY` so that
+workers x threads + Celery, summed over every replica and doubled for a rolling
+release, stays within what is really free:
+
+- other load under the app's own role on its database (another application,
+  a long-lived script): it is counted as this application;
+- extra web or worker replicas: each computes the same share;
+- a connection pooler: the server's limits are not the pooler's client limits;
+- web and worker on different machines: each sizes from its own cores and
+  memory, and both plan on the same database.
+
+The budget is computed at boot only and caps nothing outside this application.
+
+Raise threads first for slow outbound calls (a stalled Razorpay or SMTP wait);
+the script also passes crash-stop bounds, not a request deadline: `--timeout
+30`, `--graceful-timeout 25`, `--max-requests 2000 --max-requests-jitter 200`.
 
 Tuning the knobs does not replace the load test: #64's acceptance is that
-the storefront stays responsive while the gateway is slow, which is an
-observed property of a sized deployment, not of these defaults alone.
+the storefront stays responsive while the gateway is slow.
+
+### Migrations and table locks
+
+`manage.py migrate` (and so both release scripts) sets `lock_timeout` to
+200 ms on PostgreSQL, whatever `PGOPTIONS` says: a migration queued for a table
+lock blocks every later query on that table. A timed-out statement is retried
+with backoff (atomic migrations roll back and rerun; outside a transaction only
+the failed statement repeats; a timeout inside a transaction of a non-atomic
+migration stops the run for you to check and rerun). `CONCURRENTLY` statements
+wait as long as they need, including `DETACH PARTITION CONCURRENTLY` (no table is
+partitioned today; cutting it off leaves a pending detach to `FINALIZE` by hand).
+After 300 s stuck on a lock, not counting work done
+for the first time (a rerun of rolled-back work does count), it exits non-zero, the release stops before the restart
+and the old version keeps serving; migrations already applied stay applied. End
+the blocking transaction (`pg_stat_activity`) and rerun. An `INVALID` index
+left by a failed concurrent build is named in the output with drop advice; one
+whose build is still running is named as such, and must not be dropped.
 
 ## Environments and the database (SPEC-22-03, closes R-22.3)
 
