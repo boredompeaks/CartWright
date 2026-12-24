@@ -108,11 +108,8 @@ _UID_TOKEN_REQUEST = inline_serializer(
 
 
 def _lock_user_addresses(user):
-    """Lock one owner's rows before a default-flag write.
-
-    The rows alone cannot serialize the first default (there is nothing to lock
-    yet), so the owner row is locked first; every writer takes locks in this same
-    order, making the flip race- and deadlock-free. Caller must be in a transaction.
+    """Lock the owner row before address rows so default-flag writes are race-
+    and deadlock-free. Caller must be in a transaction.
     """
     User.objects.select_for_update().get(pk=user.pk)
     return Address.objects.select_for_update().filter(user=user, is_default=True)
@@ -153,13 +150,8 @@ class AddressViewSet(viewsets.ModelViewSet):
 
 
 def _wishlist_queryset():
-    """Wishlist rows with variants prefetched in catalogue ``position,id`` order.
-
-    ``ProductSerializer`` preserves the order it is given and variants have no
-    default ordering, so the prefetch is what keeps the wishlist payload
-    byte-stable against the catalogue. The complete relation is prefetched
-    (not just active rows): the serializer distinguishes a legacy
-    variant-less product from one whose variants are all inactive.
+    """Wishlist rows with all variants prefetched in catalogue position,id order;
+    the payload order depends on it and the serializer needs inactive variants too.
     """
     return WishlistItem.objects.select_related("product").prefetch_related(
         Prefetch(
@@ -184,7 +176,6 @@ class WishlistViewSet(viewsets.ModelViewSet):
     variant-less product stays visible, as in the catalogue).
     """
 
-    # PR208-delta1: browsable forms use get_serializer_class; JSON actions instantiate directly.
     serializer_class = WishlistItemSerializer
     permission_classes = [IsAuthenticated]
     throttle_scope = "auth"
@@ -208,7 +199,7 @@ class WishlistViewSet(viewsets.ModelViewSet):
         return WishlistItemSerializer
 
     def list(self, request, *args, **kwargs):
-        # Meta ordering (added_at, id) is the total order the paginator needs.
+        # Meta ordering (added_at, id) gives the paginator a total order.
         paginator = Paginator(self.get_queryset(), settings.PRODUCTS_PAGE_SIZE)
         page = paginator.get_page(request.query_params.get("page", 1))
         serializer = WishlistItemSerializer(page.object_list, many=True)
@@ -248,15 +239,13 @@ class WishlistViewSet(viewsets.ModelViewSet):
             with transaction.atomic():
                 item = WishlistItem.objects.create(user=request.user, product=product)
         except IntegrityError:
-            # A concurrent add won the unique constraint; its row is the
-            # idempotent answer, never a 500.
+            # A concurrent add won the unique constraint; return its row idempotently.
             item = _wishlist_queryset().get(user=request.user, product=product)
             return Response(
                 WishlistItemSerializer(item).data,
                 status=status.HTTP_200_OK,
             )
-        # Re-read through the ordered prefetch so the 201 payload carries
-        # variants in catalogue order, exactly like the list.
+        # Re-read through the ordered prefetch so the 201 payload matches list order.
         item = _wishlist_queryset().get(pk=item.pk)
         return Response(
             WishlistItemSerializer(item).data,
@@ -264,19 +253,14 @@ class WishlistViewSet(viewsets.ModelViewSet):
         )
 
 
-# Self-service erasure and export (AUD-005). task: T-20261119-013
-#
-# Both routes read their subject from the authenticated request only; a body
-# or query value can name no other account, so a scoping mistake cannot become
-# a mass-erasure primitive. There is deliberately no bulk or staff variant.
+# Self-service erasure and export: subject comes only from request.user;
+# no body or query value can select another account, and there is no bulk/staff variant.
 
 _ERASURE_REFUSED = "Account erasure refused."
 
 
 def _erasure_reason(request):
-    # The service validates the reason against the identity being removed.
-    # A non-object body or non-string reason means "no reason", never a 500
-    # from the validator's string operations.
+    # Non-object body or non-string reason means no reason, never a 500.
     payload = request.data if isinstance(request.data, dict) else {}
     reason = payload.get("reason", "")
     return reason if isinstance(reason, str) else ""
@@ -347,9 +331,8 @@ class AccountEraseView(_SelfServiceAccountView):
 
 
 def _export_order(order):
-    # Only the customer-facing reference and the caller's own rows: no Order
-    # pk, no gateway references, no staff actor/decider ids. Money stays a
-    # decimal string instead of a binary float.
+    # Only customer-facing fields: no Order pk, gateway references, or staff
+    # actor/decider ids; money stays a decimal string.
     return {
         "order_number": order.order_number,
         "status": order.status,
@@ -553,8 +536,7 @@ class AccountExportView(_SelfServiceAccountView):
         ).order_by("-created_at", "-id")
         return Response(
             {
-                # After erasure these are the tombstone values; the old
-                # identity is never re-read from anywhere.
+                # After erasure these are tombstone values, never the old identity.
                 "profile": {
                     "username": user.username,
                     "email": user.email,
@@ -582,10 +564,8 @@ class LoginView(TokenObtainPairView):
     serializer_class = MFATokenObtainPairSerializer
 
     def post(self, request, *args, **kwargs):
-        # Per-account backoff before any credential check: a backed-off
-        # attempt is not authenticated, counted, or audited (the IP-throttled
-        # refusal precedent). Blocked attempts never extend the delay, so an
-        # attacker cannot keep a victim locked out beyond the capped delay.
+        # Per-account backoff before credential check: blocked attempts are not
+        # authenticated, counted, or audited, and never extend the delay.
         backoff = AccountLoginBackoff()
         username = submitted_username(request.data)
         retry_after = backoff.retry_after(username)
@@ -595,7 +575,7 @@ class LoginView(TokenObtainPairView):
             response = super().post(request, *args, **kwargs)
         except (AuthenticationFailed, DRFValidationError, PermissionDenied) as exc:
             # Enrollment follows a proven password; only genuine failures feed
-            # the bucket (PR191-delta2). The refusal is still audited below.
+            # the backoff bucket. The refusal is still audited below.
             details = exc.detail if isinstance(exc, DRFValidationError) else {}
             if not (
                 isinstance(details, dict)
@@ -606,8 +586,7 @@ class LoginView(TokenObtainPairView):
             raise
         backoff.record_success(username)
         self._record_login(request, succeeded=True)
-        # The guest basket follows the account it just signed into; with none,
-        # nothing is minted and no key is added.
+        # The guest basket follows the signed-in account; none mints nothing.
         user = self._logged_in_user(request)
         if user is not None:
             cart = merge_session_cart_into_user_cart(request, user)
@@ -617,16 +596,13 @@ class LoginView(TokenObtainPairView):
 
     @staticmethod
     def _logged_in_user(request):
-        # The serializer validated an exact username, so this is the row
-        # authenticate() just proved.
         payload = request.data if isinstance(request.data, dict) else {}
         username = str(payload.get("username", "") or "")
         return User.objects.filter(username=username).first()
 
     @staticmethod
     def _record_login(request, succeeded):
-        # request.data may be any parsed JSON (a list body has no .get); the
-        # actor FK resolves only an exact username match.
+        # request.data may be a non-dict JSON body.
         payload = request.data if isinstance(request.data, dict) else {}
         username = str(payload.get("username", "") or "")
         AuditEvent.record(
@@ -647,15 +623,14 @@ class StorefrontLoginView(LoginView):
     the factor.
     """
 
-    # Public: the customer door, the same credential-free surface as above.
+    # Public: same credential-free customer door.
     permission_classes = [AllowAny]
     serializer_class = StorefrontTokenObtainPairSerializer
 
 
 def _set_refresh_cookie(response):
-    """Move the freshly minted refresh token out of the response body and
-    into the HttpOnly cookie. A token delivered as JSON is readable by injected
-    script; the cookie's max-age is synced to the token lifetime."""
+    """Move the refresh token from JSON into the HttpOnly cookie, since JSON is
+    readable by injected script; max-age matches the token lifetime."""
     token = response.data.get("refresh")
     if token:
         response.set_cookie(
@@ -672,8 +647,7 @@ def _set_refresh_cookie(response):
 
 
 def _clear_refresh_cookie(response):
-    """Expire the refresh cookie in place. Name + Path must match
-    _set_refresh_cookie or the browser keeps the stale one."""
+    """Expire the refresh cookie; name and path must match _set_refresh_cookie."""
     response.set_cookie(
         settings.JWT_REFRESH_COOKIE_NAME,
         "",
@@ -688,13 +662,8 @@ def _clear_refresh_cookie(response):
 
 
 def _refresh_origin_is_trusted(request):
-    """Origin gate for the refresh seam.
-
-    The refresh credential rides a cookie, and SameSite is registered-domain
-    scoped, so a hostile sibling subdomain would still attach it; Django's CSRF
-    middleware cannot check DRF APIViews (csrf_exempt, no session auth), so the
-    Origin header is checked explicitly. An absent Origin is not a cross-site
-    claim — non-browser clients send none and hold no cookie jar.
+    """Origin gate for cookie refresh: SameSite is registered-domain scoped and
+    DRF views are csrf_exempt, so check Origin explicitly; absent Origin is allowed.
     """
     origin = request.META.get("HTTP_ORIGIN")
     if origin is None:
@@ -706,12 +675,8 @@ def _refresh_origin_is_trusted(request):
 
 
 def _legacy_body_refresh_allowed():
-    """Is the legacy body carrier still inside its dual-accept window?
-
-    The window lets the frontend migrate at its own pace: closing it early logs
-    out clients still holding a localStorage token, while leaving it open keeps
-    an XSS-readable carrier alive. Env-driven and read per call, so a deployment
-    or test can move the window without a restart.
+    """Whether the legacy body refresh carrier is inside its dual-accept window.
+    Read per call so a deployment or test can move the window without a restart.
     """
     if not settings.JWT_REFRESH_BODY_ACCEPT_ENABLED:
         return False
@@ -722,13 +687,8 @@ def _legacy_body_refresh_allowed():
 
 
 def _resolve_refresh_carrier(request, body):
-    """Decide which carrier supplies the refresh token; return the raw token
-    the rotation will consume (None when neither carrier presented one).
-
-    Window open: an explicit body token wins, the legacy behaviour. Window
-    closed: a cookie refill takes precedence and a body-only presentation is
-    refused by name, not with the generic "field is required" a legacy client
-    could not interpret. A non-dict body is never merged with the cookie.
+    """Return the raw refresh token from the active carrier, or None.
+    Body wins during the legacy window; after it cookie wins and body-only is refused.
     """
     if body is None:
         return None
@@ -750,15 +710,8 @@ def _resolve_refresh_carrier(request, body):
 
 
 def _lock_presented_refresh(raw):
-    """Serialize concurrent rotations of the SAME presented refresh token.
-
-    simplejwt's check-then-blacklist is not atomic: two simultaneous POSTs
-    carrying one token could both pass and mint replacements. The
-    OutstandingToken row keyed by the token's jti is locked FOR UPDATE inside the
-    rotation transaction, so the loser re-validates against the committed
-    blacklist and dies 401. Only a token that verifies is locked (a forged jti
-    must not buy a lock on a stranger's row); SQLite no-ops FOR UPDATE, so the
-    real enforcement is PostgreSQL.
+    """Lock the presented token's row to serialize concurrent rotations; simplejwt's
+    check-then-blacklist is not atomic. Only verified tokens lock; FOR UPDATE needs PostgreSQL.
     """
     if not raw:
         return
@@ -772,15 +725,8 @@ def _lock_presented_refresh(raw):
 
 
 def _record_throttled_refusal(request, view):
-    """Write one bounded AUTH_THROTTLED row for an auth-scope 429.
-
-    The caller is unauthenticated, so the row holds a fixed reason and the
-    scope only -- no token, credential, username, email, or IP -- and never
-    AUTH_LOGIN_FAILED: a throttle refusal is not a credential failure and must
-    not inflate that metric. The throttle's own cache key names the actor, so
-    ``cache.add`` bounds the write to ONE row per actor key per window; the sink
-    is best-effort, because a failed write must neither change the 429 nor turn
-    it into a 5xx. task: T-20261119-011
+    """Record one bounded AUTH_THROTTLED row for an auth-scope 429 without credentials,
+    username, email, or IP; cache.add dedupes per actor key and failures never change the 429.
     """
     try:
         # The only caller is RefreshView, whose throttle_scope is always set.
@@ -798,7 +744,7 @@ def _record_throttled_refusal(request, view):
             detail={"reason": "throttled", "scope": scope},
         )
     except Exception:
-        # The log line names no request value either: the 429 is the response.
+        # Log line names no request value either.
         logger.exception("Throttled auth refusal audit write failed")
 
 
@@ -817,7 +763,7 @@ class RefreshView(TokenRefreshView):
 
     def post(self, request, *args, **kwargs):
         if not _refresh_origin_is_trusted(request):
-            # 403 before the body is read: a cross-origin probe must never sweep
+            # 403 before reading the body so a cross-origin probe cannot sweep
             # or mint from the victim's cookie.
             raise PermissionDenied("Cross-origin refresh requests are not allowed.")
         raw = _resolve_refresh_carrier(
@@ -829,18 +775,15 @@ class RefreshView(TokenRefreshView):
         return _set_refresh_cookie(response)
 
     def handle_exception(self, exc):
-        # super().post signals rejection by raising, so the sweep can only happen
-        # here. 429 throttle refusals are not a verdict on the token (parallel tabs
-        # share one budget), so only an authentication verdict sweeps.
+        # super().post signals rejection by raising. Only 401 sweeps the cookie;
+        # 429 is not a token verdict (parallel tabs share one budget).
         response = super().handle_exception(exc)
         if response.status_code == 401:
             response = _clear_refresh_cookie(response)
         return response
 
     def throttled(self, request, wait):
-        # AUD-026: the refusal is a durable, bounded fact even though it is not
-        # a verdict on the token. The audit sink cannot replace the 429.
-        # task: T-20261119-011
+        # Record the refusal; audit failure cannot replace the 429.
         _record_throttled_refusal(request, self)
         super().throttled(request, wait)
 
@@ -891,12 +834,10 @@ class LogoutView(APIView):
             # Nothing presented; no cookie can exist to sweep either.
             raise DRFValidationError({"refresh": ["This field is required."]})
         try:
-            # RefreshToken() verifies signature and expiry: an invalid or expired
-            # token is rejected rather than recorded.
+            # RefreshToken() verifies signature and expiry before recording.
             token = RefreshToken(raw)
         except TokenError:
-            # A dead cookie must not pin the browser: sweep it even while rejecting,
-            # or every future logout retries the same dead token.
+            # Clear a dead cookie while rejecting so the browser does not retry it.
             return _clear_refresh_cookie(
                 Response(
                     {"refresh": ["Invalid or expired token."]},
@@ -908,12 +849,8 @@ class LogoutView(APIView):
 
 
 def _blacklist_user_refresh_tokens(user):
-    """Session invalidation after critical account changes.
-
-    Blacklists every refresh token still outstanding for ``user`` so a pre-change
-    session cannot mint new access tokens after the credentials changed; the
-    caller runs it in the same transaction, and ``get_or_create`` makes it
-    idempotent under concurrent changes.
+    """Blacklist all outstanding refresh tokens for user so pre-change sessions
+    cannot mint access tokens. Caller runs this in the same transaction.
     """
     for outstanding in OutstandingToken.objects.filter(user=user):
         BlacklistedToken.objects.get_or_create(token=outstanding)
@@ -924,8 +861,7 @@ def _encoded_user_id(user):
 
 
 def _get_user(uid):
-    # Guard against None/empty uid: urlsafe_base64_decode(None) would raise
-    # AttributeError (500) instead of the documented 400.
+    # Guard empty uid: decode(None) raises AttributeError (500), not the documented 400.
     if not uid:
         return None
     try:
@@ -949,26 +885,19 @@ def _send_verification_email(user):
     )
 
 
-# Domain separation and payload for the signed access challenge. Literals on
-# purpose, not settings: the owner-side edge gate must reproduce them
-# character-for-character; only the ACCOUNT_CHALLENGE_* settings vary per deployment.
+# Signed access challenge literals are fixed, not settings: the owner-side edge
+# gate must reproduce them exactly; only ACCOUNT_CHALLENGE_* settings vary.
 CHALLENGE_SALT = "accounts.access-challenge"
 CHALLENGE_VALUE = "accounts-access"
 CHALLENGE_REFUSAL = "Access challenge required."
-# A valid challenge earns the truthful boolean; the message stays constant so
-# the two outcomes differ in that value only, never in shape or length.
+# Both probe outcomes differ only in the boolean, never in shape or length.
 _PROBE_MESSAGE = "Username availability checked."
 _PROBE_REPLAY_PREFIX = "accounts.username-probe.challenge"
 
 
 def _enforce_access_challenge(request):
-    """Optional signed-challenge hook for the access gate.
-
-    With ``ACCOUNT_CHALLENGE_SECRET`` unset the hook is disabled; otherwise the
-    request must carry a ``TimestampSigner`` token minted with that secret and the
-    ``CHALLENGE_SALT``/``CHALLENGE_VALUE`` domain, refused identically when
-    missing, foreign, tampered or stale. It runs after DRF throttling, so token
-    guessing is bounded by the endpoint's budget too.
+    """Optional signed-challenge hook: disabled when secret is unset; otherwise
+    requires a fresh valid TimestampSigner token with CHALLENGE_SALT/CHALLENGE_VALUE.
     """
     secret = settings.ACCOUNT_CHALLENGE_SECRET
     if not secret:
@@ -991,21 +920,14 @@ def _enforce_access_challenge(request):
 
 
 def _probe_challenge_ttl():
-    # A zero window disables the age check, not the single-use record, so the
-    # replay key must outlive the token instead of expiring with it.
+    # Zero window disables age check, not single-use, so replay key must outlive token.
     max_age = settings.ACCOUNT_CHALLENGE_MAX_AGE
     return max_age if max_age > 0 else None
 
 
 def _enforce_probe_challenge(request):
-    """Fail-closed challenge gate for the username probe.
-
-    Registration keeps the optional gate so a zero-config deployment can still
-    sign users up; the probe has no safe zero-config mode, so an unset secret
-    refuses every call instead of restoring the public oracle. A token admitted
-    here is single-use for the probe: the replay record is scoped to this
-    endpoint so the same token may still be spent on another endpoint that
-    shares the signed domain.
+    """Fail-closed username-probe gate: unset secret refuses every call.
+    Admitted tokens are single-use for this endpoint via the scoped replay record.
     """
     if not settings.ACCOUNT_CHALLENGE_SECRET:
         raise PermissionDenied(CHALLENGE_REFUSAL)
@@ -1020,13 +942,8 @@ def _enforce_probe_challenge(request):
 
 
 class _UsernameProbeHardThrottle(SimpleRateThrottle):
-    """Tighter per-IP cap on top of the view's ``username-probe`` scope.
-
-    Challenge issuance lives outside this service (the owner-side edge gate
-    mints the signed token), so minting cannot be throttled here; 3/min bounds
-    the oracle's volume even when a caller holds a generous mint budget. The
-    scoped 5/min default still applies, so the effective probe budget is the
-    tighter 3/min.
+    """Extra per-IP 3/min cap on top of the username-probe scope; challenge
+    issuance is outside this service, so minting cannot be throttled here.
     """
 
     scope = "username-probe-hard"
@@ -1080,7 +997,7 @@ def register(request):
     serializer = RegisterSerializer(data=request.data)
 
     if serializer.is_valid():
-        # Account creation and its audit row commit together.
+        # Account creation and audit row commit together.
         with transaction.atomic():
             user = serializer.save()
             AuditEvent.record(
@@ -1089,8 +1006,7 @@ def register(request):
                 detail={"username": user.username},
             )
 
-        # The pre-signup guest basket follows the new account; no basket mints
-        # nothing and adds no key.
+        # Guest basket follows the new account; none mints nothing.
         cart = merge_session_cart_into_user_cart(request, user)
         body = {
             "message": "User registered. Check your email to verify the account.",
@@ -1169,13 +1085,12 @@ def username_available(request):
             {"available": False, "message": "Username must be at least 3 characters."}
         )
 
-    # One lookup feeds both answers; neither side short-circuits the work.
+    # One lookup feeds both answers so neither side short-circuits.
     exists = User.objects.filter(username__iexact=username).exists()
     return Response({"available": not exists, "message": _PROBE_MESSAGE})
 
 
-# Token-carrying account mutations (no mail): the 'auth' budget and the entropy
-# of their one-time tokens bound them.
+# Token-carrying account mutations use the 'auth' budget; token entropy bounds them.
 @extend_schema(
     request=_UID_TOKEN_REQUEST,
     responses={200: _MESSAGE_RESPONSE, 400: ERROR_ENVELOPE_REF},
@@ -1185,8 +1100,7 @@ def username_available(request):
 @permission_classes([AllowAny])
 @throttle_scope("auth")
 def verify_email(request):
-    # Non-object JSON bodies have no .get; {} routes them into the invalid-link
-    # 400 (the _body_value shape) instead of a 500.
+    # Non-object JSON bodies route to the invalid-link 400, never a 500.
     payload = request.data if isinstance(request.data, dict) else {}
     user = _get_user(payload.get("uid"))
     token = payload.get("token", "")
@@ -1197,8 +1111,7 @@ def verify_email(request):
         )
 
     if not user.is_active:
-        # Activation and its audit row commit together; re-verifying an active
-        # account is a no-op and writes nothing.
+        # Activation and audit row commit together; re-verifying an active account is a no-op.
         with transaction.atomic():
             user.is_active = True
             user.save(update_fields=["is_active"])
@@ -1210,8 +1123,7 @@ def verify_email(request):
     return Response({"message": "Email verified. You can now log in."})
 
 
-# The three email-sending recovery endpoints get their own tighter 'recovery'
-# scope: every accepted request sends mail, so the budget is the mail-bomb bound.
+# Recovery endpoints send mail, so the tighter 'recovery' scope bounds mail-bomb volume.
 @extend_schema(
     request=_EMAIL_REQUEST,
     responses={
@@ -1349,50 +1261,32 @@ def reset_password(request):
         return Response(
             {"password": list(error.messages)}, status=status.HTTP_400_BAD_REQUEST
         )
-    # The credential change and its audit row commit together; the one-time token
-    # is deliberately not stored in detail (single-use evidence, not audit data).
+    # Credential change and audit row commit together; the one-time token is not stored.
     with transaction.atomic():
         user.set_password(password)
         user.save(update_fields=["password"])
-        # Every outstanding session dies with the password change, in the same
-        # transaction — no window where old sessions outlive new credentials.
+        # Blacklist all sessions in the same transaction so old sessions cannot outlive new credentials.
         _blacklist_user_refresh_tokens(user)
         AuditEvent.record(
             AuditEvent.EventType.AUTH_PASSWORD_RESET,
             actor=user,
             detail={"username": user.username},
         )
-        # Security alert beside the audit hook, in the same atomic block. It
-        # carries the username only and is log-only on failure, so an alert outage
-        # cannot undo a completed reset; the inbox is omitted deliberately.
+        # Security alert in the same transaction; log-only on failure so an alert
+        # outage cannot undo the reset, and the inbox is omitted deliberately.
         alerts.notify_security_change(
             f"Password reset completed for user {user.username} (id {user.pk})."
         )
     return Response({"message": "Password reset successfully. You can now log in."})
 
 
-# --- SPEC-17-05 [R-17.9]: TOTP enrollment for the MFA-required roles -------
-# Every endpoint here serves exactly the population enforcement blocks at
-# login (PRISTINE-13b asks requires_mfa at all three doors):
-# status/disable/trust are IsMfaRequired-gated, and setup/confirm carry
-# their own gate (a JWT session, or the credential bootstrap while no
-# device is active). The 'auth' scope bounds brute-forcing the 6-digit
-# code space like every other identity flow. Secrets leave the server
-# exactly once (setup response) and never again; nothing below returns or
-# logs one.
+# TOTP enrollment for MFA-required roles: routes are gated and 'auth'-throttled;
+# secrets leave the server only in the setup response and are never logged.
 
 
 class IsMfaRequired(BasePermission):
-    """The enrollment gate: exactly the accounts the login doors challenge.
-
-    ``common.permissions.IsPrivilegedRole`` answers the pre-13a question
-    (superuser / ``staff.manage``) and lives in a module this task may not
-    edit. Pinning the adapter here, over the same ``requires_mfa`` the
-    doors call, keeps enrollment and enforcement on ONE predicate -- an
-    account can never be blocked at login with no route to the factor that
-    blocks it. Denials raise ``PermissionDenied`` for the staff API's
-    uniform 403 rather than returning False, which DRF would render as a
-    401 for a guest (same reasoning as ``CapabilityPermission``).
+    """Enrollment gate using the same requires_mfa predicate as the login doors.
+    Denials raise PermissionDenied so guests get uniform 403, not 401.
     """
 
     message = "Multi-factor authentication management requires a role subject to MFA."
@@ -1404,29 +1298,24 @@ class IsMfaRequired(BasePermission):
 
 
 def _body_value(request, key):
-    # request.data may be any parsed JSON (a list body has no .get).
+    # request.data may be non-dict JSON (a list body has no .get).
     payload = request.data if isinstance(request.data, dict) else {}
     return payload.get(key)
 
 
-# The password-only bootstrap is for operational MFA-required roles. It must
-# never mint a factor for the Django superuser trust anchor: a staff admin who
-# can reset that account's password would otherwise attach a device they
-# control (#109). An authenticated superuser session keeps the normal path.
+# Password-only bootstrap must never mint a factor for the Django superuser trust anchor.
 MFA_SUPERUSER_BOOTSTRAP_REFUSED = (
     "Superuser accounts cannot be enrolled with a password alone."
 )
 
 
 def _authorize_enrollment(request):
-    """Shared setup/confirm gate: an MFA-required JWT caller, or the
-    credential bootstrap while no device is active (see MFASetupView).
-    Returns the target user, or an error response."""
+    """Shared setup/confirm gate: MFA-required JWT caller, or credential
+    bootstrap while no device is active. Returns (user, error_response)."""
     user = request.user
     if not user.is_authenticated:
         payload = request.data if isinstance(request.data, dict) else {}
-        # PR191-delta1: same gate as LoginView, before any credential check;
-        # a blocked attempt is neither authenticated nor counted.
+        # Same backoff gate as LoginView before credential check; blocked attempts are not counted.
         backoff = AccountLoginBackoff()
         username = submitted_username(request.data)
         retry_after = backoff.retry_after(username)
@@ -1439,14 +1328,13 @@ def _authorize_enrollment(request):
         )
         if user is None:
             backoff.record_failure(username)
-            # Uniform rejection: no signal whether username, password or both
-            # were wrong.
+            # Uniform rejection: no signal whether username, password, or both were wrong.
             return None, Response(
                 {"error": "Invalid credentials."},
                 status=status.HTTP_401_UNAUTHORIZED,
             )
-        # No reset here: password-only proof must not clear the lockout that
-        # also bounds TOTP guessing; a full login success remains the reset.
+        # No backoff reset here: password-only proof must not clear the lockout
+        # that also bounds TOTP guessing.
         if TOTPDevice.active_for(user) is not None:
             # Credentials alone must never reach an account with an active device.
             return None, Response(
@@ -1457,8 +1345,7 @@ def _authorize_enrollment(request):
                 status=status.HTTP_403_FORBIDDEN,
             )
         if user.is_superuser:
-            # Gate before setup/confirm touch any device row: no secret is
-            # minted and no pending device is created for the trust anchor.
+            # Gate before any device row is touched: no secret or pending device for the trust anchor.
             return None, Response(
                 {"error": MFA_SUPERUSER_BOOTSTRAP_REFUSED},
                 status=status.HTTP_403_FORBIDDEN,
@@ -1472,10 +1359,8 @@ def _authorize_enrollment(request):
 
 
 def _consume_code(device, code):
-    """Verify `code` against `device` and persist the replay watermark.
-
-    Returns the matched counter, or None when wrong/expired/replayed (in which
-    case nothing is written).
+    """Verify code against device and persist the replay watermark; return the
+    matched counter, or None when wrong/expired/replayed (nothing written).
     """
     counter = totp.verify_code(
         device.secret,
@@ -1492,9 +1377,7 @@ class MFAStatusView(APIView):
     """GET /api/v1/account/mfa/status/ — {enabled} only, never the secret."""
 
     permission_classes = [IsMfaRequired]
-    # The accounts URLConf wiring guard requires a scope on every route;
-    # 'auth' matches the sibling MFA endpoints (this one is read-only, but
-    # the budget also bounds enabled-state probing).
+    # URLConf wiring guard requires a scope; 'auth' matches sibling MFA endpoints.
     throttle_scope = "auth"
 
     @extend_schema(responses={200: _ENABLED_RESPONSE, 403: ERROR_ENVELOPE_REF})
@@ -1531,8 +1414,7 @@ class MFASetupView(APIView):
     valid confirm.
     """
 
-    # Public: an unconfirmed device holds no JWT; the enrollment proof is the
-    # credential (_authorize_enrollment refuses everything else).
+    # Public: unconfirmed device holds no JWT; _authorize_enrollment is the credential gate.
     permission_classes = [AllowAny]
     throttle_scope = "auth"
 
@@ -1581,15 +1463,13 @@ class MFASetupView(APIView):
                 {"code": [MFA_CODE_INVALID]}, status=status.HTTP_400_BAD_REQUEST
             )
         with transaction.atomic():
-            # get_or_create retries the IntegrityError; setup always mints a fresh
-            # secret, never reuses a stale one.
+            # get_or_create retries IntegrityError; setup always mints a fresh secret.
             device, _ = TOTPDevice.objects.get_or_create(user=user)
             device.secret = totp.generate_secret()
             device.enabled = False
             device.confirmed_at = None
             device.last_used_counter = None
-            # A rotated secret is a new factor, so any prior trust lapses rather
-            # than carrying over to a secret nobody has vetted.
+            # A rotated secret is a new factor, so prior trust lapses.
             device.trusted_until = None
             device.save(
                 update_fields=[
@@ -1619,8 +1499,7 @@ class MFAConfirmView(APIView):
     the secret just enrolled.
     """
 
-    # Public: a pending device cannot hold a JWT yet, so the same enrollment
-    # proof is the credential.
+    # Public: a pending device cannot hold a JWT yet, so enrollment proof is the credential.
     permission_classes = [AllowAny]
     throttle_scope = "auth"
 
@@ -1714,8 +1593,7 @@ class MFADisableView(APIView):
             )
         with transaction.atomic():
             device.enabled = False
-            # A factor that is off has nothing to trust; clearing the TTL means a
-            # later re-enrollment starts from the challenge.
+            # Disabled factor has nothing to trust, so clear the trusted TTL.
             device.trusted_until = None
             device.save(update_fields=["enabled", "trusted_until"])
         return Response({"enabled": False})
@@ -1761,8 +1639,6 @@ class MFATrustDeviceView(APIView):
     def post(self, request):
         device = TOTPDevice.active_for(request.user)
         if device is None:
-            # No factor to make trustworthy; this names the missing precondition
-            # rather than the login-path enrollment message.
             return Response(
                 {"code": ["Multi-factor authentication is not enabled."]},
                 status=status.HTTP_400_BAD_REQUEST,
