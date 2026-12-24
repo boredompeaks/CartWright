@@ -5,6 +5,8 @@ import FilterBar, { CountFade } from "@/components/FilterBar";
 import GridSkeleton from "@/components/GridSkeleton";
 import Pagination from "@/components/Pagination";
 import ProductCard from "@/components/ProductCard";
+import RetryOnOverload from "@/components/RetryOnOverload";
+import { isOverload, type ApiError } from "@/lib/api";
 import { site } from "@/lib/site";
 import { fetchProductsPage } from "@/lib/products-api";
 import {
@@ -14,6 +16,7 @@ import {
   parseFilters,
   type ProductFilters,
 } from "@/lib/filters";
+import type { ProductPage } from "@/lib/types";
 
 type SearchParams = Record<string, string | string[] | undefined>;
 type Props = { searchParams: Promise<SearchParams> };
@@ -42,7 +45,6 @@ export async function generateMetadata({
 
 export default async function ProductsPage({ searchParams }: Props) {
   const filters = parseFilters(await searchParams);
-  const key = filtersToParams(filters).toString();
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6">
@@ -64,10 +66,8 @@ export default async function ProductsPage({ searchParams }: Props) {
       </div>
 
       <div className="mt-6">
-        <Suspense
-          key={key}
-          fallback={<GridSkeleton gridClassName={GRID_CLASS} />}
-        >
+        {/* Unkeyed, so the last results stay up while the next ones load. */}
+        <Suspense fallback={<GridSkeleton gridClassName={GRID_CLASS} />}>
           <ProductGrid filters={filters} />
         </Suspense>
       </div>
@@ -96,10 +96,38 @@ async function ResultCount({ filters }: { filters: ProductFilters }) {
 }
 
 async function ProductGrid({ filters }: { filters: ProductFilters }) {
-  const page = await fetchProductsPage(filtersToParams(filters)).catch(
-    () => null,
+  const params = filtersToParams(filters);
+  let overload: ApiError | null = null;
+  const page = await fetchProductsPage(params).catch((err: unknown) => {
+    if (isOverload(err)) overload = err as ApiError;
+    return null;
+  });
+  const shed = overload as ApiError | null;
+
+  return (
+    <RetryOnOverload
+      queryKey={params.toString()}
+      overloaded={shed !== null}
+      retryAfterMs={shed?.retryAfterMs}
+      keep={page !== null}
+      placeholder={<GridSkeleton gridClassName={GRID_CLASS} />}
+    >
+      {page ? (
+        <Results filters={filters} page={page} />
+      ) : (
+        <LoadFailed filters={filters} message={shed?.message} />
+      )}
+    </RetryOnOverload>
   );
-  if (!page) return <LoadFailed filters={filters} />;
+}
+
+function Results({
+  filters,
+  page,
+}: {
+  filters: ProductFilters;
+  page: ProductPage;
+}) {
   const { results, current_page, total_pages } = page;
 
   const buildHref = (target: number) =>
@@ -149,14 +177,20 @@ function EmptyResults() {
 
 // Distinct from the empty state, which would wrongly suggest widening filters.
 // A plain link retry forces a server re-render with no JS island.
-function LoadFailed({ filters }: { filters: ProductFilters }) {
+function LoadFailed({
+  filters,
+  message = "The request failed. Retry, or come back in a moment.",
+}: {
+  filters: ProductFilters;
+  message?: string;
+}) {
   return (
     <div className="mt-16 py-16 text-center">
       <p className="font-display text-2xl tracking-tight">
         We couldn&apos;t load the fragrances.
       </p>
       <p className="mx-auto mt-3 max-w-sm text-ink-secondary">
-        The request failed. Retry, or come back in a moment.
+        {message}
       </p>
       <a
         href={filtersToPath(filters)}
