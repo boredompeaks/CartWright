@@ -1,10 +1,14 @@
-"""A search waits for a busy gate instead of being shed, without taking the
-threads cart, checkout and health need."""
+"""Search is shed first: it never takes the slot the cart needs, waits lowest,
+and is the first waiter to lose its thread."""
 
+import random
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from pathlib import Path
 from unittest import skipUnless
 
 from django.core.cache import cache
@@ -19,9 +23,11 @@ from django.test import (
 )
 
 from common.admission import (
+    ADMIN,
     CART,
+    CATALOGUE_LIST,
     CATALOGUE_SEARCH,
-    DEFAULT,
+    CLASSES,
     MONEY,
     AdmissionController,
     AdmissionControlMiddleware,
@@ -29,10 +35,20 @@ from common.admission import (
     reset_admission_controller,
 )
 from products.models import Product
+from tests.test_admission_control import isolated_env
 
 SEARCH_PATH = "/api/v1/store/products/?search=oud"
-PAYMENT_PATH = "/api/v1/store/orders/payment/"
 CART_PATH = "/api/v1/store/cart/"
+
+# Shipped budgets per thread count, written out: threads -> (slots, money
+# reserve, search limit, searches admitted on an idle gate, cart limit).
+SHIPPED = {
+    2: (1, 0, 1, 0, 1),
+    4: (3, 1, 1, 1, 3),
+    5: (4, 1, 1, 1, 4),
+    6: (5, 1, 2, 2, 5),
+    8: (7, 1, 4, 4, 7),
+}
 
 
 def wait_until(predicate):
@@ -44,138 +60,294 @@ def wait_until(predicate):
     return False
 
 
-def shipped_gate(**overrides):
-    """The default 4-thread worker's budgets."""
+def shipped_gate(threads, **overrides):
+    slots, reserved, search, _, cart = SHIPPED[threads]
     kwargs = {
-        "global_limit": 3,
-        "reserved": 1,
-        "minimum": 2,
-        "maximum": 3,
-        "class_limits": {CATALOGUE_SEARCH: 1},
-        "thread_limit": 4,
-        "search_wait_seconds": 10,
+        "global_limit": slots,
+        "reserved": reserved,
+        "minimum": slots,
+        "maximum": slots,
+        "class_limits": {
+            CATALOGUE_SEARCH: search,
+            CATALOGUE_LIST: max(1, min(slots, threads - 3)),
+            CART: cart,
+        },
+        "thread_limit": threads,
+        "wait_seconds": 5,
+        "protected_wait_seconds": 5,
+        "search_wait_seconds": 5,
     }
     kwargs.update(overrides)
     return AdmissionController(**kwargs)
 
 
-class ParkedSearchTests(SimpleTestCase):
+class GateTestCase(SimpleTestCase):
     def setUp(self):
-        self.pool = ThreadPoolExecutor(max_workers=4)
+        self.pool = ThreadPoolExecutor(max_workers=16)
         self.addCleanup(self.pool.shutdown)
 
-    def _park(self, gate):
-        future = self.pool.submit(gate.acquire, CATALOGUE_SEARCH)
-        self.assertTrue(wait_until(lambda: gate.snapshot()["waiters"] == 1))
+    def park(self, gate, cls):
+        before = gate.snapshot()["waiters"]
+        future = self.pool.submit(gate.acquire, cls)
+        self.assertTrue(wait_until(lambda: gate.snapshot()["waiters"] == before + 1))
         return future
 
-    def test_cart_checkout_and_health_get_a_thread_while_a_search_waits(self):
-        gate = shipped_gate()
-        entered, hold = threading.Event(), threading.Event()
-        self.addCleanup(hold.set)
+    def fill(self, gate, cls):
+        """Every permit of ``cls`` an idle gate grants without waiting."""
+        held = []
+        while gate._can_grant_locked(cls):
+            held.append(gate.acquire(cls))
+        return held
 
-        def view(request):
-            if request.GET.get("search") == "slow":
-                entered.set()
-                hold.wait(10)
-            return HttpResponse("ok")
+    def assert_drained(self, gate):
+        snapshot = gate.snapshot()
+        self.assertEqual((snapshot["inflight"], snapshot["waiters"]), (0, 0))
 
-        middleware = AdmissionControlMiddleware(view, controller=gate)
-        factory = RequestFactory()
 
-        def submit(path, method="get"):
-            return self.pool.submit(middleware, getattr(factory, method)(path))
+class OrderingTests(GateTestCase):
+    def test_searches_never_fill_the_slot_the_cart_needs(self):
+        for threads, (*_, searches, _cart) in SHIPPED.items():
+            with self.subTest(threads=threads):
+                gate = shipped_gate(threads)
+                held = self.fill(gate, CATALOGUE_SEARCH)
+                self.assertEqual(len(held), searches)
+                cart = gate.acquire(CART)
+                self.assertTrue(cart)
+                for permit in [*held, cart]:
+                    gate.release(permit)
+                self.assert_drained(gate)
 
-        running = submit("/api/v1/store/products/?search=slow")
-        self.assertTrue(entered.wait(5))
-        parked = submit(SEARCH_PATH)
-        self.assertTrue(wait_until(lambda: gate.snapshot()["waiters"] == 1))
-        # Every further search is turned away, so two threads stay free.
-        for _ in range(4):
-            self.assertEqual(submit(SEARCH_PATH).result(timeout=2).status_code, 503)
-        self.assertEqual(
-            submit(PAYMENT_PATH, "post").result(timeout=2).status_code, 200
-        )
-        self.assertEqual(submit("/health/").result(timeout=2).status_code, 200)
-        self.assertEqual(submit(CART_PATH).result(timeout=2).status_code, 503)
-        self.assertFalse(parked.done())
-        hold.set()
-        self.assertEqual(running.result(timeout=5).status_code, 200)
-        self.assertEqual(parked.result(timeout=5).status_code, 200)
-        self.assertEqual(gate.snapshot()["inflight"], 0)
+    def test_a_search_is_not_handed_the_last_cart_slot(self):
+        gate = shipped_gate(5)
+        carts = self.fill(gate, CART)
+        self.assertEqual(len(carts), 2)
+        search = self.park(gate, CATALOGUE_SEARCH)
+        gate.release(carts.pop())
+        # One general slot is free and stays free.
+        self.assertEqual(gate.snapshot()["inflight"], 1)
+        self.assertFalse(search.done())
+        gate.release(carts.pop())
+        permit = search.result(timeout=2)
+        self.assertTrue(permit)
+        gate.release(permit)
+        self.assert_drained(gate)
 
-    def test_a_parked_search_yields_its_thread_to_money(self):
-        gate = shipped_gate()
-        running = gate.acquire(CATALOGUE_SEARCH)
-        parked = self._park(gate)
-        first = gate.acquire(MONEY)
-        self.assertEqual(gate.snapshot()["waiters"], 1)
-        # A second payment would leave no thread outside the gate.
-        second = gate.acquire(MONEY)
-        self.assertTrue(second)
-        self.assertFalse(parked.result(timeout=2))
-        self.assertEqual(gate.snapshot()["shed"][CATALOGUE_SEARCH], 1)
-        for permit in (running, first, second):
+    def test_a_freed_slot_goes_to_cart_then_listing_then_search(self):
+        # A larger pool, so all three can wait at once.
+        gate = shipped_gate(8, thread_limit=12)
+        carts = self.fill(gate, CART)
+        order = []
+
+        def take(cls):
+            permit = gate.acquire(cls)
+            order.append(cls)
+            return permit
+
+        waiting = {}
+        # Arrival order is the reverse of the priority order.
+        for count, cls in enumerate((CATALOGUE_SEARCH, CATALOGUE_LIST), 1):
+            waiting[cls] = self.pool.submit(take, cls)
+            self.assertTrue(wait_until(lambda n=count: gate.snapshot()["waiters"] == n))
+        cart = self.pool.submit(take, CART)
+        self.assertTrue(wait_until(lambda: gate.snapshot()["waiters"] == 3))
+        for served, future in enumerate((cart, waiting[CATALOGUE_LIST]), 1):
+            gate.release(carts.pop())
+            self.assertTrue(future.result(timeout=2))
+            self.assertEqual(len(order), served)
+        self.assertEqual(order, [CART, CATALOGUE_LIST])
+        self.assertFalse(waiting[CATALOGUE_SEARCH].done())
+        for permit in [*carts, cart.result(), waiting[CATALOGUE_LIST].result()]:
             gate.release(permit)
+        permit = waiting[CATALOGUE_SEARCH].result(timeout=2)
+        gate.release(permit)
+        self.assert_drained(gate)
 
-    def test_a_blocked_payment_takes_the_parked_search_queue_place(self):
-        gate = shipped_gate(global_limit=2, maximum=2, protected_wait_seconds=5)
-        running = gate.acquire(CATALOGUE_SEARCH)
-        parked = self._park(gate)
-        first = gate.acquire(MONEY)
-        self.assertEqual(gate.snapshot()["waiters"], 1)
-        payment = self.pool.submit(gate.acquire, MONEY)
-        self.assertFalse(parked.result(timeout=2))
-        gate.release(first)
-        second = payment.result(timeout=2)
-        self.assertTrue(second)
-        gate.release(second)
-        gate.release(running)
+    def test_a_full_pool_evicts_the_lowest_and_oldest_waiter_first(self):
+        gate = shipped_gate(8)
+        carts = self.fill(gate, CART)
+        listing = self.park(gate, CATALOGUE_LIST)
+        # Five slots and two waiters leave no thread after the next search.
+        older = self.park(gate, CATALOGUE_SEARCH)
+        newer = self.pool.submit(gate.acquire, CATALOGUE_SEARCH)
+        self.assertFalse(older.result(timeout=2))
+        self.assertFalse(newer.done())
+        cart = self.pool.submit(gate.acquire, CART)
+        self.assertFalse(newer.result(timeout=2))
+        self.assertFalse(listing.done())
+        for permit in carts:
+            gate.release(permit)
+        gate.release(cart.result(timeout=2))
+        gate.release(listing.result(timeout=2))
+        self.assert_drained(gate)
 
-    def test_a_handed_over_search_admits_no_successor(self):
-        gate = shipped_gate()
-        running = gate.acquire(CATALOGUE_SEARCH)
-        parked = self._park(gate)
-        gate.release(running)
-        handed = parked.result(timeout=2)
-        self.assertTrue(handed)
-        successor = self.pool.submit(gate.acquire, CATALOGUE_SEARCH)
-        self.assertFalse(successor.result(timeout=2))
-        gate.release(handed)
+    def test_money_takes_a_waiting_search_thread_at_every_size(self):
+        for threads in (4, 5, 6, 8):
+            with self.subTest(threads=threads):
+                gate = shipped_gate(threads)
+                held = self.fill(gate, CATALOGUE_SEARCH)
+                held += self.fill(gate, CART)
+                waiting = []
+                while gate.snapshot()["inflight"] + len(waiting) < threads - 1:
+                    waiting.append(self.park(gate, CATALOGUE_SEARCH))
+                self.assertTrue(waiting)
+                money = gate.acquire(MONEY)
+                self.assertTrue(money)
+                # The payment's thread came off the oldest search.
+                self.assertFalse(waiting[0].result(timeout=2))
+                for permit in [*held, money]:
+                    gate.release(permit)
+                for future in waiting[1:]:
+                    permit = future.result(timeout=2)
+                    if permit:
+                        gate.release(permit)
+                self.assertTrue(
+                    wait_until(lambda g=gate: g.snapshot()["inflight"] == 0)
+                )
+                self.assert_drained(gate)
+
+    def test_a_two_thread_worker_turns_search_away_and_serves_the_cart(self):
+        gate = shipped_gate(2)
+        self.assertFalse(gate.acquire(CATALOGUE_SEARCH))
         cart = gate.acquire(CART)
         self.assertTrue(cart)
         gate.release(cart)
+        self.assert_drained(gate)
 
-    def test_a_parked_wait_does_not_shrink_the_limit(self):
-        gate = shipped_gate(adjust_every=1, target_queue_ms=0)
+    def test_the_search_wait_is_bounded_and_zero_turns_only_it_off(self):
+        for wait in (0.05, 0):
+            with self.subTest(wait=wait):
+                gate = shipped_gate(4, search_wait_seconds=wait)
+                held = gate.acquire(CATALOGUE_SEARCH)
+                started = time.monotonic()
+                self.assertFalse(gate.acquire(CATALOGUE_SEARCH))
+                self.assertGreaterEqual(time.monotonic() - started, wait)
+                self.assertLess(time.monotonic() - started, 2)
+                other = gate.acquire(CART)
+                cart = self.park(gate, CART)
+                gate.release(other)
+                permit = cart.result(timeout=2)
+                self.assertTrue(permit)
+                gate.release(held)
+                gate.release(permit)
+                self.assert_drained(gate)
+
+    def test_a_search_wait_does_not_shrink_the_limit(self):
+        gate = shipped_gate(4, adjust_every=1, target_queue_ms=0, minimum=2)
         running = gate.acquire(CATALOGUE_SEARCH)
-        parked = self._park(gate)
+        parked = self.park(gate, CATALOGUE_SEARCH)
         gate.release(running)
-        self.assertTrue(parked.result(timeout=2))
+        permit = parked.result(timeout=2)
         self.assertEqual(gate.snapshot()["queue_delay_ms"], 0)
+        gate.release(permit)
 
-    def test_the_wait_is_bounded(self):
-        gate = shipped_gate(search_wait_seconds=0.05)
+    def test_a_search_wait_is_not_measured_as_service_time(self):
+        gate = shipped_gate(4)
         running = gate.acquire(CATALOGUE_SEARCH)
-        self.assertFalse(gate.acquire(CATALOGUE_SEARCH))
-        self.assertEqual(gate.snapshot()["waiters"], 0)
+        middleware = AdmissionControlMiddleware(
+            lambda request: HttpResponse("ok"), controller=gate
+        )
+        served = self.pool.submit(middleware, RequestFactory().get(SEARCH_PATH))
+        self.assertTrue(wait_until(lambda: gate.snapshot()["waiters"] == 1))
+        time.sleep(0.3)
         gate.release(running)
+        self.assertEqual(served.result(timeout=2).status_code, 200)
+        self.assertLess(gate.snapshot()["latency_ms"], 150)
 
-    def test_other_classes_are_still_shed_at_once(self):
-        gate = shipped_gate()
-        running = gate.acquire(CATALOGUE_SEARCH)
-        parked = self._park(gate)
-        for cls in (CART, DEFAULT):
-            self.assertFalse(gate.acquire(cls))
-        gate.release(running)
-        gate.release(parked.result(timeout=2))
 
-    def test_a_two_thread_worker_never_parks_a_search(self):
-        gate = shipped_gate(global_limit=1, minimum=1, maximum=1, reserved=0,
-                            thread_limit=2)  # fmt: skip
-        running = gate.acquire(CATALOGUE_SEARCH)
-        self.assertFalse(self.pool.submit(gate.acquire, CATALOGUE_SEARCH).result(2))
-        gate.release(running)
+class StormTests(SimpleTestCase):
+    """Real threads, one per gunicorn thread, under a search flood."""
+
+    def test_no_cart_or_money_refusal_lost_wakeup_or_leak(self):
+        for threads in (2, 4, 5, 6, 8):
+            with self.subTest(threads=threads):
+                self.run_storm(threads)
+
+    def run_storm(self, threads):
+        gate = shipped_gate(threads, wait_seconds=0.002, search_wait_seconds=0.002)
+        # One shopper at a time per lane, the other threads flood.
+        lanes = {CART: threading.Lock(), MONEY: threading.Lock()}
+        refused = []
+
+        def request(seed):
+            cls = random.Random(seed).choice(
+                [CATALOGUE_SEARCH] * 6 + [CATALOGUE_LIST, ADMIN, CART, MONEY]
+            )
+            lane = lanes.get(cls)
+            if lane and not lane.acquire(blocking=False):
+                cls, lane = CATALOGUE_SEARCH, None
+            try:
+                permit = gate.acquire(cls)
+                if permit:
+                    time.sleep(0.0005)
+                    gate.release(permit)
+                elif lane:
+                    refused.append(cls)
+            finally:
+                if lane:
+                    lane.release()
+
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            list(pool.map(request, range(1500), timeout=60))
+        snapshot = gate.snapshot()
+        # At two threads nothing can wait; at four, a payment, a listing and a
+        # search running together leave no thread for the cart to wait in.
+        if threads >= 4:
+            self.assertNotIn(MONEY, refused)
+        if threads >= 5:
+            self.assertEqual(refused, [])
+        self.assertEqual((snapshot["inflight"], snapshot["waiters"]), (0, 0))
+        self.assertEqual(set(snapshot["by_class"].values()), {0})
+        for cls in CLASSES:
+            self.assertEqual(snapshot["admitted"][cls], snapshot["completed"][cls])
+
+
+class SettingsTests(SimpleTestCase):
+    def boot(self, **env):
+        backend = Path(__file__).resolve().parents[1]
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import django; django.setup(); "
+                "from common.admission import get_admission_controller as get; "
+                "g = get(); "
+                "print(g.global_limit, g.reserved, "
+                "g.class_limits['catalogue_search'], g.class_limits['cart'], "
+                "g.minimum, g.search_wait_seconds)",
+            ],
+            cwd=backend,
+            env=isolated_env(
+                ADMISSION_ENABLED="true",
+                ADMISSION_CPU_CORES="2",
+                DJANGO_SETTINGS_MODULE="config.settings",
+                **env,
+            ),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.split()
+
+    def test_budgets_follow_the_thread_count(self):
+        for threads, (slots, reserved, search, _, cart) in SHIPPED.items():
+            with self.subTest(threads=threads):
+                booted = self.boot(GUNICORN_THREADS=str(threads))
+                self.assertEqual(
+                    [int(value) for value in booted[:4]],
+                    [slots, reserved, search, cart],
+                )
+
+    def test_a_shrunk_limit_keeps_at_least_three_slots(self):
+        self.assertEqual(self.boot(GUNICORN_THREADS="8")[4], "3")
+
+    def test_the_search_wait_override(self):
+        cases = (({}, "0.25"), ({"ADMISSION_SEARCH_WAIT_MS": "0"}, "0.0"),
+                 ({"ADMISSION_SEARCH_WAIT_MS": "900"}, "0.6"),
+                 ({"ADMISSION_SEARCH_WAIT_MS": "-1"}, "0.0"))  # fmt: skip
+        for env, expected in cases:
+            with self.subTest(env=env):
+                self.assertEqual(self.boot(**env)[5], expected)
 
 
 @override_settings(
@@ -184,6 +356,7 @@ class ParkedSearchTests(SimpleTestCase):
     ADMISSION_INITIAL_SLOTS=3,
     ADMISSION_MAX_SLOTS=3,
     ADMISSION_RESERVED_SLOTS=1,
+    ADMISSION_SEARCH_WAIT_MS=600,
 )
 @skipUnless(connection.vendor == "postgresql", "needs a real table lock")
 class ConcurrentSearchTests(TransactionTestCase):
@@ -194,18 +367,22 @@ class ConcurrentSearchTests(TransactionTestCase):
         for name in ("Oud Noir", "Rose Water"):
             Product.objects.create(name=name, price=Decimal("10.00"), stock=1, size=50)
 
-    def test_a_second_search_on_a_busy_worker_is_served(self):
+    def test_a_cart_is_served_and_a_second_search_waits_for_a_held_search(self):
         statuses = {}
 
-        def search(term):
+        def get(key, path):
             try:
-                response = Client().get(f"/api/v1/store/products/?search={term}")
-                statuses[term] = response.status_code
+                statuses[key] = Client().get(path).status_code
             finally:
                 connection.close()
 
-        first, second = (
-            threading.Thread(target=search, args=(term,)) for term in ("oud", "rose")
+        first, second, cart = (
+            threading.Thread(target=get, args=args)
+            for args in (
+                ("oud", "/api/v1/store/products/?search=oud"),
+                ("rose", "/api/v1/store/products/?search=rose"),
+                ("cart", CART_PATH),
+            )
         )
         gate = get_admission_controller()
         with transaction.atomic():
@@ -213,6 +390,9 @@ class ConcurrentSearchTests(TransactionTestCase):
                 cursor.execute("LOCK TABLE products_products IN ACCESS EXCLUSIVE MODE")
             first.start()
             self.assertTrue(wait_until(lambda: gate.snapshot()["inflight"] == 1))
+            cart.start()
+            cart.join(5)
+            self.assertEqual(statuses, {"cart": 200})
             second.start()
             self.assertTrue(
                 wait_until(
@@ -221,4 +401,4 @@ class ConcurrentSearchTests(TransactionTestCase):
             )
         first.join(10)
         second.join(10)
-        self.assertEqual(statuses, {"oud": 200, "rose": 200})
+        self.assertEqual(statuses, {"cart": 200, "oud": 200, "rose": 200})

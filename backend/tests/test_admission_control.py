@@ -435,67 +435,69 @@ class PriorityTests(SimpleTestCase):
 
     def test_ordinary_waiters_never_park_in_the_reserved_thread(self):
         controller = AdmissionController(
-            global_limit=4,
+            global_limit=3,
             reserved=1,
             class_limits={CATALOGUE_SEARCH: 1},
-            wait_seconds=2,
+            wait_seconds=5,
             max_waiters=4,
+            thread_limit=4,
         )
-        self.assertTrue(controller.acquire(CATALOGUE_SEARCH))
+        held = controller.acquire(CATALOGUE_SEARCH)
+        self.assertTrue(held)
+        outcomes = []
+        threads = [
+            threading.Thread(
+                target=lambda: outcomes.append(controller.acquire(CATALOGUE_SEARCH)),
+                daemon=True,
+            )
+            for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 2))
 
-        def waiter():
-            if controller.acquire(CATALOGUE_SEARCH):
-                controller.release(CATALOGUE_SEARCH)
-
-        thread = threading.Thread(target=waiter, daemon=True)
-        thread.start()
-        # The search budget is full, so the waiter parks; general entries 1 < 2
-        # (the ordinary pool keeps one slot for the staff detail).
-        self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 1))
-
-        # A second waiter would take a reserved thread: refused at once.
-        started = time.monotonic()
-        self.assertFalse(controller.acquire(CATALOGUE_SEARCH))
-        self.assertLess(time.monotonic() - started, 0.5)
+        # The reserved slot still admits money, and its thread comes off a waiter.
+        money = controller.acquire(MONEY)
+        self.assertTrue(money)
         self.assertEqual(controller.snapshot()["waiters"], 1)
-
-        # The reserved slot still admits money while the waiter is parked.
-        self.assertTrue(controller.acquire(MONEY))
-        controller.release(CATALOGUE_SEARCH)
-        thread.join(5)
-        self.assertFalse(thread.is_alive())
-        controller.release(MONEY)
+        controller.release(held)
+        for thread in threads:
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(sum(bool(permit) for permit in outcomes), 1)
+        for permit in [money, *filter(None, outcomes)]:
+            controller.release(permit)
+        self.assertEqual(controller.snapshot()["inflight"], 0)
 
     def test_waiters_are_capped_so_the_queue_is_bounded(self):
         controller = AdmissionController(
             global_limit=4,
             reserved=1,
             class_limits={CATALOGUE_SEARCH: 1},
-            wait_seconds=2,
+            wait_seconds=5,
             max_waiters=1,
         )
-        self.assertTrue(controller.acquire(CATALOGUE_SEARCH))
-        thread = threading.Thread(
-            target=lambda: (
-                controller.release(CATALOGUE_SEARCH)
-                if controller.acquire(CATALOGUE_SEARCH)
-                else None
-            ),
-            daemon=True,
-        )
-        thread.start()
+        held = controller.acquire(CATALOGUE_SEARCH)
+        self.assertTrue(held)
+        outcomes = {}
+
+        def waiter(name):
+            outcomes[name] = controller.acquire(CATALOGUE_SEARCH)
+
+        older = threading.Thread(target=waiter, args=("older",), daemon=True)
+        older.start()
         self.assertTrue(wait_until(lambda: controller.snapshot()["waiters"] == 1))
-
-        started = time.monotonic()
-        self.assertFalse(controller.acquire(CATALOGUE_SEARCH))
-        self.assertLess(time.monotonic() - started, 0.5)
-        self.assertFalse(controller.acquire(CATALOGUE_SEARCH))
+        newer = threading.Thread(target=waiter, args=("newer",), daemon=True)
+        newer.start()
+        older.join(5)
+        self.assertIs(outcomes["older"], False)
         self.assertEqual(controller.snapshot()["waiters"], 1)
-        self.assertEqual(controller.snapshot()["rejected"][CATALOGUE_SEARCH], 2)
+        self.assertEqual(controller.snapshot()["shed"][CATALOGUE_SEARCH], 1)
 
-        controller.release(CATALOGUE_SEARCH)
-        thread.join(5)
-        self.assertFalse(thread.is_alive())
+        controller.release(held)
+        newer.join(5)
+        self.assertTrue(outcomes["newer"])
+        controller.release(outcomes["newer"])
 
     def test_money_evicts_an_ordinary_waiter(self):
         controller = AdmissionController(
@@ -575,9 +577,9 @@ class DiagnosticBudgetTests(SimpleTestCase):
 
     def test_the_diagnostic_reserve_follows_the_adaptive_limit(self):
         controller = AdmissionController(
-            global_limit=3, reserved=1, minimum=2, maximum=8, adjust_every=1
+            global_limit=4, reserved=1, minimum=2, maximum=8, adjust_every=1
         )
-        self.assertEqual(controller.ordinary_limit, 2)
+        self.assertEqual(controller.ordinary_limit, 3)
         self.assertEqual(controller.diagnostic_reserve, 1)
         permit = controller.acquire(CART)
         controller.release(permit, 1.0)
@@ -599,13 +601,15 @@ class DiagnosticBudgetTests(SimpleTestCase):
         # ordinary slot is kept for it; catalogue traffic stops below it and
         # the money reserve stays untouched.
         controller = AdmissionController(
-            global_limit=3,
+            global_limit=4,
             reserved=1,
-            class_limits={CATALOGUE_LIST: 2, HEALTH_DETAIL: 1},
+            class_limits={CATALOGUE_LIST: 3, HEALTH_DETAIL: 1},
             wait_seconds=0,
         )
         catalogue = controller.acquire(CATALOGUE_LIST)
         self.assertTrue(catalogue)
+        second = controller.acquire(CATALOGUE_LIST)
+        self.assertTrue(second)
         self.assertFalse(
             controller.acquire(CATALOGUE_LIST), "catalogue took the detail's slot"
         )
@@ -615,29 +619,30 @@ class DiagnosticBudgetTests(SimpleTestCase):
         money = controller.acquire(MONEY)
         self.assertTrue(money, "the detail took the money reserve")
         self.assertFalse(controller.acquire(MONEY))
-        self.assertEqual(controller.snapshot()["inflight"], 3)
-        for permit in (catalogue, detail, money):
+        self.assertEqual(controller.snapshot()["inflight"], 4)
+        for permit in (catalogue, second, detail, money):
             controller.release(permit)
         self.assertEqual(controller.snapshot()["inflight"], 0)
 
         # The detail's own slot does not shrink the general lane.
-        detail_first = AdmissionController(global_limit=3, reserved=1, wait_seconds=0)
+        detail_first = AdmissionController(global_limit=4, reserved=1, wait_seconds=0)
         self.assertTrue(detail_first.acquire(HEALTH_DETAIL))
         self.assertTrue(detail_first.acquire(CATALOGUE_LIST))
 
         # Money is outside the ordinary pool: its slot does not count there.
-        money_first = AdmissionController(global_limit=3, reserved=1, wait_seconds=0)
+        money_first = AdmissionController(global_limit=4, reserved=1, wait_seconds=0)
         self.assertTrue(money_first.acquire(MONEY))
         self.assertTrue(money_first.acquire(CATALOGUE_LIST))
         self.assertTrue(money_first.acquire(HEALTH_DETAIL))
 
         # The detail never overflows the ordinary pool into the reserve.
         wide = AdmissionController(
-            global_limit=3,
+            global_limit=4,
             reserved=1,
             class_limits={HEALTH_DETAIL: 2},
             wait_seconds=0,
         )
+        self.assertTrue(wide.acquire(CATALOGUE_LIST))
         self.assertTrue(wide.acquire(CATALOGUE_LIST))
         self.assertTrue(wide.acquire(HEALTH_DETAIL))
         self.assertFalse(
@@ -937,12 +942,18 @@ class GateBudgetTests(SimpleTestCase):
 
     def test_wait_seconds_are_class_specific(self):
         controller = AdmissionController(
-            global_limit=2, wait_seconds=0.01, protected_wait_seconds=0.02
+            global_limit=2,
+            wait_seconds=0.01,
+            protected_wait_seconds=0.02,
+            search_wait_seconds=0.03,
         )
-        for cls in (CART, AUTH, ADMIN, CATALOGUE_LIST):
+        for cls in (AUTH, ADMIN, CATALOGUE_LIST):
             with self.subTest(cls=cls):
                 self.assertEqual(controller._wait_seconds_for(cls), 0.01)
-        self.assertEqual(controller._wait_seconds_for(MONEY), 0.02)
+        for cls in (MONEY, CART):
+            with self.subTest(cls=cls):
+                self.assertEqual(controller._wait_seconds_for(cls), 0.02)
+        self.assertEqual(controller._wait_seconds_for(CATALOGUE_SEARCH), 0.03)
 
     def test_protected_wait_uses_the_protected_budget(self):
         controller = AdmissionController(
@@ -1069,7 +1080,7 @@ class GateBudgetTests(SimpleTestCase):
             global_limit=4,
             reserved=1,
             class_limits={CART: 1},
-            wait_seconds=1,
+            protected_wait_seconds=1,
             max_waiters=1,
         )
         self.assertTrue(controller.acquire(CART))
@@ -1673,12 +1684,12 @@ class SettingsWiringTests(SimpleTestCase):
         self.assertEqual(
             limits,
             {
-                "catalogue_search": 1,
-                "catalogue_list": 2,
-                "cart": 2,
+                "catalogue_search": 2,
+                "catalogue_list": 3,
+                "cart": 5,
                 "auth": 2,
                 "admin": 1,
-                "default": 2,
+                "default": 3,
                 "health_detail": 1,
             },
         )
@@ -1697,11 +1708,11 @@ class SettingsWiringTests(SimpleTestCase):
                 return config_settings._admission_class_limits()
 
         # A JSON bool is not a budget: True must not become 1.
-        self.assertEqual(parsed({"catalogue_list": True})["catalogue_list"], 2)
+        self.assertEqual(parsed({"catalogue_list": True})["catalogue_list"], 3)
         # A non-integral number is not truncated into one.
-        self.assertEqual(parsed({"catalogue_search": 2.9})["catalogue_search"], 1)
+        self.assertEqual(parsed({"catalogue_search": 2.9})["catalogue_search"], 2)
         # A string number is not parsed into one.
-        self.assertEqual(parsed({"cart": "3"})["cart"], 2)
+        self.assertEqual(parsed({"cart": "3"})["cart"], 5)
         # Unknown keys never enter the controller map.
         self.assertNotIn("nonsense", parsed({"nonsense": 3}))
         # A huge budget is clamped to the adaptive ceiling, not kept verbatim.
@@ -1710,7 +1721,7 @@ class SettingsWiringTests(SimpleTestCase):
         )
         # A valid override still applies.
         self.assertEqual(parsed({"cart": 1}, warns=False)["cart"], 1)
-        self.assertEqual(shipped["cart"], 2)
+        self.assertEqual(shipped["cart"], 5)
 
     @override_settings(
         ADMISSION_ENABLED=True,
@@ -2205,60 +2216,34 @@ class QueuePolicyTests(SimpleTestCase):
             controller.release(DEFAULT)
         self.assertEqual(controller.snapshot()["inflight"], 0)
 
-    def test_the_pool_lane_bound_counts_parked_waiters(self):
+    def test_the_thread_bound_counts_parked_waiters(self):
         controller = AdmissionController(
-            global_limit=4,
+            global_limit=3,
             reserved=1,
             class_limits={ADMIN: 1},
-            wait_seconds=2,
+            wait_seconds=5,
             max_waiters=4,
+            thread_limit=4,
         )
-        self.assertTrue(controller.acquire(ADMIN))
+        held = [controller.acquire(ADMIN)]
         outcomes = {}
         first = self._park(controller, ADMIN, outcomes, "first")
         self._wait_waiters(controller, 1)
-        self.assertTrue(controller.acquire(CART))
+        held.append(controller.acquire(CART))
 
-        started = time.monotonic()
-        self.assertFalse(controller.acquire(ADMIN))
-        self.assertLess(time.monotonic() - started, 0.5)
-        self.assertEqual(controller.snapshot()["waiters"], 1)
-
-        controller.release(ADMIN)
+        # Two slots and one waiter fill the three gated threads: the next admin
+        # request takes the older waiter's place instead of the last thread.
+        second = self._park(controller, ADMIN, outcomes, "second")
         first.join(5)
-        self._drain(controller, outcomes)
-        controller.release(CART)
-
-    def test_the_pool_lane_bound_adds_the_parked_waiters(self):
-        controller = AdmissionController(
-            global_limit=6,
-            reserved=1,
-            class_limits={ADMIN: 1},
-            wait_seconds=0.05,
-            max_waiters=4,
-        )
-        self.assertTrue(controller.acquire(ADMIN))
-        self.assertTrue(controller.acquire(HEALTH_DETAIL))
-        self.assertTrue(controller.acquire(HEALTH_DETAIL))
-        self.assertTrue(controller.acquire(CART))
-        outcomes = {}
-        parked = self._park(controller, ADMIN, outcomes, "parked")
-        self._wait_waiters(controller, 1)
-
-        # Four ordinary slots are live (two of them diagnostic) and the parked
-        # waiter counts toward the general lane: the next admin request is
-        # refused, not queued.
-        started = time.monotonic()
-        self.assertFalse(controller.acquire(ADMIN))
-        self.assertLess(time.monotonic() - started, 0.03)
+        self.assertIs(outcomes["first"], False)
         self.assertEqual(controller.snapshot()["waiters"], 1)
 
-        controller.release(ADMIN)
-        parked.join(5)
+        for permit in held:
+            controller.release(permit)
+        second.join(5)
+        self.assertTrue(outcomes["second"])
         self._drain(controller, outcomes)
-        controller.release(HEALTH_DETAIL)
-        controller.release(HEALTH_DETAIL)
-        controller.release(CART)
+        self.assertEqual(controller.snapshot()["inflight"], 0)
 
     def test_an_eviction_past_the_deadline_is_not_an_admission(self):
         controller = AdmissionController(

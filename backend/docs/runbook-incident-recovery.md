@@ -139,6 +139,11 @@ over the web workers for the last 60 s. A state rises at once and falls after
 | `database connections failing`, `connections N% used` | `pg_stat_activity` by `application_name`/`state` | stop bulk and admin jobs; do not add workers |
 | `deadlock retries exhausted` | Postgres log (deadlock detail) | check the order or payment named in the ERROR log |
 
+Search is shed first by design: `shedding catalogue_search requests` alone
+means cart and checkout are being kept. If waiting searches still tie up
+threads, set `ADMISSION_SEARCH_WAIT_MS=0` and restart web; a search that finds
+no slot is then refused at once. Unset it afterwards.
+
 Raw values are on the unpublished listener, from inside the container:
 `docker compose exec backend python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:9808').read().decode())"`.
 `cartwright_backlog_waiting` counts recorded refunds that no drain can book yet
