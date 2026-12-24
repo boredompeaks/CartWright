@@ -71,6 +71,9 @@ class TaxConfigurationTests(TaxTestCase):
         res = self.assert_refused(state="Karnatka")
 
         self.assertIn("state", res.data["details"])
+        self.assertEqual(
+            res.data["error"], "Enter a recognised state or union territory."
+        )
 
     def test_state_codes_and_aliases_price(self):
         self.make_policy()
