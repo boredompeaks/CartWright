@@ -11,11 +11,13 @@ from unittest import skipUnless
 from unittest.mock import patch
 
 import psycopg
+from django.apps import apps
 from django.core.management import call_command, get_commands, load_command_class
 from django.core.management.base import CommandError
-from django.db import connection
+from django.db import connection, transaction
 from django.db.migrations.loader import MigrationLoader
 from django.db.migrations.recorder import MigrationRecorder
+from django.db.models.signals import post_migrate
 from django.test import TransactionTestCase, override_settings
 
 from common import lock_safe_migrate
@@ -166,6 +168,34 @@ class MigrateLockRetryTests(TransactionTestCase):
         with self.assertRaisesMessage(CommandError, "non-atomic migration"):
             self.migrate()
         self.assertFalse(self.column_exists())
+
+    def test_a_finished_non_atomic_migration_does_not_stop_later_work(self):
+        def receiver(**kwargs):
+            with transaction.atomic():
+                self.execute("LOCK TABLE lock_probe")
+
+        common = apps.get_app_config("common")
+        post_migrate.connect(receiver, sender=common)
+        self.addCleanup(post_migrate.disconnect, receiver, sender=common)
+        self.migration("SELECT 1", atomic=False)
+        self.hold("SELECT * FROM lock_probe", seconds=1.5)
+        self.assertIn("lock busy, retrying", self.migrate())
+
+    def test_unrecording_a_migration_restarts_the_lock_timer(self):
+        self.hold("SELECT * FROM lock_probe", seconds=1.2)
+        self.hold("SELECT * FROM lock_side", seconds=4.6)
+
+        def roll_back_two():
+            self.execute(ADD_COLUMN)
+            MigrationRecorder(connection).record_unapplied("common", NAME)
+            self.execute("ALTER TABLE lock_side ADD COLUMN extra int")
+
+        MigrationRecorder(connection).record_applied("common", NAME)
+        with patch.object(lock_safe_migrate, "GIVE_UP_AFTER_SECONDS", 3):
+            lock_safe_migrate.run(
+                connection, roll_back_two, lambda line: None, lambda: True
+            )
+        self.assertTrue(self.column_exists())
 
     def test_time_spent_redoing_work_counts_towards_giving_up(self):
         self.migration("SELECT pg_sleep(1.2)", ADD_COLUMN)

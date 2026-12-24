@@ -7,11 +7,13 @@ from common import lock_safe_migrate
 
 
 class Command(migrate.Command):
-    migration = None  # the one being applied or unapplied
+    migration = None  # the one in flight; kept when it fails
 
     def migration_progress_callback(self, action, migration=None, fake=False):
-        if action.endswith("_start") and migration is not None:
+        if action in ("apply_start", "unapply_start"):
             self.migration = migration
+        elif action in ("apply_success", "unapply_success"):
+            self.migration = None
         super().migration_progress_callback(action, migration, fake)
 
     def handle(self, *args, **options):

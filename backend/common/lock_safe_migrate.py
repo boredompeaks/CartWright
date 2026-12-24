@@ -16,6 +16,11 @@ GIVE_UP_AFTER_SECONDS = 300
 FIRST_DELAY_SECONDS = 0.5
 MAX_DELAY_SECONDS = 5
 _LOCK_NOT_AVAILABLE = "55P03"
+# Applying inserts the recorder row, unapplying deletes it.
+_RECORDS_A_MIGRATION = (
+    'INSERT INTO "django_migrations"',
+    'DELETE FROM "django_migrations"',
+)
 
 
 def _is_lock_timeout(exc):
@@ -74,7 +79,7 @@ def run(connection, migrate, write, replay_safe):
                 try:
                     result = execute(sql, params, many, context)
                     # A migration got recorded: the next wait starts afresh.
-                    if str(sql).startswith('INSERT INTO "django_migrations"'):
+                    if str(sql).startswith(_RECORDS_A_MIGRATION):
                         stuck_since, delay = None, FIRST_DELAY_SECONDS
                     return result
                 except OperationalError as exc:
