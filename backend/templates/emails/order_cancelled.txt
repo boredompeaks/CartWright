@@ -1,7 +1,7 @@
 Your order was cancelled.
 
 Order number: {{ order.order_number }}
-Total: {{ order.total_amount }}
+{% load order_tax %}{{ order|tax_before_total }}Total: {{ order.total_amount }}{{ order|tax_after_total }}
 {% if not is_guest %}
 Track your orders at {{ frontend_url }}/orders/
 {% endif %}

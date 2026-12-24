@@ -143,6 +143,14 @@ paths:
                           type: string
                         total_amount:
                           type: string
+                        tax_amount:
+                          type: string
+                        tax_inclusive:
+                          type: boolean
+                        tax_components:
+                          type: array
+                          items:
+                            $ref: '#/components/schemas/TaxComponent'
                         created_at:
                           type: string
                           format: date-time
@@ -165,12 +173,16 @@ paths:
                                 type: string
                               currency:
                                 type: string
+                              tax_amount:
+                                type: string
                         refunds:
                           type: array
                           items:
                             type: object
                             properties:
                               amount:
+                                type: string
+                              tax_amount:
                                 type: string
                               kind:
                                 allOf:
@@ -4219,6 +4231,10 @@ components:
         tax_inclusive:
           type: boolean
           readOnly: true
+        tax_components:
+          type: array
+          items:
+            $ref: '#/components/schemas/TaxComponent'
         shipping_method_code:
           type: string
           readOnly: true
@@ -5230,6 +5246,24 @@ components:
       required:
       - password
       - username
+    TaxComponent:
+      type: object
+      properties:
+        tax_kind:
+          type: string
+          readOnly: true
+        rate:
+          type: string
+          readOnly: true
+        amount:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,8}(?:\.\d{0,4})?$
+          readOnly: true
+      required:
+      - amount
+      - rate
+      - tax_kind
     TokenRefresh:
       type: object
       properties:
