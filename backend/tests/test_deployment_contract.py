@@ -1738,6 +1738,15 @@ EXPECTED_ALERTS = {
     "ContainerOOM",
     "ContainerMemoryLimitHits",
     "ContainerVanished",
+    "MoneyRequestsShed",
+    "DbConnectionsNearLimit",
+    "MoneyRetryExhausted",
+    "BacklogTooOld",
+    "BreakerOpen",
+    "RequestShedRate",
+    "DbTimeoutRate",
+    "VariantAggregateDrift",
+    "LoadCollectStale",
 }
 
 # Alert name -> metric token its expr must use (all verified against the
@@ -1755,6 +1764,10 @@ ALERT_METRICS = {
     "RedisEvictions": "redis_evicted_keys_total",
     "RedisLatencyHigh": "redis_latency_percentiles_usec",
     "NetdataUnreachable": 'up{job="netdata"}',
+    "MoneyRequestsShed": "cartwright_admission_shed_total",
+    "DbConnectionsNearLimit": "cartwright_db_connections",
+    "MoneyRetryExhausted": "cartwright_deadlock_retry_exhausted_total",
+    "BacklogTooOld": "cartwright_backlog_oldest_age_seconds",
 }
 
 
@@ -1928,8 +1941,11 @@ class MonitoringOverlayContractTests(SimpleTestCase):
         # so its default network is cartwright-store_default -- override only
         # for the UAT cartwright-net layout.
         self.assertIn("cartwright-store_default", app["name"])
-        # Prometheus itself gets no egress-bearing network.
-        self.assertEqual(self.services["prometheus"].get("networks"), ["monitoring"])
+        # Prometheus joins the app segment only to scrape the app's /metrics.
+        self.assertEqual(
+            self.services["prometheus"].get("networks"), ["monitoring", "app"]
+        )
+        self.assertFalse(self.services["prometheus"].get("ports"))
 
     def test_grafana_datasource_uid_matches_dashboard_refs(self):
         ds = yaml.safe_load(

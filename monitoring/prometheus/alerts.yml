@@ -232,6 +232,80 @@ groups:
           summary: "Container {{ $labels.id }} disappeared over 5m ago (crash-loop or removed)"
           action: "docker ps -a / docker logs identify it; a crash-looping app container is a rollback candidate via deploy_guard.sh."
 
+  # App signals from /metrics (jobs backend and worker). severity=critical
+  # pages; a missing metrics target pages through TargetDown above.
+  - name: cartwright-load
+    rules:
+      - alert: MoneyRequestsShed
+        expr: sum(increase(cartwright_admission_shed_total{class="money"}[5m])) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Checkout, payment or webhook requests are being shed"
+          action: "Open the staff health detail 'pressure' reasons; see 'Server is choking' in backend/docs/runbook-incident-recovery.md."
+
+      - alert: DbConnectionsNearLimit
+        expr: max(cartwright_db_connections{state="in_use"}) / max(cartwright_db_connections{state="limit"}) > 0.80
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Database connections above 80% of the usable limit"
+          action: "List pg_stat_activity by application and state; stop bulk or admin jobs before adding web or worker concurrency."
+
+      - alert: MoneyRetryExhausted
+        expr: increase(cartwright_deadlock_retry_exhausted_total{money="true"}[10m]) > 0 or (cartwright_deadlock_retry_exhausted_total{money="true"} > 0 unless cartwright_deadlock_retry_exhausted_total{money="true"} offset 10m)
+        labels: { severity: critical }
+        annotations:
+          summary: "A money path gave up after deadlock retries ({{ $labels.operation }})"
+          action: "Find the deadlock in the Postgres log, check the order or payment it hit and the recent lock-order changes."
+
+      - alert: BacklogTooOld
+        expr: max by (queue) (cartwright_backlog_oldest_age_seconds) > 900
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Oldest owed {{ $labels.queue }} row is older than 15 minutes"
+          action: "Check worker and beat logs; run the drain commands by hand once the cause is fixed. Recorded captures wait while maintenance mode is on."
+
+      - alert: BreakerOpen
+        expr: max by (name) (cartwright_breaker_open) > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "The {{ $labels.name }} circuit breaker has been open for over a minute"
+          action: "The dependency behind it is failing: check database timeouts and slow queries."
+
+      - alert: RequestShedRate
+        expr: sum(rate(cartwright_admission_shed_total[5m])) / clamp_min(sum(rate(cartwright_admission_shed_total[5m])) + sum(rate(cartwright_admission_admitted_total[5m])), 0.001) > 0.05
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "More than 5% of requests are being shed"
+          action: "See which class in the shed panel; correlate with latency and database timeouts before raising limits."
+
+      - alert: DbTimeoutRate
+        expr: sum by (code) (rate(cartwright_db_errors_total{code=~"55P03|57014"}[5m])) > 0.1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Database timeouts ({{ $labels.code }}) above 0.1 per second"
+          action: "55P03 is lock contention, 57014 a slow statement: look for a bulk update, migration, long report or autovacuum."
+
+      - alert: VariantAggregateDrift
+        expr: max(cartwright_variant_aggregate_drift_products) > 0
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} products disagree with their variants"
+          action: "A write path skipped the aggregate refresh; find it, then call refresh_aggregate_rows for the affected products."
+
+      - alert: LoadCollectStale
+        expr: time() - max(cartwright_collect_timestamp_seconds) > 600 or absent(cartwright_collect_timestamp_seconds)
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Connection and backlog gauges are not being refreshed"
+          action: "Check beat, then worker; until then the connection and backlog alerts are blind."
+
   - name: cartwright-recording
     interval: 30s
     rules:

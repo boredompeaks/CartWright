@@ -228,6 +228,9 @@ services:
       CSRF_TRUSTED_ORIGINS: "${CSRF_TRUSTED_ORIGINS:?set CSRF_TRUSTED_ORIGINS in the repo-root .env}"
       # PRISTINE-13d2a: the at-rest key, required for the same reason.
       TOTP_ENCRYPTION_KEY: "${TOTP_ENCRYPTION_KEY:?set TOTP_ENCRYPTION_KEY in the repo-root .env}"
+      # Prefork children share their counters here; the worker serves them on
+      # :9808 (never published) when METRICS_TOKEN is set.
+      PROMETHEUS_MULTIPROC_DIR: /tmp/cartwright-metrics
     command: celery -A config worker -l info
     # The image's HEALTHCHECK probes gunicorn's /health/, but a Celery
     # container serves nothing there, so inheriting it marks a healthy worker

@@ -123,6 +123,25 @@ Every alert is best-effort and deduplicated by cooldown: a failing alert path
 can never block the operation that triggered it. Absence of an alert is not
 evidence of health — `GET /health/` is the authority.
 
+### Server is choking: what to look at
+
+`GET /health/` carries `load` (`ok`, `busy`, `overloaded`); it never turns the
+probe into a 503. `GET /api/v1/admin/health/` gives `pressure.reasons`, merged
+over the web workers for the last 60 s. A state rises at once and falls after
+60 s of calm. Trends are in the Grafana "App ..." panels.
+
+| Reason | Look at | First move |
+|---|---|---|
+| `shedding <class> requests` | shed and p99 panels | find what made requests slow; raising limits only moves the queue into the database |
+| `<name> breaker open` | database timeouts, slow queries | the breaker is protecting the database; fix the query |
+| `lock timeouts rising` | `pg_stat_activity` + `pg_blocking_pids`; recent bulk price/stock update or migration | stop the blocker |
+| `statement timeouts rising` | long reports, autovacuum, missing index | stop or reschedule the long work |
+| `database connections failing`, `connections N% used` | `pg_stat_activity` by `application_name`/`state` | stop bulk and admin jobs; do not add workers |
+| `deadlock retries exhausted` | Postgres log (deadlock detail) | check the order or payment named in the ERROR log |
+
+`/metrics` needs `METRICS_TOKEN` and a direct connection:
+`curl -H "Authorization: Bearer $METRICS_TOKEN" http://127.0.0.1:8000/metrics`.
+
 ## 2. Triage (first 15 minutes, no writes)
 
 1. `GET /health/` — which check is red, and is the database reachable? (The

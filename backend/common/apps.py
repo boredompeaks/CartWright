@@ -10,5 +10,8 @@ class CommonConfig(AppConfig):
         # importing checks registers the common boot checks.
         from . import (
             checks,  # noqa: F401
+            db_metrics,
             notifications,  # noqa: F401
         )
+
+        db_metrics.connect()

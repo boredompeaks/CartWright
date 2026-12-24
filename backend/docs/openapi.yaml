@@ -1159,6 +1159,21 @@ paths:
                   admission:
                     type: object
                     additionalProperties: true
+                  pressure:
+                    type: object
+                    properties:
+                      state:
+                        type: string
+                        enum:
+                        - ok
+                        - busy
+                        - overloaded
+                      reasons:
+                        type: array
+                        items:
+                          type: string
+                      window_seconds:
+                        type: integer
                 required:
                 - status
                 - checks

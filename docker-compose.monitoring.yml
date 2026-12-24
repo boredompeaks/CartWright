@@ -127,9 +127,17 @@ services:
         limits: {memory: 384m, cpus: "0.50", pids: "128"}
     memswap_limit: 384m
     tmpfs: ["/tmp:size=64m"]
-    # Monitoring network only: internal, no egress. It scrapes exporters
-    # dual-homed on that segment; it never talks to the app directly.
-    networks: [monitoring]
+    # Also on the app segment to scrape the app's own /metrics (backend and
+    # worker); nothing is published.
+    networks: [monitoring, app]
+    environment:
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+    # Prometheus does not expand env vars; the token is written to the tmpfs.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - 'umask 077; printf %s "$$METRICS_TOKEN" > /tmp/metrics_token; exec /bin/prometheus "$$@"'
+      - prometheus
     depends_on:
       alertmanager: {condition: service_healthy}
       node-exporter: {condition: service_healthy}

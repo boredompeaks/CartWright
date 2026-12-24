@@ -7,6 +7,10 @@ All notable changes to Cartwright are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- feat(ops): Prometheus `GET /metrics` (bearer `METRICS_TOKEN`, off by default) plus a Celery worker listener, load alerts and Grafana panels; `/health/` gains `load` and the staff health detail gains `pressure`.
+
 ### Changed
 
 - fix(products): the catalogue refuses a `search` term over 100 characters with a 400.

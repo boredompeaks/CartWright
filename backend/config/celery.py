@@ -7,7 +7,7 @@ no broker connection.
 import os
 
 from celery import Celery
-from celery.signals import beat_init
+from celery.signals import beat_init, worker_process_shutdown, worker_ready
 from django.conf import settings
 
 # setdefault, not assignment, so an explicit DJANGO_SETTINGS_MODULE override survives.
@@ -34,6 +34,23 @@ def install_money_path_beat_schedule(sender, **kwargs):
 
 
 beat_init.connect(install_money_path_beat_schedule)
+
+
+def start_metrics_exporter(**kwargs):
+    # Imported at signal time: this module loads before Django is set up.
+    from common.metrics_server import start_worker_exporter
+
+    start_worker_exporter()
+
+
+def drop_child_gauges(pid=None, **kwargs):
+    from common.metrics_server import mark_child_dead
+
+    mark_child_dead(pid)
+
+
+worker_ready.connect(start_metrics_exporter)
+worker_process_shutdown.connect(drop_child_gauges)
 
 # Autodiscovery is lazy: task modules import at worker boot, not on every management
 # command, and an import error surfaces there rather than mid-migration.

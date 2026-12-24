@@ -12,6 +12,8 @@ import uuid
 
 from django.core.cache import cache
 
+from common import metrics
+
 logger = logging.getLogger(__name__)
 
 CLOSED = "closed"
@@ -41,6 +43,10 @@ class CircuitBreaker:
         self._failures_key = f"breaker:{name}:failures"
         self._open_key = f"breaker:{name}:open"
         self._probe_key = f"breaker:{name}:probe"
+        metrics.BREAKER_OPENINGS.labels(name)
+
+    def _publish(self, is_open):
+        metrics.BREAKER_OPEN.labels(self.name).set(1 if is_open else 0)
 
     def _cache_unavailable(self, operation):
         logger.warning(
@@ -66,6 +72,7 @@ class CircuitBreaker:
         try:
             now = self._clock()
             open_until = cache.get(self._open_key)
+            self._publish(open_until is not None)
             if open_until is None:
                 return True
             if now < open_until:
@@ -105,6 +112,8 @@ class CircuitBreaker:
                 timeout=self.open_for + self.window,
             )
             cache.delete_many([self._probe_key, self._failures_key])
+            metrics.BREAKER_OPENINGS.labels(self.name).inc()
+            self._publish(True)
             logger.warning("breaker_open name=%s failures=%s", self.name, len(failures))
 
     def record_success(self):
@@ -115,6 +124,7 @@ class CircuitBreaker:
         except Exception:
             self._cache_unavailable("record_success")
             return
+        self._publish(False)
         logger.info("breaker_closed name=%s", self.name)
 
     def release_probe(self):
@@ -139,3 +149,4 @@ class CircuitBreaker:
     def reset(self):
         """Drop every key; the next request starts closed."""
         cache.delete_many([self._failures_key, self._open_key, self._probe_key])
+        self._publish(False)
