@@ -38,9 +38,11 @@ Two different questions, two different places. Set up the first one always.
 | Cannot see | why it is slow | its own host dying: it dies too |
 
 Outside checker: alert on any answer other than 200, on a timeout, and on a
-certificate with under 14 days left. Poll at most once a minute. `/health/` stays 200 while the app is
-overloaded; the `load` field there is a hint for people, not something to page
-on. Uptime Kuma in `core` runs on this host, so it does not replace the
+certificate with under 14 days left. Poll at most once a minute. Load shedding
+never refuses `/health/`, so shedding alone leaves it at 200; a 503 means the
+database, the media mount or the notification pipeline is unhealthy, which
+heavy load can also cause. Its `load` field is a hint for people, not something
+to page on. Uptime Kuma in `core` runs on this host, so it does not replace the
 outside checker.
 
 Choose where saturation is watched:
@@ -81,7 +83,8 @@ The receiving side must require a login and TLS.
 
 **If the central server has to pull:** use a private network (WireGuard,
 another VPN, or VPC peering) and bind the port to that private address only.
-`backend` and `worker` need different host ports:
+`backend` and `worker` need different host ports. The address must exist when
+Docker starts (order Docker after the VPN), or neither container starts:
 
 ```yaml
 services:
@@ -89,7 +92,8 @@ services:
   worker: {ports: ["10.8.0.2:9809:9808"]}
 ```
 
-Allow only the central server's address on that network. From any machine
+Allow only the central server's address on that network, with VPN or cloud
+firewall rules (`ufw` does not filter published ports). From any machine
 outside it, `curl -m 5 http://<public-ip>:9808/metrics` must fail for both
 ports.
 
